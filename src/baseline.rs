@@ -112,6 +112,12 @@ fn merge(runs: &[Run]) -> RunStats {
         t.tokens.add(&s.tokens);
         t.prompts += s.prompts;
         t.compactions += s.compactions;
+        t.images += s.images;
+        for (k, v) in &s.commands {
+            let e = t.commands.entry(k.clone()).or_default();
+            e.calls += v.calls;
+            e.bytes += v.bytes;
+        }
         for (k, v) in &s.tools {
             let e = t.tools.entry(k.clone()).or_default();
             e.calls += v.calls;
@@ -198,6 +204,7 @@ fn render(opts: &Options, files: usize, skipped: u64, runs: &[Run]) -> String {
             vec!["Output tokens".into(), n(tok.output)],
             vec!["Typed prompts".into(), n(t.prompts)],
             vec!["Compactions".into(), n(t.compactions)],
+            vec!["Image results (not in byte counts)".into(), n(t.images)],
         ],
     );
     let _ = writeln!(
@@ -244,6 +251,19 @@ fn render(opts: &Options, files: usize, skipped: u64, runs: &[Run]) -> String {
             .iter()
             .take(20)
             .map(|(k, c)| vec![k.to_string(), n(c.calls), n(c.bytes)])
+            .collect(),
+    );
+
+    let _ = writeln!(o, "## Bash by leading command (top 25 by bytes)\n");
+    let mut commands: Vec<_> = t.commands.iter().collect();
+    commands.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then(a.0.cmp(b.0)));
+    table(
+        &mut o,
+        &["Command", "Calls", "Bytes"],
+        commands
+            .iter()
+            .take(25)
+            .map(|(k, c)| vec![format!("`{k}`"), n(c.calls), n(c.bytes)])
             .collect(),
     );
 

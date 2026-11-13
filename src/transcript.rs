@@ -24,6 +24,8 @@ const SEARCH_WORDS: &[&str] = &[
     "Get-ChildItem",
 ];
 const READ_WORDS: &[&str] = &["cat", "head", "tail", "Get-Content", "bat", "less"];
+const SKIP_COMMANDS: &[&str] = &["cd", "pushd", "Set-Location", "export"];
+const LABEL_SUBCOMMANDS: &[&str] = &["git", "pnpm", "npm", "npx", "cargo", "docker", "node"];
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
 
 #[derive(Default)]
@@ -109,6 +111,10 @@ pub struct RunStats {
     pub days: BTreeMap<String, DayStats>,
     pub reads: ReadStats,
     pub search_files: BTreeMap<FileKind, u64>,
+    /// Bash/PowerShell leading-command label -> calls and output bytes.
+    pub commands: BTreeMap<String, Count>,
+    /// Image blocks in tool results; not in any byte count.
+    pub images: u64,
 }
 
 struct Call {
@@ -116,6 +122,8 @@ struct Call {
     category: Category,
     /// For Read: normalised path, same-file repeat, same-range repeat.
     read: Option<(String, bool, bool)>,
+    /// For Bash/PowerShell: the leading-command label.
+    command: Option<String>,
 }
 
 pub fn summarize(path: &Path, filter: &Filter) -> anyhow::Result<RunStats> {
@@ -163,6 +171,9 @@ pub fn summarize(path: &Path, filter: &Filter) -> anyhow::Result<RunStats> {
                 if keep {
                     s.tools.entry(call.name.clone()).or_default().calls += 1;
                     s.categories.entry(call.category).or_default().calls += 1;
+                    if let Some(label) = &call.command {
+                        s.commands.entry(label.clone()).or_default().calls += 1;
+                    }
                     if let Some((p, same_file, same_range)) = &call.read {
                         s.reads.files.entry(p.clone()).or_default().calls += 1;
                         s.reads.same_file.calls += *same_file as u64;
@@ -218,6 +229,9 @@ pub fn summarize(path: &Path, filter: &Filter) -> anyhow::Result<RunStats> {
             continue;
         }
         for (i, r) in results.into_iter().enumerate() {
+            s.images += blocks(&r["content"])
+                .filter(|b| b["type"] == "image")
+                .count() as u64;
             let Some(call) = r["tool_use_id"].as_str().and_then(|id| calls.get(id)) else {
                 continue;
             };
@@ -227,6 +241,9 @@ pub fn summarize(path: &Path, filter: &Filter) -> anyhow::Result<RunStats> {
             let c = s.categories.entry(call.category).or_default();
             c.bytes += bytes;
             s.days.entry(day.clone()).or_default().tool_bytes += bytes;
+            if let Some(label) = &call.command {
+                s.commands.entry(label.clone()).or_default().bytes += bytes;
+            }
             if let Some((p, same_file, same_range)) = &call.read {
                 *s.reads.bytes_by_kind.entry(classify(p)).or_default() += bytes;
                 s.reads.files.entry(p.clone()).or_default().bytes += bytes;
@@ -281,10 +298,13 @@ fn record_call(block: &Value, history: &mut HashMap<String, Vec<(Value, Value)>>
             history.remove(&norm(p));
         }
     }
+    let command = matches!(name.as_str(), "Bash" | "PowerShell")
+        .then(|| command_label(input["command"].as_str().unwrap_or("")));
     Call {
         category: category(&name, input),
         name,
         read,
+        command,
     }
 }
 
@@ -300,29 +320,75 @@ pub fn category(name: &str, input: &Value) -> Category {
 }
 
 fn command_category(cmd: &str) -> Category {
-    let words: Vec<&str> = cmd
+    let test_word = cmd
         .split(|c: char| !(c.is_alphanumeric() || "_-./".contains(c)))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let has = |list: &[&str]| {
-        words
-            .iter()
-            .any(|w| list.iter().any(|l| w.eq_ignore_ascii_case(l)))
-    };
-    let test_word = words.iter().any(|w| {
-        TEST_WORDS
-            .iter()
-            .any(|t| *w == *t || w.ends_with(&format!("/{t}")))
-    });
+        .any(|w| {
+            TEST_WORDS
+                .iter()
+                .any(|t| w == *t || w.ends_with(&format!("/{t}")))
+        });
     if test_word || TEST_PHRASES.iter().any(|p| cmd.contains(p)) {
-        Category::Test
-    } else if has(SEARCH_WORDS) {
+        return Category::Test;
+    }
+    let stage = first_stage(cmd);
+    let lead = leading(&stage);
+    let is = |list: &[&str]| list.iter().any(|l| lead.eq_ignore_ascii_case(l));
+    if is(SEARCH_WORDS) || (lead == "git" && stage.get(1) == Some(&"grep")) {
         Category::Search
-    } else if has(READ_WORDS) {
+    } else if is(READ_WORDS) || (lead == "sed" && stage.iter().any(|w| w.starts_with("-n"))) {
         Category::Read
     } else {
         Category::Other
     }
+}
+
+/// Leading command, lower-cased, plus the subcommand for tools like `git`.
+fn command_label(cmd: &str) -> String {
+    let stage = first_stage(cmd);
+    let lead = leading(&stage);
+    match stage.get(1) {
+        _ if lead.is_empty() => "(none)".into(),
+        Some(next) if LABEL_SUBCOMMANDS.contains(&lead.as_str()) && !next.starts_with('-') => {
+            format!("{lead} {next}")
+        }
+        _ => lead,
+    }
+}
+
+/// Words of the first pipeline stage of the first segment (split on `&&`,
+/// `||`, `;`, newlines) that is not `cd`-like, without leading `NAME=value`.
+fn first_stage(cmd: &str) -> Vec<&str> {
+    let segments = cmd
+        .split(['\n', ';'])
+        .flat_map(|s| s.split("&&"))
+        .flat_map(|s| s.split("||"));
+    for seg in segments {
+        let stage = seg.split('|').next().unwrap_or("");
+        let words: Vec<&str> = stage
+            .split_whitespace()
+            .skip_while(|w| is_assignment(w))
+            .collect();
+        match words.first() {
+            Some(w) if !SKIP_COMMANDS.iter().any(|c| w.eq_ignore_ascii_case(c)) => return words,
+            _ => continue,
+        }
+    }
+    Vec::new()
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// First word without its directory prefix, lower-cased.
+fn leading(stage: &[&str]) -> String {
+    stage
+        .first()
+        .and_then(|w| w.rsplit(['/', '\\']).next())
+        .unwrap_or("")
+        .to_lowercase()
 }
 
 /// Iterates the blocks of a content field that may be a string or a list.
@@ -534,10 +600,44 @@ mod tests {
         let c = |cmd: &str| category("Bash", &serde_json::json!({ "command": cmd }));
         assert_eq!(c("cd web && node_modules/.bin/vitest run"), Category::Test);
         assert_eq!(c("cargo test --lib"), Category::Test);
-        assert_eq!(c("rg -n foo src"), Category::Search);
+        assert_eq!(c("./tools/test --only x | grep FAIL"), Category::Test);
+        assert_eq!(c("cd web && rg -n foo src | head -20"), Category::Search);
+        assert_eq!(c("git grep -n foo"), Category::Search);
+        assert_eq!(c("FOO=1 cat a.txt"), Category::Read);
+        assert_eq!(c("sed -n '1,40p' a.ts"), Category::Read);
         assert_eq!(c("Get-Content a.txt | Select -First 5"), Category::Read);
-        assert_eq!(c("git status"), Category::Other);
+        assert_eq!(c("cargo build 2>&1 | tail -5"), Category::Other);
+        assert_eq!(c("git diff HEAD~1 | grep foo"), Category::Other);
+        assert_eq!(c("sed -i s/a/b/ a.ts"), Category::Other);
+        assert_eq!(c("cd x"), Category::Other);
         assert_eq!(category("mcp__x__y", &Value::Null), Category::Mcp);
+    }
+
+    #[test]
+    fn leading_command_label() {
+        assert_eq!(command_label("git diff --stat"), "git diff");
+        assert_eq!(command_label("node --import tsx a.ts"), "node");
+        assert_eq!(command_label("node_modules/.bin/vitest run"), "vitest");
+        assert_eq!(command_label("cd x && Git status"), "git status");
+        assert_eq!(command_label("cd x"), "(none)");
+    }
+
+    #[test]
+    fn image_blocks_are_counted() {
+        let a = assistant(
+            "m1",
+            TS,
+            "/r",
+            &tool_use("t1", "Read", r#"{"file_path":"/r/a.png"}"#),
+        );
+        let r = result(
+            "t1",
+            r#"[{"type":"image","source":{}},{"type":"text","text":"ab"},{"type":"image","source":{}}]"#,
+            "{}",
+        );
+        let s = run(&[&a, &r], &all());
+        assert_eq!(s.images, 2);
+        assert_eq!(s.tools["Read"].bytes, 2);
     }
 
     #[test]
