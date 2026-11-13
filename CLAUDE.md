@@ -68,7 +68,7 @@ A change is done when the format check, the lint and the tests pass on Windows a
 ## Rules for this repo
 
 - Work on `dev`. Branch from `dev` and merge back into `dev`; never commit to `main`.
-- Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1). Store paths repo-relative with `/`.
+- Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1) and `src/bench.rs` (shell helper). Store paths repo-relative with `/`.
 - Beacon's own state lives in `~/.beacon/`. It never writes into a repo it indexes.
 - No real session-log content and no code from indexed repos goes into this repo; test fixtures are synthetic.
 - Add a dependency in the change that first uses it.
@@ -80,4 +80,7 @@ A change is done when the format check, the lint and the tests pass on Windows a
 - `src/filekind.rs`: classifies a path as code, test, docs, config, migration, generated or other.
 - `src/transcript.rs`: summarises one Claude Code session transcript into token, tool and read figures.
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
+- `src/report.rs`: Markdown table, number formatting and percentile helpers shared by the reports.
+- `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
+- `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.

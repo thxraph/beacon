@@ -16,7 +16,32 @@ fn main() {
         Command::Run { .. } => "run",
         Command::Note { .. } => "note",
         Command::Ledger => "ledger",
-        Command::Bench => "bench",
+        Command::Bench {
+            suite,
+            task,
+            arm,
+            runs,
+            keep,
+        } => {
+            let opts = beacon::bench::Options {
+                suite,
+                tasks: task,
+                arm,
+                runs,
+                keep,
+            };
+            match beacon::bench::run(&opts) {
+                Ok((path, summary)) => {
+                    println!("{}", path.display());
+                    println!("{summary}");
+                }
+                Err(e) => {
+                    eprintln!("beacon bench: {e:#}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         Command::Baseline {
             logs,
             repo,

@@ -57,7 +57,21 @@ pub enum Command {
     /// Prints token and call figures by session and task
     Ledger,
     /// Runs the task set with the tool on and off and prints the comparison
-    Bench,
+    Bench {
+        /// The suite folder holding bench.toml and tasks/
+        #[arg(long)]
+        suite: PathBuf,
+        /// A task id; defaults to every task in the suite
+        #[arg(long)]
+        task: Vec<String>,
+        #[arg(long, value_enum, default_value_t = Arm::Off)]
+        arm: Arm,
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        runs: u32,
+        /// Leave the worktrees in place
+        #[arg(long)]
+        keep: bool,
+    },
     /// Reports token use from existing Claude Code session logs
     Baseline {
         /// A Claude Code logs folder, such as ~/.claude/projects/<project>
@@ -86,6 +100,13 @@ pub enum Kind {
     Code,
     Docs,
     Tests,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+pub enum Arm {
+    Off,
+    On,
+    Both,
 }
 
 #[derive(Clone, ValueEnum)]

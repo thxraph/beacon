@@ -1,0 +1,817 @@
+use crate::cli::Arm;
+use crate::report::{n, pct, percentile, table};
+use crate::transcript::{Filter, Tokens, summarize};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub struct Options {
+    pub suite: PathBuf,
+    /// Empty runs every task in the suite.
+    pub tasks: Vec<String>,
+    pub arm: Arm,
+    pub runs: u32,
+    pub keep: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub repo: PathBuf,
+    #[serde(default = "default_agent")]
+    pub agent: String,
+    #[serde(default)]
+    pub path_prepend: Vec<PathBuf>,
+    #[serde(default)]
+    pub setup: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub on_args: Vec<String>,
+    #[serde(default)]
+    pub request_suffix: String,
+    #[serde(default = "default_check_dir")]
+    pub check_dir: String,
+    pub check: String,
+    #[serde(default = "default_timeout")]
+    pub timeout_minutes: u64,
+    pub claude_projects: Option<PathBuf>,
+}
+
+fn default_agent() -> String {
+    "claude".into()
+}
+
+fn default_check_dir() -> String {
+    ".".into()
+}
+
+fn default_timeout() -> u64 {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    pub commit: String,
+    pub request: String,
+    pub test_files: Vec<String>,
+}
+
+/// Transcript figures summed over the main run and its subagents.
+#[derive(Debug, Default, Serialize)]
+pub struct Figures {
+    pub turns: u64,
+    pub input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    /// Category -> tool calls and output bytes.
+    pub tools: BTreeMap<String, ToolFigures>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ToolFigures {
+    pub calls: u64,
+    pub bytes: u64,
+}
+
+impl Figures {
+    fn total_input(&self) -> u64 {
+        self.input + self.cache_write + self.cache_read
+    }
+
+    fn tool_bytes(&self) -> u64 {
+        self.tools.values().map(|t| t.bytes).sum()
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Outcome {
+    task: String,
+    arm: &'static str,
+    n: u32,
+    /// ok, agent_error, timeout, setup_failed or error.
+    status: &'static str,
+    passed: bool,
+    no_transcript: bool,
+    figures: Figures,
+    cost_usd: Option<f64>,
+    /// Wall-clock seconds of the agent run.
+    wall_seconds: f64,
+    session_id: Option<String>,
+    exit_code: Option<i32>,
+    errors: Vec<String>,
+    /// Claude Code's result object, whole.
+    result: Value,
+    agent_stderr: String,
+    #[serde(skip)]
+    patch: String,
+    #[serde(skip)]
+    check_output: String,
+}
+
+struct Suite {
+    dir: PathBuf,
+    cfg: Config,
+    repo: PathBuf,
+    projects: PathBuf,
+    /// PATH with `path_prepend` in front, when set.
+    path: Option<OsString>,
+}
+
+/// Runs the suite, writes the results folder and returns the report path and a summary line.
+pub fn run(opts: &Options) -> anyhow::Result<(PathBuf, String)> {
+    let dir = std::path::absolute(&opts.suite)?;
+    let cfg: Config = toml::from_str(&read(&dir.join("bench.toml"))?)
+        .map_err(|e| anyhow::anyhow!("bench.toml: {e}"))?;
+    let all = task_ids(&dir.join("tasks"))?;
+    let ids = if opts.tasks.is_empty() {
+        all
+    } else {
+        for id in &opts.tasks {
+            if !all.contains(id) {
+                anyhow::bail!("unknown task {id:?}; the suite has: {}", all.join(", "));
+            }
+        }
+        opts.tasks.clone()
+    };
+    let mut tasks = Vec::new();
+    for id in ids {
+        let path = dir.join("tasks").join(format!("{id}.toml"));
+        let task: Task = toml::from_str(&read(&path)?)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        tasks.push((id, task));
+    }
+    let arms: &[&'static str] = match opts.arm {
+        Arm::Off => &["off"],
+        Arm::On => &["on"],
+        Arm::Both => &["off", "on"],
+    };
+    if arms.contains(&"on") && cfg.on_args.is_empty() {
+        anyhow::bail!("--arm on or both needs on_args in bench.toml");
+    }
+
+    let path = if cfg.path_prepend.is_empty() {
+        None
+    } else {
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let parts = cfg
+            .path_prepend
+            .iter()
+            .cloned()
+            .chain(std::env::split_paths(&old));
+        Some(std::env::join_paths(parts)?)
+    };
+    let projects = match &cfg.claude_projects {
+        Some(p) => dir.join(p),
+        None => dirs::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("cannot find the home folder"))?
+            .join(".claude/projects"),
+    };
+    let suite = Suite {
+        repo: dir.join(&cfg.repo),
+        dir,
+        cfg,
+        projects,
+        path,
+    };
+
+    let stamp = stamp();
+    let out = suite.dir.join("results").join(&stamp);
+    std::fs::create_dir_all(suite.dir.join("results"))?;
+    std::fs::create_dir(&out)
+        .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", out.display()))?;
+    std::fs::create_dir_all(suite.dir.join("work"))?;
+
+    let mut outcomes = Vec::new();
+    for n in 1..=opts.runs {
+        for (id, task) in &tasks {
+            for arm in arms {
+                let o = run_one(&suite, id, task, arm, n, opts.keep);
+                save(&out, &o)?;
+                eprintln!(
+                    "{id}-{arm}-{n}: {}{}",
+                    o.status,
+                    if o.passed { ", passed" } else { ", not passed" }
+                );
+                outcomes.push(o);
+            }
+        }
+    }
+
+    let report = out.join("report.md");
+    std::fs::write(&report, render(&suite.dir, &stamp, arms, &outcomes))?;
+    Ok((report, summary(arms, &outcomes)))
+}
+
+fn read(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))
+}
+
+fn task_ids(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", dir.display()))?;
+    let mut ids = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "toml") {
+            ids.push(path.file_stem().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+fn stamp() -> String {
+    let t = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+fn run_one(s: &Suite, id: &str, task: &Task, arm: &'static str, n: u32, keep: bool) -> Outcome {
+    let mut o = Outcome {
+        task: id.into(),
+        arm,
+        n,
+        status: "error",
+        passed: false,
+        no_transcript: false,
+        figures: Figures::default(),
+        cost_usd: None,
+        wall_seconds: 0.0,
+        session_id: None,
+        exit_code: None,
+        errors: Vec::new(),
+        result: Value::Null,
+        agent_stderr: String::new(),
+        patch: String::new(),
+        check_output: String::new(),
+    };
+    let work = s.dir.join("work").join(format!("{id}-{arm}-{n}"));
+    if work.exists() {
+        o.errors.push(format!(
+            "{} already exists; remove it before running this task again",
+            work.display()
+        ));
+        return o;
+    }
+    let base = format!("{}^", task.commit);
+    let work_str = work.to_string_lossy();
+    if let Err(e) = git(&s.repo, &["worktree", "add", "--detach", &work_str, &base]) {
+        o.errors.push(format!("worktree add: {e}"));
+        return o;
+    }
+    in_worktree(s, task, &work, &mut o);
+    if !keep && let Err(e) = git(&s.repo, &["worktree", "remove", "--force", &work_str]) {
+        o.errors.push(format!("worktree remove: {e}"));
+    }
+    o
+}
+
+/// Steps 2 to 7: setup, agent, figures, patch, check.
+fn in_worktree(s: &Suite, task: &Task, work: &Path, o: &mut Outcome) {
+    for line in &s.cfg.setup {
+        match s.output(shell(line), work) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                o.status = "setup_failed";
+                o.errors.push(format!(
+                    "setup {line:?} exited with {}:\n{}",
+                    out.status,
+                    tail(&combined(&out), 60)
+                ));
+                return;
+            }
+            Err(e) => {
+                o.status = "setup_failed";
+                o.errors.push(format!("setup {line:?}: {e}"));
+                return;
+            }
+        }
+    }
+
+    let mut args = s.cfg.args.clone();
+    if o.arm == "on" {
+        args.extend(s.cfg.on_args.iter().cloned());
+    }
+    let mut request = task.request.clone();
+    if !s.cfg.request_suffix.is_empty() {
+        request.push_str("\n\n");
+        request.push_str(&s.cfg.request_suffix);
+    }
+    o.status = match run_agent(s, &args, &request, work) {
+        Err(e) => {
+            o.errors.push(format!("agent: {e}"));
+            "agent_error"
+        }
+        Ok(a) => {
+            o.wall_seconds = a.seconds;
+            o.exit_code = a.code;
+            o.agent_stderr = tail(&String::from_utf8_lossy(&a.stderr), 60);
+            match serde_json::from_slice::<Value>(&a.stdout) {
+                Ok(v) => o.result = v,
+                Err(e) => o.errors.push(format!("agent stdout is not JSON: {e}")),
+            }
+            let r = &o.result;
+            o.session_id = r["session_id"].as_str().map(str::to_string);
+            o.cost_usd = r["total_cost_usd"].as_f64();
+            if a.timed_out {
+                "timeout"
+            } else if a.code != Some(0) || r.is_null() || r["is_error"] == true {
+                "agent_error"
+            } else {
+                "ok"
+            }
+        }
+    };
+
+    match o.session_id.as_deref().map(|sid| figures(&s.projects, sid)) {
+        Some(Ok(Some(f))) => o.figures = f,
+        Some(Err(e)) => {
+            o.no_transcript = true;
+            o.errors.push(format!("transcript: {e}"));
+        }
+        _ => o.no_transcript = true,
+    }
+
+    // Intent-to-add so files the agent created show in the patch.
+    let patch = git(work, &["add", "--intent-to-add", "--all"]).and_then(|_| git(work, &["diff"]));
+    match patch {
+        Ok(p) => o.patch = p,
+        Err(e) => o.errors.push(format!("patch: {e}")),
+    }
+
+    let mut checkout = vec!["checkout", task.commit.as_str(), "--"];
+    checkout.extend(task.test_files.iter().map(String::as_str));
+    if let Err(e) = git(work, &checkout) {
+        o.check_output = format!("checking out the test files failed: {e}");
+        return;
+    }
+    let line = substitute(&s.cfg.check, &s.cfg.check_dir, &task.test_files);
+    match s.output(shell(&line), &work.join(&s.cfg.check_dir)) {
+        Ok(out) => {
+            o.passed = out.status.success();
+            o.check_output = tail(&combined(&out), 60);
+        }
+        Err(e) => o.check_output = format!("cannot run check {line:?}: {e}"),
+    }
+}
+
+impl Suite {
+    fn prepare(&self, mut c: Command, cwd: &Path) -> Command {
+        c.current_dir(cwd);
+        if let Some(p) = &self.path {
+            c.env("PATH", p);
+        }
+        c
+    }
+
+    fn output(&self, c: Command, cwd: &Path) -> std::io::Result<std::process::Output> {
+        self.prepare(c, cwd).stdin(Stdio::null()).output()
+    }
+}
+
+/// Builds a command that runs `line` through the platform shell.
+pub fn shell(line: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.arg("/C").raw_arg(line);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(line);
+        c
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+struct AgentRun {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    code: Option<i32>,
+    timed_out: bool,
+    seconds: f64,
+}
+
+fn run_agent(s: &Suite, args: &[String], request: &str, cwd: &Path) -> anyhow::Result<AgentRun> {
+    let mut c = Command::new(&s.cfg.agent);
+    c.args(["-p", "--output-format", "json"]).args(args);
+    let start = Instant::now();
+    let mut child = s
+        .prepare(c, cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("cannot start {:?}: {e}", s.cfg.agent))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let request = request.to_string();
+    // A thread, so a large request cannot block us while the agent is busy.
+    thread::spawn(move || {
+        let _ = stdin.write_all(request.as_bytes());
+    });
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let limit = Duration::from_secs(s.cfg.timeout_minutes * 60);
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if start.elapsed() >= limit {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    let seconds = start.elapsed().as_secs_f64();
+    Ok(AgentRun {
+        stdout: collect(stdout),
+        stderr: collect(stderr),
+        code: status.and_then(|s| s.code()),
+        timed_out,
+        seconds,
+    })
+}
+
+fn drain(mut r: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = r.read_to_end(&mut b);
+        b
+    })
+}
+
+/// Joins a reader, giving up after a few seconds: a process the agent left
+/// running can hold the pipe open after the agent itself has exited.
+fn collect(h: JoinHandle<Vec<u8>>) -> Vec<u8> {
+    let start = Instant::now();
+    while !h.is_finished() && start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if h.is_finished() {
+        h.join().unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Sums `<projects>/*/<sid>.jsonl` and its subagent transcripts; None when there is none.
+fn figures(projects: &Path, sid: &str) -> anyhow::Result<Option<Figures>> {
+    let Ok(entries) = std::fs::read_dir(projects) else {
+        return Ok(None);
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let dir = entry?.path();
+        let main = dir.join(format!("{sid}.jsonl"));
+        if !main.is_file() {
+            continue;
+        }
+        files.push(main);
+        if let Ok(subs) = std::fs::read_dir(dir.join(sid).join("subagents")) {
+            for sub in subs {
+                let sub = sub?.path();
+                if sub.is_file() && sub.extension().is_some_and(|e| e == "jsonl") {
+                    files.push(sub);
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut f = Figures::default();
+    let mut tokens = Tokens::default();
+    for path in files {
+        let st = summarize(&path, &Filter::default())
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        f.turns += st.turns;
+        tokens.add(&st.tokens);
+        for (k, c) in &st.categories {
+            let t = f.tools.entry(format!("{k:?}")).or_default();
+            t.calls += c.calls;
+            t.bytes += c.bytes;
+        }
+    }
+    f.input = tokens.input;
+    f.cache_write = tokens.cache_write;
+    f.cache_read = tokens.cache_read;
+    f.output = tokens.output;
+    Ok(Some(f))
+}
+
+/// Replaces `{files}` with the test files relative to `check_dir`, `/`-separated.
+pub fn substitute(check: &str, check_dir: &str, files: &[String]) -> String {
+    let parts = |p: &str| -> Vec<String> {
+        p.replace('\\', "/")
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(str::to_string)
+            .collect()
+    };
+    let base = parts(check_dir);
+    let rel: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let f = parts(f);
+            let common = base.iter().zip(&f).take_while(|(a, b)| a == b).count();
+            let mut out = vec![".."; base.len() - common];
+            out.extend(f[common..].iter().map(String::as_str));
+            out.join("/")
+        })
+        .collect();
+    check.replace("{files}", &rel.join(" "))
+}
+
+fn combined(out: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn tail(s: &str, lines: usize) -> String {
+    let all: Vec<&str> = s.lines().collect();
+    let mut t = all[all.len().saturating_sub(lines)..].join("\n");
+    if !t.is_empty() {
+        t.push('\n');
+    }
+    t
+}
+
+fn save(out: &Path, o: &Outcome) -> anyhow::Result<()> {
+    let name = format!("{}-{}-{}", o.task, o.arm, o.n);
+    let line = json!({
+        "task": o.task,
+        "arm": o.arm,
+        "n": o.n,
+        "status": o.status,
+        "passed": o.passed,
+        "no_transcript": o.no_transcript,
+        "figures": o.figures,
+        "cost_usd": o.cost_usd,
+        "wall_seconds": o.wall_seconds,
+        "session_id": o.session_id,
+    });
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out.join("runs.jsonl"))?;
+    writeln!(f, "{line}")?;
+    std::fs::write(
+        out.join(format!("{name}.result.json")),
+        serde_json::to_string_pretty(o)?,
+    )?;
+    std::fs::write(out.join(format!("{name}.patch")), &o.patch)?;
+    std::fs::write(out.join(format!("{name}.check.txt")), &o.check_output)?;
+    Ok(())
+}
+
+/// Runs whose figures count towards the medians: the agent ran and left a transcript.
+fn measured<'a>(runs: &[&'a Outcome]) -> Vec<&'a Outcome> {
+    runs.iter()
+        .copied()
+        .filter(|o| !o.no_transcript && matches!(o.status, "ok" | "agent_error" | "timeout"))
+        .collect()
+}
+
+fn median(runs: &[&Outcome], f: impl Fn(&Outcome) -> u64) -> u64 {
+    percentile(measured(runs).into_iter().map(f).collect(), 50)
+}
+
+fn turns(o: &Outcome) -> u64 {
+    o.figures.turns
+}
+
+fn input(o: &Outcome) -> u64 {
+    o.figures.total_input()
+}
+
+fn output(o: &Outcome) -> u64 {
+    o.figures.output
+}
+
+fn tool_bytes(o: &Outcome) -> u64 {
+    o.figures.tool_bytes()
+}
+
+fn passes(runs: &[&Outcome]) -> u64 {
+    runs.iter().filter(|o| o.passed).count() as u64
+}
+
+fn cost(runs: &[&Outcome]) -> f64 {
+    runs.iter().filter_map(|o| o.cost_usd).sum()
+}
+
+/// Signed percentage change from `off` to `on`.
+fn change(off: u64, on: u64) -> String {
+    if off == 0 {
+        return "-".into();
+    }
+    format!("{:+.1}%", (on as f64 - off as f64) * 100.0 / off as f64)
+}
+
+fn render(suite: &Path, stamp: &str, arms: &[&str], all: &[Outcome]) -> String {
+    let by_arm = |arm: &str| all.iter().filter(|o| o.arm == arm).collect::<Vec<_>>();
+    let mut tasks: Vec<&str> = all.iter().map(|o| o.task.as_str()).collect();
+    tasks.sort();
+    tasks.dedup();
+    let mut o = String::new();
+    let _ = writeln!(o, "# Beacon bench\n");
+    let _ = writeln!(o, "- Suite: {}", suite.display());
+    let _ = writeln!(o, "- Started: {stamp}");
+    let _ = writeln!(o, "- Tasks: {}", tasks.join(", "));
+    let _ = writeln!(o, "- Arms: {}", arms.join(", "));
+    let _ = writeln!(o, "- Runs: {}", n(all.len() as u64));
+    let _ = writeln!(
+        o,
+        "- Medians count runs where the agent ran and left a transcript; input tokens = uncached + cache write + cache read.\n"
+    );
+
+    let _ = writeln!(o, "## Per arm\n");
+    table(
+        &mut o,
+        &[
+            "Arm",
+            "Runs",
+            "Pass rate",
+            "Median turns",
+            "Median input tokens",
+            "Median output tokens",
+            "Median tool output bytes",
+            "Total cost",
+        ],
+        arms.iter()
+            .map(|arm| {
+                let r = by_arm(arm);
+                vec![
+                    arm.to_string(),
+                    n(r.len() as u64),
+                    pct(passes(&r), r.len() as u64),
+                    n(median(&r, turns)),
+                    n(median(&r, input)),
+                    n(median(&r, output)),
+                    n(median(&r, tool_bytes)),
+                    format!("${:.4}", cost(&r)),
+                ]
+            })
+            .collect(),
+    );
+
+    let _ = writeln!(o, "## Per task\n");
+    let mut rows = Vec::new();
+    for task in &tasks {
+        for arm in arms {
+            let r: Vec<&Outcome> = by_arm(arm)
+                .into_iter()
+                .filter(|o| o.task == *task)
+                .collect();
+            rows.push(vec![
+                task.to_string(),
+                arm.to_string(),
+                n(r.len() as u64),
+                n(passes(&r)),
+                n(median(&r, turns)),
+                n(median(&r, input)),
+            ]);
+        }
+    }
+    table(
+        &mut o,
+        &[
+            "Task",
+            "Arm",
+            "Runs",
+            "Passes",
+            "Median turns",
+            "Median input tokens",
+        ],
+        rows,
+    );
+
+    if arms.len() == 2 {
+        let (off, on) = (by_arm("off"), by_arm("on"));
+        let _ = writeln!(o, "## On vs off\n");
+        let mut rows: Vec<Vec<String>> = [
+            ("Median turns", turns as fn(&Outcome) -> u64),
+            ("Median input tokens", input),
+            ("Median output tokens", output),
+            ("Median tool output bytes", tool_bytes),
+        ]
+        .iter()
+        .map(|(label, f)| {
+            let (a, b) = (median(&off, f), median(&on, f));
+            vec![label.to_string(), n(a), n(b), change(a, b)]
+        })
+        .collect();
+        rows.push(vec![
+            "Pass rate".into(),
+            pct(passes(&off), off.len() as u64),
+            pct(passes(&on), on.len() as u64),
+            "-".into(),
+        ]);
+        table(&mut o, &["Figure", "Off", "On", "Change"], rows);
+    }
+    o
+}
+
+fn summary(arms: &[&str], all: &[Outcome]) -> String {
+    let parts: Vec<String> = arms
+        .iter()
+        .map(|arm| {
+            let r: Vec<&Outcome> = all.iter().filter(|o| o.arm == *arm).collect();
+            format!(
+                "{arm}: {}/{} passed, median {} input tokens",
+                passes(&r),
+                r.len(),
+                n(median(&r, input))
+            )
+        })
+        .collect();
+    let all: Vec<&Outcome> = all.iter().collect();
+    format!("{}; total cost ${:.4}", parts.join("; "), cost(&all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_made_relative_to_check_dir() {
+        let files = vec![
+            "apps/web/src/a.test.tsx".to_string(),
+            "apps/api/b.test.ts".to_string(),
+        ];
+        assert_eq!(
+            substitute("vitest run {files}", "apps/web", &files),
+            "vitest run src/a.test.tsx ../api/b.test.ts"
+        );
+        assert_eq!(
+            substitute("t {files}", ".", &files[..1]),
+            "t apps/web/src/a.test.tsx"
+        );
+        assert_eq!(
+            substitute("t {files}", "./apps/web/", &files[..1]),
+            "t src/a.test.tsx"
+        );
+        assert_eq!(substitute("no files", "apps", &files), "no files");
+    }
+
+    #[test]
+    fn config_defaults() {
+        let c: Config = toml::from_str("repo = \"repo.git\"\ncheck = \"true\"\n").unwrap();
+        assert_eq!(c.repo, PathBuf::from("repo.git"));
+        assert_eq!(c.agent, "claude");
+        assert_eq!(c.check_dir, ".");
+        assert_eq!(c.timeout_minutes, 30);
+        assert!(c.path_prepend.is_empty() && c.setup.is_empty());
+        assert!(c.args.is_empty() && c.on_args.is_empty());
+        assert_eq!(c.request_suffix, "");
+        assert!(c.claude_projects.is_none());
+        assert!(toml::from_str::<Config>("repo = \"r\"\ncheck = \"x\"\ntypo = 1\n").is_err());
+        let t: Task =
+            toml::from_str("commit = \"abc\"\nrequest = \"do it\"\ntest_files = [\"a.rs\"]\n")
+                .unwrap();
+        assert_eq!((t.commit.as_str(), t.test_files.len()), ("abc", 1));
+    }
+}
