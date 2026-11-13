@@ -50,3 +50,31 @@ For multi-step tasks, state a brief plan:
 ```
 
 Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
+
+## Project
+
+Beacon is a local context server that tells a coding agent where to look in a large repository. One Rust binary is the command line tool, the daemon and the MCP server. The behaviour is specified in the doc "Beacon spec v1", which is not public; the docs and decisions here record what it settled.
+
+## Commands
+
+- Build: `cargo build`
+- All tests: `cargo test`
+- One test: `cargo test <test name>` (for example `cargo test status_is_a_stub`); one test file: `cargo test --test cli`
+- Format check: `cargo fmt --check`
+- Lint: `cargo clippy --all-targets -- -D warnings`
+
+A change is done when the format check, the lint and the tests pass on Windows and on Linux.
+
+## Rules for this repo
+
+- Work on `dev`. Branch from `dev` and merge back into `dev`; never commit to `main`.
+- Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1). Store paths repo-relative with `/`.
+- Beacon's own state lives in `~/.beacon/`. It never writes into a repo it indexes.
+- No real session-log content and no code from indexed repos goes into this repo; test fixtures are synthetic.
+- Add a dependency in the change that first uses it.
+
+## Layout
+
+- `src/cli.rs`: the clap command definitions. Every tool the agent gets also has a command here.
+- `src/main.rs`: dispatch. Commands not built yet print `not implemented yet` and exit 2.
+- `tests/cli.rs`: tests that run the built binary.
