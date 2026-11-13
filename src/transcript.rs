@@ -1,0 +1,577 @@
+use crate::filekind::{FileKind, classify};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+const TEST_WORDS: &[&str] = &["vitest", "jest", "pytest"];
+const TEST_PHRASES: &[&str] = &[
+    "tools/test",
+    "pnpm test",
+    "npm test",
+    "pnpm run test",
+    "npm run test",
+    "cargo test",
+];
+const SEARCH_WORDS: &[&str] = &[
+    "rg",
+    "grep",
+    "find",
+    "fd",
+    "ls",
+    "Select-String",
+    "Get-ChildItem",
+];
+const READ_WORDS: &[&str] = &["cat", "head", "tail", "Get-Content", "bat", "less"];
+const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+
+#[derive(Default)]
+pub struct Filter {
+    /// ISO timestamp; keep records with timestamp >= since.
+    pub since: Option<String>,
+    /// Keep records whose cwd equals or is inside one of these; empty keeps all.
+    pub cwd_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Read,
+    Search,
+    Test,
+    Subagent,
+    Mcp,
+    Other,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Tokens {
+    pub input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl Tokens {
+    /// Uncached + cache write + cache read.
+    pub fn total_input(&self) -> u64 {
+        self.input + self.cache_write + self.cache_read
+    }
+
+    pub fn add(&mut self, o: &Tokens) {
+        self.input += o.input;
+        self.cache_write += o.cache_write;
+        self.cache_read += o.cache_read;
+        self.output += o.output;
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Count {
+    pub calls: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct CategoryStats {
+    pub calls: u64,
+    pub bytes: u64,
+    pub persisted: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct DayStats {
+    pub turns: u64,
+    pub tokens: Tokens,
+    pub tool_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct ReadStats {
+    pub bytes_by_kind: BTreeMap<FileKind, u64>,
+    /// Normalised path -> reads (`calls`) and bytes.
+    pub files: BTreeMap<String, Count>,
+    pub same_file: Count,
+    pub same_range: Count,
+}
+
+#[derive(Debug, Default)]
+pub struct RunStats {
+    pub turns: u64,
+    pub tokens: Tokens,
+    pub prompts: u64,
+    pub compactions: u64,
+    pub skipped: u64,
+    pub first: Option<String>,
+    pub last: Option<String>,
+    pub tools: BTreeMap<String, Count>,
+    pub categories: BTreeMap<Category, CategoryStats>,
+    pub days: BTreeMap<String, DayStats>,
+    pub reads: ReadStats,
+    pub search_files: BTreeMap<FileKind, u64>,
+}
+
+struct Call {
+    name: String,
+    category: Category,
+    /// For Read: normalised path, same-file repeat, same-range repeat.
+    read: Option<(String, bool, bool)>,
+}
+
+pub fn summarize(path: &Path, filter: &Filter) -> anyhow::Result<RunStats> {
+    let prefixes: Vec<String> = filter.cwd_prefixes.iter().map(|p| norm(p)).collect();
+    let mut s = RunStats::default();
+    let mut calls: HashMap<String, Call> = HashMap::new();
+    // Normalised path -> (offset, limit) of each Read since the last edit.
+    let mut history: HashMap<String, Vec<(Value, Value)>> = HashMap::new();
+    // message.id -> (usage, day) of the last line seen that passed the filter.
+    let mut usage: HashMap<String, (Tokens, String)> = HashMap::new();
+
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        if buf.trim_ascii().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
+            s.skipped += 1;
+            continue;
+        };
+        let kind = v["type"].as_str().unwrap_or("");
+        if !matches!(kind, "assistant" | "user" | "system") {
+            continue;
+        }
+        let ts = v["timestamp"].as_str().unwrap_or("");
+        let keep = filter.since.as_deref().is_none_or(|since| ts >= since)
+            && (prefixes.is_empty() || {
+                let cwd = norm(v["cwd"].as_str().unwrap_or(""));
+                prefixes.iter().any(|p| inside(&cwd, p))
+            });
+        let day = ts.get(..10).unwrap_or("").to_string();
+
+        if kind == "assistant" {
+            let msg = &v["message"];
+            for block in blocks(&msg["content"]) {
+                if block["type"] != "tool_use" {
+                    continue;
+                }
+                let call = record_call(block, &mut history);
+                if keep {
+                    s.tools.entry(call.name.clone()).or_default().calls += 1;
+                    s.categories.entry(call.category).or_default().calls += 1;
+                    if let Some((p, same_file, same_range)) = &call.read {
+                        s.reads.files.entry(p.clone()).or_default().calls += 1;
+                        s.reads.same_file.calls += *same_file as u64;
+                        s.reads.same_range.calls += *same_range as u64;
+                    }
+                }
+                if let Some(id) = block["id"].as_str() {
+                    calls.insert(id.to_string(), call);
+                }
+            }
+            if let (true, Some(id)) = (keep, msg["id"].as_str()) {
+                let u = &msg["usage"];
+                let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                let t = Tokens {
+                    input: n("input_tokens"),
+                    cache_write: n("cache_creation_input_tokens"),
+                    cache_read: n("cache_read_input_tokens"),
+                    output: n("output_tokens"),
+                };
+                usage.insert(id.to_string(), (t, day.clone()));
+            }
+        }
+        if !keep {
+            continue;
+        }
+        if !ts.is_empty() {
+            if s.first.as_deref().is_none_or(|f| ts < f) {
+                s.first = Some(ts.to_string());
+            }
+            if s.last.as_deref().is_none_or(|l| ts > l) {
+                s.last = Some(ts.to_string());
+            }
+        }
+        if kind == "system" && v["subtype"] == "compact_boundary" {
+            s.compactions += 1;
+        }
+        if kind != "user" {
+            continue;
+        }
+        let content = &v["message"]["content"];
+        let results: Vec<&Value> = blocks(content)
+            .filter(|b| b["type"] == "tool_result")
+            .collect();
+        let tur = &v["toolUseResult"];
+        if results.is_empty() {
+            if v["origin"]["kind"] == "human"
+                && v["isMeta"] != true
+                && v["isCompactSummary"] != true
+                && tur.is_null()
+            {
+                s.prompts += 1;
+            }
+            continue;
+        }
+        for (i, r) in results.into_iter().enumerate() {
+            let Some(call) = r["tool_use_id"].as_str().and_then(|id| calls.get(id)) else {
+                continue;
+            };
+            let bytes = result_bytes(&r["content"]);
+            let t = s.tools.entry(call.name.clone()).or_default();
+            t.bytes += bytes;
+            let c = s.categories.entry(call.category).or_default();
+            c.bytes += bytes;
+            s.days.entry(day.clone()).or_default().tool_bytes += bytes;
+            if let Some((p, same_file, same_range)) = &call.read {
+                *s.reads.bytes_by_kind.entry(classify(p)).or_default() += bytes;
+                s.reads.files.entry(p.clone()).or_default().bytes += bytes;
+                if *same_file {
+                    s.reads.same_file.bytes += bytes;
+                }
+                if *same_range {
+                    s.reads.same_range.bytes += bytes;
+                }
+            }
+            // toolUseResult describes one result; attach it to the first only.
+            if i == 0 {
+                c.persisted += tur["persistedOutputSize"].as_u64().unwrap_or(0);
+                if call.category == Category::Search {
+                    for f in tur["filenames"].as_array().into_iter().flatten() {
+                        if let Some(f) = f.as_str() {
+                            *s.search_files.entry(classify(f)).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (t, day) in usage.into_values() {
+        s.turns += 1;
+        s.tokens.add(&t);
+        let d = s.days.entry(day).or_default();
+        d.turns += 1;
+        d.tokens.add(&t);
+    }
+    Ok(s)
+}
+
+fn record_call(block: &Value, history: &mut HashMap<String, Vec<(Value, Value)>>) -> Call {
+    let name = block["name"].as_str().unwrap_or("").to_string();
+    let input = &block["input"];
+    let mut read = None;
+    if name == "Read" {
+        let p = norm(input["file_path"].as_str().unwrap_or(""));
+        let range = (input["offset"].clone(), input["limit"].clone());
+        let earlier = history.entry(p.clone()).or_default();
+        let same_file = !earlier.is_empty();
+        let same_range = earlier.contains(&range);
+        earlier.push(range);
+        read = Some((p, same_file, same_range));
+    } else if EDIT_TOOLS.contains(&name.as_str()) {
+        let p = input["file_path"]
+            .as_str()
+            .or(input["notebook_path"].as_str());
+        if let Some(p) = p {
+            history.remove(&norm(p));
+        }
+    }
+    Call {
+        category: category(&name, input),
+        name,
+        read,
+    }
+}
+
+pub fn category(name: &str, input: &Value) -> Category {
+    match name {
+        "Read" => Category::Read,
+        "Grep" | "Glob" => Category::Search,
+        "Agent" | "Task" => Category::Subagent,
+        "Bash" | "PowerShell" => command_category(input["command"].as_str().unwrap_or("")),
+        _ if name.starts_with("mcp__") => Category::Mcp,
+        _ => Category::Other,
+    }
+}
+
+fn command_category(cmd: &str) -> Category {
+    let words: Vec<&str> = cmd
+        .split(|c: char| !(c.is_alphanumeric() || "_-./".contains(c)))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |list: &[&str]| {
+        words
+            .iter()
+            .any(|w| list.iter().any(|l| w.eq_ignore_ascii_case(l)))
+    };
+    let test_word = words.iter().any(|w| {
+        TEST_WORDS
+            .iter()
+            .any(|t| *w == *t || w.ends_with(&format!("/{t}")))
+    });
+    if test_word || TEST_PHRASES.iter().any(|p| cmd.contains(p)) {
+        Category::Test
+    } else if has(SEARCH_WORDS) {
+        Category::Search
+    } else if has(READ_WORDS) {
+        Category::Read
+    } else {
+        Category::Other
+    }
+}
+
+/// Iterates the blocks of a content field that may be a string or a list.
+fn blocks(content: &Value) -> impl Iterator<Item = &Value> {
+    content.as_array().into_iter().flatten()
+}
+
+fn result_bytes(content: &Value) -> u64 {
+    match content {
+        Value::String(s) => s.len() as u64,
+        _ => blocks(content)
+            .filter(|b| b["type"] == "text")
+            .map(|b| b["text"].as_str().map_or(0, |t| t.len() as u64))
+            .sum(),
+    }
+}
+
+/// Lowercase with `/` separators and no trailing `/`.
+pub fn norm(path: &str) -> String {
+    path.to_lowercase()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn inside(cwd: &str, prefix: &str) -> bool {
+    cwd.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn run(lines: &[&str], filter: &Filter) -> RunStats {
+        let path = std::env::temp_dir().join(format!(
+            "beacon-transcript-{}-{:?}.jsonl",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut f = File::create(&path).unwrap();
+        for l in lines {
+            writeln!(f, "{l}").unwrap();
+        }
+        drop(f);
+        let s = summarize(&path, filter).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s
+    }
+
+    fn all() -> Filter {
+        Filter::default()
+    }
+
+    fn assistant(id: &str, ts: &str, cwd: &str, blocks: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","cwd":"{cwd}","message":{{"id":"{id}","usage":{{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":100}},"content":[{blocks}]}}}}"#
+        )
+    }
+
+    fn tool_use(id: &str, name: &str, input: &str) -> String {
+        format!(r#"{{"type":"tool_use","id":"{id}","name":"{name}","input":{input}}}"#)
+    }
+
+    fn result(id: &str, content: &str, tur: &str) -> String {
+        format!(
+            r#"{{"type":"user","timestamp":"2026-11-10T09:00:02.000Z","cwd":"/r","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":{content}}}]}},"toolUseResult":{tur}}}"#
+        )
+    }
+
+    const TS: &str = "2026-11-10T09:00:01.000Z";
+
+    #[test]
+    fn usage_counted_once_per_message_id() {
+        let a = assistant("m1", TS, "/r", r#"{"type":"text","text":"hi"}"#);
+        let b = assistant("m1", TS, "/r", &tool_use("t1", "Read", "{}"));
+        let s = run(&[&a, &b], &all());
+        assert_eq!(s.turns, 1);
+        assert_eq!(
+            s.tokens,
+            Tokens {
+                input: 1,
+                cache_write: 10,
+                cache_read: 100,
+                output: 2
+            }
+        );
+        assert_eq!(s.tools["Read"].calls, 1);
+        assert_eq!(s.days["2026-11-10"].turns, 1);
+    }
+
+    #[test]
+    fn result_content_as_string_and_as_blocks() {
+        let a = assistant(
+            "m1",
+            TS,
+            "/r",
+            &format!(
+                "{},{}",
+                tool_use("t1", "Grep", "{}"),
+                tool_use("t2", "Glob", "{}")
+            ),
+        );
+        let r1 = result(
+            "t1",
+            r#""abcd""#,
+            r#"{"filenames":["src/a.rs","README.md"]}"#,
+        );
+        let r2 = result(
+            "t2",
+            r#"[{"type":"text","text":"abc"},{"type":"image","source":{}},{"type":"text","text":"de"}]"#,
+            "null",
+        );
+        let s = run(&[&a, &r1, &r2], &all());
+        assert_eq!(s.tools["Grep"].bytes, 4);
+        assert_eq!(s.tools["Glob"].bytes, 5);
+        assert_eq!(s.categories[&Category::Search].bytes, 9);
+        assert_eq!(s.search_files[&FileKind::Code], 1);
+        assert_eq!(s.search_files[&FileKind::Docs], 1);
+    }
+
+    #[test]
+    fn tool_use_result_as_plain_string() {
+        let a = assistant(
+            "m1",
+            TS,
+            "/r",
+            &tool_use("t1", "Bash", r#"{"command":"ls"}"#),
+        );
+        let r = result("t1", r#""Error: boom""#, r#""Error: boom""#);
+        let s = run(&[&a, &r], &all());
+        assert_eq!(s.categories[&Category::Search].bytes, 11);
+        assert_eq!(s.prompts, 0);
+    }
+
+    #[test]
+    fn persisted_output_size_is_summed() {
+        let a = assistant(
+            "m1",
+            TS,
+            "/r",
+            &tool_use("t1", "Bash", r#"{"command":"make"}"#),
+        );
+        let r = result("t1", r#""x""#, r#"{"persistedOutputSize":5000}"#);
+        let s = run(&[&a, &r], &all());
+        assert_eq!(s.categories[&Category::Other].persisted, 5000);
+    }
+
+    #[test]
+    fn malformed_line_is_skipped_and_counted() {
+        let a = assistant("m1", TS, "/r", "");
+        let s = run(&["{not json", &a, ""], &all());
+        assert_eq!(s.skipped, 1);
+        assert_eq!(s.turns, 1);
+    }
+
+    #[test]
+    fn prompts_and_compactions() {
+        let p = r#"{"type":"user","timestamp":"2026-11-10T09:00:00.000Z","cwd":"/r","origin":{"kind":"human"},"message":{"content":"do it"}}"#;
+        let meta = r#"{"type":"user","timestamp":"2026-11-10T09:00:00.000Z","cwd":"/r","origin":{"kind":"human"},"isMeta":true,"message":{"content":"x"}}"#;
+        let summary = r#"{"type":"user","timestamp":"2026-11-10T09:00:00.000Z","cwd":"/r","origin":{"kind":"human"},"isCompactSummary":true,"message":{"content":"x"}}"#;
+        let c = r#"{"type":"system","subtype":"compact_boundary","timestamp":"2026-11-10T09:00:00.000Z","cwd":"/r"}"#;
+        let s = run(&[p, meta, summary, c], &all());
+        assert_eq!(s.prompts, 1);
+        assert_eq!(s.compactions, 1);
+    }
+
+    #[test]
+    fn since_filter() {
+        let a = assistant(
+            "m1",
+            "2026-11-01T00:00:00.000Z",
+            "/r",
+            &tool_use("t1", "Read", r#"{"file_path":"/r/a.rs"}"#),
+        );
+        let b = assistant("m2", "2026-11-10T00:00:00.000Z", "/r", "");
+        let r = result("t1", r#""abc""#, "{}");
+        let f = Filter {
+            since: Some("2026-11-05T00:00:00.000Z".into()),
+            ..all()
+        };
+        let s = run(&[&a, &b, &r], &f);
+        assert_eq!(s.turns, 1);
+        assert!(!s.tools.contains_key("Read") || s.tools["Read"].calls == 0);
+        // The call is outside the window but its result is inside.
+        assert_eq!(s.tools["Read"].bytes, 3);
+        assert_eq!(s.first.as_deref(), Some("2026-11-10T00:00:00.000Z"));
+    }
+
+    #[test]
+    fn cwd_filter_respects_segment_boundary() {
+        let lines = [
+            // JSON-escaped backslashes, as in the logs.
+            assistant("m1", TS, r"D:\\Repo\\A", ""),
+            assistant("m2", TS, "d:/repo/a/sub", ""),
+            assistant("m3", TS, r"D:\\Repo\\AB", ""),
+        ];
+        let f = Filter {
+            cwd_prefixes: vec!["d:\\repo\\a\\".into()],
+            ..all()
+        };
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        assert_eq!(run(&refs, &f).turns, 2);
+    }
+
+    #[test]
+    fn bash_classification() {
+        let c = |cmd: &str| category("Bash", &serde_json::json!({ "command": cmd }));
+        assert_eq!(c("cd web && node_modules/.bin/vitest run"), Category::Test);
+        assert_eq!(c("cargo test --lib"), Category::Test);
+        assert_eq!(c("rg -n foo src"), Category::Search);
+        assert_eq!(c("Get-Content a.txt | Select -First 5"), Category::Read);
+        assert_eq!(c("git status"), Category::Other);
+        assert_eq!(category("mcp__x__y", &Value::Null), Category::Mcp);
+    }
+
+    #[test]
+    fn repeat_reads() {
+        let read = |id: &str, off: u32| {
+            tool_use(
+                id,
+                "Read",
+                &format!(r#"{{"file_path":"/r/A.rs","offset":{off},"limit":50}}"#),
+            )
+        };
+        let edit = tool_use("e1", "Edit", r#"{"file_path":"/r/a.rs"}"#);
+        let lines = [
+            assistant("m1", TS, "/r", &read("t1", 1)),
+            assistant("m2", TS, "/r", &read("t2", 1)), // same file, same range
+            assistant("m3", TS, "/r", &read("t3", 60)), // same file only
+            assistant("m4", TS, "/r", &edit),
+            assistant("m5", TS, "/r", &read("t4", 1)), // reset by the edit
+            result("t1", r#""1234""#, "{}"),
+            result("t2", r#""12""#, "{}"),
+            result("t3", r#""123""#, "{}"),
+            result("t4", r#""1""#, "{}"),
+        ];
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let s = run(&refs, &all());
+        assert_eq!(s.reads.same_file, Count { calls: 2, bytes: 5 });
+        assert_eq!(s.reads.same_range, Count { calls: 1, bytes: 2 });
+        assert_eq!(
+            s.reads.files["/r/a.rs"],
+            Count {
+                calls: 4,
+                bytes: 10
+            }
+        );
+        assert_eq!(s.reads.bytes_by_kind[&FileKind::Code], 10);
+    }
+}

@@ -1,0 +1,41 @@
+use std::process::Command;
+
+#[test]
+fn baseline_reports_fixture_figures() {
+    let out = std::env::temp_dir().join(format!("beacon-baseline-{}.md", std::process::id()));
+    let logs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logs");
+    let run = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["baseline", "--logs", logs, "--days", "36500", "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report = std::fs::read_to_string(&out).unwrap();
+    std::fs::remove_file(&out).unwrap();
+    for expected in [
+        "- Files parsed: 2",
+        "- Runs counted: 2 (main 1, subagent 1)",
+        "- Lines skipped: 1",
+        "| Turns | 4 |",
+        "| Input tokens, total | 19,918 |",
+        "| Output tokens | 180 |",
+        "| Typed prompts | 1 |",
+        "| Compactions | 1 |",
+        "| Read | 2 | 20 | 5 | 36.4% | 0 |",
+        "| Test | 1 | 15 | 3 | 27.3% | 4,096 |",
+        "| Same range | 1 | 10 | 50.0% |",
+        "| `/work/demo/src/app.ts` | 2 | 20 |",
+        "| Docs | 1 | 50.0% |",
+        "| builder | 1 | 1 | 702 |",
+    ] {
+        assert!(
+            report.contains(expected),
+            "missing {expected:?} in\n{report}"
+        );
+    }
+}

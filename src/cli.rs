@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "beacon")]
@@ -59,8 +60,17 @@ pub enum Command {
     Bench,
     /// Reports token use from existing Claude Code session logs
     Baseline {
+        /// A Claude Code logs folder, such as ~/.claude/projects/<project>
+        #[arg(long, required = true)]
+        logs: Vec<PathBuf>,
+        /// Count only records whose cwd is inside this path
+        #[arg(long)]
+        repo: Vec<String>,
         #[arg(long, default_value_t = 14)]
         days: u32,
+        /// Defaults to ~/.beacon/reports/baseline-<date>.md
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Checks grammars, hooks and MCP registration
     Doctor,
