@@ -184,6 +184,24 @@ fn fixed_task_passes_with_transcript_figures() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A locked worktree makes `git worktree remove --force` fail on every OS,
+// so the folder (with an untracked extra folder in it) is left for the fallback.
+#[test]
+fn worktree_git_cannot_remove_is_deleted() {
+    let setup = "setup = [\"mkdir extra\", \"git worktree lock .\"]";
+    let dir = suite("locked", "Please make the fix.", setup);
+    let out = bench(&dir, &[]);
+    assert_ok(&out);
+    let res = results(&dir);
+    let result: Value =
+        serde_json::from_str(&std::fs::read_to_string(res.join("t1-off-1.result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["passed"], true, "{result}");
+    assert_eq!(result["errors"], serde_json::json!([]), "{result}");
+    assert!(!dir.join("work/t1-off-1").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn unfixed_task_does_not_pass_on_either_arm() {
     let dir = suite("fail", "Look around.", "on_args = [\"--on-flag\"]");

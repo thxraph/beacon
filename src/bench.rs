@@ -278,10 +278,32 @@ fn run_one(s: &Suite, id: &str, task: &Task, arm: &'static str, n: u32, keep: bo
         return o;
     }
     in_worktree(s, task, &work, &mut o);
-    if !keep && let Err(e) = git(&s.repo, &["worktree", "remove", "--force", &work_str]) {
+    if !keep && let Err(e) = remove_worktree(&s.repo, &work) {
         o.errors.push(format!("worktree remove: {e}"));
     }
     o
+}
+
+/// `git worktree remove --force`, then, if the folder is still there (deep
+/// `node_modules` paths can defeat git on Windows), deletes it and prunes.
+fn remove_worktree(repo: &Path, work: &Path) -> anyhow::Result<()> {
+    let removed = git(
+        repo,
+        &["worktree", "remove", "--force", &work.to_string_lossy()],
+    );
+    if work.exists() {
+        let deleted = std::fs::remove_dir_all(work);
+        let _ = git(repo, &["worktree", "prune"]);
+        if work.exists() {
+            anyhow::bail!(
+                "{} is still there; git: {}; remove_dir_all: {}",
+                work.display(),
+                removed.err().map_or("ok".into(), |e| e.to_string()),
+                deleted.err().map_or("ok".into(), |e| e.to_string())
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Steps 2 to 7: setup, agent, figures, patch, check.
