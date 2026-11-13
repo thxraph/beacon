@@ -1,0 +1,25 @@
+# Beacon documentation
+
+| Doc | Purpose |
+| --- | ------- |
+| [handoff.md](handoff.md) | Running session log: current state, next steps, open questions. Read it first. |
+| [build-plan.md](build-plan.md) | The milestones M0 to M5 split into waves, with what each wave builds, how it is checked and where it stands |
+| [architecture.md](architecture.md) | How Beacon is built: the modules that exist today, the data they read and write, and what the spec adds next |
+| [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions |
+| [benchmark.md](benchmark.md) | The baseline report and the benchmark: suite layout, the monorepo suite, how a task is written and validated, what a run costs |
+| [decisions/](decisions/) | Decision records, one file per decision (below) |
+
+The behaviour Beacon is meant to have is specified outside this repo, in the doc "Beacon spec v1". The docs here cover what has been built and decided since.
+
+## Decisions
+
+A new decision starts from [0000-template.md](decisions/0000-template.md) and takes the next free number.
+
+| # | Decision |
+| --- | --- |
+| [0001](decisions/0001-stack-from-the-spec.md) | The stack and scope settled by the spec: one Rust binary, SQLite with trigram search, tree-sitter, Claude Code as the target, state in `~/.beacon/` |
+| [0002](decisions/0002-windows-and-linux.md) | Beacon runs on Windows and Linux: OS-specific code in named files only, every change checked on both |
+| [0003](decisions/0003-other-repos-are-read-only.md) | Beacon never writes into another repo; the benchmark works on a private copy |
+| [0004](decisions/0004-baseline-changes-the-plan.md) | What the first baseline showed and the four plan changes that follow from it |
+
+<!-- Add a row here for each new document, and link it from CLAUDE.md -->

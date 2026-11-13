@@ -1,0 +1,51 @@
+# Architecture
+
+Beacon is one Rust package that builds one binary, `beacon`. This page describes what exists in the repo today and, at the end, what the spec adds next. The intended behaviour of the finished tool is in the spec doc (see [README.md](README.md)).
+
+## What exists today
+
+| Module | Does |
+| --- | --- |
+| `src/cli.rs` | The clap command definitions. Every tool an agent will get also has a command here. |
+| `src/main.rs` | Dispatch. Commands not built yet print `not implemented yet` and exit with status 2. |
+| `src/filekind.rs` | Classifies a path as code, test, docs, config, migration, generated or other, from the path alone. |
+| `src/transcript.rs` | Summarises one Claude Code session transcript (JSONL) into token, tool and read figures. |
+| `src/baseline.rs` | Finds transcripts in logs folders, aggregates them and writes the baseline report. |
+| `src/bench.rs` | Runs suite tasks through headless Claude Code and records what each run cost. Holds the shell helper, one of the few OS-specific spots. |
+| `src/report.rs` | Markdown table, number formatting and percentile helpers shared by the two reports. |
+| `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
+
+Built commands: `beacon baseline` and `beacon bench`. Both are described in [benchmark.md](benchmark.md).
+
+## Reading Claude Code transcripts
+
+`transcript::summarize(path, filter)` streams one JSONL file line by line (the largest real file is 380 MB) and returns a `RunStats`. The format is internal to Claude Code and can change, so unknown record types and fields are ignored, and a line that fails to parse is skipped and counted.
+
+Rules that matter:
+
+- **One API response is several lines.** Each content block is its own `assistant` line with the same `message.id` and the same usage. Usage is counted once per `message.id`.
+- **A run is one file.** A main session is `<project>/<sessionId>.jsonl`; a subagent run is `<project>/<sessionId>/subagents/agent-<id>.jsonl`, with its agent type in the sibling `.meta.json`. Subagent usage is only in the subagent files.
+- **Tool output size** is the byte length of the `tool_result` content (a string, or the text blocks of a list). Image blocks are counted separately and add no bytes.
+- **Filters** apply per record: a cutoff timestamp, and a list of folders the record's `cwd` must be inside (matched on a path-segment boundary, case-insensitively).
+- **Categories:** `Read`; `Grep` and `Glob` as search; `Agent` and `Task` as subagent; `mcp__*`; everything else other. A `Bash` or `PowerShell` call is classified by its leading command: the first pipeline stage of the first segment that is not `cd`-like. `sed -n`, `cat`, `head`, `tail` are reads; `grep`, `rg`, `find`, `ls`, `git grep` are searches; test runners anywhere in the command make it a test run.
+- **Repeat reads:** a Read of a file already read in the same run, with no Edit or Write to it in between.
+
+## State on disk
+
+Beacon's own state lives in `~/.beacon/` (the folder in `BEACON_HOME` once wave 1.1 lands).
+
+| Path | Holds |
+| --- | --- |
+| `~/.beacon/reports/` | Baseline reports, one per day run |
+| `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
+
+## What comes next (from the spec)
+
+One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
+
+- **Blob store.** SQLite under `~/.beacon/`. Symbols, search rows and doc sections are stored once per git blob hash, so identical content is indexed once however many worktrees, branches or repos hold it.
+- **Worktree view.** A map from path to blob hash per worktree: git's index for tracked files, plus an overlay of modified and untracked files.
+- **Refresh.** Before answering, the daemon checks the calling worktree for changes and indexes only blobs it has not seen.
+- **Tools.** `locate`, `pack`, `read`, `schema`, `impact`, `note`, each answering with pointers under a token budget.
+
+The order these are built in is in [build-plan.md](build-plan.md).

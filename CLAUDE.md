@@ -72,6 +72,42 @@ A change is done when the format check, the lint and the tests pass on Windows a
 - Beacon's own state lives in `~/.beacon/`. It never writes into a repo it indexes; `beacon bench` makes worktrees only from the suite's own copy of a repo.
 - No real session-log content and no code from indexed repos goes into this repo; test fixtures are synthetic.
 - Add a dependency in the change that first uses it.
+- Every other repo on this machine (monorepo and the rest) is read-only: never create, install, check out or run anything inside one (docs/decisions/0003).
+
+## Documentation
+
+- Project documentation goes in `docs/`, written in Markdown.
+- When a change affects behaviour, setup or architecture, update the matching doc in `docs/` in the same commit, not at the end of a session.
+- Record significant design decisions in `docs/decisions/`, one file per decision named `NNNN-short-title.md`, starting from `0000-template.md`.
+- Keep this file short. It holds rules and pointers only. Explanations and reference material go in a doc under `docs/` (a new file if none fits); add that doc to [docs/README.md](docs/README.md) and add a row to the map below that says when to read it.
+
+Read the doc that matches the task before changing code:
+
+| Doc | Read it when |
+| --- | --- |
+| [docs/handoff.md](docs/handoff.md) | Starting any session (current state, next steps, open questions) |
+| [docs/build-plan.md](docs/build-plan.md) | Choosing what to build next, or finishing a wave (update its status) |
+| [docs/architecture.md](docs/architecture.md) | Changing a module, the transcript rules, or what is stored where |
+| [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, or running the checks on Linux |
+| [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline |
+
+## Session handoff
+
+`docs/handoff.md` is the running log that lets any session pick up where the last one stopped.
+
+- **At the start of a session:** read `docs/handoff.md` before doing anything else.
+- **During a session:** update it as work happens, not only at the end, so an interrupted session still leaves an accurate record.
+- **At the end of a session:** make sure it reflects the final state, including anything half-finished.
+
+Keep these sections current:
+
+1. **Current state:** what works, what's broken, and what's in progress right now.
+2. **Next steps:** the concrete tasks to do next, in order.
+3. **Open questions:** decisions waiting on the user, blockers, and unknowns.
+4. **Session log:** newest entry first, one entry per session, dated `YYYY-MM-DD`. Each entry lists what was done, what was decided and why, and which files changed.
+
+Rewrite the first three sections so they always describe the present. Only add to the session log; don't rewrite past entries.
 
 ## Layout
 
