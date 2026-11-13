@@ -13,9 +13,12 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/baseline.rs` | Finds transcripts in logs folders, aggregates them and writes the baseline report. |
 | `src/bench.rs` | Runs suite tasks through headless Claude Code and records what each run cost. Holds the shell helper, one of the few OS-specific spots. |
 | `src/report.rs` | Markdown table, number formatting and percentile helpers shared by the two reports. |
+| `src/home.rs` | Beacon's state folder: `BEACON_HOME` if set, else `~/.beacon`. |
+| `src/git.rs` | Finds the worktree for a folder and reads its index entries, working-tree changes and blobs through gix. Never writes to the repo. |
+| `src/store/` | The SQLite index database: schema, open, sync of one worktree's view, and the effective path-to-blob view. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench`. Both are described in [benchmark.md](benchmark.md).
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), `beacon index` (syncs the current worktree's view; indexing proper comes with wave 1.2) and `beacon status` (prints what the store knows about the current worktree, without syncing).
 
 ## Reading Claude Code transcripts
 
@@ -32,19 +35,32 @@ Rules that matter:
 
 ## State on disk
 
-Beacon's own state lives in `~/.beacon/` (the folder in `BEACON_HOME` once wave 1.1 lands).
+Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME`. Tests set `BEACON_HOME` per spawned process.
 
 | Path | Holds |
 | --- | --- |
+| `~/.beacon/index.db` | The index store (below). Rebuildable from git |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
+
+## The index store
+
+Everything derived from file content is stored once per git blob hash, so identical content in many worktrees, branches or repos is indexed once. The design and its trade-offs are in [decision 0005](decisions/0005-index-store.md).
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `repo` | Common git dir | One row per repository |
+| `worktree` | Root folder | Its repo, and the size and time of its git index file at the last sync |
+| `blob` | Content hash | Kind (from `filekind`), and state: 0 = not yet indexed |
+| `view` | Worktree, path, source | The hash at that path. Source 0 = git index entry, 1 = overlay (modified, untracked, or deleted with a NULL hash) |
+
+`store::sync` brings one worktree up to date in a single transaction: it re-reads the git index only if that file changed, replaces the overlay from a fresh status, and adds unseen hashes to `blob`. `store::effective` returns the view with the overlay applied.
 
 ## What comes next (from the spec)
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Blob store.** SQLite under `~/.beacon/`. Symbols, search rows and doc sections are stored once per git blob hash, so identical content is indexed once however many worktrees, branches or repos hold it.
-- **Worktree view.** A map from path to blob hash per worktree: git's index for tracked files, plus an overlay of modified and untracked files.
+- **Indexer.** Symbols, import edges, search rows and doc sections for every blob the store has not indexed yet.
 - **Refresh.** Before answering, the daemon checks the calling worktree for changes and indexes only blobs it has not seen.
 - **Tools.** `locate`, `pack`, `read`, `schema`, `impact`, `note`, each answering with pointers under a token budget.
 

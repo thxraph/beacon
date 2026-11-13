@@ -90,7 +90,7 @@ Read the doc that matches the task before changing code:
 | [docs/architecture.md](docs/architecture.md) | Changing a module, the transcript rules, or what is stored where |
 | [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, or running the checks on Linux |
 | [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store |
 
 ## Session handoff
 

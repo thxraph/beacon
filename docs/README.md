@@ -21,5 +21,6 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0002](decisions/0002-windows-and-linux.md) | Beacon runs on Windows and Linux: OS-specific code in named files only, every change checked on both |
 | [0003](decisions/0003-other-repos-are-read-only.md) | Beacon never writes into another repo; the benchmark works on a private copy |
 | [0004](decisions/0004-baseline-changes-the-plan.md) | What the first baseline showed and the four plan changes that follow from it |
+| [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
