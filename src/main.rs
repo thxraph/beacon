@@ -6,8 +6,8 @@ use time::{Duration, OffsetDateTime};
 fn main() {
     let name = match Cli::parse().command {
         Command::Init => "init",
-        Command::Index => "index",
-        Command::Status => "status",
+        Command::Index => return exit_on_error("index", index()),
+        Command::Status => return exit_on_error("status", status()),
         Command::Locate { .. } => "locate",
         Command::Pack { .. } => "pack",
         Command::Read { .. } => "read",
@@ -61,6 +61,54 @@ fn main() {
     std::process::exit(2);
 }
 
+fn exit_on_error(name: &str, result: anyhow::Result<()>) {
+    if let Err(e) = result {
+        eprintln!("beacon {name}: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn index() -> anyhow::Result<()> {
+    let start = std::time::Instant::now();
+    let checkout = beacon::git::discover(&std::env::current_dir()?)?;
+    let mut store = beacon::store::Store::open_default()?;
+    let s = beacon::store::sync(&mut store, &checkout)?;
+    println!(
+        "synced {}: index {}, {} tracked, {} tracked changed, {} overlay, {} new blobs, {} ms",
+        checkout.root,
+        if s.index_reread {
+            "reread"
+        } else {
+            "unchanged"
+        },
+        s.tracked,
+        s.tracked_changed,
+        s.overlay,
+        s.new_blobs,
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+fn status() -> anyhow::Result<()> {
+    let checkout = beacon::git::discover(&std::env::current_dir()?)?;
+    let store = beacon::store::Store::open_default()?;
+    println!("repo: {}", checkout.common_dir);
+    println!("worktree: {}", checkout.root);
+    let Some(id) = store.worktree_id(&checkout.root)? else {
+        println!("never synced; run `beacon index`");
+        return Ok(());
+    };
+    let info = beacon::store::worktree_info(&store, id)?;
+    println!("tracked files: {}", info.tracked);
+    println!("overlay entries: {}", info.overlay);
+    println!(
+        "blobs: {} known, {} not yet indexed",
+        info.blobs, info.unindexed
+    );
+    Ok(())
+}
+
 fn baseline(
     logs: Vec<PathBuf>,
     repos: Vec<String>,
@@ -70,9 +118,8 @@ fn baseline(
     let now = OffsetDateTime::now_utc();
     let out = match out {
         Some(p) => p,
-        None => dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("cannot find the home folder"))?
-            .join(".beacon/reports")
+        None => beacon::home::dir()?
+            .join("reports")
             .join(format!("baseline-{}.md", &iso(now)[..10])),
     };
     let (path, summary) = beacon::baseline::run(&beacon::baseline::Options {

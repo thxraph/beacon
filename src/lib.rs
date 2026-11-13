@@ -2,5 +2,8 @@ pub mod baseline;
 pub mod bench;
 pub mod cli;
 pub mod filekind;
+pub mod git;
+pub mod home;
 pub mod report;
+pub mod store;
 pub mod transcript;

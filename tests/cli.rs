@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::{Command, Output};
 
 fn beacon(args: &[&str]) -> Output {
@@ -24,11 +25,92 @@ fn help_lists_every_command() {
     }
 }
 
+fn beacon_in(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
 #[test]
-fn status_is_a_stub() {
-    let out = beacon(&["status"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("not implemented yet"));
+fn index_then_status_in_a_repo() {
+    let dir = std::env::temp_dir().join(format!("beacon-cli-{}-index", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (repo, home) = (dir.join("repo"), dir.join("home"));
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    std::fs::write(
+        repo.join("a.txt"),
+        "one
+",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("b.txt"),
+        "one
+",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    std::fs::write(
+        repo.join("new.txt"),
+        "two
+",
+    )
+    .unwrap();
+
+    let out = beacon_in(&repo, &home, &["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("never synced"));
+
+    let out = beacon_in(&repo, &home, &["index"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        line.contains("index reread, 2 tracked, 2 tracked changed, 1 overlay, 2 new blobs"),
+        "{line}"
+    );
+    assert!(home.join("index.db").exists());
+
+    let out = beacon_in(&repo, &home, &["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    for want in [
+        "tracked files: 2",
+        "overlay entries: 1",
+        "blobs: 2 known, 2 not yet indexed",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+}
+
+#[test]
+fn status_outside_a_repo_fails() {
+    let dir = std::env::temp_dir().join(format!("beacon-cli-{}-norepo", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = beacon_in(&dir, &dir.join("home"), &["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("not inside a git worktree"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

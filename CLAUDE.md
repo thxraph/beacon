@@ -82,5 +82,10 @@ A change is done when the format check, the lint and the tests pass on Windows a
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
 - `src/report.rs`: Markdown table, number formatting and percentile helpers shared by the reports.
 - `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
+- `src/home.rs`: Beacon's state folder: `BEACON_HOME` or `~/.beacon`.
+- `src/git.rs`: finds a worktree and reads its index entries, working-tree changes and blobs through `gix`, read-only.
+- `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view).
+- `src/store/sync.rs`: brings one worktree's view and the blob table up to date with git in one transaction.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.
+- `tests/store.rs`: sync tests against throwaway git repos.
