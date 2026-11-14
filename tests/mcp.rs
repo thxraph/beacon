@@ -1,67 +1,26 @@
 //! `beacon serve --mcp` driven over stdin and stdout, and `beacon ledger`. Each test uses its
 //! own Beacon home and repo, and stops its daemon in a guard.
 
-use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
+mod common;
+
+use common::{Guard, exe, git};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
-use std::time::{Duration, Instant};
-
-fn exe() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_beacon"))
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
+use std::time::Instant;
 
 const CART: &str = "/** A shopping cart. */\nexport class Cart {\n  items: number[] = [];\n\n  /** Sum of the items. */\n  total(): number {\n    return this.items.reduce((a, b) => a + b, 0);\n  }\n}\n";
 
 /// A fresh folder holding `repo/` with a synthetic TypeScript file committed; returns the
 /// folder, the repo and the Beacon home.
 fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-mcp-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
+    let (dir, repo) = common::repo("mcp", name);
     std::fs::create_dir_all(repo.join("src")).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
     std::fs::write(repo.join("src/cart.ts"), CART).unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     (dir.clone(), repo, dir.join("home"))
-}
-
-/// Stops the home's daemon when dropped and waits for its process to exit.
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!is_alive(pid), "daemon {pid} did not exit");
-    }
 }
 
 struct Mcp {

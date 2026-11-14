@@ -1,37 +1,23 @@
 //! Session dedup of `read` through the daemon, the session-start hook and the MCP process.
 //! Each test uses its own Beacon home and repo, and stops its daemon in a guard.
 
+mod common;
+
 use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
 use beacon::git::discover;
 use beacon::note::{self, Kind};
 use beacon::state::State;
+use common::{Guard, exe, git};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
 
 const ALPHA: &str =
     "export function alpha() {\n  const a = 1;\n  const b = 2;\n  return a + b;\n}\n";
 const GUIDE: &str =
     "# Guide\n\nWelcome.\n\n## Install\n\nRun the installer.\n\n## Usage\n\nCall it.\n";
 const MARKER: &str = "already served to this session, unchanged; pass again=true to get it anyway";
-
-fn exe() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_beacon"))
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 /// `beta`: a 40-line function, long enough for a small budget to cut.
 fn beta() -> String {
@@ -46,42 +32,15 @@ fn beta() -> String {
 /// A fresh folder holding `repo/` with the test files committed; returns the repo and the
 /// Beacon home.
 fn setup(name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-served-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
+    let (dir, repo) = common::repo("served", name);
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::create_dir_all(repo.join("docs")).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
     std::fs::write(repo.join("src/a.ts"), ALPHA).unwrap();
     std::fs::write(repo.join("src/b.ts"), beta()).unwrap();
     std::fs::write(repo.join("docs/guide.md"), GUIDE).unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     (repo, dir.join("home"))
-}
-
-/// Stops the home's daemon when dropped and waits for its process to exit.
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!is_alive(pid), "daemon {pid} did not exit");
-    }
 }
 
 fn beacon(repo: &Path, home: &Path, args: &[&str]) -> Output {

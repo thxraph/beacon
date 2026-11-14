@@ -65,9 +65,8 @@ pub fn profile_step(home: &Path, checkout: &Checkout, date: &str) -> Result<Stri
     let name = profile::repo_name(&checkout.common_dir);
     let text = propose(checkout, &name, date)?;
     let file = proposed_file(home, &name);
-    std::fs::create_dir_all(home.join("profiles"))
-        .with_context(|| home.join("profiles").display().to_string())?;
-    std::fs::write(&file, &text).with_context(|| file.display().to_string())?;
+    profile::from_text(&file, &text)?;
+    crate::registry::write_atomic(&file, &text)?;
     Ok(format!(
         "profile: proposed and wrote {}; review it\n{}",
         file.display(),
@@ -75,8 +74,10 @@ pub fn profile_step(home: &Path, checkout: &Checkout, date: &str) -> Result<Stri
     ))
 }
 
-/// `<home>/profiles/<name>.toml`, or `<name>-2.toml`, `-3`, ... when that file exists.
+/// `<home>/profiles/<name>.toml`, or `<name>-2.toml`, `-3`, ... when that file exists, with
+/// `<name>` made a file name (`file_name`), so the file is always directly in `profiles/`.
 pub fn proposed_file(home: &Path, name: &str) -> PathBuf {
+    let name = file_name(name);
     let dir = home.join("profiles");
     let mut file = dir.join(format!("{name}.toml"));
     let mut n = 2;
@@ -85,6 +86,40 @@ pub fn proposed_file(home: &Path, name: &str) -> PathBuf {
         n += 1;
     }
     file
+}
+
+/// A repo name as a file name on every system: characters other than letters, digits, `-`, `_`
+/// and `.` become `_`; trailing dots go; an empty or all-dot name is `repo`; a Windows device
+/// name (`CON`, `NUL`, `COM1`, ...) before the first dot gets a leading `_`.
+fn file_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = safe.trim_end_matches('.');
+    if safe.is_empty() {
+        return "repo".to_string();
+    }
+    let device = safe
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && device.ends_with(|c: char| c.is_ascii_digit()));
+    if reserved {
+        format!("_{safe}")
+    } else {
+        safe.to_string()
+    }
 }
 
 /// The tracked files of the worktree and the folders that hold them.
@@ -421,7 +456,10 @@ struct Planned {
     result: Result<(Doc, Vec<String>)>,
 }
 
-fn plan(path: &Path, edit: impl FnOnce(&mut Doc) -> Result<Vec<String>>) -> Planned {
+/// Beacon's change to one settings file.
+type Edit<'a> = &'a dyn Fn(&mut Doc) -> Result<Vec<String>>;
+
+fn plan(path: &Path, edit: Edit) -> Planned {
     let result = Doc::load(path).and_then(|mut doc| {
         let lines = edit(&mut doc)?;
         Ok((doc, lines))
@@ -436,21 +474,21 @@ fn plan(path: &Path, edit: impl FnOnce(&mut Doc) -> Result<Vec<String>>) -> Plan
 /// asking unless `yes`.
 fn install(paths: &Paths, exe: &str, yes: bool) -> Result<()> {
     println!("routing rule: nothing to install; it travels in the MCP server's instructions");
-    let planned = [
-        plan(&paths.mcp, |d| settings::install_mcp(d, exe)),
-        plan(&paths.settings, |d| settings::install_hooks(d, exe)),
+    let edits: [(&Path, Edit); 2] = [
+        (&paths.mcp, &|d| settings::install_mcp(d, exe)),
+        (&paths.settings, &|d| settings::install_hooks(d, exe)),
     ];
-    apply(paths, planned, yes, "Install into", "beacon init --yes")
+    apply(paths, edits, yes, "Install into", "beacon init --yes")
 }
 
 fn uninstall(paths: &Paths, yes: bool) -> Result<()> {
-    let planned = [
-        plan(&paths.mcp, settings::uninstall_mcp),
-        plan(&paths.settings, settings::uninstall_hooks),
+    let edits: [(&Path, Edit); 2] = [
+        (&paths.mcp, &settings::uninstall_mcp),
+        (&paths.settings, &settings::uninstall_hooks),
     ];
     apply(
         paths,
-        planned,
+        edits,
         yes,
         "Remove Beacon's entries from",
         "beacon init --uninstall --yes",
@@ -460,14 +498,16 @@ fn uninstall(paths: &Paths, yes: bool) -> Result<()> {
 }
 
 /// Prints the planned changes, asks `<question> <dir>? [y/N]` unless `yes`, and writes the
-/// files that change. A file that could not be read or parsed is reported and left alone.
+/// files that change. A file that could not be read or parsed is reported and left alone. A
+/// file that changed while the question waited is planned again from its new contents.
 fn apply(
     paths: &Paths,
-    planned: [Planned; 2],
+    edits: [(&Path, Edit); 2],
     yes: bool,
     question: &str,
     again: &str,
 ) -> Result<()> {
+    let mut planned = edits.map(|(path, edit)| plan(path, edit));
     let mut errors = 0;
     let mut changes = 0;
     for p in &planned {
@@ -501,6 +541,25 @@ fn apply(
         if !asked || !matches!(answer.trim(), "y" | "Y" | "yes") {
             println!("\nnothing changed. To do it without the question, run: {again}");
             return finish(errors);
+        }
+        // Claude Code may have rewritten a file meanwhile: plan again from what is there now.
+        for (p, (path, edit)) in planned.iter_mut().zip(edits) {
+            let Ok((doc, lines)) = &p.result else {
+                continue;
+            };
+            if lines.is_empty() || std::fs::read(path).ok() == doc.original {
+                continue;
+            }
+            *p = plan(path, edit);
+            println!("{} changed while waiting; planned again:", path.display());
+            match &p.result {
+                Err(e) => {
+                    errors += 1;
+                    println!("PROBLEM  {}: {e:#}", path.display());
+                }
+                Ok((_, lines)) if lines.is_empty() => println!("  already up to date"),
+                Ok((_, lines)) => lines.iter().for_each(|l| println!("  {l}")),
+            }
         }
     }
     for p in planned {

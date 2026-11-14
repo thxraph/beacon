@@ -43,7 +43,7 @@ It prints what it does, step by step:
 
 If `CLAUDE_CONFIG_DIR` is set, both files are inside that folder instead.
 
-Before changing an existing file, `init` copies it to `<file>.beacon-backup` (once). Everything else in the files stays as it was. Running `init` again changes nothing unless Beacon's entries are missing or point at another binary. Quit Claude Code first: it rewrites `~/.claude.json` while it runs.
+Before changing an existing file, `init` copies it to `<file>.beacon-backup` (once; a later run never overwrites that backup), keeping the file's permissions. Everything else in the files stays as it was. Each file is written to a temp file beside it and renamed over it, so a kill never leaves half a file; a file that is a symlink is written through to the file it points at, and the link stays. After you answer, `init` reads both files again; one that changed while the question waited is planned again from its new contents (it prints the new plan), and one that changes between that read and the write is not written (run `init` again). Running `init` again changes nothing unless Beacon's entries are missing or point at another binary. If `mcpServers.beacon` already holds another server (one that does not run `beacon serve --mcp`), `init` leaves it alone, prints a `PROBLEM` line saying Beacon's MCP server was not installed and why, still installs the hooks, and exits 1; rename or remove that entry and run `init` again. Quitting Claude Code first is still safest: it rewrites `~/.claude.json` while it runs.
 
 ## 4. Check with `beacon doctor`
 

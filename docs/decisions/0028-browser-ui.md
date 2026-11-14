@@ -32,3 +32,8 @@ The user chose a real UI in the browser, served by the same binary, to add, remo
 - Anyone who can read the address `beacon ui` printed (the terminal, the browser's history before the address is cleaned) can use the API until the daemon stops. That is the same user, on the same machine.
 - Another local user can connect to the port but has no token. The token is not a password; it stops other web pages, not someone who can read this user's memory.
 - Each daemon restart (a rebuilt binary, `beacon daemon --stop`) needs `beacon ui` again.
+- `tiny_http` sets no limit on the size of the request line or headers, no read timeout, and starts one thread per connection. Another process on the same machine could open many slow connections and exhaust the daemon's threads or memory; nothing off the machine can reach the listener. Accepted as a known limit (audit finding C8).
+
+## Changes
+
+- 2026-11-14 (audit finding C10): the retry from the short page keeps the address's `#...`, so a reload shows the same tab and repo; a malformed `#repo/...` shows the default tab instead of throwing.

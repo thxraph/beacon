@@ -30,13 +30,13 @@ Paths in the list are compared like a profile's `[repo] path`: `/` or `\`, a tra
 
 ## `beacon repo`
 
-`<repo>` is a repo's name (its profile's `[repo] name`, else the repository's folder name) or a path inside it. Every subcommand works outside a git worktree.
+`<repo>` is a repo's name (its profile's `[repo] name`, else the repository's folder name), its common dir, or a path inside it. A name or common dir of a known repo always means that repo; the argument is taken as a path (relative to the current folder) only when no known repo has that name, so `beacon repo pause docs` pauses the repo named `docs` even inside a repo with a `docs/` folder, while `.`, `./docs` and `src` are paths. Every subcommand works outside a git worktree.
 
 | Command | What it does |
 | --- | --- |
 | `beacon repo list` | Every repo Beacon knows (listed, or in the index): name, common dir, state, whether its folder exists, its profile, synced worktrees, files and symbols in the main worktree's view, last call |
 | `beacon repo add [<path>] [--dry-run]` | Writes a proposed profile if none applies (never overwrites one), lists the repo as active, then syncs and indexes that worktree. `--dry-run` only prints what it would do, with the proposed profile |
-| `beacon repo remove <repo> [--profile]` | Removes the entry and the index data of the repo's worktrees, then prunes. `--profile` also deletes its profile in the Beacon home. Notes, ledger rows, task packs and an in-repo `.beacon.toml` are never touched. With `unlisted = "track"` the repo is tracked again on its next call |
+| `beacon repo remove <repo> [--profile]` | Removes the entry and the index data of the repo's worktrees, then prunes. `--profile` also deletes its profile in the Beacon home, but only one whose `[repo] path` is this repo's common dir; a home profile without that path applies to every repo of the same folder name, so it is kept and the answer says why. Notes, ledger rows, task packs and an in-repo `.beacon.toml` are never touched. With `unlisted = "track"` the repo is tracked again on its next call |
 | `beacon repo pause <repo>`, `resume <repo>` | Sets `paused`; lists the repo first if it was unlisted |
 | `beacon repo worktrees <repo>` | Its synced worktrees: root, whether the folder exists, tracked files, uncommitted entries, folders left out for size, last call; and how many of git's worktrees are not synced yet |
 | `beacon repo forget <worktree root>` | Drops that worktree's index data and prunes. It is synced again on its next call |
@@ -64,7 +64,7 @@ The tabs, in order: Overview (shown first), Repos, Activity, Token use, Benchmar
 
 - **Header:** version, the daemon's pid and uptime, the Beacon home.
 - **Repos:** every repo with its state, worktrees, files, symbols and last call, and Pause or Resume and Remove per row. **Add folder** opens a dialog with a path box and a folder browser (git repos are marked); **Check folder** shows what tracking would do, with the proposed profile, and **Track** adds and indexes it. **Remove** asks first, says what is deleted and kept, and offers to delete the profile too.
-- **Repo detail** (click a repo's name): state, counts, the profile's path and text; **Worktrees** with Sync now and Forget; **Folders**, browsable, with Leave out of search, Never index and Include again per folder (each adds or removes the pattern `<folder>/**`); **Patterns**, the two lists with a box for other globs.
+- **Repo detail** (click a repo's name): state, counts, the profile's path and text; **Worktrees** with Sync now and Forget; **Folders**, browsable, with Leave out of search, Never index and Include again per folder (each adds or removes the pattern `<folder>/**` that `repo.folders` gives as the folder's `pattern`, with `[ ] * ? { }` in the folder's path escaped as `[[]`, `[]]`, `[*]`, `[?]`, `[{]`, `[}]`, so a folder named `[id]` means that folder only); **Patterns**, the two lists with a box for other globs.
 - **Settings:** the policy for unlisted repos, and the list file's path.
 
 The page is plain HTML, CSS and JavaScript embedded in the binary (`assets/ui/`). It loads nothing from anywhere else. After every change it reloads what it shows from the daemon.
@@ -78,7 +78,7 @@ The page can remove index data and edit profiles, so only this machine, and only
 - Every `/api/<method>` call must be a `POST` with `Content-Type: application/json` and the token in `X-Beacon-Token`. Tokens are compared in constant time. Bodies over 64 KB are refused.
 - A request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` is refused, which stops DNS rebinding. A request with an `Origin` other than the page's own is refused. No CORS headers are sent, so another web page cannot read an answer or send the custom header.
 - Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. The page puts every value into the document as text, never as markup.
-- The page keeps the token in the tab's `sessionStorage` and takes it out of the address bar. On a reload the server sees no token and sends the short page; its script finds the token in `sessionStorage`, removes it and loads `/?t=<token>` once, so a reload works and a stale token cannot loop.
+- The page keeps the token in the tab's `sessionStorage` and takes it out of the address bar. On a reload the server sees no token and sends the short page; its script finds the token in `sessionStorage`, removes it and loads `/?t=<token>` once, keeping the address's `#...`, so a reload shows the same tab and repo and a stale token cannot loop. A malformed address (`#repo/%`) shows the default tab.
 
 ### API
 

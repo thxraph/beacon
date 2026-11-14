@@ -1,18 +1,17 @@
 //! Daemon lifecycle and client tests. Each test uses its own Beacon home and stops every
 //! daemon it started in a guard, so none outlives the test even when an assertion fails.
 
+mod common;
+
 use beacon::client::Client;
 use beacon::daemon::spawn::is_alive;
+use common::exe;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Barrier, OnceLock, mpsc};
 use std::time::{Duration, Instant};
-
-fn exe() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_beacon"))
-}
 
 fn fresh_home(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("beacon-daemon-{}-{name}", std::process::id()));

@@ -2,10 +2,13 @@
 //! shapes of the Claude Code hooks reference, through the built binary with a temp Beacon home
 //! and a temp git repo; and the hook part of `beacon ledger`. No daemon is ever started.
 
+mod common;
+
 use beacon::client::Client;
 use beacon::git::discover;
 use beacon::note::{self, Kind};
 use beacon::state::{Call, State};
+use common::git;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -15,27 +18,12 @@ use std::process::{Command, Output, Stdio};
 const CONTENT: &str = "export const FILE_CONTENT_MARKER = 1;\n";
 const PATTERN: &str = "SEARCH_PATTERN_MARKER";
 
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
-
 /// A fresh folder holding `repo/` on branch `main` with `src/app.ts` committed, a file outside
 /// the repo, and the path of its Beacon home.
 fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-hook-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
+    let (dir, repo) = common::repo("hook", name);
     std::fs::create_dir_all(repo.join("src")).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     std::fs::write(repo.join("src/app.ts"), CONTENT).unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
