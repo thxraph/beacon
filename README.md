@@ -77,7 +77,7 @@ beacon impact src/cart/total.ts
 - **A view per worktree.** Git's index plus the worktree's uncommitted files. The daemon refreshes it before answering, so pointers match the files the agent will open.
 - **A profile per repo** (`~/.beacon/profiles/<repo>.toml`) says how the repo divides into modules, where its schema dump is, how tests are run and what to leave out. `beacon init` proposes one. See [docs/profile.md](docs/profile.md).
 - **A list of repos** (`~/.beacon/repos.toml`). A repo can be paused, and unlisted repos can be ignored; Beacon then does nothing there. `beacon repo` and the page from `beacon ui` manage it. See [docs/ui.md](docs/ui.md).
-- **Hard budgets. Every answer is cut to a token budget (800 by default) and says how much was left out.
+- **Hard budgets.** Every answer is cut to a token budget (800 by default) and says how much was left out.
 - **Session features.** A handoff note is handed to the next session on the same branch; a repeated `read` of unchanged code is answered with one line.
 
 ## Documentation
