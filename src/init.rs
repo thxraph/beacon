@@ -162,6 +162,9 @@ pub fn propose(checkout: &Checkout, name: &str, date: &str) -> Result<String> {
         out.push_str(&section);
         let surface = surface(&tree, checkout, &section)?;
         if !surface.is_empty() {
+            out.push_str(
+                "# surface: a guess from the file names most modules share. Keep only the files\n# that declare a module's public interface.\n",
+            );
             out.push_str(&format!("surface = {}\n", list(&surface)));
         }
     }
