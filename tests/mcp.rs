@@ -196,7 +196,7 @@ fn a_session_through_the_mcp_process() {
     assert!(instructions.contains("locate"), "{instructions}");
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
-    // 2. tools/list: exactly locate, read, note, schema and impact, within the size cap.
+    // 2. tools/list: exactly locate, read, note, schema, impact and pack, within the size cap.
     let list = mcp.request(3, "tools/list", json!({}))["result"].clone();
     let names: Vec<&str> = list["tools"]
         .as_array()
@@ -204,11 +204,18 @@ fn a_session_through_the_mcp_process() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["locate", "read", "note", "schema", "impact"]);
+    assert_eq!(
+        names,
+        ["locate", "read", "note", "schema", "impact", "pack"]
+    );
     for t in list["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
-        for r in t["inputSchema"]["required"].as_array().unwrap() {
+        for r in t["inputSchema"]["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             assert!(t["inputSchema"]["properties"][r.as_str().unwrap()].is_object());
         }
     }

@@ -25,7 +25,7 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/locate.rs` | `locate`: finds and ranks candidates in one worktree's effective view and cuts them to the budget. |
 | `src/docs.rs` | The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read` uses. |
 | `src/read.rs` | `read`: the source lines a pointer or a path and symbol name, following a stale pointer to the moved symbol. |
-| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate`, `read`, `modules`, `note`, `schema` and `impact` for the caller's worktree, the refresh window, each worktree's profile, modules, parsed schema and import graph in memory, and a ledger row per `locate`, `read`, `note`, `schema` and `impact`. |
+| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate`, `read`, `pack`, `note`, `schema` and `impact` for the caller's worktree, the refresh window, each worktree's profile, modules, parsed schema and import graph in memory, and a ledger row per `locate`, `read`, `note`, `schema`, `impact` and `pack`. |
 | `src/schema.rs` | `schema`: the tables of the profile's schema dump, parsed by a statement scanner and kept in the daemon's memory (see Schema). |
 | `src/impact.rs` | `impact`: the import graph built from stored import edges, and the importers and tests of a file or symbol. |
 | `src/profile.rs` | The per-repo profile: which file applies, its keys, the exclusions and the default budget ([profile.md](profile.md)). |
@@ -33,10 +33,11 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate`, `read`, `note`, `schema` and `impact` to the daemon. |
 | `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger and notes), and the `beacon ledger` report. |
 | `src/note.rs` | Notes: decisions, dead ends and handoffs per repo and branch, `--list`, `--delete`, and the resume block. |
+| `src/pack.rs` | `beacon pack`: the module list, module packs, interface cards and contract cards (see Packs and cards). |
 | `src/hook.rs` | `beacon hook session-start` and `beacon hook post-tool`, the commands Claude Code hooks run, and the hook part of `beacon ledger`. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack` (no name: the module list; `beacon pack <name>` is still a stub). `beacon note`, `beacon schema <name> [--budget N]` and `beacon impact <path | symbol> [--budget N]` (below) also go through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), `beacon ledger [--days N]` prints the usage ledger, and `beacon hook <session-start|post-tool>` is what Claude Code hooks run (see Hooks).
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack [<name>] [--card] [--budget N]` (see Packs and cards). `beacon note`, `beacon schema <name> [--budget N]` and `beacon impact <path | symbol> [--budget N]` (below) also go through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), `beacon ledger [--days N]` prints the usage ledger, and `beacon hook <session-start|post-tool>` is what Claude Code hooks run (see Hooks).
 
 ## Reading Claude Code transcripts
 
@@ -133,8 +134,44 @@ The profile file, where it is looked up, and the three module adapters are descr
 - **Indexing.** The refresh skips files matching `exclude.never_index`: their content is not read, and their blob stays not indexed unless the same content is at another path.
 - **`locate`.** Files matching `exclude.search` or `exclude.never_index` are dropped from the candidates of every kind. With `--module` only files inside that module are kept, and no modules are picked. Without it, when the repo has modules, the query first picks modules: a module is picked when its name, lower case with `_`, `-` and spaces removed, equals one term or several consecutive terms joined (`command center` picks `command_center`), or when every term occurs in its name or summary. Hits inside a picked module get +30 before the ordering described above, and the answer starts with `modules: a, b` (at most five names). Nothing else changes, so a repo without modules answers exactly as before.
 - **`read`** refuses a `never_index` file with `<path> is excluded by the profile` and takes its default budget from the profile.
-- **`modules`** is the daemon method behind `beacon pack` with no name: one line per module under the pack budget.
+- **`pack`** is the daemon method behind `beacon pack`: the module list, a module pack or a card (see Packs and cards).
 - **`status`** shows the profile file (or `none`) and the module count with its adapter (or `none`).
+
+## Packs and cards
+
+Decision [0018](decisions/0018-packs-and-cards.md) records why these work as they do. All of it is `src/pack.rs`, served by the daemon's `pack` method (`name`, `card`, `budget`) and printed unchanged by `beacon pack [<name>] [--card] [--budget N]` and the MCP tool `pack`. `--budget` replaces whichever budget applies. Every part is built from the caller's effective view on each call; nothing is stored.
+
+**The module list** (`beacon pack`): one line per module, `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, and a last line `contract cards: a, b` when there are any. Every module is always shown: when the text is over the pack budget (1500, or `[budgets] pack`) summaries are cut to 60 characters, then left out, then `requires` and `uses` are left out.
+
+**The interface card** (`beacon pack <module> --card`), at most the card budget (400, or `[budgets] card`):
+
+```
+card <module> (<kind>)  # <summary>
+<one pointer line per exported symbol>
+slots: <name>, <name>
+```
+
+- **Surface files** are the names in `[modules] surface` (default `index.ts`) directly inside each member folder, in member then name order. A module with none answers `card <module>: no public surface file (<names>)`.
+- **Symbols** are each surface file's exported top-level symbols (methods are left out), plus its re-exports with a source, found by parsing the surface file's text with the TypeScript grammar when the card is built (the index does not store re-export names): `export { a, b as c } from './x.js'` points at `a` and `b` in the target file, `export * from './x.js'` (and `export * as ns`) at every exported top-level symbol of it. Re-exports are followed one level. The specifier must be relative; it is resolved against the surface file's folder, trying it as written, then `.js` replaced by `.ts` and `.tsx`, then `.ts`, `.tsx` and `/index.ts` appended; a specifier that resolves to no file of the view, or a name the target does not export, is skipped. Lines are in surface-file order (a re-export's symbols at its statement), one per symbol, and are the pointer lines `locate` prints, so `read` takes them. On a card line a signature is cut to 100 characters and a doc line to 60, so a card holds more symbols; `read` gives the whole symbol.
+- **Slots** come from the manifest (manifest adapter only): its `slots` property, an array of calls whose first argument is an object literal with a string `name`.
+- **Cut.** When the lines do not fit, functions and classes come first, then types, interfaces and enums, then the rest, each group in file order, until the next line would not fit; then `… N more left out (budget B)` and the slots line.
+
+**Contract cards** are hand-written files `<home>/cards/<profile file stem>/<name>.md` ([profile.md](profile.md#contract-cards)), served cut to the card budget by line, ending `… cut at the budget`, when no module has the name. A module's card wins.
+
+**The module pack** (`beacon pack <module>`), at most the pack budget:
+
+| Part | Holds | From |
+| --- | --- | --- |
+| Title, `requires:`, `uses:` | `module <name> (<kind>)  # <summary>` and the two lists | The module |
+| `files:` | Totals, then each member folder's files and lines and its direct sub-folders with at least 3 files, largest first, at most 8 | Code, test and docs files of the view that belong to the module; lines from the index |
+| `surface:` | The card's lines, cut as the card is, ending `… N more (pack <name> --card)` | The card |
+| `needs:` | Per name in `requires` then `uses`: kind, summary and `(pack <x> --card)` when that module has a surface file; other names bare | The modules |
+| `tests:` | Test files per member folder, single-file members per folder, and `run: <[tests] command with {files} replaced by those folders>` | Test-kind files of the module, the profile |
+| `decisions:` | `- <text> (#<id>)`, newest first, each cut to 200 characters | `note::module_decisions` |
+
+Sections are separated by a blank line and left out when they have nothing to say. Cards are always referenced by name from a pack, never inlined. **The cut:** the surface gets up to half of what the other sections leave of the budget (at least room for its heading and its cut line). When the sections do not fit, they are left out from the bottom (decisions, tests, needs, surface, files) until the rest fits, and a last line says `… cut at the budget`; the title, `requires:` and `uses:` lines are never cut.
+
+**Cost.** On a generated repo of 5,000 TypeScript files in 40 modules (release build, Windows), building a pack takes a median of 20 ms and a card 19 ms (20 calls each, `pack_and_card_timing`), so neither is cached.
 
 ## Impact
 
@@ -157,11 +194,11 @@ Decision [0019](decisions/0019-impact-from-import-edges.md) records why it works
 `beacon serve --mcp` is what an agent session starts. It speaks the Model Context Protocol over stdin and stdout: JSON-RPC 2.0, one message per line, written by hand without an SDK or async runtime ([decision 0010](decisions/0010-mcp-by-hand-and-state-file.md)). It implements the `initialize` handshake of protocol revisions 2024-11-05 to 2025-11-25, answering with the client's version when it is one of those and 2025-11-25 otherwise.
 
 - **Messages.** `initialize` (answered at once, without the daemon; only the `tools` capability), `notifications/initialized`, `ping`, `tools/list` and `tools/call`. Any other request gets -32601, so a client probing with the newer revision's `server/discover` falls back to `initialize`; other notifications are ignored. A line that is not JSON gets -32700 and the process carries on. End of stdin ends it with status 0. Nothing but replies is written to stdout.
-- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`, `again`) goes to `read`; `note` (`kind`, `text`, `pointers`, `module`) goes to `note`; `schema` (`name`, `budget`) goes to `schema`; `impact` (`target`, `budget`) goes to `impact`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
+- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`, `again`) goes to `read`; `note` (`kind`, `text`, `pointers`, `module`) goes to `note`; `schema` (`name`, `budget`) goes to `schema`; `impact` (`target`, `budget`) goes to `impact`; `pack` (`name`, `card`, `budget`) goes to `pack`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
 - **Daemon connection.** Opened on the first tool call through `Client::connect` (which starts or replaces the daemon) and kept. A call on the kept connection that fails for any reason other than an error answered by the daemon drops the connection and is retried once on a new one, which covers a daemon that replaced itself.
 - **Context.** Each call carries `cwd` and `session`. `cwd` is `CLAUDE_PROJECT_DIR` when it is set and not empty (Claude Code sets it for stdio MCP servers to the project root and says not to rely on the working folder), else the process's working folder at start. The session is `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the stdio MCP servers it starts, or else 16 hex characters from a randomly keyed hash of the pid and the time.
 - **Routing rule.** `assets/routing-rule.md`, embedded in the binary, is sent as the `initialize` result's `instructions`, so the agent gets it without anything being written into its own instruction files. It says when to use `locate` and `read` instead of shell searches and whole-file reads, and when to save a `note`.
-- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 591 now.
+- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 668 now.
 
 ## The state file and the ledger
 
@@ -173,12 +210,12 @@ Decision [0019](decisions/0019-impact-from-import-edges.md) records why it works
 | `time` | Unix seconds when the call finished |
 | `session` | The MCP process's session id, or `cli` for a command-line call |
 | `repo`, `worktree` | The caller's common git dir and worktree root; NULL when the folder is not in one |
-| `tool` | `locate`, `read`, `note`, `schema` or `impact` |
+| `tool` | `locate`, `read`, `note`, `schema`, `impact` or `pack` |
 | `request_bytes` | Bytes of the call's parameters as JSON, without `cwd` and `session` |
 | `served_bytes`, `tokens` | Bytes and `budget::tokens` of the text served: the answer, or the error message for a failed call |
 | `millis`, `ok` | Time spent in the handler, including the refresh; 1 if it succeeded |
 
-The query text, note text and any served content are never stored. The daemon writes one row per `locate`, `read`, `note`, `schema` and `impact` after computing the answer, opening the file on its first call (only the daemon that owns the socket gets calls). A failed write is dropped and never fails the call.
+The query text, note text and any served content are never stored. The daemon writes one row per `locate`, `read`, `note`, `schema`, `impact` and `pack` after computing the answer, opening the file on its first call (only the daemon that owns the socket gets calls). A failed write is dropped and never fails the call.
 
 `beacon ledger [--days N]` (default 14) opens the file read-only, without the daemon, and works outside a repo. It prints the totals, a table by tool (calls, failed, bytes served, tokens, median ms), the 20 most recent sessions (first and last time in UTC, calls, tokens), and the fixed overhead per session from the size cap above. With no file or no rows in the window it prints `no calls recorded`. When the hooks recorded rows in the window, a hook part follows (see Hooks).
 

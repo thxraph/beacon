@@ -32,6 +32,7 @@ adapter = "manifest"
 roots = ["apps/api/src/modules/*", "apps/web/src/modules/*"]
 tests = ["tests/{module}/**"]
 manifest = "manifest.ts"
+surface = ["index.ts"]
 
 [schema]
 source = "docs/schema.sql"
@@ -57,12 +58,13 @@ card = 400
 | `modules.roots` | Globs matched against folders, for `directory` and `manifest`. |
 | `modules.tests` | Globs with `{module}` replaced by each module's name, matched against files; each matching file joins that module. For `directory` and `manifest`. |
 | `modules.manifest` | The manifest file name inside a module folder, for `manifest`. Default `manifest.ts`. |
+| `modules.surface` | File names that, directly inside one of a module's member folders, hold its public surface: what its interface card shows. Default `["index.ts"]`. |
 | `schema.source` | The repo-relative path of one SQL file, usually a `pg_dump --schema-only` dump, that `beacon schema` and the MCP tool `schema` answer from (see [architecture.md](architecture.md#schema)). Read through the worktree's view, so an uncommitted edit counts; `never_index` does not apply to it. |
-| `tests.command` | The command `impact` puts on its `run:` line, with `{files}` replaced by the tests it chose (at most 20) joined by spaces. Without it there is no `run:` line. |
+| `tests.command` | The command `impact` puts on its `run:` line, with `{files}` replaced by the tests it chose (at most 20) joined by spaces. A module pack's `run:` line uses it too, with the module's test folders. Without it there is no `run:` line. |
 | `tests.pattern` | Parsed and kept for a later wave. |
 | `budgets.answer` | The default budget of `locate` and `read` when a call gives none (else 800). |
-| `budgets.pack` | The budget of `beacon pack`'s module list (else 1500). |
-| `budgets.card` | Parsed and kept for the cards wave. |
+| `budgets.pack` | The budget of `beacon pack`: the module list and a module pack (else 1500). |
+| `budgets.card` | The budget of an interface or contract card, `beacon pack <name> --card` (else 400). |
 
 **Globs** are matched against repo-relative paths with `/`. `*` and `?` never cross a `/`; `**` does. A pattern is anchored at the repo root, so `.env*` matches `.env.local` but not `app/.env`; write `**/.env*` for every folder.
 
@@ -101,6 +103,10 @@ Each matching folder that holds a `package.json` with a `name` is a module of th
 
 - **`locate --module <name>`** searches only that module's files, for whichever kind was asked (code, tests or docs). An unknown name is the error `no module named <name>; modules: a, b, …`. A repo without modules answers `this repo has no modules (no profile with a module adapter)`, or `the <adapter> adapter found no modules`.
 - **`locate` without `--module`** picks modules first; hits inside a picked module get +30 and the answer starts with `modules: a, b`. See [architecture.md](architecture.md#locate-and-read).
-- **`beacon pack`** with no name lists the modules, one line each, under the pack budget: `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, leaving out empty parts. `<N>` counts the module's files in the view, of every kind. `beacon pack <name>` is not built yet.
+- **`beacon pack`** with no name lists every module, one line each: `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, leaving out empty parts. `<N>` counts the module's files in the view, of every kind. When the lines do not fit the pack budget, summaries are cut to 60 characters, then left out, then `requires` and `uses` are left out; no module is ever dropped. A last line `contract cards: a, b` names the contract cards. `beacon pack <name>` is the module's pack and `beacon pack <name> --card` its interface card ([architecture.md](architecture.md#packs-and-cards)).
 - **`impact`** puts the file's module after its path, and when no test covers the file names how many test files its module has (`pack <m>`).
+
+## Contract cards
+
+A contract card is a hand-written Markdown file, `<home>/cards/<profile file stem>/<name>.md`, for something that is not a module (an external API, a shared protocol). For the profile `<home>/profiles/shop.toml` the folder is `<home>/cards/shop/`; for an in-repo `.beacon.toml` it is `<home>/cards/.beacon/`. `beacon pack <name> --card` (and `beacon pack <name>`) serves it, cut to the card budget, when no module has that name; a module's own card wins. Only names made of letters, digits, `-`, `_`, `.` and `@`, not starting with `.`, are looked up. A repo without a profile has no contract cards.
 - **`beacon status`** shows `profile: <file>` or `profile: none`, and `modules: <N> (<adapter>)` or `modules: none`.

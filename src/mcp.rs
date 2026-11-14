@@ -77,6 +77,18 @@ pub fn tools() -> Value {
                 "properties": {"target": {"type": "string"}, "budget": {"type": "integer"}},
                 "required": ["target"]
             }
+        },
+        {
+            "name": "pack",
+            "description": "A module's context; card: its public surface; no name: list modules.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "card": {"type": "boolean"},
+                    "budget": {"type": "integer"}
+                }
+            }
         }
     ]})
 }
@@ -223,6 +235,11 @@ impl Server {
             }),
             "schema" => json!({"name": args["name"], "budget": args["budget"]}),
             "impact" => json!({"target": args["target"], "budget": args["budget"]}),
+            "pack" => json!({
+                "name": args["name"],
+                "card": args["card"],
+                "budget": args["budget"],
+            }),
             _ => return Err(format!("Unknown tool: {name}")),
         };
         let result = match self.forward(name, request) {

@@ -227,6 +227,8 @@ pub fn files(store: &Store, worktree_id: i64) -> Result<Vec<File>> {
 pub struct StoredSymbol {
     pub blob_id: i64,
     pub name: String,
+    /// What the indexer called it: `function`, `class`, `method`, `type`, `const`, `table`, ….
+    pub kind: String,
     pub parent: Option<String>,
     pub signature: String,
     pub start: usize,
@@ -236,7 +238,7 @@ pub struct StoredSymbol {
 }
 
 const SYMBOL_COLUMNS: &str =
-    "blob_id, name, parent, signature, start_line, end_line, exported, doc FROM symbol";
+    "blob_id, name, parent, signature, start_line, end_line, exported, doc, kind FROM symbol";
 
 fn symbol_row(r: &rusqlite::Row) -> rusqlite::Result<StoredSymbol> {
     Ok(StoredSymbol {
@@ -248,6 +250,7 @@ fn symbol_row(r: &rusqlite::Row) -> rusqlite::Result<StoredSymbol> {
         end: r.get::<_, i64>(5)? as usize,
         exported: r.get(6)?,
         doc: r.get(7)?,
+        kind: r.get(8)?,
     })
 }
 

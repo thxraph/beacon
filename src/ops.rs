@@ -1,5 +1,5 @@
-//! The daemon's methods: `index`, `status`, `locate`, `read`, `modules`, `note` and `impact`,
-//! each answered as text for the worktree that holds the caller's `cwd`.
+//! The daemon's methods: `index`, `status`, `locate`, `read`, `pack`, `note`, `schema` and
+//! `impact`, each answered as text for the worktree that holds the caller's `cwd`.
 
 use crate::git::{self, Checkout};
 use crate::profile::{self, Repo, Stamp};
@@ -15,8 +15,6 @@ use std::time::{Duration, Instant};
 
 /// Default for `BEACON_REFRESH_MS`.
 const REFRESH_MS: u64 = 2000;
-/// The budget of the module list when the profile gives none.
-const PACK_BUDGET: usize = 1500;
 
 /// The automatic refresh prunes the store at most this often.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
@@ -88,7 +86,10 @@ impl Ops {
             }
             return Ok(Value::String(text));
         }
-        if !matches!(method, "locate" | "read" | "note" | "schema" | "impact") {
+        if !matches!(
+            method,
+            "locate" | "read" | "note" | "schema" | "impact" | "pack"
+        ) {
             return self.answer(method, params, &mut None);
         }
         let start = Instant::now();
@@ -145,6 +146,15 @@ impl Ops {
             &serde_json::from_value(params)?,
             crate::note::now(),
         )
+    }
+
+    /// A module's decision notes for `pack`, from `<home>/state.db`, opening it if needed.
+    fn decisions(&self, checkout: &Checkout, module: &str) -> Result<Vec<crate::note::Note>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(State::open(&self.home.join("state.db"))?);
+        }
+        crate::note::module_decisions(guard.as_ref().expect("opened above"), checkout, module)
     }
 
     /// Answers one request; `checkout` is set once the caller's worktree is found.
@@ -204,9 +214,11 @@ pruned {} worktrees, {} blobs",
                 self.served
                     .read(session, again, &inner.store, &checkout, &repo, &t)?
             }
-            "modules" => {
+            "pack" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
-                modules(&inner.store, &checkout, &repo)?
+                let r = serde_json::from_value(params)?;
+                let decisions = |m: &str| self.decisions(&checkout, m);
+                crate::pack::pack(&inner.store, &checkout, &repo, home, &decisions, &r)?
             }
             "schema" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
@@ -387,41 +399,4 @@ impl Inner {
         ));
         Ok(out)
     }
-}
-
-/// One line per module, cut to the pack budget:
-/// `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, empty parts left out.
-fn modules(store: &Store, checkout: &Checkout, repo: &Repo) -> Result<String> {
-    if repo.modules.is_empty() {
-        return Err(repo.no_modules());
-    }
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for f in store::files(store, crate::locate::worktree(store, checkout)?)? {
-        if let Some(m) = repo.module_of(&f.path) {
-            *counts.entry(m.name.as_str()).or_default() += 1;
-        }
-    }
-    let lines = repo.modules.iter().map(|m| {
-        let mut parts = vec![m.name.clone()];
-        parts.extend(m.kind.clone());
-        if !m.requires.is_empty() {
-            parts.push(format!("requires: {}", m.requires.join(", ")));
-        }
-        if !m.uses.is_empty() {
-            parts.push(format!("uses: {}", m.uses.join(", ")));
-        }
-        let n = counts.get(m.name.as_str()).copied().unwrap_or(0);
-        parts.push(format!("{n} files"));
-        let mut line = parts.join("  ");
-        if let Some(s) = &m.summary {
-            line.push_str(&format!("  # {s}"));
-        }
-        line
-    });
-    let budget = repo
-        .profile
-        .as_ref()
-        .and_then(|l| l.profile.budgets.pack)
-        .unwrap_or(PACK_BUDGET);
-    Ok(crate::budget::cut("", lines, budget))
 }

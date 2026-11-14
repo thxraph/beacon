@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod modules;
 pub mod note;
 pub mod ops;
+pub mod pack;
 pub mod pointer;
 pub mod profile;
 pub mod read;

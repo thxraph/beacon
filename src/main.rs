@@ -23,8 +23,10 @@ fn main() {
             let params = json!({"text": query, "module": module, "kind": kind, "budget": budget});
             return exit_on_error("locate", call("locate", params));
         }
-        Command::Pack { name: None } => return exit_on_error("pack", call("modules", json!({}))),
-        Command::Pack { .. } => "pack",
+        Command::Pack { name, card, budget } => {
+            let params = json!({"name": name, "card": card, "budget": budget});
+            return exit_on_error("pack", call("pack", params));
+        }
         Command::Read {
             target,
             symbol,
