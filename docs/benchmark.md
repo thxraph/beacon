@@ -46,6 +46,8 @@ work/               throwaway worktrees, created and removed by the harness
 
 A failed run never stops the others. Medians in the report count runs where the agent ran and left a transcript.
 
+Setup commands, the agent and the check each run under `timeout_minutes`. At the limit the whole process tree is killed (on Unix the command runs in its own process group and the group gets `SIGKILL`; on Windows `taskkill /T /F`); a setup command that times out fails the run as `setup_failed`, a check that times out is not a pass. Once a command has exited, its output pipes are read for 5 more seconds and what arrived by then is kept: a process the command left running can hold them open. Shell lines (`setup`, `check`) run through `sh -c <line>`, or `cmd /S /C "<line>"` on Windows, so a line may start with a quoted program path.
+
 ### Settings (`bench.toml`)
 
 | Key | Meaning |
@@ -57,8 +59,8 @@ A failed run never stops the others. Medians in the report count runs where the 
 | `args` | Extra agent arguments for both arms |
 | `on_args` | Extra agent arguments for the "on" arm only; required for `--arm on` or `both` |
 | `request_suffix` | Text appended to every request |
-| `check_dir`, `check` | Where and how the check runs; `{files}` is the task's test files relative to `check_dir` |
-| `timeout_minutes` | Wall-clock cap per agent run; default 30 |
+| `check_dir`, `check` | Where and how the check runs; `{files}` is the task's test files relative to `check_dir`, each in double quotes |
+| `timeout_minutes` | Wall-clock cap per setup command, agent run and check; default 30 |
 | `claude_projects` | Override of `~/.claude/projects`, for tests |
 
 A task file has `commit` (the real commit), `request` (what the agent is asked) and `test_files` (paths taken from that commit). Unknown keys are rejected.
