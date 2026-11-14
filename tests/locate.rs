@@ -1108,10 +1108,18 @@ fn a_blob_missing_from_the_object_database_fails_only_itself() {
     );
     let mut store = open_store(&dir);
     let c = refresh(&mut store, &repo);
-    write(&repo, "src/d.ts", "export function deltaWidget() {}
-");
-    write(&repo, "src/e.ts", "export function epsilonWidget() {}
-");
+    write(
+        &repo,
+        "src/d.ts",
+        "export function deltaWidget() {}
+",
+    );
+    write(
+        &repo,
+        "src/e.ts",
+        "export function epsilonWidget() {}
+",
+    );
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "two"]);
     // An indexed blob gone: the text stage skips it, other targets still read. A new blob

@@ -503,12 +503,25 @@ pub fn blobs_containing(store: &Store, terms: &[String]) -> Result<Vec<i64>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Ids of the blobs whose hash starts with the hex `prefix`.
+/// Blobs whose hash lies between two hashes, through the unique index on `hash`.
+const PREFIX_SQL: &str = "SELECT id FROM blob WHERE hash BETWEEN ?1 AND ?2";
+
+/// Ids of the blobs whose hash starts with the hex `prefix` (at most 40 hex digits), of any
+/// repo: an old blob a stale pointer names is in no view any more.
 pub fn blobs_with_prefix(store: &Store, prefix: &str) -> Result<Vec<i64>> {
-    let mut stmt = store
-        .conn
-        .prepare_cached("SELECT id FROM blob WHERE lower(hex(hash)) LIKE ?1 || '%'")?;
-    let rows = stmt.query_map([prefix.to_ascii_lowercase()], |r| r.get(0))?;
+    let bound = |fill: char| -> Result<Vec<u8>> {
+        let full: String = prefix
+            .chars()
+            .chain(std::iter::repeat(fill))
+            .take(40)
+            .collect();
+        (0..40)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&full[i..i + 2], 16).context("not a hex hash prefix"))
+            .collect()
+    };
+    let mut stmt = store.conn.prepare_cached(PREFIX_SQL)?;
+    let rows = stmt.query_map(params![bound('0')?, bound('f')?], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -577,4 +590,42 @@ fn to_hash(bytes: &[u8]) -> Result<Hash> {
     bytes
         .try_into()
         .context("a stored hash is not 20 bytes long")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_prefix_is_looked_up_through_the_hash_index() {
+        let dir = std::env::temp_dir().join(format!("beacon-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        for (i, b) in [0xabu8, 0xac, 0x12].iter().enumerate() {
+            let mut hash = [*b; 20];
+            hash[1] = 0xcd;
+            store
+                .conn
+                .execute(
+                    "INSERT INTO blob(id, hash, kind, state) VALUES (?1, ?2, 'code', 0)",
+                    params![i as i64 + 1, &hash[..]],
+                )
+                .unwrap();
+        }
+        assert_eq!(blobs_with_prefix(&store, "abcdaba").unwrap(), vec![1]);
+        assert_eq!(blobs_with_prefix(&store, "ABCD").unwrap(), vec![1]);
+        assert_eq!(blobs_with_prefix(&store, "acc").unwrap(), vec![2]);
+        assert!(blobs_with_prefix(&store, "abce").unwrap().is_empty());
+        let plan: String = store
+            .conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {PREFIX_SQL}"),
+                params![b"", b""],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("INDEX"), "{plan}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
