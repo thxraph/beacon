@@ -140,7 +140,7 @@ impl Ops {
         let Some(cwd) = params["cwd"].as_str() else {
             bail!("the request has no cwd");
         };
-        let checkout = git::discover(Path::new(cwd))?;
+        let checkout = git::discover_fast(Path::new(cwd))?;
         *checkout_out = Some(checkout.clone());
         if method == "note" {
             return Ok(Value::String(self.note(&checkout, params)?));

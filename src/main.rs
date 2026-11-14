@@ -135,7 +135,7 @@ fn exit_on_error(name: &str, result: anyhow::Result<()>) {
 /// and prints its text unchanged. Outside a worktree it fails without starting the daemon.
 fn call(method: &str, mut params: serde_json::Value) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
-    beacon::git::discover(&cwd)?;
+    beacon::git::discover_fast(&cwd)?;
     params["cwd"] = json!(cwd.to_string_lossy());
     let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
     let text = client.call(method, params)?;
