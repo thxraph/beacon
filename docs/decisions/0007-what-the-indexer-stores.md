@@ -1,0 +1,26 @@
+# 0007: What the indexer stores, and for which files
+
+- **Date:** 2026-11-14
+- **Status:** accepted
+
+## Context
+
+Wave 1.2 had to decide which file contents get symbols and search rows, how search text is kept, and how much of a declaration counts as its signature. The spec asks for symbols through tree-sitter (TypeScript, TSX and SQL first), trigram full-text search, and config, migrations and generated files kept out of default search.
+
+## Decision
+
+- **Only `code` and `test` contents are indexed.** `config`, `migration`, `generated`, `other` and, for now, `docs` are marked skipped and get no rows. So are files over 1 MiB and binary files. The docs layer is a later wave.
+- **Search text is not stored.** `text_fts` is a contentless FTS5 table with the trigram tokenizer, keyed by the blob's id. Line numbers and snippets are worked out at query time from the file content, which stays in git.
+- **Symbols** come from tree-sitter: functions (including arrow functions assigned to a `const`), other `const`/`let`/`var` declarators, classes and their members, interfaces, types and enums for TypeScript and TSX; tables, functions, views, indexes and types for SQL. JavaScript files are parsed with the TSX grammar. Other languages get search rows only.
+- **A signature** is the declaration up to its body, whitespace collapsed, at most 200 characters. The doc line is the first line of a `/** */` block or `//` comment directly above. Methods count as exported when their class is.
+- **Import edges** are the module specifiers exactly as written. Resolving them to files is left to the tool that needs it.
+- **A blob is indexed where it is first seen.** Indexing a worktree handles only the contents in that worktree's view that are not indexed yet; rows of old contents stay, because another worktree may still point at them.
+
+## Consequences
+
+- On monorepo's main checkout: 7,263 contents indexed and 3,160 skipped in 23.8 seconds, giving 61,959 symbols and 44,024 import edges. The spec's target for a cold index is under 5 minutes. A second run does nothing in 14 ms.
+- The index file is 168 MB for that one checkout, nearly all of it the trigram table. If size becomes a problem, the trigram table is where to look (fewer positions stored, or fewer files).
+- The binary grew from 6.7 MB to 23.4 MB. The SQL grammar accounts for 13.7 MB of that, against 3.1 MB for TypeScript and TSX together.
+- Substring search is case-insensitive and answers in a few milliseconds on that index; an exact symbol lookup is under a millisecond.
+- The SQL grammar parses plpgsql function bodies as plain SQL, so they contain error nodes, but the function itself and the statements after it are still found. `CREATE INDEX` without a name gives no symbol.
+- Nothing ever deletes rows for contents no worktree uses any more. A cleanup pass is still to be written.
