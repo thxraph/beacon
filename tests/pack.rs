@@ -278,6 +278,31 @@ fn a_cut_card_lists_functions_and_classes_then_types_then_constants() {
     );
 }
 
+/// A long signature and a long doc line are shortened on a card line, which still starts with
+/// a pointer `read` accepts.
+#[test]
+fn card_lines_shorten_long_signatures_and_docs() {
+    let params: String = (0..40).map(|i| format!("argument{i}: string, ")).collect();
+    let doc = "word ".repeat(60);
+    let index = format!(
+        "/** {doc} */
+export function wide({params}): void {{}}
+"
+    );
+    let mut files = files();
+    files.retain(|(path, _)| !path.ends_with("cart/index.ts"));
+    files.push((format!("{API}/cart/index.ts"), index));
+    let fx = fixture("card_lines_shorten", &files, PROFILE);
+    let out = fx.ok(Some("cart"), true, None);
+    let line = out.lines().find(|l| l.contains("function wide(")).unwrap();
+    assert!(
+        line.starts_with(&format!("{API}/cart/index.ts:2-2  function wide(argument0")),
+        "{line}"
+    );
+    assert!(line.chars().count() < 240, "{line}");
+    assert_eq!(line.matches('…').count(), 2, "{line}");
+}
+
 #[test]
 fn a_module_without_a_surface_file() {
     let mut fx = cart("a_module_without_a_surface_file");

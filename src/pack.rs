@@ -181,8 +181,12 @@ impl<'a> Ctx<'a> {
 
     fn pointer(&self, file: usize, s: &StoredSymbol) -> String {
         let f = &self.files[file];
-        let body =
-            pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());
+        let body = pointer::symbol_body(
+            &shorten(&s.signature, SIGNATURE_CHARS),
+            &s.name,
+            s.parent.as_deref(),
+            s.doc.as_deref().map(|d| shorten(d, DOC_CHARS)).as_deref(),
+        );
         pointer::format(&f.path, s.start, s.end, &body, &f.hash)
     }
 }
@@ -260,6 +264,11 @@ fn cut_text(text: &str, budget: usize) -> String {
     out.push_str(CUT_MARK);
     out
 }
+
+/// A card line shows at most this much of a signature and of a doc line, so that a card
+/// holds more symbols; `read` gives the whole symbol.
+const SIGNATURE_CHARS: usize = 100;
+const DOC_CHARS: usize = 60;
 
 /// At most `chars` characters, the last one `…` when cut, on one line.
 fn shorten(text: &str, chars: usize) -> String {
