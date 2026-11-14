@@ -30,11 +30,16 @@ pub struct Ops {
     /// `BEACON_TRACE=1`: one trace line per request in `<home>/daemon.log`.
     trace: bool,
     /// What each session was served by `read`.
-    served: crate::served::Served,
+    pub(crate) served: crate::served::Served,
+    /// `<home>/repos.toml` as last read, with the stamp it was read at.
+    list: Mutex<Option<(crate::registry::Stamp, crate::registry::List)>>,
+    /// The page's address once `beacon ui` started the HTTP listener.
+    pub(crate) ui: Mutex<Option<String>>,
+    pub(crate) started: Instant,
 }
 
-struct Inner {
-    store: Store,
+pub(crate) struct Inner {
+    pub(crate) store: Store,
     /// Per worktree root: when it was last refreshed and how many times this daemon did it.
     refreshed: HashMap<String, (Instant, u64)>,
     /// Per worktree root: its profile and modules.
@@ -79,7 +84,42 @@ impl Ops {
             window: Duration::from_millis(ms),
             trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
             served: Default::default(),
+            list: Mutex::new(None),
+            ui: Mutex::new(None),
+            started: Instant::now(),
         })
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// The repo list, read again when the file's size or modification time changed.
+    pub(crate) fn list(&self) -> Result<crate::registry::List> {
+        let mut guard = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = crate::registry::stamp(&self.home);
+        if let Some((s, list)) = guard.as_ref()
+            && *s == stamp
+        {
+            return Ok(list.clone());
+        }
+        let list = crate::registry::load(&self.home)?;
+        *guard = Some((stamp, list.clone()));
+        Ok(list)
+    }
+
+    /// Makes the next `list` read the file again; called after the daemon wrote it.
+    pub(crate) fn list_changed(&self) {
+        *self.list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Runs `f` on the store and the in-memory caches, opening `index.db` if needed.
+    pub(crate) fn with_inner<T>(&self, f: impl FnOnce(&mut Inner) -> Result<T>) -> Result<T> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(Inner::open(&self.home)?);
+        }
+        f(guard.as_mut().expect("opened above"))
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
@@ -109,6 +149,9 @@ impl Ops {
             }
             return Ok(Value::String(text));
         }
+        if crate::repo::is_method(method) {
+            return crate::repo::handle(self, method, &params);
+        }
         if !matches!(
             method,
             "locate" | "read" | "note" | "schema" | "impact" | "pack"
@@ -125,6 +168,10 @@ impl Ops {
         let mut checkout = None;
         let mut full_bytes = None;
         let result = self.answer(method, params, &mut checkout, &mut full_bytes);
+        // A paused or ignored repo's one-line answer is not a call Beacon served.
+        if result.is_ok() && checkout.is_none() {
+            return result;
+        }
         let mut lap = crate::trace::Lap::start();
         let served = match &result {
             Ok(v) => v.as_str().unwrap_or_default().to_string(),
@@ -176,7 +223,7 @@ impl Ops {
     }
 
     /// Runs `f` on `<home>/state.db`, opening it if needed.
-    fn with_state<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
+    pub(crate) fn with_state<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(State::open(&self.home.join("state.db"))?);
@@ -199,38 +246,34 @@ impl Ops {
         let mut lap = crate::trace::Lap::start();
         let checkout = git::discover_fast(Path::new(cwd))?;
         lap.lap("discover");
+        let list = self.list()?;
+        if method != "status"
+            && !list.serves(&checkout.common_dir)
+            && let Some(line) = crate::registry::refusal(
+                &list,
+                &checkout.common_dir,
+                &crate::repo::name(&self.home, &checkout),
+            )
+        {
+            return Ok(Value::String(line));
+        }
         *checkout_out = Some(checkout.clone());
         if method == "note" {
             return Ok(Value::String(self.note(&checkout, params)?));
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(Inner {
-                store: Store::open(&self.home.join("index.db"))?,
-                refreshed: HashMap::new(),
-                repos: HashMap::new(),
-                pruned: None,
-                schemas: Default::default(),
-                graphs: HashMap::new(),
-                indexed_at: HashMap::new(),
-            });
+            *guard = Some(Inner::open(&self.home)?);
         }
         let inner = guard.as_mut().expect("opened above");
         lap.lap("lock");
         let home = &self.home;
         let text = match method {
-            "index" => {
-                let text = inner.setup(home, &checkout, Some(Duration::ZERO))?.1;
-                let p = inner.prune()?;
-                format!(
-                    "{text}
-pruned {} worktrees, {} blobs",
-                    p.worktrees, p.blobs
-                )
-            }
+            "index" => inner.index(home, &checkout)?,
             "status" => {
                 let (repo, _) = inner.setup(home, &checkout, None)?;
-                inner.status(&checkout, &repo)?
+                let state = crate::repo::state_line(&list, &checkout.common_dir);
+                inner.status(&checkout, &repo, &state)?
             }
             "locate" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
@@ -287,6 +330,45 @@ pruned {} worktrees, {} blobs",
 }
 
 impl Inner {
+    fn open(home: &Path) -> Result<Inner> {
+        Ok(Inner {
+            store: Store::open(&home.join("index.db"))?,
+            refreshed: HashMap::new(),
+            repos: HashMap::new(),
+            pruned: None,
+            schemas: Default::default(),
+            graphs: HashMap::new(),
+            indexed_at: HashMap::new(),
+        })
+    }
+
+    /// `beacon index`: refreshes the worktree now, then prunes the store.
+    pub(crate) fn index(&mut self, home: &Path, checkout: &Checkout) -> Result<String> {
+        let text = self.setup(home, checkout, Some(Duration::ZERO))?.1;
+        let p = self.prune()?;
+        Ok(format!(
+            "{text}\npruned {} worktrees, {} blobs",
+            p.worktrees, p.blobs
+        ))
+    }
+
+    /// Drops everything kept in memory for the worktree `root`, so its next call loads its
+    /// profile again and refreshes.
+    pub(crate) fn forget_root(&mut self, root: &str) {
+        self.refreshed.remove(root);
+        self.repos.remove(root);
+        self.schemas.forget(root);
+        self.graphs.remove(root);
+        self.indexed_at.remove(root);
+    }
+
+    /// Removes the worktree's view from the store and forgets it in memory; the next call from
+    /// it syncs it afresh. Returns whether it was synced.
+    pub(crate) fn drop_worktree(&mut self, root: &str) -> Result<bool> {
+        self.forget_root(root);
+        store::drop_worktree(&mut self.store, root)
+    }
+
     /// The worktree's profile and modules, after refreshing it unless `window` is `None` or it
     /// was refreshed less than `window` ago; with the refresh's report, empty if there was
     /// none. The profile is reloaded when a profile file was added, changed or removed, and the
@@ -368,7 +450,7 @@ impl Inner {
         Ok((repo, report))
     }
 
-    fn prune(&mut self) -> Result<store::PruneStats> {
+    pub(crate) fn prune(&mut self) -> Result<store::PruneStats> {
         let mut lap = crate::trace::Lap::start();
         let p = store::prune(&mut self.store)?;
         lap.lap("prune");
@@ -444,8 +526,11 @@ impl Inner {
     }
 
     /// What the store knows about the worktree, without refreshing it.
-    fn status(&self, checkout: &Checkout, repo: &Repo) -> Result<String> {
-        let mut out = format!("repo: {}\nworktree: {}", checkout.common_dir, checkout.root);
+    fn status(&self, checkout: &Checkout, repo: &Repo, state: &str) -> Result<String> {
+        let mut out = format!(
+            "repo: {}\nworktree: {}\nstate: {state}",
+            checkout.common_dir, checkout.root
+        );
         match &repo.profile {
             Some(l) => out.push_str(&format!("\nprofile: {}", l.file.display())),
             None => out.push_str("\nprofile: none"),

@@ -26,6 +26,13 @@ pub struct Query {
 #[derive(Default)]
 pub struct Cache(HashMap<String, (String, Hash, Schema)>);
 
+impl Cache {
+    /// Drops the worktree's parsed schema.
+    pub fn forget(&mut self, root: &str) {
+        self.0.remove(root);
+    }
+}
+
 /// Answers a `schema` request for the caller's worktree.
 pub fn schema(
     store: &Store,

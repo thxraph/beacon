@@ -1,0 +1,923 @@
+//! The daemon methods behind `beacon repo` and the page: the repos Beacon knows, adding,
+//! removing, pausing and resuming them, their worktrees, their exclusions and folders, and the
+//! policy for unlisted repos. Each answers JSON; `render` turns it into the command's text.
+//! See docs/architecture.md#the-repo-list.
+
+use crate::git::{self, Checkout};
+use crate::ops::{Inner, Ops};
+use crate::profile::{self, same_dir};
+use crate::registry::{self, List, Policy, State};
+use crate::store;
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const METHODS: &[&str] = &[
+    "repo.list",
+    "repo.add",
+    "repo.remove",
+    "repo.pause",
+    "repo.resume",
+    "repo.worktrees",
+    "repo.forget",
+    "repo.sync",
+    "repo.exclude",
+    "repo.folders",
+    "repo.unlisted",
+];
+
+/// Whether `method` is one of this module's.
+pub fn is_method(method: &str) -> bool {
+    METHODS.contains(&method)
+}
+
+/// The repo's name: its profile's `[repo] name`, else the repository's folder name.
+pub fn name(home: &Path, checkout: &Checkout) -> String {
+    profile::find(home, checkout)
+        .ok()
+        .flatten()
+        .and_then(|l| l.profile.repo.name)
+        .unwrap_or_else(|| profile::repo_name(&checkout.common_dir))
+}
+
+/// The `state:` line of `beacon status`.
+pub fn state_line(list: &List, common_dir: &str) -> String {
+    match (list.state(common_dir), list.unlisted) {
+        (State::Unlisted, Policy::Track) => "unlisted (tracked on use)".to_string(),
+        (State::Unlisted, Policy::Ignore) => "unlisted (ignored)".to_string(),
+        (s, _) => s.name().to_string(),
+    }
+}
+
+pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
+    let cwd = params["cwd"].as_str();
+    let home = ops.home();
+    match method {
+        "repo.unlisted" => {
+            if let Some(p) = params["policy"].as_str() {
+                registry::set_policy(home, Policy::parse(p)?)?;
+                ops.list_changed();
+            }
+            Ok(json!({
+                "policy": ops.list()?.unlisted.name(),
+                "file": registry::file(home).to_string_lossy(),
+            }))
+        }
+        _ => ops.with_inner(|inner| {
+            let mut cx = Cx {
+                ops,
+                home,
+                cwd,
+                inner,
+            };
+            match method {
+                "repo.list" => cx.list(),
+                "repo.add" => cx.add(params),
+                "repo.remove" => cx.remove(params),
+                "repo.pause" => cx.pause(params, true),
+                "repo.resume" => cx.pause(params, false),
+                "repo.worktrees" => cx.worktrees(params),
+                "repo.forget" => cx.forget(params),
+                "repo.sync" => cx.sync(params),
+                "repo.exclude" => cx.exclude(params),
+                "repo.folders" => cx.folders(params),
+                _ => bail!("unknown method {method}"),
+            }
+        }),
+    }
+}
+
+struct Cx<'a> {
+    ops: &'a Ops,
+    home: &'a Path,
+    cwd: Option<&'a str>,
+    inner: &'a mut Inner,
+}
+
+/// A worktree row of the store.
+struct Synced {
+    id: i64,
+    root: String,
+}
+
+fn str_param<'v>(params: &'v Value, key: &str) -> Result<&'v str> {
+    params[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("the request has no {key}"))
+}
+
+fn strings(params: &Value, key: &str) -> Vec<String> {
+    params[key]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl Cx<'_> {
+    /// A path argument, relative to the caller's folder when it has one.
+    fn path(&self, arg: &str) -> PathBuf {
+        match self.cwd {
+            Some(c) => Path::new(c).join(arg),
+            None => PathBuf::from(arg),
+        }
+    }
+
+    /// Every repo Beacon knows: the listed ones, then the others in the index.
+    fn known(&self, list: &List) -> Result<Vec<String>> {
+        let mut out: Vec<String> = list.repos.iter().map(|e| e.path.clone()).collect();
+        let stored: Vec<String> = self
+            .inner
+            .store
+            .conn
+            .prepare("SELECT common_dir FROM repo ORDER BY common_dir")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for dir in stored {
+            if !out.iter().any(|d| same_dir(d) == same_dir(&dir)) {
+                out.push(dir);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The repo's synced worktrees, by root.
+    fn synced(&self, common_dir: &str) -> Result<Vec<Synced>> {
+        let rows: Vec<(i64, String, String)> = self
+            .inner
+            .store
+            .conn
+            .prepare(
+                "SELECT w.id, w.root, r.common_dir FROM worktree w JOIN repo r ON r.id = w.repo_id
+                 ORDER BY w.root",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let key = same_dir(common_dir);
+        Ok(rows
+            .into_iter()
+            .filter(|(_, _, dir)| same_dir(dir) == key)
+            .map(|(id, root, _)| Synced { id, root })
+            .collect())
+    }
+
+    /// The `<repo>` argument: a path inside a repo, or a known repo's name or common dir.
+    fn resolve(&self, arg: &str) -> Result<String> {
+        let path = self.path(arg);
+        if path.exists()
+            && let Ok(c) = git::discover_fast(&path)
+        {
+            return Ok(c.common_dir);
+        }
+        let list = self.ops.list()?;
+        let mut known = self.known(&list)?;
+        // The repo the caller is in counts as known, synced or not.
+        if let Some(c) = self.cwd.and_then(|c| git::discover_fast(Path::new(c)).ok())
+            && !known.iter().any(|d| same_dir(d) == same_dir(&c.common_dir))
+        {
+            known.push(c.common_dir);
+        }
+        let found: Vec<&String> = known
+            .iter()
+            .filter(|dir| same_dir(dir) == same_dir(arg) || self.name_of(dir) == arg)
+            .collect();
+        match found.as_slice() {
+            [one] => Ok(one.to_string()),
+            [] => {
+                let names: Vec<String> = known.iter().map(|d| self.name_of(d)).collect();
+                bail!(
+                    "no repo named {arg}; known repos: {}",
+                    if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                )
+            }
+            many => bail!(
+                "several repos are named {arg}: {}; give a path instead",
+                many.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// A checkout to look the repo's profile up with: the main worktree when it exists, else
+    /// its first synced worktree.
+    fn checkout_of(&self, common_dir: &str) -> Result<Checkout> {
+        let main = main_root(common_dir);
+        let root = match main.as_deref() {
+            Some(m) if Path::new(m).is_dir() => m.to_string(),
+            _ => match self.synced(common_dir)?.into_iter().next() {
+                Some(s) => s.root,
+                None => main.unwrap_or_else(|| common_dir.to_string()),
+            },
+        };
+        Ok(Checkout {
+            common_dir: common_dir.to_string(),
+            index_file: PathBuf::from(&root).join(".git").join("index"),
+            root,
+        })
+    }
+
+    fn name_of(&self, common_dir: &str) -> String {
+        match self.checkout_of(common_dir) {
+            Ok(c) => name(self.home, &c),
+            Err(_) => profile::repo_name(common_dir),
+        }
+    }
+
+    /// The worktree whose view `files`, `symbols` and `folders` describe: the main one if it
+    /// was synced, else the first synced one.
+    fn main_synced(&self, common_dir: &str) -> Result<Option<Synced>> {
+        let mut all = self.synced(common_dir)?;
+        let main = main_root(common_dir).map(|m| same_dir(&m));
+        let i = all
+            .iter()
+            .position(|s| Some(same_dir(&s.root)) == main)
+            .unwrap_or(0);
+        Ok((!all.is_empty()).then(|| all.swap_remove(i)))
+    }
+
+    /// Unix seconds of the latest ledger row with `column` equal to `value`.
+    fn last_call(&self, column: &str, value: &str) -> Option<i64> {
+        let sql = format!("SELECT MAX(time) FROM ledger WHERE {column} = ?1");
+        self.ops
+            .with_state(|s| Ok(s.conn().query_row(&sql, [value], |r| r.get(0))?))
+            .ok()
+            .flatten()
+    }
+
+    /// Forgets the repo's worktrees in memory, so the next call reloads and refreshes.
+    fn forget_in_memory(&mut self, common_dir: &str) -> Result<()> {
+        for s in self.synced(common_dir)? {
+            self.inner.forget_root(&s.root);
+        }
+        Ok(())
+    }
+
+    fn list(&mut self) -> Result<Value> {
+        let list = self.ops.list()?;
+        let mut repos = Vec::new();
+        for dir in self.known(&list)? {
+            let checkout = self.checkout_of(&dir)?;
+            let (profile, profile_error) = match profile::find(self.home, &checkout) {
+                Ok(l) => (l.map(|l| l.file.to_string_lossy().into_owned()), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            };
+            let synced = self.synced(&dir)?;
+            let (files, symbols) = match self.main_synced(&dir)? {
+                Some(s) => (
+                    store::files_shared(&self.inner.store, s.id)?.len(),
+                    store::worktree_info(&self.inner.store, s.id)?.symbols,
+                ),
+                None => (0, 0),
+            };
+            repos.push(json!({
+                "name": name(self.home, &checkout),
+                "repo": dir,
+                "state": list.state(&dir).name(),
+                "served": list.serves(&dir),
+                "exists": Path::new(&dir).is_dir(),
+                "profile": profile,
+                "profile_error": profile_error,
+                "worktrees": synced.len(),
+                "files": files,
+                "symbols": symbols,
+                "last_call": self.last_call("repo", &dir),
+            }));
+        }
+        Ok(json!({"unlisted": list.unlisted.name(), "repos": repos}))
+    }
+
+    fn add(&mut self, params: &Value) -> Result<Value> {
+        let path = match params["path"].as_str().filter(|p| !p.is_empty()) {
+            Some(p) => self.path(p),
+            None => PathBuf::from(self.cwd.context("the request has no path")?),
+        };
+        let checkout = git::discover_fast(&path)?;
+        let dir = checkout.common_dir.clone();
+        let list = self.ops.list()?;
+        let was = list.state(&dir).name();
+        let applies = profile::find(self.home, &checkout)?;
+        let date = crate::init::today();
+        let base = json!({
+            "name": name(self.home, &checkout),
+            "repo": dir,
+            "worktree": checkout.root,
+            "was": was,
+        });
+        if params["dry_run"].as_bool().unwrap_or(false) {
+            let profile = match &applies {
+                Some(l) => json!({"file": l.file.to_string_lossy(), "exists": true}),
+                None => {
+                    let n = profile::repo_name(&dir);
+                    json!({
+                        "file": crate::init::proposed_file(self.home, &n).to_string_lossy(),
+                        "exists": false,
+                        "text": crate::init::propose(&checkout, &n, &date)?,
+                    })
+                }
+            };
+            let mut out = base;
+            out["dry_run"] = json!(true);
+            out["profile"] = profile;
+            return Ok(out);
+        }
+        let message = crate::init::profile_step(self.home, &checkout, &date)?;
+        registry::set(self.home, &dir, false)?;
+        self.ops.list_changed();
+        self.forget_in_memory(&dir)?;
+        let index = self.inner.index(self.home, &checkout)?;
+        let file = profile::find(self.home, &checkout)?.map(|l| l.file);
+        let mut out = base;
+        out["name"] = json!(name(self.home, &checkout));
+        out["profile"] = json!({
+            "file": file.map(|f| f.to_string_lossy().into_owned()),
+            "written": applies.is_none(),
+            "message": message,
+        });
+        out["index"] = json!(index);
+        Ok(out)
+    }
+
+    fn remove(&mut self, params: &Value) -> Result<Value> {
+        let dir = self.resolve(str_param(params, "repo")?)?;
+        let checkout = self.checkout_of(&dir)?;
+        let repo_name = name(self.home, &checkout);
+        let applies = profile::find(self.home, &checkout).ok().flatten();
+        let mut roots = Vec::new();
+        for s in self.synced(&dir)? {
+            self.inner.drop_worktree(&s.root)?;
+            self.ops.served.forget_worktree(&s.root);
+            roots.push(s.root);
+        }
+        let listed = registry::remove(self.home, &dir)?;
+        self.ops.list_changed();
+        let pruned = self.inner.prune()?;
+        let profiles = self.home.join("profiles");
+        let profile = match applies {
+            Some(l)
+                if params["profile"].as_bool() == Some(true) && l.file.starts_with(&profiles) =>
+            {
+                std::fs::remove_file(&l.file).with_context(|| l.file.display().to_string())?;
+                json!({"file": l.file.to_string_lossy(), "deleted": true})
+            }
+            Some(l) => json!({"file": l.file.to_string_lossy(), "deleted": false}),
+            None => Value::Null,
+        };
+        let list = self.ops.list()?;
+        Ok(json!({
+            "name": repo_name,
+            "repo": dir,
+            "listed": listed,
+            "worktrees": roots,
+            "blobs_pruned": pruned.blobs,
+            "profile": profile,
+            "tracked_again": list.unlisted == Policy::Track,
+        }))
+    }
+
+    fn pause(&mut self, params: &Value, paused: bool) -> Result<Value> {
+        let dir = self.resolve(str_param(params, "repo")?)?;
+        let listed = registry::set(self.home, &dir, paused)?;
+        self.ops.list_changed();
+        self.forget_in_memory(&dir)?;
+        Ok(json!({
+            "name": self.name_of(&dir),
+            "repo": dir,
+            "state": self.ops.list()?.state(&dir).name(),
+            "was_listed": listed,
+        }))
+    }
+
+    fn worktrees(&mut self, params: &Value) -> Result<Value> {
+        let dir = self.resolve(str_param(params, "repo")?)?;
+        let synced = self.synced(&dir)?;
+        let mut rows = Vec::new();
+        for s in &synced {
+            let info = store::worktree_info(&self.inner.store, s.id)?;
+            rows.push(json!({
+                "root": s.root,
+                "exists": Path::new(&s.root).is_dir(),
+                "tracked": info.tracked,
+                "uncommitted": info.overlay,
+                "left_out": info.left_out,
+                "last_call": self.last_call("worktree", &s.root),
+            }));
+        }
+        let unsynced = git_worktrees(&dir).map(|all| {
+            all.iter()
+                .filter(|r| !synced.iter().any(|s| same_dir(&s.root) == same_dir(r)))
+                .count()
+        });
+        Ok(json!({
+            "name": self.name_of(&dir),
+            "repo": dir,
+            "worktrees": rows,
+            "unsynced": unsynced,
+        }))
+    }
+
+    fn forget(&mut self, params: &Value) -> Result<Value> {
+        let arg = str_param(params, "root")?;
+        let path = self.path(arg);
+        let given = git::identity(&path).unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        let rows: Vec<String> = self
+            .inner
+            .store
+            .conn
+            .prepare("SELECT root FROM worktree")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some(root) = rows.into_iter().find(|r| same_dir(r) == same_dir(&given)) else {
+            bail!("{given} is not a synced worktree; `beacon repo worktrees <repo>` lists them");
+        };
+        self.inner.drop_worktree(&root)?;
+        self.ops.served.forget_worktree(&root);
+        let pruned = self.inner.prune()?;
+        Ok(json!({"root": root, "blobs_pruned": pruned.blobs}))
+    }
+
+    /// Syncs and indexes the worktree holding `root` now, as `beacon index` there would.
+    fn sync(&mut self, params: &Value) -> Result<Value> {
+        let checkout = git::discover_fast(&self.path(str_param(params, "root")?))?;
+        let list = self.ops.list()?;
+        if let Some(line) =
+            registry::refusal(&list, &checkout.common_dir, &name(self.home, &checkout))
+        {
+            bail!(line);
+        }
+        let index = self.inner.index(self.home, &checkout)?;
+        Ok(json!({"root": checkout.root, "index": index}))
+    }
+
+    fn exclude(&mut self, params: &Value) -> Result<Value> {
+        let dir = self.resolve(str_param(params, "repo")?)?;
+        let checkout = self.checkout_of(&dir)?;
+        let (search, never, remove) = (
+            strings(params, "search"),
+            strings(params, "never"),
+            strings(params, "remove"),
+        );
+        let mut note = None;
+        if !(search.is_empty() && never.is_empty() && remove.is_empty()) {
+            let (file, text, copied) = self.home_profile(&checkout)?;
+            let edited = edit_exclude(&text, &search, &never, &remove)?;
+            write_profile(&file, &edited)?;
+            note = copied;
+            self.forget_in_memory(&dir)?;
+        }
+        let loaded = profile::find(self.home, &checkout)?;
+        let left_out = match self.main_synced(&dir)? {
+            Some(s) => store::worktree_info(&self.inner.store, s.id)?.left_out,
+            None => Vec::new(),
+        };
+        let text = loaded
+            .as_ref()
+            .and_then(|l| std::fs::read_to_string(&l.file).ok());
+        let (file, search, never) = match &loaded {
+            Some(l) => (
+                Some(l.file.to_string_lossy().into_owned()),
+                l.profile.exclude.search.clone(),
+                l.profile.exclude.never_index.clone(),
+            ),
+            None => (None, Vec::new(), Vec::new()),
+        };
+        Ok(json!({
+            "name": name(self.home, &checkout),
+            "repo": dir,
+            "profile": file,
+            "text": text,
+            "note": note,
+            "search": search,
+            "never_index": never,
+            "left_out": left_out,
+            "left_out_limit": git::UNTRACKED_FOLDER_LIMIT,
+        }))
+    }
+
+    /// The home profile to edit for the checkout, its current text, and a note when it was
+    /// copied from the in-repo profile or newly proposed. Nothing is written here.
+    fn home_profile(&self, checkout: &Checkout) -> Result<(PathBuf, String, Option<String>)> {
+        let profiles = self.home.join("profiles");
+        let n = profile::repo_name(&checkout.common_dir);
+        match profile::find(self.home, checkout)? {
+            Some(l) if l.file.starts_with(&profiles) => {
+                let text = std::fs::read_to_string(&l.file)
+                    .with_context(|| l.file.display().to_string())?;
+                Ok((l.file, text, None))
+            }
+            Some(l) => {
+                let file = crate::init::proposed_file(self.home, &n);
+                let text = std::fs::read_to_string(&l.file)
+                    .with_context(|| l.file.display().to_string())?;
+                let mut doc: toml_edit::DocumentMut = text
+                    .parse()
+                    .with_context(|| format!("profile {}", l.file.display()))?;
+                let repo = doc
+                    .entry("repo")
+                    .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+                let Some(repo) = repo.as_table_like_mut() else {
+                    bail!("[repo] in {} is not a table", l.file.display());
+                };
+                repo.insert("path", toml_edit::value(&checkout.common_dir));
+                let note = format!(
+                    "copied {} to {} with [repo] path set, and edited the copy; the in-repo file is unchanged",
+                    l.file.display(),
+                    file.display()
+                );
+                Ok((file, doc.to_string(), Some(note)))
+            }
+            None => {
+                let file = crate::init::proposed_file(self.home, &n);
+                let text = crate::init::propose(checkout, &n, &crate::init::today())?;
+                let note = format!("no profile applied; proposed one at {}", file.display());
+                Ok((file, text, Some(note)))
+            }
+        }
+    }
+
+    fn folders(&mut self, params: &Value) -> Result<Value> {
+        let dir = self.resolve(str_param(params, "repo")?)?;
+        let checkout = self.checkout_of(&dir)?;
+        let prefix = params["path"]
+            .as_str()
+            .unwrap_or_default()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_matches('/')
+            .to_string();
+        let Some(main) = self.main_synced(&dir)? else {
+            bail!("{} has no synced worktree yet", self.name_of(&dir));
+        };
+        let loaded = profile::find(self.home, &checkout)?;
+        let files = store::files_shared(&self.inner.store, main.id)?;
+        let left_out = store::worktree_info(&self.inner.store, main.id)?.left_out;
+        let under = |path: &str| -> Option<String> {
+            if prefix.is_empty() {
+                Some(path.to_string())
+            } else {
+                path.strip_prefix(&prefix)?
+                    .strip_prefix('/')
+                    .map(str::to_string)
+            }
+        };
+        // Per folder: its file count and the states seen.
+        let mut folders: BTreeMap<String, (usize, [bool; 4])> = BTreeMap::new();
+        for f in files.iter() {
+            let Some(rest) = under(&f.path) else { continue };
+            let Some((first, _)) = rest.split_once('/') else {
+                continue;
+            };
+            let state = match &loaded {
+                Some(l) if l.never_indexed(&f.path) => 2,
+                Some(l) if l.hidden(&f.path) => 1,
+                _ => 0,
+            };
+            let entry = folders.entry(first.to_string()).or_default();
+            entry.0 += 1;
+            entry.1[state] = true;
+        }
+        for lo in &left_out {
+            let Some(rest) = under(lo) else { continue };
+            let first = rest.split('/').next().unwrap_or_default().to_string();
+            folders.entry(first).or_default().1[3] = true;
+        }
+        const NAMES: [&str; 4] = ["indexed", "search-excluded", "never-indexed", "left-out"];
+        let rows: Vec<Value> = folders
+            .into_iter()
+            .map(|(folder, (files, seen))| {
+                let states: Vec<&str> = NAMES
+                    .iter()
+                    .zip(seen)
+                    .filter(|(_, s)| *s)
+                    .map(|(n, _)| *n)
+                    .collect();
+                let path = if prefix.is_empty() {
+                    folder.clone()
+                } else {
+                    format!("{prefix}/{folder}")
+                };
+                let reason = left_out.iter().any(|lo| lo == &path).then(left_out_reason);
+                json!({
+                    "name": folder,
+                    "path": path,
+                    "files": files,
+                    "state": if states.len() == 1 { states[0] } else { "mixed" },
+                    "reason": reason,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "name": name(self.home, &checkout),
+            "repo": dir,
+            "worktree": main.root,
+            "path": prefix,
+            "folders": rows,
+        }))
+    }
+}
+
+fn left_out_reason() -> String {
+    format!(
+        "left out for size: more than {} untracked files",
+        git::UNTRACKED_FOLDER_LIMIT
+    )
+}
+
+/// The main worktree's root of a non-bare repo: the folder holding `.git`.
+fn main_root(common_dir: &str) -> Option<String> {
+    common_dir
+        .trim_end_matches('/')
+        .strip_suffix("/.git")
+        .map(str::to_string)
+}
+
+/// Every worktree git knows for the repo, main and linked, as canonical roots; `None` when
+/// the repository cannot be opened.
+fn git_worktrees(common_dir: &str) -> Option<Vec<String>> {
+    let repo = gix::open_opts(common_dir, gix::open::Options::isolated()).ok()?;
+    let mut roots = Vec::new();
+    if let Some(main) = main_root(common_dir)
+        && Path::new(&main).is_dir()
+    {
+        roots.push(main);
+    }
+    for proxy in repo.worktrees().ok()? {
+        if let Ok(base) = proxy.base()
+            && let Ok(id) = git::identity(&base)
+        {
+            roots.push(id);
+        }
+    }
+    Some(roots)
+}
+
+/// Adds and removes exclusion patterns in a profile's text, keeping its comments and order.
+fn edit_exclude(
+    text: &str,
+    search: &[String],
+    never: &[String],
+    remove: &[String],
+) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().context("the profile does not parse")?;
+    let exclude = doc
+        .entry("exclude")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let Some(exclude) = exclude.as_table_like_mut() else {
+        bail!("[exclude] in the profile is not a table");
+    };
+    for (key, add) in [("search", search), ("never_index", never)] {
+        if add.is_empty() {
+            continue;
+        }
+        let item = exclude
+            .entry(key)
+            .or_insert(toml_edit::value(toml_edit::Array::new()));
+        let Some(array) = item.as_array_mut() else {
+            bail!("exclude.{key} in the profile is not a list");
+        };
+        for pattern in add {
+            if !array.iter().any(|v| v.as_str() == Some(pattern)) {
+                array.push(pattern.as_str());
+            }
+        }
+    }
+    for pattern in remove {
+        let mut found = false;
+        for key in ["search", "never_index"] {
+            if let Some(array) = exclude.get_mut(key).and_then(|i| i.as_array_mut()) {
+                let before = array.len();
+                array.retain(|v| v.as_str() != Some(pattern));
+                found |= array.len() != before;
+            }
+        }
+        if !found {
+            bail!("{pattern} is in neither exclude list of the profile");
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Writes a profile only if it parses: to a temporary file beside it, checked, then renamed
+/// over it. A profile that does not parse is not written, and the error says why.
+fn write_profile(file: &Path, text: &str) -> Result<()> {
+    let dir = file.parent().context("a profile path has no folder")?;
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    // Not `.toml`, so the daemon's profile lookup never reads it.
+    let tmp = file.with_extension(format!("toml.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).with_context(|| tmp.display().to_string())?;
+    if let Err(e) = profile::parse(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).context("the edited profile would not parse, so nothing was written");
+    }
+    std::fs::rename(&tmp, file).with_context(|| file.display().to_string())
+}
+
+/// Seconds since the epoch as `YYYY-MM-DD HH:MM` UTC, or `never`.
+fn when(v: &Value) -> String {
+    let Some(t) = v
+        .as_i64()
+        .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+    else {
+        return "never".to_string();
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute()
+    )
+}
+
+fn lines(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The text a `beacon repo` command prints for a method's JSON answer.
+pub fn render(method: &str, v: &Value) -> String {
+    let s = |key: &str| v[key].as_str().unwrap_or_default().to_string();
+    match method {
+        "repo.list" => {
+            let mut out = vec![format!("unlisted repos: {}", s("unlisted"))];
+            let repos = v["repos"].as_array().cloned().unwrap_or_default();
+            if repos.is_empty() {
+                out.push("no repos known yet".to_string());
+            }
+            for r in repos {
+                let mut state = r["state"].as_str().unwrap_or_default().to_string();
+                if r["exists"] == json!(false) {
+                    state.push_str(", folder missing");
+                }
+                out.push(format!(
+                    "{}  {}  {state}\n  profile: {}\n  {} worktrees, {} files, {} symbols, last call {}",
+                    r["name"].as_str().unwrap_or_default(),
+                    r["repo"].as_str().unwrap_or_default(),
+                    r["profile"]
+                        .as_str()
+                        .or(r["profile_error"].as_str())
+                        .unwrap_or("none"),
+                    r["worktrees"],
+                    r["files"],
+                    r["symbols"],
+                    when(&r["last_call"])
+                ));
+            }
+            out.join("\n")
+        }
+        "repo.add" if v["dry_run"] == json!(true) => {
+            let p = &v["profile"];
+            let mut out = format!(
+                "would track {} ({}), now {}\nwould sync and index {}",
+                s("name"),
+                s("repo"),
+                s("was"),
+                s("worktree")
+            );
+            if p["exists"] == json!(true) {
+                out.push_str(&format!(
+                    "\nprofile: {} applies; left unchanged",
+                    p["file"].as_str().unwrap_or_default()
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\nwould write the profile {}:\n{}",
+                    p["file"].as_str().unwrap_or_default(),
+                    p["text"].as_str().unwrap_or_default().trim_end()
+                ));
+            }
+            out
+        }
+        "repo.add" => format!(
+            "tracking {} ({})\n{}\n{}",
+            s("name"),
+            s("repo"),
+            v["profile"]["message"].as_str().unwrap_or_default(),
+            s("index")
+        ),
+        "repo.remove" => {
+            let mut out = format!("removed {} ({})", s("name"), s("repo"));
+            out.push_str(if v["listed"] == json!(true) {
+                "\nremoved its entry from the repo list"
+            } else {
+                "\nit was not in the repo list"
+            });
+            for root in lines(&v["worktrees"]) {
+                out.push_str(&format!("\nremoved the index data of {root}"));
+            }
+            out.push_str(&format!("\npruned {} blobs", v["blobs_pruned"]));
+            match v["profile"]["file"].as_str() {
+                Some(f) if v["profile"]["deleted"] == json!(true) => {
+                    out.push_str(&format!("\ndeleted the profile {f}"));
+                }
+                Some(f) => out.push_str(&format!("\nkept the profile {f}")),
+                None => {}
+            }
+            out.push_str("\nkept its notes, ledger rows and task packs");
+            if v["tracked_again"] == json!(true) {
+                out.push_str(
+                    "\nunlisted repos are tracked, so it is tracked again on the next call from it",
+                );
+            }
+            out
+        }
+        "repo.pause" | "repo.resume" => {
+            format!("{} ({}) is {}", s("name"), s("repo"), s("state"))
+        }
+        "repo.worktrees" => {
+            let mut out = vec![format!("{} ({})", s("name"), s("repo"))];
+            for w in v["worktrees"].as_array().cloned().unwrap_or_default() {
+                let missing = if w["exists"] == json!(false) {
+                    "  folder missing"
+                } else {
+                    ""
+                };
+                out.push(format!(
+                    "{}{missing}\n  {} tracked, {} uncommitted, last call {}",
+                    w["root"].as_str().unwrap_or_default(),
+                    w["tracked"],
+                    w["uncommitted"],
+                    when(&w["last_call"])
+                ));
+                for lo in lines(&w["left_out"]) {
+                    out.push(format!("  left out {lo}/: {}", left_out_reason()));
+                }
+            }
+            if v["worktrees"].as_array().is_none_or(|a| a.is_empty()) {
+                out.push("no synced worktrees".to_string());
+            }
+            if let Some(n) = v["unsynced"].as_u64()
+                && n > 0
+            {
+                out.push(format!("{n} more git worktrees are not synced yet"));
+            }
+            out.join("\n")
+        }
+        "repo.sync" => s("index"),
+        "repo.forget" => format!(
+            "forgot {}; pruned {} blobs\nit is synced again on the next call from it",
+            s("root"),
+            v["blobs_pruned"]
+        ),
+        "repo.exclude" => {
+            let mut out = vec![format!("{} ({})", s("name"), s("repo"))];
+            if let Some(note) = v["note"].as_str() {
+                out.push(note.to_string());
+            }
+            out.push(format!(
+                "profile: {}",
+                v["profile"].as_str().unwrap_or("none")
+            ));
+            out.push(format!("search: {}", lines(&v["search"]).join(", ")));
+            out.push(format!(
+                "never_index: {}",
+                lines(&v["never_index"]).join(", ")
+            ));
+            for lo in lines(&v["left_out"]) {
+                out.push(format!("left out {lo}/: {}", left_out_reason()));
+            }
+            out.join("\n")
+        }
+        "repo.folders" => {
+            let mut out = vec![format!(
+                "{}/{}",
+                s("worktree"),
+                v["path"].as_str().unwrap_or_default()
+            )];
+            for f in v["folders"].as_array().cloned().unwrap_or_default() {
+                let mut line = format!(
+                    "{}/  {} files  {}",
+                    f["name"].as_str().unwrap_or_default(),
+                    f["files"],
+                    f["state"].as_str().unwrap_or_default()
+                );
+                if let Some(r) = f["reason"].as_str() {
+                    line.push_str(&format!("  ({r})"));
+                }
+                out.push(line);
+            }
+            if out.len() == 1 {
+                out.push("no folders".to_string());
+            }
+            out.join("\n")
+        }
+        "repo.unlisted" => format!("unlisted repos: {}  ({})", s("policy"), s("file")),
+        _ => v.to_string(),
+    }
+}

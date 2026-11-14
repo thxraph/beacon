@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beacon</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="bar">
+  <div class="wrap head">
+    <div class="brand">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#f0a93a" stroke-width="2" stroke-linecap="square"><path d="M12 9v12"></path><path d="M8.5 21h7"></path><circle cx="12" cy="6" r="2.5"></circle><path d="M6.5 2.5a7 7 0 0 0 0 7"></path><path d="M17.5 2.5a7 7 0 0 1 0 7"></path></svg>
+      <span class="brand-name">Beacon</span>
+      <span id="version" class="mono label"></span>
+    </div>
+    <div class="daemon">
+      <span id="daemon-dot" class="dot" aria-hidden="true"></span>
+      <span id="daemon-state">Connecting to the daemon</span>
+      <span id="daemon-info" class="mono muted small"></span>
+    </div>
+  </div>
+  <nav class="wrap tabs" aria-label="Sections">
+    <a class="tab" href="#repos" data-tab="repos">Repos</a>
+    <a class="tab" href="#settings" data-tab="settings">Settings</a>
+  </nav>
+</header>
+<main id="app" class="wrap"></main>
+<dialog id="dialog"></dialog>
+<script src="/app.js"></script>
+</body>
+</html>

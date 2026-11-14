@@ -139,6 +139,22 @@ fn check_grammars(r: &mut Report) {
 }
 
 fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
+    match crate::registry::load(home) {
+        Ok(list) => {
+            let name = crate::repo::name(home, c);
+            match crate::registry::refusal(&list, &c.common_dir, &name) {
+                Some(line) => println!("note: {line}"),
+                None => r.ok(format!(
+                    "repo state: {}",
+                    crate::repo::state_line(&list, &c.common_dir)
+                )),
+            }
+        }
+        Err(e) => r.problem(
+            format!("the repo list does not parse ({e:#})"),
+            "fix that file",
+        ),
+    }
     // `status` answers from the store without refreshing it.
     let status = crate::client::Client::connect(home)
         .and_then(|mut client| client.call("status", serde_json::json!({"cwd": c.root.as_str()})));
