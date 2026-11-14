@@ -50,6 +50,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | --- | --- |
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
+| `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
 
 ## The index store
@@ -111,10 +112,19 @@ Every candidate whose path contains a term gets +8. Stage 1 hits always rank fir
 
 **The refresh window.** Before `locate` and `read` the daemon syncs the calling worktree and indexes its new blobs, unless it did so less than `BEACON_REFRESH_MS` milliseconds ago (default 2000; `0` refreshes every time). The value is read from the daemon's environment when it starts, which is the environment of the client that started it. `index` always refreshes; `status` never does, and reports how many refreshes this daemon made for the worktree. Inside the window an edit is not seen yet: `locate` answers from the last refresh, and `read` of an overlay file edited since then fails with `changed since the last refresh; try again` rather than mixing old line numbers with new text.
 
+## beacon run
+
+`beacon run [--budget N] -- <program> [args...]` runs a test or build command and prints only what an agent needs. Decision [0012](decisions/0012-run-output-trimming.md) records why.
+
+- **Running.** The program is started directly, without a shell and without the daemon, in the current folder with stdin closed. Stdout and stderr are read line by line by two threads into one buffer, so they interleave as closely as two pipes allow. On Windows a bare name (no separator, no extension) is looked up on `PATH` with each `PATHEXT` extension, so `pnpm` finds `pnpm.cmd`. A program that cannot start gives `beacon run: cannot start <program>: <reason>` and exit 127; otherwise Beacon exits with the command's status (128 plus the signal number when a signal ended it on Unix).
+- **The log.** Everything the command printed goes unchanged to `<home>/logs/run-<UTC yyyymmddThhmmssZ>-<pid>.log`. Before each run all but the 50 newest `run-*.log` files (by name, which sorts by time) are deleted.
+- **The answer.** A header `exit <status> after <seconds> s; <N> lines; full log: <path>`, then the output with ANSI escapes removed and invalid UTF-8 replaced. If header and output fit in the budget (800 tokens by default, bytes / 4) the whole output follows. Otherwise the last 15 lines are kept, and on a non-zero exit failure blocks are added from the top (a failure line with 2 lines before and 6 after) until the next block would not fit; every run of skipped lines becomes `… <n> lines left out`.
+- **A failure line** contains `FAIL`, `failed`, `✗`, `×`, `✖`, `not ok`, `panicked at`, `AssertionError`, `Traceback`, or `error` in any case directly followed by `:` or `[` (so `TypeError:` counts too). The list is `FAILURE_MARKS` in `src/run.rs`.
+
 ## What comes next (from the spec)
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Tools.** `pack`, `schema`, `impact`, `note` and `run`, each answering under a token budget, and the MCP server that exposes them with `locate` and `read`.
+- **Tools.** `pack`, `schema`, `impact` and `note`, each answering under a token budget, and the MCP server that exposes them with `locate` and `read`.
 
 The order these are built in is in [build-plan.md](build-plan.md).

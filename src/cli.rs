@@ -45,6 +45,9 @@ pub enum Command {
     },
     /// Runs a test or build command and trims its output
     Run {
+        /// Tokens the printed answer may use
+        #[arg(long, default_value_t = crate::budget::DEFAULT_BUDGET)]
+        budget: usize,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
