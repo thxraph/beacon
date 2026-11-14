@@ -144,8 +144,10 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/ops.rs`: the four methods through the daemon and the CLI, and the 3,000-file timing (ignored).
 - `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards `locate` and `read` to the daemon.
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
-- `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger; `beacon ledger`'s report.
+- `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger and notes; `beacon ledger`'s report.
 - `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
+- `src/note.rs`: notes (decisions, dead ends, handoffs) in `state.db` per repo and branch; the resume block.
+- `tests/note.rs`: notes in-process against temp repos, and through the CLI.
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests.
 - `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `src/run.rs`: `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget.

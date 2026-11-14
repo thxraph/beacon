@@ -25,12 +25,13 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/locate.rs` | `locate`: finds and ranks candidates in one worktree's effective view and cuts them to the budget. |
 | `src/docs.rs` | The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read` uses. |
 | `src/read.rs` | `read`: the source lines a pointer or a path and symbol name, following a stale pointer to the moved symbol. |
-| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate` and `read` for the caller's worktree, the refresh window, and a ledger row per `locate` and `read`. |
-| `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate` and `read` to the daemon. |
-| `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger), and the `beacon ledger` report. |
+| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate`, `read` and `note` for the caller's worktree, the refresh window, and a ledger row per `locate`, `read` and `note`. |
+| `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate`, `read` and `note` to the daemon. |
+| `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger and notes), and the `beacon ledger` report. |
+| `src/note.rs` | Notes: decisions, dead ends and handoffs per repo and branch, `--list`, `--delete`, and the resume block. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]` and `beacon read <pointer | path symbol> [--budget N]`. Outside a git worktree these four fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), and `beacon ledger [--days N]` prints the usage ledger.
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]` and `beacon read <pointer | path symbol> [--budget N]`. `beacon note` (below) also goes through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), and `beacon ledger [--days N]` prints the usage ledger.
 
 ## Reading Claude Code transcripts
 
@@ -52,7 +53,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | Path | Holds |
 | --- | --- |
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
-| `~/.beacon/state.db` | The ledger (below). Original data: never dropped |
+| `~/.beacon/state.db` | The ledger and notes (below). Original data: never dropped |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
 | `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
@@ -124,15 +125,15 @@ Every candidate whose path contains a term gets +8. Stage 1 hits always rank fir
 `beacon serve --mcp` is what an agent session starts. It speaks the Model Context Protocol over stdin and stdout: JSON-RPC 2.0, one message per line, written by hand without an SDK or async runtime ([decision 0010](decisions/0010-mcp-by-hand-and-state-file.md)). It implements the `initialize` handshake of protocol revisions 2024-11-05 to 2025-11-25, answering with the client's version when it is one of those and 2025-11-25 otherwise.
 
 - **Messages.** `initialize` (answered at once, without the daemon; only the `tools` capability), `notifications/initialized`, `ping`, `tools/list` and `tools/call`. Any other request gets -32601, so a client probing with the newer revision's `server/discover` falls back to `initialize`; other notifications are ignored. A line that is not JSON gets -32700 and the process carries on. End of stdin ends it with status 0. Nothing but replies is written to stdout.
-- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`) goes to `read`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
+- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`) goes to `read`; `note` (`kind`, `text`, `pointers`, `module`) goes to `note`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
 - **Daemon connection.** Opened on the first tool call through `Client::connect` (which starts or replaces the daemon) and kept. A call on the kept connection that fails for any reason other than an error answered by the daemon drops the connection and is retried once on a new one, which covers a daemon that replaced itself.
 - **Context.** Each call carries `cwd`, the process's working folder at start, and `session`. The session is `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the stdio MCP servers it starts, or else 16 hex characters from a randomly keyed hash of the pid and the time.
-- **Routing rule.** `assets/routing-rule.md`, embedded in the binary, is sent as the `initialize` result's `instructions`, so the agent gets it without anything being written into its own instruction files. It says when to use `locate` and `read` instead of shell searches and whole-file reads.
-- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 297 now.
+- **Routing rule.** `assets/routing-rule.md`, embedded in the binary, is sent as the `initialize` result's `instructions`, so the agent gets it without anything being written into its own instruction files. It says when to use `locate` and `read` instead of shell searches and whole-file reads, and when to save a `note`.
+- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 432 now.
 
 ## The state file and the ledger
 
-`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger. WAL mode, 5-second busy timeout.
+`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger, step 2 the `note` table (see Notes). WAL mode, 5-second busy timeout.
 
 | Column | Holds |
 | --- | --- |
@@ -140,12 +141,12 @@ Every candidate whose path contains a term gets +8. Stage 1 hits always rank fir
 | `time` | Unix seconds when the call finished |
 | `session` | The MCP process's session id, or `cli` for a command-line call |
 | `repo`, `worktree` | The caller's common git dir and worktree root; NULL when the folder is not in one |
-| `tool` | `locate` or `read` |
+| `tool` | `locate`, `read` or `note` |
 | `request_bytes` | Bytes of the call's parameters as JSON, without `cwd` and `session` |
 | `served_bytes`, `tokens` | Bytes and `budget::tokens` of the text served: the answer, or the error message for a failed call |
 | `millis`, `ok` | Time spent in the handler, including the refresh; 1 if it succeeded |
 
-The query text and any served content are never stored. The daemon writes one row per `locate` and `read` after computing the answer, opening the file on its first call (only the daemon that owns the socket gets calls). A failed write is dropped and never fails the call.
+The query text, note text and any served content are never stored. The daemon writes one row per `locate`, `read` and `note` after computing the answer, opening the file on its first call (only the daemon that owns the socket gets calls). A failed write is dropped and never fails the call.
 
 `beacon ledger [--days N]` (default 14) opens the file read-only, without the daemon, and works outside a repo. It prints the totals, a table by tool (calls, failed, bytes served, tokens, median ms), the 20 most recent sessions (first and last time in UTC, calls, tokens), and the fixed overhead per session from the size cap above. With no file or no rows in the window it prints `no calls recorded`.
 
@@ -178,10 +179,44 @@ A section found several ways keeps its best score. Results sort by the number of
 - **The answer.** A header `exit <status> after <seconds> s; <N> lines; full log: <path>`, then the output with ANSI escapes removed and invalid UTF-8 replaced. If header and output fit in the budget (800 tokens by default, bytes / 4) the whole output follows. Otherwise the last 15 lines are kept, and on a non-zero exit failure blocks are added from the top (a failure line with 2 lines before and 6 after) until the next block would not fit; every run of skipped lines becomes `… <n> lines left out`.
 - **A failure line** contains `FAIL`, `failed`, `✗`, `×`, `✖`, `not ok`, `panicked at`, `AssertionError`, `Traceback`, or `error` in any case directly followed by `:` or `[` (so `TypeError:` counts too). The list is `FAILURE_MARKS` in `src/run.rs`.
 
+## Notes
+
+Decision [0015](decisions/0015-notes.md) records why notes work this way. Notes are original data: they live in `<home>/state.db` (step 2), never in `index.db`, so dropping or rebuilding the index keeps them. All note calls go through the daemon's `note` method, and the caller's worktree decides the repo and the branch.
+
+| Column | Holds |
+| --- | --- |
+| `id` | Autoincrement key, shown as `#<id>` |
+| `time` | Unix seconds when it was saved |
+| `repo` | The checkout's common git dir, so every worktree of a repo sees the same notes |
+| `branch` | The current branch name, or `detached:<worktree root>` when HEAD is detached |
+| `kind` | `decision`, `dead-end` or `handoff` |
+| `module`, `text` | An optional tag (not for handoffs) and the text, at most 4,000 characters, trimmed |
+| `pointers` | A JSON array of strings, stored as given |
+| `expires` | Unix seconds; NULL except for dead ends |
+
+- **Decisions** belong to the repo: listed on every branch, never expire. `beacon note decision <text> [--module M] [--pointer P]...` prints `saved decision #<id>` (` for module M` when tagged). `note::module_decisions` returns a module's decisions, newest first, for the module pack.
+- **Dead ends** belong to the branch and expire 14 days after they are saved. `beacon note dead-end <text> ...` prints `saved dead end #<id>, kept until <UTC date>`. Expired notes are never shown and are deleted whenever a note is saved.
+- **Handoffs** belong to the branch; every handoff is kept, but only the newest (by time, then id) is the branch's handoff. `beacon note handoff <text> [--pointer P]...` saves one and prints the resume block; with no text it prints the block, or `no handoff saved for branch <b>`.
+- **`beacon note --list [--module M]`** prints live notes newest first, one line each, `#<id>  <kind>  <UTC date>  <module>  branch <b>  <text>` (module only when tagged, branch only for dead ends and handoffs, the text on one line and cut to 120 characters), cut to the budget like `locate`. It shows decisions of every branch and the current branch's dead ends and newest handoff; `no notes` when empty. **`--delete <id>`** deletes a note of this repo, and an id of another repo is an error.
+- **The resume block**, `note::resume_block`, is what a session starting on the branch will be handed:
+
+```
+handoff for branch <b>, saved <YYYY-MM-DD HH:MM:SS> UTC
+<text>
+pointers:
+<one pointer per line>
+dead ends on this branch:
+- <text> (#<id>)
+```
+
+The `pointers:` and dead-end parts are left out when empty; dead ends are newest first. A block over the budget (800 by default) is cut at the byte limit and ends with `… cut at the budget`.
+
+Invalid argument combinations (`--list` or `--delete` with a kind, text or pointer, `--delete` with `--module`, no text for a decision or dead end, `--module` on a handoff, `--pointer` on a handoff without text) are usage errors with status 2; empty or too long text is an error from the daemon with status 1.
+
 ## What comes next (from the spec)
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Tools.** `pack`, `schema`, `impact` and `note`, each answering under a token budget, added to the MCP server next to `locate` and `read`.
+- **Tools.** `pack`, `schema` and `impact`, each answering under a token budget, added to the MCP server next to `locate` and `read`.
 
 The order these are built in is in [build-plan.md](build-plan.md).

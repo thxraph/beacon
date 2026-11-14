@@ -50,6 +50,14 @@ pub fn identity(path: &Path) -> Result<String> {
     Ok(s.replace('\\', "/"))
 }
 
+/// The checkout's current branch name, or `detached:<root>` when HEAD is detached.
+pub fn branch(c: &Checkout) -> Result<String> {
+    Ok(match open(c)?.head_name()? {
+        Some(name) => name.shorten().to_str_lossy().into_owned(),
+        None => format!("detached:{}", c.root),
+    })
+}
+
 fn open(c: &Checkout) -> Result<gix::Repository> {
     Ok(gix::open(&c.root)?)
 }

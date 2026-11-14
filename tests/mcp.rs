@@ -187,7 +187,7 @@ fn a_session_through_the_mcp_process() {
     assert!(instructions.contains("locate"), "{instructions}");
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
-    // 2. tools/list: exactly locate and read, within the size cap.
+    // 2. tools/list: exactly locate, read and note, within the size cap.
     let list = mcp.request(3, "tools/list", json!({}))["result"].clone();
     let names: Vec<&str> = list["tools"]
         .as_array()
@@ -195,7 +195,7 @@ fn a_session_through_the_mcp_process() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["locate", "read"]);
+    assert_eq!(names, ["locate", "read", "note"]);
     for t in list["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
@@ -225,7 +225,15 @@ fn a_session_through_the_mcp_process() {
         .trim_end()
     );
 
-    // 4. Failures, and the process keeps answering.
+    // 4. A note, saved for the repo.
+    let saved = mcp.call(
+        10,
+        "note",
+        json!({"kind": "decision", "text": "Carts sum lazily.", "pointers": ["src/cart.ts"], "module": "cart"}),
+    );
+    assert_eq!(text(&saved), "saved decision #1 for module cart", "{saved}");
+
+    // 5. Failures, and the process keeps answering.
     let missing = mcp.call(
         6,
         "read",
@@ -245,15 +253,28 @@ fn a_session_through_the_mcp_process() {
     assert_eq!(mcp.request(9, "ping", json!({}))["result"], json!({}));
     mcp.finish();
 
-    // 5. The ledger shows the session's three calls, then a cli session.
+    // 6. `beacon note --list` shows the note; the ledger shows the session's four calls, with
+    // one for note, then a cli session.
+    let listed = beacon(&repo, &home, &["note", "--list"]);
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).ends_with(
+            "  cart  Carts sum lazily.
+"
+        ),
+        "{listed:?}"
+    );
     let out = ledger(&dir, &home);
     assert_eq!(
         sessions(&out),
-        [("test-session-1".into(), "3".into())],
+        [
+            ("cli".into(), "1".into()),
+            ("test-session-1".into(), "4".into())
+        ],
         "{out}"
     );
-    assert!(out.starts_with("3 calls, "), "{out}");
+    assert!(out.starts_with("5 calls, "), "{out}");
     assert!(out.contains("| read | 2 | 1 |"), "{out}");
+    assert!(out.contains("| note | 2 | 0 |"), "{out}");
     assert!(
         out.trim_end().ends_with(&format!(
             "fixed overhead per session: {} tokens (tool definitions and routing rule)",
@@ -266,8 +287,8 @@ fn a_session_through_the_mcp_process() {
     assert_eq!(
         sessions(&out),
         [
-            ("cli".into(), "1".into()),
-            ("test-session-1".into(), "3".into())
+            ("cli".into(), "2".into()),
+            ("test-session-1".into(), "4".into())
         ],
         "{out}"
     );

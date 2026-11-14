@@ -51,13 +51,22 @@ pub enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Records a decision, dead end or handoff
+    /// Records a decision, dead end or handoff, or lists or deletes notes
     Note {
-        #[arg(value_enum)]
-        kind: NoteKind,
-        text: String,
+        #[arg(value_enum, required_unless_present_any = ["list", "delete"])]
+        kind: Option<NoteKind>,
+        /// Required for decision and dead-end; a handoff without text prints the branch's handoff
+        text: Option<String>,
+        #[arg(long)]
+        module: Option<String>,
         #[arg(long)]
         pointer: Vec<String>,
+        /// Lists the repo's live notes
+        #[arg(long, conflicts_with_all = ["kind", "text", "pointer", "delete"])]
+        list: bool,
+        /// Deletes the note with this id
+        #[arg(long, conflicts_with_all = ["kind", "text", "pointer", "module"])]
+        delete: Option<i64>,
     },
     /// Prints token and call figures by session and task
     Ledger {
