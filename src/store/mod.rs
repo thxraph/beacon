@@ -5,7 +5,7 @@ mod prune;
 mod sync;
 
 pub use prune::{PruneStats, prune};
-pub use sync::{SyncStats, sync};
+pub use sync::{SyncStats, sync, sync_except};
 
 use crate::git::Hash;
 use anyhow::{Context, Result};
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
 /// differs from this, every table is dropped and recreated.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE repo(
@@ -42,9 +42,16 @@ CREATE TABLE view(
     path TEXT NOT NULL,
     source INTEGER NOT NULL,
     hash BLOB,
+    size INTEGER,
+    mtime INTEGER,
     PRIMARY KEY (worktree_id, path, source)
 ) WITHOUT ROWID;
 CREATE INDEX view_hash ON view(hash);
+CREATE TABLE left_out(
+    worktree_id INTEGER NOT NULL REFERENCES worktree(id),
+    path TEXT NOT NULL,
+    PRIMARY KEY (worktree_id, path)
+) WITHOUT ROWID;
 CREATE TABLE symbol(
     id INTEGER PRIMARY KEY,
     blob_id INTEGER NOT NULL REFERENCES blob(id),
@@ -110,6 +117,8 @@ pub struct WorktreeInfo {
     pub symbols: usize,
     /// Markdown sections of the indexed blobs.
     pub doc_sections: usize,
+    /// Untracked folders the last sync left out, without a trailing `/`.
+    pub left_out: Vec<String>,
 }
 
 impl Store {
@@ -385,6 +394,11 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
             _ => unindexed += 1,
         }
     }
+    let left_out = store
+        .conn
+        .prepare("SELECT path FROM left_out WHERE worktree_id = ?1 ORDER BY path")?
+        .query_map([worktree_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(WorktreeInfo {
         tracked: count(INDEX)?,
         overlay: count(OVERLAY)?,
@@ -394,6 +408,7 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
         skipped,
         symbols,
         doc_sections,
+        left_out,
     })
 }
 

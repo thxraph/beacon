@@ -171,6 +171,9 @@ fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
             "{} is indexed; {pending} contents not yet indexed",
             c.root
         ));
+        for l in status.lines().filter(|l| l.starts_with("left out ")) {
+            println!("note: {l}");
+        }
     }
     let loaded = match crate::profile::find(home, c) {
         Ok(Some(l)) => l,

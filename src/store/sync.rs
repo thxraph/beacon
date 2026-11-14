@@ -4,17 +4,31 @@ use anyhow::Result;
 use rusqlite::params;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncStats {
     pub index_reread: bool,
     pub tracked: usize,
     pub tracked_changed: usize,
     pub overlay: usize,
     pub new_blobs: usize,
+    /// Untracked folders left out of the overlay, without a trailing `/`.
+    pub left_out: Vec<String>,
+    /// Overlay files read and hashed; the others kept their hash from the last sync.
+    pub files_read: usize,
 }
 
 /// Brings the worktree's view up to date with git, in one transaction.
 pub fn sync(store: &mut Store, checkout: &Checkout) -> Result<SyncStats> {
+    sync_except(store, checkout, &|_| false)
+}
+
+/// Like [`sync`], but a modified or untracked file whose path `never` accepts is not read and
+/// gets no overlay row.
+pub fn sync_except(
+    store: &mut Store,
+    checkout: &Checkout,
+    never: &dyn Fn(&str) -> bool,
+) -> Result<SyncStats> {
     let tx = store.conn.transaction()?;
 
     tx.execute(
@@ -79,16 +93,51 @@ pub fn sync(store: &mut Store, checkout: &Checkout) -> Result<SyncStats> {
         n as usize
     };
 
-    let overlay = git::overlay(checkout)?;
+    let known: HashMap<String, (git::Hash, git::Stat)> = tx
+        .prepare(
+            "SELECT path, hash, size, mtime FROM view WHERE worktree_id = ?1 AND source = ?2
+             AND hash IS NOT NULL AND size IS NOT NULL AND mtime IS NOT NULL",
+        )?
+        .query_map(params![wt, OVERLAY], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .filter_map(|row| match row {
+            Ok((path, hash, size, mtime)) => {
+                let hash = hash.try_into().ok()?;
+                Some(Ok((path, (hash, (size as u64, mtime)))))
+            }
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<rusqlite::Result<_>>()?;
+    let overlay = git::overlay(checkout, never, &known)?;
     tx.execute(
         "DELETE FROM view WHERE worktree_id = ?1 AND source = ?2",
         params![wt, OVERLAY],
     )?;
+    tx.execute("DELETE FROM left_out WHERE worktree_id = ?1", [wt])?;
     {
-        let mut put = tx
-            .prepare("INSERT INTO view(worktree_id, path, source, hash) VALUES (?1, ?2, ?3, ?4)")?;
-        for (path, hash) in &overlay {
-            put.execute(params![wt, path, OVERLAY, hash.as_ref().map(|h| &h[..])])?;
+        let mut put = tx.prepare(
+            "INSERT INTO view(worktree_id, path, source, hash, size, mtime)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for (path, hash, stat) in &overlay.files {
+            put.execute(params![
+                wt,
+                path,
+                OVERLAY,
+                hash.as_ref().map(|h| &h[..]),
+                stat.map(|s| s.0 as i64),
+                stat.map(|s| s.1)
+            ])?;
+        }
+        let mut put = tx.prepare("INSERT INTO left_out(worktree_id, path) VALUES (?1, ?2)")?;
+        for path in &overlay.left_out {
+            put.execute(params![wt, path])?;
         }
     }
 
@@ -114,8 +163,10 @@ pub fn sync(store: &mut Store, checkout: &Checkout) -> Result<SyncStats> {
         index_reread,
         tracked,
         tracked_changed,
-        overlay: overlay.len(),
+        overlay: overlay.files.len(),
         new_blobs,
+        left_out: overlay.left_out,
+        files_read: overlay.read,
     })
 }
 
