@@ -47,4 +47,5 @@ Use `--release`: a debug build's times say little about the daemon users run.
 - Tests that need a git repo create one in a temp folder and set `core.autocrlf` explicitly, so results do not depend on the machine's git config.
 - Tests never call the real `claude`. The bench tests use `examples/fake_agent.rs`, found by asking cargo where it built it (`cargo build --example fake_agent --message-format=json`), not by guessing a path.
 - Shell commands used in tests must exist on both systems.
+- To hold a request in a real daemon (a stopping daemon finishing a request, a page request during a shutdown), start it with `BEACON_TEST_SLEEP` set: its method `test.sleep` with `{"ms": N}` sleeps N milliseconds. Without the variable the method does not exist.
 - Windows quirk: removing a worktree whose folder is the current directory of a running shell fails with "Permission denied". Leave the folder before removing it.

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const ALPHA: &str =
     "export function alpha() {\n  const a = 1;\n  const b = 2;\n  return a + b;\n}\n";
@@ -333,7 +334,7 @@ fn clear_and_compact_make_a_running_daemon_forget_the_session() {
 }
 
 /// After `/clear` the hook reports a new session id while the MCP process keeps its old one:
-/// the clear forgets every session of the worktree, and a compact under another id does not.
+/// the clear forgets every session of the worktree.
 #[test]
 fn a_clear_under_a_new_session_id_forgets_the_worktrees_sessions() {
     let (repo, home) = setup("hook-clear");
@@ -341,7 +342,6 @@ fn a_clear_under_a_new_session_id_forgets_the_worktrees_sessions() {
     let mut c = daemon(&repo, &home);
     let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
     let source = read(&mut c, &repo, Some("sess-1"), sym.clone());
-    session_start_as(&repo, &home, "compact", "sess-2");
     assert!(read(&mut c, &repo, Some("sess-1"), sym.clone()).contains(MARKER));
     session_start_as(&repo, &home, "clear", "sess-2");
     assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
@@ -415,4 +415,103 @@ fn a_repeated_read_through_the_mcp_process() {
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));
     assert!(beacon::mcp::overhead_tokens() <= 700);
+}
+
+/// B1: `beacon hook session-start` with `source` `clear` does not wait on the daemon while
+/// a stopping daemon finishes a long request, and while a running daemon sits on `forget`.
+#[test]
+fn the_session_start_hook_never_waits_on_the_daemon() {
+    let (repo, home) = setup("hook-busy");
+    std::fs::create_dir_all(&home).unwrap();
+    let _guard = Guard(home.clone());
+    // A first run creates `state.db` and starts cold.
+    session_start(&repo, &home, "startup");
+    // Alone, a `clear` takes about 0.6 s here (0.1 s of work and the 0.5 s cap on `forget`),
+    // but under parallel tests the process start alone has taken 1.8 s. The bug waited as
+    // long as the daemon did (both phases below hold it at least 5 s), so 4 s tells them
+    // apart without failing on a loaded machine.
+    let timed = |label: &str| {
+        let start = Instant::now();
+        session_start(&repo, &home, "clear");
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_secs(4),
+            "{label}: the hook took {took:?}"
+        );
+    };
+
+    // A stopping daemon finishing a request.
+    let mut daemon = Command::new(exe())
+        .arg("daemon")
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TEST_SLEEP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect_existing(&home).unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut held = BufReader::new(beacon::ipc::connect(&home).unwrap());
+    let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": 6000}});
+    writeln!(held.get_mut(), "{line}").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    c.call("shutdown", Value::Null).unwrap();
+    timed("stopping daemon");
+    let mut rest = String::new();
+    let _ = held.read_line(&mut rest);
+    daemon.wait().unwrap();
+
+    // A daemon that does not answer `forget`.
+    let h = home.clone();
+    let thread = std::thread::spawn(move || {
+        beacon::daemon::run(&h, Default::default(), |method, _| {
+            if method == "forget" {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Ok(Value::Null)
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect_existing(&home).unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    timed("silent forget");
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    c.call("shutdown", Value::Null).unwrap();
+    thread.join().unwrap().unwrap();
+}
+
+/// B6: after a `/clear` the hook's session id differs from the MCP process's, so a later
+/// compaction (under the hook's id) forgets every session of the worktree, as a clear does.
+#[test]
+fn a_compact_after_a_clear_forgets_the_worktrees_sessions() {
+    let (repo, home) = setup("hook-compact");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
+    let source = read(&mut c, &repo, Some("sess-1"), sym.clone());
+    session_start_as(&repo, &home, "clear", "sess-2");
+    assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
+    assert!(read(&mut c, &repo, Some("sess-1"), sym.clone()).contains(MARKER));
+    session_start_as(&repo, &home, "compact", "sess-2");
+    assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
+}
+
+/// B9: `again` of the wrong type is an error, as any other wrongly typed argument.
+#[test]
+fn again_must_be_a_boolean() {
+    let (repo, home) = setup("again-type");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let params = json!({"target": "src/a.ts", "symbol": "alpha", "again": "yes",
+        "session": "s1", "cwd": repo.to_string_lossy()});
+    let err = c.call("read", params).unwrap_err();
+    assert!(err.to_string().contains("again"), "{err}");
 }

@@ -24,3 +24,4 @@ Checked against the MCP specification on 2026-11-14: the current revision, 2026-
 - Every later tool adds to the 700-token cap; the rule must stay compact as lines for `pack`, `schema`, `impact`, `note` and `run` are added.
 - Schema changes to the ledger must be new steps that only add (columns with defaults, new tables). Editing or removing a step would leave existing files inconsistent.
 - The ledger write happens in the daemon's handler after the answer is computed but before it is sent, so a slow disk adds to the call's latency. A failed write is dropped silently.
+- 2026-11-14, known limit: the MCP process sends one `cwd` for its whole life, `CLAUDE_PROJECT_DIR` (the project root) or its start folder. An agent working in a linked worktree of the same repo, such as a subagent with worktree isolation that shares the parent's MCP process, gets pointers and source from the main checkout, and its notes go to the main checkout's branch.

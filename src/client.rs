@@ -5,12 +5,16 @@ use anyhow::{Context, Result, bail};
 use interprocess::local_socket::Stream;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
 /// How long a newly spawned daemon may take to listen; a fresh build's first start is slow.
 const SPAWN_WAIT: Duration = Duration::from_secs(15);
+/// How long a client waits for a daemon it asked to stop, or lost, to finish its requests in
+/// progress and exit.
+const STOP_WAIT: Duration = Duration::from_secs(15);
 
 /// An error the daemon answered with, as opposed to a failure to reach it.
 #[derive(Debug)]
@@ -27,6 +31,8 @@ impl std::error::Error for DaemonError {}
 pub struct Client {
     conn: BufReader<Stream>,
     next_id: u64,
+    /// The daemon's pid, when `connect` learned it.
+    pid: Option<u32>,
 }
 
 /// Whether a daemon started from an executable with `daemon` stamp must be replaced by one
@@ -39,7 +45,7 @@ impl Client {
     /// Connects to the home's daemon, starting one from the current executable if none is
     /// running, and replacing it if it runs an older build.
     pub fn connect(home: &Path) -> Result<Client> {
-        Client::connect_exe(home, &std::env::current_exe()?)
+        Client::connect_exe(home, &own_exe()?)
     }
 
     /// `connect`, with `exe` as the Beacon binary to start and to compare stamps against.
@@ -48,22 +54,29 @@ impl Client {
         let own = ExeStamp::of(exe)?;
         let mut client = Client::connect_or_spawn(home, exe)?;
         let ping = client.call("ping", Value::Null)?;
+        client.pid = pid_of(&ping);
         let theirs: ExeStamp = serde_json::from_value(ping["exe_stamp"].clone())
             .context("the daemon's ping has no exe_stamp")?;
         if !needs_restart(&theirs, &own) {
             return Ok(client);
         }
-        // Another client may be replacing it too; either way, wait for the name to be free.
+        // Another client may be replacing it too; either way, wait for the old process to
+        // exit. Its name can be free before that (on Linux as soon as it stops listening),
+        // while it still finishes a request and writes the index.
         let _ = client.call("shutdown", Value::Null);
-        drop(client);
-        let deadline = Instant::now() + WAIT;
-        while crate::ipc::connect(home).is_ok() {
-            if Instant::now() > deadline {
-                bail!("the old Beacon daemon for {} did not stop", home.display());
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if !client.wait_for_exit() {
+            bail!("the old Beacon daemon for {} did not stop", home.display());
         }
-        Client::connect_or_spawn(home, exe)
+        let mut client = Client::connect_or_spawn(home, exe)?;
+        client.pid = pid_of(&client.call("ping", Value::Null)?);
+        Ok(client)
+    }
+
+    /// Drops the connection and waits, up to 15 seconds, for the daemon `connect` reached to
+    /// exit; false if it still runs. Called once it stopped or is stopping, so a reconnect does
+    /// not start a second daemon beside one still finishing its requests.
+    pub fn wait_for_exit(self) -> bool {
+        self.pid.is_none_or(process_exited)
     }
 
     /// Connects only if a daemon is running; never starts one.
@@ -82,7 +95,10 @@ impl Client {
                 Ok(conn) => break Client::new(conn),
                 Err(e) if Instant::now() > deadline => {
                     return Err(e).with_context(|| {
-                        format!("the Beacon daemon for {} did not start", home.display())
+                        format!(
+                            "the Beacon daemon for {} did not start (see daemon.log there)",
+                            home.display()
+                        )
                     });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -104,6 +120,7 @@ impl Client {
         Client {
             conn: BufReader::new(conn),
             next_id: 1,
+            pid: None,
         }
     }
 
@@ -129,6 +146,33 @@ impl Client {
         }
         Ok(resp["result"].take())
     }
+}
+
+/// Waits up to 15 seconds for the process `pid` to exit; false if it still runs.
+pub fn process_exited(pid: u32) -> bool {
+    let deadline = Instant::now() + STOP_WAIT;
+    while spawn::is_alive(pid) {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// The running executable's path, read on the first call. A long-lived process (the MCP
+/// server) calls it at start: after an upgrade unlinks the file on Linux, `current_exe` names
+/// the deleted file, while the path read before holds the new build. Its stamp is read afresh
+/// on each connect, so such a process keeps the new build's daemon instead of replacing it.
+pub fn own_exe() -> Result<PathBuf> {
+    static EXE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().map_err(|e| e.to_string()))
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+fn pid_of(ping: &Value) -> Option<u32> {
+    ping["pid"].as_u64().map(|p| p as u32)
 }
 
 #[cfg(test)]

@@ -262,16 +262,39 @@ fn hook(event: HookEvent) {
 fn daemon(stop: bool) -> anyhow::Result<()> {
     let home = beacon::home::dir()?;
     if !stop {
-        let ops = std::sync::Arc::new(beacon::ops::Ops::open(&home)?);
-        return beacon::daemon::run(&home, move |method, params| match method {
+        // A detached daemon's stderr goes nowhere: a set-up error must reach the log.
+        let ops = beacon::ops::Ops::open(&home).inspect_err(|e| {
+            beacon::daemon::write_log(&home.join("daemon.log"), &format!("error: {e:#}"));
+        })?;
+        let ops = std::sync::Arc::new(ops);
+        // For tests only: with BEACON_TEST_SLEEP set, `test.sleep` holds a request `ms` long.
+        let sleep = std::env::var_os("BEACON_TEST_SLEEP").is_some();
+        let gate = std::sync::Arc::clone(&ops.gate);
+        return beacon::daemon::run(&home, gate, move |method, params| match method {
             "ui" => beacon::ui::start(&ops).map(|url| json!({ "url": url })),
+            "test.sleep" if sleep => {
+                let ms = params["ms"].as_u64().unwrap_or_default();
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(json!(null))
+            }
             _ => ops.handle(method, params),
         });
     }
     match beacon::client::Client::connect_existing(&home)? {
         Some(mut c) => {
+            let pid = c.call("ping", serde_json::Value::Null)?["pid"].as_u64();
             c.call("shutdown", serde_json::Value::Null)?;
-            println!("stopped the Beacon daemon for {}", home.display());
+            // It exits once its requests in progress have ended.
+            if pid.is_none_or(|p| beacon::client::process_exited(p as u32)) {
+                println!("stopped the Beacon daemon for {}", home.display());
+            } else {
+                println!(
+                    "asked the Beacon daemon for {} to stop; it is still finishing requests \
+                     after 15 seconds (pid {})",
+                    home.display(),
+                    pid.unwrap_or_default()
+                );
+            }
         }
         None => println!("no Beacon daemon is running for {}", home.display()),
     }
