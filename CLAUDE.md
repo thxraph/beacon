@@ -144,9 +144,11 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
 - `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.
 - `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
+- `tests/index_size.rs`: ignored; builds a generated corpus and prints the index file's size per table and the text stage's times.
 - `src/budget.rs`: the token estimate (bytes / 4), the default answer budget, and the budget cut shared by the answers.
 - `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
 - `src/locate.rs`: ranked pointers for a query from one worktree's view, cut to the budget.
+- `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines.
 - `src/read.rs`: the source lines a pointer or symbol names, following stale pointers to the moved symbol.
 - `src/served.rs`: session dedup: the line ranges `read` sent each session, in the daemon's memory, and `forget`.
 - `src/ops.rs`: the daemon's handler: `index`, `status`, `locate`, `read`, `modules`, with the refresh window and each worktree's profile and modules kept in memory.
