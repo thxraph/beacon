@@ -148,13 +148,13 @@ impl Ops {
         )
     }
 
-    /// A module's decision notes for `pack`, from `<home>/state.db`, opening it if needed.
-    fn decisions(&self, checkout: &Checkout, module: &str) -> Result<Vec<crate::note::Note>> {
+    /// Runs `f` on `<home>/state.db`, opening it if needed.
+    fn with_state<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(State::open(&self.home.join("state.db"))?);
         }
-        crate::note::module_decisions(guard.as_ref().expect("opened above"), checkout, module)
+        f(guard.as_ref().expect("opened above"))
     }
 
     /// Answers one request; `checkout` is set once the caller's worktree is found.
@@ -217,8 +217,9 @@ pruned {} worktrees, {} blobs",
             "pack" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 let r = serde_json::from_value(params)?;
-                let decisions = |m: &str| self.decisions(&checkout, m);
-                crate::pack::pack(&inner.store, &checkout, &repo, home, &decisions, &r)?
+                self.with_state(|state| {
+                    crate::pack::pack(&inner.store, &checkout, &repo, home, state, &r)
+                })?
             }
             "schema" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;

@@ -31,16 +31,17 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/profile.rs` | The per-repo profile: which file applies, its keys, the exclusions and the default budget ([profile.md](profile.md)). |
 | `src/modules.rs` | Modules worked out from a worktree's view by the `directory`, `manifest` or `workspaces` adapter. |
 | `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate`, `read`, `note`, `schema` and `impact` to the daemon. |
-| `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger and notes), and the `beacon ledger` report. |
+| `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger, notes, the touch log and task packs), and the `beacon ledger` report. |
 | `src/note.rs` | Notes: decisions, dead ends and handoffs per repo and branch, `--list`, `--delete`, and the resume block. |
 | `src/pack.rs` | `beacon pack`: the module list, module packs, interface cards and contract cards (see Packs and cards). |
+| `src/taskpack.rs` | Task packs: stored in `state.db`, resolved in the caller's worktree, saved and removed, and proposed from the hooks' touch log (see Packs and cards). |
 | `src/hook.rs` | `beacon hook session-start` and `beacon hook post-tool`, the commands Claude Code hooks run, and the hook part of `beacon ledger`. |
 | `src/init.rs` | `beacon init`: the proposed profile, the index step and the install step (see Init and doctor). |
 | `src/settings.rs` | Beacon's entries in Claude Code's user settings: where the files are, install, uninstall, and recognising Beacon's entries. |
 | `src/doctor.rs` | `beacon doctor`: the checks (see Init and doctor). |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack [<name>] [--card] [--budget N]` (see Packs and cards). `beacon note`, `beacon schema <name> [--budget N]` and `beacon impact <path | symbol> [--budget N]` (below) also go through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), `beacon ledger [--days N]` prints the usage ledger, and `beacon hook <session-start|post-tool>` is what Claude Code hooks run (see Hooks).
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack [<name>] [--card] [--budget N]` with its task pack flags (see Packs and cards). `beacon note`, `beacon schema <name> [--budget N]` and `beacon impact <path | symbol> [--budget N]` (below) also go through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), `beacon ledger [--days N]` prints the usage ledger, and `beacon hook <session-start|post-tool>` is what Claude Code hooks run (see Hooks).
 
 ## Reading Claude Code transcripts
 
@@ -62,7 +63,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | Path | Holds |
 | --- | --- |
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
-| `~/.beacon/state.db` | The ledger, notes and the hooks' touch log (below). Original data: never dropped |
+| `~/.beacon/state.db` | The ledger, notes, the hooks' touch log and task packs (below). Original data: never dropped |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
 | `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
@@ -137,16 +138,18 @@ The profile file, where it is looked up, and the three module adapters are descr
 - **Indexing.** The refresh skips files matching `exclude.never_index`: their content is not read, and their blob stays not indexed unless the same content is at another path.
 - **`locate`.** Files matching `exclude.search` or `exclude.never_index` are dropped from the candidates of every kind. With `--module` only files inside that module are kept, and no modules are picked. Without it, when the repo has modules, the query first picks modules: a module is picked when its name, lower case with `_`, `-` and spaces removed, equals one term or several consecutive terms joined (`command center` picks `command_center`), or when every term occurs in its name or summary. Hits inside a picked module get +30 before the ordering described above, and the answer starts with `modules: a, b` (at most five names). Nothing else changes, so a repo without modules answers exactly as before.
 - **`read`** refuses a `never_index` file with `<path> is excluded by the profile` and takes its default budget from the profile.
-- **`pack`** is the daemon method behind `beacon pack`: the module list, a module pack or a card (see Packs and cards).
+- **`pack`** is the daemon method behind `beacon pack`: the module list, a module pack, a card or a task pack, and saving, removing and proposing task packs (see Packs and cards).
 - **`status`** shows the profile file (or `none`) and the module count with its adapter (or `none`).
 
 ## Packs and cards
 
-Decision [0018](decisions/0018-packs-and-cards.md) records why these work as they do. All of it is `src/pack.rs`, served by the daemon's `pack` method (`name`, `card`, `budget`) and printed unchanged by `beacon pack [<name>] [--card] [--budget N]` and the MCP tool `pack`. `--budget` replaces whichever budget applies. Every part is built from the caller's effective view on each call; nothing is stored.
+Decisions [0018](decisions/0018-packs-and-cards.md) and [0022](decisions/0022-task-packs.md) record why these work as they do. It is `src/pack.rs` and `src/taskpack.rs`, served by the daemon's `pack` method (`name`, `card`, `budget`, and for managing task packs `save`, `note`, `items`, `remove`, `proposals`, `approve`) and printed unchanged by `beacon pack [<name>] [--card] [--budget N]` and the MCP tool `pack` (which sends only `name`, `card` and `budget`). `--budget` replaces whichever budget applies. Every part is built from the caller's effective view on each call; only task packs are stored.
 
-**The module list** (`beacon pack`): one line per module, `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, and a last line `contract cards: a, b` when there are any. Every module is always shown: when the text is over the pack budget (1500, or `[budgets] pack`) summaries are cut to 60 characters, then left out, then `requires` and `uses` are left out.
+**Name lookup.** `beacon pack <name>` (with or without `--card`) is, in this order: a module (its pack, or with `--card` its interface card), a task pack of the repo, a contract card. Otherwise it is an error.
 
-**The interface card** (`beacon pack <module> --card`), at most the card budget (400, or `[budgets] card`):
+**The module list** (`beacon pack`): one line per module, `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, then a line `task packs: a, b` and a line `contract cards: a, b` when there are any. Every module is always shown: when the text is over the pack budget (1500, or `[budgets] pack`) summaries are cut to 60 characters, then left out, then `requires` and `uses` are left out. A repo without modules but with task packs lists only the last lines; without either it is the no-modules error.
+
+**The interface card** (`beacon pack <module> --card`), at most the card budget (400, or `[budgets] card`). When every exported symbol fits as a full pointer line:
 
 ```
 card <module> (<kind>)  # <summary>
@@ -154,10 +157,21 @@ card <module> (<kind>)  # <summary>
 slots: <name>, <name>
 ```
 
+Otherwise the compact form, one line per file that defines surface symbols:
+
+```
+card <module> (<kind>)  # <summary>
+<path>  [<hash7>]: nameA, nameB, nameC
+<path>  [<hash7>]: nameD
+slots: <name>, <name>
+open one with: read <path> <name>
+```
+
 - **Surface files** are the names in `[modules] surface` (default `index.ts`) directly inside each member folder, in member then name order. A module with none answers `card <module>: no public surface file (<names>)`.
 - **Symbols** are each surface file's exported top-level symbols (methods are left out), plus its re-exports with a source, found by parsing the surface file's text with the TypeScript grammar when the card is built (the index does not store re-export names): `export { a, b as c } from './x.js'` points at `a` and `b` in the target file, `export * from './x.js'` (and `export * as ns`) at every exported top-level symbol of it. Re-exports are followed one level. The specifier must be relative; it is resolved against the surface file's folder, trying it as written, then `.js` replaced by `.ts` and `.tsx`, then `.ts`, `.tsx` and `/index.ts` appended; a specifier that resolves to no file of the view, or a name the target does not export, is skipped. Lines are in surface-file order (a re-export's symbols at its statement), one per symbol, and are the pointer lines `locate` prints, so `read` takes them. On a card line a signature is cut to 100 characters and a doc line to 60, so a card holds more symbols; `read` gives the whole symbol.
 - **Slots** come from the manifest (manifest adapter only): its `slots` property, an array of calls whose first argument is an object literal with a string `name`.
-- **Cut.** When the lines do not fit, functions and classes come first, then types, interfaces and enums, then the rest, each group in file order, until the next line would not fit; then `… N more left out (budget B)` and the slots line.
+- **Compact form.** Used when the full lines do not all fit. The path on a line is the file the symbols are defined in (after following a re-export), so `read <path> <name>` works as printed; the files are in the order their first symbol has in the full form. Within a file the names are functions and classes, then types, interfaces and enums, then the rest, each group in file order. On the target repo a component exports 50 to 150 symbols and a full line costs about 60 tokens, so the full form showed only 5 to 7 of them.
+- **Cut.** When even the compact form does not fit, names are cut from the end of the last files (a file whose names are all cut loses its line), then `… N more left out (budget B)` counts the missing symbols, followed by the slots line and the `open one with:` line.
 
 **Contract cards** are hand-written files `<home>/cards/<profile file stem>/<name>.md` ([profile.md](profile.md#contract-cards)), served cut to the card budget by line, ending `… cut at the budget`, when no module has the name. A module's card wins.
 
@@ -167,12 +181,44 @@ slots: <name>, <name>
 | --- | --- | --- |
 | Title, `requires:`, `uses:` | `module <name> (<kind>)  # <summary>` and the two lists | The module |
 | `files:` | Totals, then each member folder's files and lines and its direct sub-folders with at least 3 files, largest first, at most 8 | Code, test and docs files of the view that belong to the module; lines from the index |
-| `surface:` | The card's lines, cut as the card is, ending `… N more (pack <name> --card)` | The card |
+| `surface:` | Within its share: the card's full lines when they all fit, else its compact lines (without the `open one with:` line), cut from the end and ending `… N more (pack <name> --card)` | The card |
 | `needs:` | Per name in `requires` then `uses`: kind, summary and `(pack <x> --card)` when that module has a surface file; other names bare | The modules |
 | `tests:` | Test files per member folder, single-file members per folder, and `run: <[tests] command with {files} replaced by those folders>` | Test-kind files of the module, the profile |
 | `decisions:` | `- <text> (#<id>)`, newest first, each cut to 200 characters | `note::module_decisions` |
 
 Sections are separated by a blank line and left out when they have nothing to say. Cards are always referenced by name from a pack, never inlined. **The cut:** the surface gets up to half of what the other sections leave of the budget (at least room for its heading and its cut line). When the sections do not fit, they are left out from the bottom (decisions, tests, needs, surface, files) until the rest fits, and a last line says `… cut at the budget`; the title, `requires:` and `uses:` lines are never cut.
+
+**Task packs** are named lists of items for recurring work that crosses modules, one set per repo (the checkout's common dir, so every worktree sees the same packs). An item is a repo-relative path, or a path and a symbol name; never line numbers. They are original data, in `state.db` (step 4): `task_pack(id, repo, name, note, created)`, unique on `(repo, name)`, and `task_pack_item(pack_id, position, path, symbol)`.
+
+`beacon pack <name>` for a task pack, at most the task budget (1000, or `[budgets] task`):
+
+```
+task pack <name>  # <note>
+<pointer line per item, in the stored order>
+missing: <path> <symbol>
+```
+
+- Each item is resolved in the calling worktree when it is served. An item with a symbol is that symbol's pointer line as `locate` prints it, found as `read <path> <symbol>` finds it (`Class.method` for a method, a heading for a Markdown file); an item without one is the file's pointer line, `<path>:1-<lines>  file  [<hash7>]`. So two worktrees of the repo get their own line numbers and hashes.
+- An item that does not resolve (its file is not in the view or is `never_index`, or the symbol is not in it) is not served as a pointer: it gets a `missing:` line after the pointers (`missing: <path>` for a file item). A pack whose items are all missing answers with only `missing:` lines.
+- Cut to the budget by line, ending `… N more left out (budget B)`; the title line is always kept.
+
+Managing them is command line only; the MCP tool cannot reach these fields:
+
+- `beacon pack --save <name> [--note <text>] <item>...` creates or replaces a task pack. An item is `path` or `path#symbol`. Every item is checked against the current worktree first; any that does not resolve is an error naming it (with the reason) and nothing is saved. The name must be letters, digits, `-`, `_`, `.` and `@`, not starting with `.`, and must not be a module's name. Prints `saved task pack <name> (<N> items)`.
+- `beacon pack --remove <name>` prints `removed task pack <name>`; an unknown name is an error.
+- `beacon pack --proposals` prints the proposals below, numbered from 1, each with its file count, the modules (or folders) it spans and its session count, then one file per line with its module, and `approve: beacon pack --approve <n> --name <name>`.
+- `beacon pack --approve <n> --name <name> [--note <text>]` works the proposals out again and saves the `n`th as a task pack of file items, with the same checks as `--save`.
+- These flags exclude each other and `--card`; `--budget` and a positional name go only with serving, items only with `--save`, `--note` only with `--save` or `--approve`. Wrong combinations are usage errors (status 2).
+
+**Proposals** come from the hooks' `touch` table (see Hooks) and are worked out on each call, never stored:
+
+1. The repo's rows from the last 30 days with action `read` or `edit` and a path that is a file of the calling worktree's view, grouped by session into sets of distinct files. Sessions with fewer than 2 or more than 40 files are dropped.
+2. Two files are linked when at least three of those sessions touched both.
+3. A proposal is a connected group of linked files with 3 to 25 files that spans at least two modules (when the repo has no modules: at least two top-level folders; files outside any module or at the root do not count towards this).
+4. A group whose files all appear in one saved task pack is left out.
+5. Proposals are ordered by the number of sessions that touched at least half of the group's files (the session count shown), then by size, larger first, then by their sorted file lists, and at most 10 are shown. Everything is sorted where order could vary, so the same rows give the same output.
+
+With no hook row for the repo at all the answer is `no proposals: the hooks have not recorded any sessions for this repo`; with rows but no group, `no proposals yet`. Nothing is saved without `--approve`.
 
 **Cost.** On a generated repo of 5,000 TypeScript files in 40 modules (release build, Windows), building a pack takes a median of 20 ms and a card 19 ms (20 calls each, `pack_and_card_timing`), so neither is cached.
 
@@ -205,7 +251,7 @@ Decision [0019](decisions/0019-impact-from-import-edges.md) records why it works
 
 ## The state file and the ledger
 
-`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger, step 2 the `note` table (see Notes), step 3 the `touch` table (see Hooks). Each step runs in an immediate transaction that first rereads the version, so processes opening the file at once (hooks run in parallel) never apply a step twice. WAL mode, 5-second busy timeout.
+`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger, step 2 the `note` table (see Notes), step 3 the `touch` table (see Hooks), step 4 the `task_pack` and `task_pack_item` tables (see Packs and cards). Each step runs in an immediate transaction that first rereads the version, so processes opening the file at once (hooks run in parallel) never apply a step twice. WAL mode, 5-second busy timeout.
 
 | Column | Holds |
 | --- | --- |

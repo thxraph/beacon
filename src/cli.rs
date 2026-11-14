@@ -44,12 +44,33 @@ pub enum Command {
     },
     /// Returns the context pack for a module or task; with no name, lists the modules
     Pack {
+        /// A module, task pack or contract card; with --save, the first item
         name: Option<String>,
+        /// With --save: more items, each a path or path#symbol
+        items: Vec<String>,
         /// The module's interface card, or a contract card, instead of its pack
-        #[arg(long, requires = "name")]
+        #[arg(long, requires = "name", conflicts_with_all = ["save", "remove", "proposals", "approve"])]
         card: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["save", "remove", "proposals", "approve"])]
         budget: Option<u32>,
+        /// Creates or replaces a task pack of the items given
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["remove", "proposals", "approve"])]
+        save: Option<String>,
+        /// A note shown with the task pack, for --save or --approve
+        #[arg(long)]
+        note: Option<String>,
+        /// Deletes a task pack
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["name", "items", "note", "proposals", "approve"])]
+        remove: Option<String>,
+        /// Proposes task packs from the files sessions touched together
+        #[arg(long, conflicts_with_all = ["name", "items", "note", "approve"])]
+        proposals: bool,
+        /// Saves proposal N as a task pack
+        #[arg(long, value_name = "N", requires = "as_name", conflicts_with_all = ["name", "items"])]
+        approve: Option<usize>,
+        /// The task pack's name, for --approve
+        #[arg(long = "name", value_name = "NAME", requires = "approve")]
+        as_name: Option<String>,
     },
     /// Returns one symbol's source
     Read {

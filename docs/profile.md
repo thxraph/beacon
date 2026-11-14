@@ -45,6 +45,7 @@ command = "pnpm exec vitest run {files}"
 answer = 800
 pack = 1500
 card = 400
+task = 1000
 ```
 
 | Key | Meaning |
@@ -65,6 +66,7 @@ card = 400
 | `budgets.answer` | The default budget of `locate` and `read` when a call gives none (else 800). |
 | `budgets.pack` | The budget of `beacon pack`: the module list and a module pack (else 1500). |
 | `budgets.card` | The budget of an interface or contract card, `beacon pack <name> --card` (else 400). |
+| `budgets.task` | The budget of a task pack, `beacon pack <name>` when the name is a task pack (else 1000). |
 
 **Globs** are matched against repo-relative paths with `/`. `*` and `?` never cross a `/`; `**` does. A pattern is anchored at the repo root, so `.env*` matches `.env.local` but not `app/.env`; write `**/.env*` for every folder.
 
@@ -103,7 +105,7 @@ Each matching folder that holds a `package.json` with a `name` is a module of th
 
 - **`locate --module <name>`** searches only that module's files, for whichever kind was asked (code, tests or docs). An unknown name is the error `no module named <name>; modules: a, b, …`. A repo without modules answers `this repo has no modules (no profile with a module adapter)`, or `the <adapter> adapter found no modules`.
 - **`locate` without `--module`** picks modules first; hits inside a picked module get +30 and the answer starts with `modules: a, b`. See [architecture.md](architecture.md#locate-and-read).
-- **`beacon pack`** with no name lists every module, one line each: `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, leaving out empty parts. `<N>` counts the module's files in the view, of every kind. When the lines do not fit the pack budget, summaries are cut to 60 characters, then left out, then `requires` and `uses` are left out; no module is ever dropped. A last line `contract cards: a, b` names the contract cards. `beacon pack <name>` is the module's pack and `beacon pack <name> --card` its interface card ([architecture.md](architecture.md#packs-and-cards)).
+- **`beacon pack`** with no name lists every module, one line each: `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, leaving out empty parts. `<N>` counts the module's files in the view, of every kind. When the lines do not fit the pack budget, summaries are cut to 60 characters, then left out, then `requires` and `uses` are left out; no module is ever dropped. Last lines `task packs: a, b` and `contract cards: a, b` name the task packs and the contract cards. `beacon pack <name>` is the module's pack and `beacon pack <name> --card` its interface card ([architecture.md](architecture.md#packs-and-cards)).
 - **`impact`** puts the file's module after its path, and when no test covers the file names how many test files its module has (`pack <m>`).
 
 ## Contract cards

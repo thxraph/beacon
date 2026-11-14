@@ -1,4 +1,5 @@
-//! `<home>/state.db`: data that cannot be rebuilt from git (the usage ledger and notes). Never dropped:
+//! `<home>/state.db`: data that cannot be rebuilt from git (the usage ledger, notes, the hook log
+//! and task packs). Never dropped:
 //! `PRAGMA user_version` counts the steps applied, and new steps only add.
 
 use crate::report::{n, percentile, table};
@@ -53,6 +54,23 @@ CREATE TABLE touch(
     bytes INTEGER
 );
 CREATE INDEX touch_time ON touch(time);
+",
+    "
+CREATE TABLE task_pack(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL,
+    name TEXT NOT NULL,
+    note TEXT,
+    created INTEGER NOT NULL,
+    UNIQUE(repo, name)
+);
+CREATE TABLE task_pack_item(
+    pack_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    symbol TEXT,
+    PRIMARY KEY(pack_id, position)
+);
 ",
 ];
 
@@ -310,7 +328,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let ids: Vec<i64> = state
             .conn
             .prepare("SELECT id FROM ledger ORDER BY id")
@@ -370,7 +388,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let rows: i64 = state
             .conn
             .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
@@ -408,13 +426,53 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 3);
+        assert_eq!(count("PRAGMA user_version"), 4);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(
             count("SELECT COUNT(*) FROM note WHERE text = 'next: tests'"),
             1
         );
         assert_eq!(count("SELECT COUNT(*) FROM touch"), 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_4_adds_task_packs_and_keeps_ledger_notes_and_touch() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-v3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        // A file as a version-3 build left it.
+        let v3 = Connection::open(&path).unwrap();
+        for step in &STEPS[..3] {
+            v3.execute_batch(step).unwrap();
+        }
+        v3.pragma_update(None, "user_version", 3).unwrap();
+        v3.execute(
+            "INSERT INTO note(time, repo, branch, kind, text, pointers)
+             VALUES (1, '/r/.git', 'main', 'decision', 'keep it', '[]')",
+            [],
+        )
+        .unwrap();
+        v3.execute(
+            "INSERT INTO touch(time, session, repo, worktree, tool, action, path)
+             VALUES (1, 's1', '/r/.git', '/r', 'Read', 'read', 'a.ts')",
+            [],
+        )
+        .unwrap();
+        let old = State { conn: v3 };
+        old.record(&call("s1", "locate", true)).unwrap();
+        drop(old);
+
+        let state = State::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("PRAGMA user_version"), 4);
+        assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM note WHERE text = 'keep it'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM touch WHERE path = 'a.ts'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM task_pack"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM task_pack_item"), 0);
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

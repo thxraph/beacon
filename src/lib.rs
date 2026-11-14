@@ -30,4 +30,5 @@ pub mod served;
 pub mod settings;
 pub mod state;
 pub mod store;
+pub mod taskpack;
 pub mod transcript;

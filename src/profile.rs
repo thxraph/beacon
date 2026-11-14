@@ -92,6 +92,7 @@ pub struct Budgets {
     pub answer: Option<usize>,
     pub pack: Option<usize>,
     pub card: Option<usize>,
+    pub task: Option<usize>,
 }
 
 /// A profile file that applies to a checkout, with its exclusion globs compiled.

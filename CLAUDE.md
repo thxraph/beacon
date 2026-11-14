@@ -130,6 +130,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view).
 - `src/store/sync.rs`: brings one worktree's view and the blob table up to date with git in one transaction.
 - `src/store/prune.rs`: removes worktrees whose folder is gone and blobs no view references, with what was derived from them.
+- `src/taskpack.rs`: task packs in the state file, served per worktree, and proposals from the hooks' touch log.
 - `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows.
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.

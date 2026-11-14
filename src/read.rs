@@ -53,33 +53,18 @@ pub fn resolve(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> R
     if let Some(name) = &t.symbol {
         let path = pointer::normalize(&t.target);
         let f = find(&path)?;
-        if is_markdown(&path) {
-            let found = crate::docs::named(store, f, name)?;
-            let Some(s) = found.first() else {
-                bail!("no section named {name} in {path}");
-            };
-            let more = (found.len() > 1).then(|| {
-                format!(
-                    "… {} more sections named {name} in this file",
-                    found.len() - 1
-                )
-            });
-            return load(checkout, f, s.start, s.end, "", more, budget);
-        }
-        let (parent, base) = match name.rsplit_once('.') {
-            Some((p, n)) => (Some(p), n),
-            None => (None, name.as_str()),
+        let (one, many) = if is_markdown(&path) {
+            ("section", "sections")
+        } else {
+            ("symbol", "symbols")
         };
-        let found: Vec<StoredSymbol> = store::symbols_of(store, f.blob_id)?
-            .into_iter()
-            .filter(|s| s.name == base && (parent.is_none() || s.parent.as_deref() == parent))
-            .collect();
+        let found = named(store, f, name)?;
         let Some(s) = found.first() else {
-            bail!("no symbol named {name} in {path}");
+            bail!("no {one} named {name} in {path}");
         };
         let more = (found.len() > 1).then(|| {
             format!(
-                "… {} more symbols named {name} in this file",
+                "… {} more {many} named {name} in this file",
                 found.len() - 1
             )
         });
@@ -99,6 +84,47 @@ pub fn resolve(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> R
         }
         _ => load(checkout, f, p.start, p.end, "", None, budget),
     }
+}
+
+/// What `read <path> <name>` finds in `f`, in the order it takes them: a Markdown file's
+/// sections by heading, else symbols by name (`Class.method` for a method). Each is its range
+/// and the body of its pointer line as `locate` prints it.
+pub(crate) fn named(store: &Store, f: &File, name: &str) -> Result<Vec<Named>> {
+    if is_markdown(&f.path) {
+        return Ok(crate::docs::named(store, f, name)?
+            .into_iter()
+            .map(|s| Named {
+                start: s.start,
+                end: s.end,
+                body: s.trail,
+            })
+            .collect());
+    }
+    let (parent, base) = match name.rsplit_once('.') {
+        Some((p, n)) => (Some(p), n),
+        None => (None, name),
+    };
+    Ok(store::symbols_of(store, f.blob_id)?
+        .into_iter()
+        .filter(|s| s.name == base && (parent.is_none() || s.parent.as_deref() == parent))
+        .map(|s| Named {
+            start: s.start,
+            end: s.end,
+            body: pointer::symbol_body(
+                &s.signature,
+                &s.name,
+                s.parent.as_deref(),
+                s.doc.as_deref(),
+            ),
+        })
+        .collect())
+}
+
+/// A section or symbol found by name.
+pub(crate) struct Named {
+    pub start: usize,
+    pub end: usize,
+    pub body: String,
 }
 
 /// The error for a stale pointer that cannot be followed: `what` says what is missing.

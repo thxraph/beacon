@@ -1,14 +1,16 @@
-//! `beacon pack`: the module list, a module's pack, a module's interface card, and hand-written
-//! contract cards. See docs/architecture.md, "Packs and cards".
+//! `beacon pack`: the module list, a module's pack, a module's interface card, task packs, and
+//! hand-written contract cards. See docs/architecture.md, "Packs and cards".
 
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::locate::file_text;
 use crate::modules::{Module, read_manifest};
-use crate::note::Note;
+use crate::note::{self, Note};
 use crate::pointer;
 use crate::profile::{Adapter, Repo};
 use crate::report::n;
+use crate::state::State;
 use crate::store::{self, File, Store, StoredSymbol};
+use crate::taskpack::{self, Item, TASK_BUDGET};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,21 +32,29 @@ const SUBFOLDERS: usize = 8;
 const SUBFOLDER_FILES: usize = 3;
 const CUT_MARK: &str = "… cut at the budget";
 
-/// The daemon's `pack` request. No name: the module list.
+/// The daemon's `pack` request. No name: the module list. `save`, `remove`, `proposals` and
+/// `approve` (with `name` as the new task pack's name) manage task packs; the MCP tool never
+/// sends them.
 #[derive(Debug, Default, Deserialize)]
 pub struct Request {
     pub name: Option<String>,
     pub card: Option<bool>,
     pub budget: Option<usize>,
+    pub save: Option<String>,
+    pub note: Option<String>,
+    pub items: Option<Vec<String>>,
+    pub remove: Option<String>,
+    pub proposals: Option<bool>,
+    pub approve: Option<usize>,
 }
 
-/// Answers one `pack` request. `decisions` gives a module's decision notes, newest first.
+/// Answers one `pack` request; task packs and a module's decisions come from `state`.
 pub fn pack(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
     home: &Path,
-    decisions: &dyn Fn(&str) -> Result<Vec<Note>>,
+    state: &State,
     r: &Request,
 ) -> Result<String> {
     let budgets = repo.profile.as_ref().map(|l| &l.profile.budgets);
@@ -56,17 +66,51 @@ pub fn pack(
         .budget
         .or(budgets.and_then(|b| b.card))
         .unwrap_or(CARD_BUDGET);
+    let task_budget = r
+        .budget
+        .or(budgets.and_then(|b| b.task))
+        .unwrap_or(TASK_BUDGET);
     let cards = cards_dir(home, repo);
     let mut ctx = Ctx::new(store, checkout, repo)?;
+    let now = note::now();
+    let note = r.note.as_deref();
+    if let Some(name) = &r.save {
+        let items = r
+            .items
+            .iter()
+            .flatten()
+            .map(|i| Item::parse(i))
+            .collect::<Result<Vec<_>>>()?;
+        return taskpack::save(state, checkout, &ctx.view(), name, note, &items, now);
+    }
+    if let Some(name) = &r.remove {
+        return taskpack::remove(state, checkout, name);
+    }
+    if r.proposals.unwrap_or(false) {
+        let view = ctx.view();
+        let found = taskpack::proposals(state, checkout, &view, now)?;
+        return Ok(taskpack::render_proposals(&view, found.as_deref()));
+    }
+    if let Some(n) = r.approve {
+        let Some(name) = &r.name else {
+            bail!("approving a proposal needs the task pack's name");
+        };
+        return taskpack::approve(state, checkout, &ctx.view(), n, name, note, now);
+    }
     let Some(name) = r.name.as_deref() else {
-        return list(&ctx, &contract_cards(cards.as_deref()), pack_budget);
+        let tasks = taskpack::names(state, checkout)?;
+        return list(&ctx, &tasks, &contract_cards(cards.as_deref()), pack_budget);
     };
     if let Some(m) = repo.modules.iter().find(|m| m.name == name) {
         return if r.card.unwrap_or(false) {
             card(&mut ctx, m, card_budget)
         } else {
-            module_pack(&mut ctx, m, &decisions(name)?, pack_budget)
+            let decisions = note::module_decisions(state, checkout, name)?;
+            module_pack(&mut ctx, m, &decisions, pack_budget)
         };
+    }
+    if let Some(task) = taskpack::get(state, checkout, name)? {
+        return taskpack::serve(&ctx.view(), &task, task_budget);
     }
     if let Some(text) = contract_card(cards.as_deref(), name) {
         return Ok(cut_text(&text, card_budget));
@@ -103,6 +147,10 @@ impl<'a> Ctx<'a> {
             by_path,
             reader: None,
         })
+    }
+
+    fn view(&self) -> taskpack::View<'_> {
+        taskpack::View::new(self.store, self.repo, &self.files)
     }
 
     fn text(&mut self, file: usize) -> Result<Option<String>> {
@@ -296,11 +344,11 @@ fn title(word: &str, m: &Module) -> String {
 // --- The module list ---
 
 /// One line per module, always every module: when the lines do not fit the budget, summaries
-/// are cut to 60 characters, then left out, then `requires` and `uses` are left out. A last
-/// line names the contract cards.
-fn list(ctx: &Ctx, cards: &[String], budget: usize) -> Result<String> {
+/// are cut to 60 characters, then left out, then `requires` and `uses` are left out. Last lines
+/// name the task packs and the contract cards. A repo without modules lists only those.
+fn list(ctx: &Ctx, tasks: &[String], cards: &[String], budget: usize) -> Result<String> {
     let repo = ctx.repo;
-    if repo.modules.is_empty() {
+    if repo.modules.is_empty() && tasks.is_empty() {
         return Err(repo.no_modules());
     }
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -333,6 +381,9 @@ fn list(ctx: &Ctx, cards: &[String], budget: usize) -> Result<String> {
                 line
             })
             .collect();
+        if !tasks.is_empty() {
+            lines.push(format!("task packs: {}", tasks.join(", ")));
+        }
         if !cards.is_empty() {
             lines.push(format!("contract cards: {}", cards.join(", ")));
         }
@@ -354,7 +405,11 @@ fn list(ctx: &Ctx, cards: &[String], budget: usize) -> Result<String> {
 struct Entry {
     /// 0 functions and classes, 1 types and interfaces, 2 the rest.
     group: u8,
+    /// Its full pointer line.
     line: String,
+    /// The file it is defined in (after following a re-export) and its name.
+    file: usize,
+    name: String,
 }
 
 /// The module's exported symbols in surface-file order, or `None` without a surface file.
@@ -405,6 +460,8 @@ fn surface(ctx: &mut Ctx, m: &Module) -> Result<Option<Vec<Entry>>> {
             out.push(Entry {
                 group,
                 line: ctx.pointer(f, &s),
+                file: f,
+                name: s.name.clone(),
             });
         }
     }
@@ -497,30 +554,82 @@ fn slots(ctx: &mut Ctx, m: &Module) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The entries' lines that fit in `room` bytes, each costing its length plus a newline, with a
-/// cut line from `mark(left out)` (plus its newline) reserved when not all fit: in file order
-/// when all fit, else functions and classes, then types, then the rest, each in file order.
-fn fit(entries: &[Entry], room: usize, mark: &dyn Fn(usize) -> String) -> (Vec<String>, usize) {
+/// The surface's lines within `room` bytes, each costing its length plus a newline, and how
+/// many symbols were left out. A full pointer line per symbol when they all fit; else the
+/// compact form, one line per defining file (in the order the files first appear) listing its
+/// symbols' names, functions and classes first, then types, then the rest. When even that does
+/// not fit, names are cut from the end and `mark(left out)` (plus its newline) is reserved.
+fn fit(files: &[File], entries: &[Entry], room: usize, mark: &dyn Fn(usize) -> String) -> Surface {
     let total: usize = entries.iter().map(|e| e.line.len() + 1).sum();
     if total <= room {
-        return (entries.iter().map(|e| e.line.clone()).collect(), 0);
+        return Surface {
+            lines: entries.iter().map(|e| e.line.clone()).collect(),
+            left: 0,
+        };
+    }
+    let mut by_file: Vec<(usize, Vec<&Entry>)> = Vec::new();
+    for e in entries {
+        match by_file.iter_mut().find(|(f, _)| *f == e.file) {
+            Some((_, names)) => names.push(e),
+            None => by_file.push((e.file, vec![e])),
+        }
+    }
+    for (_, names) in &mut by_file {
+        names.sort_by_key(|e| e.group);
+    }
+    // The names that fit in `room`, file by file, stopping at the first that does not.
+    let compact = |room: usize| {
+        let mut lines = Vec::new();
+        let mut used = 0;
+        let mut shown = 0;
+        'files: for (file, names) in &by_file {
+            let f = &files[*file];
+            let mut line = format!("{}  [{}]: ", f.path, &pointer::hex(&f.hash)[..7]);
+            let mut first = true;
+            for e in names {
+                let cost = if first {
+                    line.len() + e.name.len() + 1
+                } else {
+                    2 + e.name.len()
+                };
+                if used + cost > room {
+                    if !first {
+                        lines.push(line);
+                    }
+                    break 'files;
+                }
+                if !first {
+                    line.push_str(", ");
+                }
+                line.push_str(&e.name);
+                used += cost;
+                shown += 1;
+                first = false;
+            }
+            lines.push(line);
+        }
+        (lines, shown)
+    };
+    let (lines, shown) = compact(room);
+    if shown == entries.len() {
+        return Surface { lines, left: 0 };
     }
     // The mark with the most digits it can have.
-    let room = room.saturating_sub(mark(entries.len()).len() + 1);
-    let mut ordered: Vec<&Entry> = entries.iter().collect();
-    ordered.sort_by_key(|e| e.group);
-    let mut used = 0;
-    let mut out = Vec::new();
-    for e in ordered {
-        if used + e.line.len() + 1 > room {
-            break;
-        }
-        used += e.line.len() + 1;
-        out.push(e.line.clone());
+    let (lines, shown) = compact(room.saturating_sub(mark(entries.len()).len() + 1));
+    Surface {
+        lines,
+        left: entries.len() - shown,
     }
-    let left = entries.len() - out.len();
-    (out, left)
 }
+
+/// The lines `fit` chose, and how many symbols they leave out.
+struct Surface {
+    lines: Vec<String>,
+    left: usize,
+}
+
+/// The last line of a compact card.
+const OPEN_ONE: &str = "open one with: read <path> <name>";
 
 /// `beacon pack <module> --card`.
 fn card(ctx: &mut Ctx, m: &Module, budget: usize) -> Result<String> {
@@ -533,21 +642,30 @@ fn card(ctx: &mut Ctx, m: &Module, budget: usize) -> Result<String> {
     };
     let head = title("card", m);
     let slots = slots(ctx, m)?;
-    let mut tail = (!slots.is_empty()).then(|| format!("slots: {}", slots.join(", ")));
-    let max = budget * 4;
-    if tail
-        .as_ref()
-        .is_some_and(|t| head.len() + 1 + t.len() > max)
-    {
-        tail = None;
+    let mut tail: Vec<String> = Vec::new();
+    if !slots.is_empty() {
+        tail.push(format!("slots: {}", slots.join(", ")));
     }
-    let room = max.saturating_sub(head.len() + tail.as_ref().map_or(0, |t| t.len() + 1));
+    let max = budget * 4;
+    let len = |tail: &[String]| head.len() + tail.iter().map(|t| t.len() + 1).sum::<usize>();
+    if len(&tail) > max {
+        tail.clear();
+    }
+    let full: usize = entries.iter().map(|e| e.line.len() + 1).sum();
+    if len(&tail) + full > max {
+        // The compact form names symbols without their lines; say how to open one.
+        tail.push(OPEN_ONE.to_string());
+        if len(&tail) > max {
+            tail.pop();
+        }
+    }
+    let room = max.saturating_sub(len(&tail));
     let mark = |left: usize| format!("… {left} more left out (budget {budget})");
-    let (lines, left) = fit(&entries, room, &mark);
+    let surface = fit(&ctx.files, &entries, room, &mark);
     let mut out = vec![head];
-    out.extend(lines);
-    if left > 0 {
-        out.push(mark(left));
+    out.extend(surface.lines);
+    if surface.left > 0 {
+        out.push(mark(surface.left));
     }
     out.extend(tail);
     Ok(out.join("\n"))
@@ -801,15 +919,15 @@ fn module_pack(ctx: &mut Ctx, m: &Module, decisions: &[Note], budget: usize) -> 
             None => {
                 let entries = entries.as_deref().unwrap_or_default();
                 let room = surface_room.saturating_sub("\n\nsurface:".len());
-                let (lines, left) = fit(entries, room, &more);
+                let surface = fit(&ctx.files, entries, room, &more);
                 out.push_str("surface:");
-                for l in lines {
+                for l in surface.lines {
                     out.push('\n');
                     out.push_str(&l);
                 }
-                if left > 0 {
+                if surface.left > 0 {
                     out.push('\n');
-                    out.push_str(&more(left));
+                    out.push_str(&more(surface.left));
                 }
             }
         }
