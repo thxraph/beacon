@@ -80,12 +80,24 @@ Added on 2026-11-14, after every wave above was merged. The user asked to fix th
 
 | Wave | Builds | Checked by | Status |
 | --- | --- | --- | --- |
-| 6.1 Speed | Per-phase timings in the daemon (`BEACON_TRACE=1`), then speed-ups from what the timings show on the real repos | `locate` under 30 ms for an identifier and under 60 ms for several words on monorepo; a repeat sync under 150 ms on mobileapp; answers unchanged; a test per cache that it is dropped when its input changes | In progress |
+| 6.1 Speed | Per-phase timings in the daemon (`BEACON_TRACE=1`); symbol names matched in memory, file lists and module checks kept until the index changes, unchanged syncs write nothing, a left-out folder is not counted again while nothing it depended on changed ([decision 0024](decisions/0024-speed-of-the-hot-paths.md)) | `locate` under 30 ms for an identifier and under 60 ms for several words on monorepo; a repeat sync under 150 ms on mobileapp; answers unchanged; a test per cache that it is dropped when its input changes. Measured on monorepo: identifier 29 to 35 ms (was 73), several words 40 to 75 ms (was 108 and more), 17 answers byte-identical. mobileapp's repeat sync is still about 750 ms: an untracked folder under the limit that holds a large ignored folder is walked in full; a follow-up is in progress | Merged; follow-up in progress |
 | 6.2 Index size | The trigram table keeps no positions; the text stage picks its files by reading the candidates; a schema-version rebuild compacts the file ([decision 0025](decisions/0025-index-size.md)) | At least half the size on the real repos; `locate` answers compared before and after on 15 monorepo queries. Measured: monorepo 313 MB to 46 MB, mobileapp 429 MB to 15.5 MB; 7 of 15 answers identical, the rest differ by one to four lines near the end | Done |
-| 6.3 Ranking | Words found in a symbol's body count toward coverage for short symbols only; `locate`'s answer ends with a line pointing at `read` | About twelve monorepo queries judged by hand before and after | Not started (after 6.1) |
+| 6.3 Ranking | Words found in a symbol's body count toward coverage for short symbols only; `locate`'s answer ends with a line pointing at `read` | About twelve monorepo queries judged by hand before and after | In progress |
 | 6.4 Use by agents | `read` takes several targets in one call; the routing rule says so; `beacon ledger` compares what `read` served with the whole files; a cut card says what budget shows all of it; `beacon init` proposes `[modules] surface` | Tests; the 700-token cap; `init --no-install` on monorepo proposes the surface files that were added by hand; a real session re-run to see whether `read` is used | In progress |
 
 Order: 6.1 and 6.2 in parallel, 6.4 beside 6.1, 6.3 after 6.1 (both edit `src/locate.rs`).
+
+## The browser UI
+
+Added on 2026-11-14 on the user's request: a real UI in the browser, served by the same binary, to select and manage the folders Beacon tracks and to show its statistics. A UI was not in the spec.
+
+| Wave | Builds | Checked by | Status |
+| --- | --- | --- | --- |
+| 7.1 Repo list + UI | `<home>/repos.toml`: listed repos, paused repos, and whether unlisted repos are tracked. `beacon repo list, add, remove, pause, resume, worktrees, forget, exclude, folders, unlisted`. `beacon ui`: the daemon serves a local page (127.0.0.1, a token, host and origin checks) with Repos (add through a folder browser, pause, remove), a repo's worktrees and folders (leave out of search, never index), and Settings | Tests for the list file, the states through the daemon, the hooks and the MCP process, every command, the HTTP rules; the page walked by hand in a browser against a scratch home | In progress |
+| 7.2 Statistics | Panels on the same page, from what Beacon already records: the daemon and index (size per table), calls and tokens served by tool and by day, time per call, how many sessions used Beacon and what still went through the shell (hook log), `read` against whole files (wave 6.4), the latest baseline and benchmark results | Tests for the figures against a synthetic state file; the page checked by hand | Not started (after 7.1) |
+| 7.3 Graph view | The user's idea for later: show functions and the dependency graph. The index already holds symbols and import edges per file; this wave decides what a function-level index adds and draws the graph | To be planned | Not planned yet |
+
+Order: 7.1, then 7.2. 7.3 only when the user asks for it.
 
 ## What was learned about monorepo
 
