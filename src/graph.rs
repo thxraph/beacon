@@ -423,7 +423,11 @@ impl Cx<'_> {
         };
         Ok(json!({
             "matches": found.iter().take(MAX_MATCHES).map(|&id| self.node(id)).collect::<Vec<_>>(),
-            "symbol": chosen.map(|id| self.node(id)),
+            "symbol": chosen.map(|id| {
+                let mut v = self.node(id);
+                v["pointer"] = json!(node_line(&v));
+                v
+            }),
             "uses": self.nodes(uses),
             "used_by": self.nodes(used_by),
             "uses_total": uses.len(),

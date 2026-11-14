@@ -669,14 +669,23 @@
     });
   }
 
+  // ---- graph: assets/ui/graph.js, given the helpers it shares ----
+  const viewGraph = window.beaconGraph({ app, api, el, sv, svTitle, swatch, num, errorBox, panel, attempt, sentence, PALETTE, GREY });
+
   // ---- routing ----
-  const TABS = ['overview', 'repos', 'activity', 'tokens', 'benchmark', 'settings'];
+  const TABS = ['overview', 'repos', 'graph', 'activity', 'tokens', 'benchmark', 'settings'];
   function route() {
     let hash = location.hash || '#overview';
     // A repo's address; a malformed one (`#repo/%`) shows the default tab.
     let dir = null;
     if (hash.startsWith('#repo/')) {
       try { dir = decodeURIComponent(hash.slice(6)); } catch (e) { hash = '#overview'; }
+    }
+    // The graph's address: `#graph?repo=...&level=...&target=...`.
+    let graph = null;
+    if (hash === '#graph' || hash.startsWith('#graph?')) {
+      graph = new URLSearchParams(hash.slice(7));
+      hash = '#graph';
     }
     const name = hash.slice(1);
     const tab = dir !== null ? 'repos' : TABS.includes(name) ? name : 'overview';
@@ -692,6 +701,7 @@
     if (dir !== null) viewRepo(dir);
     else if (tab === 'settings') viewSettings();
     else if (tab === 'repos') viewRepos();
+    else if (tab === 'graph') viewGraph(graph);
     else if (tab === 'activity') viewActivity();
     else if (tab === 'tokens') viewTokens();
     else if (tab === 'benchmark') viewBenchmark();

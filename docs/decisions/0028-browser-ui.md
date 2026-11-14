@@ -37,3 +37,4 @@ The user chose a real UI in the browser, served by the same binary, to add, remo
 ## Changes
 
 - 2026-11-14 (audit finding C10): the retry from the short page keeps the address's `#...`, so a reload shows the same tab and repo; a malformed `#repo/...` shows the default tab instead of throwing.
+- 2026-11-14 (wave 7.3b): a fourth embedded file, `assets/ui/graph.js`, holds the Graph tab; `app.js` hands it its helpers. It is served at `/graph.js` like the other assets.
