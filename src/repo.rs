@@ -54,8 +54,8 @@ pub(crate) fn name_of_dir(home: &Path, common_dir: &str) -> String {
     )
 }
 
-/// The common dir a `<repo>` argument names: a path inside a repo, or a known repo's name or
-/// common dir.
+/// The common dir a `<repo>` argument names: a known repo's name or common dir, else a path
+/// inside a repo.
 pub(crate) fn resolve(ops: &Ops, cwd: Option<&str>, arg: &str) -> Result<String> {
     ops.with_inner(|inner| {
         Cx {
@@ -80,39 +80,38 @@ pub fn state_line(list: &List, common_dir: &str) -> String {
 pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let cwd = params["cwd"].as_str();
     let home = ops.home();
-    match method {
-        "repo.unlisted" => {
-            if let Some(p) = params["policy"].as_str() {
-                registry::set_policy(home, Policy::parse(p)?)?;
-                ops.list_changed();
+    // Every method runs under the one lock, so no two write the list file at once.
+    ops.with_inner(|inner| {
+        let mut cx = Cx {
+            ops,
+            home,
+            cwd,
+            inner,
+        };
+        match method {
+            "repo.unlisted" => {
+                if let Some(p) = params["policy"].as_str() {
+                    registry::set_policy(home, Policy::parse(p)?)?;
+                    ops.list_changed();
+                }
+                Ok(json!({
+                    "policy": ops.list()?.unlisted.name(),
+                    "file": registry::file(home).to_string_lossy(),
+                }))
             }
-            Ok(json!({
-                "policy": ops.list()?.unlisted.name(),
-                "file": registry::file(home).to_string_lossy(),
-            }))
+            "repo.list" => cx.list(),
+            "repo.add" => cx.add(params),
+            "repo.remove" => cx.remove(params),
+            "repo.pause" => cx.pause(params, true),
+            "repo.resume" => cx.pause(params, false),
+            "repo.worktrees" => cx.worktrees(params),
+            "repo.forget" => cx.forget(params),
+            "repo.sync" => cx.sync(params),
+            "repo.exclude" => cx.exclude(params),
+            "repo.folders" => cx.folders(params),
+            _ => bail!("unknown method {method}"),
         }
-        _ => ops.with_inner(|inner| {
-            let mut cx = Cx {
-                ops,
-                home,
-                cwd,
-                inner,
-            };
-            match method {
-                "repo.list" => cx.list(),
-                "repo.add" => cx.add(params),
-                "repo.remove" => cx.remove(params),
-                "repo.pause" => cx.pause(params, true),
-                "repo.resume" => cx.pause(params, false),
-                "repo.worktrees" => cx.worktrees(params),
-                "repo.forget" => cx.forget(params),
-                "repo.sync" => cx.sync(params),
-                "repo.exclude" => cx.exclude(params),
-                "repo.folders" => cx.folders(params),
-                _ => bail!("unknown method {method}"),
-            }
-        }),
-    }
+    })
 }
 
 struct Cx<'a> {
@@ -193,14 +192,9 @@ impl Cx<'_> {
             .collect())
     }
 
-    /// The `<repo>` argument: a path inside a repo, or a known repo's name or common dir.
+    /// The `<repo>` argument: a known repo's name or common dir; only when none matches, a path
+    /// inside a repo (relative to the caller's folder).
     fn resolve(&self, arg: &str) -> Result<String> {
-        let path = self.path(arg);
-        if path.exists()
-            && let Ok(c) = git::discover_fast(&path)
-        {
-            return Ok(c.common_dir);
-        }
         let list = self.ops.list()?;
         let mut known = self.known(&list)?;
         // The repo the caller is in counts as known, synced or not.
@@ -216,6 +210,12 @@ impl Cx<'_> {
         match found.as_slice() {
             [one] => Ok(one.to_string()),
             [] => {
+                let path = self.path(arg);
+                if path.exists()
+                    && let Ok(c) = git::discover_fast(&path)
+                {
+                    return Ok(c.common_dir);
+                }
                 let names: Vec<String> = known.iter().map(|d| self.name_of(d)).collect();
                 bail!(
                     "no repo named {arg}; known repos: {}",
@@ -391,11 +391,26 @@ impl Cx<'_> {
         let pruned = self.inner.prune()?;
         let profiles = self.home.join("profiles");
         let profile = match applies {
-            Some(l)
-                if params["profile"].as_bool() == Some(true) && l.file.starts_with(&profiles) =>
-            {
-                std::fs::remove_file(&l.file).with_context(|| l.file.display().to_string())?;
-                json!({"file": l.file.to_string_lossy(), "deleted": true})
+            Some(l) if params["profile"].as_bool() == Some(true) => {
+                // Only a home profile made for this repo alone: one without `[repo] path`
+                // also applies to other repos of the same folder name.
+                let own = l
+                    .profile
+                    .repo
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| same_dir(p) == same_dir(&dir));
+                if own && l.file.starts_with(&profiles) {
+                    std::fs::remove_file(&l.file).with_context(|| l.file.display().to_string())?;
+                    json!({"file": l.file.to_string_lossy(), "deleted": true})
+                } else {
+                    let why = if !l.file.starts_with(&profiles) {
+                        "it is not in the Beacon home"
+                    } else {
+                        "its [repo] path is not this repo's, so it can apply to other repos of the same name"
+                    };
+                    json!({"file": l.file.to_string_lossy(), "deleted": false, "why": why})
+                }
             }
             Some(l) => json!({"file": l.file.to_string_lossy(), "deleted": false}),
             None => Value::Null,
@@ -853,7 +868,12 @@ pub fn render(method: &str, v: &Value) -> String {
                 Some(f) if v["profile"]["deleted"] == json!(true) => {
                     out.push_str(&format!("\ndeleted the profile {f}"));
                 }
-                Some(f) => out.push_str(&format!("\nkept the profile {f}")),
+                Some(f) => {
+                    out.push_str(&format!("\nkept the profile {f}"));
+                    if let Some(why) = v["profile"]["why"].as_str() {
+                        out.push_str(&format!(": {why}"));
+                    }
+                }
                 None => {}
             }
             out.push_str("\nkept its notes, ledger rows and task packs");

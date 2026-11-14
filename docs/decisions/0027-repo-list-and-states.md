@@ -25,3 +25,7 @@ Until now Beacon had no list of repos. It synced any git worktree a call came fr
 - MCP gating happens when the process starts: pausing does not take tools away from a session that is already running, and a resume needs a new session. The daemon refuses the calls of a running session at once, with the one-line answer.
 - The list file can name repos whose folder is gone; `repo list` shows them as "folder missing" until they are removed.
 - With `ignore`, a session in a new repo gets nothing until the user runs `beacon repo add` or uses the page.
+
+## Changes
+
+- 2026-11-14: `remove --profile` deletes the home profile only when its `[repo] path` is the removed repo's common dir. A home profile without a path applies by folder name to other repos too, so it is kept and the answer says why (audit finding C2). `repo.unlisted` now runs under the same lock as the other `repo.*` methods, so two writes of the list file never overlap (C11).

@@ -30,13 +30,13 @@ Paths in the list are compared like a profile's `[repo] path`: `/` or `\`, a tra
 
 ## `beacon repo`
 
-`<repo>` is a repo's name (its profile's `[repo] name`, else the repository's folder name) or a path inside it. Every subcommand works outside a git worktree.
+`<repo>` is a repo's name (its profile's `[repo] name`, else the repository's folder name), its common dir, or a path inside it. A name or common dir of a known repo always means that repo; the argument is taken as a path (relative to the current folder) only when no known repo has that name, so `beacon repo pause docs` pauses the repo named `docs` even inside a repo with a `docs/` folder, while `.`, `./docs` and `src` are paths. Every subcommand works outside a git worktree.
 
 | Command | What it does |
 | --- | --- |
 | `beacon repo list` | Every repo Beacon knows (listed, or in the index): name, common dir, state, whether its folder exists, its profile, synced worktrees, files and symbols in the main worktree's view, last call |
 | `beacon repo add [<path>] [--dry-run]` | Writes a proposed profile if none applies (never overwrites one), lists the repo as active, then syncs and indexes that worktree. `--dry-run` only prints what it would do, with the proposed profile |
-| `beacon repo remove <repo> [--profile]` | Removes the entry and the index data of the repo's worktrees, then prunes. `--profile` also deletes its profile in the Beacon home. Notes, ledger rows, task packs and an in-repo `.beacon.toml` are never touched. With `unlisted = "track"` the repo is tracked again on its next call |
+| `beacon repo remove <repo> [--profile]` | Removes the entry and the index data of the repo's worktrees, then prunes. `--profile` also deletes its profile in the Beacon home, but only one whose `[repo] path` is this repo's common dir; a home profile without that path applies to every repo of the same folder name, so it is kept and the answer says why. Notes, ledger rows, task packs and an in-repo `.beacon.toml` are never touched. With `unlisted = "track"` the repo is tracked again on its next call |
 | `beacon repo pause <repo>`, `resume <repo>` | Sets `paused`; lists the repo first if it was unlisted |
 | `beacon repo worktrees <repo>` | Its synced worktrees: root, whether the folder exists, tracked files, uncommitted entries, folders left out for size, last call; and how many of git's worktrees are not synced yet |
 | `beacon repo forget <worktree root>` | Drops that worktree's index data and prunes. It is synced again on its next call |

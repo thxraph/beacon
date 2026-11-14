@@ -188,7 +188,7 @@
     const check = el('input', { type: 'checkbox', id: 'remove-profile' });
     const extra = r.profile
       ? el('div', { class: 'row' }, check, el('label', { for: 'remove-profile' }, 'Also delete the profile ',
-        el('span', { class: 'path', text: r.profile }), ' (only a profile in the Beacon home is deleted)'))
+        el('span', { class: 'path', text: r.profile }), ' (only a profile in the Beacon home whose [repo] path is this repo is deleted)'))
       : null;
     ask('Remove ' + r.name, [
       'Deletes: the entry in the repo list, and the index data of its ' + r.worktrees +

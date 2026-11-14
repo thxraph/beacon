@@ -216,7 +216,7 @@ pub enum Command {
     },
 }
 
-/// `<repo>` is a repo's name or a path inside it.
+/// `<repo>` is a repo's name, or a path inside it when no repo has that name.
 #[derive(Subcommand)]
 pub enum RepoCommand {
     /// Every repo Beacon knows, listed or in the index, with its state and counts
