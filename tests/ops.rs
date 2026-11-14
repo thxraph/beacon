@@ -198,6 +198,45 @@ fn nothing_found_exits_0_and_an_unknown_symbol_fails() {
 }
 
 #[test]
+fn read_takes_further_targets_with_and() {
+    let (_dir, repo, home) = setup(
+        "and",
+        &[
+            ("src/g.ts", "export function gamma() {}\n"),
+            ("src/h.ts", "export function eta() {}\n"),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    let (g, h) = (
+        git(&repo, &["hash-object", "src/g.ts"])[..7].to_string(),
+        git(&repo, &["hash-object", "src/h.ts"])[..7].to_string(),
+    );
+    let out = beacon(
+        &repo,
+        &home,
+        "2000",
+        &[
+            "read",
+            "src/g.ts",
+            "gamma",
+            "--and",
+            "src/h.ts#eta",
+            "--and",
+            "src/h.ts#nope",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "src/g.ts:1-1  [{g}]\nexport function gamma() {{}}\n\n\
+             src/h.ts:1-1  [{h}]\nexport function eta() {{}}\n\n\
+             no symbol named nope in src/h.ts\n"
+        )
+    );
+}
+
+#[test]
 fn index_prunes_and_status_shows_the_file_size() {
     let (dir, repo, home) = setup("prune", &[("src/g.ts", "export function gamma() {}\n")]);
     let _guard = Guard(home.clone());

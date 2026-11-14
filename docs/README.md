@@ -41,6 +41,7 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0021](decisions/0021-init-and-doctor.md) | `init` proposes a profile but never overwrites one, edits Claude Code's settings in place with a backup and a question, and writes nothing into instruction files |
 | [0022](decisions/0022-task-packs.md) | Task-pack items are a path and a symbol name resolved per worktree; proposals come from files three sessions touched together; the compact card form |
 | [0023](decisions/0023-large-untracked-folders.md) | An untracked folder with more than 500 files is left out of the view; uncommitted files are re-read only when their size or time changed |
+| [0026](decisions/0026-read-several-targets.md) | `read` takes several targets in one call, with a budget for the whole answer; the ledger's `full_bytes` compares `read` with reading whole files |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->

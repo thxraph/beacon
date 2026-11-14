@@ -23,6 +23,121 @@ pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Resu
     Ok(resolve(store, checkout, repo, t)?.render().0)
 }
 
+/// A `read` call: `target` (with `symbol`) and then `targets`, at least one between them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Request {
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
+    #[serde(default)]
+    pub budget: Option<usize>,
+}
+
+impl Request {
+    /// The targets in the order given.
+    fn items(&self) -> Result<Vec<Target>> {
+        let mut items: Vec<Target> = self
+            .target
+            .iter()
+            .map(|t| Target {
+                target: t.clone(),
+                symbol: self.symbol.clone(),
+                budget: None,
+            })
+            .collect();
+        items.extend(self.targets.iter().flatten().map(|t| Target {
+            target: t.clone(),
+            ..Target::default()
+        }));
+        if items.is_empty() {
+            bail!("read needs a target or targets");
+        }
+        Ok(items)
+    }
+}
+
+/// The lines at least shown of a target after the first; with less budget left it is left out.
+const LEAST_LINES: usize = 3;
+
+/// [`read_many`] without session dedup: what `read` answers on the command line.
+pub fn read_request(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    req: &Request,
+) -> Result<String> {
+    Ok(read_many(store, checkout, repo, req, |r| r.render().0)?.0)
+}
+
+/// Every target of `req`, in order, each answered by `serve` and separated by an empty line;
+/// with the total size in bytes of the distinct files they resolved to. One target answers
+/// exactly as [`read`] does, its error failing the call. With several, a target that fails
+/// gives its error as one line in its place; the budget (`req.budget`, else the answer budget
+/// per target, at most four times it) is for the whole answer, each target served from what is
+/// left, and when what is left cannot hold a target's header and [`LEAST_LINES`] lines, a last
+/// line names it and the ones after it.
+pub fn read_many(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    req: &Request,
+    mut serve: impl FnMut(&Resolved) -> String,
+) -> Result<(String, usize)> {
+    let mut items = req.items()?;
+    if items.len() == 1 {
+        let mut t = items.remove(0);
+        t.budget = req.budget;
+        let r = resolve(store, checkout, repo, &t)?;
+        return Ok((serve(&r), r.text.len()));
+    }
+    let per = repo.budget();
+    let budget = req
+        .budget
+        .unwrap_or_else(|| (per * items.len()).min(4 * per));
+    let mut out = String::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut bytes = 0;
+    for (i, mut t) in items.iter().cloned().enumerate() {
+        let sep = if i == 0 { "" } else { "\n\n" };
+        let left = budget.saturating_sub((out.len() + sep.len()).div_ceil(4));
+        t.budget = Some(left);
+        let piece = match resolve(store, checkout, repo, &t) {
+            Err(e) => format!("{e:#}").replace('\n', " "),
+            Ok(r) => {
+                if i > 0 && r.least() > left {
+                    let names: Vec<String> = items[i..].iter().map(short).collect();
+                    out.push_str(&format!(
+                        "\n… {} more left out (budget {budget}): {}",
+                        names.len(),
+                        names.join(", ")
+                    ));
+                    break;
+                }
+                if !files.contains(&r.file.path) {
+                    files.push(r.file.path.clone());
+                    bytes += r.text.len();
+                }
+                serve(&r)
+            }
+        };
+        out.push_str(sep);
+        out.push_str(&piece);
+    }
+    Ok((out, bytes))
+}
+
+/// A target as the left-out line names it: `path:start-end` for a pointer, else as given.
+fn short(t: &Target) -> String {
+    match (&t.symbol, pointer::parse(&t.target)) {
+        (Some(s), _) => format!("{}#{s}", pointer::normalize(&t.target)),
+        (None, Ok(p)) => format!("{}:{}-{}", p.path, p.start, p.end),
+        (None, Err(_)) => t.target.trim().to_string(),
+    }
+}
+
 /// What a `read` names in the current file, with the file's text, before the budget cut.
 pub struct Resolved {
     pub file: File,
@@ -50,6 +165,19 @@ pub fn resolve(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> R
             .ok_or_else(|| anyhow!("{path} is not a file in this worktree"))
     };
 
+    // `path#symbol`, as task packs write it.
+    let split;
+    let t = if t.symbol.is_none() && t.target.contains('#') && pointer::parse(&t.target).is_err() {
+        let item = crate::taskpack::Item::parse(&t.target)?;
+        split = Target {
+            target: item.path,
+            symbol: item.symbol,
+            budget: t.budget,
+        };
+        &split
+    } else {
+        t
+    };
     if let Some(name) = &t.symbol {
         let path = pointer::normalize(&t.target);
         let f = find(&path)?;
@@ -197,16 +325,34 @@ fn load(
 }
 
 impl Resolved {
+    /// The header line: the pointer without a body, and the note.
+    fn header(&self) -> String {
+        let f = &self.file;
+        format!(
+            "{}{}",
+            pointer::format(&f.path, self.start, self.end, "", &f.hash),
+            self.note
+        )
+    }
+
+    /// Estimated tokens of the header and the first [`LEAST_LINES`] lines.
+    fn least(&self) -> usize {
+        let lines: usize = self
+            .text
+            .lines()
+            .skip(self.start - 1)
+            .take((self.end + 1 - self.start).min(LEAST_LINES))
+            .map(|l| 1 + l.len())
+            .sum();
+        (self.header().len() + lines).div_ceil(4)
+    }
+
     /// The header line and the source lines `start..=end`, cut at the budget; with the last
     /// line printed.
     pub fn render(&self) -> (String, usize) {
         let (f, start, end) = (&self.file, self.start, self.end);
         let lines: Vec<&str> = self.text.lines().collect();
-        let mut out = format!(
-            "{}{}",
-            pointer::format(&f.path, start, end, "", &f.hash),
-            self.note
-        );
+        let mut out = self.header();
         let mut bytes = out.len();
         let mut last = end;
         for n in start..=end {

@@ -2,9 +2,10 @@
 //! Beacon's MCP server and hooks into Claude Code's user settings. See
 //! docs/architecture.md#init-and-doctor.
 
-use crate::git::{self, Checkout};
+use crate::git::{self, Checkout, Hash};
 use crate::profile;
 use crate::settings::{self, Doc, Paths};
+use crate::store::File;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, IsTerminal, Write};
@@ -76,14 +77,17 @@ pub fn profile_step(home: &Path, checkout: &Checkout, date: &str) -> Result<Stri
 struct Tree {
     root: PathBuf,
     files: Vec<String>,
+    /// The blob of each of `files`.
+    hashes: Vec<Hash>,
     /// Folder (repo-relative, "" for the root) -> names of its sub-folders.
     subdirs: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Tree {
     fn new(checkout: &Checkout) -> Result<Tree> {
-        let mut files: Vec<String> = git::tracked(checkout)?.into_iter().map(|f| f.0).collect();
-        files.sort();
+        let mut tracked = git::tracked(checkout)?;
+        tracked.sort();
+        let (files, hashes): (Vec<String>, Vec<Hash>) = tracked.into_iter().unzip();
         let mut subdirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for f in &files {
             let mut parent = String::new();
@@ -99,6 +103,7 @@ impl Tree {
         Ok(Tree {
             root: PathBuf::from(&checkout.root),
             files,
+            hashes,
             subdirs,
         })
     }
@@ -155,6 +160,10 @@ pub fn propose(checkout: &Checkout, name: &str, date: &str) -> Result<String> {
     if let Some(section) = modules(&tree) {
         out.push_str("\n# How the repo divides into modules.\n[modules]\n");
         out.push_str(&section);
+        let surface = surface(&tree, checkout, &section)?;
+        if !surface.is_empty() {
+            out.push_str(&format!("surface = {}\n", list(&surface)));
+        }
     }
     if let Some(source) = schema(&tree) {
         out.push_str(&format!(
@@ -209,6 +218,67 @@ fn modules(tree: &Tree) -> Option<String> {
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .is_some_and(|j| j.get("workspaces").is_some());
     workspaces.then(|| "adapter = \"workspaces\"\n".to_string())
+}
+
+/// The `[modules] surface` for the modules the proposed `section` finds: the base names of code
+/// files sitting directly in a module's folder (not tests, not the manifest) that appear in at
+/// least a quarter of the modules and in at least three, most common first, at most six. Empty
+/// when that gives nothing or only the default `index.ts`.
+fn surface(tree: &Tree, checkout: &Checkout, section: &str) -> Result<Vec<String>> {
+    let loaded = profile::from_text(Path::new("proposed"), &format!("[modules]\n{section}"))?;
+    let files: Vec<File> = tree
+        .files
+        .iter()
+        .zip(&tree.hashes)
+        .map(|(path, hash)| File {
+            path: path.clone(),
+            hash: *hash,
+            overlay: false,
+            blob_id: 0,
+            kind: String::new(),
+            indexed: false,
+            lines: 0,
+        })
+        .collect();
+    let modules = crate::modules::compute(Some(&loaded), checkout, &files)?;
+    let manifest = loaded
+        .profile
+        .modules
+        .manifest
+        .as_deref()
+        .unwrap_or("manifest.ts");
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for m in &modules {
+        let mut names = BTreeSet::new();
+        for dir in m.members.iter().filter(|d| d.ends_with('/')) {
+            for f in &tree.files {
+                let Some(name) = f.strip_prefix(dir.as_str()) else {
+                    continue;
+                };
+                if !name.contains('/')
+                    && name != manifest
+                    && crate::filekind::classify(f) == crate::filekind::FileKind::Code
+                {
+                    names.insert(name);
+                }
+            }
+        }
+        for name in names {
+            *counts.entry(name).or_default() += 1;
+        }
+    }
+    let least = modules.len().div_ceil(4).max(3);
+    let mut found: Vec<(&str, usize)> = counts.into_iter().filter(|(_, n)| *n >= least).collect();
+    found.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let names: Vec<String> = found
+        .iter()
+        .take(6)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    if names == ["index.ts"] {
+        return Ok(Vec::new());
+    }
+    Ok(names)
 }
 
 /// The `manifest` adapter's keys, when some folder has three or more sub-folders holding a
