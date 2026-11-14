@@ -54,15 +54,18 @@ window.beaconGraph = function (h) {
       k = nk;
       apply();
     }
-    // `top`: fit the width only (at most 1:1) and show the top, for the tall three-column levels.
-    function fit(top) {
-      const [W, H] = size(), pad = 24;
+    // `top`: fit the width only (at most 1:1) and show the top, for the tall three-column levels;
+    // else the whole drawing, centred, its larger side `fill` of the canvas.
+    let fill = 0.9;
+    function fit(top, share) {
+      const [W, H] = size();
+      if (share) fill = share;
       if (top) {
         k = Math.min(1, (W - 32) / bounds.w);
         tx = (W - bounds.w * k) / 2 - bounds.x * k;
         ty = 16 - bounds.y * k;
       } else {
-        k = Math.min(1.5, (W - 2 * pad) / bounds.w, (H - 2 * pad) / bounds.h);
+        k = Math.min(1.5, fill * W / bounds.w, fill * H / bounds.h);
         tx = (W - bounds.w * k) / 2 - bounds.x * k;
         ty = (H - bounds.h * k) / 2 - bounds.y * k;
       }
@@ -108,6 +111,22 @@ window.beaconGraph = function (h) {
       layer: layer,
       setBounds(x0, y0, x1, y1) { bounds = { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) }; },
       fit: fit,
+      size: size,
+      // Draws with `draw` now, and again whenever the canvas changes size, for drawings laid
+      // out in the canvas's own shape.
+      paint(draw) {
+        let done = size();
+        draw();
+        const watch = new ResizeObserver(() => {
+          if (!svg.isConnected) { watch.disconnect(); return; }
+          const now = size();
+          if (Math.abs(now[0] - done[0]) < 3 && Math.abs(now[1] - done[1]) < 3) return;
+          done = now;
+          layer.replaceChildren();
+          draw();
+        });
+        watch.observe(svg);
+      },
     };
   }
 
@@ -263,15 +282,16 @@ window.beaconGraph = function (h) {
     return range(n).map((i) => ({ x: x[i], y: y[i] }));
   }
 
-  // A force layout with a fixed start (a sunflower spiral in list order, most connected in the
-  // middle) and a fixed number of steps: repulsion between all nodes, springs along edges, a
-  // pull to the middle, then overlaps pushed apart. The same data gives the same picture.
+  // A force layout for one connected group, with a fixed start (a sunflower spiral in list
+  // order, most connected in the middle) and a fixed number of steps: repulsion between all
+  // nodes, springs along edges, a pull to the middle, then overlaps pushed apart. The same data
+  // gives the same picture.
   function force(n, edges, r) {
     const p = range(n).map((i) => {
       const a = i * 2.39996, d = 22 * Math.sqrt(i);
       return { x: d * Math.cos(a), y: d * Math.sin(a) };
     });
-    const K = Math.max(24, 46 * Math.sqrt(40 / Math.max(40, n))), STEPS = 300;
+    const K = 34, STEPS = 300;
     for (let step = 0; step < STEPS; step++) {
       const t = 24 * (1 - step / STEPS) + 0.5;
       const dx = new Float64Array(n), dy = new Float64Array(n);
@@ -297,19 +317,131 @@ window.beaconGraph = function (h) {
         if (m > 0) { const s = Math.min(m, t) / m; p[i].x += dx[i] * s; p[i].y += dy[i] * s; }
       }
     }
-    for (let it = 0; it < 20; it++) {
-      for (let i = 0; i < n; i++) {
-        for (let j = i + 1; j < n; j++) {
+    separate(p, r, range(n));
+    return p;
+  }
+  // Pushes the circles `ids` (centres p, radii r) apart until no two overlap.
+  function separate(p, r, ids) {
+    for (let it = 0; it < 30; it++) {
+      let moved = false;
+      for (let a = 0; a < ids.length; a++) {
+        for (let b = a + 1; b < ids.length; b++) {
+          const i = ids[a], j = ids[b];
           const ex = p[j].x - p[i].x, ey = p[j].y - p[i].y;
           const d = Math.hypot(ex, ey) || 0.01, need = r[i] + r[j] + 6;
           if (d < need) {
             const s = (need - d) / 2 / d;
             p[i].x -= ex * s; p[i].y -= ey * s; p[j].x += ex * s; p[j].y += ey * s;
+            moved = true;
           }
         }
       }
+      if (!moved) return;
     }
-    return p;
+  }
+
+  // The files of a module laid out in a box of w by h pixels. Files with no import among the
+  // drawn ones go in a grid strip under the rest. The others form groups that import each
+  // other (connected components); each group is laid out by forces, the groups are packed in
+  // rows, largest first, at the row width that lets them fill the box best, and the whole is
+  // scaled (at most 3 times) to fill it; radii and text keep their size. Returns each file's
+  // centre, the strip's label position, and the groups.
+  function fileLayout(n, pairs, r, w, h) {
+    const up = range(n);
+    const find = (i) => { while (up[i] !== i) { up[i] = up[up[i]]; i = up[i]; } return i; };
+    const deg = new Array(n).fill(0);
+    for (const { a, b } of pairs) { deg[a]++; deg[b]++; up[find(a)] = find(b); }
+    const byRoot = new Map();
+    for (let i = 0; i < n; i++) if (deg[i]) { const k = find(i); if (!byRoot.has(k)) byRoot.set(k, []); byRoot.get(k).push(i); }
+    const groups = [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]);
+    const lone = range(n).filter((i) => !deg[i]);
+    const pos = range(n).map(() => ({ x: 0, y: 0 }));
+    const boxes = groups.map((g) => {
+      const at = new Map(g.map((v, i) => [v, i]));
+      const local = pairs.filter((e) => at.has(e.a)).map((e) => ({ a: at.get(e.a), b: at.get(e.b) }));
+      const p = force(g.length, local, g.map((v) => r[v]));
+      g.forEach((v, i) => { pos[v] = p[i]; });
+      const x0 = Math.min(...g.map((v) => pos[v].x - r[v])), y0 = Math.min(...g.map((v) => pos[v].y - r[v]));
+      return { g: g, x0: x0, y0: y0, w: Math.max(...g.map((v) => pos[v].x + r[v])) - x0, h: Math.max(...g.map((v) => pos[v].y + r[v])) - y0 };
+    });
+    const CELL = 22, cols = Math.max(1, Math.floor(w / CELL)), rows = Math.ceil(lone.length / cols);
+    const strip = lone.length ? 22 + rows * CELL : 0;
+    const aw = w, ah = Math.max(40, h - strip - (lone.length && groups.length ? 18 : 0));
+    // Rows of groups no wider than `limit`; returns each group's offset and the size.
+    const GAP = 30;
+    function pack(limit) {
+      const at = [];
+      let x = 0, y = 0, rowH = 0, pw = 0;
+      for (const b of boxes) {
+        if (x > 0 && x + b.w > limit) { y += rowH + GAP; x = 0; rowH = 0; }
+        at.push({ x: x, y: y });
+        x += b.w + GAP;
+        rowH = Math.max(rowH, b.h);
+        pw = Math.max(pw, x - GAP);
+      }
+      return { at: at, w: pw, h: y + rowH };
+    }
+    let best = null, scale = 1;
+    if (boxes.length) {
+      const lo = Math.max(...boxes.map((b) => b.w)), hi = boxes.reduce((a, b) => a + b.w + GAP, 0);
+      for (let k = 0; k <= 24; k++) {
+        const p = pack(lo + (hi - lo) * k / 24);
+        const sc = Math.min(aw / p.w, ah / p.h);
+        if (!best || sc > scale + 1e-9) { best = p; scale = sc; }
+      }
+      scale = Math.min(3, scale);
+    }
+    const used = best ? best.h * scale : 0;
+    const top = (h - used - (lone.length ? strip + (groups.length ? 18 : 0) : 0)) / 2;
+    if (best) {
+      const left = (w - best.w * scale) / 2;
+      boxes.forEach((b, k) => {
+        for (const v of b.g) {
+          pos[v] = { x: left + (best.at[k].x + pos[v].x - b.x0) * scale, y: top + (best.at[k].y + pos[v].y - b.y0) * scale };
+        }
+        if (scale < 1) separate(pos, r, b.g);
+      });
+    }
+    let label = null;
+    if (lone.length) {
+      const sy = top + used + (groups.length ? 18 : 0);
+      const sx = (w - Math.min(lone.length, cols) * CELL) / 2;
+      label = { x: sx, y: sy + 12 };
+      lone.forEach((v, i) => { pos[v] = { x: sx + (i % cols) * CELL + CELL / 2, y: sy + 22 + Math.floor(i / cols) * CELL + CELL / 2 }; });
+    }
+    return { pos: pos, strip: label, lone: lone, deg: deg };
+  }
+
+  // Places a label beside each circle `ids` in turn: right, left, above, below, or slightly
+  // up or down on either side, the first spot that covers no circle and no earlier label (else
+  // the one covering least). Returns {x, y, anchor} per id.
+  function placeLabels(ids, pos, r, text) {
+    const placed = [], out = new Map();
+    const covers = (b) => {
+      let c = 0;
+      for (const q of placed) if (b[0] < q[2] && q[0] < b[2] && b[1] < q[3] && q[1] < b[3]) c += 2;
+      pos.forEach((p, j) => {
+        const cx = Math.max(b[0], Math.min(p.x, b[2])), cy = Math.max(b[1], Math.min(p.y, b[3]));
+        if (Math.hypot(p.x - cx, p.y - cy) < r[j]) c += 1;
+      });
+      return c;
+    };
+    for (const i of ids) {
+      const p = pos[i], w = textW(text(i)), d = r[i] + 4;
+      const spots = [[p.x + d, p.y + 4, 'start'], [p.x - d, p.y + 4, 'end'], [p.x, p.y - d - 2, 'middle'], [p.x, p.y + d + 10, 'middle'],
+        [p.x + d, p.y - 10, 'start'], [p.x + d, p.y + 16, 'start'], [p.x - d, p.y - 10, 'end'], [p.x - d, p.y + 16, 'end']];
+      let pick = null, least = Infinity;
+      for (const [x, y, anchor] of spots) {
+        const x0 = anchor === 'start' ? x : anchor === 'end' ? x - w : x - w / 2;
+        const b = [x0 - 2, y - 11, x0 + w + 2, y + 3];
+        const c = covers(b);
+        if (c < least) { least = c; pick = { x: x, y: y, anchor: anchor, b: b }; }
+        if (!c) break;
+      }
+      placed.push(pick.b);
+      out.set(i, pick);
+    }
+    return out;
   }
 
   // A curve from a node at (x1, y1) with radius r1 to one at (x2, y2): out of the side that
@@ -481,20 +613,45 @@ window.beaconGraph = function (h) {
     const radius = (m) => 4 + 2.6 * Math.log2(1 + m.files);
     const label = (m) => clip(m.name, 26);
     const size = (i) => ({ w: Math.max(2 * radius(ms[i]), textW(label(ms[i]))) + 8, h: 2 * radius(ms[i]) + 30 });
-    // Columns for a drawing about 1.4 times as wide as it is high.
-    const sizes = range(ms.length).map(size);
-    const cols = Math.max(2, Math.round(Math.sqrt(ms.length * 1.4 * mean(sizes.map((z) => z.h)) / (mean(sizes.map((z) => z.w)) + 70))));
-    const pos = layered(ms.length, edges.filter((x) => x.e.imports > 0), size, 70, cols);
     const c = canvas('Module graph: ' + ms.length + ' modules, ' + v.edges.length + ' edges; the lists beside it have the same content');
-    const edgeEls = edges.map(({ a, b, e }) => {
-      const w = e.imports > 0 ? Math.min(6, 1 + 0.8 * Math.log2(e.imports)) : 1;
-      const words = e.from + ' → ' + e.to + ': ' + plural(e.imports, 'import') + ', ' + plural(e.uses, 'use') +
-        (needs ? (e.declared ? (e.imports ? '; declared in the profile' : '; declared in the profile, no import') : '; not declared in the profile') : '');
-      return sv('path', { class: 'edge ' + style(e), d: curve(pos[a].x, pos[a].y, radius(ms[a]), pos[b].x, pos[b].y, radius(ms[b])),
-        'stroke-width': w.toFixed(2) }, svTitle(words));
-    });
+    const detail = el('div', {});
+    const legend = kinds.slice(0, KIND_COLORS.length).map((k) => key(color(k), k));
+    if (kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(key(GREY, kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    legend.push(lineKey('', 'imports; width by count'));
+    if (needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
+    ctx.body.replaceChildren(
+      drawing(c, legend, 'Arrows point from the module that imports to the module it needs. Circle size grows with the file count. ' +
+        'A click or Space chooses a module, a double click or Enter opens it; drag to pan, the wheel zooms.'),
+      side(detail,
+        section('Modules (' + ms.length + ')', glist(ms.map((m, i) => [open(m.name, () => choose(i)),
+          meta((m.kind || 'no kind') + ' · ' + plural(m.files, 'file') + ' · ' + plural(m.symbols, 'symbol'))])),
+        v.unassigned ? sentence(plural(v.unassigned, 'code or test file') + ' in no module.') : null)));
     const deps = (i) => edges.filter((x) => x.a === i);
     const users = (i) => edges.filter((x) => x.b === i);
+    let light = () => {}, chosen = -1;
+    // As many columns as suit the canvas's shape, then the columns spread out, or the rows, so
+    // the drawing has the canvas's shape (each at most 2.5 times).
+    c.paint(() => {
+      const [W, H] = c.size(), aspect = W / H;
+      const sizes = range(ms.length).map(size);
+      const cols = Math.max(2, Math.round(Math.sqrt(ms.length * aspect * mean(sizes.map((z) => z.h)) / (mean(sizes.map((z) => z.w)) + 70))));
+      const pos = layered(ms.length, edges.filter((x) => x.e.imports > 0), size, 70, cols);
+      const extent = () => [Math.min(...pos.map((p, i) => p.x - sizes[i].w / 2)), Math.min(...pos.map((p, i) => p.y - radius(ms[i]))),
+        Math.max(...pos.map((p, i) => p.x + sizes[i].w / 2)) + 40, Math.max(...pos.map((p, i) => p.y + radius(ms[i]) + 18))];
+      for (let pass = 0; pass < 2; pass++) {
+        const [x0, y0, x1, y1] = extent();
+        const widen = (x1 - x0) / (y1 - y0) < aspect;
+        const f = Math.min(2.5, widen ? aspect * (y1 - y0) / (x1 - x0) : (x1 - x0) / (aspect * (y1 - y0)));
+        const mid = widen ? (x0 + x1) / 2 : (y0 + y1) / 2;
+        for (const p of pos) { if (widen) p.x = mid + (p.x - mid) * f; else p.y = mid + (p.y - mid) * f; }
+      }
+      const edgeEls = edges.map(({ a, b, e }) => {
+        const w = e.imports > 0 ? Math.min(6, 1 + 0.8 * Math.log2(e.imports)) : 1;
+        const words = e.from + ' → ' + e.to + ': ' + plural(e.imports, 'import') + ', ' + plural(e.uses, 'use') +
+          (needs ? (e.declared ? (e.imports ? '; declared in the profile' : '; declared in the profile, no import') : '; not declared in the profile') : '');
+        return sv('path', { class: 'edge ' + style(e), d: curve(pos[a].x, pos[a].y, radius(ms[a]), pos[b].x, pos[b].y, radius(ms[b])),
+          'stroke-width': w.toFixed(2) }, svTitle(words));
+    });
     const nodeEls = ms.map((m, i) => {
       const r = radius(m);
       const g = sv('g', { class: 'node', transform: 'translate(' + pos[i].x.toFixed(1) + ',' + pos[i].y.toFixed(1) + ')' },
@@ -508,17 +665,17 @@ window.beaconGraph = function (h) {
     const labelEls = ms.map((m, i) => sv('text', { class: 'glabel halo', x: pos[i].x.toFixed(1), y: (pos[i].y + radius(m) + 13).toFixed(1),
       'text-anchor': 'middle' }, label(m)));
     c.layer.append(sv('g', {}, edgeEls), sv('g', {}, nodeEls), sv('g', { 'aria-hidden': 'true' }, labelEls));
-    const xs = pos.map((p, i) => [p.x - size(i).w / 2, p.x + size(i).w / 2]);
-    const ys = pos.map((p, i) => [p.y - radius(ms[i]), p.y + radius(ms[i]) + 18]);
-    c.setBounds(Math.min(...xs.map((x) => x[0])), Math.min(...ys.map((y) => y[0])),
-      Math.max(...xs.map((x) => x[1])) + 40, Math.max(...ys.map((y) => y[1])));
-    const light = highlighter(c.svg, nodeEls, edgeEls, adjacency(ms.length, edges.map((x) => [x.a, x.b])), labelEls);
+    c.setBounds(...extent());
+    light = highlighter(c.svg, nodeEls, edgeEls, adjacency(ms.length, edges.map((x) => [x.a, x.b])), labelEls);
+    c.fit(false, 0.9);
+    if (chosen >= 0) light(chosen);
+    });
 
-    const detail = el('div', {});
     const needWords = (e) => (needs ? (!e.declared ? ', not declared in the profile' : e.imports === 0 ? ', declared but never imported' : ', declared') : '');
     const entry = (name, e) => [open(name, () => choose(at.get(name))),
       meta(plural(e.imports, 'import') + ', ' + plural(e.uses, 'use') + needWords(e))];
     function choose(i) {
+      chosen = i;
       light(i);
       const m = ms[i];
       history.replaceState(null, '', address(ctx.repo, 'modules', m.name));
@@ -532,18 +689,6 @@ window.beaconGraph = function (h) {
           el('h3', { text: 'Used by (' + u.length + ')' }),
           u.length ? glist(u.map((x) => entry(x.e.from, x.e))) : el('p', { class: 'muted', text: 'nothing' }))));
     }
-    const legend = kinds.slice(0, KIND_COLORS.length).map((k) => key(color(k), k));
-    if (kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(key(GREY, kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
-    legend.push(lineKey('', 'imports; width by count'));
-    if (needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
-    ctx.body.replaceChildren(
-      drawing(c, legend, 'Arrows point from the module that imports to the module it needs. Circle size grows with the file count. ' +
-        'A click or Space chooses a module, a double click or Enter opens it; drag to pan, the wheel zooms.'),
-      side(detail,
-        section('Modules (' + ms.length + ')', glist(ms.map((m, i) => [open(m.name, () => choose(i)),
-          meta((m.kind || 'no kind') + ' · ' + plural(m.files, 'file') + ' · ' + plural(m.symbols, 'symbol'))])),
-        v.unassigned ? sentence(plural(v.unassigned, 'code or test file') + ' in no module.') : null)));
-    c.fit(false);
     if (at.has(chosenName)) choose(at.get(chosenName));
     else detail.append(sentence('Choose a module in the drawing or the list to see what it depends on and what depends on it.'));
   }
@@ -565,17 +710,36 @@ window.beaconGraph = function (h) {
       ctx.body.replaceChildren(wide(panel(name, null, head, sentence('No file of this module imports another file or is imported by one.'))));
       return;
     }
-    const pairs = v.edges.map(([a, b]) => ({ a: a, b: b }));
-    const radius = files.map((f) => 3 + 2 * Math.log2(1 + f.in + f.out));
-    const pos = force(n, pairs, radius);
-    const c = canvas('Files of module ' + name + ' and the modules around it; the lists beside it have the same content');
-    const edgeEls = pairs.map(({ a, b }) => {
-      const ex = pos[b].x - pos[a].x, ey = pos[b].y - pos[a].y, d = Math.hypot(ex, ey) || 1;
-      return sv('line', { class: 'edge thin', x1: (pos[a].x + ex / d * radius[a]).toFixed(1), y1: (pos[a].y + ey / d * radius[a]).toFixed(1),
-        x2: (pos[b].x - ex / d * (radius[b] + 1)).toFixed(1), y2: (pos[b].y - ey / d * (radius[b] + 1)).toFixed(1) },
-      svTitle(files[a].path + ' imports ' + files[b].path));
-    });
     const LABELLED = 12;
+    const c = canvas('Files of module ' + name + ' and the modules around it; the lists beside it have the same content');
+    ctx.body.replaceChildren(
+      drawing(c, [key(FILE_COLORS.code, 'code file'), key(FILE_COLORS.test, 'test file'), lineKey('', 'imports')],
+        'Circle size grows with a file\'s imports in and out; names are shown for the ' + Math.min(LABELLED, n) +
+        ' files with most imports among the drawn ones and for the one under the pointer. Groups of files that import each other are drawn apart. ' +
+        'Boxes on the left import this module, boxes on the right are imported by it. A click or Enter opens a file or a module.'),
+      side(section(m.name, head, v.more ? sentence(num(v.more) + ' more files with imports are not drawn or listed (the daemon lists the ' + num(n) + ' most connected).') : null),
+        section('Files (' + num(n) + ')', glist(files.map((f) => [open(f.path, () => ctx.go('file', f.path)),
+          meta(f.kind + ' · ' + plural(f.symbols, 'symbol') + ' · imported by ' + num(f.in) + ' · imports ' + num(f.out))]))),
+        outsideList));
+    // Laid out in the canvas's own pixels, shown at 1:1: a column of module boxes at each edge
+    // (as tall as the canvas allows, the rest as "N more"), the files between them.
+    c.paint(() => {
+      const [W, H] = c.size();
+      const BW = 172, BH = 36, BG = 8, M = 12, TOOLS = 40;
+      const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
+      const rowsFit = Math.max(2, Math.floor((H - 2 * M - TOOLS + BG) / (BH + BG)));
+      const fx0 = sides[0].length ? M + BW + 60 : M + 8, fx1 = sides[1].length ? W - M - BW - 60 : W - M - 8;
+      const pairs = v.edges.map(([a, b]) => ({ a: a, b: b }));
+      const radius = files.map((f) => Math.min(13, 3 + 1.6 * Math.log2(1 + f.in + f.out)));
+      const lay = fileLayout(n, pairs, radius, fx1 - fx0, H - 2 * M - TOOLS);
+      for (const i of lay.lone) radius[i] = Math.min(radius[i], 8);
+      const pos = lay.pos.map((p) => ({ x: fx0 + p.x, y: M + p.y }));
+      const edgeEls = pairs.map(({ a, b }) => {
+        const ex = pos[b].x - pos[a].x, ey = pos[b].y - pos[a].y, d = Math.hypot(ex, ey) || 1;
+        return sv('line', { class: 'edge thin', x1: (pos[a].x + ex / d * radius[a]).toFixed(1), y1: (pos[a].y + ey / d * radius[a]).toFixed(1),
+          x2: (pos[b].x - ex / d * (radius[b] + 1)).toFixed(1), y2: (pos[b].y - ey / d * (radius[b] + 1)).toFixed(1) },
+        svTitle(files[a].path + ' imports ' + files[b].path));
+    });
     const nodeEls = files.map((f, i) => {
       const g = sv('g', { class: 'node', transform: 'translate(' + pos[i].x.toFixed(1) + ',' + pos[i].y.toFixed(1) + ')' },
         svTitle(f.path + '\n' + f.kind + ', ' + plural(f.symbols, 'symbol') + '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file')),
@@ -584,52 +748,54 @@ window.beaconGraph = function (h) {
       interactive(g, 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, go, go);
       return g;
     });
-    const labelEls = files.map((f, i) => sv('text', { class: 'glabel halo' + (i < LABELLED ? '' : ' lbl-x'),
-      x: (pos[i].x + radius[i] + 4).toFixed(1), y: (pos[i].y + 4).toFixed(1) }, clip(base(f.path), 32)));
-    c.layer.append(sv('g', {}, edgeEls), sv('g', {}, nodeEls), sv('g', { 'aria-hidden': 'true' }, labelEls));
+    // Names for the files with most imports among the drawn ones, placed clear of each other.
+    const text = (i) => clip(base(files[i].path), 28);
+    const named = range(n).filter((i) => lay.deg[i]).sort((a, b) => lay.deg[b] - lay.deg[a] || a - b).slice(0, LABELLED);
+    const spots = placeLabels(named, pos, radius, text);
+    const labelEls = files.map((f, i) => {
+      const at = spots.get(i) || { x: pos[i].x + radius[i] + 4, y: pos[i].y + 4, anchor: 'start' };
+      return sv('text', { class: 'glabel halo' + (spots.has(i) ? '' : ' lbl-x'), x: at.x.toFixed(1), y: at.y.toFixed(1), 'text-anchor': at.anchor }, text(i));
+    });
+    const strip = lay.strip ? sv('text', { class: 'dim', x: (fx0 + lay.strip.x).toFixed(1), y: (M + lay.strip.y).toFixed(1) },
+      'no imports among these files (' + lay.lone.length + ')') : null;
+    c.layer.append(sv('g', {}, edgeEls), sv('g', {}, nodeEls), sv('g', { 'aria-hidden': 'true' }, labelEls, strip));
     highlighter(c.svg, nodeEls, edgeEls, adjacency(n, pairs.map((p) => [p.a, p.b])), labelEls);
-    // The cloud's extent, then one box per other module: importers of this module on the left,
-    // modules it imports on the right, as in the module graph.
-    const minX = Math.min(...pos.map((p, i) => p.x - radius[i])), maxX = Math.max(...pos.map((p, i) => p.x + radius[i] + (i < LABELLED ? textW(clip(base(files[i].path), 32)) + 6 : 0)));
-    const minY = Math.min(...pos.map((p, i) => p.y - radius[i])), maxY = Math.max(...pos.map((p, i) => p.y + radius[i]));
-    const cy = (minY + maxY) / 2;
-    const BW = 180, BH = 38, GAP = 10, PER = Math.max(14, Math.floor((maxY - minY + 120) / (BH + GAP)));
-    const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
-    let x0 = minX, x1 = maxX;
+    // The module boxes, joined to the near edge of the files.
+    const drawn = range(n).filter((i) => lay.deg[i]);
+    const ids = drawn.length ? drawn : range(n);
+    const ex0 = Math.min(...ids.map((i) => pos[i].x - radius[i])) - 8, ex1 = Math.max(...ids.map((i) => pos[i].x + radius[i])) + 8;
+    const ey = mean(ids.map((i) => pos[i].y));
     const boxes = [];
     sides.forEach((list, s) => {
-      list.forEach((o, i) => {
-        const col = Math.floor(i / PER), row = i % PER, rows = Math.min(PER, list.length - col * PER);
-        const bx = s === 0 ? minX - 120 - BW - col * (BW + 30) : maxX + 120 + col * (BW + 30);
-        const by = cy - (rows * (BH + GAP) - GAP) / 2 + row * (BH + GAP);
-        x0 = Math.min(x0, bx); x1 = Math.max(x1, bx + BW);
-        const ey = cy + (by + BH / 2 - cy) * 0.35;
-        const conn = s === 0
-          ? sv('path', { class: 'edge', d: link(bx + BW, by + BH / 2, minX - 8, ey), 'stroke-width': Math.min(5, 1 + 0.7 * Math.log2(1 + o.in)).toFixed(2) })
-          : sv('path', { class: 'edge', d: link(maxX + 8, ey, bx, by + BH / 2), 'stroke-width': Math.min(5, 1 + 0.7 * Math.log2(1 + o.out)).toFixed(2) });
+      const shown = list.length > rowsFit ? list.slice(0, rowsFit - 1) : list;
+      const rest = list.length - shown.length;
+      const count = shown.length + (rest ? 1 : 0);
+      const top = M + (H - 2 * M - TOOLS - (count * (BH + BG) - BG)) / 2;
+      const bx = s === 0 ? M : W - M - BW;
+      shown.forEach((o, i) => {
+        const by = top + i * (BH + BG), my = by + BH / 2, ty = ey + (my - ey) * 0.4;
         const words = (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
-        conn.append(svTitle(words));
-        const g = sv('g', { class: 'node mbox' + (o.module ? '' : ' plain'), transform: 'translate(' + bx.toFixed(1) + ',' + by.toFixed(1) + ')' },
+        boxes.push(s === 0
+          ? sv('path', { class: 'edge', d: link(bx + BW, my, ex0, ty), 'stroke-width': Math.min(5, 1 + 0.7 * Math.log2(1 + o.in)).toFixed(2) }, svTitle(words))
+          : sv('path', { class: 'edge', d: link(ex1, ty, bx, my), 'stroke-width': Math.min(5, 1 + 0.7 * Math.log2(1 + o.out)).toFixed(2) }, svTitle(words)));
+        const g = sv('g', { class: 'node mbox' + (o.module ? '' : ' plain'), transform: 'translate(' + bx + ',' + by.toFixed(1) + ')' },
           svTitle(words), sv('rect', { class: 'shape', width: BW, height: BH }),
-          sv('text', { x: 10, y: 16, class: 'strong' }, clip(o.module || '(no module)', 24)),
-          sv('text', { x: 10, y: 30, class: 'dim' }, 'in ' + num(o.in) + ' · out ' + num(o.out)));
+          sv('text', { x: 10, y: 15, class: 'name' }, clip(o.module || '(no module)', 21)),
+          sv('text', { x: 10, y: 29, class: 'dim' }, 'in ' + num(o.in) + ' · out ' + num(o.out)));
         if (o.module) { const go = () => ctx.go('module', o.module); interactive(g, 'module ' + o.module + ', ' + words, go, go); }
-        boxes.push(conn, g);
+        boxes.push(g);
       });
+      if (rest) {
+        const by = top + shown.length * (BH + BG);
+        boxes.push(sv('g', { class: 'mbox plain', transform: 'translate(' + bx + ',' + by.toFixed(1) + ')' },
+          sv('rect', { class: 'shape', width: BW, height: BH }),
+          sv('text', { x: 10, y: 22, class: 'dim' }, num(rest) + ' more, in the list')));
+      }
     });
     c.layer.prepend(sv('g', {}, boxes));
-    c.setBounds(x0, Math.min(minY, cy - Math.min(PER, Math.max(...sides.map((l) => l.length))) * (BH + GAP) / 2) - 10,
-      x1, Math.max(maxY, cy + Math.min(PER, Math.max(...sides.map((l) => l.length))) * (BH + GAP) / 2) + 10);
-    const legend = [key(FILE_COLORS.code, 'code file'), key(FILE_COLORS.test, 'test file'), lineKey('', 'imports')];
-    ctx.body.replaceChildren(
-      drawing(c, legend, 'Circle size grows with a file\'s imports in and out; names are shown for the ' + Math.min(LABELLED, n) +
-        ' most connected and the one under the pointer. Boxes on the left import this module, boxes on the right are imported by it. ' +
-        'A click or Enter opens a file or a module.'),
-      side(section(m.name, head, v.more ? sentence(num(v.more) + ' more files with imports are not drawn or listed (the daemon lists the ' + num(n) + ' most connected).') : null),
-        section('Files (' + num(n) + ')', glist(files.map((f) => [open(f.path, () => ctx.go('file', f.path)),
-          meta(f.kind + ' · ' + plural(f.symbols, 'symbol') + ' · imported by ' + num(f.in) + ' · imports ' + num(f.out))]))),
-        outsideList));
-    c.fit(false);
+    c.setBounds(0, 0, W, H);
+    c.fit(false, 1);
+    });
   }
 
   // ---- level 3: one file ----

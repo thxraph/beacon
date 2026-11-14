@@ -122,6 +122,8 @@ ul.attention li:last-child { border-bottom: none; }
 .controls { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
 
 /* The Graph tab (graph.js). */
+/* A scrollbar that comes and goes would resize the drawings, which are laid out to the canvas. */
+html { scrollbar-gutter: stable; }
 .gtop { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
 .gsearch { position: relative; flex: 1 1 260px; max-width: 440px; display: flex; }
 .gsearch input[type="text"] { width: 100%; }
@@ -194,3 +196,5 @@ ul.glist li.ghead + li, ul.glist li + li.ghead { border-top: none; }
 .gsvg .row:hover .shape, .gsvg .row:focus-visible .shape { fill: var(--row); stroke: var(--link); stroke-width: 1; }
 .gsvg .exp { fill: var(--good); }
 .gsig { white-space: pre-wrap; overflow-wrap: anywhere; }
+.gsvg .mbox text.name { fill: var(--text); font-family: var(--sans); font-size: 13px; font-weight: 500; }
+.gsvg .mbox text.dim { font-size: 11px; }
