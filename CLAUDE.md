@@ -146,6 +146,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/ops.rs`: the daemon's handler: `index`, `status`, `locate`, `read`, `modules`, with the refresh window and each worktree's profile and modules kept in memory.
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters.
+- `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), and the importers and tests of a file or symbol.
+- `tests/impact.rs`: specifier resolution, impact for files and symbols, the budget cut, and the CLI.
 - `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
 - `tests/ops.rs`: the four methods through the daemon and the CLI, and the 3,000-file timing (ignored).

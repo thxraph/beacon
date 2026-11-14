@@ -1,5 +1,5 @@
-//! The daemon's methods: `index`, `status`, `locate`, `read`, `modules` and `note`, each
-//! answered as text for the worktree that holds the caller's `cwd`.
+//! The daemon's methods: `index`, `status`, `locate`, `read`, `modules`, `note` and `impact`,
+//! each answered as text for the worktree that holds the caller's `cwd`.
 
 use crate::git::{self, Checkout};
 use crate::profile::{self, Repo, Stamp};
@@ -43,6 +43,8 @@ struct Inner {
     pruned: Option<Instant>,
     /// Per worktree root: its parsed schema source.
     schemas: crate::schema::Cache,
+    /// Per worktree root: its import graph and the view hash it was built from.
+    graphs: HashMap<String, (u64, Arc<crate::impact::Graph>)>,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
@@ -86,7 +88,7 @@ impl Ops {
             }
             return Ok(Value::String(text));
         }
-        if !matches!(method, "locate" | "read" | "note" | "schema") {
+        if !matches!(method, "locate" | "read" | "note" | "schema" | "impact") {
             return self.answer(method, params, &mut None);
         }
         let start = Instant::now();
@@ -168,6 +170,7 @@ impl Ops {
                 repos: HashMap::new(),
                 pruned: None,
                 schemas: Default::default(),
+                graphs: HashMap::new(),
             });
         }
         let inner = guard.as_mut().expect("opened above");
@@ -209,6 +212,23 @@ pruned {} worktrees, {} blobs",
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 let q = serde_json::from_value(params)?;
                 crate::schema::schema(&inner.store, &mut inner.schemas, &checkout, &repo, &q)?
+            }
+            "impact" => {
+                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                inner.prune_if_due()?;
+                let view = inner.repos.get(&checkout.root).map_or(0, |c| c.view);
+                let graph = match inner.graphs.get(&checkout.root) {
+                    Some((v, g)) if *v == view => g.clone(),
+                    _ => {
+                        let g = Arc::new(crate::impact::Graph::build(&inner.store, &checkout)?);
+                        inner
+                            .graphs
+                            .insert(checkout.root.clone(), (view, g.clone()));
+                        g
+                    }
+                };
+                let t = serde_json::from_value(params)?;
+                crate::impact::impact(&inner.store, &checkout, &repo, &graph, &t)?
             }
             _ => bail!("unknown method {method}"),
         };

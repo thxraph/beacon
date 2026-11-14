@@ -380,41 +380,23 @@ pub fn summary(text: &str) -> Option<String> {
     (!sentence.is_empty()).then_some(sentence)
 }
 
+/// The workspace packages of a view as `(name, folder)`, folder without a trailing `/`; empty
+/// when the root has neither `pnpm-workspace.yaml` nor a `package.json` with `workspaces`.
+pub fn workspace_packages(checkout: &Checkout, files: &[File]) -> Result<Vec<(String, String)>> {
+    let mut view = View {
+        files: files.iter().map(|f| (f.path.as_str(), f)).collect(),
+        reader: None,
+        checkout,
+    };
+    Ok(packages(&mut view)?
+        .into_iter()
+        .map(|(dir, json)| (json["name"].as_str().unwrap_or_default().to_string(), dir))
+        .collect())
+}
+
 /// Packages from `pnpm-workspace.yaml`, or else from the root `package.json`'s `workspaces`.
 fn workspaces(view: &mut View) -> Result<Vec<Module>> {
-    let patterns = match view.text("pnpm-workspace.yaml")? {
-        Some(yaml) => pnpm_packages(&yaml),
-        None => match view.text("package.json")? {
-            Some(json) => npm_workspaces(&json),
-            None => Vec::new(),
-        },
-    };
-    let (mut take, mut drop) = (GlobSetBuilder::new(), GlobSetBuilder::new());
-    for p in &patterns {
-        match p.strip_prefix('!') {
-            Some(neg) => drop.add(glob(neg.trim_end_matches('/'))?),
-            None => take.add(glob(p.trim_end_matches('/'))?),
-        };
-    }
-    let (take, drop) = (take.build()?, drop.build()?);
-    let dirs: Vec<String> = view
-        .dirs()
-        .into_iter()
-        .filter(|d| take.is_match(d) && !drop.is_match(d))
-        .map(str::to_string)
-        .collect();
-    let mut packages: Vec<(String, serde_json::Value)> = Vec::new();
-    for dir in dirs {
-        let Some(text) = view.text(&format!("{dir}/package.json"))? else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-            continue;
-        };
-        if json["name"].is_string() {
-            packages.push((dir, json));
-        }
-    }
+    let packages = packages(view)?;
     let names: HashSet<String> = packages
         .iter()
         .map(|(_, j)| j["name"].as_str().unwrap_or_default().to_string())
@@ -448,6 +430,44 @@ fn workspaces(view: &mut View) -> Result<Vec<Module>> {
         m.members.push(format!("{dir}/"));
     }
     Ok(by_name.into_values().collect())
+}
+
+/// The workspace folders holding a `package.json` with a `name`, with that parsed file.
+fn packages(view: &mut View) -> Result<Vec<(String, serde_json::Value)>> {
+    let patterns = match view.text("pnpm-workspace.yaml")? {
+        Some(yaml) => pnpm_packages(&yaml),
+        None => match view.text("package.json")? {
+            Some(json) => npm_workspaces(&json),
+            None => Vec::new(),
+        },
+    };
+    let (mut take, mut drop) = (GlobSetBuilder::new(), GlobSetBuilder::new());
+    for p in &patterns {
+        match p.strip_prefix('!') {
+            Some(neg) => drop.add(glob(neg.trim_end_matches('/'))?),
+            None => take.add(glob(p.trim_end_matches('/'))?),
+        };
+    }
+    let (take, drop) = (take.build()?, drop.build()?);
+    let dirs: Vec<String> = view
+        .dirs()
+        .into_iter()
+        .filter(|d| take.is_match(d) && !drop.is_match(d))
+        .map(str::to_string)
+        .collect();
+    let mut packages: Vec<(String, serde_json::Value)> = Vec::new();
+    for dir in dirs {
+        let Some(text) = view.text(&format!("{dir}/package.json"))? else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if json["name"].is_string() {
+            packages.push((dir, json));
+        }
+    }
+    Ok(packages)
 }
 
 /// The items of the top-level `packages:` list, read line by line.

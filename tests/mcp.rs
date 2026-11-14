@@ -196,7 +196,7 @@ fn a_session_through_the_mcp_process() {
     assert!(instructions.contains("locate"), "{instructions}");
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
-    // 2. tools/list: exactly locate, read, note and schema, within the size cap.
+    // 2. tools/list: exactly locate, read, note, schema and impact, within the size cap.
     let list = mcp.request(3, "tools/list", json!({}))["result"].clone();
     let names: Vec<&str> = list["tools"]
         .as_array()
@@ -204,7 +204,7 @@ fn a_session_through_the_mcp_process() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["locate", "read", "note", "schema"]);
+    assert_eq!(names, ["locate", "read", "note", "schema", "impact"]);
     for t in list["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
@@ -301,6 +301,34 @@ fn a_session_through_the_mcp_process() {
         ],
         "{out}"
     );
+}
+
+#[test]
+fn impact_through_the_mcp_process() {
+    let (_dir, repo, home) = setup("impact");
+    let _guard = Guard(home.clone());
+    std::fs::write(
+        repo.join("src/cart.test.ts"),
+        "import { Cart } from './cart';
+test('c', () => new Cart());
+",
+    )
+    .unwrap();
+    let mut mcp = Mcp::start(&repo, &home, None);
+    mcp.initialize();
+    let r = mcp.call(2, "impact", json!({"target": "src/cart.ts"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert_eq!(
+        text(&r),
+        "src/cart.ts
+imported by 1 file, 1 of them tests:
+  src/cart.test.ts
+tests to run (1):
+  src/cart.test.ts  same name"
+    );
+    let r = mcp.call(3, "impact", json!({"target": "Nowhere", "budget": 100}));
+    assert_eq!(text(&r), "no file or symbol matches Nowhere", "{r}");
+    mcp.finish();
 }
 
 #[test]
