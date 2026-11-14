@@ -36,6 +36,8 @@ pub struct Ops {
     /// The page's address once `beacon ui` started the HTTP listener.
     pub(crate) ui: Mutex<Option<String>>,
     pub(crate) started: Instant,
+    /// The daemon's request gate, shared by the socket and the page.
+    pub gate: Arc<crate::daemon::Gate>,
 }
 
 pub(crate) struct Inner {
@@ -87,6 +89,7 @@ impl Ops {
             list: Mutex::new(None),
             ui: Mutex::new(None),
             started: Instant::now(),
+            gate: Default::default(),
         })
     }
 

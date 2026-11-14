@@ -197,7 +197,7 @@ impl InProcess {
         let home = fresh_home(name);
         let h = home.clone();
         let thread = std::thread::spawn(move || {
-            beacon::daemon::run(&h, |method, params| match method {
+            beacon::daemon::run(&h, Default::default(), |method, params| match method {
                 "echo" => Ok(params),
                 "fail" => anyhow::bail!("it failed"),
                 "boom" => panic!("handler blew up"),
@@ -441,4 +441,42 @@ fn a_replaced_daemon_has_exited_before_the_new_one_starts() {
     assert_ne!(new, old.id());
     held.join().unwrap();
     old.wait().unwrap();
+}
+
+/// B5: a page request goes through the same gate as a socket request: refused once the daemon
+/// is stopping (it would otherwise run while the process exits under it).
+#[test]
+fn a_page_request_is_refused_while_the_daemon_stops() {
+    let home = fresh_home("page-stopping");
+    let _guard = Guard(home.clone());
+    let mut daemon = sleepy_daemon(&home);
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    let url = c.call("ui", Value::Null).unwrap()["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (host, token) = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once("/?t=")
+        .unwrap();
+    let post = |method: &str| -> String {
+        use std::io::Read;
+        let mut s = std::net::TcpStream::connect(host).unwrap();
+        let req = format!(
+            "POST /api/{method} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             X-Beacon-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(post("daemon").contains("\"ok\":true"));
+    let held = hold(&home, 3000);
+    c.call("shutdown", Value::Null).unwrap();
+    let answer = post("daemon");
+    assert!(answer.contains("the daemon is stopping"), "{answer}");
+    held.join().unwrap();
+    daemon.wait().unwrap();
 }

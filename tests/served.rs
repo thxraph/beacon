@@ -505,7 +505,7 @@ fn the_session_start_hook_never_waits_on_the_daemon() {
     // A daemon that does not answer `forget`.
     let h = home.clone();
     let thread = std::thread::spawn(move || {
-        beacon::daemon::run(&h, |method, _| {
+        beacon::daemon::run(&h, Default::default(), |method, _| {
             if method == "forget" {
                 std::thread::sleep(Duration::from_secs(5));
             }

@@ -42,20 +42,49 @@ impl ExeStamp {
 
 type Handler = dyn Fn(&str, Value) -> Result<Value> + Send + Sync;
 
+/// Counts the requests in progress and refuses new ones once the daemon is stopping. The
+/// socket and the page (`ui.rs`) both run their requests through it, so the daemon exits only
+/// after both kinds have finished.
+#[derive(Default)]
+pub struct Gate {
+    stopping: AtomicBool,
+    in_flight: AtomicUsize,
+}
+
+impl Gate {
+    /// Runs one request: counted while it runs, `None` once the daemon is stopping, a panic
+    /// answered as an error.
+    pub fn call(&self, method: &str, f: impl FnOnce() -> Result<Value>) -> Option<Result<Value>> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let result = (!self.stopping.load(Ordering::SeqCst)).then(|| {
+            catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+                let msg = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                Err(anyhow::anyhow!("{method} panicked: {msg}"))
+            })
+        });
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
 struct State {
     home: PathBuf,
     log: PathBuf,
     started: Instant,
     stamp: ExeStamp,
     handler: Box<Handler>,
-    stopping: AtomicBool,
-    in_flight: AtomicUsize,
+    gate: Arc<Gate>,
 }
 
 /// Binds the home's socket and serves connections, one thread each, until a `shutdown`
-/// request. Methods other than `ping` and `shutdown` go to `handler`.
+/// request. Methods other than `ping` and `shutdown` go to `handler`, through `gate`.
 pub fn run(
     home: &Path,
+    gate: Arc<Gate>,
     handler: impl Fn(&str, Value) -> Result<Value> + Send + Sync + 'static,
 ) -> Result<()> {
     std::fs::create_dir_all(home).with_context(|| format!("{}", home.display()))?;
@@ -78,8 +107,7 @@ pub fn run(
         started: Instant::now(),
         stamp: ExeStamp::current()?,
         handler: Box::new(handler),
-        stopping: AtomicBool::new(false),
-        in_flight: AtomicUsize::new(0),
+        gate,
     });
     write_log(
         &state.log,
@@ -92,7 +120,7 @@ pub fn run(
 
     loop {
         let conn = listener.accept();
-        if state.stopping.load(Ordering::SeqCst) {
+        if state.gate.stopping.load(Ordering::SeqCst) {
             break;
         }
         match conn {
@@ -107,7 +135,7 @@ pub fn run(
         }
     }
     drop(listener);
-    while state.in_flight.load(Ordering::SeqCst) > 0 {
+    while state.gate.in_flight.load(Ordering::SeqCst) > 0 {
         std::thread::sleep(Duration::from_millis(10));
     }
     write_log(&state.log, &format!("stop pid {}", std::process::id()));
@@ -131,11 +159,12 @@ fn serve(state: &State, conn: Stream) {
         if line.trim().is_empty() {
             continue;
         }
-        state.in_flight.fetch_add(1, Ordering::SeqCst);
+        // Counted until the answer is written, so the process does not exit before it.
+        state.gate.in_flight.fetch_add(1, Ordering::SeqCst);
         let Some((response, shutdown)) = respond(state, &line) else {
             // Stopping: close the connection unanswered, so the client reconnects to the next
             // daemon as it does after any lost connection.
-            state.in_flight.fetch_sub(1, Ordering::SeqCst);
+            state.gate.in_flight.fetch_sub(1, Ordering::SeqCst);
             return;
         };
         let mut out = response.to_string();
@@ -143,11 +172,11 @@ fn serve(state: &State, conn: Stream) {
         let written = reader.get_mut().write_all(out.as_bytes());
         let written = written.and_then(|()| reader.get_mut().flush());
         if shutdown {
-            state.stopping.store(true, Ordering::SeqCst);
+            state.gate.stopping.store(true, Ordering::SeqCst);
             // Wake the accept loop so it sees the flag.
             let _ = crate::ipc::connect(&state.home);
         }
-        state.in_flight.fetch_sub(1, Ordering::SeqCst);
+        state.gate.in_flight.fetch_sub(1, Ordering::SeqCst);
         if let Err(e) = written {
             write_log(&state.log, &format!("error: write: {e}"));
             return;
@@ -174,32 +203,23 @@ fn respond(state: &State, line: &str) -> Option<(Value, bool)> {
             ));
         }
     };
-    if state.stopping.load(Ordering::SeqCst) {
-        return None;
+    let Request { id, method, params } = req;
+    if method == "shutdown" {
+        let stopping = state.gate.stopping.load(Ordering::SeqCst);
+        return (!stopping).then(|| (json!({"id": id, "result": {"ok": true}}), true));
     }
-    let result = match req.method.as_str() {
+    let result = state.gate.call(&method, || match method.as_str() {
         "ping" => Ok(json!({
             "pid": std::process::id(),
             "uptime_seconds": state.started.elapsed().as_secs(),
             "exe_stamp": state.stamp,
             "version": env!("CARGO_PKG_VERSION"),
         })),
-        "shutdown" => return Some((json!({"id": req.id, "result": {"ok": true}}), true)),
-        method => match catch_unwind(AssertUnwindSafe(|| (state.handler)(method, req.params))) {
-            Ok(r) => r,
-            Err(panic) => {
-                let msg = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
-                Err(anyhow::anyhow!("{method} panicked: {msg}"))
-            }
-        },
-    };
+        method => (state.handler)(method, params),
+    })?;
     Some(match result {
-        Ok(v) => (json!({"id": req.id, "result": v}), false),
-        Err(e) => (error(state, req.id, format!("{e:#}")), false),
+        Ok(v) => (json!({"id": id, "result": v}), false),
+        Err(e) => (error(state, id, format!("{e:#}")), false),
     })
 }
 
@@ -226,5 +246,20 @@ pub(crate) fn write_log(log: &Path, msg: &str) {
         .open(log)
     {
         let _ = f.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gate_answers_a_panic_and_refuses_once_stopping() {
+        let gate = Gate::default();
+        let err = gate.call("boom", || panic!("blew up")).unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "boom panicked: blew up");
+        gate.stopping.store(true, Ordering::SeqCst);
+        assert!(gate.call("echo", || Ok(Value::Null)).is_none());
+        assert_eq!(gate.in_flight.load(Ordering::SeqCst), 0);
     }
 }

@@ -265,7 +265,8 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
         let ops = std::sync::Arc::new(beacon::ops::Ops::open(&home)?);
         // For tests only: with BEACON_TEST_SLEEP set, `test.sleep` holds a request `ms` long.
         let sleep = std::env::var_os("BEACON_TEST_SLEEP").is_some();
-        return beacon::daemon::run(&home, move |method, params| match method {
+        let gate = std::sync::Arc::clone(&ops.gate);
+        return beacon::daemon::run(&home, gate, move |method, params| match method {
             "ui" => beacon::ui::start(&ops).map(|url| json!({ "url": url })),
             "test.sleep" if sleep => {
                 let ms = params["ms"].as_u64().unwrap_or_default();

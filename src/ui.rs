@@ -208,11 +208,15 @@ impl Listener {
         if let Some(m) = params.as_object_mut() {
             m.remove("cwd");
         }
-        let result = match method {
-            "daemon" => Ok(self.daemon()),
-            "fs.list" => fs_list(params["path"].as_str().filter(|p| !p.is_empty())),
-            _ => self.ops.handle(method, params),
-        };
+        let result = self
+            .ops
+            .gate
+            .call(method, || match method {
+                "daemon" => Ok(self.daemon()),
+                "fs.list" => fs_list(params["path"].as_str().filter(|p| !p.is_empty())),
+                _ => self.ops.handle(method, params),
+            })
+            .unwrap_or_else(|| Err(anyhow!("the daemon is stopping")));
         match result {
             Ok(result) => json!({"ok": true, "result": result}),
             Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
