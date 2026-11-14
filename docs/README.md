@@ -43,6 +43,7 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0023](decisions/0023-large-untracked-folders.md) | An untracked folder with more than 500 files is left out of the view; uncommitted files are re-read only when their size or time changed |
 | [0024](decisions/0024-speed-of-the-hot-paths.md) | Symbol names matched in memory, file lists and module checks kept until the index changes, unchanged syncs write nothing, a left-out folder is not counted again while unchanged; `BEACON_TRACE=1` |
 | [0025](decisions/0025-index-size.md) | The trigram table keeps no positions, so the index file is 7 to 28 times smaller; the text stage orders its files by reading them; a schema-version rebuild compacts the file |
+| [0029](decisions/0029-multi-word-ranking.md) | With two or more words, a short symbol's own lines count toward the words it covers, and docs sections whose headings cover more words rank first |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->

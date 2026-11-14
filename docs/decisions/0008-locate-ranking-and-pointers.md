@@ -1,7 +1,7 @@
 # 0008: Locate answers with one-line pointers ranked in four stages, and the daemon refreshes at most every 2 seconds
 
 - **Date:** 2026-11-14
-- **Status:** accepted
+- **Status:** accepted; its ranking rule for two or more terms is changed by [0029](0029-multi-word-ranking.md)
 
 ## Context
 

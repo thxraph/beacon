@@ -286,6 +286,61 @@ fn ranking() {
 }
 
 #[test]
+fn a_section_whose_heading_covers_a_term_beats_a_long_section_mentioning_both() {
+    let mut long = String::from(
+        "# Notes
+
+",
+    );
+    for i in 0..200 {
+        long.push_str(&format!(
+            "Line {i} about the invitation and its expiry.
+"
+        ));
+    }
+    let (dir, repo) = setup(
+        "rank-heading",
+        &[
+            ("docs/a.md", long.as_str()),
+            (
+                "docs/guides/invites.md",
+                "# Guide
+
+## Invitation clock
+
+The expiry runs every hour.
+",
+            ),
+            (
+                "docs/guides/both.md",
+                "# Guide
+
+## Invitation expiry
+
+One hour.
+",
+            ),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let out = docs(&store, &c, "invitation expiry");
+    let lines: Vec<&str> = out
+        .lines()
+        .map(|l| l.split("  [").next().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "docs/guides/both.md:3-5  Guide > Invitation expiry",
+            "docs/guides/invites.md:3-5  Guide > Invitation clock",
+            "docs/a.md:1-202  Notes",
+        ],
+        "{out}"
+    );
+}
+
+#[test]
 fn read_sections_by_pointer_and_name() {
     let notes = "# Guide\n\n## Linux\n\n### Notes\n\nA.\n\n## Windows\n\n### Notes\n\nB.\n";
     let (dir, repo) = setup(

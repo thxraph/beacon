@@ -256,6 +256,7 @@ fn golden_pointer_lines() {
         find(&store, &c, "cart total"),
         format!(
             "src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  [{a}]\n\
+             src/cart.ts:18-18  // cart totals are cached upstream  [{a}]\n\
              src/notes.ts:2-2  // the cart total is recomputed nightly  [{n}]\n\
              src/cart.ts:4-11  class Cart  # A shopping cart.  [{a}]\n\
              src/cart.ts:1-18  file  [{a}]\n\
@@ -490,6 +491,124 @@ fn a_folder_word_and_a_name_word_beat_a_name_equal_to_one() {
     let out = find(&store, &c, "timeline filter");
     assert!(
         first_line(&out).starts_with("src/timeline/apply.ts:2-2  function applyFilter()"),
+        "{out}"
+    );
+}
+
+/// A short function in the `invitations` folder whose body is about expiry; a function with
+/// `expiry` in its name; a long function and a short `const` table in the same folder that
+/// mention both words in their bodies.
+fn body_fixture() -> Vec<(String, String)> {
+    let mut long = String::from(
+        "export function render() {
+",
+    );
+    for i in 0..60 {
+        long.push_str(&format!(
+            "  draw({i});
+"
+        ));
+    }
+    long.push_str(
+        "  draw(invitation.expiry);
+}
+",
+    );
+    vec![
+        (
+            "src/invitations/cleanup.ts".to_string(),
+            "export function sweep(rows) {
+  for (const row of rows) {
+    if (row.expiry < now()) drop(row);
+  }
+  log(\"invitation\");
+}
+"
+            .to_string(),
+        ),
+        (
+            "src/labels/text.ts".to_string(),
+            "export function expiryLabel() {
+  return \"Expires\";
+}
+"
+            .to_string(),
+        ),
+        ("src/invitations/page.ts".to_string(), long),
+        (
+            "src/invitations/rows.ts".to_string(),
+            "export const ROWS = [
+  { name: \"invitation\" },
+  { name: \"expiry\" },
+];
+"
+            .to_string(),
+        ),
+    ]
+}
+
+fn rank_of(out: &str, prefix: &str) -> usize {
+    out.lines()
+        .position(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| {
+            panic!(
+                "{prefix} not in
+{out}"
+            )
+        })
+}
+
+#[test]
+fn a_short_symbol_whose_body_covers_the_query_beats_a_name_with_one_word() {
+    let files = body_fixture();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let (dir, repo) = setup("body", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "invitation expiry");
+    assert!(
+        first_line(&out).starts_with("src/invitations/cleanup.ts:1-6  function sweep(rows)"),
+        "{out}"
+    );
+    // The long function and the `const` table cover only the folder's word, so the name with
+    // one word stays ahead of them.
+    let label = rank_of(&out, "src/labels/text.ts:1-3  function expiryLabel()");
+    assert!(
+        label < rank_of(&out, "src/invitations/page.ts:1-63  function render()"),
+        "{out}"
+    );
+    assert!(
+        label < rank_of(&out, "src/invitations/rows.ts:1-4  const ROWS"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_single_word_query_ignores_bodies() {
+    let files = body_fixture();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let (dir, repo) = setup("body-one", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "expiry");
+    let lines: Vec<&str> = out
+        .lines()
+        .map(|l| l.split("  [").next().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "src/labels/text.ts:1-3  function expiryLabel()",
+            "src/invitations/page.ts:1-63  function render()",
+            "src/invitations/rows.ts:1-4  const ROWS = [",
+            "src/invitations/cleanup.ts:1-6  function sweep(rows)",
+        ],
         "{out}"
     );
 }
