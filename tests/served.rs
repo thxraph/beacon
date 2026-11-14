@@ -457,19 +457,25 @@ fn a_repeated_read_through_the_mcp_process() {
     assert!(beacon::mcp::overhead_tokens() <= 700);
 }
 
-/// B1: `beacon hook session-start` with `source` `clear` returns within about a second while
+/// B1: `beacon hook session-start` with `source` `clear` does not wait on the daemon while
 /// a stopping daemon finishes a long request, and while a running daemon sits on `forget`.
 #[test]
 fn the_session_start_hook_never_waits_on_the_daemon() {
     let (repo, home) = setup("hook-busy");
     std::fs::create_dir_all(&home).unwrap();
     let _guard = Guard(home.clone());
+    // A first run creates `state.db` and starts cold.
+    session_start(&repo, &home, "startup");
+    // Alone, a `clear` takes about 0.6 s here (0.1 s of work and the 0.5 s cap on `forget`),
+    // but under parallel tests the process start alone has taken 1.8 s. The bug waited as
+    // long as the daemon did (both phases below hold it at least 5 s), so 4 s tells them
+    // apart without failing on a loaded machine.
     let timed = |label: &str| {
         let start = Instant::now();
         session_start(&repo, &home, "clear");
         let took = start.elapsed();
         assert!(
-            took < Duration::from_millis(1500),
+            took < Duration::from_secs(4),
             "{label}: the hook took {took:?}"
         );
     };
