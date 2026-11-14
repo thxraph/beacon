@@ -20,9 +20,14 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/git.rs` | Finds the worktree for a folder and reads its index entries, working-tree changes and blobs through gix. Never writes to the repo. |
 | `src/store/` | The SQLite index database: schema, open, sync of one worktree's view, and the effective path-to-blob view. |
 | `src/index/` | The indexer. Reads each not-yet-indexed blob, parses it with tree-sitter and stores its symbols, import edges and full-text row. |
+| `src/budget.rs` | The token estimate (bytes divided by four, rounded up) and the default budget of 800. |
+| `src/pointer.rs` | Formats and parses the pointer line. |
+| `src/locate.rs` | `locate`: finds and ranks candidates in one worktree's effective view and cuts them to the budget. |
+| `src/read.rs` | `read`: the source lines a pointer or a path and symbol name, following a stale pointer to the moved symbol. |
+| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate` and `read` for the caller's worktree, and the refresh window. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet) and `beacon status` (prints what the store knows about the current worktree, without syncing).
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]` and `beacon read <pointer | path symbol> [--budget N]`. Outside a git worktree these four fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr.
 
 ## Reading Claude Code transcripts
 
@@ -69,15 +74,47 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
 
 - **Socket.** The name is `beacon-<16 hex>`, an FNV-1a hash of the home folder's identity. It is a named pipe on Windows and an abstract Unix socket on Linux, so there is no socket file. Only one process can bind the name, which keeps the daemon single: a second one exits with "a Beacon daemon is already running".
 - **Protocol.** Newline-delimited JSON, many requests per connection, answered in order. A request is `{"id", "method", "params"}`; the response is `{"id", "result"}` or `{"id", "error"}`. A line that does not parse gets an error with a null id, and the connection stays open.
-- **Methods.** `ping` returns the pid, the uptime in seconds, the executable's stamp and the version. `shutdown` replies, stops accepting, lets requests in progress finish, and exits. Every other method goes to a handler the caller passes in; this wave's handler rejects them all. A handler error or panic becomes an error response.
+- **Methods.** `ping` returns the pid, the uptime in seconds, the executable's stamp and the version. `shutdown` replies, stops accepting, lets requests in progress finish, and exits. Every other method goes to the handler passed to `daemon::run`; `beacon daemon` passes `ops::Ops`, which answers `index`, `status`, `locate` and `read` (below). A handler error or panic becomes an error response.
+- **The handler.** Every request carries the caller's `cwd`; the handler finds the worktree from it, so pointers always describe the caller's own files. The daemon owns one `Store` behind a mutex, so requests are answered one at a time. Each method's result is one string of text.
+- **Start-up wait.** A client waits up to 15 seconds for a daemon it spawned to listen; a freshly built binary's first start has taken over 5 seconds on Windows.
 - **Restart.** The stamp is the size and modification time of the daemon's executable, taken at start. A client whose own executable has a different stamp shuts the daemon down and starts a new one, so a rebuilt binary takes over.
 - **Log.** One line per start, stop and error, appended to `<home>/daemon.log`.
+
+## Locate and read
+
+Decision [0008](decisions/0008-locate-ranking-and-pointers.md) records why these work as they do.
+
+**The pointer line.** One line per result, parts separated by two spaces:
+
+```
+src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  [2c86f1a]
+```
+
+The path is repo-relative with `/`, lines are 1-based and inclusive, and the bracket holds the first 7 hex characters of the blob hash the pointer was built from. The signature is the stored one without a leading `export` or `export default`; a method gets its class before its name. `  # <doc>` is there only when the symbol has a doc line. A text hit outside any symbol shows the matching line instead (trimmed, at most 160 characters), and a file hit shows `file` over the whole file. `pointer::parse` accepts a whole line or just `path:start-end`, with or without `[hash]`.
+
+**Finding candidates.** Only the caller's effective view counts (the overlay wins), and only indexed blobs of the asked kind: `code` by default, `tests` for test files. `docs` answers `docs are not indexed yet`; `--module` is an error until profiles exist. The query is split on whitespace and terms shorter than 2 characters are dropped.
+
+| Stage | Finds | Score |
+| --- | --- | --- |
+| 1 | Symbol name equal to the whole query | 100 (same case), 90 (ignoring case) |
+| 2 | Symbol name equal to, starting with or containing a term, ignoring case | 80, 60, 45; +10 per further term in the name, signature or doc |
+| 3 | Blobs containing every term of 3+ characters (FTS, the 30 best); each matching line points at the smallest symbol around it | 35, +3 per extra matching line in that symbol (at most +15); 25 for a line outside any symbol; at most 3 per file |
+| 4 | Files whose path contains a term | 20 |
+
+Every candidate whose path contains a term gets +8. Stage 1 hits always rank first. Ties go to exported symbols, then code before tests, then the shorter path, the path, the start line. One pointer is kept per path and start line, the best scored.
+
+**The budget cut.** Lines are added in rank order while the estimated tokens of the answer stay within the budget (800 by default), always at least one. If any were cut, a last line says `… N more left out (budget B)`. Nothing found gives `nothing found for "<query>"`.
+
+**Read.** `read` takes a pointer (a whole line or `path:start-end`, with or without the hash) or a path and a symbol name (`name` or `Class.name`; when several symbols share the name it returns the first and a last line counting the rest). It answers a header `<path>:<start>-<end>  [<hash7>]` and then the source lines, unnumbered and unmodified, cut at the budget (800 by default) with `… N more lines (read <path>:<next>-<end> for the rest)`. Text is read from git, or from the working tree after git's clean conversion for overlay files, never from the database.
+
+**Stale pointers.** When the pointer's hash is not the file's current hash in the caller's worktree, its line numbers are never served. The old blob is found by the hash prefix, then the symbol that started at the pointer's start line in it, then the symbol with the same name and parent in the current blob (the nearest to the old start if there are several). The header carries the new range followed by `  (moved)`. If the old blob is unknown, no symbol started at that line, or the symbol is gone, the answer is the error `stale pointer: <path> changed and <what is missing>; run locate again`.
+
+**The refresh window.** Before `locate` and `read` the daemon syncs the calling worktree and indexes its new blobs, unless it did so less than `BEACON_REFRESH_MS` milliseconds ago (default 2000; `0` refreshes every time). The value is read from the daemon's environment when it starts, which is the environment of the client that started it. `index` always refreshes; `status` never does, and reports how many refreshes this daemon made for the worktree. Inside the window an edit is not seen yet: `locate` answers from the last refresh, and `read` of an overlay file edited since then fails with `changed since the last refresh; try again` rather than mixing old line numbers with new text.
 
 ## What comes next (from the spec)
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Refresh.** Before answering, the daemon checks the calling worktree for changes and indexes only blobs it has not seen.
-- **Tools.** `locate`, `pack`, `read`, `schema`, `impact`, `note`, each answering with pointers under a token budget.
+- **Tools.** `pack`, `schema`, `impact`, `note` and `run`, each answering under a token budget, and the MCP server that exposes them with `locate` and `read`.
 
 The order these are built in is in [build-plan.md](build-plan.md).

@@ -1,0 +1,442 @@
+//! `locate` and `read` in-process, against throwaway git repos.
+
+use beacon::budget::tokens;
+use beacon::git::{self, Checkout};
+use beacon::locate::{Kind, Query, locate};
+use beacon::read::{Target, read};
+use beacon::store::{self, Store};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn hash7(dir: &Path, file: &str) -> String {
+    git(dir, &["hash-object", file])[..7].to_string()
+}
+
+/// A fresh folder holding `repo/` (initialised, with `files` committed) and room for the store.
+fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-locate-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    (dir, repo)
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, content).unwrap();
+}
+
+fn open_store(dir: &Path) -> Store {
+    Store::open(&dir.join("home/index.db")).unwrap()
+}
+
+/// Syncs and indexes the worktree at `root`.
+fn refresh(store: &mut Store, root: &Path) -> Checkout {
+    let c = git::discover(root).unwrap();
+    store::sync(store, &c).unwrap();
+    beacon::index::index_worktree(store, &c).unwrap();
+    c
+}
+
+fn query(text: &str) -> Query {
+    Query {
+        text: text.to_string(),
+        ..Query::default()
+    }
+}
+
+fn find(store: &Store, c: &Checkout, text: &str) -> String {
+    locate(store, c, &query(text)).unwrap()
+}
+
+fn read_target(store: &Store, c: &Checkout, target: &str) -> anyhow::Result<String> {
+    read(
+        store,
+        c,
+        &Target {
+            target: target.to_string(),
+            ..Target::default()
+        },
+    )
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap()
+}
+
+#[test]
+fn an_exact_identifier_comes_first() {
+    let mut many = String::new();
+    for i in 0..50 {
+        many.push_str(&format!(
+            "/** Parses thing {i}. */\nexport function parseThing{i}(parse: string) {{ return parse; }}\n"
+        ));
+    }
+    let (dir, repo) = setup(
+        "exact",
+        &[
+            ("src/a.ts", &many),
+            (
+                "src/deeply/nested/folder/for/the/parser.ts",
+                "function parse(x: string) {\n  return x;\n}\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "parse");
+    assert!(
+        first_line(&out).starts_with(
+            "src/deeply/nested/folder/for/the/parser.ts:1-3  function parse(x: string)"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn case_insensitive_substring_and_two_terms() {
+    let (dir, repo) = setup(
+        "names",
+        &[(
+            "src/m.ts",
+            "export function parseConfig() {}\n\
+             export function saveOrder() {}\n\
+             export function loadUser() {}\n\
+             export function saveUser() {}\n",
+        )],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    assert!(first_line(&find(&store, &c, "PARSECONFIG")).contains("function parseConfig()"));
+    assert!(first_line(&find(&store, &c, "onfi")).contains("function parseConfig()"));
+    let out = find(&store, &c, "save user");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].contains("function saveUser()"), "{out}");
+    assert!(
+        lines.iter().any(|l| l.contains("saveOrder"))
+            && lines.iter().any(|l| l.contains("loadUser")),
+        "{out}"
+    );
+}
+
+#[test]
+fn text_hits_point_at_the_enclosing_function_or_the_line() {
+    let src = "export function greet() {\n  const a = 1;\n  return \"hello wonderland\";\n}\n\nconsole.log(\"wonderland outside\");\n";
+    let (dir, repo) = setup("text", &[("src/greet.ts", src)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h = hash7(&repo, "src/greet.ts");
+    assert_eq!(
+        find(&store, &c, "wonderland"),
+        format!(
+            "src/greet.ts:1-4  function greet()  [{h}]\n\
+             src/greet.ts:6-6  console.log(\"wonderland outside\");  [{h}]"
+        )
+    );
+}
+
+#[test]
+fn kinds_and_modules() {
+    let (dir, repo) = setup(
+        "kinds",
+        &[
+            ("src/app.ts", "export function widgetize() {}\n"),
+            ("src/app.test.ts", "function widgetTest() {}\n"),
+            ("docs/widget.md", "# widget\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let code = find(&store, &c, "widget");
+    assert!(code.lines().all(|l| l.starts_with("src/app.ts:")), "{code}");
+    let tests = locate(
+        &store,
+        &c,
+        &Query {
+            kind: Some(Kind::Tests),
+            ..query("widget")
+        },
+    )
+    .unwrap();
+    assert!(!tests.is_empty());
+    assert!(
+        tests.lines().all(|l| l.starts_with("src/app.test.ts:")),
+        "{tests}"
+    );
+    let docs = Query {
+        kind: Some(Kind::Docs),
+        ..query("widget")
+    };
+    assert_eq!(
+        locate(&store, &c, &docs).unwrap(),
+        "docs are not indexed yet"
+    );
+    let module = Query {
+        module: Some("cart".into()),
+        ..query("widget")
+    };
+    assert_eq!(
+        locate(&store, &c, &module).unwrap_err().to_string(),
+        "this repo has no modules yet (they come with a profile)"
+    );
+    assert_eq!(find(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
+}
+
+const CART: &str = r#"import { log } from "./log";
+
+/** A shopping cart. */
+export class Cart {
+  items: number[] = [];
+
+  /** Sum of the items. */
+  total(): number {
+    return this.items.reduce((a, b) => a + b, 0);
+  }
+}
+
+export function emptyCart(): Cart {
+  log("new cart");
+  return new Cart();
+}
+
+// cart totals are cached upstream
+"#;
+
+#[test]
+fn golden_pointer_lines() {
+    let (dir, repo) = setup(
+        "golden",
+        &[
+            ("src/cart.ts", CART),
+            ("src/cart-utils.js", "export {};\n"),
+            (
+                "src/notes.ts",
+                "\n// the cart total is recomputed nightly\n",
+            ),
+            ("tests/cart.test.ts", "test(\"cart total\", () => {});\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let (a, u, n) = (
+        hash7(&repo, "src/cart.ts"),
+        hash7(&repo, "src/cart-utils.js"),
+        hash7(&repo, "src/notes.ts"),
+    );
+    assert_eq!(
+        find(&store, &c, "cart total"),
+        format!(
+            "src/cart.ts:4-11  class Cart  # A shopping cart.  [{a}]\n\
+             src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  [{a}]\n\
+             src/cart.ts:13-16  function emptyCart(): Cart  [{a}]\n\
+             src/cart.ts:1-18  file  [{a}]\n\
+             src/cart-utils.js:1-1  file  [{u}]\n\
+             src/notes.ts:2-2  // the cart total is recomputed nightly  [{n}]"
+        )
+    );
+}
+
+#[test]
+fn the_budget_cuts_and_counts_what_was_left_out() {
+    let src: String = (0..60)
+        .map(|i| format!("export const item{i} = {i};\n"))
+        .collect();
+    let (dir, repo) = setup("budget", &[("src/items.ts", &src)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = locate(
+        &store,
+        &c,
+        &Query {
+            budget: Some(100),
+            ..query("item")
+        },
+    )
+    .unwrap();
+    let (body, last) = out.rsplit_once('\n').unwrap();
+    assert!(tokens(body) <= 100, "{} tokens", tokens(body));
+    let shown = body.lines().count();
+    // 60 symbols; the file hit shares line 1 with item0 and loses to it.
+    assert_eq!(last, format!("… {} more left out (budget 100)", 60 - shown));
+}
+
+#[test]
+fn two_worktrees_get_their_own_versions() {
+    let (dir, repo) = setup(
+        "worktrees",
+        &[("src/a.ts", "export function alpha() {\n  return 1;\n}\n")],
+    );
+    let wt2 = dir.join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+    );
+    write(
+        &wt2,
+        "src/a.ts",
+        "// one\n// two\nexport function alpha() {\n  return 2;\n}\n",
+    );
+    git(&wt2, &["commit", "-q", "-am", "two"]);
+    let mut store = open_store(&dir);
+    let c1 = refresh(&mut store, &repo);
+    let c2 = refresh(&mut store, &wt2);
+    let one = first_line(&find(&store, &c1, "alpha")).to_string();
+    let two = first_line(&find(&store, &c2, "alpha")).to_string();
+    assert_eq!(
+        one,
+        format!(
+            "src/a.ts:1-3  function alpha()  [{}]",
+            hash7(&repo, "src/a.ts")
+        )
+    );
+    assert_eq!(
+        two,
+        format!(
+            "src/a.ts:3-5  function alpha()  # one  [{}]",
+            hash7(&wt2, "src/a.ts")
+        )
+    );
+}
+
+#[test]
+fn untracked_and_modified_files_use_working_tree_lines() {
+    let (dir, repo) = setup("overlay", &[("src/a.ts", "export function beta() {}\n")]);
+    write(&repo, "src/a.ts", "\n\n\nexport function beta() {}\n");
+    write(&repo, "src/fresh.ts", "\nexport function freshThing() {}\n");
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    assert_eq!(
+        first_line(&find(&store, &c, "beta")),
+        format!(
+            "src/a.ts:4-4  function beta()  [{}]",
+            hash7(&repo, "src/a.ts")
+        )
+    );
+    assert_eq!(
+        first_line(&find(&store, &c, "freshThing")),
+        format!(
+            "src/fresh.ts:2-2  function freshThing()  [{}]",
+            hash7(&repo, "src/fresh.ts")
+        )
+    );
+}
+
+#[test]
+fn read_by_pointer_range_symbol_and_over_budget() {
+    let (dir, repo) = setup("read", &[("src/cart.ts", CART)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h = hash7(&repo, "src/cart.ts");
+    let total = format!(
+        "src/cart.ts:8-10  [{h}]\n  total(): number {{\n    return this.items.reduce((a, b) => a + b, 0);\n  }}"
+    );
+    let pointer = find(&store, &c, "total")
+        .lines()
+        .find(|l| l.contains("Cart.total"))
+        .unwrap()
+        .to_string();
+    assert_eq!(read_target(&store, &c, &pointer).unwrap(), total);
+    assert_eq!(read_target(&store, &c, "src/cart.ts:8-10").unwrap(), total);
+    assert_eq!(
+        read_target(&store, &c, &format!("src/cart.ts:8-10 [{h}]")).unwrap(),
+        total
+    );
+    let by_symbol = |name: &str| {
+        read(
+            &store,
+            &c,
+            &Target {
+                target: "src/cart.ts".into(),
+                symbol: Some(name.into()),
+                budget: None,
+            },
+        )
+    };
+    assert_eq!(by_symbol("total").unwrap(), total);
+    assert_eq!(by_symbol("Cart.total").unwrap(), total);
+    assert_eq!(
+        by_symbol("nope").unwrap_err().to_string(),
+        "no symbol named nope in src/cart.ts"
+    );
+
+    let cut = read(
+        &store,
+        &c,
+        &Target {
+            target: "src/cart.ts:4-11".into(),
+            symbol: None,
+            budget: Some(12),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        cut,
+        format!(
+            "src/cart.ts:4-11  [{h}]\nexport class Cart {{\n… 7 more lines (read src/cart.ts:5-11 for the rest)"
+        )
+    );
+}
+
+#[test]
+fn a_stale_pointer_follows_the_symbol_or_fails() {
+    let (dir, repo) = setup("stale", &[("src/cart.ts", CART)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let old = find(&store, &c, "emptyCart")
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(old.starts_with("src/cart.ts:13-16"), "{old}");
+
+    write(&repo, "src/cart.ts", &format!("// a\n// b\n{CART}"));
+    let c = refresh(&mut store, &repo);
+    let h = hash7(&repo, "src/cart.ts");
+    assert_eq!(
+        read_target(&store, &c, &old).unwrap(),
+        format!(
+            "src/cart.ts:15-18  [{h}]  (moved)\nexport function emptyCart(): Cart {{\n  log(\"new cart\");\n  return new Cart();\n}}"
+        )
+    );
+
+    write(
+        &repo,
+        "src/cart.ts",
+        &CART.replace(
+            "export function emptyCart(): Cart {\n  log(\"new cart\");\n  return new Cart();\n}\n",
+            "",
+        ),
+    );
+    let c = refresh(&mut store, &repo);
+    assert_eq!(
+        read_target(&store, &c, &old).unwrap_err().to_string(),
+        "stale pointer: src/cart.ts changed and emptyCart is no longer in it; run locate again"
+    );
+    assert_eq!(
+        read_target(&store, &c, "src/cart.ts:13-16 [0000000]")
+            .unwrap_err()
+            .to_string(),
+        "stale pointer: src/cart.ts changed and its old version is unknown; run locate again"
+    );
+}

@@ -9,6 +9,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
+/// How long a newly spawned daemon may take to listen; a fresh build's first start is slow.
+const SPAWN_WAIT: Duration = Duration::from_secs(15);
 
 pub struct Client {
     conn: BufReader<Stream>,
@@ -62,7 +64,7 @@ impl Client {
             return Ok(Client::new(conn));
         }
         let spawned = spawn::spawn_detached(home, exe)?;
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + SPAWN_WAIT;
         let mut client = loop {
             match crate::ipc::connect(home) {
                 Ok(conn) => break Client::new(conn),

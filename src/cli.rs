@@ -33,6 +33,8 @@ pub enum Command {
         /// A pointer or a path
         target: String,
         symbol: Option<String>,
+        #[arg(long)]
+        budget: Option<u32>,
     },
     /// Returns a table's current definition
     Schema { name: String },

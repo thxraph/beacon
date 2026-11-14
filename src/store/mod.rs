@@ -159,6 +159,126 @@ pub fn effective(store: &Store, worktree_id: i64) -> Result<Vec<(String, Hash)>>
     .collect()
 }
 
+/// One file of a worktree's effective view, with its blob row.
+#[derive(Debug, Clone)]
+pub struct File {
+    pub path: String,
+    pub hash: Hash,
+    /// Read from the working tree rather than the object database.
+    pub overlay: bool,
+    pub blob_id: i64,
+    pub kind: String,
+    pub indexed: bool,
+    pub lines: usize,
+}
+
+/// The effective view joined to the blob table, in path order.
+pub fn files(store: &Store, worktree_id: i64) -> Result<Vec<File>> {
+    let mut stmt = store.conn.prepare(
+        "SELECT v.path, v.hash, v.source, b.id, b.kind, b.state, b.lines
+         FROM view v JOIN blob b ON b.hash = v.hash
+         WHERE v.worktree_id = ?1 AND (v.source = ?2 OR NOT EXISTS
+             (SELECT 1 FROM view o WHERE o.worktree_id = ?1 AND o.source = ?2 AND o.path = v.path))
+         ORDER BY v.path",
+    )?;
+    let rows = stmt.query_map(params![worktree_id, OVERLAY], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (path, hash, source, blob_id, kind, state, lines) = row?;
+        Ok(File {
+            path,
+            hash: to_hash(&hash)?,
+            overlay: source == OVERLAY,
+            blob_id,
+            kind,
+            indexed: state == INDEXED,
+            lines: lines.unwrap_or(0) as usize,
+        })
+    })
+    .collect()
+}
+
+/// A stored symbol.
+#[derive(Debug, Clone)]
+pub struct StoredSymbol {
+    pub blob_id: i64,
+    pub name: String,
+    pub parent: Option<String>,
+    pub signature: String,
+    pub start: usize,
+    pub end: usize,
+    pub exported: bool,
+    pub doc: Option<String>,
+}
+
+const SYMBOL_COLUMNS: &str =
+    "blob_id, name, parent, signature, start_line, end_line, exported, doc FROM symbol";
+
+fn symbol_row(r: &rusqlite::Row) -> rusqlite::Result<StoredSymbol> {
+    Ok(StoredSymbol {
+        blob_id: r.get(0)?,
+        name: r.get(1)?,
+        parent: r.get(2)?,
+        signature: r.get(3)?,
+        start: r.get::<_, i64>(4)? as usize,
+        end: r.get::<_, i64>(5)? as usize,
+        exported: r.get(6)?,
+        doc: r.get(7)?,
+    })
+}
+
+/// A blob's symbols in line order.
+pub fn symbols_of(store: &Store, blob_id: i64) -> Result<Vec<StoredSymbol>> {
+    let sql = format!("SELECT {SYMBOL_COLUMNS} WHERE blob_id = ?1 ORDER BY start_line, id");
+    let mut stmt = store.conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map([blob_id], symbol_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Symbols of any blob whose name contains `text`, ignoring ASCII case.
+pub fn symbols_named_like(store: &Store, text: &str) -> Result<Vec<StoredSymbol>> {
+    let sql = format!("SELECT {SYMBOL_COLUMNS} WHERE name LIKE ?1 ESCAPE '\\'");
+    let mut stmt = store.conn.prepare_cached(&sql)?;
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let rows = stmt.query_map([format!("%{escaped}%")], symbol_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Ids of blobs whose text contains every one of `terms` (case-insensitive), best match first.
+pub fn blobs_containing(store: &Store, terms: &[String]) -> Result<Vec<i64>> {
+    let query = terms
+        .iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let mut stmt = store
+        .conn
+        .prepare_cached("SELECT rowid FROM text_fts WHERE text_fts MATCH ?1 ORDER BY rank")?;
+    let rows = stmt.query_map([query], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Ids of the blobs whose hash starts with the hex `prefix`.
+pub fn blobs_with_prefix(store: &Store, prefix: &str) -> Result<Vec<i64>> {
+    let mut stmt = store
+        .conn
+        .prepare_cached("SELECT id FROM blob WHERE lower(hex(hash)) LIKE ?1 || '%'")?;
+    let rows = stmt.query_map([prefix.to_ascii_lowercase()], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Blobs not yet indexed.
 pub fn pending(store: &Store) -> Result<usize> {
     let n: i64 = store
