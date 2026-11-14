@@ -241,18 +241,20 @@ pub(crate) fn moved(
     }
     let mut old = None;
     for blob in old_blobs {
-        let mut at: Vec<StoredSection> = store::sections_of(store, blob)?
+        // The whole range must match: a `file` pointer starts where a section may start too.
+        if let Some(s) = store::sections_of(store, blob)?
             .into_iter()
-            .filter(|s| s.start == p.start)
-            .collect();
-        at.sort_by_key(|s| s.end != p.end);
-        if let Some(s) = at.into_iter().next() {
+            .find(|s| s.start == p.start && s.end == p.end)
+        {
             old = Some(s);
             break;
         }
     }
     let Some(old) = old else {
-        return Err(stale(format!("no section started at line {}", p.start)));
+        return Err(stale(format!(
+            "no section spanned lines {}-{}",
+            p.start, p.end
+        )));
     };
     store::sections_of(store, f.blob_id)?
         .into_iter()

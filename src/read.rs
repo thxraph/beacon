@@ -5,7 +5,7 @@ use crate::index::md::is_markdown;
 use crate::locate::{file_text, worktree};
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
-use crate::store::{self, File, Store, StoredSymbol};
+use crate::store::{self, File, Store};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
@@ -269,18 +269,20 @@ fn moved(store: &Store, f: &File, p: &Pointer, old_hash: &str) -> Result<(usize,
     }
     let mut old = None;
     for blob in old_blobs {
-        let mut at: Vec<StoredSymbol> = store::symbols_of(store, blob)?
+        // The whole range must match: a `file` pointer starts where a symbol may start too.
+        if let Some(s) = store::symbols_of(store, blob)?
             .into_iter()
-            .filter(|s| s.start == p.start)
-            .collect();
-        at.sort_by_key(|s| s.end != p.end);
-        if let Some(s) = at.into_iter().next() {
+            .find(|s| s.start == p.start && s.end == p.end)
+        {
             old = Some(s);
             break;
         }
     }
     let Some(old) = old else {
-        return Err(stale(format!("no symbol started at line {}", p.start)));
+        return Err(stale(format!(
+            "no symbol spanned lines {}-{}",
+            p.start, p.end
+        )));
     };
     store::symbols_of(store, f.blob_id)?
         .into_iter()
