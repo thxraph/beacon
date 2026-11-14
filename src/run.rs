@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How many `run-*.log` files are kept from earlier runs.
 const KEEP_LOGS: usize = 50;
+/// How long the pipe readers may go on after the command has exited: a process
+/// it left running can hold the pipes open.
+const READER_GRACE: Duration = Duration::from_secs(3);
 /// Lines always kept from the end of the output.
 const TAIL: usize = 15;
 /// Lines kept before and after a line that looks like a failure.
@@ -35,8 +38,11 @@ const FAILURE_MARKS: &[&str] = &[
 pub fn run(home: &Path, command: &[String], budget: usize) -> anyhow::Result<i32> {
     let logs = home.join("logs");
     std::fs::create_dir_all(&logs)?;
-    prune(&logs)?;
+    prune(&logs);
     let log = logs.join(format!("run-{}-{}.log", stamp(), std::process::id()));
+    // Created before the command starts and appended to line by line, so a run
+    // killed by the caller's timeout leaves the output so far.
+    let file = std::fs::File::create(&log)?;
 
     let start = Instant::now();
     let child = Command::new(program(&command[0]))
@@ -48,22 +54,24 @@ pub fn run(home: &Path, command: &[String], budget: usize) -> anyhow::Result<i32
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(&log);
             eprintln!("beacon run: cannot start {}: {e}", command[0]);
             return Ok(127);
         }
     };
-    let output = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::new(Mutex::new((Vec::new(), file)));
     let readers = [
         copy_lines(child.stdout.take().unwrap(), output.clone()),
         copy_lines(child.stderr.take().unwrap(), output.clone()),
     ];
     let status = child.wait()?;
-    for r in readers {
-        let _ = r.join();
+    let exited = Instant::now();
+    while readers.iter().any(|r| !r.is_finished()) && exited.elapsed() < READER_GRACE {
+        thread::sleep(Duration::from_millis(20));
     }
     let seconds = start.elapsed().as_secs_f64();
-    let output = std::mem::take(&mut *output.lock().unwrap());
-    std::fs::write(&log, &output)?;
+    let output = std::mem::take(&mut output.lock().unwrap().0);
 
     let code = exit_code(status);
     let text = clean(&output);
@@ -78,22 +86,31 @@ pub fn run(home: &Path, command: &[String], budget: usize) -> anyhow::Result<i32
     Ok(code)
 }
 
-/// Appends whole lines from `r` to `out` as they arrive, so the two pipes
-/// interleave line by line.
-fn copy_lines(r: impl Read + Send + 'static, out: Arc<Mutex<Vec<u8>>>) -> thread::JoinHandle<()> {
+/// Appends whole lines from `r` to the buffer and the log as they arrive, so
+/// the two pipes interleave line by line.
+fn copy_lines(
+    r: impl Read + Send + 'static,
+    out: Arc<Mutex<(Vec<u8>, std::fs::File)>>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut r = BufReader::new(r);
         let mut line = Vec::new();
         while matches!(r.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-            out.lock().unwrap().extend_from_slice(&line);
+            let (buf, log) = &mut *out.lock().unwrap();
+            buf.extend_from_slice(&line);
+            let _ = log.write_all(&line);
             line.clear();
         }
     })
 }
 
 /// Deletes all but the newest `KEEP_LOGS` run logs; names sort by their UTC time.
-fn prune(logs: &Path) -> anyhow::Result<()> {
-    let mut names: Vec<PathBuf> = std::fs::read_dir(logs)?
+/// A log that cannot be listed or deleted is left: cleanup never fails the run.
+fn prune(logs: &Path) {
+    let Ok(dir) = std::fs::read_dir(logs) else {
+        return;
+    };
+    let mut names: Vec<PathBuf> = dir
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.file_name()
@@ -104,9 +121,8 @@ fn prune(logs: &Path) -> anyhow::Result<()> {
     names.sort();
     let extra = names.len().saturating_sub(KEEP_LOGS);
     for p in &names[..extra] {
-        std::fs::remove_file(p)?;
+        let _ = std::fs::remove_file(p);
     }
-    Ok(())
 }
 
 fn stamp() -> String {
