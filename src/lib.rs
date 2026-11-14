@@ -1,5 +1,6 @@
 pub mod baseline;
 pub mod bench;
+pub mod budget;
 pub mod cli;
 pub mod client;
 pub mod daemon;
@@ -8,6 +9,10 @@ pub mod git;
 pub mod home;
 pub mod index;
 pub mod ipc;
+pub mod locate;
+pub mod ops;
+pub mod pointer;
+pub mod read;
 pub mod report;
 pub mod store;
 pub mod transcript;

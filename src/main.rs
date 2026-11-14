@@ -1,20 +1,37 @@
 use beacon::cli::{Cli, Command};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use serde_json::json;
 use std::path::PathBuf;
 use time::{Duration, OffsetDateTime};
 
 fn main() {
     let name = match Cli::parse().command {
         Command::Init => "init",
-        Command::Index => return exit_on_error("index", index()),
+        Command::Index => return exit_on_error("index", call("index", json!({}))),
         Command::Status => {
-            let result = status();
+            let result = call("status", json!({}));
             println!("{}", daemon_status());
             return exit_on_error("status", result);
         }
-        Command::Locate { .. } => "locate",
+        Command::Locate {
+            query,
+            module,
+            kind,
+            budget,
+        } => {
+            let kind = kind.and_then(|k| k.to_possible_value().map(|v| v.get_name().to_string()));
+            let params = json!({"text": query, "module": module, "kind": kind, "budget": budget});
+            return exit_on_error("locate", call("locate", params));
+        }
         Command::Pack { .. } => "pack",
-        Command::Read { .. } => "read",
+        Command::Read {
+            target,
+            symbol,
+            budget,
+        } => {
+            let params = json!({"target": target, "symbol": symbol, "budget": budget});
+            return exit_on_error("read", call("read", params));
+        }
         Command::Schema { .. } => "schema",
         Command::Impact { .. } => "impact",
         Command::Run { .. } => "run",
@@ -73,50 +90,15 @@ fn exit_on_error(name: &str, result: anyhow::Result<()>) {
     }
 }
 
-fn index() -> anyhow::Result<()> {
-    let start = std::time::Instant::now();
-    let checkout = beacon::git::discover(&std::env::current_dir()?)?;
-    let mut store = beacon::store::Store::open_default()?;
-    let s = beacon::store::sync(&mut store, &checkout)?;
-    println!(
-        "synced {}: index {}, {} tracked, {} tracked changed, {} overlay, {} new blobs, {} ms",
-        checkout.root,
-        if s.index_reread {
-            "reread"
-        } else {
-            "unchanged"
-        },
-        s.tracked,
-        s.tracked_changed,
-        s.overlay,
-        s.new_blobs,
-        start.elapsed().as_millis()
-    );
-    let i = beacon::index::index_worktree(&mut store, &checkout)?;
-    println!(
-        "indexed {} blobs, {} skipped, {} left pending, {} symbols, {} import edges, {} ms",
-        i.indexed, i.skipped, i.left_pending, i.symbols, i.import_edges, i.millis
-    );
-    Ok(())
-}
-
-fn status() -> anyhow::Result<()> {
-    let checkout = beacon::git::discover(&std::env::current_dir()?)?;
-    let store = beacon::store::Store::open_default()?;
-    println!("repo: {}", checkout.common_dir);
-    println!("worktree: {}", checkout.root);
-    let Some(id) = store.worktree_id(&checkout.root)? else {
-        println!("never synced; run `beacon index`");
-        return Ok(());
-    };
-    let info = beacon::store::worktree_info(&store, id)?;
-    println!("tracked files: {}", info.tracked);
-    println!("overlay entries: {}", info.overlay);
-    println!(
-        "blobs: {} known, {} indexed, {} skipped, {} not yet indexed",
-        info.blobs, info.indexed, info.skipped, info.unindexed
-    );
-    println!("symbols: {}", info.symbols);
+/// Sends one request for the current folder's worktree to the daemon (starting it if needed)
+/// and prints its text unchanged. Outside a worktree it fails without starting the daemon.
+fn call(method: &str, mut params: serde_json::Value) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir()?;
+    beacon::git::discover(&cwd)?;
+    params["cwd"] = json!(cwd.to_string_lossy());
+    let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
+    let text = client.call(method, params)?;
+    println!("{}", text.as_str().unwrap_or_default());
     Ok(())
 }
 
@@ -139,7 +121,8 @@ fn daemon_status() -> String {
 fn daemon(stop: bool) -> anyhow::Result<()> {
     let home = beacon::home::dir()?;
     if !stop {
-        return beacon::daemon::run(&home, |method, _| anyhow::bail!("unknown method {method}"));
+        let ops = beacon::ops::Ops::open(&home)?;
+        return beacon::daemon::run(&home, move |method, params| ops.handle(method, params));
     }
     match beacon::client::Client::connect_existing(&home)? {
         Some(mut c) => {

@@ -1,0 +1,252 @@
+//! `index`, `status`, `locate` and `read` served by the daemon and called through the CLI.
+//! Each test uses its own Beacon home and stops its daemon in a guard.
+
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_beacon"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, content).unwrap();
+}
+
+/// A fresh folder holding `repo/` with `files` committed, and the path of its Beacon home.
+fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-ops-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let home = dir.join("home");
+    (dir, repo, home)
+}
+
+/// Stops the home's daemon when dropped and waits for its process to exit.
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        stop(&self.0);
+    }
+}
+
+fn stop(home: &Path) {
+    let Ok(Some(mut c)) = Client::connect_existing(home) else {
+        return;
+    };
+    let Ok(ping) = c.call("ping", Value::Null) else {
+        return;
+    };
+    let _ = c.call("shutdown", Value::Null);
+    let pid = ping["pid"].as_u64().unwrap() as u32;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while is_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!is_alive(pid), "daemon {pid} did not exit");
+}
+
+fn command(dir: &Path, home: &Path, refresh_ms: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(exe());
+    cmd.args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .env("BEACON_REFRESH_MS", refresh_ms)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn beacon(dir: &Path, home: &Path, refresh_ms: &str, args: &[&str]) -> Output {
+    command(dir, home, refresh_ms, args).output().unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn two_worktrees_through_two_cli_processes() {
+    let (dir, repo, home) = setup(
+        "worktrees",
+        &[("src/a.ts", "export function alpha() {\n  return 1;\n}\n")],
+    );
+    let _guard = Guard(home.clone());
+    let wt2 = dir.join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+    );
+    write(
+        &wt2,
+        "src/a.ts",
+        "\n\nexport function alpha() {\n  return 2;\n}\n",
+    );
+    git(&wt2, &["commit", "-q", "-am", "two"]);
+
+    let one = command(&repo, &home, "2000", &["locate", "alpha"]).spawn();
+    let two = command(&wt2, &home, "2000", &["locate", "alpha"]).spawn();
+    let one = stdout(&one.unwrap().wait_with_output().unwrap());
+    let two = stdout(&two.unwrap().wait_with_output().unwrap());
+    let h1 = &git(&repo, &["hash-object", "src/a.ts"])[..7];
+    let h2 = &git(&wt2, &["hash-object", "src/a.ts"])[..7];
+    assert!(
+        one.starts_with(&format!("src/a.ts:1-3  function alpha()  [{h1}]")),
+        "{one}"
+    );
+    assert!(
+        two.starts_with(&format!("src/a.ts:3-5  function alpha()  [{h2}]")),
+        "{two}"
+    );
+}
+
+#[test]
+fn the_refresh_window() {
+    let (_dir, repo, home) = setup("window", &[("src/g.ts", "export function gamma() {}\n")]);
+    {
+        let _guard = Guard(home.clone());
+        let first = stdout(&beacon(&repo, &home, "0", &["locate", "gamma"]));
+        assert!(first.starts_with("src/g.ts:1-1"), "{first}");
+        write(&repo, "src/g.ts", "\n\nexport function gamma() {}\n");
+        let second = stdout(&beacon(&repo, &home, "0", &["locate", "gamma"]));
+        assert!(second.starts_with("src/g.ts:3-3"), "{second}");
+    }
+
+    let _guard = Guard(home.clone());
+    let refreshes = || {
+        let status = stdout(&beacon(&repo, &home, "600000", &["status"]));
+        assert!(
+            status
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("daemon: running"),
+            "{status}"
+        );
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("refreshes by this daemon: "))
+            .unwrap()
+            .to_string()
+    };
+    stdout(&beacon(&repo, &home, "600000", &["locate", "gamma"]));
+    assert_eq!(refreshes(), "1");
+    write(&repo, "src/g.ts", "export function gamma() {}\n");
+    let stale = stdout(&beacon(&repo, &home, "600000", &["locate", "gamma"]));
+    assert!(stale.starts_with("src/g.ts:3-3"), "{stale}");
+    assert_eq!(refreshes(), "1");
+    let indexed = stdout(&beacon(&repo, &home, "600000", &["index"]));
+    assert!(indexed.contains("1 tracked"), "{indexed}");
+    assert_eq!(refreshes(), "2");
+    let fresh = stdout(&beacon(&repo, &home, "600000", &["locate", "gamma"]));
+    assert!(fresh.starts_with("src/g.ts:1-1"), "{fresh}");
+}
+
+#[test]
+fn nothing_found_exits_0_and_an_unknown_symbol_fails() {
+    let (_dir, repo, home) = setup("exit", &[("src/g.ts", "export function gamma() {}\n")]);
+    let _guard = Guard(home.clone());
+    let out = beacon(&repo, &home, "2000", &["locate", "nowhere"]);
+    assert_eq!(stdout(&out), "nothing found for \"nowhere\"\n");
+    let out = beacon(&repo, &home, "2000", &["read", "src/g.ts", "delta"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "beacon read: no symbol named delta in src/g.ts"
+    );
+    let out = beacon(
+        &repo,
+        &home,
+        "2000",
+        &["read", "src/g.ts", "gamma", "--budget", "50"],
+    );
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "src/g.ts:1-1  [{}]\nexport function gamma() {{}}\n",
+            &git(&repo, &["hash-object", "src/g.ts"])[..7]
+        )
+    );
+}
+
+/// Run with `cargo test --test ops -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn locate_timing_on_3000_files() {
+    let (_dir, repo, home) = setup("timing", &[("README.txt", "timing\n")]);
+    for i in 0..3000usize {
+        let src = format!(
+            "import {{ helper{prev} }} from \"./mod{prev}\";\n\n\
+             /** Module {i}. */\n\
+             export interface Shape{i} {{\n  id: number;\n  label: string;\n}}\n\n\
+             export function build{i}(id: number): Shape{i} {{\n  return {{ id, label: helper{prev}(id) }};\n}}\n\n\
+             export const helper{i} = (n: number) => `item-${{n}}-{i}`;\n\n\
+             export class Service{i} {{\n  get(id: number) {{\n    return build{i}(id);\n  }}\n}}\n",
+            prev = i.saturating_sub(1)
+        );
+        write(&repo, &format!("src/m{}/mod{i}.ts", i % 30), &src);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "files"]);
+    let _guard = Guard(home.clone());
+    let cwd = repo.to_string_lossy().into_owned();
+    let queries = ["build1234", "Service", "label helper", "item"];
+    for refresh_ms in ["600000", "0"] {
+        stop(&home);
+        stdout(&beacon(&repo, &home, refresh_ms, &["index"]));
+        let mut c = Client::connect_existing(&home).unwrap().unwrap();
+        let mut times: Vec<(usize, f64)> = (0..50)
+            .map(|i| {
+                let q = i % queries.len();
+                let start = Instant::now();
+                c.call("locate", json!({"cwd": cwd, "text": queries[q]}))
+                    .unwrap();
+                (q, start.elapsed().as_secs_f64() * 1000.0)
+            })
+            .collect();
+        times.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let per_query: Vec<String> = queries
+            .iter()
+            .enumerate()
+            .map(|(q, text)| {
+                let mine: Vec<f64> = times.iter().filter(|t| t.0 == q).map(|t| t.1).collect();
+                format!("{text:?} {:.1}", mine[mine.len() / 2])
+            })
+            .collect();
+        println!(
+            "BEACON_REFRESH_MS={refresh_ms}: median locate {:.1} ms over 50 calls (min {:.1}, max {:.1}; by query: {})",
+            times[25].1,
+            times[0].1,
+            times[49].1,
+            per_query.join(", ")
+        );
+    }
+}

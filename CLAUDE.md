@@ -132,6 +132,13 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
 - `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
+- `src/budget.rs`: the token estimate (bytes / 4) and the default answer budget.
+- `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
+- `src/locate.rs`: ranked pointers for a query from one worktree's view, cut to the budget.
+- `src/read.rs`: the source lines a pointer or symbol names, following stale pointers to the moved symbol.
+- `src/ops.rs`: the daemon's handler: `index`, `status`, `locate`, `read`, with the refresh window.
+- `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
+- `tests/ops.rs`: the four methods through the daemon and the CLI, and the 3,000-file timing (ignored).
 - `tests/fixtures/`: synthetic TypeScript, TSX and SQL samples for the golden tests.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.

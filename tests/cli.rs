@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 fn beacon(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_beacon"))
@@ -34,6 +35,26 @@ fn beacon_in(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Stops the home's daemon when dropped, and waits for its process to exit.
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Ok(Some(mut c)) = beacon::client::Client::connect_existing(&self.0) else {
+            return;
+        };
+        let Ok(ping) = c.call("ping", serde_json::Value::Null) else {
+            return;
+        };
+        let _ = c.call("shutdown", serde_json::Value::Null);
+        let pid = ping["pid"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while beacon::daemon::spawn::is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -49,6 +70,7 @@ fn index_then_status_in_a_repo() {
     let dir = std::env::temp_dir().join(format!("beacon-cli-{}-index", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (repo, home) = (dir.join("repo"), dir.join("home"));
+    let _guard = Guard(home.clone());
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q"]);
     git(&repo, &["config", "core.autocrlf", "false"]);
@@ -126,11 +148,24 @@ fn status_outside_a_repo_fails() {
     );
 }
 
+// Outside a worktree, so it fails after parsing and before any daemon is started.
 #[test]
 fn locate_with_options_parses() {
-    let out = beacon(&["locate", "foo", "--kind", "docs", "--budget", "400"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("not implemented yet"));
+    let dir = std::env::temp_dir().join(format!("beacon-cli-{}-locate", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("home");
+    let out = beacon_in(
+        &dir,
+        &home,
+        &["locate", "foo", "--kind", "docs", "--budget", "400"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("not inside a git worktree"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!home.exists());
 }
 
 // clap also exits with 2 on usage errors, so tell the two apart by stderr.
