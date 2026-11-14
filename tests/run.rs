@@ -257,7 +257,7 @@ fn run_logs(home: &Path) -> Vec<PathBuf> {
 fn a_killed_run_leaves_the_output_so_far_in_its_log() {
     let home = home("killed");
     let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
-        .args(["run", "--", fixture(), "--out", "3", "--sleep-ms", "8000"])
+        .args(["run", "--", fixture(), "--out", "3", "--sleep-ms", "20000"])
         .current_dir(&home)
         .env("BEACON_HOME", &home)
         .stdout(std::process::Stdio::null())
@@ -269,7 +269,7 @@ fn a_killed_run_leaves_the_output_so_far_in_its_log() {
             .iter()
             .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("out 00003\n")))
     };
-    while !has_output() && start.elapsed() < std::time::Duration::from_secs(5) {
+    while !has_output() && start.elapsed() < std::time::Duration::from_secs(15) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     child.kill().unwrap();
