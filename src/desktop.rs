@@ -32,14 +32,17 @@ pub fn open(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// The home folder, then on Windows every drive letter that exists.
+/// The home folder, then every drive letter that exists on Windows, the root folder elsewhere.
 pub fn roots() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = dirs::home_dir().into_iter().collect();
-    #[cfg(windows)]
-    out.extend(
-        (b'A'..=b'Z')
-            .map(|d| PathBuf::from(format!("{}:\\", d as char)))
-            .filter(|p| p.is_dir()),
-    );
+    if cfg!(windows) {
+        out.extend(
+            (b'A'..=b'Z')
+                .map(|d| PathBuf::from(format!("{}:\\", d as char)))
+                .filter(|p| p.is_dir()),
+        );
+    } else {
+        out.push(PathBuf::from("/"));
+    }
     out
 }
