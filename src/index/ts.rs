@@ -17,6 +17,7 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
             bindings(*st, src, &mut uses.bindings);
         }
     }
+    dynamic_bindings(tree.root_node(), src, &mut uses.bindings);
     for st in &statements {
         if st.kind() == "export_statement" {
             exports(*st, src, &uses.bindings, &mut uses.exports);
@@ -582,7 +583,7 @@ fn references(root: Node, src: &[u8], out: &Out, bindings: &[Binding]) -> Vec<Us
             }
             _ => {
                 let mut names = Vec::new();
-                declares(node, is_owner, &mut names, &mut skip);
+                declares(node, is_owner, src, &mut names, &mut skip);
                 if !names.is_empty() {
                     let set = declared.entry(owner).or_default();
                     set.extend(names.into_iter().map(|n| node_text(src, n)));
@@ -641,9 +642,24 @@ fn field_is(parent: Node, field: &str, node: Node) -> bool {
 fn declares<'t>(
     node: Node<'t>,
     is_owner: bool,
+    src: &[u8],
     names: &mut Vec<Node<'t>>,
     skip: &mut HashSet<usize>,
 ) {
+    // The names a dynamic import or `require` binds are bindings of the file, not locals.
+    if node.kind() == "variable_declarator"
+        && node
+            .child_by_field_name("value")
+            .and_then(|v| dynamic_spec(v, src))
+            .is_some()
+    {
+        if let Some(n) = node.child_by_field_name("name") {
+            let mut found = Vec::new();
+            pattern_names(n, &mut found);
+            skip.extend(found.iter().map(|f| f.id()));
+        }
+        return;
+    }
     let mut add = |n: Node<'t>, names: &mut Vec<Node<'t>>| {
         let mut found = Vec::new();
         pattern_names(n, &mut found);
@@ -729,5 +745,105 @@ fn pattern_names<'t>(node: Node<'t>, out: &mut Vec<Node<'t>>) {
             }
         }
         _ => {}
+    }
+}
+
+/// The specifier of `await import('s')` or `require('s')` (awaited or not), written as a
+/// string literal.
+fn dynamic_spec(value: Node, src: &[u8]) -> Option<String> {
+    let call = match value.kind() {
+        "await_expression" => value.named_child(0)?,
+        _ => value,
+    };
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let callee = call.child_by_field_name("function")?;
+    let is_import = callee.kind() == "import"
+        || (callee.kind() == "identifier" && &src[callee.byte_range()] == b"require");
+    if !is_import {
+        return None;
+    }
+    let arg = call.child_by_field_name("arguments")?.named_child(0)?;
+    string_value(arg, src)
+}
+
+/// The bindings of every variable declarator, anywhere in the file, whose value is a dynamic
+/// import or `require` of a string: a name is a namespace binding, an object pattern one
+/// binding per property (a nested pattern or a rest element gives none). A local name already
+/// bound (by a static import, or an earlier dynamic one) keeps its first binding.
+fn dynamic_bindings(root: Node, src: &[u8], out: &mut Vec<Binding>) {
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "variable_declarator"
+            && let (Some(name), Some(spec)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value")
+                    .and_then(|v| dynamic_spec(v, src)),
+            )
+        {
+            match name.kind() {
+                "identifier" => found.push((node_text(src, name), "*".to_string(), spec)),
+                "object_pattern" => {
+                    let mut c = name.walk();
+                    for p in name.named_children(&mut c) {
+                        let pair = match p.kind() {
+                            "shorthand_property_identifier_pattern" => {
+                                let n = node_text(src, p);
+                                Some((n.clone(), n))
+                            }
+                            "object_assignment_pattern" => p
+                                .child_by_field_name("left")
+                                .filter(|l| l.kind() == "shorthand_property_identifier_pattern")
+                                .map(|l| (node_text(src, l), node_text(src, l))),
+                            "pair_pattern" => {
+                                let key = p
+                                    .child_by_field_name("key")
+                                    .filter(|k| {
+                                        k.kind() == "property_identifier" || k.kind() == "string"
+                                    })
+                                    .and_then(|k| name_text(k, src));
+                                let value =
+                                    p.child_by_field_name("value").and_then(|v| match v.kind() {
+                                        "identifier" => Some(v),
+                                        "assignment_pattern" => v
+                                            .child_by_field_name("left")
+                                            .filter(|l| l.kind() == "identifier"),
+                                        _ => None,
+                                    });
+                                key.zip(value).map(|(k, v)| (node_text(src, v), k))
+                            }
+                            _ => None,
+                        };
+                        if let Some((local, imported)) = pair {
+                            found.push((local, imported, spec.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                for (local, imported, spec) in found {
+                    if !out.iter().any(|b| b.local == local) {
+                        out.push(Binding {
+                            local,
+                            imported,
+                            spec,
+                        });
+                    }
+                }
+                return;
+            }
+        }
     }
 }

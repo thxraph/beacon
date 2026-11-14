@@ -551,7 +551,7 @@ fn uses_of_every_binding_and_export_form() {
         ]
     );
     let u = got.uses;
-    // `import fs = require(…)` and `require(…)` give no binding.
+    // `import fs = require(…)` gives no binding; `const lazy = require(…)` is a namespace one.
     assert_eq!(
         u.bindings,
         [
@@ -560,6 +560,7 @@ fn uses_of_every_binding_and_export_form() {
             bind("c", "b", "./ab"),
             bind("ns", "*", "./ns"),
             bind("Shape", "Shape", "./types"),
+            bind("lazy", "*", "./lazy"),
         ]
     );
     assert_eq!(
@@ -628,6 +629,49 @@ fn uses_in_jsx() {
             // A default binding read with a dot is not a namespace: no member.
             used(Some(1), "React", None),
             used(Some(2), "Panel", None),
+        ]
+    );
+}
+
+#[test]
+fn dynamic_imports_and_require_give_bindings() {
+    let got = Extractor::default().extract("dynamic.ts", &fixture("dynamic.ts"));
+    let names: Vec<&str> = got.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["mod", "cjs", "lazy", "useThem"]);
+    let u = got.uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind("kept", "kept", "./static"),
+            // A plain name is a namespace binding.
+            bind("mod", "*", "./mod.js"),
+            // One per property: shorthand, renamed, with a default; a nested pattern and a
+            // rest element give nothing.
+            bind("runThing", "runThing", "./thing.js"),
+            bind("renamed", "otherThing", "./thing.js"),
+            bind("withDefault", "withDefault", "./thing.js"),
+            // `require` the same way.
+            bind("cjs", "*", "./cjs"),
+            bind("fromCjs", "fromCjs", "./cjs"),
+            // Inside a stored function and inside a callback; `import().then()` gives none.
+            bind("inner", "inner", "./inner"),
+            // A static import of `kept` wins, and the first `runThing` wins over the second.
+            bind("again", "again", "./later"),
+        ]
+    );
+    assert_eq!(
+        u.uses,
+        [
+            used(None, "again", None),
+            used(None, "fromCjs", None),
+            used(None, "renamed", None),
+            used(None, "withDefault", None),
+            // A namespace binding from a dynamic import records the member.
+            used(Some(3), "cjs", Some("call")),
+            // A name bound inside the function is a binding of the file, not a local.
+            used(Some(3), "inner", None),
+            used(Some(3), "mod", Some("member")),
+            used(Some(3), "runThing", None),
         ]
     );
 }

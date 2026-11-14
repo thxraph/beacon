@@ -438,7 +438,7 @@ fn symbols_project() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, dynamic import(), path aliases, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, path aliases, external packages";
 
 #[test]
 fn a_symbol_defined_in_two_files() {
@@ -479,6 +479,51 @@ tests to run (1):
     assert_eq!(
         ask(&store, &c, &r, &graph, "src/gone.ts"),
         "no file or symbol matches src/gone.ts"
+    );
+}
+
+#[test]
+fn a_test_reaching_a_symbol_through_a_destructured_dynamic_import() {
+    let (_dir, repo, home) = setup(
+        "dynamic",
+        &[
+            (
+                "src/core/price.ts",
+                "export function price(n: number) {
+  return n;
+}
+",
+            ),
+            (
+                "src/core/index.ts",
+                "export * from './price';
+",
+            ),
+            (
+                "tests/price.test.ts",
+                "vi.mock('../src/core/tax');
+const { price } = await import('../src/core/index.js');
+
+test('p', () => {
+  expect(price(1)).toBe(1);
+});
+",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let h = &git(&repo, &["hash-object", "src/core/price.ts"])[..7];
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "price"),
+        format!(
+            "{RESOLVED}
+src/core/price.ts:1-3  function price(n: number)  [{h}]
+1 use in 1 file, 1 of them tests:
+  tests/price.test.ts
+tests to run (1):
+  tests/price.test.ts  uses it"
+        )
     );
 }
 

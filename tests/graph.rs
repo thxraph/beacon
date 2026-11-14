@@ -100,6 +100,13 @@ fn resolution_project() -> Vec<(&'static str, &'static str)> {
         ("src/cycle/two.ts", "export * from './one';\n"),
         ("src/plain.ts", "export const nothingHere = 1;\n"),
         (
+            "src/dyn.ts",
+            "const kit = await import('./lib/a.js');
+const { bravo: b } = require('./lib');
+export function viaDynamic() { return kit.alpha() + b; }
+",
+        ),
+        (
             "src/users.ts",
             "import { alpha } from './lib/a';
 import { alpha as viaBarrel, bravo } from './lib';
@@ -209,6 +216,11 @@ fn each_use_resolves_through_bindings_and_re_exports() {
     // A top-level symbol of the same file, and a use outside every symbol.
     assert_eq!(u("local"), ["src/users.ts#direct"]);
     assert_eq!(uses(&sg, "src/users.ts", None), ["src/users.ts#direct"]);
+    // A dynamic import's binding wins over the top-level const it declares.
+    assert_eq!(
+        uses(&sg, "src/dyn.ts", Some("viaDynamic")),
+        ["src/lib/a.ts#alpha", "src/lib/b.ts#bravo"]
+    );
     // Every `export *` of a wide barrel is looked at; at most 8 re-exports deep.
     let far = |name: &str| uses(&sg, "src/far.ts", Some(name));
     assert_eq!(far("wide"), ["src/wide/w11.ts#w11"]);
@@ -224,6 +236,7 @@ fn each_use_resolves_through_bindings_and_re_exports() {
     assert_eq!(
         users,
         [
+            "src/dyn.ts#viaDynamic",
             "src/users.ts#direct",
             "src/users.ts#oneBarrel",
             "src/users.ts#twoBarrels"

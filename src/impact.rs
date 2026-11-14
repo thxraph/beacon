@@ -240,7 +240,7 @@ struct Section {
 }
 
 /// What a symbol answer is based on and what it cannot see.
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, dynamic import(), path aliases, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, path aliases, external packages";
 
 pub fn impact(
     store: &Store,

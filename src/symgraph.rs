@@ -247,19 +247,15 @@ impl SymbolGraph {
                     Some(k) if (k as usize) < count => g.symbol_node(f, k as usize),
                     Some(_) => continue,
                 };
-                let to = if let Some(k) = top(&data.tops[f], &us.name) {
-                    Some(g.symbol_node(f, k))
-                } else {
-                    match bound.get(us.name.as_str()) {
-                        Some(&(_, Some(h), true)) => match &us.member {
-                            Some(m) => {
-                                Some(data.find_top(&mut state, h, m).unwrap_or(g.file_node(h)))
-                            }
-                            None => Some(g.file_node(h)),
-                        },
-                        Some(&(reached, _, _)) => reached,
-                        None => None,
-                    }
+                // A binding first: a static import cannot share a top-level symbol's name, and
+                // `const m = await import(…)` binds the name its own declarator declares.
+                let to = match bound.get(us.name.as_str()) {
+                    Some(&(_, Some(h), true)) => match &us.member {
+                        Some(m) => Some(data.find_top(&mut state, h, m).unwrap_or(g.file_node(h))),
+                        None => Some(g.file_node(h)),
+                    },
+                    Some(&(reached, _, _)) => reached,
+                    None => top(&data.tops[f], &us.name).map(|k| g.symbol_node(f, k)),
                 };
                 if let Some(to) = to
                     && to != from
