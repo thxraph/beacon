@@ -135,6 +135,10 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
 - `src/hook.rs`: `beacon hook session-start` and `post-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes.
 - `tests/hook.rs`: the hook commands fed synthetic hook inputs, and the hook part of `beacon ledger`.
+- `src/init.rs`: `beacon init`: proposes and writes a profile, indexes, installs the MCP server and hooks after asking.
+- `src/settings.rs`: Beacon's entries in Claude Code's user settings (`.claude.json`, `settings.json`): paths, install, uninstall, recognition.
+- `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing.
+- `tests/init.rs`: profile proposals, install, update, uninstall and `doctor`, against temp homes and temp Claude folders.
 - `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
 - `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.
 - `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.

@@ -1,0 +1,727 @@
+//! `beacon init` and `beacon doctor` on temp git repos with synthetic files. Every run uses a
+//! temp Beacon home and a temp Claude Code folder (`--claude-dir`, and `CLAUDE_CONFIG_DIR` set
+//! to the same folder), so nothing touches the real settings; each daemon is stopped by a guard.
+
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
+use beacon::git::{Checkout, discover};
+use beacon::init::profile_step;
+use beacon::note::{self, Kind};
+use beacon::profile;
+use beacon::settings::{mcp_entry, post_group, session_group};
+use beacon::state::State;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, content).unwrap();
+}
+
+/// A fresh folder for one test.
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("beacon-init-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A git repo at `dir/<sub>/repo` with `files` committed.
+fn repo_at(dir: &Path, sub: &str, files: &[(&str, &str)]) -> PathBuf {
+    let repo = dir.join(sub).join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    repo
+}
+
+const MANIFEST: &str = "export default { kind: \"domain\", requires: [] };\n";
+
+fn modular() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("apps/api/src/modules/billing/manifest.ts", MANIFEST),
+        ("apps/api/src/modules/orders/manifest.ts", MANIFEST),
+        ("apps/api/src/modules/users/manifest.ts", MANIFEST),
+        (
+            "apps/api/src/modules/users/service.ts",
+            "export function user() {}\n",
+        ),
+        (
+            "apps/web/src/modules/billing/page.tsx",
+            "export const P = 1;\n",
+        ),
+        (
+            "apps/web/src/modules/orders/page.tsx",
+            "export const P = 1;\n",
+        ),
+        ("tests/billing/pay.test.ts", "test('x', () => {});\n"),
+        ("tests/users/user.test.ts", "test('x', () => {});\n"),
+        (
+            "package.json",
+            "{\"name\": \"shop\", \"devDependencies\": {\"vitest\": \"1\"}}\n",
+        ),
+        ("pnpm-lock.yaml", "lockfileVersion: 9\n"),
+    ]
+}
+
+/// Runs `profile_step` and returns the written profile, after checking it parses and applies
+/// to this repo and not to another repo of the same folder name.
+fn propose(name: &str, files: &[(&str, &str)]) -> profile::Profile {
+    let dir = folder(name);
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", files);
+    let other = repo_at(&dir, "b", &[("x.ts", "export const x = 1;\n")]);
+    let c = discover(&repo).unwrap();
+    let said = profile_step(&home, &c, "2026-11-14").unwrap();
+    assert!(said.contains("proposed and wrote"), "{said}");
+    let file = home.join("profiles/repo.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.starts_with("# Proposed by `beacon init` on 2026-11-14"),
+        "{text}"
+    );
+    let loaded = profile::parse(&file).unwrap();
+    let found = profile::find(&home, &c).unwrap().unwrap();
+    assert_eq!(found.file, file);
+    assert!(
+        profile::find(&home, &discover(&other).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    loaded.profile
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn proposes_manifest_modules_with_a_mirror_and_tests() {
+    let p = propose("manifest", &modular());
+    assert_eq!(p.modules.adapter.unwrap().name(), "manifest");
+    assert_eq!(
+        p.modules.roots,
+        strings(&["apps/api/src/modules/*", "apps/web/src/modules/*"])
+    );
+    assert_eq!(p.modules.tests, strings(&["tests/{module}/**"]));
+    assert_eq!(p.modules.manifest.as_deref(), Some("manifest.ts"));
+    assert_eq!(p.tests.pattern, strings(&["**/*.test.*"]));
+    assert_eq!(
+        p.tests.command.as_deref(),
+        Some("pnpm exec vitest run {files}")
+    );
+    assert_eq!(p.repo.name.as_deref(), Some("repo"));
+    assert_eq!(
+        p.exclude.never_index,
+        strings(&[".env*", "**/.env*", "**/*.pem", "**/secrets/**"])
+    );
+    assert_eq!(p.exclude.search, strings(&["**/*.min.*"]));
+    assert!(p.schema.source.is_none());
+}
+
+#[test]
+fn proposes_directory_modules() {
+    let p = propose(
+        "directory",
+        &[
+            ("apps/admin/main.ts", "export const a = 1;\n"),
+            ("apps/site/main.ts", "export const a = 1;\n"),
+            ("packages/ui/index.ts", "export const a = 1;\n"),
+            ("src/util.spec.ts", "test('x', () => {});\n"),
+        ],
+    );
+    assert_eq!(p.modules.adapter.unwrap().name(), "directory");
+    assert_eq!(p.modules.roots, strings(&["apps/*", "packages/*"]));
+    assert_eq!(p.tests.pattern, strings(&["**/*.spec.*"]));
+    assert!(p.tests.command.is_none());
+}
+
+#[test]
+fn proposes_workspaces() {
+    let p = propose(
+        "workspaces",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"root\", \"workspaces\": [\"pkgs/*\"]}\n",
+            ),
+            ("pkgs/one/package.json", "{\"name\": \"one\"}\n"),
+        ],
+    );
+    assert_eq!(p.modules.adapter.unwrap().name(), "workspaces");
+    assert!(p.modules.roots.is_empty());
+}
+
+#[test]
+fn a_plain_repo_gets_no_modules_section() {
+    let dir = folder("plain");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    profile_step(&home, &discover(&repo).unwrap(), "2026-11-14").unwrap();
+    let text = std::fs::read_to_string(home.join("profiles/repo.toml")).unwrap();
+    assert!(!text.contains("[modules]"), "{text}");
+    assert!(!text.contains("[tests]"), "{text}");
+    assert!(profile::parse(&home.join("profiles/repo.toml")).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tables(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("CREATE TABLE t{i} (id integer PRIMARY KEY);\n"))
+        .collect()
+}
+
+#[test]
+fn picks_the_schema_file_with_the_most_tables() {
+    let (six, five, ten, two) = (tables(6), tables(5), tables(10), tables(2));
+    let p = propose(
+        "schema",
+        &[
+            ("db/schema.sql", &six),
+            ("db/old_schema.sql", &five),
+            ("migrations/001_init.sql", &ten),
+            ("docs/schema-small.sql", &two),
+        ],
+    );
+    assert_eq!(p.schema.source.as_deref(), Some("db/schema.sql"));
+    let p = propose("schema-few", &[("db/schema.sql", &tables(4))]);
+    assert!(p.schema.source.is_none());
+}
+
+#[test]
+fn test_commands_from_the_runner_and_the_lock_file() {
+    let jest = "{\"devDependencies\": {\"jest\": \"29\"}}\n";
+    let vitest = "{\"dependencies\": {\"vitest\": \"1\"}}\n";
+    let p = propose(
+        "jest-yarn",
+        &[("package.json", jest), ("yarn.lock", "# yarn\n")],
+    );
+    assert_eq!(p.tests.command.as_deref(), Some("yarn exec jest {files}"));
+    let p = propose("vitest-npx", &[("package.json", vitest)]);
+    assert_eq!(p.tests.command.as_deref(), Some("npx vitest run {files}"));
+    let p = propose(
+        "no-runner",
+        &[("package.json", "{\"dependencies\": {\"react\": \"18\"}}\n")],
+    );
+    assert!(p.tests.command.is_none());
+}
+
+#[test]
+fn an_existing_profile_is_left_unchanged_and_a_name_clash_gets_a_suffix() {
+    let dir = folder("existing");
+    let home = dir.join("home");
+    let a = repo_at(&dir, "a", &[("x.ts", "export const x = 1;\n")]);
+    let b = repo_at(&dir, "b", &[("y.ts", "export const y = 1;\n")]);
+    let (ca, cb): (Checkout, Checkout) = (discover(&a).unwrap(), discover(&b).unwrap());
+    profile_step(&home, &ca, "2026-11-14").unwrap();
+    let first = std::fs::read(home.join("profiles/repo.toml")).unwrap();
+    let said = profile_step(&home, &ca, "2026-12-01").unwrap();
+    assert!(said.contains("left unchanged"), "{said}");
+    assert_eq!(
+        std::fs::read(home.join("profiles/repo.toml")).unwrap(),
+        first
+    );
+    profile_step(&home, &cb, "2026-11-14").unwrap();
+    let found = profile::find(&home, &cb).unwrap().unwrap();
+    assert_eq!(found.file, home.join("profiles/repo-2.toml"));
+    assert_eq!(
+        profile::find(&home, &ca).unwrap().unwrap().file,
+        home.join("profiles/repo.toml")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- Through the binary ---
+
+/// Stops the home's daemon when dropped and waits for its process to exit.
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
+            return;
+        };
+        let Ok(ping) = c.call("ping", Value::Null) else {
+            return;
+        };
+        let _ = c.call("shutdown", Value::Null);
+        let pid = ping["pid"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!is_alive(pid), "daemon {pid} did not exit");
+    }
+}
+
+/// Runs the binary in `cwd` with the temp home and Claude folder; stdin is closed.
+fn beacon(cwd: &Path, home: &Path, claude: &Path, args: &[&str]) -> Output {
+    let mut all: Vec<&str> = args.to_vec();
+    let claude_s = claude.to_string_lossy().into_owned();
+    if matches!(args.first(), Some(&"init") | Some(&"doctor")) {
+        all.extend(["--claude-dir", &claude_s]);
+    }
+    Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(&all)
+        .current_dir(cwd)
+        .env("BEACON_HOME", home)
+        .env("CLAUDE_CONFIG_DIR", claude)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn ok(out: Output) -> String {
+    assert!(out.status.success(), "{}", text(&out));
+    text(&out)
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn keys(v: &Value) -> Vec<String> {
+    v.as_object().unwrap().keys().cloned().collect()
+}
+
+/// The executable `init` wrote, after checking it is this test's binary.
+fn written_exe(claude: &Path) -> String {
+    let mcp = read_json(&claude.join(".claude.json"));
+    let exe = mcp["mcpServers"]["beacon"]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        std::fs::canonicalize(&exe).unwrap(),
+        std::fs::canonicalize(env!("CARGO_BIN_EXE_beacon")).unwrap()
+    );
+    exe
+}
+
+const OTHER_MCP: &str = r#"{
+  "numStartups": 3,
+  "mcpServers": {
+    "other": {
+      "type": "stdio",
+      "command": "other-server",
+      "args": []
+    }
+  },
+  "projects": {
+    "/w/p": {
+      "allowedTools": []
+    }
+  },
+  "zLast": true
+}
+"#;
+
+const OTHER_SETTINGS: &str = r#"{
+    "model": "opus",
+    "hooks": {
+        "SessionStart": [
+            {
+                "matcher": "startup",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "echo beacon hook session-start"
+                    }
+                ]
+            }
+        ],
+        "Stop": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "notify-done"
+                    }
+                ]
+            }
+        ]
+    },
+    "permissions": {
+        "allow": [
+            "Bash(ls)"
+        ]
+    }
+}
+"#;
+
+#[test]
+fn install_update_and_uninstall() {
+    let dir = folder("install");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &modular());
+    let _guard = Guard(home.clone());
+
+    // Into an empty folder: both files hold exactly Beacon's entries.
+    let empty = dir.join("claude-empty");
+    let said = ok(beacon(&repo, &home, &empty, &["init", "--yes"]));
+    assert!(said.contains("proposed and wrote"), "{said}");
+    assert!(said.contains("indexed "), "{said}");
+    assert!(said.contains("routing rule"), "{said}");
+    assert!(
+        said.trim_end().ends_with("done. Check with: beacon doctor"),
+        "{said}"
+    );
+    let exe = written_exe(&empty);
+    assert_eq!(
+        read_json(&empty.join(".claude.json")),
+        json!({"mcpServers": {"beacon": mcp_entry(&exe)}})
+    );
+    assert_eq!(
+        read_json(&empty.join("settings.json")),
+        json!({"hooks": {"SessionStart": [session_group(&exe)], "PostToolUse": [post_group(&exe)]}})
+    );
+
+    // Into files that hold other entries.
+    let claude = dir.join("claude");
+    write(&claude, ".claude.json", OTHER_MCP);
+    write(&claude, "settings.json", OTHER_SETTINGS);
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(said.contains("left unchanged"), "{said}");
+    let mcp = read_json(&claude.join(".claude.json"));
+    assert_eq!(
+        keys(&mcp),
+        ["numStartups", "mcpServers", "projects", "zLast"]
+    );
+    assert_eq!(keys(&mcp["mcpServers"]), ["other", "beacon"]);
+    assert_eq!(mcp["mcpServers"]["beacon"], mcp_entry(&exe));
+    let original: Value = serde_json::from_str(OTHER_MCP).unwrap();
+    assert_eq!(mcp["mcpServers"]["other"], original["mcpServers"]["other"]);
+    assert_eq!(mcp["projects"], original["projects"]);
+    let set = read_json(&claude.join("settings.json"));
+    assert_eq!(keys(&set), ["model", "hooks", "permissions"]);
+    assert_eq!(keys(&set["hooks"]), ["SessionStart", "Stop", "PostToolUse"]);
+    let original: Value = serde_json::from_str(OTHER_SETTINGS).unwrap();
+    assert_eq!(
+        set["hooks"]["SessionStart"],
+        json!([original["hooks"]["SessionStart"][0], session_group(&exe)])
+    );
+    assert_eq!(set["hooks"]["Stop"], original["hooks"]["Stop"]);
+    assert_eq!(set["hooks"]["PostToolUse"], json!([post_group(&exe)]));
+    // The indentation of each file is kept.
+    let raw = std::fs::read_to_string(claude.join("settings.json")).unwrap();
+    assert!(
+        raw.starts_with("{\n    \"model\": \"opus\",\n    \"hooks\""),
+        "{raw}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(claude.join(".claude.json.beacon-backup")).unwrap(),
+        OTHER_MCP
+    );
+    assert_eq!(
+        std::fs::read_to_string(claude.join("settings.json.beacon-backup")).unwrap(),
+        OTHER_SETTINGS
+    );
+
+    // A second run changes nothing.
+    let before = (
+        std::fs::read(claude.join(".claude.json")).unwrap(),
+        std::fs::read(claude.join("settings.json")).unwrap(),
+    );
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(said.contains("nothing to change"), "{said}");
+    assert_eq!(
+        std::fs::read(claude.join(".claude.json")).unwrap(),
+        before.0
+    );
+    assert_eq!(
+        std::fs::read(claude.join("settings.json")).unwrap(),
+        before.1
+    );
+
+    // Entries that run another Beacon executable are updated in place.
+    let old = "/old/place/beacon";
+    for file in [".claude.json", "settings.json"] {
+        let path = claude.join(file);
+        let replaced = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(&serde_json::to_string(&exe).unwrap(), &format!("\"{old}\""));
+        std::fs::write(&path, replaced).unwrap();
+    }
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(
+        said.contains("update mcpServers.beacon: /old/place/beacon serve --mcp"),
+        "{said}"
+    );
+    assert!(said.contains("update hooks.SessionStart"), "{said}");
+    assert!(said.contains("update hooks.PostToolUse"), "{said}");
+    assert_eq!(
+        std::fs::read(claude.join(".claude.json")).unwrap(),
+        before.0
+    );
+    assert_eq!(
+        std::fs::read(claude.join("settings.json")).unwrap(),
+        before.1
+    );
+
+    // Uninstall gives back the originals and keeps the foreign hook that mentions beacon.
+    let said = ok(beacon(
+        &repo,
+        &home,
+        &claude,
+        &["init", "--uninstall", "--yes"],
+    ));
+    assert!(said.contains("remove mcpServers.beacon"), "{said}");
+    assert_eq!(
+        read_json(&claude.join(".claude.json")),
+        serde_json::from_str::<Value>(OTHER_MCP).unwrap()
+    );
+    assert_eq!(
+        read_json(&claude.join("settings.json")),
+        serde_json::from_str::<Value>(OTHER_SETTINGS).unwrap()
+    );
+    assert!(home.join("profiles/repo.toml").is_file());
+    assert!(home.join("index.db").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bad_json_is_left_alone_and_nothing_installs_without_consent() {
+    let dir = folder("refuse");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+
+    let claude = dir.join("claude-bad");
+    write(&claude, "settings.json", "{ \"hooks\": not json");
+    let out = beacon(&repo, &home, &claude, &["init", "--yes"]);
+    assert!(!out.status.success());
+    let said = text(&out);
+    assert!(said.contains("PROBLEM"), "{said}");
+    assert!(said.contains("not valid JSON"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(claude.join("settings.json")).unwrap(),
+        "{ \"hooks\": not json"
+    );
+    assert!(!claude.join("settings.json.beacon-backup").exists());
+    assert!(read_json(&claude.join(".claude.json"))["mcpServers"]["beacon"].is_object());
+
+    // Without --yes and with stdin closed nothing is installed.
+    let claude = dir.join("claude-closed");
+    let said = ok(beacon(&repo, &home, &claude, &["init"]));
+    assert!(said.contains("Install into"), "{said}");
+    assert!(said.contains("beacon init --yes"), "{said}");
+    assert!(!claude.exists());
+
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--no-install"]));
+    assert!(said.contains("--no-install"), "{said}");
+    assert!(!claude.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn doctor(cwd: &Path, home: &Path, claude: &Path) -> (bool, String) {
+    let out = beacon(cwd, home, claude, &["doctor"]);
+    (out.status.success(), text(&out))
+}
+
+/// Edits one settings file as JSON.
+fn edit(path: &Path, f: impl FnOnce(&mut Value)) {
+    let mut v = read_json(path);
+    f(&mut v);
+    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+}
+
+fn copy_claude(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in [".claude.json", "settings.json"] {
+        std::fs::copy(from.join(f), to.join(f)).unwrap();
+    }
+}
+
+#[test]
+fn doctor_checks() {
+    let dir = folder("doctor");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &modular());
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(passed, "{said}");
+    assert!(!said.contains("PROBLEM"), "{said}");
+    for line in [
+        "ok  the TypeScript grammar parses",
+        "ok  the TSX grammar parses",
+        "ok  the SQL grammar parses",
+        "ok  3 modules (manifest)",
+        "ok  MCP server `beacon`",
+        "ok  SessionStart hook (not on resume)",
+        "ok  PostToolUse hook (in the background)",
+        "runs this build",
+        "0 contents not yet indexed",
+    ] {
+        assert!(said.contains(line), "no {line:?} in {said}");
+    }
+
+    let problem = |claude: &Path, cwd: &Path, expect: &str| {
+        let (passed, said) = doctor(cwd, &home, claude);
+        assert!(!passed, "{said}");
+        assert!(said.contains(expect), "no {expect:?} in {said}");
+    };
+    // No profile.
+    let plain = repo_at(&dir, "b", &[("x.ts", "export const x = 1;\n")]);
+    problem(&claude, &plain, "PROBLEM  no profile: run beacon init");
+    // Hooks missing.
+    let c = dir.join("no-hooks");
+    copy_claude(&claude, &c);
+    std::fs::remove_file(c.join("settings.json")).unwrap();
+    problem(&c, &repo, "PROBLEM  no SessionStart hook");
+    // MCP entry missing.
+    let c = dir.join("no-mcp");
+    copy_claude(&claude, &c);
+    edit(&c.join(".claude.json"), |v| {
+        v["mcpServers"].as_object_mut().unwrap().remove("beacon");
+    });
+    problem(&c, &repo, "PROBLEM  no MCP server `beacon`");
+    // MCP command missing.
+    let c = dir.join("bad-command");
+    copy_claude(&claude, &c);
+    edit(&c.join(".claude.json"), |v| {
+        v["mcpServers"]["beacon"]["command"] = json!(dir.join("gone/beacon").to_string_lossy());
+    });
+    problem(&c, &repo, "which does not exist");
+    // Post-tool hook not in the background.
+    let c = dir.join("sync-post");
+    copy_claude(&claude, &c);
+    edit(&c.join("settings.json"), |v| {
+        v["hooks"]["PostToolUse"][0]["hooks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("async");
+    });
+    problem(&c, &repo, "does not run in the background");
+    // The session-start hook also on resume.
+    let c = dir.join("resume");
+    copy_claude(&claude, &c);
+    edit(&c.join("settings.json"), |v| {
+        v["hooks"]["SessionStart"][0]["matcher"] = json!("startup|resume");
+    });
+    problem(&c, &repo, "also runs on resume");
+
+    // Outside a repo the repo checks are skipped.
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let (passed, said) = doctor(&outside, &home, &claude);
+    assert!(passed, "{said}");
+    assert!(
+        said.contains("skipped the repo checks: not inside a git worktree"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a hook handler from the settings as Claude Code does in exec form: `command` with
+/// `args`, no shell, the hook JSON on stdin.
+fn run_handler(handler: &Value, home: &Path, stdin: &str) -> Output {
+    let args: Vec<&str> = handler["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let mut child = Command::new(handler["command"].as_str().unwrap())
+        .args(args)
+        .env("BEACON_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn the_installed_hooks_run() {
+    let dir = folder("hooks-run");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/app.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+
+    let c = discover(&repo).unwrap();
+    let state = State::open(&home.join("state.db")).unwrap();
+    note::save(
+        &state,
+        &c,
+        Kind::Handoff,
+        "Goal: init. Next: doctor.",
+        None,
+        &[],
+        800,
+        note::now(),
+    )
+    .unwrap();
+    drop(state);
+
+    let settings = read_json(&claude.join("settings.json"));
+    let start = &settings["hooks"]["SessionStart"][0]["hooks"][0];
+    let input = json!({
+        "session_id": "sess-1",
+        "transcript_path": "/home/u/.claude/projects/p/sess-1.jsonl",
+        "cwd": repo.to_string_lossy(),
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    });
+    let out = run_handler(start, &home, &input.to_string());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let context = printed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("Goal: init. Next: doctor."), "{context}");
+
+    let post = &settings["hooks"]["PostToolUse"][0]["hooks"][0];
+    let input = json!({
+        "session_id": "sess-1",
+        "cwd": repo.to_string_lossy(),
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Read",
+        "tool_input": {"file_path": repo.join("src/app.ts").to_string_lossy()},
+        "tool_response": {"file": {"content": "export const a = 1;\n"}},
+    });
+    let out = run_handler(post, &home, &input.to_string());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

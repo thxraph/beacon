@@ -1,0 +1,62 @@
+# Setting Beacon up for a repository
+
+How to go from nothing to a repo whose Claude Code sessions use Beacon, how to check it, and how to remove it. What `init` writes, exactly, is in [architecture.md](architecture.md#init-and-doctor).
+
+## 1. Build
+
+```
+cargo build --release
+```
+
+The binary is `target/release/beacon` (`beacon.exe` on Windows). `init` writes the absolute path of the binary you run it from into Claude Code's settings, so run it from where the binary will stay; after moving or rebuilding it elsewhere, run `beacon init` again and it updates the path.
+
+## 2. Try it against a throwaway folder first
+
+`--claude-dir <dir>` makes `init` and `doctor` treat `<dir>` as Claude Code's configuration folder, with both files inside it (`<dir>/settings.json` and `<dir>/.claude.json`). `BEACON_HOME` moves Beacon's own state. Together they let you see everything `init` does without touching your real settings:
+
+```
+cd path/to/your/repo
+BEACON_HOME=/tmp/beacon-try beacon init --claude-dir /tmp/claude-try
+BEACON_HOME=/tmp/beacon-try beacon doctor --claude-dir /tmp/claude-try
+BEACON_HOME=/tmp/beacon-try beacon daemon --stop
+```
+
+(PowerShell: `$env:BEACON_HOME = "$env:TEMP\beacon-try"` first.) Look at the proposed profile in `/tmp/beacon-try/profiles/` and the two JSON files in `/tmp/claude-try/`.
+
+## 3. Run `beacon init`
+
+From inside the repo (any of its worktrees):
+
+```
+beacon init
+```
+
+It prints what it does, step by step:
+
+1. **Profile.** If a profile already applies to the repo it says which and leaves it alone. Otherwise it proposes one from the tracked files (modules, schema file, test command, exclusions), prints it and writes it to `~/.beacon/profiles/<repo>.toml`. Review that file; [profile.md](profile.md) explains every key. It is never overwritten by a later `init`.
+2. **Index.** It starts the daemon if needed and indexes the worktree.
+3. **Agent integration.** It lists what it will add and where:
+   - the MCP server `beacon` in `~/.claude.json`,
+   - a `SessionStart` hook (hands a saved handoff to new, cleared and compacted sessions) and a `PostToolUse` hook (logs which files a session read, in the background) in `~/.claude/settings.json`.
+
+   Then it asks `Install into ~/.claude? [y/N]`. Answer `y` to write them. Anything else, or running without a terminal, writes nothing; `beacon init --yes` installs without the question, `beacon init --no-install` skips this step. Nothing goes into your `CLAUDE.md`: the rule telling the agent when to use Beacon travels with the MCP server.
+
+If `CLAUDE_CONFIG_DIR` is set, both files are inside that folder instead.
+
+Before changing an existing file, `init` copies it to `<file>.beacon-backup` (once). Everything else in the files stays as it was. Running `init` again changes nothing unless Beacon's entries are missing or point at another binary. Quit Claude Code first: it rewrites `~/.claude.json` while it runs.
+
+## 4. Check with `beacon doctor`
+
+```
+beacon doctor
+```
+
+One line per check, `ok ...` or `PROBLEM ...: <how to fix>`; it exits 1 if anything is wrong and never changes anything. Run it inside the repo to include the repo checks (index, profile, modules, schema file). Then start a new Claude Code session in the repo: `/mcp` should list `beacon`.
+
+## 5. Remove it
+
+```
+beacon init --uninstall
+```
+
+It asks the same question (or use `--yes`) and removes exactly Beacon's MCP server and its two hooks, leaving every other entry. It keeps the profile, the index and the notes; delete `~/.beacon` by hand to remove those. The `.beacon-backup` files hold your settings as they were before the first change.

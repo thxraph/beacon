@@ -34,6 +34,9 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger and notes), and the `beacon ledger` report. |
 | `src/note.rs` | Notes: decisions, dead ends and handoffs per repo and branch, `--list`, `--delete`, and the resume block. |
 | `src/hook.rs` | `beacon hook session-start` and `beacon hook post-tool`, the commands Claude Code hooks run, and the hook part of `beacon ledger`. |
+| `src/init.rs` | `beacon init`: the proposed profile, the index step and the install step (see Init and doctor). |
+| `src/settings.rs` | Beacon's entries in Claude Code's user settings: where the files are, install, uninstall, and recognising Beacon's entries. |
+| `src/doctor.rs` | `beacon doctor`: the checks (see Init and doctor). |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
 Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack` (no name: the module list; `beacon pack <name>` is still a stub). `beacon note`, `beacon schema <name> [--budget N]` and `beacon impact <path | symbol> [--budget N]` (below) also go through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), `beacon ledger [--days N]` prints the usage ledger, and `beacon hook <session-start|post-tool>` is what Claude Code hooks run (see Hooks).
@@ -269,7 +272,7 @@ The answer is cut line by line to the budget (the call's, else the profile's `[b
 **In memory.** The daemon refreshes the worktree as for `locate`, finds the source in its effective view (so an uncommitted edit counts) and keeps the parsed schema per worktree root with the path and blob hash it came from; it parses again only when they change. Nothing is stored in the database. A generated 300-table, 25,000-line dump parses in about 40 ms in a release build.
 ## Hooks
 
-Decision [0016](decisions/0016-hooks.md) records why hooks work this way. `beacon hook <event>` reads one hook input (JSON) from stdin. It never starts the daemon, opens `<home>/state.db` directly (WAL, 5-second busy timeout, `synchronous=NORMAL` for its own writes), always exits 0, prints nothing on stderr, and treats any failure (bad JSON, a folder outside git, a locked file) as nothing to do. Nothing installs the hooks yet; `beacon init` will.
+Decision [0016](decisions/0016-hooks.md) records why hooks work this way. `beacon hook <event>` reads one hook input (JSON) from stdin. It never starts the daemon, opens `<home>/state.db` directly (WAL, 5-second busy timeout, `synchronous=NORMAL` for its own writes), always exits 0, prints nothing on stderr, and treats any failure (bad JSON, a folder outside git, a locked file) as nothing to do. `beacon init` installs them (see Init and doctor).
 
 Hook events and fields relied on, checked against the Claude Code hooks reference (code.claude.com/docs/en/hooks and /tools-reference) on 2026-11-14:
 
@@ -320,6 +323,66 @@ Decision [0020](decisions/0020-session-dedup.md) records why. The code is `src/s
 - **`again`.** `read` with `again: true` always sends the source (and records it). `beacon read --again` exists for symmetry and does nothing, since the command line is never deduplicated.
 - **`forget`.** The daemon method `forget` with a `session` drops what that session was sent and answers `forgot session <id>`; it needs no `cwd` and writes no ledger row.
 - **The hook.** `beacon hook session-start` with `source` `clear` or `compact` asks a running daemon (`Client::connect_existing`, never starting one) to `forget` the hook's `session_id`; any failure is ignored and the hook's output is unchanged. Per the Claude Code environment variables reference (checked 2026-11-14), `CLAUDE_CODE_SESSION_ID` in hooks matches their `session_id` and "is updated on `/clear`", while "an MCP server subprocess retains the ID it was spawned with". So after a compaction the id is the same and that session is forgotten. After `/clear` the hook has a new id that the daemon has never seen, so on `clear` the hook also sends its worktree and the daemon forgets every session that last read from that worktree; other sessions working there are sent a source once more, which costs a little and loses nothing.
+
+## Init and doctor
+
+Decision [0021](decisions/0021-init-and-doctor.md) records why it works this way. Setting up a repo step by step is in [install.md](install.md).
+
+### `beacon init`
+
+Runs inside a git worktree and prints one or more lines per step.
+
+1. **Profile.** If a profile applies to the checkout (`profile::find`), it prints its path and leaves it alone. Otherwise it writes a proposal to `<home>/profiles/<name>.toml` (`<name>` is the repository's folder name, with `-2`, `-3`, ... added when that file exists for another repo) and prints it. The file starts with a comment saying `beacon init` proposed it on that date and that it should be reviewed, has a comment above each section, and carries `[repo] name` and `path` (the common git dir), so it applies to this repo only. The proposal comes from the worktree's tracked files:
+   - `[modules]`: the `manifest` adapter when some folder has at least three sub-folders that each hold `manifest.ts` (or each `manifest.js`); the folder with the most wins. `roots` is that folder plus `/*`, and any other folder whose sub-folder names cover at least half of the module names: a nested folder becomes another root (a web side mirroring an API side), a top-level folder becomes `tests = ["<dir>/{module}/**"]`. `manifest` names the file. Else the `directory` adapter when one of `apps`, `packages`, `services`, `libs`, `modules`, `src/modules` has at least two sub-folders, with each of those folders that has sub-folders as a root (`<dir>/*`). Else `workspaces` when `pnpm-workspace.yaml` exists or the root `package.json` has `workspaces`. Else no section.
+   - `[schema] source`: the tracked `.sql` file with `schema` in its name holding the most `CREATE TABLE` statements (counted by the `schema` parser), if at least five.
+   - `[tests]`: `pattern` gets `**/*.test.*` and `**/*.spec.*` for those that match a tracked file. `command` comes from the root `package.json`'s `dependencies` and `devDependencies`: `vitest` gives `<pm> exec vitest run {files}`, else `jest` gives `<pm> exec jest {files}`; `<pm>` is `pnpm` with `pnpm-lock.yaml`, `yarn` with `yarn.lock`, else the command is `npx vitest run {files}` or `npx jest {files}`.
+   - `[exclude]`: always `never_index = [".env*", "**/.env*", "**/*.pem", "**/secrets/**"]` and `search = ["**/*.min.*"]`.
+2. **Index.** The daemon's `index` method for the worktree; its summary lines are printed.
+3. **Agent integration**, skipped with one line under `--no-install`. A line says the routing rule needs nothing installed: it is the MCP server's `instructions` (decision 0010).
+4. `done. Check with: beacon doctor`.
+
+`beacon init --uninstall` runs only the install step in reverse, and works outside a repo.
+
+### The Claude Code files
+
+Checked against the Claude Code documentation on 2026-11-14 (code.claude.com/docs/en/settings, /hooks, /mcp, /env-vars and /claude-directory):
+
+- User-scope MCP servers are in `~/.claude.json` under `mcpServers`; an entry without `type` is read as stdio. User hooks are in `~/.claude/settings.json` under `hooks`: each event holds a list of matcher groups `{"matcher": ..., "hooks": [handler, ...]}`. A matcher of letters, digits, `_`, `-`, spaces, `,` and `|` is an exact list; anything else is an unanchored regular expression.
+- A command handler is `{"type": "command", "command": ...}`. With `args`, `command` is spawned directly as an executable with each `args` element as one argument, no shell on any platform; without `args` the string goes to `sh -c`, Git Bash on Windows, or PowerShell when Git Bash is missing. `"async": true` runs it in the background.
+- `CLAUDE_CONFIG_DIR` replaces `~/.claude`, and then `.claude.json` is inside it too.
+
+Where Beacon writes: with `--claude-dir <dir>`, `<dir>/.claude.json` and `<dir>/settings.json`; else the same inside `CLAUDE_CONFIG_DIR` when it is set; else `~/.claude.json` and `~/.claude/settings.json`. `<exe>` is `std::env::current_exe()`, written as the OS gives it.
+
+| File | Key | Value |
+| --- | --- | --- |
+| `.claude.json` | `mcpServers.beacon` | `{"type": "stdio", "command": "<exe>", "args": ["serve", "--mcp"]}` |
+| `settings.json` | `hooks.SessionStart[]` | `{"matcher": "startup\|clear\|compact", "hooks": [{"type": "command", "command": "<exe>", "args": ["hook", "session-start"]}]}` |
+| `settings.json` | `hooks.PostToolUse[]` | `{"matcher": "Read\|Grep\|Glob\|Edit\|Write\|Bash\|PowerShell", "hooks": [{"type": "command", "command": "<exe>", "args": ["hook", "post-tool"], "async": true}]}` |
+
+The hooks use the exec form (`command` plus `args`) so that a Windows path with backslashes or spaces needs no quoting for either Git Bash or PowerShell. The `SessionStart` matcher leaves out `resume` and `fork` (decision 0016); the `PostToolUse` matcher lists the tools `beacon hook post-tool` records.
+
+**A Beacon entry** is a handler or MCP entry whose executable's file name is `beacon` (or `beacon.exe`, any case) and whose arguments are exactly `hook session-start`, `hook post-tool` or `serve --mcp`, in exec form or as a shell-form string. A command that only mentions the word is not one.
+
+### How it stays safe
+
+- **Asks first.** It prints every addition or update and the file it goes to, then asks `Install into <dir>? [y/N]`. `--yes` skips the question. When stdin is not a terminal, or ends, it changes nothing and prints the command to run with `--yes`.
+- **Edits in place.** The JSON is parsed with key order kept (`serde_json`'s `preserve_order`) and written back with the file's own indentation and final newline, so other servers, hooks and unknown keys keep their place and form. A missing file is created. A file that is not a JSON object, or whose `mcpServers`, `hooks` or event entry has the wrong type, is reported as `PROBLEM` and not touched; the other file is still handled and `init` exits 1.
+- **Backup.** Before the first write to an existing file it is copied to `<file>.beacon-backup`, unless that backup exists.
+- **Idempotent.** A file already holding exactly Beacon's entries is not written (`already up to date`); when neither changes it prints `nothing to change` and asks nothing. A Beacon entry that differs (another executable, matcher or `async`) is replaced in place and printed as `update ...: <old> -> <new>`.
+- **Uninstall.** `--uninstall` removes the `beacon` MCP entry (only when it is a Beacon entry) and every Beacon handler of the two hooks, with the matcher groups that held only those. It removes `mcpServers`, `hooks` or an event list it emptied only when the backup shows it did not exist before; without a backup it leaves them. It asks the same question, and keeps the profile, the index and the notes.
+
+Claude Code itself rewrites `.claude.json` while it runs; install with no session open.
+
+### `beacon doctor`
+
+Prints `ok  <what>` or `PROBLEM  <what>: <how to fix>` per check (plus `note:` lines that are not problems), and exits 1 if any check failed, else 0. It changes nothing apart from starting the daemon, and takes `--claude-dir` like `init`.
+
+- The Beacon home exists and a file can be created in it (a probe file, removed at once); `state.db` opens read-only, or does not exist yet.
+- The daemon answers, started if needed (an older build is replaced on connect), and its executable stamp is this build's.
+- The TypeScript, TSX and SQL grammars each find a symbol in a tiny sample, through the indexer's `Extractor`.
+- Inside a git worktree, from the daemon's `status` and `profile::find`: whether it was ever indexed and how many contents are not yet indexed; the profile that applies (`no profile` is a problem), that it parses, its adapter and module count (zero modules with an adapter is a problem), and that `[schema] source`, when named, is a file of the worktree. Outside one these are skipped with one line.
+- `mcpServers.beacon` exists and its command is an existing file; a note when it is not this executable.
+- A Beacon `SessionStart` handler exists and its matcher does not let `resume` through; a Beacon `PostToolUse` handler exists with `"async": true`.
 
 ## What comes next (from the spec)
 

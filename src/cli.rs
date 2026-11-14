@@ -10,8 +10,24 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Registers the repo, proposes a profile, installs the agent integration
-    Init,
+    /// Proposes a profile, indexes the repo and installs Beacon's MCP server and hooks into
+    /// Claude Code's user settings
+    Init {
+        /// The Claude Code configuration folder to install into. Default: CLAUDE_CONFIG_DIR, else
+        /// ~/.claude (with the MCP server in ~/.claude.json). With this flag both files are
+        /// inside the folder: <dir>/settings.json and <dir>/.claude.json
+        #[arg(long)]
+        claude_dir: Option<PathBuf>,
+        /// Install without asking
+        #[arg(long)]
+        yes: bool,
+        /// Skip installing the MCP server and hooks
+        #[arg(long, conflicts_with = "uninstall")]
+        no_install: bool,
+        /// Remove Beacon's MCP server and hooks; keeps the profile, the index and the notes
+        #[arg(long)]
+        uninstall: bool,
+    },
     /// Builds or refreshes the index for the current worktree
     Index,
     /// Shows index freshness, blob counts and the daemon's state
@@ -113,8 +129,13 @@ pub enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Checks grammars, hooks and MCP registration
-    Doctor,
+    /// Checks the Beacon home, the daemon, the grammars, the repo's profile and index, and the
+    /// MCP server and hooks in Claude Code's user settings; changes nothing
+    Doctor {
+        /// The Claude Code configuration folder to check, as for `beacon init`
+        #[arg(long)]
+        claude_dir: Option<PathBuf>,
+    },
     /// Runs the stdio MCP process an agent session starts
     Serve {
         #[arg(long, required = true)]

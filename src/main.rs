@@ -6,7 +6,20 @@ use time::{Duration, OffsetDateTime};
 
 fn main() {
     let name = match Cli::parse().command {
-        Command::Init => "init",
+        Command::Init {
+            claude_dir,
+            yes,
+            no_install,
+            uninstall,
+        } => {
+            let opts = beacon::init::Options {
+                claude_dir,
+                yes,
+                no_install,
+                uninstall,
+            };
+            return exit_on_error("init", beacon::init::run(&opts));
+        }
         Command::Index => return exit_on_error("index", call("index", json!({}))),
         Command::Status => {
             let result = call("status", json!({}));
@@ -121,7 +134,14 @@ fn main() {
             }
             return;
         }
-        Command::Doctor => "doctor",
+        Command::Doctor { claude_dir } => match beacon::doctor::run(claude_dir.as_deref()) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                eprintln!("beacon doctor: {e:#}");
+                std::process::exit(1);
+            }
+        },
         Command::Serve { .. } => {
             return exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve));
         }

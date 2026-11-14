@@ -1,0 +1,436 @@
+//! `beacon init`: proposes and writes a profile for the current repo, indexes it, and installs
+//! Beacon's MCP server and hooks into Claude Code's user settings. See
+//! docs/architecture.md#init-and-doctor.
+
+use crate::git::{self, Checkout};
+use crate::profile;
+use crate::settings::{self, Doc, Paths};
+use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+pub struct Options {
+    pub claude_dir: Option<PathBuf>,
+    pub yes: bool,
+    pub no_install: bool,
+    pub uninstall: bool,
+}
+
+pub fn run(opts: &Options) -> Result<()> {
+    let home = crate::home::dir()?;
+    let paths = settings::paths(opts.claude_dir.as_deref())?;
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    if opts.uninstall {
+        return uninstall(&paths, opts.yes);
+    }
+    let cwd = std::env::current_dir()?;
+    let checkout = git::discover(&cwd)?;
+    println!("{}", profile_step(&home, &checkout, &today())?);
+    let mut client = crate::client::Client::connect(&home)?;
+    let text = client.call("index", serde_json::json!({"cwd": checkout.root.as_str()}))?;
+    println!("{}", text.as_str().unwrap_or_default());
+    if opts.no_install {
+        println!("skipped installing the MCP server and hooks (--no-install)");
+    } else {
+        install(&paths, &exe, opts.yes)?;
+    }
+    println!("done. Check with: beacon doctor");
+    Ok(())
+}
+
+/// Today's date, `YYYY-MM-DD` in UTC.
+fn today() -> String {
+    let d = time::OffsetDateTime::now_utc().date();
+    format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
+}
+
+/// Leaves the profile that applies to the checkout alone, or writes a proposed one to
+/// `<home>/profiles/<name>.toml`; returns what it did.
+pub fn profile_step(home: &Path, checkout: &Checkout, date: &str) -> Result<String> {
+    if let Some(l) = profile::find(home, checkout)? {
+        return Ok(format!(
+            "profile: {} applies; left unchanged",
+            l.file.display()
+        ));
+    }
+    let name = profile::repo_name(&checkout.common_dir);
+    let text = propose(checkout, &name, date)?;
+    let dir = home.join("profiles");
+    std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+    let mut file = dir.join(format!("{name}.toml"));
+    let mut n = 2;
+    while file.exists() {
+        file = dir.join(format!("{name}-{n}.toml"));
+        n += 1;
+    }
+    std::fs::write(&file, &text).with_context(|| file.display().to_string())?;
+    Ok(format!(
+        "profile: proposed and wrote {}; review it\n{}",
+        file.display(),
+        text.trim_end()
+    ))
+}
+
+/// The tracked files of the worktree and the folders that hold them.
+struct Tree {
+    root: PathBuf,
+    files: Vec<String>,
+    /// Folder (repo-relative, "" for the root) -> names of its sub-folders.
+    subdirs: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Tree {
+    fn new(checkout: &Checkout) -> Result<Tree> {
+        let mut files: Vec<String> = git::tracked(checkout)?.into_iter().map(|f| f.0).collect();
+        files.sort();
+        let mut subdirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for f in &files {
+            let mut parent = String::new();
+            let parts: Vec<&str> = f.split('/').collect();
+            for part in &parts[..parts.len() - 1] {
+                subdirs
+                    .entry(parent.clone())
+                    .or_default()
+                    .insert(part.to_string());
+                parent = join(&parent, part);
+            }
+        }
+        Ok(Tree {
+            root: PathBuf::from(&checkout.root),
+            files,
+            subdirs,
+        })
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.files
+            .binary_search_by(|f| f.as_str().cmp(path))
+            .is_ok()
+    }
+
+    fn text(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.root.join(path)).ok()
+    }
+
+    fn subs(&self, dir: &str) -> Option<&BTreeSet<String>> {
+        self.subdirs.get(dir)
+    }
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// `dir/*`, or `*` for the root.
+fn star(dir: &str) -> String {
+    join(dir, "*")
+}
+
+fn quote(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+fn list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|s| quote(s)).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// The proposed profile's text for the checkout.
+pub fn propose(checkout: &Checkout, name: &str, date: &str) -> Result<String> {
+    let tree = Tree::new(checkout)?;
+    let mut out = format!(
+        "# Proposed by `beacon init` on {date} from the repo's tracked files. Review it before relying on it.\n\n\
+         # The repository this profile applies to (its common git dir).\n\
+         [repo]\nname = {}\npath = {}\n\n\
+         # never_index: never read or indexed. search: never returned by locate.\n\
+         [exclude]\nsearch = [\"**/*.min.*\"]\nnever_index = [\".env*\", \"**/.env*\", \"**/*.pem\", \"**/secrets/**\"]\n",
+        quote(name),
+        quote(&checkout.common_dir)
+    );
+    if let Some(section) = modules(&tree) {
+        out.push_str("\n# How the repo divides into modules.\n[modules]\n");
+        out.push_str(&section);
+    }
+    if let Some(source) = schema(&tree) {
+        out.push_str(&format!(
+            "\n# The SQL file `beacon schema` answers from.\n[schema]\nsource = {}\n",
+            quote(&source)
+        ));
+    }
+    let (pattern, command) = tests(&tree);
+    if !pattern.is_empty() || command.is_some() {
+        out.push_str("\n# Test files, and the command `impact` suggests for them.\n[tests]\n");
+        if !pattern.is_empty() {
+            out.push_str(&format!("pattern = {}\n", list(&pattern)));
+        }
+        if let Some(c) = command {
+            out.push_str(&format!("command = {}\n", quote(&c)));
+        }
+    }
+    Ok(out)
+}
+
+/// The `[modules]` keys, or `None` when no adapter fits.
+fn modules(tree: &Tree) -> Option<String> {
+    if let Some(s) = manifest_modules(tree) {
+        return Some(s);
+    }
+    const DIRS: [&str; 6] = [
+        "apps",
+        "packages",
+        "services",
+        "libs",
+        "modules",
+        "src/modules",
+    ];
+    if DIRS
+        .iter()
+        .any(|d| tree.subs(d).is_some_and(|s| s.len() >= 2))
+    {
+        let roots: Vec<String> = DIRS
+            .iter()
+            .filter(|d| tree.subs(d).is_some())
+            .map(|d| star(d))
+            .collect();
+        return Some(format!(
+            "adapter = \"directory\"\nroots = {}\n",
+            list(&roots)
+        ));
+    }
+    let workspaces = tree.has("pnpm-workspace.yaml")
+        || tree.has("package.json")
+            && tree
+                .text("package.json")
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .is_some_and(|j| j.get("workspaces").is_some());
+    workspaces.then(|| "adapter = \"workspaces\"\n".to_string())
+}
+
+/// The `manifest` adapter's keys, when some folder has three or more sub-folders holding a
+/// `manifest.ts` (or each a `manifest.js`).
+fn manifest_modules(tree: &Tree) -> Option<String> {
+    // (parent folder, manifest file name) -> module names.
+    let mut found: BTreeMap<(String, &str), BTreeSet<String>> = BTreeMap::new();
+    for f in &tree.files {
+        let (dir, file) = f.rsplit_once('/').unwrap_or(("", f));
+        let file = match file {
+            "manifest.ts" => "manifest.ts",
+            "manifest.js" => "manifest.js",
+            _ => continue,
+        };
+        if dir.is_empty() {
+            continue;
+        }
+        let (parent, module) = dir.rsplit_once('/').unwrap_or(("", dir));
+        found
+            .entry((parent.to_string(), file))
+            .or_default()
+            .insert(module.to_string());
+    }
+    // The folder with the most modules; the first in path order on a tie.
+    let ((parent, file), names) = found.into_iter().filter(|(_, n)| n.len() >= 3).fold(
+        None,
+        |best: Option<((String, &str), BTreeSet<String>)>, c| match &best {
+            Some(b) if b.1.len() >= c.1.len() => best,
+            _ => Some(c),
+        },
+    )?;
+    let mirrors = |dir: &str| {
+        tree.subs(dir)
+            .is_some_and(|s| 2 * s.intersection(&names).count() >= names.len())
+    };
+    let inside = |dir: &str| {
+        dir == parent
+            || names.iter().any(|m| {
+                dir.starts_with(&format!("{}/", join(&parent, m))) || dir == join(&parent, m)
+            })
+    };
+    let mut roots = vec![star(&parent)];
+    let mut tests = Vec::new();
+    for dir in tree.subdirs.keys().filter(|d| !d.is_empty()) {
+        if inside(dir) || !mirrors(dir) {
+            continue;
+        }
+        if dir.contains('/') {
+            roots.push(star(dir));
+        } else {
+            tests.push(format!("{dir}/{{module}}/**"));
+        }
+    }
+    let mut out = format!("adapter = \"manifest\"\nroots = {}\n", list(&roots));
+    if !tests.is_empty() {
+        out.push_str(&format!("tests = {}\n", list(&tests)));
+    }
+    out.push_str(&format!("manifest = {}\n", quote(file)));
+    Some(out)
+}
+
+/// The tracked `.sql` file named like a schema with the most `CREATE TABLE` statements, if it
+/// holds at least five.
+fn schema(tree: &Tree) -> Option<String> {
+    let mut best: Option<(usize, &String)> = None;
+    for f in &tree.files {
+        let file = f.rsplit('/').next().unwrap_or(f).to_lowercase();
+        if !file.ends_with(".sql") || !file.contains("schema") {
+            continue;
+        }
+        let Some(text) = tree.text(f) else { continue };
+        let n = crate::schema::parse(&text).table_count();
+        if n >= 5 && best.is_none_or(|(b, _)| n > b) {
+            best = Some((n, f));
+        }
+    }
+    best.map(|(_, f)| f.clone())
+}
+
+/// `[tests]` `pattern` from the test files that exist, and `command` from the root
+/// `package.json`'s runner and the lock file.
+fn tests(tree: &Tree) -> (Vec<String>, Option<String>) {
+    let name = |f: &String| f.rsplit('/').next().unwrap_or(f).to_string();
+    let mut pattern = Vec::new();
+    for (mark, glob) in [(".test.", "**/*.test.*"), (".spec.", "**/*.spec.*")] {
+        if tree.files.iter().any(|f| name(f).contains(mark)) {
+            pattern.push(glob.to_string());
+        }
+    }
+    let package: Option<serde_json::Value> = tree
+        .text("package.json")
+        .filter(|_| tree.has("package.json"))
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let has_dep = |dep: &str| {
+        package.as_ref().is_some_and(|p| {
+            ["dependencies", "devDependencies"]
+                .iter()
+                .any(|k| p[*k].get(dep).is_some())
+        })
+    };
+    let runner = if has_dep("vitest") {
+        Some("vitest run")
+    } else if has_dep("jest") {
+        Some("jest")
+    } else {
+        None
+    };
+    let command = runner.map(|r| {
+        if tree.has("pnpm-lock.yaml") {
+            format!("pnpm exec {r} {{files}}")
+        } else if tree.has("yarn.lock") {
+            format!("yarn exec {r} {{files}}")
+        } else {
+            format!("npx {r} {{files}}")
+        }
+    });
+    (pattern, command)
+}
+
+/// One settings file with Beacon's changes planned, or the error that leaves it alone.
+struct Planned {
+    path: PathBuf,
+    result: Result<(Doc, Vec<String>)>,
+}
+
+fn plan(path: &Path, edit: impl FnOnce(&mut Doc) -> Result<Vec<String>>) -> Planned {
+    let result = Doc::load(path).and_then(|mut doc| {
+        let lines = edit(&mut doc)?;
+        Ok((doc, lines))
+    });
+    Planned {
+        path: path.to_path_buf(),
+        result,
+    }
+}
+
+/// Installs the MCP server and the hooks into the two files, after showing the changes and
+/// asking unless `yes`.
+fn install(paths: &Paths, exe: &str, yes: bool) -> Result<()> {
+    println!("routing rule: nothing to install; it travels in the MCP server's instructions");
+    let planned = [
+        plan(&paths.mcp, |d| settings::install_mcp(d, exe)),
+        plan(&paths.settings, |d| settings::install_hooks(d, exe)),
+    ];
+    apply(paths, planned, yes, "Install into", "beacon init --yes")
+}
+
+fn uninstall(paths: &Paths, yes: bool) -> Result<()> {
+    let planned = [
+        plan(&paths.mcp, settings::uninstall_mcp),
+        plan(&paths.settings, settings::uninstall_hooks),
+    ];
+    apply(
+        paths,
+        planned,
+        yes,
+        "Remove Beacon's entries from",
+        "beacon init --uninstall --yes",
+    )?;
+    println!("the profile, the index and the notes are kept");
+    Ok(())
+}
+
+/// Prints the planned changes, asks `<question> <dir>? [y/N]` unless `yes`, and writes the
+/// files that change. A file that could not be read or parsed is reported and left alone.
+fn apply(
+    paths: &Paths,
+    planned: [Planned; 2],
+    yes: bool,
+    question: &str,
+    again: &str,
+) -> Result<()> {
+    let mut errors = 0;
+    let mut changes = 0;
+    for p in &planned {
+        match &p.result {
+            Err(e) => {
+                errors += 1;
+                println!("PROBLEM  {}: {e:#}", p.path.display());
+            }
+            Ok((_, lines)) if lines.is_empty() => {
+                println!("{}: already up to date", p.path.display());
+            }
+            Ok((_, lines)) => {
+                changes += 1;
+                println!("{}:", p.path.display());
+                for l in lines {
+                    println!("  {l}");
+                }
+            }
+        }
+    }
+    if changes == 0 {
+        println!("nothing to change in {}", paths.dir.display());
+        return finish(errors);
+    }
+    if !yes {
+        print!("{question} {}? [y/N] ", paths.dir.display());
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        let stdin = std::io::stdin();
+        let asked = stdin.is_terminal() && stdin.lock().read_line(&mut answer)? > 0;
+        if !asked || !matches!(answer.trim(), "y" | "Y" | "yes") {
+            println!("\nnothing changed. To do it without the question, run: {again}");
+            return finish(errors);
+        }
+    }
+    for p in planned {
+        if let Ok((doc, lines)) = p.result
+            && !lines.is_empty()
+        {
+            doc.save()
+                .with_context(|| format!("writing {}", p.path.display()))?;
+            println!("wrote {}", p.path.display());
+        }
+    }
+    finish(errors)
+}
+
+fn finish(errors: usize) -> Result<()> {
+    if errors > 0 {
+        bail!("{errors} settings file(s) could not be changed; see PROBLEM above");
+    }
+    Ok(())
+}
