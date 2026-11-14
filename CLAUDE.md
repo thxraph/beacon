@@ -185,6 +185,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs.
 - `tests/run.rs`: `beacon run` tests.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
+- `tests/common/mod.rs`: helpers the test files share: `exe`, `git`, `write`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
 - `tests/cli.rs`: tests that run the built binary.
 - `src/lib.rs`: the library crate's module list; `src/main.rs` and the tests use Beacon through it.
 - `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
