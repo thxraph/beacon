@@ -613,6 +613,63 @@ fn a_single_word_query_ignores_bodies() {
     );
 }
 
+#[test]
+fn a_question_ranks_like_its_content_words() {
+    let files = body_fixture();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let (dir, repo) = setup("question", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    assert_eq!(
+        find(&store, &c, "What does the invitation expiry do"),
+        find(&store, &c, "invitation expiry")
+    );
+}
+
+#[test]
+fn stop_words_alone_still_answer_and_a_single_one_is_a_name() {
+    let (dir, repo) = setup(
+        "stop-only",
+        &[
+            (
+                "src/route.ts",
+                "export function whereTo() {
+  return 1;
+}
+",
+            ),
+            (
+                "src/wrap.ts",
+                "export function with() {
+  return 2;
+}
+export function withRetry() {
+  return with();
+}
+",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    // Only stop words: all are kept.
+    assert!(
+        first_line(&find(&store, &c, "where to"))
+            .starts_with("src/route.ts:1-3  function whereTo()"),
+        "{}",
+        find(&store, &c, "where to")
+    );
+    // One term is never dropped, and stage 1 compares the whole query.
+    assert!(
+        first_line(&find(&store, &c, "with")).starts_with("src/wrap.ts:1-3  function with()"),
+        "{}",
+        find(&store, &c, "with")
+    );
+}
+
 /// Files named `budgetStop`, with no symbol of that name, and others (each with its own content,
 /// so they do not share a blob) mentioning it on several lines in a function.
 const STEMS: &[(&str, &str)] = &[

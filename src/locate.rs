@@ -76,7 +76,7 @@ pub(crate) fn file_text(reader: &Reader, f: &File) -> Result<Option<String>> {
 
 /// What the profile and the modules make of one query.
 pub(crate) struct Scope {
-    /// The query's terms: whitespace-separated, at least 2 characters, lower case.
+    /// The query's terms (`terms_of`).
     pub terms: Vec<String>,
     pub budget: usize,
     /// The indexed files of the asked kind that the query may return.
@@ -102,12 +102,7 @@ pub(crate) fn scope(
     q: &Query,
     kind: &str,
 ) -> Result<Scope> {
-    let terms: Vec<String> = q
-        .text
-        .split_whitespace()
-        .filter(|t| t.chars().count() >= 2)
-        .map(str::to_lowercase)
-        .collect();
+    let terms = terms_of(&q.text);
     if let Some(name) = &q.module {
         if repo.modules.is_empty() {
             return Err(repo.no_modules());
@@ -161,6 +156,30 @@ pub(crate) fn scope(
         picked,
         head,
     })
+}
+
+/// English question and function words left out of a query's terms when another term remains.
+/// `get`, `gets`, `is` and `in` are not here: they start identifiers (`getUser`, `isArchived`,
+/// `inProgress`) that queries such as `get user` must still find.
+const STOP_WORDS: &[&str] = &[
+    "where", "what", "which", "who", "how", "why", "when", "are", "was", "does", "do", "the", "an",
+    "of", "on", "to", "for", "and", "or", "with", "that", "this", "it", "be",
+];
+
+/// A query's terms: whitespace-separated, at least 2 characters, lower case, without the stop
+/// words unless only stop words are left.
+fn terms_of(text: &str) -> Vec<String> {
+    let all: Vec<String> = text
+        .split_whitespace()
+        .filter(|t| t.chars().count() >= 2)
+        .map(str::to_lowercase)
+        .collect();
+    let kept: Vec<String> = all
+        .iter()
+        .filter(|t| !STOP_WORDS.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    if kept.is_empty() { all } else { kept }
 }
 
 /// Whether the query picks the module: its name, lower case without `_`, `-` and spaces,

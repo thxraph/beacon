@@ -338,6 +338,8 @@ One hour.
         ],
         "{out}"
     );
+    // A question ranks like its content words.
+    assert_eq!(docs(&store, &c, "what does the invitation expiry do"), out);
 }
 
 #[test]

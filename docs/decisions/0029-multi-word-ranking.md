@@ -1,4 +1,4 @@
-# 0029: A short symbol's own lines count toward coverage, and docs sections whose headings cover more terms rank first
+# 0029: Question words are dropped from multi-word queries, a short symbol's own lines count toward coverage, and docs sections whose headings cover more terms rank first
 
 - **Date:** 2026-11-14
 - **Status:** accepted; changes the ranking rule of [0008](0008-locate-ranking-and-pointers.md) for two or more terms, and the order of `locate --kind docs`
@@ -14,18 +14,21 @@ An earlier attempt counted body words for every symbol. Long page components and
 
 ## Decision
 
+- **Question and function words are dropped.** Where the query is split into terms (`locate::scope`, so code, tests and docs alike), these words are left out when another term remains: where, what, which, who, how, why, when, are, was, does, do, the, an, of, on, to, for, and, or, with, that, this, it, be. A query of only such words keeps them all; a one-term query is never changed; stage 1 still compares the whole query as typed. There is no profile setting.
+- **`get`, `gets`, `is` and `in` are not on the list.** They start identifiers. On the real repo, dropping them made `get user` lose `getUserId`, `get settings` lose the `get…Settings` functions, `is archived` lose `isArchivedPrincipal` and `in progress` lose `inProgress`. `do`, `for`, `to`, `on` and `with` were checked the same way: `do not disturb`, `user for company` and `to json` got better (the dropped word had matched names like `DocCell`, `holdOrderFor`, `toolSetDigest`), and `on click` and `with retry` stayed the same.
 - **Code: a short symbol's own lines count.** With two or more terms, a symbol in one of the 30 files the text stage reads also covers the terms on its own lines: the lines whose smallest enclosing symbol it is, the same lines the text stage already points at it. This holds only when the symbol is at most 40 lines, is not a `const` holding a value, and already covers a term by its own text or path. A class therefore does not take its methods' words, and a table of rows does not take words from rows about other things.
 - **Code: the text stage keeps the hits that cover most.** Each read file still gives at most 3 text hits. With two or more terms they are now chosen by coverage first (the same count as above, path included), then score; before, by score alone.
 - **Docs: headings break coverage ties.** Sections still sort by the number of distinct terms in their trail, path and matching lines. Among equals, the section whose trail covers more terms now comes first, then score as before.
-- **No change** for a query of one term (no coverage is counted), for stage 1, for `fulltext::best`, or for which files are read.
+- **No change** for a query of one term (no coverage is counted), for stage 1, for `fulltext::best`, or for which files are read beyond what the terms select.
 
 ## Evidence
 
 19 real queries, each as `locate`, and four also as `locate --kind docs`: 23 answers, judged on their first ten pointers by reading them.
 
 - **Better: 5.** Two-word code queries lost module-registration constants and an unrelated method named like one word, and gained the row type and the functions that actually decide the thing asked about (for example the two functions that decide and fire a budget stop). The 1,645-line docs section left the answer.
-- **Worse: 2.** For `manifest requires`, test-harness interfaces with a `requires` field pushed the kernel's own requires check out of the first ten. For a natural-language query, a function whose SQL says `WHERE` and names the `agents` table came first: stop words (`where`, `is`, `the`) count as terms.
+- **Worse: 2.** For `manifest requires`, test-harness interfaces with a `requires` field pushed the kernel's own requires check out of the first ten. For a natural-language query, a function whose SQL says `WHERE` and names the `agents` table came first, because question words counted as terms; dropping them (below) fixed that row.
 - **Same: 16.** Six byte-identical (including the single identifier), five with the same first ten, five with changes that neither helped nor hurt.
+- **Stop words, after the rules above:** of the same 23 answers, 3 changed and all 3 got better: the two answers for `how are invitations expired` now point at the invitation expiry code and docs instead of unrelated sections matched by `how` and `are`, and `where is the agent budget enforced` now leads with budgets being enforced rather than agent provisioning. Of 8 new question-phrased answers, 4 got better (the expiry section of the invitation spec, the rate limiter, the budget stop functions, the upload size limits) and 4 stayed the same. The cost is a filter on a handful of words.
 - **Time:** the text phase costs about 1.3 ms more per call (8.3 to 8.7 ms before, 9.7 to 9.9 ms after, mean over 38 calls); whole calls were 62 to 64 ms before and after, within the noise.
 
 ## Tried and dropped
@@ -41,5 +44,6 @@ An earlier attempt counted body words for every symbol. Long page components and
 ## Consequences
 
 - A short function, method, interface or SQL table that is about the query can now rank with symbols named after it, without new reads.
-- Natural-language queries remain weak: words like `how`, `are`, `where` and `the` are terms, match nearly every body, and also decide which files the text stage reads. Dropping such words is the next thing to try.
+- A query naming an identifier that starts with a listed word loses that word: `where clause` no longer finds `…WhereClause`, `when ready` no longer finds `whenReady`, `for each` finds `each` helpers rather than `FOREACH`. `where` and `when` stay on the list anyway, because questions starting with them are the input the routing rule asks for. Typing the identifier as one word (`whereClause`) avoids it.
+- `is` stays a term, so `where is X` still carries a 2-letter term that matches many names.
 - Ties between a name hit and a text hit at equal coverage still go by score, so a symbol named after one term beats a text hit with the same coverage.
