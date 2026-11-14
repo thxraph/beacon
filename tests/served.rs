@@ -537,3 +537,15 @@ fn a_compact_after_a_clear_forgets_the_worktrees_sessions() {
     session_start_as(&repo, &home, "compact", "sess-2");
     assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
 }
+
+/// B9: `again` of the wrong type is an error, as any other wrongly typed argument.
+#[test]
+fn again_must_be_a_boolean() {
+    let (repo, home) = setup("again-type");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let params = json!({"target": "src/a.ts", "symbol": "alpha", "again": "yes",
+        "session": "s1", "cwd": repo.to_string_lossy()});
+    let err = c.call("read", params).unwrap_err();
+    assert!(err.to_string().contains("again"), "{err}");
+}

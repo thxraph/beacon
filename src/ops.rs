@@ -291,7 +291,11 @@ impl Ops {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
                 let session = params["session"].as_str().unwrap_or(crate::served::CLI);
-                let again = params["again"].as_bool().unwrap_or(false);
+                let again = match &params["again"] {
+                    Value::Null => false,
+                    Value::Bool(b) => *b,
+                    v => bail!("again must be true or false, not {v}"),
+                };
                 let req = serde_json::from_value(params.clone())?;
                 *full_bytes = Some(0);
                 let (text, bytes) =
