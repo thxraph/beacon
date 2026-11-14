@@ -142,6 +142,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
 - `src/locate.rs`: ranked pointers for a query from one worktree's view, cut to the budget.
 - `src/read.rs`: the source lines a pointer or symbol names, following stale pointers to the moved symbol.
+- `src/served.rs`: session dedup: the line ranges `read` sent each session, in the daemon's memory, and `forget`.
 - `src/ops.rs`: the daemon's handler: `index`, `status`, `locate`, `read`, `modules`, with the refresh window and each worktree's profile and modules kept in memory.
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters.
@@ -152,6 +153,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
 - `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger and notes; `beacon ledger`'s report.
 - `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
+- `tests/served.rs`: session dedup through the daemon, the session-start hook and the MCP process.
 - `src/note.rs`: notes (decisions, dead ends, handoffs) in `state.db` per repo and branch; the resume block.
 - `tests/note.rs`: notes in-process against temp repos, and through the CLI.
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests.

@@ -29,6 +29,8 @@ pub struct Ops {
     /// `<home>/state.db`, opened on the first call to record, for the same reason.
     state: Mutex<Option<State>>,
     window: Duration,
+    /// What each session was served by `read`.
+    served: crate::served::Served,
 }
 
 struct Inner {
@@ -69,10 +71,21 @@ impl Ops {
             inner: Mutex::new(None),
             state: Mutex::new(None),
             window: Duration::from_millis(ms),
+            served: Default::default(),
         })
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
+        if method == "forget" {
+            let Some(session) = params["session"].as_str() else {
+                bail!("the request has no session");
+            };
+            let mut text = self.served.forget(session);
+            if let Some(root) = params["worktree"].as_str() {
+                text = format!("{text}; {}", self.served.forget_worktree(root));
+            }
+            return Ok(Value::String(text));
+        }
         if !matches!(method, "locate" | "read" | "note" | "schema") {
             return self.answer(method, params, &mut None);
         }
@@ -182,8 +195,11 @@ pruned {} worktrees, {} blobs",
             "read" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
-                let t = serde_json::from_value(params)?;
-                crate::read::read(&inner.store, &checkout, &repo, &t)?
+                let session = params["session"].as_str().unwrap_or(crate::served::CLI);
+                let again = params["again"].as_bool().unwrap_or(false);
+                let t = serde_json::from_value(params.clone())?;
+                self.served
+                    .read(session, again, &inner.store, &checkout, &repo, &t)?
             }
             "modules" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;

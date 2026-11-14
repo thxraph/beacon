@@ -1,0 +1,24 @@
+# 0020: A session is not sent the same unchanged source twice by `read`; the daemon remembers it in memory, and forgets on clear and compact
+
+- **Date:** 2026-11-14
+- **Status:** accepted
+
+## Context
+
+An agent often reads the same symbol again within a session, and every repeat puts the same text into its context. The daemon sees every `read` with the session id of the MCP process that sent it, and knows the blob hash of the file it served, so it can tell when a session asks for lines it already got from the same content. When Claude Code clears or compacts a session the model loses that text; the `SessionStart` hook then runs with `source` `clear` or `compact` (decision 0016).
+
+Checked against the Claude Code environment variables reference on 2026-11-14: `CLAUDE_CODE_SESSION_ID` is set for hooks, the shell tools and stdio MCP servers; for hooks and the shell tools it "matches the `session_id` field in the hook JSON input and is updated on `/clear`", while "an MCP server subprocess retains the ID it was spawned with". Nothing says compaction changes it.
+
+## Decision
+
+- **Only `read` is deduplicated.** It is the tool that returns source; `locate` answers are short pointers that change with the index, and the other tools return state the agent asks for on purpose.
+- **Kept in the daemon's memory, not in a table.** Per session, per blob hash, the merged line ranges sent. The data is only useful while the session's context lives, a daemon restart costs one extra send per range, and nothing new is written to disk. Sessions idle for 24 hours are dropped when another is recorded, which bounds the memory without a timer.
+- **Only printed lines count.** A range cut by the budget records only the lines actually sent, so a repeat of a cut read is served again. The check runs after the pointer or symbol is resolved against the current file, so another hash (an edit, a moved symbol) is always served. Partial overlaps are served in full rather than stitched.
+- **`again: true` always sends the source,** and the marker line says so, so an agent that lost the text can always get it back. The command line (`cli`) is never deduplicated.
+- **`forget` on clear and compact.** The daemon method `forget` drops a session; `beacon hook session-start` calls it for `source` `clear` or `compact`, only when a daemon is running, ignoring every failure.
+
+## Consequences
+
+- A repeated read costs one line instead of the source; the ledger row shows the smaller served size, with no new column.
+- After `/clear` the hook gets a new session id while the MCP process keeps sending the old one, so the two cannot be matched. On `clear` the daemon therefore forgets every session that last read from the hook's worktree. Other sessions in that worktree are sent a source once more.
+- A restarted daemon serves everything again once.

@@ -35,6 +35,10 @@ pub enum Command {
         symbol: Option<String>,
         #[arg(long)]
         budget: Option<u32>,
+        /// Send the source even if this session already got it; the command line is never
+        /// deduplicated, so this has no effect here
+        #[arg(long)]
+        again: bool,
     },
     /// Returns a table's current definition
     Schema {
