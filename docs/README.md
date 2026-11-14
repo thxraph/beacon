@@ -8,6 +8,7 @@
 | [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions |
 | [benchmark.md](benchmark.md) | The baseline report and the benchmark: suite layout, the monorepo suite, how a task is written and validated, what a run costs |
 | [profile.md](profile.md) | The per-repo profile file: its keys, where it is looked up, and the three module adapters |
+| [install.md](install.md) | Setting Beacon up for a repo: build, `beacon init`, what it asks, `beacon doctor`, how to remove it |
 | [decisions/](decisions/) | Decision records, one file per decision (below) |
 
 The behaviour Beacon is meant to have is specified outside this repo, in the doc "Beacon spec v1". The docs here cover what has been built and decided since.
@@ -37,6 +38,8 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0018](decisions/0018-packs-and-cards.md) | Surface files named in the profile, re-exports followed one level, cards referenced by name from a pack, contract cards as hand-written files, no cache |
 | [0019](decisions/0019-impact-from-import-edges.md) | `impact` comes from import edges and name matching, with tests chosen by name, direct import and one further level |
 | [0020](decisions/0020-session-dedup.md) | A session is not sent the same unchanged source twice by `read`; kept in memory, with `again` and forgetting on clear and compact |
+| [0021](decisions/0021-init-and-doctor.md) | `init` proposes a profile but never overwrites one, edits Claude Code's settings in place with a backup and a question, and writes nothing into instruction files |
+| [0022](decisions/0022-task-packs.md) | Task-pack items are a path and a symbol name resolved per worktree; proposals come from files three sessions touched together; the compact card form |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
