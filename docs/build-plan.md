@@ -1,13 +1,13 @@
 # Build plan
 
-The spec's six milestones split into waves. Each wave is one brief, one builder branch and one check. The spec stays the reference for behaviour; this page says what gets built in what order, how it is checked and where it stands. M0 and M1 are detailed; M2 to M5 are coarse and re-planned after each gate.
+The spec's six milestones split into waves. Each wave is one brief, one builder branch and one check. The spec stays the reference for behaviour; this page says what gets built in what order, how it is checked and where it stands. Every milestone is split into waves below.
 
 Status as of 2026-11-14. Update the Status column in the same change that finishes a wave.
 
 ## How it runs
 
 - Waves run in order; two builders run in parallel only where noted.
-- Each milestone ends at the spec's "done when" line. At M1 and M2 work stops at the spec's gate for a report.
+- Work runs straight through to the end of M5. The spec's on/off comparisons and its M1 and M2 gates are not run ([decision 0009](decisions/0009-no-comparisons-build-to-the-end.md)); each wave is judged by its own checks and by trying it on monorepo by hand, reading only.
 - How a wave is briefed, built and checked is in [development.md](development.md).
 
 ## M0: measurement
@@ -28,22 +28,49 @@ Done when (spec): the baseline shows where tokens go, and the task set runs with
 | 1.1 Store + git | `src/store/` (SQLite, tables `repo`, `worktree`, `blob`, `view`), `src/git.rs` (gix: repo and worktree identity, index entries, overlay of modified and untracked files), `beacon index` and `beacon status` | Temp-repo tests: identical blobs stored once across worktrees; an edited file appears in the overlay; a CRLF checkout of an LF blob does not; nothing is written into the repo. On monorepo: 10,456 files, first sync 1.4 s, git's index file unchanged | Done |
 | 1.2 Indexer | `src/index/`: tree-sitter TypeScript/TSX/SQL symbols, import edges, trigram rows, parallel, unseen blobs only | Fixture files give the expected symbols; cold index of monorepo under 5 minutes. On monorepo: 23.8 s, 61,959 symbols, a 168 MB index file | Done |
 | 1.3 Daemon + client | `src/ipc.rs`, `src/daemon/`, `src/client.rs`: local socket, start on demand, one instance, `ping` and `shutdown`, restart when the binary changed. Routing `index`, `status`, `locate` and `read` through the daemon moved to wave 1.4 | Twelve lifecycle tests on both systems; idle memory about 7.5 MB (target under 500 MB); connect to a running daemon about 16 ms including process start | Done |
-| 1.4 Locate + read | `src/pointer.rs`, `src/locate.rs`, `src/budget.rs`: exact identifier match first, ranking, budget cut with a "N left out" line. Also the daemon's real handler: `index`, `status`, `locate` and `read` go through it, with the repo and worktree registry and a refresh before answering | Golden tests for the pointer line and the budget cut; 10 monorepo queries reviewed by hand; median `locate` under 100 ms; two CLIs in two worktrees get pointers for their own files | Not started |
+| 1.4 Locate + read | `src/pointer.rs`, `src/locate.rs`, `src/budget.rs`: exact identifier match first, ranking, budget cut with a "N left out" line. Also the daemon's real handler: `index`, `status`, `locate` and `read` go through it, with the repo and worktree registry and a refresh before answering | Golden tests for the pointer line and the budget cut; 10 monorepo queries reviewed by hand; median `locate` under 100 ms; two CLIs in two worktrees get pointers for their own files. On monorepo: about 45 ms per `locate` after process start; a 3,000-file test repo gives a 26 ms median in a release build | Done |
 | 1.5 MCP + ledger | `src/mcp.rs` (`beacon serve --mcp`, rmcp over stdio, `locate` and `read`), ledger writes, `beacon ledger` | MCP start under 50 ms; a headless session and a subagent both call the tools; tool definitions plus routing rule against the 700-token target | Not started |
-| 1.6 Comparison | Full on/off bench run, only when asked | Spec gate: median input tokens down 20% or more and success rate not lower; otherwise fix ranking and budgets before M2 | Not started |
+| 1.4b Ranking | Multi-word queries rank by how many of the words a result covers; a file whose name equals the query ranks near the top | The ten monorepo queries from wave 1.4 reviewed again by hand | Not started |
+| 1.6 Cleanup | Removes contents no worktree uses any more, and worktrees whose folder is gone | Temp-repo tests; the index file stops growing after a worktree is deleted | Not started |
 
-Order: 1.1, then 1.2 and 1.3 in parallel, then 1.4, 1.5, 1.6.
+Order: 1.1, then 1.2 and 1.3 in parallel, then 1.4, then 1.4b and 1.5 in parallel, then 1.6. The on/off comparison that was wave 1.6 is dropped.
 
-## M2 to M5
+## M2: profile, modules, packs, cards, schema, docs
 
-| Step | Waves | Settle first |
-| --- | --- | --- |
-| M2 | Profile TOML loader; manifest adapter (tree-sitter over monorepo's `manifest.ts`); `pack`; interface cards from `index.ts` exports and manifest slots; `schema` from the schema dump; the docs layer (moved here from M3); second comparison and the 30% gate | Contract cards: which external systems monorepo calls |
-| M3 | Test map producing `./tools/test` check ids; `impact` | Check-id scheme for suite tests under `tests/<home>/`; web tests have one id per shard, not per file |
-| M4 | `note`; handoff through a SessionStart hook; session dedup; file-touch logging hook; task-pack proposals; first install into `~/.claude` | How the MCP process learns the Claude session id; confirmation before anything is installed |
-| M5 | mobileapp profile; `beacon init`; `beacon doctor`; `beacon run` (moved to last) | Languages of the other repos |
+| Wave | Builds | Checked by | Status |
+| --- | --- | --- | --- |
+| 2.1 Profile + modules | `~/.beacon/profiles/<repo>.toml` loader; the three module adapters (manifest, directory pattern, package workspaces); `locate --module` and the two-stage `locate`; the profile's exclusions | Fixture repos for each adapter; on monorepo, every manifest module is found with its kind and needs | Not started |
+| 2.2 Docs layer | Markdown split at headings, `locate --kind docs`, `read` of a section (moved here from M3) | Fixture docs give the expected sections; monorepo doc queries reviewed by hand | Not started |
+| 2.3 Schema | Tables, columns, constraints and indexes from the profile's schema dump; `beacon schema` and the `schema` tool | Fixture dump; monorepo tables looked up by hand | Not started |
+| 2.4 Packs + cards | `beacon pack` and the `pack` tool: module packs (1,500 tokens), interface cards from a component's exports (400), hand-written contract cards (400), cached by the contents they were built from | Packs for every monorepo manifest module stay within the cap; cards for `ai_access`, `archiver`, `invitations`, `skills`, `sharing` | Not started |
 
-Dropped: the search-exclusion hook. Not scheduled: the Dashboard link (the spec gives it no milestone and the Dashboard repo is empty). The reasons are in [decision 0004](decisions/0004-baseline-changes-the-plan.md).
+Order: 2.2 can run beside 1.5; 2.1 next; then 2.3 and 2.4 in parallel.
+
+## M3: test map and impact
+
+| Wave | Builds | Checked by | Status |
+| --- | --- | --- | --- |
+| 3.1 Test map + impact | Import specifiers resolved to files; test file to module and to the source files it imports; `beacon impact` and the `impact` tool, with the command that runs only those tests | Fixture repo; on monorepo, `impact` of a file names its colocated test and its importers | Not started |
+
+## M4: notes, handoff, dedup, hooks
+
+| Wave | Builds | Checked by | Status |
+| --- | --- | --- | --- |
+| 4.1 Notes | `beacon note` and the `note` tool: decisions (served in the module's pack), dead ends (expire after 14 days), handoffs per branch with a resume block | Tests; notes survive an index rebuild | Not started |
+| 4.2 Session dedup | The daemon remembers what each session was served; a repeat `read` of unchanged content returns a one-line marker | Tests with two sessions | Not started |
+| 4.3 Hooks + task packs | `beacon hook session-start` (hands the branch's handoff to a new session) and `beacon hook post-tool` (logs path and size, never content); task-pack proposals from that log; task packs served by `pack` | Tests feed the hook commands the JSON Claude Code sends | Not started |
+
+## M5: init, doctor, run, second repo
+
+| Wave | Builds | Checked by | Status |
+| --- | --- | --- | --- |
+| 5.1 Init + doctor | `beacon init`: registers the repo, proposes a profile, installs the MCP entry, hooks and routing rule at user level. `beacon doctor` checks grammars, hooks and registration | Tests against a throwaway Claude settings folder. The real `~/.claude` is only written when the user runs `beacon init` | Not started |
+| 5.2 Run | `beacon run -- <command>`: keeps the full log on disk and returns failures, counts and the log path within the budget | Tests with fake test-runner output on both systems | Not started |
+| 5.3 Second repo | A profile for mobileapp, and whatever grammar its main language needs | `beacon init` in a copy of the repo gives a working profile | Not started |
+
+Order: 5.2 depends on nothing and runs early, beside 1.5.
+
+Dropped: the search-exclusion hook ([decision 0004](decisions/0004-baseline-changes-the-plan.md)) and the on/off comparisons ([decision 0009](decisions/0009-no-comparisons-build-to-the-end.md)). Not scheduled: the Dashboard link (the spec gives it no milestone and the Dashboard repo is empty) and the git-signals layer (last change per file, files that change together); the spec lists that layer but puts it in no milestone.
 
 ## What was learned about monorepo
 

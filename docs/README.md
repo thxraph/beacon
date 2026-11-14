@@ -23,6 +23,8 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0004](decisions/0004-baseline-changes-the-plan.md) | What the first baseline showed and the four plan changes that follow from it |
 | [0006](decisions/0006-daemon-transport.md) | The daemon's transport: blocking threads instead of an async runtime, a namespaced local socket, newline-delimited JSON, restart when the executable changed |
 | [0007](decisions/0007-what-the-indexer-stores.md) | What the indexer stores: code and test files only, search text kept out of the database, how symbols and signatures are cut, and what it costs in time and size |
+| [0008](decisions/0008-locate-ranking-and-pointers.md) | The one-line pointer, the four ranking stages of `locate`, stale pointers in `read`, and the daemon's 2-second refresh window |
+| [0009](decisions/0009-no-comparisons-build-to-the-end.md) | No on/off comparisons and no gate stops; build every wave through M5 |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->

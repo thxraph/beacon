@@ -97,4 +97,4 @@ One run of each of the ten web tasks with the tool off (2026-11-14): all ten pas
 
 Each run made 2 to 13 file reads and 2 to 15 searches, and took 1 to 10 minutes of agent time. These tasks are small next to real builder runs on monorepo (median 81 turns), so there is limited room for a saving to show on them.
 
-A full comparison is tasks × runs × 2 arms: 60 runs for three runs per arm, about $45 at this rate. Start one only when asked.
+A full comparison is tasks × runs × 2 arms: 60 runs for three runs per arm, about $45 at this rate. None is planned: the user decided on 2026-11-14 to build without on/off comparisons ([decision 0009](decisions/0009-no-comparisons-build-to-the-end.md)). The suite stays in place for whenever one is wanted.
