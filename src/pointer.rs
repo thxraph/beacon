@@ -34,7 +34,7 @@ pub fn symbol_body(signature: &str, name: &str, parent: Option<&str>, doc: Optio
         .or_else(|| signature.strip_prefix("export "))
         .unwrap_or(signature);
     let mut body = match parent {
-        Some(p) => match sig.find(name) {
+        Some(p) => match word_at(sig, name) {
             Some(i) => format!("{}{p}.{}", &sig[..i], &sig[i..]),
             None => format!("{p}.{sig}"),
         },
@@ -45,6 +45,14 @@ pub fn symbol_body(signature: &str, name: &str, parent: Option<&str>, doc: Optio
         body.push_str(d);
     }
     body
+}
+
+/// The byte offset of the first `name` in `sig` that no identifier character touches.
+fn word_at(sig: &str, name: &str) -> Option<usize> {
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    sig.match_indices(name).map(|(i, _)| i).find(|&i| {
+        !ident(sig[..i].chars().next_back()) && !ident(sig[i + name.len()..].chars().next())
+    })
 }
 
 /// Parses a whole pointer line or just `path:start-end`, with or without `[hash]`.
@@ -132,6 +140,18 @@ mod tests {
         assert_eq!(
             symbol_body("export default class App", "App", None, None),
             "class App"
+        );
+    }
+
+    #[test]
+    fn a_method_name_inside_a_modifier_is_not_matched() {
+        assert_eq!(
+            symbol_body("async sync(): Promise<void>", "sync", Some("Cart"), None),
+            "async Cart.sync(): Promise<void>"
+        );
+        assert_eq!(
+            symbol_body("get getter()", "getter", Some("A"), None),
+            "get A.getter()"
         );
     }
 }
