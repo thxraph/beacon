@@ -20,6 +20,24 @@ pub struct Target {
 }
 
 pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<String> {
+    Ok(resolve(store, checkout, repo, t)?.render().0)
+}
+
+/// What a `read` names in the current file, with the file's text, before the budget cut.
+pub struct Resolved {
+    pub file: File,
+    pub start: usize,
+    /// At most the file's last line.
+    pub end: usize,
+    note: &'static str,
+    /// A last line counting other symbols or sections of the same name.
+    more: Option<String>,
+    budget: usize,
+    text: String,
+}
+
+/// Resolves the pointer or symbol against the caller's current file and loads its text.
+pub fn resolve(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<Resolved> {
     let budget = t.budget.unwrap_or(repo.budget());
     let files = store::files(store, worktree(store, checkout)?)?;
     let find = |path: &str| -> Result<&File> {
@@ -40,15 +58,13 @@ pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Resu
             let Some(s) = found.first() else {
                 bail!("no section named {name} in {path}");
             };
-            let mut out = render(checkout, f, s.start, s.end, "", budget)?;
-            if found.len() > 1 {
-                out.push_str(&format!(
-                    "
-… {} more sections named {name} in this file",
+            let more = (found.len() > 1).then(|| {
+                format!(
+                    "… {} more sections named {name} in this file",
                     found.len() - 1
-                ));
-            }
-            return Ok(out);
+                )
+            });
+            return load(checkout, f, s.start, s.end, "", more, budget);
         }
         let (parent, base) = match name.rsplit_once('.') {
             Some((p, n)) => (Some(p), n),
@@ -61,14 +77,13 @@ pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Resu
         let Some(s) = found.first() else {
             bail!("no symbol named {name} in {path}");
         };
-        let mut out = render(checkout, f, s.start, s.end, "", budget)?;
-        if found.len() > 1 {
-            out.push_str(&format!(
-                "\n… {} more symbols named {name} in this file",
+        let more = (found.len() > 1).then(|| {
+            format!(
+                "… {} more symbols named {name} in this file",
                 found.len() - 1
-            ));
-        }
-        return Ok(out);
+            )
+        });
+        return load(checkout, f, s.start, s.end, "", more, budget);
     }
 
     let p = pointer::parse(&t.target)?;
@@ -80,9 +95,9 @@ pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Resu
             } else {
                 moved(store, f, &p, h)?
             };
-            render(checkout, f, start, end, "  (moved)", budget)
+            load(checkout, f, start, end, "  (moved)", None, budget)
         }
-        _ => render(checkout, f, p.start, p.end, "", budget),
+        _ => load(checkout, f, p.start, p.end, "", None, budget),
     }
 }
 
@@ -127,41 +142,66 @@ fn moved(store: &Store, f: &File, p: &Pointer, old_hash: &str) -> Result<(usize,
         })
 }
 
-/// The header line and the source lines `start..=end`, cut at the budget.
-fn render(
+/// Reads the file's text and checks the range against it.
+fn load(
     checkout: &Checkout,
     f: &File,
     start: usize,
     end: usize,
-    note: &str,
+    note: &'static str,
+    more: Option<String>,
     budget: usize,
-) -> Result<String> {
+) -> Result<Resolved> {
     let reader = SharedReader::open(checkout)?.reader();
     let text = file_text(&reader, f)?
         .ok_or_else(|| anyhow!("{} changed since the last refresh; try again", f.path))?;
-    let lines: Vec<&str> = text.lines().collect();
-    if start > lines.len() {
-        bail!("{} has only {} lines", f.path, lines.len());
+    let count = text.lines().count();
+    if start > count {
+        bail!("{} has only {count} lines", f.path);
     }
-    let end = end.min(lines.len());
-    let mut out = format!(
-        "{}{note}",
-        pointer::format(&f.path, start, end, "", &f.hash)
-    );
-    let mut bytes = out.len();
-    for n in start..=end {
-        let line = lines[n - 1];
-        bytes += 1 + line.len();
-        if n > start && bytes.div_ceil(4) > budget {
-            out.push_str(&format!(
-                "\n… {} more lines (read {}:{n}-{end} for the rest)",
-                end - n + 1,
-                f.path
-            ));
-            break;
+    Ok(Resolved {
+        file: f.clone(),
+        start,
+        end: end.min(count),
+        note,
+        more,
+        budget,
+        text,
+    })
+}
+
+impl Resolved {
+    /// The header line and the source lines `start..=end`, cut at the budget; with the last
+    /// line printed.
+    pub fn render(&self) -> (String, usize) {
+        let (f, start, end) = (&self.file, self.start, self.end);
+        let lines: Vec<&str> = self.text.lines().collect();
+        let mut out = format!(
+            "{}{}",
+            pointer::format(&f.path, start, end, "", &f.hash),
+            self.note
+        );
+        let mut bytes = out.len();
+        let mut last = end;
+        for n in start..=end {
+            let line = lines[n - 1];
+            bytes += 1 + line.len();
+            if n > start && bytes.div_ceil(4) > self.budget {
+                out.push_str(&format!(
+                    "\n… {} more lines (read {}:{n}-{end} for the rest)",
+                    end - n + 1,
+                    f.path
+                ));
+                last = n - 1;
+                break;
+            }
+            out.push('\n');
+            out.push_str(line);
         }
-        out.push('\n');
-        out.push_str(line);
+        if let Some(more) = &self.more {
+            out.push('\n');
+            out.push_str(more);
+        }
+        (out, last)
     }
-    Ok(out)
 }

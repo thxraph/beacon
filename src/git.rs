@@ -25,6 +25,24 @@ pub struct Checkout {
 pub fn discover(cwd: &Path) -> Result<Checkout> {
     let repo = gix::discover(cwd)
         .map_err(|e| anyhow!("not inside a git worktree: {} ({e})", cwd.display()))?;
+    checkout(&repo)
+}
+
+/// Like [`discover`], but reads only the repository's own config, not the system, global or
+/// installation config (finding those costs about 40 ms on Windows); for callers that only need
+/// the checkout's folders.
+pub fn discover_fast(cwd: &Path) -> Result<Checkout> {
+    let opts = gix::open::Options::isolated();
+    let trust = gix::sec::trust::Mapping {
+        full: opts.clone(),
+        reduced: opts,
+    };
+    let repo = gix::ThreadSafeRepository::discover_opts(cwd, Default::default(), trust)
+        .map_err(|e| anyhow!("not inside a git worktree: {} ({e})", cwd.display()))?;
+    checkout(&repo.to_thread_local())
+}
+
+fn checkout(repo: &gix::Repository) -> Result<Checkout> {
     let Some(root) = repo.workdir() else {
         bail!(
             "{} is a bare repository, which has no worktree",

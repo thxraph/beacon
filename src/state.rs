@@ -40,6 +40,20 @@ CREATE TABLE note(
 );
 CREATE INDEX note_repo ON note(repo, kind, branch);
 ",
+    "
+CREATE TABLE touch(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time INTEGER NOT NULL,
+    session TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    worktree TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    action TEXT NOT NULL,
+    path TEXT,
+    bytes INTEGER
+);
+CREATE INDEX touch_time ON touch(time);
+",
 ];
 
 pub struct State {
@@ -79,7 +93,13 @@ impl State {
             );
         }
         for (i, step) in STEPS.iter().enumerate().skip(version as usize) {
-            let tx = conn.transaction()?;
+            // Hooks open the file concurrently: take the write lock, then skip a step another
+            // process applied meanwhile.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if now > i as i64 {
+                continue;
+            }
             tx.execute_batch(step)?;
             tx.pragma_update(None, "user_version", i as i64 + 1)?;
             tx.commit()?;
@@ -126,7 +146,20 @@ impl State {
     /// What `beacon ledger` prints for the calls at or after `since` (unix seconds);
     /// `overhead` is the fixed token cost of one session.
     pub fn report(&self, since: i64, days: u32, overhead: usize) -> Result<String> {
-        if !self.has_ledger()? {
+        let mut out = self.ledger_report(since, days, overhead)?;
+        if let Some(hooks) = crate::hook::report(self, since)? {
+            out.push_str(
+                "
+
+",
+            );
+            out.push_str(&hooks);
+        }
+        Ok(out)
+    }
+
+    fn ledger_report(&self, since: i64, days: u32, overhead: usize) -> Result<String> {
+        if !self.has_table("ledger")? {
             return Ok("no calls recorded".into());
         }
         let mut stmt = self.conn.prepare(
@@ -218,11 +251,11 @@ impl State {
         Ok(out)
     }
 
-    /// Whether the ledger table exists (a read-only open cannot create it).
-    fn has_ledger(&self) -> Result<bool> {
+    /// Whether the table exists (a read-only open cannot create it).
+    pub(crate) fn has_table(&self, name: &str) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ledger'",
-            [],
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
             |r| r.get::<_, i64>(0),
         )? > 0)
     }
@@ -277,7 +310,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let ids: Vec<i64> = state
             .conn
             .prepare("SELECT id FROM ledger ORDER BY id")
@@ -337,7 +370,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let rows: i64 = state
             .conn
             .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
@@ -348,6 +381,40 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM note", [], |r| r.get(0))
             .unwrap();
         assert_eq!(notes, 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_3_adds_touch_and_keeps_ledger_and_notes() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        // A file as a version-2 build left it.
+        let v2 = Connection::open(&path).unwrap();
+        v2.execute_batch(STEPS[0]).unwrap();
+        v2.execute_batch(STEPS[1]).unwrap();
+        v2.pragma_update(None, "user_version", 2).unwrap();
+        v2.execute(
+            "INSERT INTO note(time, repo, branch, kind, text, pointers)
+             VALUES (1, '/r/.git', 'main', 'handoff', 'next: tests', '[]')",
+            [],
+        )
+        .unwrap();
+        let old = State { conn: v2 };
+        old.record(&call("s1", "locate", true)).unwrap();
+        drop(old);
+
+        let state = State::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("PRAGMA user_version"), 3);
+        assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM note WHERE text = 'next: tests'"),
+            1
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM touch"), 0);
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

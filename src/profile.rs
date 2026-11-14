@@ -78,7 +78,7 @@ pub struct Schema {
     pub source: Option<String>,
 }
 
-/// Parsed and kept for a later wave.
+/// `command` is the `run:` line of `impact`; `pattern` is kept for a later wave.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Tests {

@@ -25,16 +25,19 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/locate.rs` | `locate`: finds and ranks candidates in one worktree's effective view and cuts them to the budget. |
 | `src/docs.rs` | The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read` uses. |
 | `src/read.rs` | `read`: the source lines a pointer or a path and symbol name, following a stale pointer to the moved symbol. |
-| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate`, `read`, `pack` and `note` for the caller's worktree, the refresh window, each worktree's profile and modules in memory, and a ledger row per `locate`, `read`, `note` and `pack`. |
+| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate`, `read`, `pack`, `note`, `schema` and `impact` for the caller's worktree, the refresh window, each worktree's profile, modules, parsed schema and import graph in memory, and a ledger row per `locate`, `read`, `note`, `schema`, `impact` and `pack`. |
+| `src/schema.rs` | `schema`: the tables of the profile's schema dump, parsed by a statement scanner and kept in the daemon's memory (see Schema). |
+| `src/impact.rs` | `impact`: the import graph built from stored import edges, and the importers and tests of a file or symbol. |
 | `src/profile.rs` | The per-repo profile: which file applies, its keys, the exclusions and the default budget ([profile.md](profile.md)). |
 | `src/modules.rs` | Modules worked out from a worktree's view by the `directory`, `manifest` or `workspaces` adapter. |
-| `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate`, `read` and `note` to the daemon. |
+| `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate`, `read`, `note`, `schema` and `impact` to the daemon. |
 | `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger and notes), and the `beacon ledger` report. |
 | `src/note.rs` | Notes: decisions, dead ends and handoffs per repo and branch, `--list`, `--delete`, and the resume block. |
 | `src/pack.rs` | `beacon pack`: the module list, module packs, interface cards and contract cards (see Packs and cards). |
+| `src/hook.rs` | `beacon hook session-start` and `beacon hook post-tool`, the commands Claude Code hooks run, and the hook part of `beacon ledger`. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack [<name>] [--card] [--budget N]` (see Packs and cards). `beacon note` (below) also goes through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), and `beacon ledger [--days N]` prints the usage ledger.
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack [<name>] [--card] [--budget N]` (see Packs and cards). `beacon note`, `beacon schema <name> [--budget N]` and `beacon impact <path | symbol> [--budget N]` (below) also go through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), `beacon ledger [--days N]` prints the usage ledger, and `beacon hook <session-start|post-tool>` is what Claude Code hooks run (see Hooks).
 
 ## Reading Claude Code transcripts
 
@@ -56,7 +59,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | Path | Holds |
 | --- | --- |
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
-| `~/.beacon/state.db` | The ledger and notes (below). Original data: never dropped |
+| `~/.beacon/state.db` | The ledger, notes and the hooks' touch log (below). Original data: never dropped |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
 | `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
@@ -86,7 +89,7 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
 
 - **Socket.** The name is `beacon-<16 hex>`, an FNV-1a hash of the home folder's identity. It is a named pipe on Windows and an abstract Unix socket on Linux, so there is no socket file. Only one process can bind the name, which keeps the daemon single: a second one exits with "a Beacon daemon is already running".
 - **Protocol.** Newline-delimited JSON, many requests per connection, answered in order. A request is `{"id", "method", "params"}`; the response is `{"id", "result"}` or `{"id", "error"}`. A line that does not parse gets an error with a null id, and the connection stays open.
-- **Methods.** `ping` returns the pid, the uptime in seconds, the executable's stamp and the version. `shutdown` replies, stops accepting, lets requests in progress finish, and exits. Every other method goes to the handler passed to `daemon::run`; `beacon daemon` passes `ops::Ops`, which answers `index`, `status`, `locate` and `read` (below). A handler error or panic becomes an error response.
+- **Methods.** `ping` returns the pid, the uptime in seconds, the executable's stamp and the version. `shutdown` replies, stops accepting, lets requests in progress finish, and exits. Every other method goes to the handler passed to `daemon::run`; `beacon daemon` passes `ops::Ops`, which answers `index`, `status`, `locate`, `read` and `schema` (below). A handler error or panic becomes an error response.
 - **The handler.** Every request carries the caller's `cwd`; the handler finds the worktree from it, so pointers always describe the caller's own files. The daemon owns one `Store` behind a mutex, so requests are answered one at a time. Each method's result is one string of text.
 - **Start-up wait.** A client waits up to 15 seconds for a daemon it spawned to listen; a freshly built binary's first start has taken over 5 seconds on Windows.
 - **Restart.** The stamp is the size and modification time of the daemon's executable, taken at start. A client whose own executable has a different stamp shuts the daemon down and starts a new one, so a rebuilt binary takes over.
@@ -170,20 +173,36 @@ Sections are separated by a blank line and left out when they have nothing to sa
 
 **Cost.** On a generated repo of 5,000 TypeScript files in 40 modules (release build, Windows), building a pack takes a median of 20 ms and a card 19 ms (20 calls each, `pack_and_card_timing`), so neither is cached.
 
+## Impact
+
+Decision [0019](decisions/0019-impact-from-import-edges.md) records why it works this way.
+
+**The import graph.** Built per worktree from the `import_edge` rows of the blobs in its effective view, kept in the daemon's memory with the hash of the view it was built from, and rebuilt on the first `impact` call after the view changed. A specifier is resolved to a file of the view, or ignored:
+
+- **Relative** (`./x`, `../y/z.js`, `.`, `..`): joined to the importing file's folder (a `..` above the repo root resolves to nothing), then the first of these that is a file of the view: the path as written; with a `.js` or `.jsx` ending replaced by `.ts`, then `.tsx`; with `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` appended; the folder's `index.ts`, `index.tsx`, `index.js`.
+- **Workspace package names**, when the root has `pnpm-workspace.yaml` or a `package.json` with `workspaces` (read as the `workspaces` module adapter reads them, whatever the profile's adapter): a specifier equal to a package's name, or starting with it and `/`, resolves to the package's entry, the first of `src/index.ts`, `src/index.tsx`, `index.ts`, `index.js` in its folder. A sub-path import counts as importing the entry.
+- **Not resolved:** external packages, path aliases (`@/x`, `~/x`, `tsconfig` paths), and anything else. Imports through them are invisible to `impact`.
+
+**A file.** `<target>` is a repo-relative path of a file in the view (with `\`, a leading `./`, or a whole pointer line accepted). The answer names the file and its module, its direct importers (non-test files first, each group by path, `imported by N files, K of them tests:`), and the tests to run, in this order without repeats: test files in the same folder whose name up to the first `.` equals the file's (`a.ts` has `a.test.ts`, `a.spec.tsx`), `same name`; test files importing it, `imports it`; test files importing one of its direct importers, `imports an importer` (one level, no further). A test file is a file of kind `test` (see `filekind`). At most 20 tests are listed, then `… N more`. With no test, the line `no test imports it`, or `no test imports it; module <m> has <N> test files (pack <m>)` inside a module. With no importer and no test, `nothing imports <path> and no test covers it`. When the profile has `[tests] command`, a last line `run: <command>` has `{files}` replaced by the listed tests (at most 20) joined by spaces.
+
+**A symbol.** Any other target is a symbol name (`name` or `Class.method`), found exactly (case included) among the symbols of the view. Up to five defining files, exported ones first, then by path, each get their pointer line and the same lists, but only importers whose text (read through the view) contains the name, the method's name for `Class.method`, count; tests importing such an importer follow from those, and same-name tests are kept as for a file. This is approximate, and the answer's first line says so: `approximate: files that import the defining file and mention <name>`. More than five defining files adds `… N more files define <name>`. One `run:` line covers the tests of every defining file. No symbol of that name: `no file or symbol matches <target>`.
+
+**The budget** is the call's, or the profile's `[budgets] answer`, or 800. Every line but the importer lists is kept; the importer lists share what is left, in order, and a cut list ends with `… N more`.
+
 ## The MCP process
 
 `beacon serve --mcp` is what an agent session starts. It speaks the Model Context Protocol over stdin and stdout: JSON-RPC 2.0, one message per line, written by hand without an SDK or async runtime ([decision 0010](decisions/0010-mcp-by-hand-and-state-file.md)). It implements the `initialize` handshake of protocol revisions 2024-11-05 to 2025-11-25, answering with the client's version when it is one of those and 2025-11-25 otherwise.
 
 - **Messages.** `initialize` (answered at once, without the daemon; only the `tools` capability), `notifications/initialized`, `ping`, `tools/list` and `tools/call`. Any other request gets -32601, so a client probing with the newer revision's `server/discover` falls back to `initialize`; other notifications are ignored. A line that is not JSON gets -32700 and the process carries on. End of stdin ends it with status 0. Nothing but replies is written to stdout.
-- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`) goes to `read`; `note` (`kind`, `text`, `pointers`, `module`) goes to `note`; `pack` (`name`, `card`, `budget`) goes to `pack`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
+- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`, `again`) goes to `read`; `note` (`kind`, `text`, `pointers`, `module`) goes to `note`; `schema` (`name`, `budget`) goes to `schema`; `impact` (`target`, `budget`) goes to `impact`; `pack` (`name`, `card`, `budget`) goes to `pack`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
 - **Daemon connection.** Opened on the first tool call through `Client::connect` (which starts or replaces the daemon) and kept. A call on the kept connection that fails for any reason other than an error answered by the daemon drops the connection and is retried once on a new one, which covers a daemon that replaced itself.
-- **Context.** Each call carries `cwd`, the process's working folder at start, and `session`. The session is `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the stdio MCP servers it starts, or else 16 hex characters from a randomly keyed hash of the pid and the time.
+- **Context.** Each call carries `cwd` and `session`. `cwd` is `CLAUDE_PROJECT_DIR` when it is set and not empty (Claude Code sets it for stdio MCP servers to the project root and says not to rely on the working folder), else the process's working folder at start. The session is `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the stdio MCP servers it starts, or else 16 hex characters from a randomly keyed hash of the pid and the time.
 - **Routing rule.** `assets/routing-rule.md`, embedded in the binary, is sent as the `initialize` result's `instructions`, so the agent gets it without anything being written into its own instruction files. It says when to use `locate` and `read` instead of shell searches and whole-file reads, and when to save a `note`.
-- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 509 now.
+- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 668 now.
 
 ## The state file and the ledger
 
-`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger, step 2 the `note` table (see Notes). WAL mode, 5-second busy timeout.
+`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger, step 2 the `note` table (see Notes), step 3 the `touch` table (see Hooks). Each step runs in an immediate transaction that first rereads the version, so processes opening the file at once (hooks run in parallel) never apply a step twice. WAL mode, 5-second busy timeout.
 
 | Column | Holds |
 | --- | --- |
@@ -191,14 +210,14 @@ Sections are separated by a blank line and left out when they have nothing to sa
 | `time` | Unix seconds when the call finished |
 | `session` | The MCP process's session id, or `cli` for a command-line call |
 | `repo`, `worktree` | The caller's common git dir and worktree root; NULL when the folder is not in one |
-| `tool` | `locate`, `read`, `note` or `pack` |
+| `tool` | `locate`, `read`, `note`, `schema`, `impact` or `pack` |
 | `request_bytes` | Bytes of the call's parameters as JSON, without `cwd` and `session` |
 | `served_bytes`, `tokens` | Bytes and `budget::tokens` of the text served: the answer, or the error message for a failed call |
 | `millis`, `ok` | Time spent in the handler, including the refresh; 1 if it succeeded |
 
-The query text, note text and any served content are never stored. The daemon writes one row per `locate`, `read`, `note` and `pack` after computing the answer, opening the file on its first call (only the daemon that owns the socket gets calls). A failed write is dropped and never fails the call.
+The query text, note text and any served content are never stored. The daemon writes one row per `locate`, `read`, `note`, `schema`, `impact` and `pack` after computing the answer, opening the file on its first call (only the daemon that owns the socket gets calls). A failed write is dropped and never fails the call.
 
-`beacon ledger [--days N]` (default 14) opens the file read-only, without the daemon, and works outside a repo. It prints the totals, a table by tool (calls, failed, bytes served, tokens, median ms), the 20 most recent sessions (first and last time in UTC, calls, tokens), and the fixed overhead per session from the size cap above. With no file or no rows in the window it prints `no calls recorded`.
+`beacon ledger [--days N]` (default 14) opens the file read-only, without the daemon, and works outside a repo. It prints the totals, a table by tool (calls, failed, bytes served, tokens, median ms), the 20 most recent sessions (first and last time in UTC, calls, tokens), and the fixed overhead per session from the size cap above. With no file or no rows in the window it prints `no calls recorded`. When the hooks recorded rows in the window, a hook part follows (see Hooks).
 
 ## Docs layer
 
@@ -263,10 +282,86 @@ The `pointers:` and dead-end parts are left out when empty; dead ends are newest
 
 Invalid argument combinations (`--list` or `--delete` with a kind, text or pointer, `--delete` with `--module`, no text for a decision or dead end, `--module` on a handoff, `--pointer` on a handoff without text) are usage errors with status 2; empty or too long text is an error from the daemon with status 1.
 
+## Schema
+
+`schema` answers "what does this table look like" from one SQL file, the profile's `[schema] source` (a repo-relative path), so an agent never reads migrations or the dump itself. Decision [0017](decisions/0017-schema-from-a-dump.md) records why it works this way.
+
+**Reading the file.** A small scanner cuts the file into statements at `;` outside single-quoted strings, quoted identifiers, dollar-quoted bodies (`$$ … $$`, `$tag$ … $tag$`), `--` comments and `/* */` comments (nested). Each statement keeps its first and last line. Only three kinds are read; every other statement (`SET`, `CREATE SCHEMA`, functions, sequences, views, triggers, comments, `OWNER TO` and anything not understood) is skipped, never an error:
+
+- `CREATE [TEMP|UNLOGGED] TABLE [IF NOT EXISTS] [schema.]name ( … )`: each item between top-level commas is a column or a table constraint. A column is its name, its type as written (lower case, whitespace collapsed), `NOT NULL`, `DEFAULT …` (a trailing cast to the column's own type, as pg_dump writes `'new'::text`, is dropped), `GENERATED … AS IDENTITY`, and inline `PRIMARY KEY`, `UNIQUE`, `CHECK (…)` and `REFERENCES t[(c)]`. Table constraints: `PRIMARY KEY`, `UNIQUE`, `CHECK`, `FOREIGN KEY … REFERENCES`, each with or without `CONSTRAINT name`. A second `CREATE TABLE` of the same name replaces the first.
+- `ALTER TABLE [IF EXISTS] [ONLY] name` with comma-separated actions: `ADD [CONSTRAINT c] <table constraint>`, `ADD [COLUMN] <column>`, and `ALTER [COLUMN] x` with `ADD GENERATED … AS IDENTITY`, `SET DEFAULT …`, `DROP DEFAULT`, `SET NOT NULL` or `DROP NOT NULL`.
+- `CREATE [UNIQUE] INDEX [name] ON [ONLY] table [USING method] (…) [WHERE …]`, kept as `[unique ]index name [using method ](…)[ where …]`; `using btree` is left out.
+
+Unquoted identifiers are lower-cased; quoted ones keep their case without the quotes. A single-column foreign key is shown on its column; a multi-column one is a constraint. A reference without a schema is resolved to the table of that name in the referencing table's schema, else the first of that name.
+
+**The answer.** `beacon schema <name>` and the MCP tool `schema` match the name ignoring case, in this order:
+
+1. Tables named `<name>`, with or without the schema (`orders` or `public.orders`): one block per table, blocks separated by a blank line. The first line is a pointer to the `CREATE TABLE` statement in the form `locate` uses, `docs/schema.sql:120-141  public.orders  [hash7]`, so `read` accepts it. Then the columns in file order (`customer_id bigint not null -> public.customers(id)`), the constraints (`primary key (id)`, `unique (a, b)`, `check (…)`, `foreign key (a, b) -> t(x, y)`), the indexes, and `referenced by: t(col), …` listing every foreign key to the table, sorted.
+2. Otherwise columns named `<name>`: `public.orders.status  text not null default 'new'`, one per table, sorted.
+3. Otherwise tables whose name contains `<name>` (the qualified name when `<name>` has a `.`): `public.orders  12 columns  docs/schema.sql:120-141`, sorted.
+4. Otherwise `no table or column matches "<name>"`.
+
+The answer is cut line by line to the budget (the call's, else the profile's `[budgets] answer`, else 800) with the shared cut and its `… N more left out (budget B)` line. A profile without `[schema] source`, or no profile, is the error `this repo's profile names no schema source`; a source that is not in the worktree's view is `schema source <path> is not a file in this worktree`. `never_index` does not apply: the profile names the file on purpose.
+
+**In memory.** The daemon refreshes the worktree as for `locate`, finds the source in its effective view (so an uncommitted edit counts) and keeps the parsed schema per worktree root with the path and blob hash it came from; it parses again only when they change. Nothing is stored in the database. A generated 300-table, 25,000-line dump parses in about 40 ms in a release build.
+## Hooks
+
+Decision [0016](decisions/0016-hooks.md) records why hooks work this way. `beacon hook <event>` reads one hook input (JSON) from stdin. It never starts the daemon, opens `<home>/state.db` directly (WAL, 5-second busy timeout, `synchronous=NORMAL` for its own writes), always exits 0, prints nothing on stderr, and treats any failure (bad JSON, a folder outside git, a locked file) as nothing to do. Nothing installs the hooks yet; `beacon init` will.
+
+Hook events and fields relied on, checked against the Claude Code hooks reference (code.claude.com/docs/en/hooks and /tools-reference) on 2026-11-14:
+
+- **Common:** `session_id`, `cwd`.
+- **`SessionStart`:** `source`: `startup`, `resume`, `clear`, `compact` or `fork` (see Session dedup). Output: `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "<text>"}}` on stdout with exit 0 adds the text to the context before the first prompt. Each hook string is capped at 10,000 characters; longer ones are saved to a file and only a 2,000-character preview is shown.
+- **`PostToolUse`:** `tool_name`, `tool_input` and `tool_response`. `Read`, `Edit` and `Write` take `file_path`; `Grep` and `Glob` an optional `path`; `Bash` and `PowerShell` a `command`, with `stdout` in the response. Sizes come from `tool_input.content` (`Write`), `tool_input.new_string` (`Edit`), `tool_response.stdout` (shell) and `tool_response.file.content` (`Read`; this one is what Claude Code sends but the reference does not describe it). `Grep` and `Glob` give no size.
+- **Exit codes:** 0 is success; 2 blocks on events that can block; anything else is a non-blocking error. A command hook marked `"async": true` runs in the background with the same stdin, cannot block, and has no timeout enforced.
+
+**`beacon hook session-start`.** Finds the worktree of `cwd` and records a `start` row, so a session that never calls a Beacon tool is still counted. If the branch has a handoff it prints the output above with `note::resume_block` as `additionalContext`, cut to the default budget (800 tokens, at most 3,200 bytes, well under the 10,000-character cap). With no handoff, outside a repo, or on bad input it prints nothing. It runs for every `source` it is given; which ones get the hook is the matcher's business (`beacon init`).
+
+**`beacon hook post-tool`.** Records at most one row per tool call and prints nothing. The tool is classified before any git lookup, so ignored tools cost only the process start.
+
+| Tool | Row |
+| --- | --- |
+| `Read` | `read`, its `file_path` |
+| `Grep`, `Glob` | `search`, its `path` if given (the worktree root or no path gives a NULL path) |
+| `Edit`, `Write` | `edit`, its `file_path` |
+| `Bash`, `PowerShell` | Classified by the leading command as in `src/transcript.rs`: `read` (`cat`, `head`, `tail`, `sed -n`, `Get-Content`, ...) or `search` (`grep`, `rg`, `find`, `ls`, `Select-String`, ...); the path is the first non-option argument of that command that names an existing file or folder inside the worktree, else NULL. Other commands, including tests and builds, are not recorded |
+| Anything else, including every `mcp__` tool | Nothing (the ledger has Beacon's own calls) |
+
+A built-in tool's path that does not exist or lies outside the worktree of `cwd` means no row. The `touch` table:
+
+| Column | Holds |
+| --- | --- |
+| `id`, `time` | Autoincrement key; unix seconds when the hook ran |
+| `session` | The hook's `session_id` (the same id the MCP process gets as `CLAUDE_CODE_SESSION_ID`) |
+| `repo`, `worktree` | The common git dir and worktree root of `cwd` |
+| `tool` | `tool_name`, or `SessionStart` for a start row |
+| `action` | `read`, `search`, `edit` or `start` |
+| `path` | Repo-relative with `/`, or NULL |
+| `bytes` | Size of what the tool returned or wrote, when the input gives it, else NULL |
+
+Never stored: file content, command text, search patterns, `old_string`/`new_string`, the transcript path, or any other input field.
+
+**In `beacon ledger`.** When the window has touch rows, after the ledger part: `sessions seen by the hooks: N, of which M (P%) called a Beacon tool` (hook sessions that also have a ledger row in the window), and a table with one row each for `read`, `search` and `edit`: rows and known bytes through the built-in tools and through the shell (`-` when no size is known). With no touch rows the report is unchanged.
+
+**Speed.** A release build of `beacon hook post-tool` recording a `Read` takes a median 30 ms on Windows (20 runs), an ignored tool 15 ms. Finding the worktree reads only the repository's own git config (`git::discover_fast`): loading the system and installation config costs about 40 ms on Windows.
+
+## Session dedup
+
+Decision [0020](decisions/0020-session-dedup.md) records why. The code is `src/served.rs`.
+
+- **What is remembered.** The daemon keeps in memory, per session, for each blob hash, the line ranges `read` actually sent: after the budget cut, only the lines printed. Ranges are kept sorted and merged, adjacent ones too. Nothing is written to disk: a restarted daemon has forgotten everything and serves again. A session not seen (by a `read`) for 24 hours is dropped the next time any session is recorded.
+- **Sessions.** Every request carries `session`: the MCP process sends its session id, the command line sends nothing, which counts as `cli`. `cli` is never deduplicated.
+- **The marker.** After the pointer or symbol is resolved against the current file (and the file's text is read, so a file edited inside the refresh window still fails as before), a range lying entirely inside what this session was sent for the same blob is answered with one line:
+  `<path>:<start>-<end>  [<hash7>]  already served to this session, unchanged; pass again=true to get it anyway`.
+  A changed file has another blob hash, so it is served in full, a moved symbol included. A range that only partly overlaps is served in full. The end is first cut to the file's last line, as for any `read`. The ledger row is written as for any `read`, with the marker as the served text.
+- **`again`.** `read` with `again: true` always sends the source (and records it). `beacon read --again` exists for symmetry and does nothing, since the command line is never deduplicated.
+- **`forget`.** The daemon method `forget` with a `session` drops what that session was sent and answers `forgot session <id>`; it needs no `cwd` and writes no ledger row.
+- **The hook.** `beacon hook session-start` with `source` `clear` or `compact` asks a running daemon (`Client::connect_existing`, never starting one) to `forget` the hook's `session_id`; any failure is ignored and the hook's output is unchanged. Per the Claude Code environment variables reference (checked 2026-11-14), `CLAUDE_CODE_SESSION_ID` in hooks matches their `session_id` and "is updated on `/clear`", while "an MCP server subprocess retains the ID it was spawned with". So after a compaction the id is the same and that session is forgotten. After `/clear` the hook has a new id that the daemon has never seen, so on `clear` the hook also sends its worktree and the daemon forgets every session that last read from that worktree; other sessions working there are sent a source once more, which costs a little and loses nothing.
+
 ## What comes next (from the spec)
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Tools.** `pack`, `schema` and `impact`, each answering under a token budget, added to the MCP server next to `locate` and `read`.
+- **Tools.** `pack`, answering under a token budget, added to the MCP server next to the others.
 
 The order these are built in is in [build-plan.md](build-plan.md).

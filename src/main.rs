@@ -1,4 +1,4 @@
-use beacon::cli::{Cli, Command, NoteKind};
+use beacon::cli::{Cli, Command, HookEvent, NoteKind};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
@@ -31,12 +31,20 @@ fn main() {
             target,
             symbol,
             budget,
+            again,
         } => {
-            let params = json!({"target": target, "symbol": symbol, "budget": budget});
+            let params =
+                json!({"target": target, "symbol": symbol, "budget": budget, "again": again});
             return exit_on_error("read", call("read", params));
         }
-        Command::Schema { .. } => "schema",
-        Command::Impact { .. } => "impact",
+        Command::Schema { name, budget } => {
+            let params = json!({"name": name, "budget": budget});
+            return exit_on_error("schema", call("schema", params));
+        }
+        Command::Impact { target, budget } => {
+            let params = json!({"target": target, "budget": budget});
+            return exit_on_error("impact", call("impact", params));
+        }
         Command::Run { budget, command } => {
             match beacon::home::dir().and_then(|home| beacon::run::run(&home, &command, budget)) {
                 Ok(code) => std::process::exit(code),
@@ -119,6 +127,7 @@ fn main() {
         Command::Serve { .. } => {
             return exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve));
         }
+        Command::Hook { event } => return hook(event),
         Command::Daemon { stop } => return exit_on_error("daemon", daemon(stop)),
     };
     eprintln!("beacon {name}: not implemented yet");
@@ -136,7 +145,7 @@ fn exit_on_error(name: &str, result: anyhow::Result<()>) {
 /// and prints its text unchanged. Outside a worktree it fails without starting the daemon.
 fn call(method: &str, mut params: serde_json::Value) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
-    beacon::git::discover(&cwd)?;
+    beacon::git::discover_fast(&cwd)?;
     params["cwd"] = json!(cwd.to_string_lossy());
     let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
     let text = client.call(method, params)?;
@@ -157,6 +166,25 @@ fn daemon_status() -> String {
             p["pid"], p["uptime_seconds"]
         ),
         _ => "daemon: not running".to_string(),
+    }
+}
+
+/// Reads the hook's JSON from stdin; prints only what Claude Code should act on and always
+/// exits 0.
+fn hook(event: HookEvent) {
+    use std::io::{Read, Write};
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let Ok(home) = beacon::home::dir() else {
+        return;
+    };
+    match event {
+        HookEvent::SessionStart => {
+            if let Some(out) = beacon::hook::session_start(&home, &input) {
+                let _ = writeln!(std::io::stdout(), "{out}");
+            }
+        }
+        HookEvent::PostTool => beacon::hook::post_tool(&home, &input),
     }
 }
 

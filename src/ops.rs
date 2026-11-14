@@ -1,5 +1,5 @@
-//! The daemon's methods: `index`, `status`, `locate`, `read`, `pack` and `note`, each
-//! answered as text for the worktree that holds the caller's `cwd`.
+//! The daemon's methods: `index`, `status`, `locate`, `read`, `pack`, `note`, `schema` and
+//! `impact`, each answered as text for the worktree that holds the caller's `cwd`.
 
 use crate::git::{self, Checkout};
 use crate::profile::{self, Repo, Stamp};
@@ -27,6 +27,8 @@ pub struct Ops {
     /// `<home>/state.db`, opened on the first call to record, for the same reason.
     state: Mutex<Option<State>>,
     window: Duration,
+    /// What each session was served by `read`.
+    served: crate::served::Served,
 }
 
 struct Inner {
@@ -37,6 +39,10 @@ struct Inner {
     repos: HashMap<String, Cached>,
     /// When this daemon last pruned the store.
     pruned: Option<Instant>,
+    /// Per worktree root: its parsed schema source.
+    schemas: crate::schema::Cache,
+    /// Per worktree root: its import graph and the view hash it was built from.
+    graphs: HashMap<String, (u64, Arc<crate::impact::Graph>)>,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
@@ -65,11 +71,25 @@ impl Ops {
             inner: Mutex::new(None),
             state: Mutex::new(None),
             window: Duration::from_millis(ms),
+            served: Default::default(),
         })
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
-        if !matches!(method, "locate" | "read" | "note" | "pack") {
+        if method == "forget" {
+            let Some(session) = params["session"].as_str() else {
+                bail!("the request has no session");
+            };
+            let mut text = self.served.forget(session);
+            if let Some(root) = params["worktree"].as_str() {
+                text = format!("{text}; {}", self.served.forget_worktree(root));
+            }
+            return Ok(Value::String(text));
+        }
+        if !matches!(
+            method,
+            "locate" | "read" | "note" | "schema" | "impact" | "pack"
+        ) {
             return self.answer(method, params, &mut None);
         }
         let start = Instant::now();
@@ -147,7 +167,7 @@ impl Ops {
         let Some(cwd) = params["cwd"].as_str() else {
             bail!("the request has no cwd");
         };
-        let checkout = git::discover(Path::new(cwd))?;
+        let checkout = git::discover_fast(Path::new(cwd))?;
         *checkout_out = Some(checkout.clone());
         if method == "note" {
             return Ok(Value::String(self.note(&checkout, params)?));
@@ -159,6 +179,8 @@ impl Ops {
                 refreshed: HashMap::new(),
                 repos: HashMap::new(),
                 pruned: None,
+                schemas: Default::default(),
+                graphs: HashMap::new(),
             });
         }
         let inner = guard.as_mut().expect("opened above");
@@ -186,14 +208,39 @@ pruned {} worktrees, {} blobs",
             "read" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
-                let t = serde_json::from_value(params)?;
-                crate::read::read(&inner.store, &checkout, &repo, &t)?
+                let session = params["session"].as_str().unwrap_or(crate::served::CLI);
+                let again = params["again"].as_bool().unwrap_or(false);
+                let t = serde_json::from_value(params.clone())?;
+                self.served
+                    .read(session, again, &inner.store, &checkout, &repo, &t)?
             }
             "pack" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 let r = serde_json::from_value(params)?;
                 let decisions = |m: &str| self.decisions(&checkout, m);
                 crate::pack::pack(&inner.store, &checkout, &repo, home, &decisions, &r)?
+            }
+            "schema" => {
+                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                let q = serde_json::from_value(params)?;
+                crate::schema::schema(&inner.store, &mut inner.schemas, &checkout, &repo, &q)?
+            }
+            "impact" => {
+                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                inner.prune_if_due()?;
+                let view = inner.repos.get(&checkout.root).map_or(0, |c| c.view);
+                let graph = match inner.graphs.get(&checkout.root) {
+                    Some((v, g)) if *v == view => g.clone(),
+                    _ => {
+                        let g = Arc::new(crate::impact::Graph::build(&inner.store, &checkout)?);
+                        inner
+                            .graphs
+                            .insert(checkout.root.clone(), (view, g.clone()));
+                        g
+                    }
+                };
+                let t = serde_json::from_value(params)?;
+                crate::impact::impact(&inner.store, &checkout, &repo, &graph, &t)?
             }
             _ => bail!("unknown method {method}"),
         };

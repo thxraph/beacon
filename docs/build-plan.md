@@ -39,9 +39,9 @@ Order: 1.1, then 1.2 and 1.3 in parallel, then 1.4, then 1.4b and 1.5 in paralle
 
 | Wave | Builds | Checked by | Status |
 | --- | --- | --- | --- |
-| 2.1 Profile + modules | `~/.beacon/profiles/<repo>.toml` loader; the three module adapters (manifest, directory pattern, package workspaces); `locate --module` and the two-stage `locate`; the profile's exclusions | Fixture repos for each adapter; on monorepo, every manifest module is found with its kind and needs | Not started |
+| 2.1 Profile + modules | `~/.beacon/profiles/<repo>.toml` loader; the three module adapters (manifest, directory pattern, package workspaces); `locate --module` and the two-stage `locate`; the profile's exclusions | Fixture repos for each adapter; on monorepo, every manifest module is found with its kind and needs. On monorepo: 40 modules with kind, needs and summary; `--module projects` finds the timeline code that the plain query misses; `locate` takes about 70 ms for an identifier and 110 to 170 ms for several words, measured in the daemon | Done |
 | 2.2 Docs layer | Markdown split at headings, `locate --kind docs`, `read` of a section (moved here from M3) | Fixture docs give the expected sections; monorepo doc queries reviewed by hand. On monorepo: 2,072 Markdown files, 33,297 sections; the index file grew from 168 MB to 313 MB | Done |
-| 2.3 Schema | Tables, columns, constraints and indexes from the profile's schema dump; `beacon schema` and the `schema` tool | Fixture dump; monorepo tables looked up by hand | Not started |
+| 2.3 Schema | Tables, columns, constraints and indexes from the profile's schema dump; `beacon schema` and the `schema` tool | Fixture dump; monorepo tables looked up by hand. On monorepo's dump (27,000 lines, 333 tables): tables, columns and partial names answer correctly and the pointer line reads back through `read`; a 25,000-line dump parses in about 39 ms | Done |
 | 2.4 Packs + cards | `beacon pack` and the `pack` tool: module packs (1,500 tokens), interface cards from a component's exports (400), hand-written contract cards (400), cached by the contents they were built from | Packs for every monorepo manifest module stay within the cap; cards for `ai_access`, `archiver`, `invitations`, `skills`, `sharing` | Not started |
 
 Order: 2.2 can run beside 1.5; 2.1 next; then 2.3 and 2.4 in parallel.
@@ -50,15 +50,15 @@ Order: 2.2 can run beside 1.5; 2.1 next; then 2.3 and 2.4 in parallel.
 
 | Wave | Builds | Checked by | Status |
 | --- | --- | --- | --- |
-| 3.1 Test map + impact | Import specifiers resolved to files; test file to module and to the source files it imports; `beacon impact` and the `impact` tool, with the command that runs only those tests | Fixture repo; on monorepo, `impact` of a file names its colocated test and its importers | Not started |
+| 3.1 Test map + impact | Import specifiers resolved to files; test file to module and to the source files it imports; `beacon impact` and the `impact` tool, with the command that runs only those tests | Fixture repo; on monorepo, `impact` of a file names its colocated test and its importers. On monorepo a leaf file gives its same-name test and one more; a hub file reports 680 tests and lists 20 | Done |
 
 ## M4: notes, handoff, dedup, hooks
 
 | Wave | Builds | Checked by | Status |
 | --- | --- | --- | --- |
 | 4.1 Notes | `beacon note` and the `note` tool: decisions (served in the module's pack), dead ends (expire after 14 days), handoffs per branch with a resume block | Tests; notes survive an index rebuild. Tool definitions plus routing rule are now 432 tokens | Done |
-| 4.2 Session dedup | The daemon remembers what each session was served; a repeat `read` of unchanged content returns a one-line marker | Tests with two sessions | Not started |
-| 4.3a Hooks | `beacon hook session-start` (hands the branch's handoff to a new session) and `beacon hook post-tool` (logs path and size, never content); use figures in `beacon ledger` | Tests feed the hook commands the JSON Claude Code sends | Not started |
+| 4.2 Session dedup | The daemon remembers what each session was served; a repeat `read` of unchanged content returns a one-line marker | Tests with two sessions. A clear forgets every session of the worktree, because the hook and the MCP process disagree on the session id after `/clear` | Done |
+| 4.3a Hooks | `beacon hook session-start` (hands the branch's handoff to a new session) and `beacon hook post-tool` (logs path and size, never content); use figures in `beacon ledger` | Tests feed the hook commands the JSON Claude Code sends. `beacon hook post-tool` takes about 30 ms; rows are written straight to `state.db` | Done |
 | 4.3b Task packs | Task-pack proposals from the hook log (files that three or more sessions touch together across modules); approved task packs served by `pack` | Tests on a synthetic log | Not started |
 
 ## M5: init, doctor, run, second repo

@@ -40,7 +40,8 @@ pub fn tools() -> Value {
                 "properties": {
                     "target": {"type": "string", "description": "Pointer line or path"},
                     "symbol": {"type": "string"},
-                    "budget": {"type": "integer", "description": "Max tokens (default 800)"}
+                    "budget": {"type": "integer", "description": "Max tokens (default 800)"},
+                    "again": {"type": "boolean"}
                 },
                 "required": ["target"]
             }
@@ -57,6 +58,24 @@ pub fn tools() -> Value {
                     "module": {"type": "string"}
                 },
                 "required": ["kind", "text"]
+            }
+        },
+        {
+            "name": "schema",
+            "description": "A table's columns, keys, indexes and references.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "budget": {"type": "integer"}},
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "impact",
+            "description": "Files importing a file or symbol, and the tests to run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string"}, "budget": {"type": "integer"}},
+                "required": ["target"]
             }
         },
         {
@@ -112,6 +131,17 @@ fn session_id() -> String {
     format!("{:016x}", h.finish())
 }
 
+/// The folder sent to the daemon: Claude Code's `CLAUDE_PROJECT_DIR` if set, else the working
+/// folder.
+fn cwd() -> Result<String> {
+    if let Ok(dir) = std::env::var("CLAUDE_PROJECT_DIR")
+        && !dir.trim().is_empty()
+    {
+        return Ok(dir.trim().to_string());
+    }
+    Ok(std::env::current_dir()?.to_string_lossy().into_owned())
+}
+
 struct Server {
     home: PathBuf,
     cwd: String,
@@ -123,7 +153,7 @@ struct Server {
 pub fn serve(home: PathBuf) -> Result<()> {
     let mut server = Server {
         home,
-        cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
+        cwd: cwd()?,
         session: session_id(),
         client: None,
     };
@@ -195,6 +225,7 @@ impl Server {
                 "target": args["target"],
                 "symbol": args["symbol"],
                 "budget": args["budget"],
+                "again": args["again"],
             }),
             "note" => json!({
                 "kind": args["kind"],
@@ -202,6 +233,8 @@ impl Server {
                 "pointers": args["pointers"],
                 "module": args["module"],
             }),
+            "schema" => json!({"name": args["name"], "budget": args["budget"]}),
+            "impact" => json!({"target": args["target"], "budget": args["budget"]}),
             "pack" => json!({
                 "name": args["name"],
                 "card": args["card"],

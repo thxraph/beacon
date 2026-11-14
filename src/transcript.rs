@@ -357,7 +357,7 @@ fn command_label(cmd: &str) -> String {
 
 /// Words of the first pipeline stage of the first segment (split on `&&`,
 /// `||`, `;`, newlines) that is not `cd`-like, without leading `NAME=value`.
-fn first_stage(cmd: &str) -> Vec<&str> {
+pub(crate) fn first_stage(cmd: &str) -> Vec<&str> {
     let segments = cmd
         .split(['\n', ';'])
         .flat_map(|s| s.split("&&"))
