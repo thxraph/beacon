@@ -1108,20 +1108,22 @@ fn a_blob_missing_from_the_object_database_fails_only_itself() {
     );
     let mut store = open_store(&dir);
     let c = refresh(&mut store, &repo);
-    // An indexed blob gone: the text stage skips it, other targets still read.
-    remove_object(&repo, "src/b.ts");
-    let out = find(&store, &c, "widget");
-    assert!(out.contains("src/a.ts:1-1"), "{out}");
-    assert!(read_target(&store, &c, "src/a.ts:1-1").is_ok());
-    // A new blob gone before indexing: it stays pending, the rest is indexed.
-    write(&repo, "src/d.ts", "export function deltaWidget() {}\n");
-    write(&repo, "src/e.ts", "export function epsilonWidget() {}\n");
+    write(&repo, "src/d.ts", "export function deltaWidget() {}
+");
+    write(&repo, "src/e.ts", "export function epsilonWidget() {}
+");
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "two"]);
+    // An indexed blob gone: the text stage skips it, other targets still read. A new blob
+    // gone before indexing: it stays pending, the rest is indexed.
+    remove_object(&repo, "src/b.ts");
     remove_object(&repo, "src/d.ts");
     store::sync(&mut store, &c).unwrap();
     let stats = beacon::index::index_worktree(&mut store, &c).unwrap();
     assert_eq!((stats.indexed, stats.left_pending), (1, 1));
+    let out = find(&store, &c, "widget");
+    assert!(out.contains("src/a.ts:1-1"), "{out}");
+    assert!(read_target(&store, &c, "src/a.ts:1-1").is_ok());
     assert!(find(&store, &c, "epsilonWidget").starts_with("src/e.ts:1-1"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1145,5 +1147,37 @@ fn an_untracked_file_held_open_without_sharing_is_left_out() {
     assert!(find(&store, &c2, "alpha").starts_with("src/a.ts:1-1"));
     assert!(read_target(&store, &c, "src/a.ts:1-1").is_ok());
     drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stale_file_pointer_is_not_taken_for_the_symbol_on_its_first_line() {
+    let (dir, repo) = setup(
+        "stale_file",
+        &[
+            (
+                "src/a.ts",
+                "export function first() {}\nexport function second() {}\n",
+            ),
+            ("docs/a.md", "# One\ntext\n# Two\nmore\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    refresh(&mut store, &repo);
+    let (code, doc) = (hash7(&repo, "src/a.ts"), hash7(&repo, "docs/a.md"));
+    write(
+        &repo,
+        "src/a.ts",
+        "export function first() {}\nexport function second() {}\nexport function third() {}\n",
+    );
+    write(&repo, "docs/a.md", "# One\ntext\n# Two\nmore\n# Three\n");
+    let c = refresh(&mut store, &repo);
+    for pointer in [
+        format!("src/a.ts:1-2  file  [{code}]"),
+        format!("docs/a.md:1-4  file  [{doc}]"),
+    ] {
+        let err = read_target(&store, &c, &pointer).unwrap_err().to_string();
+        assert!(err.starts_with("stale pointer:"), "{pointer}: {err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
