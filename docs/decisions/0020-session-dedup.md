@@ -20,5 +20,5 @@ Checked against the Claude Code environment variables reference on 2026-11-14: `
 ## Consequences
 
 - A repeated read costs one line instead of the source; the ledger row shows the smaller served size, with no new column.
-- After `/clear` the forget does not help: the hook gets the new session id while the MCP process keeps sending the old one, so the agent can get markers for text it no longer has and must pass `again`. Fixing that needs a way to link the two ids (for example forgetting every session of the same worktree on `clear`, or the MCP process learning the new id); not done yet.
+- After `/clear` the hook gets a new session id while the MCP process keeps sending the old one, so the two cannot be matched. On `clear` the daemon therefore forgets every session that last read from the hook's worktree. Other sessions in that worktree are sent a source once more.
 - A restarted daemon serves everything again once.

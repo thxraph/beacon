@@ -19,11 +19,15 @@ use std::path::Path;
 pub fn session_start(home: &Path, input: &str) -> Option<String> {
     let input: Value = serde_json::from_str(input).ok()?;
     let session = input["session_id"].as_str()?;
-    // After a clear or a compact the session no longer holds what `read` served it.
-    if matches!(input["source"].as_str(), Some("clear" | "compact")) {
-        crate::served::forget_in_daemon(home, session);
-    }
     let c = git::discover_fast(Path::new(input["cwd"].as_str()?)).ok()?;
+    // After a clear or a compact the session no longer holds what `read` served it. A clear
+    // also gives the hook a new session id, while the MCP process keeps its old one, so there
+    // every session of this worktree is forgotten.
+    match input["source"].as_str() {
+        Some("clear") => crate::served::forget_in_daemon(home, session, Some(&c.root)),
+        Some("compact") => crate::served::forget_in_daemon(home, session, None),
+        _ => {}
+    }
     let state = State::open(&home.join("state.db")).ok()?;
     let _ = record(&state, session, &c, "SessionStart", "start", None, None);
     let block = note::resume_block(&state, &c, DEFAULT_BUDGET, note::now()).ok()??;

@@ -27,6 +27,8 @@ pub struct Served {
 
 struct Session {
     seen: Instant,
+    /// The worktree it last read from; a clear there forgets it.
+    root: String,
     /// Per blob: the line ranges sent, sorted, merged and inclusive.
     blobs: HashMap<Hash, Vec<(usize, usize)>>,
 }
@@ -60,6 +62,7 @@ impl Served {
             .entry(session.to_string())
             .or_insert_with(|| Session {
                 seen: now,
+                root: String::new(),
                 blobs: HashMap::new(),
             });
         s.seen = now;
@@ -81,6 +84,16 @@ impl Served {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.remove(session);
         format!("forgot session {session}")
+    }
+
+    /// Drops every session that last read from the worktree `root`. After `/clear` the hook
+    /// has a new session id while the MCP process keeps the one it was started with, so the
+    /// cleared session can only be found by where it reads.
+    pub fn forget_worktree(&self, root: &str) -> String {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let before = sessions.len();
+        sessions.retain(|_, s| s.root != root);
+        format!("forgot {} sessions of {root}", before - sessions.len())
     }
 
     /// The daemon's `read`: the source, or one line when `session` was already sent all of it
@@ -107,15 +120,22 @@ impl Served {
         }
         let (text, last) = r.render();
         self.record(session, hash, r.start, last, Instant::now());
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = sessions.get_mut(session) {
+            s.root.clone_from(&checkout.root);
+        }
         Ok(text)
     }
 }
 
-/// Asks the home's daemon, if one is running, to forget `session`; never starts one and
-/// ignores every failure.
-pub fn forget_in_daemon(home: &Path, session: &str) {
+/// Asks the home's daemon, if one is running, to forget `session`, and with `worktree` every
+/// session reading from it; never starts one and ignores every failure.
+pub fn forget_in_daemon(home: &Path, session: &str, worktree: Option<&str>) {
     if let Ok(Some(mut c)) = Client::connect_existing(home) {
-        let _ = c.call("forget", json!({ "session": session }));
+        let _ = c.call(
+            "forget",
+            json!({ "session": session, "worktree": worktree }),
+        );
     }
 }
 

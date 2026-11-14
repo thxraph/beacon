@@ -80,7 +80,11 @@ impl Ops {
             let Some(session) = params["session"].as_str() else {
                 bail!("the request has no session");
             };
-            return Ok(Value::String(self.served.forget(session)));
+            let mut text = self.served.forget(session);
+            if let Some(root) = params["worktree"].as_str() {
+                text = format!("{text}; {}", self.served.forget_worktree(root));
+            }
+            return Ok(Value::String(text));
         }
         if !matches!(method, "locate" | "read" | "note" | "schema") {
             return self.answer(method, params, &mut None);

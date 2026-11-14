@@ -261,8 +261,12 @@ fn a_markdown_section_read_twice_gets_the_marker() {
 
 /// `beacon hook session-start` with `source`; expects exit 0 and nothing on stderr.
 fn session_start(repo: &Path, home: &Path, source: &str) -> Output {
+    session_start_as(repo, home, source, "sess-1")
+}
+
+fn session_start_as(repo: &Path, home: &Path, source: &str, session: &str) -> Output {
     let input = json!({
-        "session_id": "sess-1",
+        "session_id": session,
         "transcript_path": "/home/u/.claude/projects/p/sess-1.jsonl",
         "cwd": repo.to_string_lossy(),
         "hook_event_name": "SessionStart",
@@ -299,6 +303,21 @@ fn clear_and_compact_make_a_running_daemon_forget_the_session() {
         session_start(&repo, &home, source_kind);
         assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
     }
+}
+
+/// After `/clear` the hook reports a new session id while the MCP process keeps its old one:
+/// the clear forgets every session of the worktree, and a compact under another id does not.
+#[test]
+fn a_clear_under_a_new_session_id_forgets_the_worktrees_sessions() {
+    let (repo, home) = setup("hook-clear");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
+    let source = read(&mut c, &repo, Some("sess-1"), sym.clone());
+    session_start_as(&repo, &home, "compact", "sess-2");
+    assert!(read(&mut c, &repo, Some("sess-1"), sym.clone()).contains(MARKER));
+    session_start_as(&repo, &home, "clear", "sess-2");
+    assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
 }
 
 #[test]
