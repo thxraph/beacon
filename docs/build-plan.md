@@ -58,7 +58,7 @@ Order: 2.2 can run beside 1.5; 2.1 next; then 2.3 and 2.4 in parallel.
 | --- | --- | --- | --- |
 | 4.1 Notes | `beacon note` and the `note` tool: decisions (served in the module's pack), dead ends (expire after 14 days), handoffs per branch with a resume block | Tests; notes survive an index rebuild. Tool definitions plus routing rule are now 432 tokens | Done |
 | 4.2 Session dedup | The daemon remembers what each session was served; a repeat `read` of unchanged content returns a one-line marker | Tests with two sessions | Not started |
-| 4.3a Hooks | `beacon hook session-start` (hands the branch's handoff to a new session) and `beacon hook post-tool` (logs path and size, never content); use figures in `beacon ledger` | Tests feed the hook commands the JSON Claude Code sends | Not started |
+| 4.3a Hooks | `beacon hook session-start` (hands the branch's handoff to a new session) and `beacon hook post-tool` (logs path and size, never content); use figures in `beacon ledger` | Tests feed the hook commands the JSON Claude Code sends. `beacon hook post-tool` takes about 30 ms; rows are written straight to `state.db` | Done |
 | 4.3b Task packs | Task-pack proposals from the hook log (files that three or more sessions touch together across modules); approved task packs served by `pack` | Tests on a synthetic log | Not started |
 
 ## M5: init, doctor, run, second repo
