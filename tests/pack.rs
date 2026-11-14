@@ -274,31 +274,31 @@ fn a_card_that_does_not_fit_turns_compact() {
         format!("{API}/cart/pricing.ts  [{pricing}]: priceOf, PriceRule"),
         format!("{API}/cart/model.ts  [{model}]: Cart, CartId"),
     ];
-    assert_eq!(
-        fx.ok(Some("cart"), true, Some(full - 1)),
-        format!("{head}\n{}\n{slots}\n{open}", compact.join("\n"))
-    );
+    let whole = format!("{head}\n{}\n{slots}\n{open}", compact.join("\n"));
+    assert_eq!(fx.ok(Some("cart"), true, Some(full - 1)), whole);
+    // A cut card names the budget at which the whole compact card fits, rounded up to 50.
+    let fits = tokens(&whole).div_ceil(50) * 50;
 
     // Cut from the end of the last files; slots and the open line are kept.
     let budget = tokens(&format!(
-        "{head}\n{}\n{}\n… 4 more left out (budget 99)\n{slots}\n{open}",
+        "{head}\n{}\n{}\n… 4 more left out (budget 99; all fit in {fits})\n{slots}\n{open}",
         compact[0], compact[1]
     ));
     assert_eq!(
         fx.ok(Some("cart"), true, Some(budget)),
         format!(
-            "{head}\n{}\n{}\n… 2 more left out (budget {budget})\n{slots}\n{open}",
+            "{head}\n{}\n{}\n… 2 more left out (budget {budget}; all fit in {fits})\n{slots}\n{open}",
             compact[0], compact[1]
         )
     );
     let budget = tokens(&format!(
-        "{head}\n{}\n{API}/cart/pricing.ts  [{pricing}]: priceOf\n… 3 more left out (budget 99)\n{slots}\n{open}",
+        "{head}\n{}\n{API}/cart/pricing.ts  [{pricing}]: priceOf\n… 3 more left out (budget 99; all fit in {fits})\n{slots}\n{open}",
         compact[0]
     ));
     assert_eq!(
         fx.ok(Some("cart"), true, Some(budget)),
         format!(
-            "{head}\n{}\n{API}/cart/pricing.ts  [{pricing}]: priceOf\n… 3 more left out (budget {budget})\n{slots}\n{open}",
+            "{head}\n{}\n{API}/cart/pricing.ts  [{pricing}]: priceOf\n… 3 more left out (budget {budget}; all fit in {fits})\n{slots}\n{open}",
             compact[0]
         )
     );
@@ -411,7 +411,9 @@ fn a_compact_card_of_80_exports_over_several_files() {
         assert!(source.contains(want), "{source}");
     }
 
-    // Cut: the missing symbols are counted.
+    // Cut: the missing symbols are counted, and the budget that shows them all is named.
+    let fits = tokens(&out).div_ceil(50) * 50;
+    assert_eq!(fx.ok(Some("wide"), true, Some(fits)), out);
     for budget in [200, 150, 100, 60] {
         let out = fx.ok(Some("wide"), true, Some(budget));
         let all: Vec<&str> = out.lines().collect();
@@ -421,9 +423,13 @@ fn a_compact_card_of_80_exports_over_several_files() {
         let shown = names_on(&all[1..all.len() - 2]);
         assert_eq!(
             mark,
-            format!("… {} more left out (budget {budget})", 80 - shown),
+            format!(
+                "… {} more left out (budget {budget}; all fit in {fits})",
+                80 - shown
+            ),
             "{out}"
         );
+        assert!(tokens(&out) <= budget, "{out}");
         // What is shown is a prefix of the uncut lines.
         for (got, want) in all[1..all.len() - 2].iter().zip(&lines) {
             assert!(want.starts_with(got), "{got}");

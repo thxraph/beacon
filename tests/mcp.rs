@@ -311,6 +311,57 @@ fn a_session_through_the_mcp_process() {
 }
 
 #[test]
+fn read_with_several_targets_through_the_mcp_process() {
+    let (dir, repo, home) = setup("targets");
+    let _guard = Guard(home.clone());
+    let mut mcp = Mcp::start(&repo, &home, Some("test-targets"));
+    mcp.initialize();
+    // The tool definition and the rule point at `targets`, within the cap.
+    let list = mcp.request(2, "tools/list", json!({}))["result"].clone();
+    let read = &list["tools"][1];
+    assert_eq!(read["name"], "read");
+    assert!(read["inputSchema"]["properties"]["targets"].is_object());
+    assert!(read["inputSchema"].get("required").is_none());
+    assert!(read["description"].as_str().unwrap().contains("several"));
+    assert!(beacon::mcp::ROUTING_RULE.contains("`targets`"));
+    assert!(beacon::mcp::overhead_tokens() <= 700);
+
+    let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
+    let r = mcp.call(
+        3,
+        "read",
+        json!({"target": "src/cart.ts:2-2", "targets": ["src/cart.ts#Cart.total", "src/gone.ts:1-2"]}),
+    );
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert_eq!(
+        text(&r),
+        format!(
+            "src/cart.ts:2-2  [{hash}]\nexport class Cart {{\n\n\
+             src/cart.ts:6-8  [{hash}]\n  total(): number {{\n    return this.items.reduce((a, b) => a + b, 0);\n  }}\n\n\
+             src/gone.ts is not a file in this worktree"
+        )
+    );
+    // Neither `target` nor `targets`.
+    let r = mcp.call(4, "read", json!({"symbol": "Cart"}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(text(&r), "read needs a target or targets");
+    mcp.finish();
+
+    // The ledger compares what `read` served with reading the whole files.
+    let out = ledger(&dir, &home);
+    let served: usize = out
+        .lines()
+        .find(|l| l.starts_with("| read |"))
+        .map(|l| l.split('|').map(str::trim).nth(5).unwrap().parse().unwrap())
+        .unwrap();
+    let whole = CART.len().div_ceil(4);
+    let line = format!(
+        "read served {served} tokens; reading the same files whole would be {whole} tokens ("
+    );
+    assert!(out.contains(&line), "{out}");
+}
+
+#[test]
 fn impact_through_the_mcp_process() {
     let (_dir, repo, home) = setup("impact");
     let _guard = Guard(home.clone());

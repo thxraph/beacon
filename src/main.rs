@@ -75,11 +75,12 @@ fn main() {
         Command::Read {
             target,
             symbol,
+            and,
             budget,
             again,
         } => {
-            let params =
-                json!({"target": target, "symbol": symbol, "budget": budget, "again": again});
+            let params = json!({"target": target, "symbol": symbol, "targets": and,
+                "budget": budget, "again": again});
             exit_on_error("read", call("read", params))
         }
         Command::Schema { name, budget } => {

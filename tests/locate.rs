@@ -4,7 +4,7 @@ use beacon::budget::tokens;
 use beacon::git::{self, Checkout};
 use beacon::locate::{Kind, Query, locate};
 use beacon::profile::Repo;
-use beacon::read::{Target, read};
+use beacon::read::{Request, Target, read, read_many, read_request};
 use beacon::store::{self, Store};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -768,4 +768,193 @@ fn the_text_stage_reads_the_files_where_the_terms_meet_first() {
     );
     // 30 files read, at most 3 pointers each.
     assert_eq!(lines.len(), 3 + 29 * 2, "{out}");
+}
+
+// --- read with several targets ---
+
+fn read_req(store: &Store, c: &Checkout, req: Request) -> String {
+    read_request(store, c, &Repo::default(), &req).unwrap()
+}
+
+fn targets(list: &[&str]) -> Request {
+    Request {
+        targets: Some(list.iter().map(|t| t.to_string()).collect()),
+        ..Request::default()
+    }
+}
+
+/// `function big()` over 300 lines of about 44 bytes: some 3,300 tokens.
+fn big() -> String {
+    let mut s = String::from("export function big(): number {\n  let n = 0;\n");
+    for i in 0..300 {
+        s.push_str(&format!("  n += {i:04}; // a line that takes some room\n"));
+    }
+    s.push_str("  return n;\n}\n");
+    s
+}
+
+#[test]
+fn several_targets_in_order_with_a_failing_one_and_path_hash_symbol() {
+    let (dir, repo) = setup("read_many", &[("src/cart.ts", CART)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let total = read_target(&store, &c, "src/cart.ts:8-10").unwrap();
+    let by_symbol = read(
+        &store,
+        &c,
+        &Repo::default(),
+        &Target {
+            target: "src/cart.ts".into(),
+            symbol: Some("emptyCart".into()),
+            budget: None,
+        },
+    )
+    .unwrap();
+    // `path#symbol` is a target too.
+    assert_eq!(
+        read_target(&store, &c, "src/cart.ts#emptyCart").unwrap(),
+        by_symbol
+    );
+    assert_eq!(
+        read_target(&store, &c, "./src/cart.ts#Cart.total").unwrap(),
+        total
+    );
+
+    // `target` first, then `targets`, separated by one empty line; a failure is one line.
+    let out = read_req(
+        &store,
+        &c,
+        Request {
+            target: Some("src/cart.ts".into()),
+            symbol: Some("emptyCart".into()),
+            targets: Some(vec![
+                "src/nowhere.ts:1-2".into(),
+                "src/cart.ts:8-10".into(),
+                "src/cart.ts#nope".into(),
+            ]),
+            budget: None,
+        },
+    );
+    assert_eq!(
+        out,
+        format!(
+            "{by_symbol}\n\nsrc/nowhere.ts is not a file in this worktree\n\n{total}\n\nno symbol named nope in src/cart.ts"
+        )
+    );
+
+    // One target is answered exactly as `read` answers it, errors included.
+    let one = Request {
+        target: Some("src/cart.ts:8-10".into()),
+        ..Request::default()
+    };
+    assert_eq!(read_req(&store, &c, one), total);
+    assert_eq!(read_req(&store, &c, targets(&["src/cart.ts:8-10"])), total);
+    let err = read_request(
+        &store,
+        &c,
+        &Repo::default(),
+        &targets(&["src/nowhere.ts:1-2"]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "src/nowhere.ts is not a file in this worktree"
+    );
+    let none = read_request(&store, &c, &Repo::default(), &Request::default()).unwrap_err();
+    assert_eq!(none.to_string(), "read needs a target or targets");
+
+    // The whole files' bytes, each file once; a failed target counts nothing.
+    let (_, bytes) = read_many(
+        &store,
+        &c,
+        &Repo::default(),
+        &targets(&[
+            "src/cart.ts:8-10",
+            "src/cart.ts#emptyCart",
+            "src/nowhere.ts:1-2",
+        ]),
+        |r| r.render().0,
+    )
+    .unwrap();
+    assert_eq!(bytes, CART.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_default_budget_grows_with_the_targets_up_to_four_times() {
+    let big = big();
+    let (dir, repo) = setup(
+        "read_budget",
+        &[("src/big.ts", &big), ("src/cart.ts", CART)],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    // The answer without its `… ` lines, which the budget does not count.
+    let body = |out: &str| -> usize {
+        let kept: Vec<&str> = out.lines().filter(|l| !l.starts_with("… ")).collect();
+        tokens(&kept.join("\n"))
+    };
+    // One target: the answer budget.
+    let one = read_req(&store, &c, targets(&["src/big.ts#big"]));
+    assert!(body(&one) <= 800 && body(&one) > 750, "{}", tokens(&one));
+    // Two: twice it, all of it to the first; the second does not fit and is named.
+    let two = read_req(
+        &store,
+        &c,
+        targets(&["src/big.ts#big", "src/cart.ts#emptyCart"]),
+    );
+    assert!(body(&two) <= 1600 && body(&two) > 1550, "{}", body(&two));
+    assert!(
+        two.ends_with("\n… 1 more left out (budget 1600): src/cart.ts#emptyCart"),
+        "{two}"
+    );
+    // Six: at most four times it.
+    let six = read_req(
+        &store,
+        &c,
+        targets(&[
+            "src/big.ts#big",
+            "src/cart.ts:8-10",
+            "src/cart.ts#emptyCart",
+            "src/cart.ts:1-1",
+            "src/cart.ts#Cart",
+            "src/cart.ts#Cart.total",
+        ]),
+    );
+    assert!(body(&six) <= 3200 && body(&six) > 3150, "{}", body(&six));
+    assert!(
+        six.ends_with(
+            "\n… 5 more left out (budget 3200): src/cart.ts:8-10, src/cart.ts#emptyCart, src/cart.ts:1-1, src/cart.ts#Cart, src/cart.ts#Cart.total"
+        ),
+        "{six}"
+    );
+    // Small targets all fit their default budget.
+    let small = read_req(
+        &store,
+        &c,
+        targets(&["src/cart.ts:8-10", "src/cart.ts#emptyCart"]),
+    );
+    assert!(!small.contains("left out"), "{small}");
+    // An explicit budget is for the whole answer.
+    let total = read_target(&store, &c, "src/cart.ts:8-10").unwrap();
+    let cut = read_req(
+        &store,
+        &c,
+        Request {
+            budget: Some(tokens(&total) + 5),
+            ..targets(&[
+                "src/cart.ts:8-10",
+                "src/cart.ts#emptyCart",
+                "src/big.ts#big",
+            ])
+        },
+    );
+    assert_eq!(
+        cut,
+        format!(
+            "{total}\n… 2 more left out (budget {}): src/cart.ts#emptyCart, src/big.ts#big",
+            tokens(&total) + 5
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

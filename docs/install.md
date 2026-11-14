@@ -33,7 +33,7 @@ beacon init
 
 It prints what it does, step by step:
 
-1. **Profile.** If a profile already applies to the repo it says which and leaves it alone. Otherwise it proposes one from the tracked files (modules, schema file, test command, exclusions), prints it and writes it to `~/.beacon/profiles/<repo>.toml`. Review that file; [profile.md](profile.md) explains every key. It is never overwritten by a later `init`.
+1. **Profile.** If a profile already applies to the repo it says which and leaves it alone. Otherwise it proposes one from the tracked files (modules and the files that hold their public surface, schema file, test command, exclusions), prints it and writes it to `~/.beacon/profiles/<repo>.toml`. Review that file; [profile.md](profile.md) explains every key. It is never overwritten by a later `init`.
 2. **Index.** It starts the daemon if needed and indexes the worktree.
 3. **Agent integration.** It lists what it will add and where:
    - the MCP server `beacon` in `~/.claude.json`,

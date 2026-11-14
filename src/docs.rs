@@ -53,9 +53,13 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     };
 
     // Headings.
+    let mut lap = crate::trace::Lap::start();
+    let mut rows = 0;
     let mut seen = HashSet::new();
     for t in &terms {
-        for s in store::sections_with_trail_like(store, t)? {
+        let found = store::sections_with_trail_like(store, t)?;
+        rows += found.len();
+        for s in found {
             let Some(at) = by_blob.get(&s.blob_id) else {
                 continue;
             };
@@ -79,6 +83,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         }
     }
 
+    crate::trace::add("section_rows", rows);
+    lap.lap("headings");
+
     // Text: each matching line counts for the section whose own range holds it.
     let mut line_terms: HashMap<(i64, usize), HashSet<usize>> = HashMap::new();
     let long: Vec<String> = terms
@@ -88,6 +95,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         .collect();
     if !long.is_empty() {
         let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long, TEXT_BLOBS)?;
+        lap.lap("fulltext");
+        crate::trace::add("text_files", blobs.len());
         if !blobs.is_empty() {
             for (blob, text) in blobs {
                 let at = &by_blob[&blob];
@@ -129,15 +138,21 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         }
     }
 
+    lap.lap("text");
+
     // Paths: the file's first section.
+    let mut path_files = 0;
     for (file, f) in files.iter().enumerate() {
         let path = f.path.to_lowercase();
         if terms.iter().any(|t| path.contains(t.as_str()))
             && let Some(first) = store::sections_of(store, f.blob_id)?.first()
         {
+            path_files += 1;
             add(file, first, 20);
         }
     }
+    crate::trace::add("path_files", path_files);
+    lap.lap("paths");
 
     // Covered terms in all, then those in the trail alone.
     let mut ranked: Vec<((usize, usize), Cand)> = cands
@@ -174,6 +189,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             .then(a.section.start.cmp(&b.section.start))
     });
 
+    crate::trace::add("hits", ranked.len());
+    lap.lap("score");
     if ranked.is_empty() {
         return Ok(format!("nothing found for \"{whole}\""));
     }
@@ -181,7 +198,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         let (f, s) = (&files[c.file], &c.section);
         pointer::format(&f.path, s.start, s.end, &s.trail, &f.hash)
     });
-    Ok(cut(&head, lines, budget))
+    let out = cut(&head, lines, budget);
+    lap.lap("format");
+    Ok(out)
 }
 
 /// The last heading of a trail.
