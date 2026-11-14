@@ -119,6 +119,12 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/report.rs`: Markdown table, number formatting and percentile helpers shared by the reports.
 - `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
 - `src/home.rs`: Beacon's state folder: `BEACON_HOME` or `~/.beacon`.
+- `src/ipc.rs`: the daemon's local socket name per Beacon home, and listen and connect through `interprocess`.
+- `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
+- `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process.
+- `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first.
+- `examples/daemon_client.rs`: a short-lived client that `tests/daemon.rs` runs.
+- `tests/daemon.rs`: daemon lifecycle, protocol and client tests.
 - `src/git.rs`: finds a worktree and reads its index entries, working-tree changes and blobs through `gix`, read-only.
 - `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view).
 - `src/store/sync.rs`: brings one worktree's view and the blob table up to date with git in one transaction.

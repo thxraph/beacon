@@ -1,0 +1,142 @@
+//! The thin client every session uses to reach its home's daemon.
+
+use crate::daemon::{ExeStamp, spawn};
+use anyhow::{Context, Result, anyhow, bail};
+use interprocess::local_socket::Stream;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+pub struct Client {
+    conn: BufReader<Stream>,
+    next_id: u64,
+}
+
+/// Whether a daemon started from an executable with `daemon` stamp must be replaced by one
+/// started from the executable with `own` stamp.
+pub fn needs_restart(daemon: &ExeStamp, own: &ExeStamp) -> bool {
+    daemon != own
+}
+
+impl Client {
+    /// Connects to the home's daemon, starting one from the current executable if none is
+    /// running, and replacing it if it runs an older build.
+    pub fn connect(home: &Path) -> Result<Client> {
+        Client::connect_exe(home, &std::env::current_exe()?)
+    }
+
+    /// `connect`, with `exe` as the Beacon binary to start and to compare stamps against.
+    pub fn connect_exe(home: &Path, exe: &Path) -> Result<Client> {
+        std::fs::create_dir_all(home).with_context(|| format!("{}", home.display()))?;
+        let own = ExeStamp::of(exe)?;
+        let mut client = Client::connect_or_spawn(home, exe)?;
+        let ping = client.call("ping", Value::Null)?;
+        let theirs: ExeStamp = serde_json::from_value(ping["exe_stamp"].clone())
+            .context("the daemon's ping has no exe_stamp")?;
+        if !needs_restart(&theirs, &own) {
+            return Ok(client);
+        }
+        // Another client may be replacing it too; either way, wait for the name to be free.
+        let _ = client.call("shutdown", Value::Null);
+        drop(client);
+        let deadline = Instant::now() + WAIT;
+        while crate::ipc::connect(home).is_ok() {
+            if Instant::now() > deadline {
+                bail!("the old Beacon daemon for {} did not stop", home.display());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Client::connect_or_spawn(home, exe)
+    }
+
+    /// Connects only if a daemon is running; never starts one.
+    pub fn connect_existing(home: &Path) -> Result<Option<Client>> {
+        Ok(crate::ipc::connect(home).ok().map(Client::new))
+    }
+
+    fn connect_or_spawn(home: &Path, exe: &Path) -> Result<Client> {
+        if let Ok(conn) = crate::ipc::connect(home) {
+            return Ok(Client::new(conn));
+        }
+        let spawned = spawn::spawn_detached(home, exe)?;
+        let deadline = Instant::now() + WAIT;
+        let mut client = loop {
+            match crate::ipc::connect(home) {
+                Ok(conn) => break Client::new(conn),
+                Err(e) if Instant::now() > deadline => {
+                    return Err(e).with_context(|| {
+                        format!("the Beacon daemon for {} did not start", home.display())
+                    });
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        // If another client's daemon won the race, wait for ours to give up, so it cannot
+        // bind later (after that one stopped) and run with nobody knowing.
+        let pid = client.call("ping", Value::Null)?["pid"].as_u64();
+        if pid != Some(u64::from(spawned)) {
+            let deadline = Instant::now() + WAIT;
+            while spawn::is_alive(spawned) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(client)
+    }
+
+    fn new(conn: Stream) -> Client {
+        Client {
+            conn: BufReader::new(conn),
+            next_id: 1,
+        }
+    }
+
+    /// Sends one request and waits for its response.
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut line = json!({"id": id, "method": method, "params": params}).to_string();
+        line.push('\n');
+        let conn = self.conn.get_mut();
+        conn.write_all(line.as_bytes())?;
+        conn.flush()?;
+        line.clear();
+        if self.conn.read_line(&mut line)? == 0 {
+            bail!("the Beacon daemon closed the connection");
+        }
+        let mut resp: Value = serde_json::from_str(&line).context("bad response")?;
+        if resp["id"] != json!(id) {
+            bail!("response id {} does not match request {id}", resp["id"]);
+        }
+        if let Some(e) = resp.get("error") {
+            return Err(anyhow!("{}", e.as_str().unwrap_or_default()));
+        }
+        Ok(resp["result"].take())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_only_when_the_stamp_differs() {
+        let a = ExeStamp {
+            size: 10,
+            modified_ns: 5,
+        };
+        assert!(!needs_restart(&a, &a.clone()));
+        let newer = ExeStamp {
+            modified_ns: 6,
+            ..a.clone()
+        };
+        assert!(needs_restart(&a, &newer));
+        let bigger = ExeStamp {
+            size: 11,
+            ..a.clone()
+        };
+        assert!(needs_restart(&a, &bigger));
+    }
+}

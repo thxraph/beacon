@@ -7,7 +7,11 @@ fn main() {
     let name = match Cli::parse().command {
         Command::Init => "init",
         Command::Index => return exit_on_error("index", index()),
-        Command::Status => return exit_on_error("status", status()),
+        Command::Status => {
+            let result = status();
+            println!("{}", daemon_status());
+            return exit_on_error("status", result);
+        }
         Command::Locate { .. } => "locate",
         Command::Pack { .. } => "pack",
         Command::Read { .. } => "read",
@@ -56,6 +60,7 @@ fn main() {
         }
         Command::Doctor => "doctor",
         Command::Serve { .. } => "serve",
+        Command::Daemon { stop } => return exit_on_error("daemon", daemon(stop)),
     };
     eprintln!("beacon {name}: not implemented yet");
     std::process::exit(2);
@@ -112,6 +117,37 @@ fn status() -> anyhow::Result<()> {
         info.blobs, info.indexed, info.skipped, info.unindexed
     );
     println!("symbols: {}", info.symbols);
+    Ok(())
+}
+
+/// The last line of `beacon status`; never starts the daemon.
+fn daemon_status() -> String {
+    let ping = beacon::home::dir().and_then(|home| {
+        beacon::client::Client::connect_existing(&home)?
+            .map(|mut c| c.call("ping", serde_json::Value::Null))
+            .transpose()
+    });
+    match ping {
+        Ok(Some(p)) => format!(
+            "daemon: running (pid {}, up {}s)",
+            p["pid"], p["uptime_seconds"]
+        ),
+        _ => "daemon: not running".to_string(),
+    }
+}
+
+fn daemon(stop: bool) -> anyhow::Result<()> {
+    let home = beacon::home::dir()?;
+    if !stop {
+        return beacon::daemon::run(&home, |method, _| anyhow::bail!("unknown method {method}"));
+    }
+    match beacon::client::Client::connect_existing(&home)? {
+        Some(mut c) => {
+            c.call("shutdown", serde_json::Value::Null)?;
+            println!("stopped the Beacon daemon for {}", home.display());
+        }
+        None => println!("no Beacon daemon is running for {}", home.display()),
+    }
     Ok(())
 }
 

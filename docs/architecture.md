@@ -14,6 +14,9 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/bench.rs` | Runs suite tasks through headless Claude Code and records what each run cost. Holds the shell helper, one of the few OS-specific spots. |
 | `src/report.rs` | Markdown table, number formatting and percentile helpers shared by the two reports. |
 | `src/home.rs` | Beacon's state folder: `BEACON_HOME` if set, else `~/.beacon`. |
+| `src/ipc.rs` | The daemon's local socket: its name for a Beacon home, listen and connect. OS-specific. |
+| `src/daemon/` | The daemon (`mod.rs`): accept loop, protocol, `ping` and `shutdown`, log. `spawn.rs` starts it detached; OS-specific. |
+| `src/client.rs` | The client a session uses: connects, starts the daemon on demand, and replaces it when the binary changed. |
 | `src/git.rs` | Finds the worktree for a folder and reads its index entries, working-tree changes and blobs through gix. Never writes to the repo. |
 | `src/store/` | The SQLite index database: schema, open, sync of one worktree's view, and the effective path-to-blob view. |
 | `src/index/` | The indexer. Reads each not-yet-indexed blob, parses it with tree-sitter and stores its symbols, import edges and full-text row. |
@@ -59,6 +62,16 @@ Everything derived from file content is stored once per git blob hash, so identi
 | `text_fts` | Rowid = blob id | FTS5 trigram index of the blob's text. Contentless: the text itself stays in git |
 
 `store::sync` brings one worktree up to date in a single transaction: it re-reads the git index only if that file changed, replaces the overlay from a fresh status, and adds unseen hashes to `blob`. `store::effective` returns the view with the overlay applied.
+
+## The daemon
+
+There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; normally a client starts it on demand as a detached process, and `beacon daemon --stop` stops it. `beacon status` ends with a line saying whether it is running. The design is in [decision 0006](decisions/0006-daemon-transport.md).
+
+- **Socket.** The name is `beacon-<16 hex>`, an FNV-1a hash of the home folder's identity. It is a named pipe on Windows and an abstract Unix socket on Linux, so there is no socket file. Only one process can bind the name, which keeps the daemon single: a second one exits with "a Beacon daemon is already running".
+- **Protocol.** Newline-delimited JSON, many requests per connection, answered in order. A request is `{"id", "method", "params"}`; the response is `{"id", "result"}` or `{"id", "error"}`. A line that does not parse gets an error with a null id, and the connection stays open.
+- **Methods.** `ping` returns the pid, the uptime in seconds, the executable's stamp and the version. `shutdown` replies, stops accepting, lets requests in progress finish, and exits. Every other method goes to a handler the caller passes in; this wave's handler rejects them all. A handler error or panic becomes an error response.
+- **Restart.** The stamp is the size and modification time of the daemon's executable, taken at start. A client whose own executable has a different stamp shuts the daemon down and starts a new one, so a rebuilt binary takes over.
+- **Log.** One line per start, stop and error, appended to `<home>/daemon.log`.
 
 ## What comes next (from the spec)
 

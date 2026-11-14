@@ -1,10 +1,13 @@
 pub mod baseline;
 pub mod bench;
 pub mod cli;
+pub mod client;
+pub mod daemon;
 pub mod filekind;
 pub mod git;
 pub mod home;
 pub mod index;
+pub mod ipc;
 pub mod report;
 pub mod store;
 pub mod transcript;
