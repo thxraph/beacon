@@ -29,8 +29,10 @@ fn main() {
             target,
             symbol,
             budget,
+            again,
         } => {
-            let params = json!({"target": target, "symbol": symbol, "budget": budget});
+            let params =
+                json!({"target": target, "symbol": symbol, "budget": budget, "again": again});
             return exit_on_error("read", call("read", params));
         }
         Command::Schema { .. } => "schema",

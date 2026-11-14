@@ -139,11 +139,11 @@ The profile file, where it is looked up, and the three module adapters are descr
 `beacon serve --mcp` is what an agent session starts. It speaks the Model Context Protocol over stdin and stdout: JSON-RPC 2.0, one message per line, written by hand without an SDK or async runtime ([decision 0010](decisions/0010-mcp-by-hand-and-state-file.md)). It implements the `initialize` handshake of protocol revisions 2024-11-05 to 2025-11-25, answering with the client's version when it is one of those and 2025-11-25 otherwise.
 
 - **Messages.** `initialize` (answered at once, without the daemon; only the `tools` capability), `notifications/initialized`, `ping`, `tools/list` and `tools/call`. Any other request gets -32601, so a client probing with the newer revision's `server/discover` falls back to `initialize`; other notifications are ignored. A line that is not JSON gets -32700 and the process carries on. End of stdin ends it with status 0. Nothing but replies is written to stdout.
-- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`) goes to `read`; `note` (`kind`, `text`, `pointers`, `module`) goes to `note`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
+- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`, `again`) goes to `read`; `note` (`kind`, `text`, `pointers`, `module`) goes to `note`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
 - **Daemon connection.** Opened on the first tool call through `Client::connect` (which starts or replaces the daemon) and kept. A call on the kept connection that fails for any reason other than an error answered by the daemon drops the connection and is retried once on a new one, which covers a daemon that replaced itself.
 - **Context.** Each call carries `cwd`, the process's working folder at start, and `session`. The session is `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the stdio MCP servers it starts, or else 16 hex characters from a randomly keyed hash of the pid and the time.
 - **Routing rule.** `assets/routing-rule.md`, embedded in the binary, is sent as the `initialize` result's `instructions`, so the agent gets it without anything being written into its own instruction files. It says when to use `locate` and `read` instead of shell searches and whole-file reads, and when to save a `note`.
-- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 432 now.
+- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 439 now.
 
 ## The state file and the ledger
 
@@ -234,7 +234,7 @@ Decision [0016](decisions/0016-hooks.md) records why hooks work this way. `beaco
 Hook events and fields relied on, checked against the Claude Code hooks reference (code.claude.com/docs/en/hooks and /tools-reference) on 2026-11-14:
 
 - **Common:** `session_id`, `cwd`.
-- **`SessionStart`:** nothing else (it also gets `source`: `startup`, `resume`, `clear`, `compact` or `fork`, unused). Output: `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "<text>"}}` on stdout with exit 0 adds the text to the context before the first prompt. Each hook string is capped at 10,000 characters; longer ones are saved to a file and only a 2,000-character preview is shown.
+- **`SessionStart`:** `source`: `startup`, `resume`, `clear`, `compact` or `fork` (see Session dedup). Output: `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "<text>"}}` on stdout with exit 0 adds the text to the context before the first prompt. Each hook string is capped at 10,000 characters; longer ones are saved to a file and only a 2,000-character preview is shown.
 - **`PostToolUse`:** `tool_name`, `tool_input` and `tool_response`. `Read`, `Edit` and `Write` take `file_path`; `Grep` and `Glob` an optional `path`; `Bash` and `PowerShell` a `command`, with `stdout` in the response. Sizes come from `tool_input.content` (`Write`), `tool_input.new_string` (`Edit`), `tool_response.stdout` (shell) and `tool_response.file.content` (`Read`; this one is what Claude Code sends but the reference does not describe it). `Grep` and `Glob` give no size.
 - **Exit codes:** 0 is success; 2 blocks on events that can block; anything else is a non-blocking error. A command hook marked `"async": true` runs in the background with the same stdin, cannot block, and has no timeout enforced.
 
@@ -267,6 +267,19 @@ Never stored: file content, command text, search patterns, `old_string`/`new_str
 **In `beacon ledger`.** When the window has touch rows, after the ledger part: `sessions seen by the hooks: N, of which M (P%) called a Beacon tool` (hook sessions that also have a ledger row in the window), and a table with one row each for `read`, `search` and `edit`: rows and known bytes through the built-in tools and through the shell (`-` when no size is known). With no touch rows the report is unchanged.
 
 **Speed.** A release build of `beacon hook post-tool` recording a `Read` takes a median 30 ms on Windows (20 runs), an ignored tool 15 ms. Finding the worktree reads only the repository's own git config (`git::discover_fast`): loading the system and installation config costs about 40 ms on Windows.
+
+## Session dedup
+
+Decision [0020](decisions/0020-session-dedup.md) records why. The code is `src/served.rs`.
+
+- **What is remembered.** The daemon keeps in memory, per session, for each blob hash, the line ranges `read` actually sent: after the budget cut, only the lines printed. Ranges are kept sorted and merged, adjacent ones too. Nothing is written to disk: a restarted daemon has forgotten everything and serves again. A session not seen (by a `read`) for 24 hours is dropped the next time any session is recorded.
+- **Sessions.** Every request carries `session`: the MCP process sends its session id, the command line sends nothing, which counts as `cli`. `cli` is never deduplicated.
+- **The marker.** After the pointer or symbol is resolved against the current file (and the file's text is read, so a file edited inside the refresh window still fails as before), a range lying entirely inside what this session was sent for the same blob is answered with one line:
+  `<path>:<start>-<end>  [<hash7>]  already served to this session, unchanged; pass again=true to get it anyway`.
+  A changed file has another blob hash, so it is served in full, a moved symbol included. A range that only partly overlaps is served in full. The end is first cut to the file's last line, as for any `read`. The ledger row is written as for any `read`, with the marker as the served text.
+- **`again`.** `read` with `again: true` always sends the source (and records it). `beacon read --again` exists for symmetry and does nothing, since the command line is never deduplicated.
+- **`forget`.** The daemon method `forget` with a `session` drops what that session was sent and answers `forgot session <id>`; it needs no `cwd` and writes no ledger row.
+- **The hook.** `beacon hook session-start` with `source` `clear` or `compact` asks a running daemon (`Client::connect_existing`, never starting one) to `forget` the hook's `session_id`, before anything else; any failure is ignored and the hook's output is unchanged. Per the Claude Code environment variables reference (checked 2026-11-14), `CLAUDE_CODE_SESSION_ID` in hooks matches their `session_id` and "is updated on `/clear`", while "an MCP server subprocess retains the ID it was spawned with". So this works after a compaction, but after `/clear` the hook forgets the new id and the MCP process keeps sending the old one: the agent gets markers for text it no longer has until it passes `again`, or the session goes idle for 24 hours.
 
 ## What comes next (from the spec)
 

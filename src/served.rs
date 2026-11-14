@@ -1,0 +1,181 @@
+//! Session dedup: what each agent session was served by `read`, kept in the daemon's memory,
+//! so a repeated `read` of unchanged lines is answered with one line instead of the source.
+
+use crate::client::Client;
+use crate::git::{Checkout, Hash};
+use crate::pointer;
+use crate::profile::Repo;
+use crate::read::{self, Target};
+use crate::store::Store;
+use anyhow::Result;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// A session not seen for this long is dropped the next time any session is recorded.
+const IDLE: Duration = Duration::from_secs(24 * 3600);
+
+/// The session id of the command line, which is never deduplicated.
+pub const CLI: &str = "cli";
+
+#[derive(Default)]
+pub struct Served {
+    sessions: Mutex<HashMap<String, Session>>,
+}
+
+struct Session {
+    seen: Instant,
+    /// Per blob: the line ranges sent, sorted, merged and inclusive.
+    blobs: HashMap<Hash, Vec<(usize, usize)>>,
+}
+
+impl Served {
+    /// Whether `session` was already sent every line of `start..=end` of `blob`.
+    pub fn is_repeat(
+        &self,
+        session: &str,
+        blob: &Hash,
+        start: usize,
+        end: usize,
+        now: Instant,
+    ) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = sessions.get_mut(session) else {
+            return false;
+        };
+        s.seen = now;
+        s.blobs
+            .get(blob)
+            .is_some_and(|ranges| ranges.iter().any(|&(a, b)| a <= start && end <= b))
+    }
+
+    /// Remembers that `session` was sent `start..=end` of `blob`, and drops sessions idle for
+    /// 24 hours.
+    pub fn record(&self, session: &str, blob: &Hash, start: usize, end: usize, now: Instant) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, s| now.saturating_duration_since(s.seen) < IDLE);
+        let s = sessions
+            .entry(session.to_string())
+            .or_insert_with(|| Session {
+                seen: now,
+                blobs: HashMap::new(),
+            });
+        s.seen = now;
+        let ranges = s.blobs.entry(*blob).or_default();
+        ranges.push((start, end));
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for &(a, b) in ranges.iter() {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        *ranges = merged;
+    }
+
+    /// Drops everything remembered for `session`.
+    pub fn forget(&self, session: &str) -> String {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.remove(session);
+        format!("forgot session {session}")
+    }
+
+    /// The daemon's `read`: the source, or one line when `session` was already sent all of it
+    /// from the same blob. `again` and the `cli` session always get the source.
+    pub fn read(
+        &self,
+        session: &str,
+        again: bool,
+        store: &Store,
+        checkout: &Checkout,
+        repo: &Repo,
+        t: &Target,
+    ) -> Result<String> {
+        let r = read::resolve(store, checkout, repo, t)?;
+        let hash = &r.file.hash;
+        if session == CLI {
+            return Ok(r.render().0);
+        }
+        if !again && self.is_repeat(session, hash, r.start, r.end, Instant::now()) {
+            return Ok(format!(
+                "{}  already served to this session, unchanged; pass again=true to get it anyway",
+                pointer::format(&r.file.path, r.start, r.end, "", hash)
+            ));
+        }
+        let (text, last) = r.render();
+        self.record(session, hash, r.start, last, Instant::now());
+        Ok(text)
+    }
+}
+
+/// Asks the home's daemon, if one is running, to forget `session`; never starts one and
+/// ignores every failure.
+pub fn forget_in_daemon(home: &Path, session: &str) {
+    if let Ok(Some(mut c)) = Client::connect_existing(home) {
+        let _ = c.call("forget", json!({ "session": session }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: Hash = [1; 20];
+    const B: Hash = [2; 20];
+
+    #[test]
+    fn a_contained_range_is_a_repeat_and_a_partly_overlapping_one_is_not() {
+        let s = Served::default();
+        let now = Instant::now();
+        assert!(!s.is_repeat("s", &A, 1, 5, now));
+        s.record("s", &A, 10, 20, now);
+        assert!(s.is_repeat("s", &A, 10, 20, now));
+        assert!(s.is_repeat("s", &A, 12, 15, now));
+        assert!(!s.is_repeat("s", &A, 5, 12, now));
+        assert!(!s.is_repeat("s", &A, 18, 25, now));
+        assert!(!s.is_repeat("s", &B, 12, 15, now));
+        assert!(!s.is_repeat("t", &A, 12, 15, now));
+    }
+
+    #[test]
+    fn adjacent_and_overlapping_ranges_merge() {
+        let s = Served::default();
+        let now = Instant::now();
+        s.record("s", &A, 1, 10, now);
+        s.record("s", &A, 11, 20, now);
+        s.record("s", &A, 30, 40, now);
+        assert!(s.is_repeat("s", &A, 5, 15, now));
+        assert!(!s.is_repeat("s", &A, 15, 30, now));
+        s.record("s", &A, 18, 32, now);
+        assert!(s.is_repeat("s", &A, 1, 40, now));
+        let sessions = s.sessions.lock().unwrap();
+        assert_eq!(sessions["s"].blobs[&A], vec![(1, 40)]);
+    }
+
+    #[test]
+    fn forget_drops_the_session_only() {
+        let s = Served::default();
+        let now = Instant::now();
+        s.record("s", &A, 1, 10, now);
+        s.record("t", &A, 1, 10, now);
+        assert_eq!(s.forget("s"), "forgot session s");
+        assert!(!s.is_repeat("s", &A, 1, 10, now));
+        assert!(s.is_repeat("t", &A, 1, 10, now));
+    }
+
+    #[test]
+    fn a_session_idle_for_24_hours_is_dropped_when_another_is_recorded() {
+        let s = Served::default();
+        let t0 = Instant::now();
+        s.record("old", &A, 1, 10, t0);
+        s.record("busy", &A, 1, 10, t0);
+        let later = t0 + IDLE - Duration::from_secs(1);
+        assert!(s.is_repeat("busy", &A, 1, 10, later));
+        s.record("other", &B, 1, 1, t0 + IDLE);
+        assert!(!s.is_repeat("old", &A, 1, 10, t0 + IDLE));
+        assert!(s.is_repeat("busy", &A, 1, 10, t0 + IDLE));
+    }
+}

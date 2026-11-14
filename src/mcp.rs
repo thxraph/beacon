@@ -40,7 +40,8 @@ pub fn tools() -> Value {
                 "properties": {
                     "target": {"type": "string", "description": "Pointer line or path"},
                     "symbol": {"type": "string"},
-                    "budget": {"type": "integer", "description": "Max tokens (default 800)"}
+                    "budget": {"type": "integer", "description": "Max tokens (default 800)"},
+                    "again": {"type": "boolean"}
                 },
                 "required": ["target"]
             }
@@ -183,6 +184,7 @@ impl Server {
                 "target": args["target"],
                 "symbol": args["symbol"],
                 "budget": args["budget"],
+                "again": args["again"],
             }),
             "note" => json!({
                 "kind": args["kind"],

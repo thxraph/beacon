@@ -21,6 +21,7 @@ pub mod profile;
 pub mod read;
 pub mod report;
 pub mod run;
+pub mod served;
 pub mod state;
 pub mod store;
 pub mod transcript;

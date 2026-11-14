@@ -1,0 +1,372 @@
+//! Session dedup of `read` through the daemon, the session-start hook and the MCP process.
+//! Each test uses its own Beacon home and repo, and stops its daemon in a guard.
+
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
+use beacon::git::discover;
+use beacon::note::{self, Kind};
+use beacon::state::State;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const ALPHA: &str =
+    "export function alpha() {\n  const a = 1;\n  const b = 2;\n  return a + b;\n}\n";
+const GUIDE: &str =
+    "# Guide\n\nWelcome.\n\n## Install\n\nRun the installer.\n\n## Usage\n\nCall it.\n";
+const MARKER: &str = "already served to this session, unchanged; pass again=true to get it anyway";
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_beacon"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `beta`: a 40-line function, long enough for a small budget to cut.
+fn beta() -> String {
+    let mut s = "export function beta() {\n".to_string();
+    for i in 0..38 {
+        s.push_str(&format!("  const value{i} = {i} * 1000 + 7;\n"));
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// A fresh folder holding `repo/` with the test files committed; returns the repo and the
+/// Beacon home.
+fn setup(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-served-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    std::fs::write(repo.join("src/a.ts"), ALPHA).unwrap();
+    std::fs::write(repo.join("src/b.ts"), beta()).unwrap();
+    std::fs::write(repo.join("docs/guide.md"), GUIDE).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    (repo, dir.join("home"))
+}
+
+/// Stops the home's daemon when dropped and waits for its process to exit.
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
+            return;
+        };
+        let Ok(ping) = c.call("ping", Value::Null) else {
+            return;
+        };
+        let _ = c.call("shutdown", Value::Null);
+        let pid = ping["pid"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!is_alive(pid), "daemon {pid} did not exit");
+    }
+}
+
+fn beacon(repo: &Path, home: &Path, args: &[&str]) -> Output {
+    let out = Command::new(exe())
+        .args(args)
+        .current_dir(repo)
+        .env("BEACON_HOME", home)
+        .env("BEACON_REFRESH_MS", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    out
+}
+
+/// Starts the home's daemon (refreshing on every request) and connects to it.
+fn daemon(repo: &Path, home: &Path) -> Client {
+    beacon(repo, home, &["index"]);
+    Client::connect_existing(home).unwrap().unwrap()
+}
+
+/// A `read` sent to the daemon as `session` would send it.
+fn read(c: &mut Client, repo: &Path, session: Option<&str>, mut params: Value) -> String {
+    params["cwd"] = json!(repo.to_string_lossy());
+    if let Some(s) = session {
+        params["session"] = json!(s);
+    }
+    c.call("read", params)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn hash7(repo: &Path, path: &str) -> String {
+    git(repo, &["hash-object", path])[..7].to_string()
+}
+
+#[test]
+fn a_repeated_read_gets_the_marker_and_again_gets_the_source() {
+    let (repo, home) = setup("repeat");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let h = hash7(&repo, "src/a.ts");
+    let source = format!("src/a.ts:1-5  [{h}]\n{}", ALPHA.trim_end());
+    let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
+    assert_eq!(read(&mut c, &repo, Some("s1"), sym.clone()), source);
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), sym.clone()),
+        format!("src/a.ts:1-5  [{h}]  {MARKER}")
+    );
+    let again = json!({"target": "src/a.ts", "symbol": "alpha", "again": true});
+    assert_eq!(read(&mut c, &repo, Some("s1"), again), source);
+
+    // A narrower pointer inside the symbol is a repeat, and so is one past the file's end.
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), json!({"target": "src/a.ts:2-3"})),
+        format!("src/a.ts:2-3  [{h}]  {MARKER}")
+    );
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), json!({"target": "src/a.ts:1-9"})),
+        format!("src/a.ts:1-5  [{h}]  {MARKER}")
+    );
+
+    // A partly overlapping range is served in full.
+    read(&mut c, &repo, Some("s1"), json!({"target": "src/b.ts:1-3"}));
+    let overlap = read(&mut c, &repo, Some("s1"), json!({"target": "src/b.ts:2-5"}));
+    assert_eq!(overlap.lines().count(), 5, "{overlap}");
+}
+
+#[test]
+fn only_fully_printed_lines_count() {
+    let (repo, home) = setup("budget");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let h = hash7(&repo, "src/b.ts");
+    let cut = json!({"target": "src/b.ts", "symbol": "beta", "budget": 50});
+    let first = read(&mut c, &repo, Some("s1"), cut.clone());
+    let rest = first
+        .lines()
+        .last()
+        .and_then(|l| l.split("(read ").nth(1))
+        .and_then(|l| l.strip_suffix(" for the rest)"))
+        .unwrap_or_else(|| panic!("not cut: {first}"))
+        .to_string();
+    assert_eq!(read(&mut c, &repo, Some("s1"), cut.clone()), first);
+
+    // The printed part alone is a repeat.
+    let next: usize = rest["src/b.ts:".len()..]
+        .split('-')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let printed = format!("src/b.ts:1-{}", next - 1);
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), json!({"target": printed})),
+        format!("{printed}  [{h}]  {MARKER}")
+    );
+
+    // Once the rest was printed too, the whole symbol is a repeat.
+    let all = json!({"target": rest, "budget": 5000});
+    assert!(!read(&mut c, &repo, Some("s1"), all).contains(MARKER));
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), cut),
+        format!("src/b.ts:1-40  [{h}]  {MARKER}")
+    );
+}
+
+#[test]
+fn an_edited_file_is_served_again() {
+    let (repo, home) = setup("edit");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
+    let first = read(&mut c, &repo, Some("s1"), sym.clone());
+    assert!(first.starts_with("src/a.ts:1-5  ["), "{first}");
+    std::fs::write(repo.join("src/a.ts"), format!("// moved\n{ALPHA}")).unwrap();
+    let h = hash7(&repo, "src/a.ts");
+    let second = read(&mut c, &repo, Some("s1"), sym.clone());
+    assert_eq!(second, format!("src/a.ts:2-6  [{h}]\n{}", ALPHA.trim_end()));
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), sym),
+        format!("src/a.ts:2-6  [{h}]  {MARKER}")
+    );
+}
+
+#[test]
+fn sessions_are_separate_and_the_cli_is_never_deduplicated() {
+    let (repo, home) = setup("sessions");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
+    let source = read(&mut c, &repo, Some("s1"), sym.clone());
+    assert_eq!(read(&mut c, &repo, Some("s2"), sym.clone()), source);
+    assert!(read(&mut c, &repo, Some("s1"), sym.clone()).contains(MARKER));
+    assert!(read(&mut c, &repo, Some("s2"), sym.clone()).contains(MARKER));
+    for _ in 0..2 {
+        assert_eq!(read(&mut c, &repo, Some("cli"), sym.clone()), source);
+        assert_eq!(read(&mut c, &repo, None, sym.clone()), source);
+        let out = beacon(&repo, &home, &["read", "src/a.ts", "alpha"]);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{source}\n"));
+    }
+}
+
+#[test]
+fn forget_makes_the_next_read_send_the_source() {
+    let (repo, home) = setup("forget");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
+    let source = read(&mut c, &repo, Some("s1"), sym.clone());
+    read(&mut c, &repo, Some("s2"), sym.clone());
+    assert_eq!(
+        c.call("forget", json!({"session": "s1"})).unwrap(),
+        "forgot session s1"
+    );
+    assert_eq!(read(&mut c, &repo, Some("s1"), sym.clone()), source);
+    assert!(read(&mut c, &repo, Some("s2"), sym).contains(MARKER));
+}
+
+#[test]
+fn a_markdown_section_read_twice_gets_the_marker() {
+    let (repo, home) = setup("markdown");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let h = hash7(&repo, "docs/guide.md");
+    let section = json!({"target": "docs/guide.md", "symbol": "Install"});
+    let first = read(&mut c, &repo, Some("s1"), section.clone());
+    assert!(first.contains("Run the installer."), "{first}");
+    let header = first.lines().next().unwrap().to_string();
+    assert!(header.ends_with(&format!("[{h}]")), "{first}");
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), section),
+        format!("{header}  {MARKER}")
+    );
+}
+
+/// `beacon hook session-start` with `source`; expects exit 0 and nothing on stderr.
+fn session_start(repo: &Path, home: &Path, source: &str) -> Output {
+    let input = json!({
+        "session_id": "sess-1",
+        "transcript_path": "/home/u/.claude/projects/p/sess-1.jsonl",
+        "cwd": repo.to_string_lossy(),
+        "hook_event_name": "SessionStart",
+        "source": source,
+        "model": "claude-opus-5"
+    });
+    let mut child = Command::new(exe())
+        .args(["hook", "session-start"])
+        .env("BEACON_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    out
+}
+
+#[test]
+fn clear_and_compact_make_a_running_daemon_forget_the_session() {
+    let (repo, home) = setup("hook");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
+    let source = read(&mut c, &repo, Some("sess-1"), sym.clone());
+    session_start(&repo, &home, "startup");
+    assert!(read(&mut c, &repo, Some("sess-1"), sym.clone()).contains(MARKER));
+    for source_kind in ["clear", "compact"] {
+        session_start(&repo, &home, source_kind);
+        assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
+    }
+}
+
+#[test]
+fn clear_without_a_daemon_changes_nothing() {
+    let (repo, home) = setup("hook-none");
+    let state = State::open(&home.join("state.db")).unwrap();
+    note::save(
+        &state,
+        &discover(&repo).unwrap(),
+        Kind::Handoff,
+        "Goal: dedup.",
+        None,
+        &[],
+        800,
+        note::now(),
+    )
+    .unwrap();
+    drop(state);
+    let startup = session_start(&repo, &home, "startup");
+    assert!(!startup.stdout.is_empty());
+    let clear = session_start(&repo, &home, "clear");
+    assert_eq!(clear.stdout, startup.stdout);
+    assert!(
+        Client::connect_existing(&home).unwrap().is_none(),
+        "a daemon was started"
+    );
+}
+
+#[test]
+fn a_repeated_read_through_the_mcp_process() {
+    let (repo, home) = setup("mcp");
+    let _guard = Guard(home.clone());
+    let mut child = Command::new(exe())
+        .args(["serve", "--mcp"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("CLAUDE_CODE_SESSION_ID", "mcp-session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |id: u64, method: &str, params: Value| -> Value {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    request(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
+    let call = json!({"name": "read", "arguments": {"target": "src/a.ts", "symbol": "alpha"}});
+    let text = |reply: Value| {
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = text(request(2, "tools/call", call.clone()));
+    assert!(first.ends_with(ALPHA.trim_end()), "{first}");
+    let second = text(request(3, "tools/call", call));
+    assert!(second.ends_with(MARKER), "{second}");
+    let again = json!({"name": "read", "arguments": {"target": "src/a.ts", "symbol": "alpha", "again": true}});
+    assert_eq!(text(request(4, "tools/call", again)), first);
+    drop(request);
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(beacon::mcp::overhead_tokens() <= 700);
+}
