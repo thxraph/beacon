@@ -1,12 +1,13 @@
 //! The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read`
 //! uses for Markdown files.
 
-use crate::budget::{DEFAULT_BUDGET, tokens};
+use crate::budget::cut;
 use crate::git::{Checkout, SharedReader};
-use crate::locate::{Query, file_text, worktree};
+use crate::locate::{PICKED_BONUS, Query, Scope, file_text, scope};
 use crate::pointer::{self, Pointer};
+use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSection};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
@@ -22,18 +23,15 @@ struct Cand {
 }
 
 /// Ranked pointers to sections of the worktree's Markdown files, cut to the budget.
-pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
-    let budget = q.budget.unwrap_or(DEFAULT_BUDGET);
+pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Result<String> {
+    let Scope {
+        terms,
+        budget,
+        files,
+        picked,
+        head,
+    } = scope(store, checkout, repo, q, "docs")?;
     let whole = q.text.trim();
-    let terms: Vec<String> = whole
-        .split_whitespace()
-        .filter(|t| t.chars().count() >= 2)
-        .map(str::to_lowercase)
-        .collect();
-    let files: Vec<File> = store::files(store, worktree(store, checkout)?)?
-        .into_iter()
-        .filter(|f| f.kind == "docs" && f.indexed)
-        .collect();
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         by_blob.entry(f.blob_id).or_default().push(i);
@@ -151,7 +149,10 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
 
     let mut ranked: Vec<(usize, Cand)> = cands
         .into_values()
-        .map(|c| {
+        .map(|mut c| {
+            if picked[c.file] {
+                c.score += PICKED_BONUS;
+            }
             let mut covered = covered_in(&c.section.trail);
             covered.extend(covered_in(&files[c.file].path));
             if let Some(more) = line_terms.get(&(c.section.blob_id, c.section.start)) {
@@ -172,30 +173,11 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
     if ranked.is_empty() {
         return Ok(format!("nothing found for \"{whole}\""));
     }
-    let mut out = String::new();
-    let mut shown = 0;
-    for (_, c) in &ranked {
-        let f = &files[c.file];
-        let s = &c.section;
-        let line = pointer::format(&f.path, s.start, s.end, &s.trail, &f.hash);
-        let next = if out.is_empty() {
-            line
-        } else {
-            format!("{out}\n{line}")
-        };
-        if shown > 0 && tokens(&next) > budget {
-            break;
-        }
-        out = next;
-        shown += 1;
-    }
-    if shown < ranked.len() {
-        out.push_str(&format!(
-            "\n… {} more left out (budget {budget})",
-            ranked.len() - shown
-        ));
-    }
-    Ok(out)
+    let lines = ranked.iter().map(|(_, c)| {
+        let (f, s) = (&files[c.file], &c.section);
+        pointer::format(&f.path, s.start, s.end, &s.trail, &f.hash)
+    });
+    Ok(cut(&head, lines, budget))
 }
 
 /// The last heading of a trail.
@@ -229,12 +211,7 @@ pub(crate) fn moved(
     p: &Pointer,
     old_hash: &str,
 ) -> Result<(usize, usize)> {
-    let stale = |what: String| {
-        anyhow!(
-            "stale pointer: {} changed and {what}; run locate again",
-            p.path
-        )
-    };
+    let stale = |what: String| crate::read::stale(&p.path, &what);
     let old_blobs = store::blobs_with_prefix(store, old_hash)?;
     if old_blobs.is_empty() {
         return Err(stale("its old version is unknown".into()));

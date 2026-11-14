@@ -31,7 +31,7 @@ Done when (spec): the baseline shows where tokens go, and the task set runs with
 | 1.4 Locate + read | `src/pointer.rs`, `src/locate.rs`, `src/budget.rs`: exact identifier match first, ranking, budget cut with a "N left out" line. Also the daemon's real handler: `index`, `status`, `locate` and `read` go through it, with the repo and worktree registry and a refresh before answering | Golden tests for the pointer line and the budget cut; 10 monorepo queries reviewed by hand; median `locate` under 100 ms; two CLIs in two worktrees get pointers for their own files. On monorepo: about 45 ms per `locate` after process start; a 3,000-file test repo gives a 26 ms median in a release build | Done |
 | 1.5 MCP + ledger | `src/mcp.rs` (`beacon serve --mcp`, hand-written MCP over stdio, `locate` and `read`), the ledger in `state.db`, `beacon ledger` | MCP start under 50 ms; a headless session and a subagent both call the tools; tool definitions plus routing rule against the 700-token target. Start to `initialize` reply 12.6 ms; tool definitions plus routing rule 297 tokens; a scripted MCP session against monorepo answered `locate`, `read` and a docs query. No real agent session has used it yet | Done |
 | 1.4b Ranking | Multi-word queries rank by how many of the words a result covers; a file whose name equals the query ranks near the top | The ten monorepo queries from wave 1.4 reviewed again by hand. On monorepo, "command center popup", "skills admin dialog" and "invitation token expiry" now lead with the right module; "timeline filter" still does not | Done |
-| 1.6 Cleanup | Removes contents no worktree uses any more, and worktrees whose folder is gone | Temp-repo tests; the index file stops growing after a worktree is deleted | Not started |
+| 1.6 Cleanup | Removes contents no worktree uses any more, and worktrees whose folder is gone | Temp-repo tests; the index file stops growing after a worktree is deleted. Runs on `beacon index` and at most hourly in the daemon | Done |
 
 Order: 1.1, then 1.2 and 1.3 in parallel, then 1.4, then 1.4b and 1.5 in parallel, then 1.6. The on/off comparison that was wave 1.6 is dropped.
 
@@ -39,7 +39,7 @@ Order: 1.1, then 1.2 and 1.3 in parallel, then 1.4, then 1.4b and 1.5 in paralle
 
 | Wave | Builds | Checked by | Status |
 | --- | --- | --- | --- |
-| 2.1 Profile + modules | `~/.beacon/profiles/<repo>.toml` loader; the three module adapters (manifest, directory pattern, package workspaces); `locate --module` and the two-stage `locate`; the profile's exclusions | Fixture repos for each adapter; on monorepo, every manifest module is found with its kind and needs | Not started |
+| 2.1 Profile + modules | `~/.beacon/profiles/<repo>.toml` loader; the three module adapters (manifest, directory pattern, package workspaces); `locate --module` and the two-stage `locate`; the profile's exclusions | Fixture repos for each adapter; on monorepo, every manifest module is found with its kind and needs. On monorepo: 40 modules with kind, needs and summary; `--module projects` finds the timeline code that the plain query misses; `locate` takes about 70 ms for an identifier and 110 to 170 ms for several words, measured in the daemon | Done |
 | 2.2 Docs layer | Markdown split at headings, `locate --kind docs`, `read` of a section (moved here from M3) | Fixture docs give the expected sections; monorepo doc queries reviewed by hand. On monorepo: 2,072 Markdown files, 33,297 sections; the index file grew from 168 MB to 313 MB | Done |
 | 2.3 Schema | Tables, columns, constraints and indexes from the profile's schema dump; `beacon schema` and the `schema` tool | Fixture dump; monorepo tables looked up by hand | Not started |
 | 2.4 Packs + cards | `beacon pack` and the `pack` tool: module packs (1,500 tokens), interface cards from a component's exports (400), hand-written contract cards (400), cached by the contents they were built from | Packs for every monorepo manifest module stay within the cap; cards for `ai_access`, `archiver`, `invitations`, `skills`, `sharing` | Not started |
@@ -56,9 +56,10 @@ Order: 2.2 can run beside 1.5; 2.1 next; then 2.3 and 2.4 in parallel.
 
 | Wave | Builds | Checked by | Status |
 | --- | --- | --- | --- |
-| 4.1 Notes | `beacon note` and the `note` tool: decisions (served in the module's pack), dead ends (expire after 14 days), handoffs per branch with a resume block | Tests; notes survive an index rebuild | Not started |
+| 4.1 Notes | `beacon note` and the `note` tool: decisions (served in the module's pack), dead ends (expire after 14 days), handoffs per branch with a resume block | Tests; notes survive an index rebuild. Tool definitions plus routing rule are now 432 tokens | Done |
 | 4.2 Session dedup | The daemon remembers what each session was served; a repeat `read` of unchanged content returns a one-line marker | Tests with two sessions | Not started |
-| 4.3 Hooks + task packs | `beacon hook session-start` (hands the branch's handoff to a new session) and `beacon hook post-tool` (logs path and size, never content); task-pack proposals from that log; task packs served by `pack` | Tests feed the hook commands the JSON Claude Code sends | Not started |
+| 4.3a Hooks | `beacon hook session-start` (hands the branch's handoff to a new session) and `beacon hook post-tool` (logs path and size, never content); use figures in `beacon ledger` | Tests feed the hook commands the JSON Claude Code sends | Not started |
+| 4.3b Task packs | Task-pack proposals from the hook log (files that three or more sessions touch together across modules); approved task packs served by `pack` | Tests on a synthetic log | Not started |
 
 ## M5: init, doctor, run, second repo
 

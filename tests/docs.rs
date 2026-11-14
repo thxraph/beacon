@@ -5,6 +5,7 @@ use beacon::git::{self, Checkout};
 use beacon::index::md::{Section, sections};
 use beacon::index::{self, IndexStats};
 use beacon::locate::{Kind, Query, locate};
+use beacon::profile::Repo;
 use beacon::read::{Target, read};
 use beacon::store::{self, Store};
 use rusqlite::Connection;
@@ -129,6 +130,7 @@ fn docs(store: &Store, c: &Checkout, text: &str) -> String {
     locate(
         store,
         c,
+        &Repo::default(),
         &Query {
             text: text.to_string(),
             kind: Some(Kind::Docs),
@@ -142,6 +144,7 @@ fn read_section(store: &Store, c: &Checkout, path: &str, name: &str) -> anyhow::
     read(
         store,
         c,
+        &Repo::default(),
         &Target {
             target: path.to_string(),
             symbol: Some(name.to_string()),
@@ -154,6 +157,7 @@ fn read_target(store: &Store, c: &Checkout, target: &str) -> anyhow::Result<Stri
     read(
         store,
         c,
+        &Repo::default(),
         &Target {
             target: target.to_string(),
             ..Target::default()
@@ -186,6 +190,7 @@ fn markdown_is_indexed_once_per_blob_and_only_searched_as_docs() {
     let code = locate(
         &store,
         &c,
+        &Repo::default(),
         &Query {
             text: "install".into(),
             ..Query::default()

@@ -1,8 +1,10 @@
 //! `locate`: ranked pointers for a query, from one worktree's effective view, under a budget.
 
-use crate::budget::{DEFAULT_BUDGET, tokens};
+use crate::budget::cut;
 use crate::git::{Checkout, Reader, SharedReader};
+use crate::modules::Module;
 use crate::pointer;
+use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSymbol};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -69,27 +71,134 @@ pub(crate) fn file_text(reader: &Reader, f: &File) -> Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
-    if q.module.is_some() {
-        bail!("this repo has no modules yet (they come with a profile)");
-    }
-    let want = match q.kind.unwrap_or_default() {
-        Kind::Code => "code",
-        Kind::Tests => "test",
-        Kind::Docs => return crate::docs::locate(store, checkout, q),
-    };
-    let budget = q.budget.unwrap_or(DEFAULT_BUDGET);
-    let whole = q.text.trim();
-    let terms: Vec<String> = whole
+/// What the profile and the modules make of one query.
+pub(crate) struct Scope {
+    /// The query's terms: whitespace-separated, at least 2 characters, lower case.
+    pub terms: Vec<String>,
+    pub budget: usize,
+    /// The indexed files of the asked kind that the query may return.
+    pub files: Vec<File>,
+    /// Per file: whether it is inside a module the query picked.
+    pub picked: Vec<bool>,
+    /// `modules: a, b` when the query picked modules, else empty.
+    pub head: String,
+}
+
+/// Score added to a hit inside a picked module.
+pub(crate) const PICKED_BONUS: i32 = 30;
+/// Most module names shown in the `modules:` line.
+const HEAD_MODULES: usize = 5;
+
+/// The files a query of `kind` (`code`, `test` or `docs`) may return: indexed, not excluded by
+/// the profile and, with `--module`, inside that module. Without `--module`, the modules the
+/// query picks.
+pub(crate) fn scope(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    q: &Query,
+    kind: &str,
+) -> Result<Scope> {
+    let terms: Vec<String> = q
+        .text
         .split_whitespace()
         .filter(|t| t.chars().count() >= 2)
         .map(str::to_lowercase)
         .collect();
-
+    if let Some(name) = &q.module {
+        if repo.modules.is_empty() {
+            return Err(repo.no_modules());
+        }
+        if !repo.modules.iter().any(|m| m.name == *name) {
+            let names: Vec<&str> = repo.modules.iter().map(|m| m.name.as_str()).collect();
+            bail!("no module named {name}; modules: {}", names.join(", "));
+        }
+    }
     let files: Vec<File> = store::files(store, worktree(store, checkout)?)?
         .into_iter()
-        .filter(|f| f.kind == want && f.indexed)
+        .filter(|f| f.kind == kind && f.indexed && !repo.hidden(&f.path))
+        .filter(|f| {
+            q.module
+                .as_ref()
+                .is_none_or(|name| repo.module_of(&f.path).is_some_and(|m| m.name == *name))
+        })
         .collect();
+    let chosen: Vec<&Module> = if q.module.is_none() {
+        repo.modules.iter().filter(|m| picks(m, &terms)).collect()
+    } else {
+        Vec::new()
+    };
+    let picked = files
+        .iter()
+        .map(|f| {
+            repo.module_of(&f.path)
+                .is_some_and(|m| chosen.iter().any(|c| c.name == m.name))
+        })
+        .collect();
+    let head = if chosen.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = chosen
+            .iter()
+            .take(HEAD_MODULES)
+            .map(|m| m.name.as_str())
+            .collect();
+        format!("modules: {}", names.join(", "))
+    };
+    Ok(Scope {
+        terms,
+        budget: q.budget.unwrap_or(repo.budget()),
+        files,
+        picked,
+        head,
+    })
+}
+
+/// Whether the query picks the module: its name, lower case without `_`, `-` and spaces,
+/// equals one term or several consecutive terms joined; or every term is in its name or
+/// summary.
+fn picks(m: &Module, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let squash = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .collect()
+    };
+    let name = squash(&m.name);
+    for i in 0..terms.len() {
+        let mut joined = String::new();
+        for t in &terms[i..] {
+            joined.push_str(&squash(t));
+            if joined == name {
+                return true;
+            }
+        }
+    }
+    let hay = format!(
+        "{} {}",
+        m.name.to_lowercase(),
+        m.summary.as_deref().unwrap_or("").to_lowercase()
+    );
+    terms.iter().all(|t| hay.contains(t.as_str()))
+}
+
+pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Result<String> {
+    let want = match q.kind.unwrap_or_default() {
+        Kind::Code => "code",
+        Kind::Tests => "test",
+        Kind::Docs => return crate::docs::locate(store, checkout, repo, q),
+    };
+    let Scope {
+        terms,
+        budget,
+        files,
+        picked,
+        head,
+    } = scope(store, checkout, repo, q, want)?;
+    let whole = q.text.trim();
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         by_blob.entry(f.blob_id).or_default().push(i);
@@ -187,6 +296,9 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
         if terms.iter().any(|t| path.contains(t.as_str())) {
             h.score += 8;
         }
+        if picked[h.file] {
+            h.score += PICKED_BONUS;
+        }
         if terms.len() >= 2 {
             let distinct: HashSet<&String> = terms
                 .iter()
@@ -211,29 +323,11 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
     if hits.is_empty() {
         return Ok(format!("nothing found for \"{whole}\""));
     }
-    let mut out = String::new();
-    let mut shown = 0;
-    for h in &hits {
+    let lines = hits.iter().map(|h| {
         let f = &files[h.file];
-        let line = pointer::format(&f.path, h.start, h.end, &h.body, &f.hash);
-        let next = if out.is_empty() {
-            line
-        } else {
-            format!("{out}\n{line}")
-        };
-        if shown > 0 && tokens(&next) > budget {
-            break;
-        }
-        out = next;
-        shown += 1;
-    }
-    if shown < hits.len() {
-        out.push_str(&format!(
-            "\n… {} more left out (budget {budget})",
-            hits.len() - shown
-        ));
-    }
-    Ok(out)
+        pointer::format(&f.path, h.start, h.end, &h.body, &f.hash)
+    });
+    Ok(cut(&head, lines, budget))
 }
 
 /// Whether the symbol is a stage-1 hit, and its score; `None` when its name matches nothing.
