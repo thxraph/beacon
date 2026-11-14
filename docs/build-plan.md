@@ -99,6 +99,18 @@ Added on 2026-11-14 on the user's request: a real UI in the browser, served by t
 
 Order: 7.1, then 7.2. 7.3 only when the user asks for it.
 
+## The audit
+
+Added on 2026-11-14 on the user's request, after everything above was built: audit, debug, remove duplication, optimise, then push.
+
+| Step | What | Result | Status |
+| --- | --- | --- | --- |
+| 8.1 Review | Five read-only reviewers, one per area: index and search core; daemon, socket, MCP process and hooks; repo management, the page and the installer; packs, schema, impact, run and the measuring tools; duplication, dead code and docs across the whole code | 65 findings worth acting on, most reproduced by running; the page's access rules, the schema scanner on real dump shapes, the budgets, lock order and the state file's steps were checked and found sound | Done |
+| 8.2 Fixes | One builder per area, each finding reproduced by a failing test before its fix; the commit messages name the finding ids (A, B, C, D, E, M) | 61 fixed in code, 4 recorded as known limits in the decisions (0010, 0020, 0028) and [ui.md](ui.md). About 655 lines of copied test helpers moved to `tests/common/mod.rs`; six marginal duplications left alone | Done |
+| 8.3 Check | The three checks on both systems on the merged result; `locate` answers on monorepo compared before and after; per-phase times on monorepo | All pass; the answers are byte for byte the same; times unchanged (identifier about 32 ms, several words 40 to 83 ms, repeat sync about 120 ms) | Done |
+
+The worst of what was found: a malformed string in one file made every `locate` and `read` in that worktree fail; one unreadable file did the same; `read` could serve a file's old text within two seconds of an edit; a hook could wait on a stopping daemon for as long as another session's request ran (41 s measured); `beacon run` printed nothing and kept no log when it was killed; `beacon repo pause <name>` could pause a different repo; `beacon init` could write back a stale copy of Claude Code's settings.
+
 ## What was learned about monorepo
 
 The spec's draft profile was checked against the repo on 2026-11-13.
