@@ -64,7 +64,7 @@ The tabs, in order: Overview (shown first), Repos, Activity, Token use, Benchmar
 
 - **Header:** version, the daemon's pid and uptime, the Beacon home.
 - **Repos:** every repo with its state, worktrees, files, symbols and last call, and Pause or Resume and Remove per row. **Add folder** opens a dialog with a path box and a folder browser (git repos are marked); **Check folder** shows what tracking would do, with the proposed profile, and **Track** adds and indexes it. **Remove** asks first, says what is deleted and kept, and offers to delete the profile too.
-- **Repo detail** (click a repo's name): state, counts, the profile's path and text; **Worktrees** with Sync now and Forget; **Folders**, browsable, with Leave out of search, Never index and Include again per folder (each adds or removes the pattern `<folder>/**`); **Patterns**, the two lists with a box for other globs.
+- **Repo detail** (click a repo's name): state, counts, the profile's path and text; **Worktrees** with Sync now and Forget; **Folders**, browsable, with Leave out of search, Never index and Include again per folder (each adds or removes the pattern `<folder>/**` that `repo.folders` gives as the folder's `pattern`, with `[ ] * ? { }` in the folder's path escaped as `[[]`, `[]]`, `[*]`, `[?]`, `[{]`, `[}]`, so a folder named `[id]` means that folder only); **Patterns**, the two lists with a box for other globs.
 - **Settings:** the policy for unlisted repos, and the list file's path.
 
 The page is plain HTML, CSS and JavaScript embedded in the binary (`assets/ui/`). It loads nothing from anywhere else. After every change it reloads what it shows from the daemon.

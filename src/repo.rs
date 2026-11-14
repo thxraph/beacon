@@ -651,6 +651,7 @@ impl Cx<'_> {
                 let reason = left_out.iter().any(|lo| lo == &path).then(left_out_reason);
                 json!({
                     "name": folder,
+                    "pattern": profile::folder_pattern(&path),
                     "path": path,
                     "files": files,
                     "state": if states.len() == 1 { states[0] } else { "mixed" },

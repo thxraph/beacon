@@ -312,7 +312,7 @@
             onclick: () => show(parts.slice(0, i + 1).join('/')) })]));
         const edit = (params) => attempt(box, async () => { await api('repo.exclude', Object.assign({ repo: r.repo }, params)); route(); });
         const rows = f.folders.map((d) => {
-          const pattern = d.path + '/**';
+          const pattern = d.pattern;
           const listed = ex.search.includes(pattern) || ex.never_index.includes(pattern);
           const buttons = d.state === 'left-out' ? [] : [
             d.state !== 'search-excluded' && d.state !== 'never-indexed'
