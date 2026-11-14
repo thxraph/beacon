@@ -54,8 +54,8 @@ pub(crate) fn name_of_dir(home: &Path, common_dir: &str) -> String {
     )
 }
 
-/// The common dir a `<repo>` argument names: a path inside a repo, or a known repo's name or
-/// common dir.
+/// The common dir a `<repo>` argument names: a known repo's name or common dir, else a path
+/// inside a repo.
 pub(crate) fn resolve(ops: &Ops, cwd: Option<&str>, arg: &str) -> Result<String> {
     ops.with_inner(|inner| {
         Cx {
@@ -80,39 +80,38 @@ pub fn state_line(list: &List, common_dir: &str) -> String {
 pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let cwd = params["cwd"].as_str();
     let home = ops.home();
-    match method {
-        "repo.unlisted" => {
-            if let Some(p) = params["policy"].as_str() {
-                registry::set_policy(home, Policy::parse(p)?)?;
-                ops.list_changed();
+    // Every method runs under the one lock, so no two write the list file at once.
+    ops.with_inner(|inner| {
+        let mut cx = Cx {
+            ops,
+            home,
+            cwd,
+            inner,
+        };
+        match method {
+            "repo.unlisted" => {
+                if let Some(p) = params["policy"].as_str() {
+                    registry::set_policy(home, Policy::parse(p)?)?;
+                    ops.list_changed();
+                }
+                Ok(json!({
+                    "policy": ops.list()?.unlisted.name(),
+                    "file": registry::file(home).to_string_lossy(),
+                }))
             }
-            Ok(json!({
-                "policy": ops.list()?.unlisted.name(),
-                "file": registry::file(home).to_string_lossy(),
-            }))
+            "repo.list" => cx.list(),
+            "repo.add" => cx.add(params),
+            "repo.remove" => cx.remove(params),
+            "repo.pause" => cx.pause(params, true),
+            "repo.resume" => cx.pause(params, false),
+            "repo.worktrees" => cx.worktrees(params),
+            "repo.forget" => cx.forget(params),
+            "repo.sync" => cx.sync(params),
+            "repo.exclude" => cx.exclude(params),
+            "repo.folders" => cx.folders(params),
+            _ => bail!("unknown method {method}"),
         }
-        _ => ops.with_inner(|inner| {
-            let mut cx = Cx {
-                ops,
-                home,
-                cwd,
-                inner,
-            };
-            match method {
-                "repo.list" => cx.list(),
-                "repo.add" => cx.add(params),
-                "repo.remove" => cx.remove(params),
-                "repo.pause" => cx.pause(params, true),
-                "repo.resume" => cx.pause(params, false),
-                "repo.worktrees" => cx.worktrees(params),
-                "repo.forget" => cx.forget(params),
-                "repo.sync" => cx.sync(params),
-                "repo.exclude" => cx.exclude(params),
-                "repo.folders" => cx.folders(params),
-                _ => bail!("unknown method {method}"),
-            }
-        }),
-    }
+    })
 }
 
 struct Cx<'a> {
@@ -133,17 +132,6 @@ fn str_param<'v>(params: &'v Value, key: &str) -> Result<&'v str> {
         .as_str()
         .filter(|s| !s.is_empty())
         .with_context(|| format!("the request has no {key}"))
-}
-
-fn strings(params: &Value, key: &str) -> Vec<String> {
-    params[key]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 impl Cx<'_> {
@@ -193,14 +181,9 @@ impl Cx<'_> {
             .collect())
     }
 
-    /// The `<repo>` argument: a path inside a repo, or a known repo's name or common dir.
+    /// The `<repo>` argument: a known repo's name or common dir; only when none matches, a path
+    /// inside a repo (relative to the caller's folder).
     fn resolve(&self, arg: &str) -> Result<String> {
-        let path = self.path(arg);
-        if path.exists()
-            && let Ok(c) = git::discover_fast(&path)
-        {
-            return Ok(c.common_dir);
-        }
         let list = self.ops.list()?;
         let mut known = self.known(&list)?;
         // The repo the caller is in counts as known, synced or not.
@@ -216,6 +199,12 @@ impl Cx<'_> {
         match found.as_slice() {
             [one] => Ok(one.to_string()),
             [] => {
+                let path = self.path(arg);
+                if path.exists()
+                    && let Ok(c) = git::discover_fast(&path)
+                {
+                    return Ok(c.common_dir);
+                }
                 let names: Vec<String> = known.iter().map(|d| self.name_of(d)).collect();
                 bail!(
                     "no repo named {arg}; known repos: {}",
@@ -311,7 +300,6 @@ impl Cx<'_> {
                 "name": name(self.home, &checkout),
                 "repo": dir,
                 "state": list.state(&dir).name(),
-                "served": list.serves(&dir),
                 "exists": Path::new(&dir).is_dir(),
                 "profile": profile,
                 "profile_error": profile_error,
@@ -391,11 +379,26 @@ impl Cx<'_> {
         let pruned = self.inner.prune()?;
         let profiles = self.home.join("profiles");
         let profile = match applies {
-            Some(l)
-                if params["profile"].as_bool() == Some(true) && l.file.starts_with(&profiles) =>
-            {
-                std::fs::remove_file(&l.file).with_context(|| l.file.display().to_string())?;
-                json!({"file": l.file.to_string_lossy(), "deleted": true})
+            Some(l) if params["profile"].as_bool() == Some(true) => {
+                // Only a home profile made for this repo alone: one without `[repo] path`
+                // also applies to other repos of the same folder name.
+                let own = l
+                    .profile
+                    .repo
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| same_dir(p) == same_dir(&dir));
+                if own && l.file.starts_with(&profiles) {
+                    std::fs::remove_file(&l.file).with_context(|| l.file.display().to_string())?;
+                    json!({"file": l.file.to_string_lossy(), "deleted": true})
+                } else {
+                    let why = if !l.file.starts_with(&profiles) {
+                        "it is not in the Beacon home"
+                    } else {
+                        "its [repo] path is not this repo's, so it can apply to other repos of the same name"
+                    };
+                    json!({"file": l.file.to_string_lossy(), "deleted": false, "why": why})
+                }
             }
             Some(l) => json!({"file": l.file.to_string_lossy(), "deleted": false}),
             None => Value::Null,
@@ -490,9 +493,9 @@ impl Cx<'_> {
         let dir = self.resolve(str_param(params, "repo")?)?;
         let checkout = self.checkout_of(&dir)?;
         let (search, never, remove) = (
-            strings(params, "search"),
-            strings(params, "never"),
-            strings(params, "remove"),
+            lines(&params["search"]),
+            lines(&params["never"]),
+            lines(&params["remove"]),
         );
         let mut note = None;
         if !(search.is_empty() && never.is_empty() && remove.is_empty()) {
@@ -636,6 +639,7 @@ impl Cx<'_> {
                 let reason = left_out.iter().any(|lo| lo == &path).then(left_out_reason);
                 json!({
                     "name": folder,
+                    "pattern": profile::folder_pattern(&path),
                     "path": path,
                     "files": files,
                     "state": if states.len() == 1 { states[0] } else { "mixed" },
@@ -734,19 +738,12 @@ fn edit_exclude(
     Ok(doc.to_string())
 }
 
-/// Writes a profile only if it parses: to a temporary file beside it, checked, then renamed
-/// over it. A profile that does not parse is not written, and the error says why.
+/// Writes a profile only if it parses, atomically. A profile that does not parse is not
+/// written, and the error says why.
 fn write_profile(file: &Path, text: &str) -> Result<()> {
-    let dir = file.parent().context("a profile path has no folder")?;
-    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-    // Not `.toml`, so the daemon's profile lookup never reads it.
-    let tmp = file.with_extension(format!("toml.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).with_context(|| tmp.display().to_string())?;
-    if let Err(e) = profile::parse(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).context("the edited profile would not parse, so nothing was written");
-    }
-    std::fs::rename(&tmp, file).with_context(|| file.display().to_string())
+    profile::from_text(file, text)
+        .context("the edited profile would not parse, so nothing was written")?;
+    registry::write_atomic(file, text)
 }
 
 /// Seconds since the epoch as `YYYY-MM-DD HH:MM` UTC, or `never`.
@@ -767,6 +764,7 @@ fn when(v: &Value) -> String {
     )
 }
 
+/// The strings of a JSON array; nothing for anything else.
 fn lines(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
@@ -853,7 +851,12 @@ pub fn render(method: &str, v: &Value) -> String {
                 Some(f) if v["profile"]["deleted"] == json!(true) => {
                     out.push_str(&format!("\ndeleted the profile {f}"));
                 }
-                Some(f) => out.push_str(&format!("\nkept the profile {f}")),
+                Some(f) => {
+                    out.push_str(&format!("\nkept the profile {f}"));
+                    if let Some(why) = v["profile"]["why"].as_str() {
+                        out.push_str(&format!(": {why}"));
+                    }
+                }
                 None => {}
             }
             out.push_str("\nkept its notes, ledger rows and task packs");

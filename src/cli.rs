@@ -129,7 +129,7 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["kind", "text", "pointer", "module"])]
         delete: Option<i64>,
     },
-    /// Prints token and call figures by session and task
+    /// Prints token and call figures by tool and session
     Ledger {
         #[arg(long, default_value_t = 14)]
         days: u32,
@@ -216,7 +216,7 @@ pub enum Command {
     },
 }
 
-/// `<repo>` is a repo's name or a path inside it.
+/// `<repo>` is a repo's name, or a path inside it when no repo has that name.
 #[derive(Subcommand)]
 pub enum RepoCommand {
     /// Every repo Beacon knows, listed or in the index, with its state and counts

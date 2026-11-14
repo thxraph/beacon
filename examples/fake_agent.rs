@@ -1,11 +1,26 @@
 //! Stands in for `claude -p --output-format json` in tests/bench.rs.
 //! Reads the request from stdin, writes `value.txt` (fixed only when the
 //! request says "make the fix"), writes a transcript under `--projects <dir>`
-//! and prints a result object.
+//! and prints a result object. With `--linger` it first starts a copy of itself
+//! that holds stdout and stderr for 8 seconds (`--sleep-ms 8000`) and does not
+//! wait for it.
 use std::io::Read;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(w) = args.windows(2).find(|w| w[0] == "--sleep-ms") {
+        std::thread::sleep(std::time::Duration::from_millis(w[1].parse().unwrap()));
+        return;
+    }
+    if args.iter().any(|a| a == "--linger") {
+        // Left running on purpose: it stands for a forgotten background process.
+        #[allow(clippy::zombie_processes)]
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--sleep-ms", "8000"])
+            .current_dir(std::env::temp_dir())
+            .spawn()
+            .unwrap();
+    }
     let projects = args
         .windows(2)
         .find(|w| w[0] == "--projects")

@@ -15,7 +15,7 @@ For a checkout, the first match wins:
 
 The daemon keeps each worktree's profile in memory and checks the size and modification time of `<home>/profiles/*.toml` and `.beacon.toml` on every request, so an added, changed or removed profile is picked up on the next call. A profile that fails to parse makes `index`, `status`, `locate`, `read`, `schema` and `beacon pack` fail with the parse error; Beacon never falls back to no profile.
 
-**Edited by Beacon.** `beacon repo exclude` and the page's folder and pattern buttons ([ui.md](ui.md)) change `[exclude]` in the home profile, keeping its comments. When only an in-repo `.beacon.toml` applies, they copy it to `<home>/profiles/<name>.toml` with `[repo] path` set and edit the copy, which wins from then on; the in-repo file is never written. An edit whose result does not parse is not written.
+**Edited by Beacon.** `beacon repo exclude` and the page's folder and pattern buttons ([ui.md](ui.md)) change `[exclude]` in the home profile, keeping its comments. When only an in-repo `.beacon.toml` applies, they copy it to `<home>/profiles/<name>.toml` with `[repo] path` set and edit the copy, which wins from then on; the in-repo file is never written. An edit whose result does not parse is not written; one that does replaces the file atomically. A file name made from a repo name keeps only letters, digits, `-`, `_` and `.` ([architecture.md](architecture.md#init-and-doctor)), so a profile is always written directly in `<home>/profiles/`.
 
 ## Keys
 
@@ -112,5 +112,5 @@ Each matching folder that holds a `package.json` with a `name` is a module of th
 
 ## Contract cards
 
-A contract card is a hand-written Markdown file, `<home>/cards/<profile file stem>/<name>.md`, for something that is not a module (an external API, a shared protocol). For the profile `<home>/profiles/shop.toml` the folder is `<home>/cards/shop/`; for an in-repo `.beacon.toml` it is `<home>/cards/.beacon/`. `beacon pack <name> --card` (and `beacon pack <name>`) serves it, cut to the card budget, when no module has that name; a module's own card wins. Only names made of letters, digits, `-`, `_`, `.` and `@`, not starting with `.`, are looked up. A repo without a profile has no contract cards.
+A contract card is a hand-written Markdown file, `<home>/cards/<profile file stem>/<name>.md`, for something that is not a module (an external API, a shared protocol). For the profile `<home>/profiles/shop.toml` the folder is `<home>/cards/shop/`; for an in-repo `.beacon.toml` it is `<home>/cards/.beacon/`. `beacon pack <name> --card` (and `beacon pack <name>`) serves it, cut to the card budget, when no module has that name; a module's own card wins. Only files ending in `.md` (lower case) whose names are made of letters, digits, `-`, `_`, `.` and `@`, not starting with `.`, are listed and served. A repo without a profile has no contract cards.
 - **`beacon status`** shows `profile: <file>` or `profile: none`, and `modules: <N> (<adapter>)` or `modules: none`.

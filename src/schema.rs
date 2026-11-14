@@ -507,10 +507,17 @@ struct Stmt {
     end: usize,
 }
 
-/// The index just past the quote closing the one at `i` (`''` or `""` is an escaped quote).
+/// The index just past the quote closing the one at `i` (`''` or `""` is an escaped quote; in
+/// an escape string `E'…'` a backslash escapes the next character).
 fn quoted_end(b: &[u8], i: usize, q: u8) -> usize {
+    let escapes =
+        q == b'\'' && i > 0 && matches!(b[i - 1], b'E' | b'e') && (i < 2 || !ident_char(b[i - 2]));
     let mut j = i + 1;
     while j < b.len() {
+        if escapes && b[j] == b'\\' {
+            j += 2;
+            continue;
+        }
         if b[j] == q {
             if b.get(j + 1) == Some(&q) {
                 j += 2;
@@ -890,7 +897,10 @@ impl<'a> P<'a> {
     }
 
     fn starts_cons(&self, i: usize) -> bool {
-        ["constraint", "check", "unique", "exclude", "like"].contains(&self.word(i))
+        ["constraint", "check", "unique", "like"].contains(&self.word(i))
+            // `exclude` is also a column name: a constraint only before `using` or `(`.
+            || self.is(i, "exclude")
+                && (self.is(i + 1, "using") || self.kind(i + 1) == Some(K::Open))
             || (self.is(i, "primary") || self.is(i, "foreign")) && self.is(i + 1, "key")
     }
 

@@ -1,24 +1,15 @@
 //! `locate` and `read` in-process, against throwaway git repos.
 
+mod common;
+
 use beacon::budget::tokens;
 use beacon::git::{self, Checkout};
 use beacon::locate::{Kind, Query, locate};
 use beacon::profile::Repo;
 use beacon::read::{Request, Target, read, read_many};
 use beacon::store::{self, Store};
+use common::{git, open_store, write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 fn hash7(dir: &Path, file: &str) -> String {
     git(dir, &["hash-object", file])[..7].to_string()
@@ -26,30 +17,13 @@ fn hash7(dir: &Path, file: &str) -> String {
 
 /// A fresh folder holding `repo/` (initialised, with `files` committed) and room for the store.
 fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-locate-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    let (dir, repo) = common::repo("locate", name);
     for (path, content) in files {
         write(&repo, path, content);
     }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     (dir, repo)
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
-}
-
-fn open_store(dir: &Path) -> Store {
-    Store::open(&dir.join("home/index.db")).unwrap()
 }
 
 /// Syncs and indexes the worktree at `root`.

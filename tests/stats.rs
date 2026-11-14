@@ -2,30 +2,16 @@
 //! index of throwaway repos, baseline reports and bench results; and `beacon stats` through
 //! the built binary.
 
-use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
+mod common;
+
 use beacon::ops::Ops;
 use beacon::state::{Call, State};
 use beacon::stats::{day_offset, period_start};
+use common::{Guard, exe, git};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
-
-fn exe() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_beacon"))
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
 
 /// A fresh folder for one test, and the Beacon home inside it.
 fn folder(name: &str) -> (PathBuf, PathBuf) {
@@ -484,26 +470,6 @@ fn bench_shows_the_newest_results_and_medians_when_both_arms_ran() {
         both[0]["on"],
         json!({"runs": 2, "passed": 2, "median_turns": 6, "median_input_tokens": 1100})
     );
-}
-
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!is_alive(pid), "daemon {pid} did not exit");
-    }
 }
 
 #[test]

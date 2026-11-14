@@ -2,37 +2,22 @@
 //! git repos with synthetic files and a profile in a temp Beacon home; then through the daemon,
 //! the CLI and the MCP process.
 
+mod common;
+
 use beacon::budget::tokens;
 use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
 use beacon::git::{self, Checkout};
 use beacon::note::{self, Kind};
 use beacon::pack::{self, Request};
 use beacon::profile::Repo;
 use beacon::state::State;
 use beacon::store::{self, Store};
+use common::{Guard, git, write};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
-}
+use std::time::Instant;
 
 const PROFILE: &str = r#"[modules]
 adapter = "manifest"
@@ -122,14 +107,7 @@ struct Fx {
 /// A fresh repo with `files` committed and `profile` as `<home>/profiles/repo.toml` (none if
 /// empty), synced, indexed and loaded.
 fn fixture(name: &str, files: &[(String, String)], profile: &str) -> Fx {
-    let dir = std::env::temp_dir().join(format!("beacon-pack-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let root = dir.join("repo");
-    std::fs::create_dir_all(&root).unwrap();
-    git(&root, &["init", "-q"]);
-    git(&root, &["config", "core.autocrlf", "false"]);
-    git(&root, &["config", "user.name", "t"]);
-    git(&root, &["config", "user.email", "t@example.com"]);
+    let (dir, root) = common::repo("pack", name);
     for (path, content) in files {
         write(&root, path, content);
     }
@@ -550,10 +528,7 @@ fn contract_cards_from_the_home_folder() {
     assert!(out.starts_with("line 0 of the contract\n"), "{out}");
     // Listed after the modules.
     let list = fx.ok(None, false, None);
-    assert!(
-        list.ends_with("\ncontract cards: billing, cart, long"),
-        "{list}"
-    );
+    assert!(list.ends_with("\ncontract cards: billing, long"), "{list}");
     // A name that is not a plain file name is never looked up.
     assert!(fx.pack(Some("../repo/billing"), true, None).is_err());
 }
@@ -748,9 +723,18 @@ fn a_pack_over_the_budget_is_cut_from_the_bottom() {
     assert!(full.contains("\n\ndecisions:\n"), "{full}");
     let head = "module cart (domain)  # Shopping cart and totals.\nrequires: catalog, pricing\nuses: audit, ghost";
     let mut last_kept = usize::MAX;
+    let mut partial = 0;
     for budget in [300, 250, 200, 150, 100, 40] {
         let out = fx.ok(Some("cart"), false, Some(budget));
         assert!(out.starts_with(head), "{out}");
+        // With room for some decisions, the newest are kept and the rest counted.
+        if out.contains("\n\ndecisions:\n") {
+            assert!(out.ends_with(" more"), "{budget}: {out}");
+            assert!(!out.contains("… cut at the budget"), "{budget}: {out}");
+            assert_eq!(last_kept, usize::MAX, "{budget}: {out}");
+            partial += 1;
+            continue;
+        }
         assert!(out.ends_with("\n… cut at the budget"), "{budget}: {out}");
         assert!(!out.contains("decisions:"), "{out}");
         // Sections go from the bottom: whatever is kept is a prefix of the full order.
@@ -765,6 +749,7 @@ fn a_pack_over_the_budget_is_cut_from_the_bottom() {
         last_kept = n;
     }
     assert_eq!(last_kept, 0);
+    assert!(partial > 0);
 }
 
 // --- The module list ---
@@ -1341,26 +1326,6 @@ fn proposals_are_ordered_and_deterministic() {
 
 // --- Through the daemon, the CLI and MCP ---
 
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!is_alive(pid), "daemon {pid} did not exit");
-    }
-}
-
 fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_beacon"))
         .args(args)
@@ -1682,4 +1647,151 @@ export default defineModule({{ kind: 'domain', requires: ['m{:02}'], uses: ['m{:
         card.1,
         card.2
     );
+}
+
+// --- Audit fixes ---
+
+/// `cart`'s files plus a module `ui` whose surface re-exports in the forms `impact` resolves.
+fn ui() -> Vec<(String, String)> {
+    let mut f = files();
+    for (p, c) in [
+        (
+            "ui/index.ts",
+            "export { Button } from './button.jsx';\nexport * from './widgets';\nexport { helper } from './legacy';\nexport { default as Panel } from './panel';\n",
+        ),
+        (
+            "ui/button.tsx",
+            "export function Button() {\n  return null;\n}\n",
+        ),
+        (
+            "ui/widgets/index.tsx",
+            "export function Widget() {\n  return null;\n}\n",
+        ),
+        (
+            "ui/legacy/index.js",
+            "export function helper() {\n  return 1;\n}\n",
+        ),
+        (
+            "ui/panel.tsx",
+            "export function other() {}\nexport default function Panel() {\n  return null;\n}\n",
+        ),
+    ] {
+        f.push((a(p), c.to_string()));
+    }
+    f
+}
+
+#[test]
+fn a_card_follows_re_exports_the_way_impact_resolves_them() {
+    let fx = fixture("card_resolves_like_impact", &ui(), PROFILE);
+    let out = fx.ok(Some("ui"), true, None);
+    for (file, name) in [
+        ("ui/button.tsx:1-3  function Button()", "Button"),
+        ("ui/widgets/index.tsx:1-3  function Widget()", "Widget"),
+        ("ui/legacy/index.js:1-3  function helper()", "helper"),
+    ] {
+        assert!(out.contains(&a(file)), "{name}: {out}");
+    }
+}
+
+#[test]
+fn a_card_shows_a_default_export_re_exported_under_a_name() {
+    let fx = fixture("card_default_as", &ui(), PROFILE);
+    let out = fx.ok(Some("ui"), true, None);
+    assert!(
+        out.contains(&format!("{}:2-4  ", a("ui/panel.tsx"))),
+        "{out}"
+    );
+    assert!(!out.contains("other"), "{out}");
+}
+
+#[test]
+fn a_pack_keeps_the_newest_decisions_that_fit() {
+    let fx = cart("pack_newest_decisions");
+    for i in 1..=30 {
+        note::save(
+            &fx.state,
+            &fx.c,
+            Kind::Decision,
+            &format!("Decision {i:02} {}", ["about totals"; 20].join(" ")),
+            Some("cart"),
+            &[],
+            800,
+            note::now(),
+        )
+        .unwrap();
+    }
+    let out = fx.ok(Some("cart"), false, None);
+    assert!(!out.contains(CUT), "{out}");
+    let decisions = out
+        .split("\n\ndecisions:\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{out}"));
+    let lines: Vec<&str> = decisions.lines().collect();
+    assert!(lines[0].starts_with("  - Decision 30 "), "{out}");
+    let shown = lines.len() - 1;
+    assert!(shown > 1 && shown < 30, "{out}");
+    assert_eq!(lines[shown], format!("  … {} more", 30 - shown), "{out}");
+}
+
+const CUT: &str = "… cut at the budget";
+
+#[test]
+fn contract_cards_listed_are_the_ones_served() {
+    let fx = cart("contract_cards_listed_are_served");
+    for name in ["ok.md", "my card.md", "cart.md", "Loud.MD"] {
+        write(&fx.home, &format!("cards/repo/{name}"), "a card\n");
+    }
+    let list = fx.ok(None, false, None);
+    assert!(list.ends_with("\ncontract cards: ok"), "{list}");
+    assert_eq!(fx.ok(Some("ok"), true, None), "a card");
+    for name in ["my card", "Loud"] {
+        assert!(fx.pack(Some(name), true, None).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_compact_card_names_a_value_and_a_type_of_one_name_once() {
+    let mut files = files();
+    files.push((
+        a("dup/index.ts"),
+        "export const User = { name: 'a long default value for the user object' };\nexport type User = { id: string; name: string; email: string };\n".into(),
+    ));
+    let fx = fixture("compact_dedup", &files, PROFILE);
+    let out = fx.ok(Some("dup"), true, Some(40));
+    let hash = fx.hash(&a("dup/index.ts"));
+    assert_eq!(
+        out,
+        format!(
+            "card dup\n{}  [{hash}]: User\nopen one with: read <path> <name>",
+            a("dup/index.ts")
+        )
+    );
+}
+
+#[test]
+fn a_file_every_session_reads_does_not_join_unrelated_groups() {
+    let fx = cart("proposals_hub_file");
+    let one = [
+        a("cart/index.ts"),
+        a("catalog/index.ts"),
+        a("audit/index.ts"),
+    ];
+    let two = [
+        a("cart/routes/a.ts"),
+        a("pricing/price.ts"),
+        a("catalog/manifest.ts"),
+    ];
+    let hub = a("cart/README.md");
+    for (sessions, group) in [(["s1", "s2", "s3"], &one), (["s4", "s5", "s6"], &two)] {
+        for s in sessions {
+            for p in group.iter().chain([&hub]) {
+                fx.touch(s, p, "read", 1);
+            }
+        }
+    }
+    let out = fx.proposals();
+    assert!(out.starts_with("1. 3 files in modules "), "{out}");
+    assert!(out.contains("\n2. 3 files in modules "), "{out}");
+    assert!(!out.contains("README"), "{out}");
 }

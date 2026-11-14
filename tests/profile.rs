@@ -2,46 +2,21 @@
 //! exclusions and budgets in-process; then through the daemon and the CLI. Everything runs on
 //! throwaway git repos with synthetic files and a temp Beacon home.
 
-use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
+mod common;
+
 use beacon::git::{self, Checkout};
 use beacon::locate::{Kind, Query, locate};
 use beacon::modules::{Module, read_manifest, summary};
 use beacon::profile::{self, Repo};
 use beacon::read::{Target, read};
 use beacon::store::{self, Store};
-use serde_json::Value;
+use common::{Guard, git, stdout, write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
-}
 
 /// A fresh folder holding `repo/` (with `files` committed) and `home/`.
 fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-profile-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    let (dir, repo) = common::repo("profile", name);
     for (path, content) in files {
         write(&repo, path, content);
     }
@@ -578,11 +553,6 @@ fn exclusions() {
         locate(&store, &c, &repo, &query("secretKey")).unwrap(),
         "nothing found for \"secretKey\""
     );
-    assert!(
-        store::symbols_named_like(&store, "secretKey")
-            .unwrap()
-            .is_empty()
-    );
     let id = store.worktree_id(&c.root).unwrap().unwrap();
     let secret = store::files(&store, id)
         .unwrap()
@@ -590,6 +560,11 @@ fn exclusions() {
         .find(|f| f.path == "src/secrets/keys.ts")
         .unwrap();
     assert!(!secret.indexed);
+    assert!(
+        store::symbols_of(&store, secret.blob_id)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         read(&store, &c, &repo, &target("src/secrets/keys.ts:1-1"))
             .unwrap_err()
@@ -647,26 +622,6 @@ fn the_answer_budget_is_the_default_cut() {
 
 // --- Through the daemon ---
 
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!is_alive(pid), "daemon {pid} did not exit");
-    }
-}
-
 fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_beacon"))
         .args(args)
@@ -675,11 +630,6 @@ fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .env("BEACON_REFRESH_MS", "0")
         .output()
         .unwrap()
-}
-
-fn stdout(out: &Output) -> String {
-    assert!(out.status.success(), "{out:?}");
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn status_line(repo: &Path, home: &Path, key: &str) -> String {
@@ -799,4 +749,11 @@ fn the_owner_table_agrees_with_the_member_scan() {
     }
     assert_eq!(table["src/cart/pay/b.ts"], Some(1));
     assert_eq!(table["src/other.ts"], None);
+}
+
+#[test]
+fn a_manifest_string_cut_inside_a_character_does_not_panic() {
+    // No closing quote: the string node ends at the line's end, here right after `é`.
+    let m = read_manifest("m.ts", "export default { kind: \"é\n, uses: [\"é\n] };");
+    assert!(m.requires.is_empty());
 }

@@ -1,24 +1,16 @@
 //! Index file size on a generated corpus. Ignored: run with
 //! `cargo test --release --test index_size -- --ignored --nocapture`.
 
+mod common;
+
 use beacon::git;
 use beacon::index;
 use beacon::locate::{Query, locate};
 use beacon::profile::Repo;
 use beacon::store::{self, Store};
+use common::git;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
 
 /// A small deterministic generator.
 struct Lcg(u64);

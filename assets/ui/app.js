@@ -12,7 +12,7 @@
       saved = sessionStorage.getItem(KEY);
       sessionStorage.removeItem(KEY);
     } catch (e) { /* storage blocked: nothing to retry */ }
-    if (saved) location.replace('/?t=' + encodeURIComponent(saved));
+    if (saved) location.replace('/?t=' + encodeURIComponent(saved) + location.hash);
     return;
   }
 
@@ -76,12 +76,16 @@
     box.textContent = '';
     try { await action(); } catch (e) { box.textContent = e.message; }
   }
+  // Changes the repo's exclusions, then reloads the view.
+  const editExclude = (box, r, params) => attempt(box, async () => {
+    await api('repo.exclude', Object.assign({ repo: r.repo }, params));
+    route();
+  });
 
   // ---- header ----
-  let daemon = null;
   async function header() {
     try {
-      daemon = await api('daemon');
+      const daemon = await api('daemon');
       document.getElementById('version').textContent = 'v' + daemon.version;
       document.getElementById('daemon-dot').className = 'dot up';
       document.getElementById('daemon-state').textContent = 'Daemon running';
@@ -188,7 +192,7 @@
     const check = el('input', { type: 'checkbox', id: 'remove-profile' });
     const extra = r.profile
       ? el('div', { class: 'row' }, check, el('label', { for: 'remove-profile' }, 'Also delete the profile ',
-        el('span', { class: 'path', text: r.profile }), ' (only a profile in the Beacon home is deleted)'))
+        el('span', { class: 'path', text: r.profile }), ' (only a profile in the Beacon home whose [repo] path is this repo is deleted)'))
       : null;
     ask('Remove ' + r.name, [
       'Deletes: the entry in the repo list, and the index data of its ' + r.worktrees +
@@ -260,11 +264,11 @@
               el('div', {}, el('dt', { class: 'label', text: 'Last call' }), el('dd', { class: 'small', text: when(r.last_call) }))),
             el('p', { class: 'secondary' }, 'Profile: ', el('span', { class: 'path', text: ex.profile || 'none' })),
             ex.text ? el('pre', { class: 'text', text: ex.text }) : null)),
-        await worktreesPanel(r), await foldersPanel(r, ex), patternsPanel(r, ex));
+        await worktreesPanel(r, ex), await foldersPanel(r, ex), patternsPanel(r, ex));
     });
   }
 
-  async function worktreesPanel(r) {
+  async function worktreesPanel(r, ex) {
     const box = errorBox();
     const w = await api('repo.worktrees', { repo: r.repo });
     const rows = w.worktrees.map((t) => {
@@ -281,7 +285,7 @@
       return el('tr', {},
         el('th', { scope: 'row' }, el('span', { class: 'path', text: t.root }),
           t.exists ? null : el('div', {}, badge('folder missing', 'missing')),
-          t.left_out.map((f) => el('div', { class: 'small secondary', text: 'left out ' + f + '/: more than 500 untracked files' }))),
+          t.left_out.map((f) => el('div', { class: 'small secondary', text: 'left out ' + f + '/: more than ' + ex.left_out_limit + ' untracked files' }))),
         el('td', { class: 'num', text: num(t.tracked) }),
         el('td', { class: 'num', text: num(t.uncommitted) }),
         el('td', { class: 'secondary', text: when(t.last_call) }),
@@ -310,9 +314,9 @@
           el('button', { type: 'button', class: 'link', text: '(root)', onclick: () => show('') }),
           parts.map((part, i) => ['/', el('button', { type: 'button', class: 'link', text: part,
             onclick: () => show(parts.slice(0, i + 1).join('/')) })]));
-        const edit = (params) => attempt(box, async () => { await api('repo.exclude', Object.assign({ repo: r.repo }, params)); route(); });
+        const edit = (params) => editExclude(box, r, params);
         const rows = f.folders.map((d) => {
-          const pattern = d.path + '/**';
+          const pattern = d.pattern;
           const listed = ex.search.includes(pattern) || ex.never_index.includes(pattern);
           const buttons = d.state === 'left-out' ? [] : [
             d.state !== 'search-excluded' && d.state !== 'never-indexed'
@@ -344,7 +348,7 @@
 
   function patternsPanel(r, ex) {
     const box = errorBox();
-    const edit = (params) => attempt(box, async () => { await api('repo.exclude', Object.assign({ repo: r.repo }, params)); route(); });
+    const edit = (params) => editExclude(box, r, params);
     const list = (title, items) => el('div', { class: 'field' }, el('h3', { text: title }),
       el('ul', { class: 'plain patterns' }, items.length ? items.map((p) => el('li', {}, el('span', { text: p }),
         el('button', { type: 'button', text: 'Remove', 'aria-label': 'Remove ' + p, onclick: () => edit({ remove: [p] }) })))
@@ -668,9 +672,14 @@
   // ---- routing ----
   const TABS = ['overview', 'repos', 'activity', 'tokens', 'benchmark', 'settings'];
   function route() {
-    const hash = location.hash || '#overview';
+    let hash = location.hash || '#overview';
+    // A repo's address; a malformed one (`#repo/%`) shows the default tab.
+    let dir = null;
+    if (hash.startsWith('#repo/')) {
+      try { dir = decodeURIComponent(hash.slice(6)); } catch (e) { hash = '#overview'; }
+    }
     const name = hash.slice(1);
-    const tab = hash.startsWith('#repo/') ? 'repos' : TABS.includes(name) ? name : 'overview';
+    const tab = dir !== null ? 'repos' : TABS.includes(name) ? name : 'overview';
     for (const a of document.querySelectorAll('.tab')) {
       if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
@@ -680,7 +689,7 @@
       app.replaceChildren(el('p', { class: 'error', text: 'This page needs the address beacon ui prints. Run beacon ui to open it.' }));
       return;
     }
-    if (hash.startsWith('#repo/')) viewRepo(decodeURIComponent(hash.slice(6)));
+    if (dir !== null) viewRepo(dir);
     else if (tab === 'settings') viewSettings();
     else if (tab === 'repos') viewRepos();
     else if (tab === 'activity') viewActivity();

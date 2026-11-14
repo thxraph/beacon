@@ -191,28 +191,11 @@ pub fn list(
     if notes.is_empty() {
         return Ok("no notes".into());
     }
-    let mut out = String::new();
-    let mut shown = 0;
-    for n in &notes {
-        let line = list_line(n);
-        let next = if out.is_empty() {
-            line
-        } else {
-            format!("{out}\n{line}")
-        };
-        if shown > 0 && tokens(&next) > budget {
-            break;
-        }
-        out = next;
-        shown += 1;
-    }
-    if shown < notes.len() {
-        out.push_str(&format!(
-            "\n… {} more left out (budget {budget})",
-            notes.len() - shown
-        ));
-    }
-    Ok(out)
+    Ok(crate::budget::cut(
+        "",
+        notes.iter().map(list_line).collect::<Vec<_>>(),
+        budget,
+    ))
 }
 
 fn list_line(n: &Note) -> String {

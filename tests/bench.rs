@@ -1,3 +1,6 @@
+mod common;
+
+use common::git;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -34,27 +37,9 @@ fn fake_agent() -> &'static Path {
     })
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 /// A suite with a two-commit repo; the second commit fixes value.txt and adds the test file.
 fn suite(name: &str, request: &str, on_args: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("beacon-bench-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    let (dir, repo) = common::repo("bench", name);
     std::fs::write(repo.join("value.txt"), "broken\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
@@ -245,5 +230,24 @@ fn bad_arguments_fail_before_any_run() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown task"));
     assert!(!dir.join("results").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_process_the_agent_leaves_running_does_not_lose_its_result() {
+    let dir = suite("linger", "Please make the fix.", "");
+    let toml = std::fs::read_to_string(dir.join("bench.toml"))
+        .unwrap()
+        .replace(
+            "args = [\"--projects\"",
+            "args = [\"--linger\", \"--projects\"",
+        );
+    std::fs::write(dir.join("bench.toml"), toml).unwrap();
+    let out = bench(&dir, &[]);
+    assert_ok(&out);
+    let runs = runs(&results(&dir));
+    assert_eq!(runs[0]["status"], "ok", "{}", runs[0]);
+    assert_eq!(runs[0]["session_id"], "sess-t1-off-1");
+    assert_eq!(runs[0]["passed"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }

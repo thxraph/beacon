@@ -1,6 +1,8 @@
 //! The docs layer: Markdown sections, `locate --kind docs` and `read` of sections, against
 //! synthetic fixtures and throwaway git repos.
 
+mod common;
+
 use beacon::git::{self, Checkout};
 use beacon::index::md::{Section, sections};
 use beacon::index::{self, IndexStats};
@@ -8,9 +10,9 @@ use beacon::locate::{Kind, Query, locate};
 use beacon::profile::Repo;
 use beacon::read::{Target, read};
 use beacon::store::{self, Store};
+use common::{git, write};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(
@@ -77,42 +79,18 @@ fn splitter_edge_cases() {
 
 // --- Throwaway repositories ---
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 fn hash7(dir: &Path, file: &str) -> String {
     git(dir, &["hash-object", file])[..7].to_string()
 }
 
 fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-docs-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    let (dir, repo) = common::repo("docs", name);
     for (path, content) in files {
         write(&repo, path, content);
     }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     (dir, repo)
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
 }
 
 fn db_path(dir: &Path) -> PathBuf {
