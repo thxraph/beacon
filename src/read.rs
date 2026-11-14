@@ -1,6 +1,6 @@
 //! `read`: the source lines a pointer or a symbol names, from the caller's worktree.
 
-use crate::git::{Checkout, SharedReader};
+use crate::git::{Checkout, Reader, SharedReader};
 use crate::index::md::is_markdown;
 use crate::locate::{file_text, worktree};
 use crate::pointer::{self, Pointer};
@@ -20,7 +20,14 @@ pub struct Target {
 }
 
 pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<String> {
-    Ok(resolve(store, checkout, repo, t)?.render().0)
+    let (files, reader) = open(store, checkout)?;
+    Ok(resolve(store, repo, &files, &reader, t)?.render().0)
+}
+
+/// The worktree's files and one reader, opened once per call.
+fn open(store: &Store, checkout: &Checkout) -> Result<(store::SharedFiles, Reader)> {
+    let files = store::files_shared(store, worktree(store, checkout)?)?;
+    Ok((files, SharedReader::open(checkout)?.reader()))
 }
 
 /// A `read` call: `target` (with `symbol`) and then `targets`, at least one between them.
@@ -87,10 +94,11 @@ pub fn read_many(
     mut serve: impl FnMut(&Resolved) -> String,
 ) -> Result<(String, usize)> {
     let mut items = req.items()?;
+    let (view, reader) = open(store, checkout)?;
     if items.len() == 1 {
         let mut t = items.remove(0);
         t.budget = req.budget;
-        let r = resolve(store, checkout, repo, &t)?;
+        let r = resolve(store, repo, &view, &reader, &t)?;
         return Ok((serve(&r), r.text.len()));
     }
     let per = repo.budget();
@@ -104,7 +112,7 @@ pub fn read_many(
         let sep = if i == 0 { "" } else { "\n\n" };
         let left = budget.saturating_sub((out.len() + sep.len()).div_ceil(4));
         t.budget = Some(left);
-        let piece = match resolve(store, checkout, repo, &t) {
+        let piece = match resolve(store, repo, &view, &reader, &t) {
             Err(e) => format!("{e:#}").replace('\n', " "),
             Ok(r) => {
                 if i > 0 && r.least() > left {
@@ -151,10 +159,16 @@ pub struct Resolved {
     text: String,
 }
 
-/// Resolves the pointer or symbol against the caller's current file and loads its text.
-pub fn resolve(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<Resolved> {
+/// Resolves the pointer or symbol against the caller's current file (one of `files`, the
+/// worktree's view) and loads its text through `reader`.
+fn resolve(
+    store: &Store,
+    repo: &Repo,
+    files: &[File],
+    reader: &Reader,
+    t: &Target,
+) -> Result<Resolved> {
     let budget = t.budget.unwrap_or(repo.budget());
-    let files = store::files(store, worktree(store, checkout)?)?;
     let find = |path: &str| -> Result<&File> {
         if repo.never_indexed(path) {
             bail!("{path} is excluded by the profile");
@@ -196,7 +210,7 @@ pub fn resolve(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> R
                 found.len() - 1
             )
         });
-        return load(checkout, f, s.start, s.end, "", more, budget);
+        return load(reader, f, s.start, s.end, "", more, budget);
     }
 
     let p = pointer::parse(&t.target)?;
@@ -208,9 +222,9 @@ pub fn resolve(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> R
             } else {
                 moved(store, f, &p, h)?
             };
-            load(checkout, f, start, end, "  (moved)", None, budget)
+            load(reader, f, start, end, "  (moved)", None, budget)
         }
-        _ => load(checkout, f, p.start, p.end, "", None, budget),
+        _ => load(reader, f, p.start, p.end, "", None, budget),
     }
 }
 
@@ -300,7 +314,7 @@ fn moved(store: &Store, f: &File, p: &Pointer, old_hash: &str) -> Result<(usize,
 
 /// Reads the file's text and checks the range against it.
 fn load(
-    checkout: &Checkout,
+    reader: &Reader,
     f: &File,
     start: usize,
     end: usize,
@@ -308,8 +322,7 @@ fn load(
     more: Option<String>,
     budget: usize,
 ) -> Result<Resolved> {
-    let reader = SharedReader::open(checkout)?.reader();
-    let text = file_text(&reader, f)?
+    let text = file_text(reader, f)?
         .ok_or_else(|| anyhow!("{} changed since the last refresh; try again", f.path))?;
     let count = text.lines().count();
     if start > count {
