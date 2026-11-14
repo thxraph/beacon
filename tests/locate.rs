@@ -247,12 +247,12 @@ fn golden_pointer_lines() {
     assert_eq!(
         find(&store, &c, "cart total"),
         format!(
-            "src/cart.ts:4-11  class Cart  # A shopping cart.  [{a}]\n\
-             src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  [{a}]\n\
-             src/cart.ts:13-16  function emptyCart(): Cart  [{a}]\n\
+            "src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  [{a}]\n\
+             src/notes.ts:2-2  // the cart total is recomputed nightly  [{n}]\n\
+             src/cart.ts:4-11  class Cart  # A shopping cart.  [{a}]\n\
              src/cart.ts:1-18  file  [{a}]\n\
-             src/cart-utils.js:1-1  file  [{u}]\n\
-             src/notes.ts:2-2  // the cart total is recomputed nightly  [{n}]"
+             src/cart.ts:13-16  function emptyCart(): Cart  [{a}]\n\
+             src/cart-utils.js:1-1  file  [{u}]"
         )
     );
 }
@@ -439,4 +439,98 @@ fn a_stale_pointer_follows_the_symbol_or_fails() {
             .to_string(),
         "stale pointer: src/cart.ts changed and its old version is unknown; run locate again"
     );
+}
+
+/// One symbol named exactly like one word of a query, and one covering every word through its
+/// name and folder.
+const COVERAGE: &[(&str, &str)] = &[
+    (
+        "packages/layout/src/align.ts",
+        "export const center = 0.5;\n",
+    ),
+    (
+        "src/command_center/view.ts",
+        "\nexport function CommandPopup() {}\n",
+    ),
+    ("src/constants.ts", "export const FILTER = \"all\";\n"),
+    (
+        "src/timeline/apply.ts",
+        "\nexport function applyFilter() {}\n",
+    ),
+];
+
+#[test]
+fn covering_three_words_beats_a_name_equal_to_one() {
+    let (dir, repo) = setup("cover3", COVERAGE);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "command center popup");
+    assert!(
+        first_line(&out).starts_with("src/command_center/view.ts:2-2  function CommandPopup()"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_folder_word_and_a_name_word_beat_a_name_equal_to_one() {
+    let (dir, repo) = setup("cover2", COVERAGE);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "timeline filter");
+    assert!(
+        first_line(&out).starts_with("src/timeline/apply.ts:2-2  function applyFilter()"),
+        "{out}"
+    );
+}
+
+/// Files named `budgetStop`, with no symbol of that name, and others (each with its own content,
+/// so they do not share a blob) mentioning it on several lines in a function.
+const STEMS: &[(&str, &str)] = &[
+    ("src/limits/budgetStop.ts", "export const limit = 3;\n"),
+    (
+        "src/run.ts",
+        "export function check() {\n  // budgetStop one\n  // budgetStop two\n  // budgetStop three\n}\n",
+    ),
+    (
+        "src/limits/budgetStop.test.ts",
+        "\nbudgetStop(1);\nbudgetStop(2);\nbudgetStop(3);\n",
+    ),
+    (
+        "src/run.test.ts",
+        "function checkTest() {\n  // budgetStop one\n  // budgetStop two\n  // budgetStop three\n}\n",
+    ),
+];
+
+#[test]
+fn a_file_named_like_the_query_comes_first() {
+    let (dir, repo) = setup("stem", STEMS);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "budgetStop");
+    assert!(
+        first_line(&out).starts_with("src/limits/budgetStop.ts:1-1  file"),
+        "{out}"
+    );
+    assert!(out.contains("function check()"), "{out}");
+}
+
+#[test]
+fn a_test_file_named_like_the_query_comes_first() {
+    let (dir, repo) = setup("stem-tests", STEMS);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let tests = locate(
+        &store,
+        &c,
+        &Query {
+            kind: Some(Kind::Tests),
+            ..query("budgetStop")
+        },
+    )
+    .unwrap();
+    assert!(
+        first_line(&tests).starts_with("src/limits/budgetStop.test.ts:1-4  file"),
+        "{tests}"
+    );
+    assert!(tests.contains("function checkTest()"), "{tests}");
 }
