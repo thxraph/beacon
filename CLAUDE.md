@@ -131,6 +131,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows.
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
+- `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
+- `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.
 - `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
 - `src/budget.rs`: the token estimate (bytes / 4) and the default answer budget.
 - `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
@@ -139,7 +141,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/ops.rs`: the daemon's handler: `index`, `status`, `locate`, `read`, with the refresh window.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
 - `tests/ops.rs`: the four methods through the daemon and the CLI, and the 3,000-file timing (ignored).
-- `tests/fixtures/`: synthetic TypeScript, TSX and SQL samples for the golden tests.
+- `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests.
+- `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `src/run.rs`: `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget.
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs.
 - `tests/run.rs`: `beacon run` tests.

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
 /// differs from this, every table is dropped and recreated.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE repo(
@@ -62,6 +62,16 @@ CREATE TABLE import_edge(
     target TEXT NOT NULL
 );
 CREATE INDEX import_edge_blob ON import_edge(blob_id);
+CREATE TABLE doc_section(
+    id INTEGER PRIMARY KEY,
+    blob_id INTEGER NOT NULL REFERENCES blob(id),
+    level INTEGER NOT NULL,
+    trail TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    own_end INTEGER NOT NULL
+);
+CREATE INDEX doc_section_blob ON doc_section(blob_id);
 CREATE VIRTUAL TABLE text_fts USING fts5(
     body,
     content = '',
@@ -96,6 +106,8 @@ pub struct WorktreeInfo {
     pub skipped: usize,
     /// Symbols of the indexed blobs.
     pub symbols: usize,
+    /// Markdown sections of the indexed blobs.
+    pub doc_sections: usize,
 }
 
 impl Store {
@@ -120,7 +132,8 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?;
             conn.pragma_update(None, "foreign_keys", false)?;
             for t in tables {
-                conn.execute_batch(&format!("DROP TABLE \"{t}\";"))?;
+                // Dropping an FTS table drops its shadow tables, which are in this list too.
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS \"{t}\";"))?;
             }
             conn.pragma_update(None, "foreign_keys", true)?;
             conn.execute_batch(SCHEMA)?;
@@ -256,6 +269,51 @@ pub fn symbols_named_like(store: &Store, text: &str) -> Result<Vec<StoredSymbol>
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// A stored Markdown section.
+#[derive(Debug, Clone)]
+pub struct StoredSection {
+    pub blob_id: i64,
+    pub level: u8,
+    pub trail: String,
+    pub start: usize,
+    pub end: usize,
+    pub own_end: usize,
+}
+
+const SECTION_COLUMNS: &str =
+    "blob_id, level, trail, start_line, end_line, own_end FROM doc_section";
+
+fn section_row(r: &rusqlite::Row) -> rusqlite::Result<StoredSection> {
+    Ok(StoredSection {
+        blob_id: r.get(0)?,
+        level: r.get(1)?,
+        trail: r.get(2)?,
+        start: r.get::<_, i64>(3)? as usize,
+        end: r.get::<_, i64>(4)? as usize,
+        own_end: r.get::<_, i64>(5)? as usize,
+    })
+}
+
+/// A blob's Markdown sections in line order.
+pub fn sections_of(store: &Store, blob_id: i64) -> Result<Vec<StoredSection>> {
+    let sql = format!("SELECT {SECTION_COLUMNS} WHERE blob_id = ?1 ORDER BY start_line");
+    let mut stmt = store.conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map([blob_id], section_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Sections of any blob whose trail contains `text`, ignoring ASCII case.
+pub fn sections_with_trail_like(store: &Store, text: &str) -> Result<Vec<StoredSection>> {
+    let sql = format!("SELECT {SECTION_COLUMNS} WHERE trail LIKE ?1 ESCAPE '\\'");
+    let mut stmt = store.conn.prepare_cached(&sql)?;
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let rows = stmt.query_map([format!("%{escaped}%")], section_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Ids of blobs whose text contains every one of `terms` (case-insensitive), best match first.
 pub fn blobs_containing(store: &Store, terms: &[String]) -> Result<Vec<i64>> {
     let query = terms
@@ -302,21 +360,23 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
         .into_iter()
         .map(|(_, h)| h)
         .collect();
-    let (mut unindexed, mut indexed, mut skipped, mut symbols) = (0, 0, 0, 0);
+    let (mut unindexed, mut indexed, mut skipped, mut symbols, mut doc_sections) = (0, 0, 0, 0, 0);
     let mut stmt = store.conn.prepare(
-        "SELECT state, (SELECT COUNT(*) FROM symbol WHERE blob_id = blob.id) FROM blob
+        "SELECT state, (SELECT COUNT(*) FROM symbol WHERE blob_id = blob.id),
+             (SELECT COUNT(*) FROM doc_section WHERE blob_id = blob.id) FROM blob
          WHERE hash = ?1",
     )?;
     for h in &hashes {
-        let row: Option<(i64, i64)> = stmt
-            .query_row([&h[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+        let row: Option<(i64, i64, i64)> = stmt
+            .query_row([&h[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         match row {
-            Some((INDEXED, n)) => {
+            Some((INDEXED, n, d)) => {
                 indexed += 1;
                 symbols += n as usize;
+                doc_sections += d as usize;
             }
-            Some((SKIPPED, _)) => skipped += 1,
+            Some((SKIPPED, _, _)) => skipped += 1,
             _ => unindexed += 1,
         }
     }
@@ -328,6 +388,7 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
         indexed,
         skipped,
         symbols,
+        doc_sections,
     })
 }
 

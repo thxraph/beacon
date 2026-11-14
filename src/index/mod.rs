@@ -1,6 +1,7 @@
-//! Fills symbols, import edges and full-text rows for every blob of a worktree that the store
+//! Fills symbols, import edges, Markdown sections and full-text rows for every blob of a worktree that the store
 //! has not indexed yet.
 
+pub mod md;
 mod sql;
 mod ts;
 
@@ -26,6 +27,7 @@ pub struct IndexStats {
     pub left_pending: usize,
     pub symbols: usize,
     pub import_edges: usize,
+    pub doc_sections: usize,
     pub millis: u128,
 }
 
@@ -137,6 +139,7 @@ enum Outcome {
         size: usize,
         text: String,
         extracted: Extracted,
+        sections: Vec<md::Section>,
     },
 }
 
@@ -201,7 +204,8 @@ fn pending_jobs(store: &Store, wt: i64) -> Result<Vec<Job>> {
 }
 
 fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) -> Result<Outcome> {
-    if job.kind != "code" && job.kind != "test" {
+    let markdown = job.kind == "docs" && md::is_markdown(&job.path);
+    if job.kind != "code" && job.kind != "test" && !markdown {
         return Ok(Outcome::Skipped);
     }
     let bytes = if job.overlay {
@@ -217,12 +221,18 @@ fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) ->
     }
     let extracted = extractor.extract(&job.path, &bytes);
     let text = String::from_utf8_lossy(&bytes).into_owned();
+    let sections = if markdown {
+        md::sections(&text)
+    } else {
+        Vec::new()
+    };
     Ok(Outcome::Indexed {
         lang: lang(&job.path),
         lines: count_lines(&bytes),
         size: bytes.len(),
         text,
         extracted,
+        sections,
     })
 }
 
@@ -249,6 +259,10 @@ fn write(
                  exported, doc) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let mut imp = tx.prepare("INSERT INTO import_edge(blob_id, target) VALUES (?1, ?2)")?;
+        let mut sec = tx.prepare(
+            "INSERT INTO doc_section(blob_id, level, trail, start_line, end_line, own_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
         for (job, outcome) in batch.iter().zip(outcomes) {
             match outcome {
                 Outcome::Pending => stats.left_pending += 1,
@@ -262,6 +276,7 @@ fn write(
                     size,
                     text,
                     extracted,
+                    sections,
                 } => {
                     done.execute(params![
                         job.blob_id,
@@ -287,7 +302,18 @@ fn write(
                     for target in &extracted.imports {
                         imp.execute(params![job.blob_id, target])?;
                     }
+                    for s in &sections {
+                        sec.execute(params![
+                            job.blob_id,
+                            s.level,
+                            s.trail,
+                            s.start_line as i64,
+                            s.end_line as i64,
+                            s.own_end as i64
+                        ])?;
+                    }
                     stats.indexed += 1;
+                    stats.doc_sections += sections.len();
                     stats.symbols += extracted.symbols.len();
                     stats.import_edges += extracted.imports.len();
                 }
