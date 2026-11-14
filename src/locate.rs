@@ -115,17 +115,18 @@ pub(crate) fn scope(
         }
     }
     let mut lap = crate::trace::Lap::start();
-    let all = store::files(store, worktree(store, checkout)?)?;
+    let all = store::files_shared(store, worktree(store, checkout)?)?;
     crate::trace::add("view_files", all.len());
     lap.lap("files");
     let files: Vec<File> = all
-        .into_iter()
+        .iter()
         .filter(|f| f.kind == kind && f.indexed && !repo.hidden(&f.path))
         .filter(|f| {
             q.module
                 .as_ref()
                 .is_none_or(|name| repo.module_of(&f.path).is_some_and(|m| m.name == *name))
         })
+        .cloned()
         .collect();
     let chosen: Vec<&Module> = if q.module.is_none() {
         repo.modules.iter().filter(|m| picks(m, &terms)).collect()
@@ -211,6 +212,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     }
     let mut hits = Vec::new();
     let mut rows = 0;
+    let blobs: Vec<i64> = by_blob.keys().copied().collect();
 
     // Stages 1 and 2: symbol names.
     let mut seen = HashSet::new();
@@ -219,7 +221,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         lookups.push(whole);
     }
     for text in lookups {
-        let found = store::symbols_named_like(store, text)?;
+        let found = store::symbols_named_like_in(store, &blobs, text)?;
         rows += found.len();
         for s in found {
             let Some(at) = by_blob.get(&s.blob_id) else {

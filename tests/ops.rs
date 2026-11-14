@@ -305,3 +305,69 @@ fn locate_timing_on_3000_files() {
         );
     }
 }
+
+/// The daemon keeps each worktree's file list, the symbols of indexed blobs and whether
+/// indexing has anything left to do in memory. With `BEACON_REFRESH_MS=0` every call refreshes,
+/// so each kind of change must be seen by the next call.
+#[test]
+fn the_caches_see_every_change() {
+    let (_dir, repo, home) = setup("caches", &[("src/g.ts", "export function gamma() {}\n")]);
+    let _guard = Guard(home.clone());
+    let locate = |q: &str| stdout(&beacon(&repo, &home, "0", &["locate", q]));
+    assert!(locate("gamma").starts_with("src/g.ts:1-1"));
+    assert!(locate("gamma").starts_with("src/g.ts:1-1"));
+
+    // A commit.
+    write(&repo, "src/c.ts", "export function committed() {}\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "c"]);
+    assert!(locate("committed").starts_with("src/c.ts:1-1"));
+    // An uncommitted edit.
+    write(&repo, "src/g.ts", "\n\nexport function gamma() {}\n");
+    assert!(locate("gamma").starts_with("src/g.ts:3-3"));
+    // A new untracked file.
+    write(&repo, "src/u.ts", "export function untracked() {}\n");
+    assert!(locate("untracked").starts_with("src/u.ts:1-1"));
+    // A profile edit.
+    write(
+        &repo,
+        ".beacon.toml",
+        "[exclude]\nsearch = [\"src/u.ts\"]\n",
+    );
+    assert_eq!(locate("untracked"), "nothing found for \"untracked\"\n");
+    // A file the profile kept from indexing is indexed once the profile lets it. This profile
+    // is outside the repo, so editing it leaves the view as it was.
+    std::fs::remove_file(repo.join(".beacon.toml")).unwrap();
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[exclude]\nnever_index = [\"src/n.ts\"]\n",
+    );
+    write(&repo, "src/n.ts", "export function hidden() {}\n");
+    git(&repo, &["add", "src/n.ts"]);
+    git(&repo, &["commit", "-q", "-m", "n"]);
+    assert_eq!(locate("hidden"), "nothing found for \"hidden\"\n");
+    assert_eq!(locate("hidden"), "nothing found for \"hidden\"\n");
+    write(&home, "profiles/repo.toml", "[exclude]\n");
+    assert!(locate("hidden").starts_with("src/n.ts:1-1"));
+}
+
+/// A prune can delete the newest blob, whose id the next new blob then gets; the symbols kept
+/// in memory for the old blob must not answer for the new one.
+#[test]
+fn a_reused_blob_id_gets_its_own_symbols() {
+    let (_dir, repo, home) = setup("reuse-id", &[("src/g.ts", "export function gamma() {}\n")]);
+    let _guard = Guard(home.clone());
+    write(&repo, "src/h.ts", "export function hotel() {}\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "h"]);
+    let locate = |q: &str| stdout(&beacon(&repo, &home, "0", &["locate", q]));
+    assert!(locate("hotel").starts_with("src/h.ts:1-1"));
+    git(&repo, &["rm", "-q", "src/h.ts"]);
+    git(&repo, &["commit", "-q", "-m", "rm"]);
+    let index = stdout(&beacon(&repo, &home, "0", &["index"]));
+    assert!(index.ends_with("pruned 0 worktrees, 1 blobs\n"), "{index}");
+    write(&repo, "src/i.ts", "\n\nexport function india() {}\n");
+    assert!(locate("india").starts_with("src/i.ts:3-3"));
+    assert_eq!(locate("hotel"), "nothing found for \"hotel\"\n");
+}

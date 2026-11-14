@@ -45,14 +45,18 @@ struct Inner {
     schemas: crate::schema::Cache,
     /// Per worktree root: its import graph and the view hash it was built from.
     graphs: HashMap<String, (u64, Arc<crate::impact::Graph>)>,
+    /// Per worktree root: the store generation right after an indexing run that left nothing
+    /// pending, under the profile still loaded. While the generation is the same, indexing
+    /// again would find nothing to do.
+    indexed_at: HashMap<String, u64>,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
 struct Cached {
     /// The profile files as they were when the profile was loaded.
     stamp: Stamp,
-    /// The refresh count the modules were last checked at.
-    refreshes: u64,
+    /// The store generation the modules were last checked at.
+    generation: u64,
     /// A hash of the effective view the modules were computed from.
     view: u64,
     repo: Arc<Repo>,
@@ -204,6 +208,7 @@ impl Ops {
                 pruned: None,
                 schemas: Default::default(),
                 graphs: HashMap::new(),
+                indexed_at: HashMap::new(),
             });
         }
         let inner = guard.as_mut().expect("opened above");
@@ -294,6 +299,9 @@ impl Inner {
             None => profile::find(home, checkout)?,
         };
         lap.lap("profile");
+        if reloaded {
+            self.indexed_at.remove(root);
+        }
         let stale = window.is_some_and(|w| {
             self.refreshed
                 .get(root)
@@ -312,20 +320,20 @@ impl Inner {
         } else {
             String::new()
         };
-        let refreshes = self.refreshed.get(root).map_or(0, |r| r.1);
+        let generation = self.store.generation;
         if !reloaded
             && let Some(c) = self.repos.get(root)
-            && c.refreshes == refreshes
+            && c.generation == generation
         {
             lap.lap("modules");
             return Ok((c.repo.clone(), report));
         }
         let files = match self.store.worktree_id(root)? {
-            Some(id) => store::files(&self.store, id)?,
-            None => Vec::new(),
+            Some(id) => store::files_shared(&self.store, id)?,
+            None => Arc::new(Vec::new()),
         };
         let mut hasher = DefaultHasher::new();
-        for f in &files {
+        for f in files.iter() {
             (&f.path, f.hash).hash(&mut hasher);
         }
         let view = hasher.finish();
@@ -333,7 +341,7 @@ impl Inner {
             && let Some(c) = self.repos.get_mut(root)
             && c.view == view
         {
-            c.refreshes = refreshes;
+            c.generation = generation;
             lap.lap("modules");
             return Ok((c.repo.clone(), report));
         }
@@ -343,7 +351,7 @@ impl Inner {
             root.clone(),
             Cached {
                 stamp,
-                refreshes,
+                generation,
                 view,
                 repo: repo.clone(),
             },
@@ -381,7 +389,17 @@ impl Inner {
         let s = store::sync_except(&mut self.store, checkout, unsynced)?;
         let synced = start.elapsed().as_millis();
         let mut lap = crate::trace::Lap::start();
-        let i = crate::index::index_worktree_except(&mut self.store, checkout, never)?;
+        let root = &checkout.root;
+        let i = if self.indexed_at.get(root) == Some(&self.store.generation) {
+            crate::index::IndexStats::default()
+        } else {
+            self.indexed_at.remove(root);
+            let i = crate::index::index_worktree_except(&mut self.store, checkout, never)?;
+            if i.left_pending == 0 {
+                self.indexed_at.insert(root.clone(), self.store.generation);
+            }
+            i
+        };
         lap.lap("index");
         crate::trace::add("indexed", i.indexed + i.skipped + i.left_pending);
         let entry = self

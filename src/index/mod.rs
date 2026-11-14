@@ -170,6 +170,7 @@ pub fn index_worktree_except(
             )
             .collect::<Result<_>>()?;
         write(store, batch, outcomes, &mut stats)?;
+        store.changed(false);
     }
     stats.millis = start.elapsed().as_millis();
     Ok(stats)
