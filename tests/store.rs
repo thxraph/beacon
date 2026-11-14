@@ -660,3 +660,25 @@ fn an_unchanged_sync_says_so() {
     assert!(store::sync(&mut store, &c).unwrap().changed);
     assert!(effective(&store, &c).is_empty());
 }
+
+/// An ignored folder inside an untracked folder is not read by the count, as the main walk does
+/// not read an ignored folder either.
+#[test]
+fn the_count_does_not_read_an_ignored_folder() {
+    let (dir, repo) = setup("ignored-inside", &[(".gitignore", "node_modules/\n")]);
+    for i in 0..3 {
+        write(&repo, &format!("m/.x/y/a{i}.json"), "{}\n");
+    }
+    for d in 0..50 {
+        for i in 0..5 {
+            write(&repo, &format!("m/node_modules/p{d}/f{i}.js"), "x\n");
+        }
+    }
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let (s, line) = traced_sync(&mut store, &c);
+    assert!(s.left_out.is_empty());
+    assert_eq!(under(&store, &c, "m/"), 3);
+    // The worktree root (where gix starts a walk for the pathspec `m`), `m`, `m/.x`, `m/.x/y`.
+    assert_eq!(traced(&line, "count_dirs"), 4, "{line}");
+}
