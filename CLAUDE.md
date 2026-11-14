@@ -163,3 +163,6 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/cli.rs`: tests that run the built binary.
 - `tests/store.rs`: sync tests against throwaway git repos.
 - `tests/prune.rs`: prune tests against throwaway git repos.
+- `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, the parsed tables kept in memory per worktree and blob, and the three kinds of answer.
+- `tests/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).
+- `tests/fixtures/schema/`: a synthetic pg_dump-style dump and a hand-written schema file.
