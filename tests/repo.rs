@@ -4,6 +4,8 @@
 
 mod common;
 
+use beacon::client::Client;
+
 use common::{Guard, exe, git, write};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -624,4 +626,132 @@ fn unlisted_prints_and_sets_the_policy() {
             .code(),
         Some(2)
     );
+}
+
+fn common_of(repo: &Path) -> String {
+    git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+}
+
+#[test]
+fn a_repo_name_wins_over_a_folder_of_the_same_name() {
+    use beacon::registry::State;
+    let (dir, home) = folder("name-first");
+    let _guard = Guard(home.clone());
+    let shop = repo(
+        &dir,
+        "shop",
+        &[("src/cart.ts", CART), ("docs/guide.md", "# Guide\n")],
+    );
+    let docs = repo(&dir, "docs", &[("src/post.ts", CART)]);
+    ok(&shop, &home, &["repo", "add"]);
+    ok(&docs, &home, &["repo", "add"]);
+    let state = |r: &Path| beacon::registry::load(&home).unwrap().state(&common_of(r));
+
+    // Inside shop, which has a docs/ folder, `docs` is the repo named docs.
+    let out = ok(&shop, &home, &["repo", "pause", "docs"]);
+    assert!(out.starts_with("docs ("), "{out}");
+    assert_eq!(state(&docs), State::Paused);
+    assert_eq!(state(&shop), State::Active);
+    let out = ok(
+        &shop,
+        &home,
+        &["repo", "exclude", "docs", "--search", "old/**"],
+    );
+    assert!(out.starts_with("docs ("), "{out}");
+    let docs_profile = std::fs::read_to_string(home.join("profiles/docs.toml")).unwrap();
+    assert!(docs_profile.contains("old/**"), "{docs_profile}");
+    let shop_profile = std::fs::read_to_string(home.join("profiles/shop.toml")).unwrap();
+    assert!(!shop_profile.contains("old/**"), "{shop_profile}");
+
+    // A path that is no repo's name is still a path: `.`, `./docs` and `src` mean shop.
+    ok(&shop, &home, &["repo", "pause", "./docs"]);
+    assert_eq!(state(&shop), State::Paused);
+    ok(&shop, &home, &["repo", "resume", "."]);
+    assert_eq!(state(&shop), State::Active);
+    ok(&shop, &home, &["repo", "pause", "src"]);
+    assert_eq!(state(&shop), State::Paused);
+    ok(&shop, &home, &["repo", "resume", "src"]);
+
+    let out = ok(&shop, &home, &["repo", "remove", "docs"]);
+    assert!(out.starts_with("removed docs ("), "{out}");
+    assert_eq!(state(&docs), State::Unlisted);
+    assert_eq!(state(&shop), State::Active);
+}
+
+#[test]
+fn remove_keeps_a_profile_that_applies_by_folder_name_only() {
+    let (dir, home) = folder("remove-by-name");
+    let _guard = Guard(home.clone());
+    let a = repo(&dir.join("a"), "shop", &[("src/cart.ts", CART)]);
+    let b = repo(&dir.join("b"), "shop", &[("src/cart.ts", CART)]);
+    // One home profile with no [repo] path: it applies to both repos named shop.
+    write(
+        &home,
+        "profiles/shop.toml",
+        "[exclude]\nsearch = [\"old/**\"]\n",
+    );
+    ok(&a, &home, &["repo", "add"]);
+    ok(&b, &home, &["repo", "add"]);
+    let out = ok(&dir, &home, &["repo", "remove", "a/shop", "--profile"]);
+    assert!(out.contains("kept the profile"), "{out}");
+    assert!(out.contains("[repo] path"), "{out}");
+    assert!(home.join("profiles/shop.toml").is_file());
+
+    // A profile whose [repo] path is the removed repo's is deleted.
+    let common = common_of(&b);
+    write(
+        &home,
+        "profiles/shop.toml",
+        &format!("[repo]\npath = {common:?}\n"),
+    );
+    let out = ok(&dir, &home, &["repo", "remove", "b/shop", "--profile"]);
+    assert!(out.contains("deleted the profile"), "{out}");
+    assert!(!home.join("profiles/shop.toml").exists());
+}
+
+#[test]
+fn the_policy_and_pauses_written_at_once_all_land() {
+    let (dir, home) = folder("list-race");
+    let _guard = Guard(home.clone());
+    let shop = repo(&dir, "shop", &[("src/cart.ts", CART)]);
+    ok(&shop, &home, &["repo", "add"]);
+    let common = common_of(&shop);
+    let mut threads = Vec::new();
+    for t in 0..8 {
+        let home = home.clone();
+        let common = common.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut c = Client::connect_existing(&home).unwrap().unwrap();
+            let mut errors = Vec::new();
+            for i in 0..200 {
+                let (method, params) = if t % 2 == 0 {
+                    let policy = if i % 2 == 0 { "ignore" } else { "track" };
+                    ("repo.unlisted", json!({"policy": policy}))
+                } else {
+                    let m = if i % 2 == 0 {
+                        "repo.pause"
+                    } else {
+                        "repo.resume"
+                    };
+                    (m, json!({"repo": common}))
+                };
+                if let Err(e) = c.call(method, params) {
+                    errors.push(format!("{method}: {e:#}"));
+                }
+            }
+            errors
+        }));
+    }
+    let errors: Vec<String> = threads
+        .into_iter()
+        .flat_map(|t| t.join().unwrap())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    // Each thread ended on its last write: track, and resumed.
+    let list = beacon::registry::load(&home).unwrap();
+    assert_eq!(list.unlisted, beacon::registry::Policy::Track);
+    assert_eq!(list.state(&common), beacon::registry::State::Active);
 }

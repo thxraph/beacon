@@ -124,6 +124,12 @@ pub(crate) fn glob(pattern: &str) -> Result<globset::Glob> {
         .with_context(|| format!("bad glob {pattern:?}"))
 }
 
+/// The exclusion pattern for everything under a repo-relative folder: `<folder>/**`, with
+/// `[ ] * ? { }` in the folder's name escaped (`[[]`, `[*]`, ...), so it matches that folder only.
+pub fn folder_pattern(folder: &str) -> String {
+    format!("{}/**", globset::escape(folder))
+}
+
 fn glob_set(patterns: &[String]) -> Result<GlobSet> {
     let mut b = GlobSetBuilder::new();
     for p in patterns {

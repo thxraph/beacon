@@ -460,3 +460,67 @@ fn the_stats_methods_answer_through_the_api_and_other_daemon_methods_do_not() {
         assert_eq!(r.status, 404, "{method}: {}", r.body);
     }
 }
+
+#[test]
+fn folder_buttons_exclude_exactly_a_folder_with_glob_characters_in_its_name() {
+    let (dir, home) = folder("glob-names");
+    let _guard = Guard(home.clone());
+    let shop = repo(&dir, "shop");
+    let mut names = vec!["[id]", "i", "d", "{a,b}", "a"];
+    if cfg!(unix) {
+        names.extend(["a*b", "axb", "q?", "qq"]);
+    }
+    for n in &names {
+        let f = shop.join("app").join(n).join("page.ts");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, format!("export const p = {:?};\n", n)).unwrap();
+    }
+    git(&shop, &["add", "."]);
+    git(&shop, &["commit", "-q", "-m", "two"]);
+    let page = open(&home);
+    let common = page.api("repo.add", json!({"path": shop.to_string_lossy()}))["repo"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let folders = || {
+        let f = page.api("repo.folders", json!({"repo": common, "path": "app"}));
+        f["folders"].as_array().unwrap().clone()
+    };
+    let states = || -> Vec<(String, String)> {
+        folders()
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap().to_string(),
+                    f["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    for n in names.iter().filter(|n| n.contains(['[', '{', '*', '?'])) {
+        // The pattern the page's button sends, as the server gives it.
+        let pattern = folders()
+            .iter()
+            .find(|f| f["name"] == **n)
+            .unwrap_or_else(|| panic!("{n}"))["pattern"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no pattern for {n}"))
+            .to_string();
+        page.api("repo.exclude", json!({"repo": common, "search": [pattern]}));
+        for (name, state) in states() {
+            let want = if name == *n {
+                "search-excluded"
+            } else {
+                "indexed"
+            };
+            assert_eq!(state, want, "after excluding {n} ({pattern}): {name}");
+        }
+        let ex = page.api("repo.exclude", json!({"repo": common, "remove": [pattern]}));
+        assert_eq!(ex["search"], json!(["**/*.min.*"]), "{ex}");
+        assert!(
+            states().iter().all(|(_, s)| s == "indexed"),
+            "{:?}",
+            states()
+        );
+    }
+}

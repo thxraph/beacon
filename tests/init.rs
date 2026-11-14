@@ -753,3 +753,191 @@ fn the_installed_hooks_run() {
     assert!(out.stdout.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_profile_file_name_stays_inside_the_profiles_folder() {
+    let dir = folder("file-names");
+    let home = dir.join("home");
+    let profiles = home.join("profiles");
+    for common in [
+        "D:/.git",
+        "/.git",
+        "C:/w/a:b?c*d/.git",
+        "/w/CON/.git",
+        "/w/nul.git",
+        "/w/Com1/.git",
+        "/w/trail./.git",
+        "/w/trail /.git",
+        "/w/../.git",
+        "/w/<x>|\"y\"/.git",
+    ] {
+        let file = beacon::init::proposed_file(&home, &profile::repo_name(common));
+        assert_eq!(
+            file.parent(),
+            Some(profiles.as_path()),
+            "{common}: {file:?}"
+        );
+        let name = file.file_name().unwrap().to_str().unwrap().to_string();
+        let stem = name.strip_suffix(".toml").expect(&name);
+        assert!(!stem.is_empty() && !stem.ends_with('.'), "{common}: {name}");
+        assert!(
+            stem.chars()
+                .all(|c| c.is_alphanumeric() || "-_.".contains(c)),
+            "{common}: {name}"
+        );
+        assert!(stem.chars().any(|c| c != '.'), "{common}: {name}");
+        let device = stem.split('.').next().unwrap().to_ascii_uppercase();
+        assert!(
+            !["CON", "PRN", "AUX", "NUL", "COM1", "LPT1"].contains(&device.as_str()),
+            "{common}: {name}"
+        );
+    }
+    // An ordinary name is kept as it is.
+    assert_eq!(
+        beacon::init::proposed_file(&home, "my-shop_2.web"),
+        profiles.join("my-shop_2.web.toml")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_mcp_server_named_beacon_is_left_alone_and_reported() {
+    let dir = folder("foreign-mcp");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    let foreign = "{\n  \"mcpServers\": {\n    \"beacon\": {\n      \"command\": \"node\",\n      \"args\": [\"lighthouse.js\"]\n    }\n  }\n}\n";
+    write(&claude, ".claude.json", foreign);
+    let out = beacon(&repo, &home, &claude, &["init", "--yes"]);
+    let said = text(&out);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("not Beacon"), "{said}");
+    assert!(said.contains("not installed"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(claude.join(".claude.json")).unwrap(),
+        foreign
+    );
+    // The hooks went in all the same.
+    assert!(read_json(&claude.join("settings.json"))["hooks"]["PostToolUse"].is_array());
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(!passed, "{said}");
+    assert!(said.contains("does not run Beacon"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_checks_the_mcp_arguments_and_the_hook_commands() {
+    let dir = folder("doctor-args");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+
+    let c = dir.join("wrong-args");
+    copy_claude(&claude, &c);
+    edit(&c.join(".claude.json"), |v| {
+        v["mcpServers"]["beacon"]["args"] = json!(["serve"]);
+    });
+    let (passed, said) = doctor(&repo, &home, &c);
+    assert!(!passed, "{said}");
+    assert!(said.contains("does not run Beacon"), "{said}");
+
+    let gone = dir.join("gone").join("beacon");
+    let c = dir.join("gone-hooks");
+    copy_claude(&claude, &c);
+    edit(&c.join("settings.json"), |v| {
+        v["hooks"]["SessionStart"][0]["hooks"][0]["command"] = json!(gone.to_string_lossy());
+        v["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = json!(gone.to_string_lossy());
+    });
+    let (passed, said) = doctor(&repo, &home, &c);
+    assert!(!passed, "{said}");
+    assert!(
+        said.contains("the SessionStart hook runs") && said.contains("which does not exist"),
+        "{said}"
+    );
+    assert!(said.contains("the PostToolUse hook runs"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_settings_file_changed_after_loading_is_not_overwritten() {
+    use beacon::settings::{Doc, install_mcp};
+    let dir = folder("changed");
+    let file = dir.join(".claude.json");
+    std::fs::write(&file, "{\"numStartups\": 1}\n").unwrap();
+    let mut doc = Doc::load(&file).unwrap();
+    install_mcp(&mut doc, "/opt/beacon").unwrap();
+    // Claude Code writes the file meanwhile.
+    std::fs::write(&file, "{\"numStartups\": 2}\n").unwrap();
+    assert!(doc.save().is_err());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "{\"numStartups\": 2}\n"
+    );
+    // Loaded again, it saves, through a temp file that is gone afterwards.
+    let mut doc = Doc::load(&file).unwrap();
+    install_mcp(&mut doc, "/opt/beacon").unwrap();
+    doc.save().unwrap();
+    let v = read_json(&file);
+    assert_eq!(v["numStartups"], json!(2));
+    assert!(v["mcpServers"]["beacon"].is_object());
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![".claude.json", ".claude.json.beacon-backup"]);
+    // A second save keeps the first backup.
+    let mut doc = Doc::load(&file).unwrap();
+    install_mcp(&mut doc, "/opt/other/beacon").unwrap();
+    doc.save().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".claude.json.beacon-backup")).unwrap(),
+        "{\"numStartups\": 2}\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_saved_settings_file_keeps_its_mode_its_backup_too_and_a_link_stays_a_link() {
+    use beacon::settings::{Doc, install_mcp};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("modes");
+    let real = dir.join("real.json");
+    std::fs::write(&real, "{\"secret\": \"x\"}\n").unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.join(".claude.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut doc = Doc::load(&link).unwrap();
+    install_mcp(&mut doc, "/opt/beacon").unwrap();
+    doc.save().unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(read_json(&real)["mcpServers"]["beacon"].is_object());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&real), 0o600);
+    assert_eq!(mode(&dir.join(".claude.json.beacon-backup")), 0o600);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_temp_file_beside_a_profile_is_not_read_as_one() {
+    let dir = folder("temp-profile");
+    let home = dir.join("home");
+    let a = repo_at(&dir, "a", &[("x.ts", "export const x = 1;\n")]);
+    let c = discover(&a).unwrap();
+    // What `registry::write_atomic` leaves behind if it is killed between write and rename.
+    write(&home, "profiles/repo.toml.4242.tmp", "this is = not toml [");
+    let said = profile_step(&home, &c, "2026-11-14").unwrap();
+    assert!(said.contains("proposed and wrote"), "{said}");
+    let found = profile::find(&home, &c).unwrap().unwrap();
+    assert_eq!(found.file, home.join("profiles/repo.toml"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
