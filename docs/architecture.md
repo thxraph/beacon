@@ -7,7 +7,7 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | Module | Does |
 | --- | --- |
 | `src/cli.rs` | The clap command definitions. Every tool an agent will get also has a command here. |
-| `src/main.rs` | Dispatch. Commands not built yet print `not implemented yet` and exit with status 2. |
+| `src/main.rs` | Dispatch of every command. |
 | `src/filekind.rs` | Classifies a path as code, test, docs, config, migration, generated or other, from the path alone. |
 | `src/transcript.rs` | Summarises one Claude Code session transcript (JSONL) into token, tool and read figures. |
 | `src/baseline.rs` | Finds transcripts in logs folders, aggregates them and writes the baseline report. |

@@ -113,7 +113,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 ## Layout
 
 - `src/cli.rs`: the clap command definitions. Every tool the agent gets also has a command here.
-- `src/main.rs`: dispatch. Commands not built yet print `not implemented yet` and exit 2.
+- `src/main.rs`: dispatch of every command.
 - `src/filekind.rs`: classifies a path as code, test, docs, config, migration, generated or other.
 - `src/transcript.rs`: summarises one Claude Code session transcript into token, tool and read figures.
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
