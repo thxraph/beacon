@@ -174,6 +174,71 @@ fn proposes_workspaces() {
     assert!(p.modules.roots.is_empty());
 }
 
+const CODE: &str = "export const a = 1;\n";
+
+#[test]
+fn proposes_the_surface_files_most_modules_share() {
+    // Five modules: index.ts in all, contract.ts in four, types.ts in two (under three),
+    // events.ts in one; a test file and a file in a sub-folder in all of them do not count.
+    let mut files: Vec<(String, &str)> = Vec::new();
+    for (i, m) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        files.push((format!("packages/{m}/index.ts"), CODE));
+        files.push((format!("packages/{m}/index.test.ts"), CODE));
+        files.push((format!("packages/{m}/lib/inner.ts"), CODE));
+        if i < 4 {
+            files.push((format!("packages/{m}/contract.ts"), CODE));
+        }
+        if i < 2 {
+            files.push((format!("packages/{m}/types.ts"), CODE));
+        }
+    }
+    files.push(("packages/a/events.ts".into(), CODE));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+    let p = propose("surface", &files);
+    assert_eq!(p.modules.adapter.unwrap().name(), "directory");
+    assert_eq!(
+        p.modules.surface,
+        Some(strings(&["index.ts", "contract.ts"]))
+    );
+
+    // `init` prints the line it writes.
+    let dir = folder("surface-said");
+    let repo = repo_at(&dir, "a", &files);
+    let said = profile_step(&dir.join("home"), &discover(&repo).unwrap(), "2026-11-14").unwrap();
+    assert!(
+        said.contains("\nsurface = [\"index.ts\", \"contract.ts\"]\n"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_surface_line_when_nothing_qualifies_or_only_index_ts() {
+    // Each name in fewer than three modules.
+    let p = propose(
+        "surface-none",
+        &[
+            ("packages/a/main.ts", CODE),
+            ("packages/b/main.ts", CODE),
+            ("packages/c/other.ts", CODE),
+            ("packages/d/other.ts", CODE),
+        ],
+    );
+    assert_eq!(p.modules.adapter.unwrap().name(), "directory");
+    assert_eq!(p.modules.surface, None);
+    // Only the default.
+    let p = propose(
+        "surface-index",
+        &[
+            ("packages/a/index.ts", CODE),
+            ("packages/b/index.ts", CODE),
+            ("packages/c/index.ts", CODE),
+            ("packages/c/util.ts", CODE),
+        ],
+    );
+    assert_eq!(p.modules.surface, None);
+}
+
 #[test]
 fn a_plain_repo_gets_no_modules_section() {
     let dir = folder("plain");

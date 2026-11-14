@@ -34,16 +34,16 @@ pub fn tools() -> Value {
         },
         {
             "name": "read",
-            "description": "Source of one symbol, from a locate pointer, or a path and a symbol name.",
+            "description": "Source of several locate pointers in one call (targets), or of a path and a symbol name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "description": "Pointer line or path"},
+                    "target": {"type": "string", "description": "Pointer, path or path#symbol"},
+                    "targets": {"type": "array", "items": {"type": "string"}},
                     "symbol": {"type": "string"},
-                    "budget": {"type": "integer", "description": "Max tokens (default 800)"},
+                    "budget": {"type": "integer", "description": "Max tokens"},
                     "again": {"type": "boolean"}
-                },
-                "required": ["target"]
+                }
             }
         },
         {
@@ -223,6 +223,7 @@ impl Server {
             }),
             "read" => json!({
                 "target": args["target"],
+                "targets": args["targets"],
                 "symbol": args["symbol"],
                 "budget": args["budget"],
                 "again": args["again"],

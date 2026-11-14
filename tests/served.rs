@@ -209,6 +209,74 @@ fn an_edited_file_is_served_again() {
 }
 
 #[test]
+fn several_targets_get_markers_per_target_and_the_ledger_gets_the_whole_files() {
+    let (repo, home) = setup("many");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let (ha, hb) = (hash7(&repo, "src/a.ts"), hash7(&repo, "src/b.ts"));
+    let a = format!("src/a.ts:1-5  [{ha}]\n{}", ALPHA.trim_end());
+    let b = format!(
+        "src/b.ts:1-3  [{hb}]\nexport function beta() {{\n  const value0 = 0 * 1000 + 7;\n  const value1 = 1 * 1000 + 7;"
+    );
+    assert_eq!(
+        read(
+            &mut c,
+            &repo,
+            Some("s1"),
+            json!({"targets": ["src/a.ts#alpha"]})
+        ),
+        a
+    );
+    // A seen and an unseen target.
+    let both = json!({"targets": ["src/a.ts#alpha", "src/b.ts:1-3"]});
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), both.clone()),
+        format!("src/a.ts:1-5  [{ha}]  {MARKER}\n\n{b}")
+    );
+    // The same targets again: both markers.
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), both.clone()),
+        format!("src/a.ts:1-5  [{ha}]  {MARKER}\n\nsrc/b.ts:1-3  [{hb}]  {MARKER}")
+    );
+    // `again` applies to all of them.
+    let again = json!({"targets": ["src/a.ts#alpha", "src/b.ts:1-3"], "again": true});
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), again),
+        format!("{a}\n\n{b}")
+    );
+    let found = c
+        .call(
+            "locate",
+            json!({"cwd": repo.to_string_lossy(), "text": "alpha"}),
+        )
+        .unwrap();
+    assert!(found.as_str().unwrap().contains("alpha"));
+
+    // One ledger row per call; `read` rows give the whole files' bytes (markers included),
+    // `locate` rows none.
+    let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    let rows: Vec<(String, Option<i64>)> = db
+        .prepare("SELECT tool, full_bytes FROM ledger ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let (la, lb) = (ALPHA.len() as i64, beta().len() as i64);
+    let read = |bytes: i64| ("read".to_string(), Some(bytes));
+    assert_eq!(
+        rows,
+        [
+            read(la),
+            read(la + lb),
+            read(la + lb),
+            read(la + lb),
+            ("locate".to_string(), None)
+        ]
+    );
+}
+
+#[test]
 fn sessions_are_separate_and_the_cli_is_never_deduplicated() {
     let (repo, home) = setup("sessions");
     let _guard = Guard(home.clone());
