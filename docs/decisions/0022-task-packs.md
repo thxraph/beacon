@@ -32,4 +32,5 @@ A repo is often checked out as several worktrees whose files differ, and Beacon 
 
 ## Changes
 
+- **2026-11-14:** Two files are linked only when both, or neither, were touched by more than half of the counted sessions. Before, one file every session read (a handoff) linked unrelated groups into one proposal, and past 25 files the merged group was dropped, so such a repo showed `no proposals yet`. Leaving such files out of linking altogether, as first proposed, would also drop a task that most sessions repeat, since all its files are that frequent; linking within each class keeps it.
 - **2026-11-14:** A compact card names each symbol name once per file: a value and a type exported under one name (`export const User`, `export type User`) are one name, and the `… N more` count counts names.

@@ -353,12 +353,20 @@ pub fn proposals(
         .filter(|s| (SESSION_MIN..=SESSION_MAX).contains(&s.len()))
         .collect();
 
+    // A file touched by more than half of the sessions (a handoff every session reads) links
+    // only to files as frequent, so it cannot join groups that have nothing else in common.
+    let mut touched: BTreeMap<&str, usize> = BTreeMap::new();
+    for p in sessions.iter().flatten() {
+        *touched.entry(p).or_default() += 1;
+    }
+    let frequent = |p: &str| 2 * touched[p] > sessions.len();
+
     // Links: pairs of files at least three sessions touched.
     let mut pairs: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for s in &sessions {
         let files: Vec<&str> = s.iter().map(String::as_str).collect();
         for (k, a) in files.iter().enumerate() {
-            for b in &files[k + 1..] {
+            for b in files[k + 1..].iter().filter(|b| frequent(b) == frequent(a)) {
                 *pairs.entry((a, b)).or_default() += 1;
             }
         }

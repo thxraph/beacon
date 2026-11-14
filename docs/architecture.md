@@ -293,7 +293,7 @@ Managing them is command line only; the MCP tool cannot reach these fields:
 **Proposals** come from the hooks' `touch` table (see Hooks) and are worked out on each call, never stored:
 
 1. The repo's rows from the last 30 days with action `read` or `edit` and a path that is a file of the calling worktree's view, grouped by session into sets of distinct files. Sessions with fewer than 2 or more than 40 files are dropped.
-2. Two files are linked when at least three of those sessions touched both.
+2. Two files are linked when at least three of those sessions touched both and they are of the same class: touched by more than half of those sessions, or by at most half. So a file nearly every session reads (a handoff) does not join groups that share nothing else, and a task repeated in most sessions still links its files to each other.
 3. A proposal is a connected group of linked files with 3 to 25 files that spans at least two modules (when the repo has no modules: at least two top-level folders; files outside any module or at the root do not count towards this).
 4. A group whose files all appear in one saved task pack is left out.
 5. Proposals are ordered by the number of sessions that touched at least half of the group's files (the session count shown), then by size, larger first, then by their sorted file lists, and at most 10 are shown. Everything is sorted where order could vary, so the same rows give the same output.

@@ -1810,3 +1810,30 @@ fn a_compact_card_names_a_value_and_a_type_of_one_name_once() {
         )
     );
 }
+
+#[test]
+fn a_file_every_session_reads_does_not_join_unrelated_groups() {
+    let fx = cart("proposals_hub_file");
+    let one = [
+        a("cart/index.ts"),
+        a("catalog/index.ts"),
+        a("audit/index.ts"),
+    ];
+    let two = [
+        a("cart/routes/a.ts"),
+        a("pricing/price.ts"),
+        a("catalog/manifest.ts"),
+    ];
+    let hub = a("cart/README.md");
+    for (sessions, group) in [(["s1", "s2", "s3"], &one), (["s4", "s5", "s6"], &two)] {
+        for s in sessions {
+            for p in group.iter().chain([&hub]) {
+                fx.touch(s, p, "read", 1);
+            }
+        }
+    }
+    let out = fx.proposals();
+    assert!(out.starts_with("1. 3 files in modules "), "{out}");
+    assert!(out.contains("\n2. 3 files in modules "), "{out}");
+    assert!(!out.contains("README"), "{out}");
+}
