@@ -174,8 +174,8 @@ fn trace_of_locate_and_sync_on_10000_files() {
     traces(&home, &mut seen);
     let cwd = repo.to_string_lossy().into_owned();
     let queries = [
-        "loadInvoice1234",
-        "CustomerShape77",
+        "renderCart1234",
+        "ItemShape77",
         "renderCart",
         "Payment",
         "updateStatus",
