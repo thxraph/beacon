@@ -77,6 +77,9 @@ impl Request {
     }
 }
 
+/// Largest file `read` serves, in bytes; it reads the whole file to answer.
+const MAX_SIZE: u64 = 16 << 20;
+
 /// Ends a line `read` cut because it alone was over the budget.
 const CUT: &str = " … (line cut to the budget)";
 
@@ -333,8 +336,17 @@ fn load(
     // The working file, whatever the view's source, so a tracked file edited since the last
     // refresh is not served at its old hash. A tracked file missing from the working tree
     // (sparse, or deleted since the refresh) is served from its blob, which is its hash's text.
-    let bytes = match (v.reader.worktree_file(&f.path)?, f.overlay) {
-        (Some((bytes, hash)), _) if hash == f.hash => bytes,
+    // Sizes are checked before a file is read whole.
+    let too_big = || {
+        anyhow!(
+            "{} is larger than read serves ({} MiB)",
+            f.path,
+            MAX_SIZE >> 20
+        )
+    };
+    let bytes = match (v.reader.worktree_file_within(&f.path, MAX_SIZE)?, f.overlay) {
+        (Some(c), _) if c.hash == f.hash => c.content.ok_or_else(too_big)?,
+        (None, false) if v.reader.blob_size(&f.hash)? > MAX_SIZE => return Err(too_big()),
         (None, false) => v.reader.blob(&f.hash)?,
         _ => {
             // A hash the sync reused by size and time may be stale: hash the file next time.

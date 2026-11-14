@@ -1265,3 +1265,22 @@ fn a_line_longer_than_the_budget_is_cut() {
     assert!(out.contains("export const huge = \"xxx"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn large_working_files_are_sized_before_they_are_read() {
+    let (dir, repo) = setup("large_files", &[("src/a.ts", "export const a = 1;\n")]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let mut big = "export const big = 1;\n".to_string();
+    big.push_str(&"// filler line of a large file\n".repeat(600_000));
+    write(&repo, "src/big.ts", &big);
+    store::sync(&mut store, &c).unwrap();
+    let stats = beacon::index::index_worktree(&mut store, &c).unwrap();
+    assert_eq!((stats.indexed, stats.skipped), (0, 1));
+    let err = read_target(&store, &c, "src/big.ts:1-1").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "src/big.ts is larger than read serves (16 MiB)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -221,12 +221,21 @@ fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) ->
     }
     // A content that cannot be read now (a locked file, a blob missing from a partial clone)
     // stays pending.
+    // Sizes are checked before a content is read whole.
     let bytes = if job.overlay {
-        match reader.worktree_file(&job.path) {
-            Ok(Some((bytes, hash))) if hash == job.hash => bytes,
+        match reader.worktree_file_within(&job.path, MAX_SIZE as u64) {
+            Ok(Some(c)) if c.hash == job.hash => match c.content {
+                Some(bytes) => bytes,
+                None => return Outcome::Skipped,
+            },
             _ => return Outcome::Pending,
         }
     } else {
+        match reader.blob_size(&job.hash) {
+            Ok(size) if size > MAX_SIZE as u64 => return Outcome::Skipped,
+            Ok(_) => {}
+            Err(_) => return Outcome::Pending,
+        }
         match reader.blob(&job.hash) {
             Ok(bytes) => bytes,
             Err(_) => return Outcome::Pending,

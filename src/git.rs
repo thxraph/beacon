@@ -386,30 +386,72 @@ fn hash_file(
     root: &Path,
     path: &str,
 ) -> Result<Option<Hash>> {
-    match clean_file(pipeline, index, root, path)? {
-        Some(buf) => Ok(Some(blob_hash(&buf)?)),
-        None => Ok(None),
-    }
+    Ok(clean_file(pipeline, index, root, path, 0)?.map(|c| c.hash))
 }
 
-/// The working-tree file's content after git's clean conversion, or `None` if it is not a
-/// regular file.
+/// A working-tree file after git's clean conversion.
+pub struct Clean {
+    pub hash: Hash,
+    /// The content's size in bytes.
+    pub size: u64,
+    /// The content, when its size is at most the limit asked for.
+    pub content: Option<Vec<u8>>,
+}
+
+/// The working-tree file's blob hash and size after git's clean conversion, with its content
+/// when that is at most `max` bytes; `None` if it is not a regular file. A file no filter
+/// changes is hashed as a stream, so a larger one is never held in memory; a converted one is
+/// (gix's filters buffer it).
 fn clean_file(
     pipeline: &mut gix::filter::Pipeline<'_>,
     index: &gix::index::State,
     root: &Path,
     path: &str,
-) -> Result<Option<Vec<u8>>> {
+    max: u64,
+) -> Result<Option<Clean>> {
+    use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
+    use std::io::Read;
     let full = root.join(path);
-    match std::fs::symlink_metadata(&full) {
-        Ok(m) if m.is_file() => {}
+    let len = match std::fs::symlink_metadata(&full) {
+        Ok(m) if m.is_file() => m.len(),
         _ => return Ok(None),
-    }
+    };
     let file = std::fs::File::open(&full).with_context(|| full.display().to_string())?;
-    let mut converted = pipeline.convert_to_git(file, Path::new(path), index)?;
-    let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut converted, &mut buf)?;
-    Ok(Some(buf))
+    let buf = match pipeline.convert_to_git(file, Path::new(path), index)? {
+        ToGitOutcome::Unchanged(mut file) if len > max => {
+            let id = gix::objs::compute_stream_hash(
+                gix::hash::Kind::Sha1,
+                gix::objs::Kind::Blob,
+                &mut file,
+                len,
+                &mut gix::progress::Discard,
+                &AtomicBool::new(false),
+            )?;
+            return Ok(Some(Clean {
+                hash: hash_of(&id)?,
+                size: len,
+                content: None,
+            }));
+        }
+        ToGitOutcome::Buffer(buf) if buf.len() as u64 > max => {
+            return Ok(Some(Clean {
+                hash: blob_hash(buf)?,
+                size: buf.len() as u64,
+                content: None,
+            }));
+        }
+        ToGitOutcome::Buffer(buf) => buf.to_vec(),
+        mut converted => {
+            let mut buf = Vec::new();
+            converted.read_to_end(&mut buf)?;
+            buf
+        }
+    };
+    Ok(Some(Clean {
+        hash: blob_hash(&buf)?,
+        size: buf.len() as u64,
+        content: (buf.len() as u64 <= max).then_some(buf),
+    }))
 }
 
 fn blob_hash(content: &[u8]) -> Result<Hash> {
@@ -459,16 +501,26 @@ impl Reader {
         Ok(self.repo.find_blob(id)?.detach().data)
     }
 
+    /// The size of a blob in the object database, without reading it.
+    pub fn blob_size(&self, hash: &Hash) -> Result<u64> {
+        let id = gix::ObjectId::try_from(&hash[..])?;
+        Ok(self.repo.find_header(id)?.size())
+    }
+
     /// The working-tree file at `path` after git's clean conversion, with the blob hash of
     /// that content; `None` if it is no longer a regular file.
     pub fn worktree_file(&self, path: &str) -> Result<Option<(Vec<u8>, Hash)>> {
+        Ok(self
+            .worktree_file_within(path, u64::MAX)?
+            .and_then(|c| Some((c.content?, c.hash))))
+    }
+
+    /// Like [`Reader::worktree_file`], with the content only when it is at most `max` bytes; a
+    /// larger file that no filter changes is hashed without being held in memory.
+    pub fn worktree_file_within(&self, path: &str, max: u64) -> Result<Option<Clean>> {
         let index = self.repo.index_or_empty()?;
         let (mut pipeline, _) = self.repo.filter_pipeline(None)?;
-        let Some(content) = clean_file(&mut pipeline, &index, &self.root, path)? else {
-            return Ok(None);
-        };
-        let hash = blob_hash(&content)?;
-        Ok(Some((content, hash)))
+        clean_file(&mut pipeline, &index, &self.root, path, max)
     }
 }
 
