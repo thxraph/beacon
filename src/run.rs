@@ -1,6 +1,7 @@
 //! `beacon run`: runs a test or build command, keeps its full output in a log
 //! and prints a view of it cut to a token budget.
 use crate::budget::tokens;
+use crate::report::stamp;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -123,19 +124,6 @@ fn prune(logs: &Path) {
     for p in &names[..extra] {
         let _ = std::fs::remove_file(p);
     }
-}
-
-fn stamp() -> String {
-    let t = time::OffsetDateTime::now_utc();
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
 }
 
 /// The command's exit code; on Unix a signal gives 128 plus its number.

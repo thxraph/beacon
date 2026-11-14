@@ -1,5 +1,5 @@
 use crate::cli::Arm;
-use crate::report::{n, pct, percentile, table};
+use crate::report::{n, pct, percentile, stamp, table};
 use crate::transcript::{Filter, Tokens, summarize};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -229,19 +229,6 @@ fn task_ids(dir: &Path) -> anyhow::Result<Vec<String>> {
     }
     ids.sort();
     Ok(ids)
-}
-
-fn stamp() -> String {
-    let t = time::OffsetDateTime::now_utc();
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
 }
 
 fn run_one(s: &Suite, id: &str, task: &Task, arm: &'static str, n: u32, keep: bool) -> Outcome {

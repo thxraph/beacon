@@ -25,6 +25,20 @@ pub fn pct(part: u64, whole: u64) -> String {
     format!("{:.1}%", part as f64 * 100.0 / whole as f64)
 }
 
+/// The current UTC time as `yyyymmddThhmmssZ`, for file and folder names.
+pub fn stamp() -> String {
+    let t = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
 /// Thousands separators.
 pub fn n(v: u64) -> String {
     let s = v.to_string();
