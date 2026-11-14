@@ -41,6 +41,8 @@ struct Inner {
     repos: HashMap<String, Cached>,
     /// When this daemon last pruned the store.
     pruned: Option<Instant>,
+    /// Per worktree root: its parsed schema source.
+    schemas: crate::schema::Cache,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
@@ -80,7 +82,7 @@ impl Ops {
             };
             return Ok(Value::String(self.served.forget(session)));
         }
-        if !matches!(method, "locate" | "read" | "note") {
+        if !matches!(method, "locate" | "read" | "note" | "schema") {
             return self.answer(method, params, &mut None);
         }
         let start = Instant::now();
@@ -161,6 +163,7 @@ impl Ops {
                 refreshed: HashMap::new(),
                 repos: HashMap::new(),
                 pruned: None,
+                schemas: Default::default(),
             });
         }
         let inner = guard.as_mut().expect("opened above");
@@ -197,6 +200,11 @@ pruned {} worktrees, {} blobs",
             "modules" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 modules(&inner.store, &checkout, &repo)?
+            }
+            "schema" => {
+                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                let q = serde_json::from_value(params)?;
+                crate::schema::schema(&inner.store, &mut inner.schemas, &checkout, &repo, &q)?
             }
             _ => bail!("unknown method {method}"),
         };

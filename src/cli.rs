@@ -41,7 +41,11 @@ pub enum Command {
         again: bool,
     },
     /// Returns a table's current definition
-    Schema { name: String },
+    Schema {
+        name: String,
+        #[arg(long)]
+        budget: Option<u32>,
+    },
     /// Lists files that import it and the tests that cover it
     Impact {
         /// A path or a symbol

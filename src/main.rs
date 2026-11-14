@@ -35,7 +35,10 @@ fn main() {
                 json!({"target": target, "symbol": symbol, "budget": budget, "again": again});
             return exit_on_error("read", call("read", params));
         }
-        Command::Schema { .. } => "schema",
+        Command::Schema { name, budget } => {
+            let params = json!({"name": name, "budget": budget});
+            return exit_on_error("schema", call("schema", params));
+        }
         Command::Impact { .. } => "impact",
         Command::Run { budget, command } => {
             match beacon::home::dir().and_then(|home| beacon::run::run(&home, &command, budget)) {

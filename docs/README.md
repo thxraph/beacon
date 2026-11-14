@@ -32,6 +32,7 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0013](decisions/0013-profile-and-modules.md) | Where a profile is looked up, modules kept in memory, the manifest read as a fixed shape, picked modules boosting instead of restricting |
 | [0014](decisions/0014-index-cleanup.md) | Contents no worktree references are removed on `beacon index` and hourly, with no grace period and no vacuum |
 | [0015](decisions/0015-notes.md) | Notes live in the state file by repo and branch; handoffs are free text and the newest wins; dead ends expire after 14 days |
+| [0016](decisions/0016-hooks.md) | The handoff is handed over only at session start, the hook log holds paths and sizes only, hooks write the state file directly and never fail a session |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
