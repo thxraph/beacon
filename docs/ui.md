@@ -1,6 +1,6 @@
-# The repo list
+# The repo list and the page
 
-Beacon keeps a list of the repos it tracks. `beacon repo` manages it from the command line through daemon methods. Decision [0027](decisions/0027-repo-list-and-states.md) records why.
+Beacon keeps a list of the repos it tracks. `beacon repo` manages it from the command line, and `beacon ui` opens a page in the browser that does the same through the same daemon methods. Decisions [0027](decisions/0027-repo-list-and-states.md) and [0028](decisions/0028-browser-ui.md) record why.
 
 ## The list and the three states
 
@@ -45,6 +45,42 @@ Paths in the list are compared like a profile's `[repo] path`: `/` or `\`, a tra
 | `beacon repo folders <repo> [<path>]` | The folders under `<path>` in the main worktree's view, each with its file count and state: `indexed`, `search-excluded`, `never-indexed`, `left-out` (more than 500 untracked files, decision 0023) or `mixed` |
 | `beacon repo unlisted [track\|ignore]` | Prints or sets the policy for unlisted repos |
 
-**Profile edits** (`exclude`) go to the home profile, `~/.beacon/profiles/<name>.toml`, keeping its comments. If only an in-repo `.beacon.toml` applies, it is copied to the home profile with `[repo] path` set, and the copy is edited; the answer says so. If no profile applies, a proposed one is created as `repo add` would. An edit whose result does not parse is not written, and the error says why.
+**Profile edits** (`exclude`, and the page's folder buttons) go to the home profile, `~/.beacon/profiles/<name>.toml`, keeping its comments. If only an in-repo `.beacon.toml` applies, it is copied to the home profile with `[repo] path` set, and the copy is edited; the answer says so. If no profile applies, a proposed one is created as `repo add` would. An edit whose result does not parse is not written, and the error says why.
 
 `beacon init` lists the repo too: it is `beacon repo add` plus the install question.
+
+## `beacon ui`
+
+```
+beacon ui            # prints the address and opens it in the default browser
+beacon ui --no-open  # only prints it
+```
+
+The daemon starts its HTTP listener the first time it is asked and keeps it until it stops. Without `beacon ui` it listens on nothing but its socket. If the browser cannot be started, the address is still printed. A daemon restart (`beacon daemon --stop`, or a rebuilt binary) gives a new address; run `beacon ui` again.
+
+### Sections
+
+- **Header:** version, the daemon's pid and uptime, the Beacon home.
+- **Repos:** every repo with its state, worktrees, files, symbols and last call, and Pause or Resume and Remove per row. **Add folder** opens a dialog with a path box and a folder browser (git repos are marked); **Check folder** shows what tracking would do, with the proposed profile, and **Track** adds and indexes it. **Remove** asks first, says what is deleted and kept, and offers to delete the profile too.
+- **Repo detail** (click a repo's name): state, counts, the profile's path and text; **Worktrees** with Sync now and Forget; **Folders**, browsable, with Leave out of search, Never index and Include again per folder (each adds or removes the pattern `<folder>/**`); **Patterns**, the two lists with a box for other globs.
+- **Settings:** the policy for unlisted repos, and the list file's path.
+
+The page is plain HTML, CSS and JavaScript embedded in the binary (`assets/ui/`). It loads nothing from anywhere else. After every change it reloads what it shows from the daemon.
+
+### Access rules
+
+The page can remove index data and edit profiles, so only this machine, and only the address `beacon ui` printed, can use it:
+
+- The listener binds `127.0.0.1` on a port the system picks.
+- A random token (32 bytes from the system's random source, in hex) is made when the listener starts. `GET /` serves the page only with `?t=<token>`; otherwise a short page says to run `beacon ui`.
+- Every `/api/<method>` call must be a `POST` with `Content-Type: application/json` and the token in `X-Beacon-Token`. Tokens are compared in constant time. Bodies over 64 KB are refused.
+- A request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` is refused, which stops DNS rebinding. A request with an `Origin` other than the page's own is refused. No CORS headers are sent, so another web page cannot read an answer or send the custom header.
+- Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. The page puts every value into the document as text, never as markup.
+- The page keeps the token in the tab's `sessionStorage` and takes it out of the address bar. On a reload the server sees no token and sends the short page; its script finds the token in `sessionStorage`, removes it and loads `/?t=<token>` once, so a reload works and a stale token cannot loop.
+
+### API
+
+`POST /api/<method>` with a JSON object, answered `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`. The methods are the `repo.*` methods above (`repo.list`, `repo.add`, `repo.remove`, `repo.pause`, `repo.resume`, `repo.worktrees`, `repo.forget`, `repo.sync`, `repo.exclude`, `repo.folders`, `repo.unlisted`), plus:
+
+- `daemon`: version, pid, uptime, home folder, list file, index file size.
+- `fs.list {path}`: the folders directly under an absolute `path` (names only, never files or contents), each marked when it holds `.git`, and the parent. Without `path`: the home folder and, on Windows, the drives.

@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = "1.0.104"
 clap = { version = "4", features = ["derive"] }
 dirs = "7.0.0"
+getrandom = "0.4.3"
 gix = { version = "0.90.0", default-features = false, features = ["status", "sha1", "parallel"] }
 globset = "0.4.21"
 interprocess = "2.4.8"
@@ -15,6 +16,7 @@ rusqlite = { version = "0.42.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 time = "0.3.55"
+tiny_http = "0.12.0"
 toml = "1.2.1"
 toml_edit = "0.25.19"
 tree-sitter = "0.27.2"

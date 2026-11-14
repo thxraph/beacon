@@ -55,7 +55,7 @@ One line per check, `ok ...` or `PROBLEM ...: <how to fix>`; it exits 1 if anyth
 
 ## 5. Choose which repos Beacon serves
 
-`beacon init` lists the repo in `~/.beacon/repos.toml`. `beacon repo list` shows every repo Beacon knows; `beacon repo pause <repo>` stops Beacon in one repo without uninstalling anything (`beacon repo resume <repo>` brings it back); `beacon repo remove <repo>` drops its index data and keeps its notes. A pause or resume reaches Claude Code sessions started afterwards; a running session gets a one-line answer from every tool. By default a repo that is not listed is still tracked on first use; `beacon repo unlisted ignore` makes Beacon serve listed repos only. Details: [ui.md](ui.md).
+`beacon init` lists the repo in `~/.beacon/repos.toml`. `beacon repo list` shows every repo Beacon knows; `beacon repo pause <repo>` stops Beacon in one repo without uninstalling anything (`beacon repo resume <repo>` brings it back); `beacon repo remove <repo>` drops its index data and keeps its notes. A pause or resume reaches Claude Code sessions started afterwards; a running session gets a one-line answer from every tool. By default a repo that is not listed is still tracked on first use; `beacon repo unlisted ignore` makes Beacon serve listed repos only. `beacon ui` opens a page that does all of this. Details: [ui.md](ui.md).
 
 ## 6. Remove it
 

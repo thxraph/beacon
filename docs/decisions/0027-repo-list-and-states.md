@@ -17,7 +17,7 @@ Until now Beacon had no list of repos. It synced any git worktree a call came fr
 - **What remove keeps.** `beacon repo remove` deletes the list entry and the index data of the repo's worktrees (their views, then a prune). It keeps notes, ledger rows and task packs, which are original data. It keeps the home profile unless `--profile` is given, and never touches an in-repo `.beacon.toml`.
 - **A removed or forgotten worktree is forgotten in memory too.** The store drops the worktree's file list and left-out proofs and bumps its generation. The daemon drops the worktree's refresh time, profile and modules, parsed schema, import graph and its sessions' dedup. So a new worktree row that gets the old id is never answered from a stale cache, and the worktree is synced afresh on its next call, even inside the refresh window.
 - **Profile edits go to the home profile.** An in-repo profile is copied first, with `[repo] path` set, since a home profile wins (`profile::find`). Beacon never writes into a repo (decision 0003).
-- **`beacon repo sync`** was added beyond the brief, for a worktree's "Sync now" in the coming page; it does what `beacon index` does in that folder.
+- **`beacon repo sync`** was added beyond the brief. The page's "Sync now" needs a method, and every method has a command. It does what `beacon index` does in that folder.
 
 ## Consequences
 

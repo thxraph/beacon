@@ -40,7 +40,9 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/settings.rs` | Beacon's entries in Claude Code's user settings: where the files are, install, uninstall, and recognising Beacon's entries. |
 | `src/doctor.rs` | `beacon doctor`: the checks (see Init and doctor). |
 | `src/registry.rs` | `<home>/repos.toml`: the list of tracked repos, their states and the policy for unlisted repos (see The repo list). |
-| `src/repo.rs` | The daemon methods behind `beacon repo`, and the text the commands print. |
+| `src/repo.rs` | The daemon methods behind `beacon repo` and the page, and the text the commands print. |
+| `src/ui.rs` | `beacon ui`: the daemon's HTTP listener, its access rules, the page's API (see The page). |
+| `src/desktop.rs` | Opening the default browser and listing Windows drives for the page. OS-specific. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
 Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack [<name>] [--card] [--budget N]` with its task pack flags (see Packs and cards). `beacon note`, `beacon schema <name> [--budget N]` and `beacon impact <path | symbol> [--budget N]` (below) also go through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), `beacon ledger [--days N]` prints the usage ledger, and `beacon hook <session-start|post-tool>` is what Claude Code hooks run (see Hooks).
@@ -66,7 +68,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | --- | --- |
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
 | `~/.beacon/state.db` | The ledger, notes, the hooks' touch log and task packs (below). Original data: never dropped |
-| `~/.beacon/repos.toml` | The repo list (below). Original data, edited by `beacon repo` or by hand |
+| `~/.beacon/repos.toml` | The repo list (below). Original data, edited by `beacon repo`, the page or by hand |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
 | `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
@@ -111,7 +113,7 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
 
 - **Socket.** The name is `beacon-<16 hex>`, an FNV-1a hash of the home folder's identity. It is a named pipe on Windows and an abstract Unix socket on Linux, so there is no socket file. Only one process can bind the name, which keeps the daemon single: a second one exits with "a Beacon daemon is already running".
 - **Protocol.** Newline-delimited JSON, many requests per connection, answered in order. A request is `{"id", "method", "params"}`; the response is `{"id", "result"}` or `{"id", "error"}`. A line that does not parse gets an error with a null id, and the connection stays open.
-- **Methods.** `ping` returns the pid, the uptime in seconds, the executable's stamp and the version. `shutdown` replies, stops accepting, lets requests in progress finish, and exits. Every other method goes to the handler passed to `daemon::run`; `beacon daemon` passes `ops::Ops`, which answers `index`, `status`, `locate`, `read` and `schema` (below) and the `repo.*` methods (The repo list). A handler error or panic becomes an error response.
+- **Methods.** `ping` returns the pid, the uptime in seconds, the executable's stamp and the version. `shutdown` replies, stops accepting, lets requests in progress finish, and exits. Every other method goes to the handler passed to `daemon::run`; `beacon daemon` passes `ops::Ops`, which answers `index`, `status`, `locate`, `read` and `schema` (below) and the `repo.*` methods (The repo list), and `ui`, which starts the HTTP listener (The page). A handler error or panic becomes an error response.
 - **The handler.** Every request carries the caller's `cwd`; the handler finds the worktree from it, so pointers always describe the caller's own files. The daemon owns one `Store` behind a mutex, so requests are answered one at a time. Each method's result is one string of text.
 - **Start-up wait.** A client waits up to 15 seconds for a daemon it spawned to listen; a freshly built binary's first start has taken over 5 seconds on Windows.
 - **Restart.** The stamp is the size and modification time of the daemon's executable, taken at start. A client whose own executable has a different stamp shuts the daemon down and starts a new one, so a rebuilt binary takes over.
@@ -153,6 +155,10 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
 - **Methods.** `repo.list`, `repo.add`, `repo.remove`, `repo.pause`, `repo.resume`, `repo.worktrees`, `repo.forget`, `repo.sync`, `repo.exclude`, `repo.folders` and `repo.unlisted` (`src/repo.rs`) take JSON parameters and answer JSON; `beacon repo <sub>` sends them with its working folder as `cwd` (relative paths are joined to it) and prints `repo::render`'s text. `<repo>` is resolved as a path inside a repo first, then as the name or common dir of a known repo: listed, in the index, or the caller's own. A repo's name is its profile's `[repo] name`, else `profile::repo_name`. `beacon init` calls `repo.add` instead of writing the profile and indexing itself, and prints the same lines.
 - **Forgetting.** `store::drop_worktree` deletes one worktree's view, left-out rows and row (and its repo row when it was the last), drops its file list and proofs and bumps the generation. `Inner::forget_root` drops its refresh time, profile and modules, schema, import graph and skipped-indexing note; `repo.forget` and `repo.remove` also forget the sessions that last read there (`Served::forget_worktree`), then prune. `repo.pause`, `resume`, `add` and `exclude` call `forget_root` for the repo's worktrees, so the next call reloads and refreshes.
 - **Profile edits.** `repo.exclude` edits the home profile with `toml_edit`. An in-repo profile is copied first with `[repo] path` set; with none, `init::propose` gives the base. The new text is written to a temporary file beside it (not ending in `.toml`, so a lookup never reads it), parsed with `profile::parse`, and renamed into place only if it parses.
+
+## The page
+
+`beacon ui` and its access rules are described in [ui.md](ui.md); decision [0028](decisions/0028-browser-ui.md) records why. In short: the daemon method `ui` (handled in `main.rs`, which holds `Ops` in an `Arc`) starts a `tiny_http` listener on `127.0.0.1:0` once, with a 32-byte token, and returns `http://127.0.0.1:<port>/?t=<token>`. One thread takes requests and starts a thread per request. `/`, `/app.css` and `/app.js` are the embedded files in `assets/ui/`; `/api/<method>` runs a `repo.*` method through `Ops::handle`, or the page-only `daemon` and `fs.list`. The listener lives until the daemon exits.
 
 ## Locate and read
 

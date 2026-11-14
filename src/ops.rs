@@ -33,6 +33,9 @@ pub struct Ops {
     pub(crate) served: crate::served::Served,
     /// `<home>/repos.toml` as last read, with the stamp it was read at.
     list: Mutex<Option<(crate::registry::Stamp, crate::registry::List)>>,
+    /// The page's address once `beacon ui` started the HTTP listener.
+    pub(crate) ui: Mutex<Option<String>>,
+    pub(crate) started: Instant,
 }
 
 pub(crate) struct Inner {
@@ -82,6 +85,8 @@ impl Ops {
             trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
             served: Default::default(),
             list: Mutex::new(None),
+            ui: Mutex::new(None),
+            started: Instant::now(),
         })
     }
 

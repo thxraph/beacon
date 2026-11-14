@@ -1,0 +1,34 @@
+# 0028: The page is served by the daemon on request, locked to this machine and one token, with no framework
+
+- **Date:** 2026-11-14
+- **Status:** accepted
+
+## Context
+
+The user chose a real UI in the browser, served by the same binary, to add, remove, pause and resume repos, see and forget worktrees, and edit what is left out. The page can delete index data and edit profiles. A local HTTP server can be reached by every web page the user opens (cross-site requests, DNS rebinding) and by other users of the machine. Later waves add statistics panels and maybe a graph view.
+
+## Decision
+
+- **Served by the daemon, only when asked.** `beacon ui` asks the daemon for the page's address. The daemon starts the listener the first time and keeps it until it stops. A daemon that was never asked opens no port. Requests go to the same handler (`ops::Ops`) the socket requests use.
+- **`tiny_http` 0.12** for the listener: small, blocking, no async runtime. That fits the thread-per-connection daemon (decision 0006). Each request gets its own thread, so a 30-second `repo.add` does not block the page's other requests (the store mutex still serialises index work). Responses always carry a `Content-Length`.
+- **Access rules.**
+  - Bind `127.0.0.1` on a port the system picks.
+  - A token of 32 bytes from `getrandom` 0.4 (added as a direct dependency), in hex, made when the listener starts. `GET /` needs it as `?t=`; otherwise a short page says to run `beacon ui`.
+  - API calls must be `POST`, `Content-Type: application/json`, with the token in `X-Beacon-Token`, compared in constant time.
+  - The `Host` must be `127.0.0.1:<port>` or `localhost:<port>`, which defeats DNS rebinding. An `Origin` other than the page's own is refused.
+  - No CORS headers.
+  - On every response: CSP `default-src 'self'; frame-ancestors 'none'`, `nosniff`, `no-referrer`, `no-store`.
+  - Bodies are limited to 64 KB. Unknown paths get 404.
+
+  A cross-site form cannot set the header or the JSON type, and a cross-site script cannot read an answer or get past the preflight.
+- **The token lives in the tab.** The page stores it in `sessionStorage` and removes it from the address bar. A reload of `/` has no token, so the server sends the short page; that page loads `app.js`, which takes the token out of `sessionStorage` and loads `/?t=<token>` once. The token is removed before that retry, so a token that went stale with a restarted daemon shows the message instead of looping.
+- **No framework, no build step.** Three files embedded with `include_str!`: `assets/ui/index.html`, `app.css`, `app.js`. Plain DOM code, every server value set as text, no inline script or style (the CSP forbids both), no requests anywhere but the page's own server. A new panel is one more view function and one more tab link.
+- **Two page-only API methods**, answered in `src/ui.rs` rather than as socket methods: `daemon` (version, pid, uptime, home, list file, index size) and `fs.list` (folder names under a path, git repos marked; the home folder and Windows drives with no path). A browser cannot hand over a real folder path, so the add dialog browses through `fs.list`. It returns names only, never file contents.
+- **OS-specific code in `src/desktop.rs`:** opening the default browser (`cmd /c start "" <url>` on Windows, `xdg-open` on Linux) and listing the Windows drives. If opening fails, `beacon ui` still prints the address and succeeds.
+
+## Consequences
+
+- The page works with any modern browser and no network.
+- Anyone who can read the address `beacon ui` printed (the terminal, the browser's history before the address is cleaned) can use the API until the daemon stops. That is the same user, on the same machine.
+- Another local user can connect to the port but has no token. The token is not a password; it stops other web pages, not someone who can read this user's memory.
+- Each daemon restart (a rebuilt binary, `beacon daemon --stop`) needs `beacon ui` again.

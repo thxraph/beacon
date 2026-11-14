@@ -184,6 +184,12 @@ pub enum Command {
         #[command(subcommand)]
         command: RepoCommand,
     },
+    /// Opens the page that manages the tracked repos in the default browser
+    Ui {
+        /// Only print the page's address
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Runs the daemon in the foreground for the current Beacon home
     #[command(hide = true)]
     Daemon {
