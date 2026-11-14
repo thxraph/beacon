@@ -58,6 +58,15 @@ pub fn tools() -> Value {
                 },
                 "required": ["kind", "text"]
             }
+        },
+        {
+            "name": "impact",
+            "description": "Files importing a file or symbol, and the tests to run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string"}, "budget": {"type": "integer"}},
+                "required": ["target"]
+            }
         }
     ]})
 }
@@ -190,6 +199,7 @@ impl Server {
                 "pointers": args["pointers"],
                 "module": args["module"],
             }),
+            "impact" => json!({"target": args["target"], "budget": args["budget"]}),
             _ => return Err(format!("Unknown tool: {name}")),
         };
         let result = match self.forward(name, request) {

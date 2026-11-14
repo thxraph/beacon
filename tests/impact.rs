@@ -1,0 +1,621 @@
+//! `impact`: specifier resolution, the import graph, the answer for a file and for a symbol,
+//! the budget cut; then through the daemon and the CLI. Everything runs on throwaway git repos
+//! with synthetic TypeScript and a temp Beacon home.
+
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
+use beacon::git::{self, Checkout};
+use beacon::impact::{Graph, Target, impact, resolve};
+use beacon::profile::Repo;
+use beacon::store::{self, Store};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, content).unwrap();
+}
+
+/// A fresh folder holding `repo/` (with `files` committed) and `home/`.
+fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-impact-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    (dir, repo, home)
+}
+
+/// Syncs and indexes the worktree, loads its profile and modules, and builds its graph.
+fn refresh(store: &mut Store, home: &Path, root: &Path) -> (Checkout, Repo, Graph) {
+    let c = git::discover(root).unwrap();
+    store::sync(store, &c).unwrap();
+    beacon::index::index_worktree(store, &c).unwrap();
+    let repo = Repo::load(home, store, &c).unwrap();
+    let graph = Graph::build(store, &c).unwrap();
+    (c, repo, graph)
+}
+
+fn open(home: &Path) -> Store {
+    Store::open(&home.join("index.db")).unwrap()
+}
+
+fn ask(store: &Store, c: &Checkout, repo: &Repo, graph: &Graph, target: &str) -> String {
+    let t = Target {
+        target: target.to_string(),
+        budget: None,
+    };
+    impact(store, c, repo, graph, &t).unwrap()
+}
+
+const UTIL: &str = "export function helper(): number {\n  return 1;\n}\n";
+
+/// The files of the main fixture: a workspace, every relative form, and three kinds of test.
+fn project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+        (
+            "packages/shared/package.json",
+            "{\"name\": \"@acme/shared\"}\n",
+        ),
+        ("packages/shared/src/index.ts", "export const shared = 1;\n"),
+        (
+            "packages/shared-extra/package.json",
+            "{\"name\": \"@acme/shared-extra\"}\n",
+        ),
+        (
+            "packages/shared-extra/index.ts",
+            "export const extra = 1;\n",
+        ),
+        (
+            "apps/web/main.ts",
+            "import { shared } from '@acme/shared';\nexport const m = shared;\n",
+        ),
+        (
+            "apps/web/sub.ts",
+            "import { thing } from '@acme/shared/sub/thing';\nexport const s = thing;\n",
+        ),
+        ("src/lib/util.ts", UTIL),
+        ("src/lib/index.ts", "export * from './util';\n"),
+        (
+            "src/a.ts",
+            "import { helper } from './lib/util.js';\nexport const a = helper();\n",
+        ),
+        (
+            "src/b.ts",
+            "import { helper } from './lib/util';\nexport const b = helper();\n",
+        ),
+        (
+            "src/c.ts",
+            "import * as lib from './lib';\nexport const c = lib;\n",
+        ),
+        (
+            "src/deep/d.ts",
+            "import { helper } from '../lib/util';\nexport const d = helper();\n",
+        ),
+        ("src/deep/other.test.ts", "test('other', () => {});\n"),
+        (
+            "src/e.ts",
+            "import _ from 'lodash';\nimport { gone } from './missing';\nimport { d } from './deep/d';\nexport const e = [_, gone, d];\n",
+        ),
+        ("src/lib/util.spec.ts", "test('spec', () => {});\n"),
+        (
+            "src/lib/util.test.ts",
+            "import { helper } from './util';\ntest('u', () => helper());\n",
+        ),
+        (
+            "src/lib/helper-usage.test.ts",
+            "import { helper } from './util';\ntest('h', () => helper());\n",
+        ),
+        (
+            "tests/a.test.ts",
+            "import { a } from '../src/a';\ntest('a', () => a);\n",
+        ),
+        (
+            "tests/c.test.ts",
+            "import { c } from '../src/c';\ntest('c', () => c);\n",
+        ),
+    ]
+}
+
+const PROFILE: &str = "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n\n[tests]\ncommand = \"pnpm exec vitest run {files}\"\n";
+
+// --- Resolution ---
+
+#[test]
+fn resolution_of_each_specifier_form() {
+    let paths: HashSet<&str> = [
+        "src/lib/util.ts",
+        "src/lib/view.tsx",
+        "src/lib/index.ts",
+        "src/old.js",
+        "src/m.mjs",
+        "packages/shared/src/index.ts",
+    ]
+    .into_iter()
+    .collect();
+    let entries: HashMap<String, String> = [(
+        "@acme/shared".to_string(),
+        "packages/shared/src/index.ts".to_string(),
+    )]
+    .into_iter()
+    .collect();
+    let r = |from: &str, spec: &str| {
+        resolve(from, spec, &paths, &entries, &mut String::new()).map(str::to_string)
+    };
+    assert_eq!(
+        r("src/a.ts", "./lib/util.js").as_deref(),
+        Some("src/lib/util.ts")
+    );
+    assert_eq!(
+        r("src/a.ts", "./lib/view.jsx").as_deref(),
+        Some("src/lib/view.tsx")
+    );
+    assert_eq!(
+        r("src/a.ts", "./lib/view.js").as_deref(),
+        Some("src/lib/view.tsx")
+    );
+    assert_eq!(
+        r("src/a.ts", "./lib/util").as_deref(),
+        Some("src/lib/util.ts")
+    );
+    assert_eq!(r("src/a.ts", "./old.js").as_deref(), Some("src/old.js"));
+    assert_eq!(r("src/a.ts", "./m").as_deref(), Some("src/m.mjs"));
+    assert_eq!(r("src/a.ts", "./lib").as_deref(), Some("src/lib/index.ts"));
+    assert_eq!(
+        r("src/lib/util.ts", ".").as_deref(),
+        Some("src/lib/index.ts")
+    );
+    assert_eq!(
+        r("src/x/y/z.ts", "../../lib/util").as_deref(),
+        Some("src/lib/util.ts")
+    );
+    assert_eq!(r("src/a.ts", "../../outside"), None);
+    assert_eq!(
+        r("apps/w.ts", "@acme/shared").as_deref(),
+        Some("packages/shared/src/index.ts")
+    );
+    assert_eq!(
+        r("apps/w.ts", "@acme/shared/deep/path").as_deref(),
+        Some("packages/shared/src/index.ts")
+    );
+    assert_eq!(r("apps/w.ts", "@acme/shared-extra"), None);
+    assert_eq!(r("src/a.ts", "lodash"), None);
+    assert_eq!(r("src/a.ts", "@/lib/util"), None);
+    assert_eq!(r("src/a.ts", "./missing"), None);
+}
+
+#[test]
+fn the_graph_from_a_repo() {
+    let (_dir, repo, home) = setup("graph", &project());
+    let mut store = open(&home);
+    let (_, _, graph) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        graph.importers("src/lib/util.ts"),
+        [
+            "src/a.ts",
+            "src/b.ts",
+            "src/deep/d.ts",
+            "src/lib/helper-usage.test.ts",
+            "src/lib/index.ts",
+            "src/lib/util.test.ts",
+        ]
+    );
+    assert_eq!(graph.importers("src/lib/index.ts"), ["src/c.ts"]);
+    assert_eq!(
+        graph.importers("packages/shared/src/index.ts"),
+        ["apps/web/main.ts", "apps/web/sub.ts"]
+    );
+    assert!(graph.importers("packages/shared-extra/index.ts").is_empty());
+    assert_eq!(graph.importers("src/deep/d.ts"), ["src/e.ts"]);
+}
+
+// --- A file ---
+
+#[test]
+fn a_file_with_importers_and_three_kinds_of_test() {
+    let (_dir, repo, home) = setup("file", &project());
+    write(&home, "profiles/repo.toml", PROFILE);
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let expected = "src/lib/util.ts  (module lib)
+imported by 6 files, 2 of them tests:
+  src/a.ts
+  src/b.ts
+  src/deep/d.ts
+  src/lib/index.ts
+  src/lib/helper-usage.test.ts
+  src/lib/util.test.ts
+tests to run (4):
+  src/lib/util.spec.ts  same name
+  src/lib/util.test.ts  same name
+  src/lib/helper-usage.test.ts  imports it
+  tests/a.test.ts  imports an importer
+run: pnpm exec vitest run src/lib/util.spec.ts src/lib/util.test.ts src/lib/helper-usage.test.ts tests/a.test.ts";
+    assert_eq!(ask(&store, &c, &r, &graph, "src/lib/util.ts"), expected);
+    // Also with `\`, a leading `./`, or as a pointer line.
+    assert_eq!(
+        ask(&store, &c, &r, &graph, ".\\src\\lib\\util.ts"),
+        expected
+    );
+    assert_eq!(
+        ask(
+            &store,
+            &c,
+            &r,
+            &graph,
+            "src/lib/util.ts:1-3  function helper(): number  [abcdef1]"
+        ),
+        expected
+    );
+
+    // Imported, no test: the module line.
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "src/deep/d.ts"),
+        "src/deep/d.ts  (module deep)
+imported by 1 file:
+  src/e.ts
+no test imports it; module deep has 1 test files (pack deep)"
+    );
+    // Nothing imports it and no test covers it; outside every module.
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "src/e.ts"),
+        "src/e.ts\nnothing imports src/e.ts and no test covers it"
+    );
+
+    // Without a test command there is no run line.
+    std::fs::remove_file(home.join("profiles/repo.toml")).unwrap();
+    let r = Repo::load(&home, &store, &c).unwrap();
+    let out = ask(&store, &c, &r, &graph, "src/lib/util.ts");
+    assert!(
+        out.starts_with("src/lib/util.ts\nimported by 6 files"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("  tests/a.test.ts  imports an importer"),
+        "{out}"
+    );
+}
+
+#[test]
+fn more_than_twenty_tests() {
+    let mut files: Vec<(String, String)> = vec![("src/many.ts".into(), UTIL.into())];
+    for i in 0..23 {
+        files.push((
+            format!("tests/t{i:02}.test.ts"),
+            "import { helper } from '../src/many';\ntest('t', () => helper());\n".into(),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("many", &refs);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest {files}\"\n",
+    );
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let t = Target {
+        target: "src/many.ts".into(),
+        budget: Some(5000),
+    };
+    let out = impact(&store, &c, &r, &graph, &t).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "tests to run (23):")
+        .expect(&out);
+    assert_eq!(lines[at + 1], "  tests/t00.test.ts  imports it");
+    assert_eq!(lines[at + 20], "  tests/t19.test.ts  imports it");
+    assert_eq!(lines[at + 21], "  … 3 more");
+    let run = lines[at + 22];
+    assert!(run.starts_with("run: vitest tests/t00.test.ts "), "{run}");
+    assert!(run.ends_with(" tests/t19.test.ts"), "{run}");
+    assert_eq!(run.split(' ').count(), 2 + 20);
+}
+
+#[test]
+fn the_budget_cut_keeps_the_tests_and_the_run_line() {
+    let mut files: Vec<(String, String)> = vec![("src/core.ts".into(), UTIL.into())];
+    for i in 0..40 {
+        files.push((
+            format!("src/features/some_rather_long_feature_name_{i:02}.ts"),
+            "import { helper } from '../core';\nexport const x = helper();\n".into(),
+        ));
+    }
+    files.push((
+        "src/core.test.ts".into(),
+        "import { helper } from './core';\n".into(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("budget", &refs);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest {files}\"\n",
+    );
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let t = Target {
+        target: "src/core.ts".into(),
+        budget: Some(150),
+    };
+    let out = impact(&store, &c, &r, &graph, &t).unwrap();
+    assert!(beacon::budget::tokens(&out) <= 150, "{out}");
+    assert!(
+        out.contains("imported by 41 files, 1 of them tests:\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n  src/features/some_rather_long_feature_name_00.ts\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(" more\ntests to run (1):\n  src/core.test.ts  same name\n"),
+        "{out}"
+    );
+    assert!(out.ends_with("\nrun: vitest src/core.test.ts"), "{out}");
+}
+
+#[test]
+fn an_uncommitted_test_is_listed_after_the_next_refresh() {
+    let (_dir, repo, home) = setup("overlay", &project());
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    assert!(!ask(&store, &c, &r, &graph, "src/b.ts").contains("b.test.ts"));
+    write(
+        &repo,
+        "src/fresh.test.ts",
+        "import { b } from './b';\ntest('b', () => b);\n",
+    );
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "src/b.ts"),
+        "src/b.ts
+imported by 1 file, 1 of them tests:
+  src/fresh.test.ts
+tests to run (1):
+  src/fresh.test.ts  imports it"
+    );
+}
+
+// --- A symbol ---
+
+const MONEY: &str = "/** Formats an amount. */
+export function format(x: number): string {
+  return String(x);
+}
+
+export function parse(s: string): number {
+  return Number(s);
+}
+
+export class Wallet {
+  total(): number {
+    return 0;
+  }
+}
+";
+
+fn symbols_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("src/money.ts", MONEY),
+        (
+            "src/dates.ts",
+            "function format(d: Date): string {\n  return d.toISOString();\n}\n",
+        ),
+        (
+            "src/cart.ts",
+            "import { format } from './money';\nexport const show = () => format(1);\n",
+        ),
+        (
+            "src/other.ts",
+            "import { parse } from './money';\nexport const p = parse('1');\n",
+        ),
+        (
+            "src/pay.ts",
+            "import { Wallet } from './money';\nexport const t = new Wallet().total();\n",
+        ),
+        (
+            "src/money.test.ts",
+            "import { parse } from './money';\ntest('p', () => parse('2'));\n",
+        ),
+        (
+            "src/cart.test.ts",
+            "import { show } from './cart';\ntest('c', () => show());\n",
+        ),
+        (
+            "src/other.test.ts",
+            "import { p } from './other';\ntest('o', () => p);\n",
+        ),
+    ]
+}
+
+#[test]
+fn a_symbol_defined_in_two_files() {
+    let (_dir, repo, home) = setup("symbol", &symbols_project());
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let money = &git(&repo, &["hash-object", "src/money.ts"])[..7];
+    let dates = &git(&repo, &["hash-object", "src/dates.ts"])[..7];
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "format"),
+        format!(
+            "approximate: files that import the defining file and mention format
+src/money.ts:2-4  function format(x: number): string  # Formats an amount.  [{money}]
+imported by 1 file:
+  src/cart.ts
+tests to run (2):
+  src/money.test.ts  same name
+  src/cart.test.ts  imports an importer
+src/dates.ts:1-3  function format(d: Date): string  [{dates}]
+nothing imports src/dates.ts and no test covers it"
+        )
+    );
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "Wallet.total"),
+        format!(
+            "approximate: files that import the defining file and mention total
+src/money.ts:11-13  Wallet.total(): number  [{money}]
+imported by 1 file:
+  src/pay.ts
+tests to run (1):
+  src/money.test.ts  same name"
+        )
+    );
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "nothingNamedThis"),
+        "no file or symbol matches nothingNamedThis"
+    );
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "src/gone.ts"),
+        "no file or symbol matches src/gone.ts"
+    );
+}
+
+/// Builds the graph of a generated repo of 10,000 files and 40,000 import edges. Run with
+/// `cargo test --release --test impact -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn graph_build_timing() {
+    let (_dir, repo, home) = setup("timing", &[("README.md", "x\n")]);
+    for i in 0..10_000 {
+        let mut text = String::new();
+        for k in 1..=4 {
+            let j = (i * 7 + k * 131) % 10_000;
+            let spec = match k % 4 {
+                0 => format!("../d{}/f{j}", j / 100),
+                1 => format!("../d{}/f{j}.js", j / 100),
+                2 => format!("@scope/missing{j}"),
+                _ => format!("../d{}/f{j}", j / 100),
+            };
+            text.push_str(&format!("import {{ v{k} }} from '{spec}';\n"));
+        }
+        text.push_str(&format!("export const v{i} = 1;\n"));
+        write(&repo, &format!("src/d{}/f{i}.ts", i / 100), &text);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    let mut store = open(&home);
+    let c = git::discover(&repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    let stats = beacon::index::index_worktree(&mut store, &c).unwrap();
+    println!("{} import edges", stats.import_edges);
+    let mut times: Vec<f64> = (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            Graph::build(&store, &c).unwrap();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    println!(
+        "graph build: median {:.1} ms over 5 (min {:.1}, max {:.1})",
+        times[2], times[0], times[4]
+    );
+}
+
+// --- Through the daemon and the CLI ---
+
+/// Stops the home's daemon when dropped and waits for its process to exit.
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
+            return;
+        };
+        let Ok(ping) = c.call("ping", Value::Null) else {
+            return;
+        };
+        let _ = c.call("shutdown", Value::Null);
+        let pid = ping["pid"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!is_alive(pid), "daemon {pid} did not exit");
+    }
+}
+
+fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .env("BEACON_REFRESH_MS", "0")
+        .output()
+        .unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn impact_through_the_cli() {
+    let (_dir, repo, home) = setup("cli", &project());
+    let _guard = Guard(home.clone());
+    write(&home, "profiles/repo.toml", PROFILE);
+    let out = stdout(&beacon(&repo, &home, &["impact", "src\\b.ts"]));
+    assert_eq!(
+        out,
+        "src/b.ts\nnothing imports src/b.ts and no test covers it\n"
+    );
+
+    // A new uncommitted test is seen by the daemon's cached graph on the next call.
+    write(
+        &repo,
+        "src/b.test.ts",
+        "import { b } from './b';\ntest('b', () => b);\n",
+    );
+    let out = stdout(&beacon(
+        &repo,
+        &home,
+        &["impact", "src/b.ts", "--budget", "400"],
+    ));
+    assert_eq!(
+        out,
+        "src/b.ts
+imported by 1 file, 1 of them tests:
+  src/b.test.ts
+tests to run (1):
+  src/b.test.ts  same name
+run: pnpm exec vitest run src/b.test.ts
+"
+    );
+    let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
+    assert!(ledger.contains("| impact | 2 | 0 |"), "{ledger}");
+}

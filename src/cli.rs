@@ -42,6 +42,8 @@ pub enum Command {
     Impact {
         /// A path or a symbol
         target: String,
+        #[arg(long)]
+        budget: Option<u32>,
     },
     /// Runs a test or build command and trims its output
     Run {

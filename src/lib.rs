@@ -8,6 +8,7 @@ pub mod docs;
 pub mod filekind;
 pub mod git;
 pub mod home;
+pub mod impact;
 pub mod index;
 pub mod ipc;
 pub mod locate;

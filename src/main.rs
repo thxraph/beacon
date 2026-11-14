@@ -34,7 +34,10 @@ fn main() {
             return exit_on_error("read", call("read", params));
         }
         Command::Schema { .. } => "schema",
-        Command::Impact { .. } => "impact",
+        Command::Impact { target, budget } => {
+            let params = json!({"target": target, "budget": budget});
+            return exit_on_error("impact", call("impact", params));
+        }
         Command::Run { budget, command } => {
             match beacon::home::dir().and_then(|home| beacon::run::run(&home, &command, budget)) {
                 Ok(code) => std::process::exit(code),
