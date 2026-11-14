@@ -19,6 +19,8 @@ fn main() {
     let fail_at = value("--fail-at");
     let color = args.iter().any(|a| a == "--color");
     if args.iter().any(|a| a == "--spawn-sleeper") {
+        // Left running on purpose: it stands for a forgotten background process.
+        #[allow(clippy::zombie_processes)]
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--sleep-ms", "20000"])
             .current_dir(std::env::temp_dir())

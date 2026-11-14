@@ -13,6 +13,8 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--linger") {
+        // Left running on purpose: it stands for a forgotten background process.
+        #[allow(clippy::zombie_processes)]
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--sleep-ms", "8000"])
             .current_dir(std::env::temp_dir())
