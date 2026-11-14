@@ -462,6 +462,38 @@ fn the_stats_methods_answer_through_the_api_and_other_daemon_methods_do_not() {
 }
 
 #[test]
+fn the_graph_methods_answer_through_the_api_with_the_token() {
+    let (dir, home) = folder("graph");
+    let _guard = Guard(home.clone());
+    let shop = repo(&dir, "shop");
+    let page = open(&home);
+    let path = shop.to_string_lossy().to_string();
+    // A repo by a path inside it (or its name), or a worktree by its root.
+    let modules = page.api("graph.modules", json!({ "repo": path }));
+    let root = modules["worktree"].as_str().unwrap().to_string();
+    assert_eq!(modules["unassigned"], json!(2), "{modules}");
+    let found = page.api("graph.find", json!({"worktree": root, "query": "carttot"}));
+    assert_eq!(found["symbols"][0]["name"], json!("cartTotal"), "{found}");
+    let file = page.api(
+        "graph.file",
+        json!({"worktree": root, "path": "src/cart.ts"}),
+    );
+    assert_eq!(file["symbols"][0]["name"], json!("cartTotal"), "{file}");
+    let symbol = page.api("graph.symbol", json!({"repo": path, "target": "cartTotal"}));
+    assert_eq!(symbol["symbol"]["path"], json!("src/cart.ts"), "{symbol}");
+
+    // Without the token a graph method is refused like the others.
+    let r = send(
+        page.port,
+        "POST",
+        "/api/graph.modules",
+        &[("Host", &page.host()), ("Content-Type", "application/json")],
+        format!("{{\"repo\": {}}}", json!(path)).as_bytes(),
+    );
+    assert_eq!(r.status, 403, "{}", r.body);
+}
+
+#[test]
 fn folder_buttons_exclude_exactly_a_folder_with_glob_characters_in_its_name() {
     let (dir, home) = folder("glob-names");
     let _guard = Guard(home.clone());

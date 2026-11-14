@@ -1,4 +1,4 @@
-use beacon::cli::{Cli, Command, HookEvent, NoteKind, RepoCommand, Stats};
+use beacon::cli::{Cli, Command, GraphCommand, HookEvent, NoteKind, RepoCommand, Stats};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
@@ -186,6 +186,7 @@ fn main() {
             repo,
             json,
         } => exit_on_error("stats", stats(which, days, repo, json)),
+        Command::Graph { which, json } => exit_on_error("graph", graph(which, json)),
         Command::Ui { no_open } => exit_on_error("ui", ui(no_open)),
         Command::Daemon { stop } => exit_on_error("daemon", daemon(stop)),
     }
@@ -362,6 +363,32 @@ fn stats(which: Stats, days: u32, repo: Option<String>, json: bool) -> anyhow::R
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
         println!("{}", beacon::stats::render(method, &result));
+    }
+    Ok(())
+}
+
+/// Sends one `graph.*` request for the current folder's worktree to the daemon (starting it if
+/// needed) and prints its answer as text, or as JSON with `json`. Outside a worktree it fails
+/// without starting the daemon.
+fn graph(which: GraphCommand, json: bool) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir()?;
+    beacon::git::discover_fast(&cwd)?;
+    let (method, mut params) = match which {
+        GraphCommand::Modules => ("graph.modules", json!({})),
+        GraphCommand::Module { name } => ("graph.module", json!({ "module": name })),
+        GraphCommand::File { path } => ("graph.file", json!({ "path": path })),
+        GraphCommand::Symbol { target } => ("graph.symbol", json!({ "target": target })),
+        GraphCommand::Find { query, limit } => {
+            ("graph.find", json!({"query": query, "limit": limit}))
+        }
+    };
+    params["cwd"] = json!(cwd.to_string_lossy());
+    let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
+    let result = client.call(method, params)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("{}", beacon::graph::render(method, &result));
     }
     Ok(())
 }

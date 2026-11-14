@@ -163,3 +163,27 @@ fn a_repo_goes_with_its_last_worktree() {
     assert_eq!(count(&dir, "SELECT COUNT(*) FROM worktree"), 1);
     assert_eq!(store::prune(&mut store).unwrap(), PruneStats::default());
 }
+
+#[test]
+fn a_blob_s_uses_go_with_it() {
+    let (dir, repo) = setup(
+        "uses",
+        &[(
+            "src/a.ts",
+            "import { x } from './x';\nexport function a() {\n  return x;\n}\n",
+        )],
+    );
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    refresh(&mut store, &c);
+    let old = blob_id(&store, &repo, "src/a.ts").unwrap();
+    let held = format!("SELECT COUNT(*) FROM uses WHERE blob_id = {old}");
+    assert_eq!(count(&dir, &held), 1);
+    write(&repo, "src/a.ts", "export function a() {}\n");
+    git(&repo, &["commit", "-q", "-am", "two"]);
+    refresh(&mut store, &c);
+    assert_eq!(store::prune(&mut store).unwrap().blobs, 1);
+    assert_eq!(count(&dir, &held), 0);
+    // The new content refers to nothing, so it has no row.
+    assert_eq!(count(&dir, "SELECT COUNT(*) FROM uses"), 0);
+}

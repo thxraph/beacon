@@ -93,7 +93,7 @@ Read the doc that matches the task before changing code:
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph |
 
 ## Session handoff
 
@@ -165,7 +165,11 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, each worktree's profile and modules kept in memory, and the ledger row per call.
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters.
-- `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), and the importers and tests of a file or symbol.
+- `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), the importers and tests of a file, and the users and tests of a symbol.
+- `src/index/uses.rs`: a TS/JS blob's import bindings, exports and what each symbol uses, and their one-row encoding.
+- `src/symgraph.rs`: the symbol graph of a worktree's view, resolved through bindings and re-exports, and the cache of four.
+- `src/graph.rs`: the `graph.*` daemon methods behind `beacon graph` and the page's graph, and their text.
+- `tests/graph.rs`: resolution, the graph following edits and worktrees, the cache, each `graph.*` method, the CLI, and the build timing (ignored).
 - `tests/impact.rs`: specifier resolution, impact for files and symbols, the budget cut, and the CLI.
 - `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
@@ -179,7 +183,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/note.rs`: notes in-process against temp repos, and through the CLI.
 - `src/pack.rs`: `beacon pack`: the module list, a module's pack, its interface card, and hand-written contract cards.
 - `tests/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
-- `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests.
+- `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests (`uses.ts`, `uses.tsx`: every binding, export and use form).
 - `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `src/run.rs`: `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget.
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs.

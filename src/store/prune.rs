@@ -47,6 +47,7 @@ pub fn prune(store: &mut Store) -> Result<PruneStats> {
         let statements = [
             "DELETE FROM symbol WHERE blob_id = ?1",
             "DELETE FROM import_edge WHERE blob_id = ?1",
+            "DELETE FROM uses WHERE blob_id = ?1",
             "DELETE FROM doc_section WHERE blob_id = ?1",
             "DELETE FROM text_fts WHERE rowid = ?1",
             "DELETE FROM blob WHERE id = ?1",

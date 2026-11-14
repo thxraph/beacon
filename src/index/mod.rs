@@ -1,9 +1,10 @@
-//! Fills symbols, import edges, Markdown sections and full-text rows for every blob of a worktree that the store
-//! has not indexed yet.
+//! Fills symbols, import edges, uses, Markdown sections and full-text rows for every blob of a
+//! worktree that the store has not indexed yet.
 
 pub mod md;
 mod sql;
 mod ts;
+pub mod uses;
 
 use crate::git::{Checkout, Hash, SharedReader};
 use crate::store::{EXCLUDED, INDEXED, NOT_INDEXED, SKIPPED, Store, kind_name};
@@ -42,11 +43,13 @@ pub struct Symbol {
     pub doc: Option<String>,
 }
 
-/// Symbols and import specifiers of one file.
+/// Symbols, import specifiers and uses of one file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Extracted {
     pub symbols: Vec<Symbol>,
     pub imports: Vec<String>,
+    /// TypeScript and JavaScript only: import bindings, exports and what each symbol uses.
+    pub uses: uses::Uses,
 }
 
 /// One thread's tree-sitter parsers.
@@ -113,7 +116,7 @@ impl Extractor {
         match g {
             Grammar::Sql => Extracted {
                 symbols: sql::symbols(&tree, src),
-                imports: Vec::new(),
+                ..Extracted::default()
             },
             _ => ts::extract(&tree, src),
         }
@@ -137,7 +140,7 @@ enum Outcome {
         lines: usize,
         size: usize,
         text: String,
-        extracted: Extracted,
+        extracted: Box<Extracted>,
         sections: Vec<md::Section>,
     },
 }
@@ -301,6 +304,7 @@ fn exclude(store: &mut Store, wt: i64, never: &dyn Fn(&str) -> bool, blobs: &[i6
         let statements = [
             "DELETE FROM symbol WHERE blob_id = ?1",
             "DELETE FROM import_edge WHERE blob_id = ?1",
+            "DELETE FROM uses WHERE blob_id = ?1",
             "DELETE FROM doc_section WHERE blob_id = ?1",
             "DELETE FROM text_fts WHERE rowid = ?1",
         ];
@@ -360,7 +364,7 @@ fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) ->
     if bytes.len() > MAX_SIZE || bytes[..bytes.len().min(BINARY_PROBE)].contains(&0) {
         return Outcome::Skipped;
     }
-    let extracted = extractor.extract(&job.path, &bytes);
+    let extracted = Box::new(extractor.extract(&job.path, &bytes));
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let sections = if markdown {
         md::sections(&text)
@@ -408,6 +412,7 @@ fn write(
                  exported, doc) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let mut imp = tx.prepare("INSERT INTO import_edge(blob_id, target) VALUES (?1, ?2)")?;
+        let mut uses = tx.prepare("INSERT INTO uses(blob_id, data) VALUES (?1, ?2)")?;
         let mut sec = tx.prepare(
             "INSERT INTO doc_section(blob_id, level, trail, start_line, end_line, own_end)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -455,6 +460,9 @@ fn write(
                     }
                     for target in &extracted.imports {
                         imp.execute(params![job.blob_id, target])?;
+                    }
+                    if !extracted.uses.is_empty() {
+                        uses.execute(params![job.blob_id, extracted.uses.encode()])?;
                     }
                     for s in &sections {
                         sec.execute(params![

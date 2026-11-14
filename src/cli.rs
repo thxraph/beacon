@@ -201,6 +201,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Prints the current worktree's module, file and symbol graphs: who imports and uses what
+    Graph {
+        #[command(subcommand)]
+        which: GraphCommand,
+        /// Print the daemon's JSON answer instead of text
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Opens the page that manages the tracked repos in the default browser
     Ui {
         /// Only print the page's address
@@ -265,6 +273,25 @@ pub enum RepoCommand {
     Unlisted {
         #[arg(value_enum)]
         policy: Option<Unlisted>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GraphCommand {
+    /// The modules and the imports and uses between them
+    Modules,
+    /// One module's files and the imports among them and across its border
+    Module { name: String },
+    /// One file's symbols with their use counts, its imports and its importers
+    File { path: String },
+    /// What a symbol uses and what uses it: a name, Class.method, a pointer or path:line
+    Symbol { target: String },
+    /// Symbols and files whose name or path contains the text
+    Find {
+        query: String,
+        /// Most symbols and most files listed
+        #[arg(long)]
+        limit: Option<u32>,
     },
 }
 

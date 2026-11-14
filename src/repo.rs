@@ -68,6 +68,21 @@ pub(crate) fn resolve(ops: &Ops, cwd: Option<&str>, arg: &str) -> Result<String>
     })
 }
 
+/// The checkout a `<repo>` argument names, as `repo.folders` takes it: the repo's main
+/// worktree when it exists, else its first synced one.
+pub(crate) fn main_checkout(ops: &Ops, cwd: Option<&str>, arg: &str) -> Result<Checkout> {
+    ops.with_inner(|inner| {
+        let cx = Cx {
+            ops,
+            home: ops.home(),
+            cwd,
+            inner,
+        };
+        let dir = cx.resolve(arg)?;
+        cx.checkout_of(&dir)
+    })
+}
+
 /// The `state:` line of `beacon status`.
 pub fn state_line(list: &List, common_dir: &str) -> String {
     match (list.state(common_dir), list.unlisted) {

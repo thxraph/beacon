@@ -14,7 +14,7 @@ const INDEX: &str = include_str!("../assets/ui/index.html");
 const CSS: &str = include_str!("../assets/ui/app.css");
 const JS: &str = include_str!("../assets/ui/app.js");
 
-/// The API methods only the page has, beside the repo and stats methods.
+/// The API methods only the page has, beside the repo, stats and graph methods.
 const PAGE_METHODS: [&str; 2] = ["daemon", "fs.list"];
 
 /// The largest request body accepted.
@@ -150,6 +150,7 @@ impl Listener {
                 Some(method)
                     if crate::repo::is_method(method)
                         || crate::stats::is_method(method)
+                        || crate::graph::is_method(method)
                         || PAGE_METHODS.contains(&method) =>
                 {
                     if *req.method() != Method::Post {

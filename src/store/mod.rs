@@ -18,7 +18,7 @@ use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
 /// differs from this, every table is dropped and recreated.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE repo(
@@ -74,6 +74,10 @@ CREATE TABLE import_edge(
     target TEXT NOT NULL
 );
 CREATE INDEX import_edge_blob ON import_edge(blob_id);
+CREATE TABLE uses(
+    blob_id INTEGER PRIMARY KEY REFERENCES blob(id),
+    data BLOB NOT NULL
+);
 CREATE TABLE doc_section(
     id INTEGER PRIMARY KEY,
     blob_id INTEGER NOT NULL REFERENCES blob(id),
@@ -115,7 +119,7 @@ pub(crate) fn kind_name(path: &str) -> String {
 pub type SharedFiles = Arc<Vec<File>>;
 
 /// A symbol with its row id and its name in ASCII lower case.
-type NamedSymbol = (i64, String, StoredSymbol);
+pub type NamedSymbol = (i64, String, StoredSymbol);
 
 pub struct Store {
     pub(crate) conn: Connection,
@@ -380,8 +384,22 @@ pub fn symbols_named_like_in(
     Ok(found.into_iter().map(|(_, s)| s.clone()).collect())
 }
 
-/// Puts the symbols of each of `blobs` not yet in memory there: one query per blob when there
-/// are few, else one pass over the symbol table.
+/// The symbols of each of the indexed blobs `blobs`, in the order the indexer wrote them (row
+/// id order), shared with what the store keeps in memory.
+pub fn symbols_by_blob(
+    store: &Store,
+    blobs: &[i64],
+) -> Result<HashMap<i64, Arc<Vec<NamedSymbol>>>> {
+    load_symbols(store, blobs)?;
+    let cache = store.symbols.borrow();
+    Ok(blobs
+        .iter()
+        .filter_map(|b| cache.get(b).map(|s| (*b, s.clone())))
+        .collect())
+}
+
+/// Puts the symbols of each of `blobs` not yet in memory there, in row id order: one query per
+/// blob when there are few, else one pass over the symbol table.
 fn load_symbols(store: &Store, blobs: &[i64]) -> Result<()> {
     let mut cache = store.symbols.borrow_mut();
     let missing: std::collections::HashSet<i64> = blobs
@@ -416,7 +434,8 @@ fn load_symbols(store: &Store, blobs: &[i64]) -> Result<()> {
             add(id, s);
         }
     }
-    for (b, list) in loaded {
+    for (b, mut list) in loaded {
+        list.sort_unstable_by_key(|(id, _, _)| *id);
         cache.insert(b, Arc::new(list));
     }
     Ok(())

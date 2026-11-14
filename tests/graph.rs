@@ -1,0 +1,748 @@
+//! The symbol graph: resolution through bindings and re-exports, following edits and
+//! worktrees, the cache of four; the `graph.*` methods in-process, through the CLI; and the
+//! build timing (ignored). Everything runs on throwaway git repos with synthetic TypeScript.
+
+mod common;
+
+use beacon::git::{self, Checkout};
+use beacon::impact::Graph;
+use beacon::ops::Ops;
+use beacon::store::{self, Store};
+use beacon::symgraph::{Cache, SymbolGraph};
+use common::{Guard, git, stdout, write};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Instant;
+
+/// A fresh folder holding `repo/` (with `files` committed) and `home/`.
+fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, repo) = common::repo("graph", name);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    (dir, repo, home)
+}
+
+/// Syncs and indexes the worktree and builds both graphs.
+fn build(store: &mut Store, root: &Path) -> (Checkout, SymbolGraph) {
+    let c = git::discover(root).unwrap();
+    store::sync(store, &c).unwrap();
+    beacon::index::index_worktree(store, &c).unwrap();
+    let graph = Graph::build(store, &c).unwrap();
+    let sg = SymbolGraph::build(store, &c, &graph).unwrap();
+    (c, sg)
+}
+
+/// A node as `path#name`, `path#Class.name`, or `path` for a file's own node.
+fn label(sg: &SymbolGraph, id: u32) -> String {
+    let n = sg.node(id);
+    let f = &sg.files()[n.file];
+    match n.symbol {
+        Some(k) => {
+            let s = f.symbol(k);
+            match &s.parent {
+                Some(p) => format!("{}#{p}.{}", f.path, s.name),
+                None => format!("{}#{}", f.path, s.name),
+            }
+        }
+        None => f.path.clone(),
+    }
+}
+
+/// What the top-level symbol `name` of `path` uses (or the file itself, for `None`).
+fn uses(sg: &SymbolGraph, path: &str, name: Option<&str>) -> Vec<String> {
+    let i = sg.file_of(path).expect(path);
+    let id = match name {
+        Some(name) => {
+            let k = sg.files()[i]
+                .symbols()
+                .position(|s| s.name == name && s.parent.is_none())
+                .expect(name);
+            sg.symbol_node(i, k)
+        }
+        None => sg.file_node(i),
+    };
+    sg.uses(id).iter().map(|&t| label(sg, t)).collect()
+}
+
+fn resolution_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+        ("packages/kit/package.json", "{\"name\": \"@acme/kit\"}\n"),
+        (
+            "packages/kit/src/index.ts",
+            "export { tool } from './tool';\n",
+        ),
+        (
+            "packages/kit/src/tool.ts",
+            "export function tool() {\n  return 1;\n}\n",
+        ),
+        (
+            "src/lib/a.ts",
+            "export function alpha() {\n  return 1;\n}\nexport class Beta {}\n",
+        ),
+        ("src/lib/b.ts", "export const bravo = 2;\n"),
+        (
+            "src/lib/g.ts",
+            "export default function gamma() {\n  return 3;\n}\n",
+        ),
+        (
+            "src/lib/index.ts",
+            "export { alpha } from './a';\nexport * from './b';\nexport { default as gammaFn } from './g';\n",
+        ),
+        ("src/top/index.ts", "export * from '../lib';\n"),
+        ("src/cycle/one.ts", "export * from './two';\n"),
+        ("src/cycle/two.ts", "export * from './one';\n"),
+        ("src/plain.ts", "export const nothingHere = 1;\n"),
+        (
+            "src/dyn.ts",
+            "const kit = await import('./lib/a.js');
+const { bravo: b } = require('./lib');
+export function viaDynamic() { return kit.alpha() + b; }
+",
+        ),
+        (
+            "src/users.ts",
+            "import { alpha } from './lib/a';
+import { alpha as viaBarrel, bravo } from './lib';
+import { alpha as viaTwo } from './top';
+import g from './lib/g';
+import { gammaFn } from './lib';
+import * as A from './lib/a';
+import { tool } from '@acme/kit';
+import { loop } from './cycle/one';
+import { readFile } from 'node:fs';
+import { missing } from './plain';
+import * as P from './plain';
+
+export function direct() { return alpha(); }
+export function oneBarrel() { return viaBarrel() + bravo; }
+export function twoBarrels() { return viaTwo(); }
+export function defaults() { return g() + gammaFn(); }
+export function member() { return new A.Beta(); }
+export function workspace() { return tool(); }
+export function cycle() { return loop; }
+export function external() { return readFile; }
+export function fileEdge() { return missing; }
+export function bare() { return P; }
+export function local() { return direct(); }
+direct();
+",
+        ),
+    ]
+}
+
+/// A barrel of twelve `export *` whose last file defines `w11`, and a chain of ten files each
+/// re-exporting the next, the last defining `deep`.
+fn wide_and_deep() -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let mut barrel = String::new();
+    for i in 0..12 {
+        barrel.push_str(&format!(
+            "export * from './w{i}';
+"
+        ));
+        files.push((
+            format!("src/wide/w{i}.ts"),
+            format!(
+                "export const w{i} = {i};
+"
+            ),
+        ));
+    }
+    files.push(("src/wide/index.ts".to_string(), barrel));
+    for i in 0..9 {
+        files.push((
+            format!("src/chain/c{i}.ts"),
+            format!(
+                "export * from './c{}';
+",
+                i + 1
+            ),
+        ));
+    }
+    files.push((
+        "src/chain/c9.ts".to_string(),
+        "export const deep = 1;
+"
+        .to_string(),
+    ));
+    files.push((
+        "src/far.ts".to_string(),
+        "import { w11 } from './wide';
+import { deep as eight } from './chain/c1';
+import { deep as nine } from './chain/c0';
+export function wide() { return w11; }
+export function eightHops() { return eight; }
+export function nineHops() { return nine; }
+"
+        .to_string(),
+    ));
+    files
+}
+
+#[test]
+fn each_use_resolves_through_bindings_and_re_exports() {
+    let extra = wide_and_deep();
+    let mut files = resolution_project();
+    files.extend(extra.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+    let (_dir, repo, home) = setup("resolve", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let u = |name: &str| uses(&sg, "src/users.ts", Some(name));
+    assert_eq!(u("direct"), ["src/lib/a.ts#alpha"]);
+    // A renamed import through one barrel, and `export *`.
+    assert_eq!(u("oneBarrel"), ["src/lib/a.ts#alpha", "src/lib/b.ts#bravo"]);
+    // Through two barrels.
+    assert_eq!(u("twoBarrels"), ["src/lib/a.ts#alpha"]);
+    // A default export under another local name, directly and re-exported by name.
+    assert_eq!(u("defaults"), ["src/lib/g.ts#gamma"]);
+    // A namespace member.
+    assert_eq!(u("member"), ["src/lib/a.ts#Beta"]);
+    // A workspace package's entry re-exports it.
+    assert_eq!(u("workspace"), ["packages/kit/src/tool.ts#tool"]);
+    // A cycle of barrels ends at the file found.
+    assert_eq!(u("cycle"), ["src/cycle/one.ts"]);
+    // An external package is dropped.
+    assert!(u("external").is_empty());
+    // A file found but no such export, and a namespace used bare: the file.
+    assert_eq!(u("fileEdge"), ["src/plain.ts"]);
+    assert_eq!(u("bare"), ["src/plain.ts"]);
+    // A top-level symbol of the same file, and a use outside every symbol.
+    assert_eq!(u("local"), ["src/users.ts#direct"]);
+    assert_eq!(uses(&sg, "src/users.ts", None), ["src/users.ts#direct"]);
+    // A dynamic import's binding wins over the top-level const it declares.
+    assert_eq!(
+        uses(&sg, "src/dyn.ts", Some("viaDynamic")),
+        ["src/lib/a.ts#alpha", "src/lib/b.ts#bravo"]
+    );
+    // Every `export *` of a wide barrel is looked at; at most 8 re-exports deep.
+    let far = |name: &str| uses(&sg, "src/far.ts", Some(name));
+    assert_eq!(far("wide"), ["src/wide/w11.ts#w11"]);
+    assert_eq!(far("eightHops"), ["src/chain/c9.ts#deep"]);
+    assert_eq!(far("nineHops"), ["src/chain/c0.ts"]);
+    // Users are the reverse edges.
+    let a = sg.file_of("src/lib/a.ts").unwrap();
+    let users: Vec<String> = sg
+        .used_by(sg.symbol_node(a, 0))
+        .iter()
+        .map(|&t| label(&sg, t))
+        .collect();
+    assert_eq!(
+        users,
+        [
+            "src/dyn.ts#viaDynamic",
+            "src/users.ts#direct",
+            "src/users.ts#oneBarrel",
+            "src/users.ts#twoBarrels"
+        ]
+    );
+}
+
+#[test]
+fn at_most_four_symbol_graphs_are_kept() {
+    let mut cache: Cache<u32> = Cache::default();
+    for (i, root) in ["a", "b", "c", "d"].iter().enumerate() {
+        assert_eq!(*cache.get(root, 1, || Ok(i as u32)).unwrap(), i as u32);
+    }
+    // Asking for `a` again makes it the most recent; `e` then drops `b`.
+    assert_eq!(*cache.get("a", 1, || panic!("kept")).unwrap(), 0);
+    cache.get("e", 1, || Ok(4)).unwrap();
+    assert_eq!(cache.roots(), ["c", "d", "a", "e"]);
+    // Another view of `c` is built again.
+    assert_eq!(*cache.get("c", 2, || Ok(9)).unwrap(), 9);
+    assert_eq!(cache.roots(), ["d", "a", "e", "c"]);
+    cache.forget("a");
+    assert_eq!(cache.roots(), ["d", "e", "c"]);
+}
+
+// --- The graph.* methods ---
+
+/// Two modules by the manifest adapter (`shop` declares `core`, `admin` declares nothing but
+/// imports it, `core` declares `shop` without importing it), and a file in no module.
+fn modules_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "src/core/manifest.ts",
+            "export default { kind: 'domain', uses: ['shop'] };\n",
+        ),
+        (
+            "src/core/price.ts",
+            "export function price(n: number): number {\n  return n;\n}\n",
+        ),
+        ("src/core/index.ts", "export * from './price';\n"),
+        (
+            "src/shop/manifest.ts",
+            "export default { kind: 'feature', requires: ['core'] };\n",
+        ),
+        (
+            "src/shop/cart.ts",
+            "import { price } from '../core';\n\nexport function total(): number {\n  return price(2);\n}\n",
+        ),
+        (
+            "src/shop/cart.test.ts",
+            "import { total } from './cart';\ntest('t', () => total());\n",
+        ),
+        (
+            "src/admin/manifest.ts",
+            "export default { kind: 'feature' };\n",
+        ),
+        (
+            "src/admin/report.ts",
+            "import { price } from '../core/price';\n\nexport const report = () => price(1);\n",
+        ),
+        (
+            "src/loose.ts",
+            "// mentions price, imports nothing\nexport const loose = 'price';\n",
+        ),
+    ]
+}
+
+const MANIFEST_PROFILE: &str = "[modules]\nadapter = \"manifest\"\nroots = [\"src/*\"]\n";
+
+fn ask(ops: &Ops, root: &Path, method: &str, mut params: Value) -> Value {
+    params["cwd"] = json!(root.to_string_lossy());
+    ops.handle(method, params).unwrap()
+}
+
+#[test]
+fn graph_modules_with_declared_and_undeclared_needs() {
+    let (_dir, repo, home) = setup("modules", &modules_project());
+    write(&home, "profiles/repo.toml", MANIFEST_PROFILE);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    let root = git::discover(&repo).unwrap().root;
+    assert_eq!(
+        v,
+        json!({
+            "worktree": root,
+            "modules": [
+                {"name": "admin", "kind": "feature", "files": 2, "symbols": 1},
+                {"name": "core", "kind": "domain", "files": 3, "symbols": 1},
+                {"name": "shop", "kind": "feature", "files": 3, "symbols": 1},
+            ],
+            "edges": [
+                {"from": "admin", "to": "core", "imports": 1, "uses": 1, "declared": false},
+                {"from": "core", "to": "shop", "imports": 0, "uses": 0, "declared": true},
+                {"from": "shop", "to": "core", "imports": 1, "uses": 1, "declared": true},
+            ],
+            "unassigned": 1,
+        })
+    );
+    assert_eq!(
+        beacon::graph::render("graph.modules", &v),
+        "modules (3):
+  admin  (feature, 2 files, 1 symbol)
+  core  (domain, 3 files, 1 symbol)
+  shop  (feature, 3 files, 1 symbol)
+edges (3):
+  admin -> core  (1 imports, 1 uses)  undeclared
+  core -> shop  (0 imports, 0 uses)
+  shop -> core  (1 imports, 1 uses)
+unassigned: 1 code or test file in no module"
+    );
+
+    let m = ask(&ops, &repo, "graph.module", json!({"module": "core"}));
+    assert_eq!(
+        m,
+        json!({
+            "module": {"name": "core", "kind": "domain", "files": 3, "symbols": 1},
+            "files": [
+                {"path": "src/core/index.ts", "kind": "code", "symbols": 0, "in": 1, "out": 1},
+                {"path": "src/core/price.ts", "kind": "code", "symbols": 1, "in": 2, "out": 0},
+            ],
+            "edges": [[0, 1]],
+            "outside": [
+                {"module": "admin", "in": 1, "out": 0},
+                {"module": "shop", "in": 1, "out": 0},
+            ],
+            "more": 0,
+        })
+    );
+    let err = ops
+        .handle(
+            "graph.module",
+            json!({"cwd": repo.to_string_lossy(), "module": "nope"}),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no module named nope; modules: admin, core, shop"),
+        "{err:#}"
+    );
+
+    let f = ask(
+        &ops,
+        &repo,
+        "graph.file",
+        json!({"path": "src\\core\\price.ts"}),
+    );
+    let hash = git(&repo, &["hash-object", "src/core/price.ts"]);
+    assert_eq!(
+        f,
+        json!({
+            "path": "src/core/price.ts", "module": "core", "kind": "code", "lines": 3,
+            "hash": hash, "symbols_total": 1,
+            "symbols": [{
+                "name": "price", "parent": null, "kind": "function", "start": 1, "end": 3,
+                "exported": true, "uses": 0, "used_by": 2,
+            }],
+            "imports": [],
+            "importers": [
+                {"path": "src/admin/report.ts", "module": "admin"},
+                {"path": "src/core/index.ts", "module": "core"},
+            ],
+            "imports_total": 0,
+            "importers_total": 2,
+        })
+    );
+
+    let s = ask(&ops, &repo, "graph.symbol", json!({"target": "price"}));
+    assert_eq!(s["symbol"]["path"], json!("src/core/price.ts"));
+    assert_eq!(s["matches"].as_array().unwrap().len(), 1);
+    let users: Vec<(&str, &str)> = s["used_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["path"].as_str().unwrap(), n["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        users,
+        [
+            ("src/admin/report.ts", "report"),
+            ("src/shop/cart.ts", "total")
+        ]
+    );
+    assert_eq!(s["used_by_total"], json!(2));
+    // A line inside a symbol names it; a test file's own uses are a node without a name.
+    let t = ask(
+        &ops,
+        &repo,
+        "graph.symbol",
+        json!({"target": "src/shop/cart.ts:4"}),
+    );
+    assert_eq!(t["symbol"]["name"], json!("total"));
+    assert_eq!(
+        t["used_by"],
+        json!([{
+            "name": null, "parent": null, "kind": "file", "path": "src/shop/cart.test.ts",
+            "start": null, "end": null, "signature": null, "module": "shop", "exported": false,
+            "hash": git(&repo, &["hash-object", "src/shop/cart.test.ts"]),
+        }])
+    );
+
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "PRI"}));
+    assert_eq!(found["symbols"][0]["name"], json!("price"));
+    assert_eq!(
+        found["files"],
+        json!([{"path": "src/core/price.ts", "module": "core"}])
+    );
+}
+
+#[test]
+fn graph_methods_without_a_profile() {
+    let (_dir, repo, home) = setup("no_profile", &modules_project());
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(v["modules"], json!([]));
+    assert_eq!(v["edges"], json!([]));
+    assert_eq!(v["unassigned"], json!(9));
+    let err = ops
+        .handle(
+            "graph.module",
+            json!({"cwd": repo.to_string_lossy(), "module": "core"}),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("no modules"), "{err:#}");
+    let f = ask(
+        &ops,
+        &repo,
+        "graph.file",
+        json!({"path": "src/core/price.ts"}),
+    );
+    assert_eq!(f["module"], Value::Null);
+    assert_eq!(f["importers_total"], json!(2));
+}
+
+#[test]
+fn a_name_several_files_define_gives_matches_to_pick_from() {
+    let (_dir, repo, home) = setup(
+        "matches",
+        &[
+            ("src/a.ts", "function run() {}\n"),
+            ("src/b.ts", "export function run() {}\n"),
+            ("src/c.ts", "export class Job {\n  run() {}\n}\n"),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.symbol", json!({"target": "run"}));
+    assert_eq!(v["symbol"], Value::Null);
+    let paths: Vec<&str> = v["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect();
+    // Top-level symbols only, exported first, then by path.
+    assert_eq!(paths, ["src/b.ts", "src/a.ts"]);
+    let m = ask(&ops, &repo, "graph.symbol", json!({"target": "Job.run"}));
+    assert_eq!(m["symbol"]["parent"], json!("Job"));
+    let none = ask(&ops, &repo, "graph.symbol", json!({"target": "nothing"}));
+    assert_eq!(none["matches"], json!([]));
+    assert_eq!(none["symbol"], Value::Null);
+}
+
+#[test]
+fn graph_lists_are_capped() {
+    let mut files: Vec<(String, String)> = vec![(
+        "src/hub/hub.ts".into(),
+        "export function hub(): number {\n  return 1;\n}\n".into(),
+    )];
+    for i in 0..205 {
+        files.push((
+            format!("src/hub/user{i:03}.ts"),
+            format!("import {{ hub }} from './hub';\nexport function user{i:03}() {{\n  return hub();\n}}\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("caps", &refs);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let m = ask(&ops, &repo, "graph.module", json!({"module": "hub"}));
+    assert_eq!(m["files"].as_array().unwrap().len(), 200);
+    assert_eq!(m["more"], json!(6));
+    assert_eq!(m["files"][0]["path"], json!("src/hub/hub.ts"));
+    assert_eq!(m["files"][0]["in"], json!(205));
+    let f = ask(&ops, &repo, "graph.file", json!({"path": "src/hub/hub.ts"}));
+    assert_eq!(f["importers"].as_array().unwrap().len(), 100);
+    assert_eq!(f["importers_total"], json!(205));
+    let s = ask(&ops, &repo, "graph.symbol", json!({"target": "hub"}));
+    assert_eq!(s["used_by"].as_array().unwrap().len(), 100);
+    assert_eq!(s["used_by_total"], json!(205));
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "user"}));
+    assert_eq!(found["symbols"].as_array().unwrap().len(), 20);
+    assert_eq!(found["files"].as_array().unwrap().len(), 20);
+    let few = ask(
+        &ops,
+        &repo,
+        "graph.find",
+        json!({"query": "user", "limit": 3}),
+    );
+    assert_eq!(few["symbols"].as_array().unwrap().len(), 3);
+}
+
+// --- Through the CLI ---
+
+fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .env("BEACON_REFRESH_MS", "0")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn graph_through_the_cli_follows_an_edit() {
+    let (_dir, repo, home) = setup("cli", &modules_project());
+    let _guard = Guard(home.clone());
+    write(&home, "profiles/repo.toml", MANIFEST_PROFILE);
+    let text = stdout(&beacon(&repo, &home, &["graph", "modules"]));
+    assert!(
+        text.contains("\n  admin -> core  (1 imports, 1 uses)  undeclared\n"),
+        "{text}"
+    );
+    let json: Value = serde_json::from_str(&stdout(&beacon(
+        &repo,
+        &home,
+        &["graph", "modules", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(json["unassigned"], json!(1));
+    let hash = &git(&repo, &["hash-object", "src/core/price.ts"])[..7];
+    assert_eq!(
+        stdout(&beacon(&repo, &home, &["graph", "symbol", "price"])),
+        format!(
+            "src/core/price.ts:1-3  function price(n: number): number  [{hash}]
+uses (0):
+used by (2):
+  src/admin/report.ts:3-3  const report = () => price(1);  [{}]
+  src/shop/cart.ts:3-5  function total(): number  [{}]
+",
+            &git(&repo, &["hash-object", "src/admin/report.ts"])[..7],
+            &git(&repo, &["hash-object", "src/shop/cart.ts"])[..7],
+        )
+    );
+    // A use added to an uncommitted file is in the next answer.
+    write(
+        &repo,
+        "src/loose.ts",
+        "import { price } from './core';\nexport const loose = price(3);\n",
+    );
+    let after = stdout(&beacon(&repo, &home, &["graph", "symbol", "price"]));
+    assert!(after.contains("used by (3):\n"), "{after}");
+    assert!(
+        after.contains("\n  src/loose.ts:2-2  const loose"),
+        "{after}"
+    );
+    let file = stdout(&beacon(
+        &repo,
+        &home,
+        &["graph", "file", "src/core/price.ts"],
+    ));
+    assert!(
+        file.starts_with("src/core/price.ts  (module core, code, 3 lines)\nsymbols (1):\n"),
+        "{file}"
+    );
+    let module = stdout(&beacon(&repo, &home, &["graph", "module", "core"]));
+    assert!(
+        module.starts_with("module core (domain): 3 files, 1 symbol\n"),
+        "{module}"
+    );
+    let found = stdout(&beacon(&repo, &home, &["graph", "find", "cart"]));
+    assert!(
+        found.contains("files (2):\n  src/shop/cart.test.ts  (shop)\n  src/shop/cart.ts  (shop)"),
+        "{found}"
+    );
+    // Graph methods are not agent tool calls: no ledger rows.
+    let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
+    assert!(!ledger.contains("graph"), "{ledger}");
+}
+
+#[test]
+fn a_second_worktree_gets_its_own_graph() {
+    let (dir, repo, home) = setup("worktrees", &modules_project());
+    let _guard = Guard(home.clone());
+    let wt2 = dir.join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+    );
+    write(
+        &wt2,
+        "src/admin/report.ts",
+        "export const report = () => 1;\n",
+    );
+    let users = |root: &Path| -> u64 {
+        let out = stdout(&beacon(
+            root,
+            &home,
+            &["graph", "symbol", "price", "--json"],
+        ));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        v["used_by_total"].as_u64().unwrap()
+    };
+    assert_eq!(users(&repo), 2);
+    assert_eq!(users(&wt2), 1);
+    assert_eq!(users(&repo), 2);
+}
+
+/// Builds the symbol graph of a generated repo of 10,000 files in 100 folders, each folder
+/// with a barrel, every file using three symbols of other files (one through a barrel). Run
+/// with `cargo test --release --test graph -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn symbol_graph_build_timing() {
+    let (_dir, repo, home) = setup("timing", &[("README.md", "x\n")]);
+    for d in 0..100 {
+        let mut barrel = String::new();
+        for k in 0..100 {
+            let i = d * 100 + k;
+            barrel.push_str(&format!("export * from './f{i}';\n"));
+            let a = (i * 7 + 131) % 10_000;
+            let b = (i * 13 + 17) % 10_000;
+            let c = (i * 31 + 3) % 10_000;
+            let text = format!(
+                "import {{ fn{a} }} from '../d{}/f{a}';
+import {{ fn{b} }} from '../d{}';
+import {{ Type{c} }} from '../d{}/f{c}.js';
+import {{ external }} from 'some-package';
+
+export interface Type{i} {{
+  id: string;
+  next?: Type{c};
+}}
+
+export function fn{i}(x: Type{i}): number {{
+  const local = fn{a}(x) + fn{b}(x);
+  return local + external(x);
+}}
+
+export class Service{i} {{
+  run(input: Type{i}): number {{
+    return fn{i}(input) + fn{b}(input);
+  }}
+}}
+",
+                a / 100,
+                b / 100,
+                c / 100,
+            );
+            write(&repo, &format!("src/d{d}/f{i}.ts"), &text);
+        }
+        write(&repo, &format!("src/d{d}/index.ts"), &barrel);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let c = git::discover(&repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    let stats = beacon::index::index_worktree(&mut store, &c).unwrap();
+    println!(
+        "indexed {} files, {} symbols, {} ms",
+        stats.indexed, stats.symbols, stats.millis
+    );
+    let graph = Graph::build(&store, &c).unwrap();
+    let mut times = Vec::new();
+    let mut sg = SymbolGraph::default();
+    // The first build reads the symbols into the store's memory, as a fresh daemon's would.
+    for _ in 0..5 {
+        let start = Instant::now();
+        sg = SymbolGraph::build(&store, &c, &graph).unwrap();
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!("first build: {:.1} ms", times[0]);
+    let mut warm = times[1..].to_vec();
+    warm.sort_by(f64::total_cmp);
+    println!(
+        "later builds: median {:.1} ms (min {:.1}, max {:.1})",
+        warm[1], warm[0], warm[3]
+    );
+    println!(
+        "graph: {} nodes, {} edges, {:.1} MB own, {:.1} MB of symbols shared with the store",
+        sg.node_count(),
+        sg.edge_count(),
+        sg.bytes() as f64 / 1e6,
+        sg.symbol_bytes() as f64 / 1e6
+    );
+}
+
+#[test]
+fn a_paused_repo_is_refused() {
+    let (_dir, repo, home) = setup("paused", &modules_project());
+    let ops = Ops::open(&home).unwrap();
+    let cwd = repo.to_string_lossy().to_string();
+    ops.handle("repo.add", json!({"cwd": cwd, "path": cwd}))
+        .unwrap();
+    ops.handle("repo.pause", json!({"cwd": cwd, "repo": cwd}))
+        .unwrap();
+    let err = ops
+        .handle("graph.modules", json!({ "cwd": cwd }))
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Beacon is paused for this repository"),
+        "{err:#}"
+    );
+}

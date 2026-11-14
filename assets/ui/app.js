@@ -449,7 +449,7 @@
   }
 
   // ---- overview ----
-  const PART_COLORS = ['#5b9cf0', '#2fbe8f', '#f0a93a', '#3f78c4', '#6b747a', '#3a4146'];
+  const PART_COLORS = ['#5b9cf0', '#2fbe8f', '#8fd4b8', '#f0a93a', '#3f78c4', '#6b747a', '#3a4146'];
   async function viewOverview() {
     const box = errorBox();
     app.replaceChildren(box);

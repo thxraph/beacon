@@ -302,6 +302,41 @@ fn another_schema_version_is_rebuilt() {
 }
 
 #[test]
+fn an_index_without_the_uses_table_is_rebuilt() {
+    let (dir, repo) = setup(
+        "rebuild-uses",
+        &[(
+            "a.ts",
+            "export const a = 1;
+",
+        )],
+    );
+    let c = git::discover(&repo).unwrap();
+    {
+        let mut store = open_store(&dir);
+        store::sync(&mut store, &c).unwrap();
+    }
+    // The index as schema version 5 left it: no `uses` table.
+    let path = dir.join("home/index.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE uses;").unwrap();
+    conn.pragma_update(None, "user_version", 5).unwrap();
+    drop(conn);
+    let store = open_store(&dir);
+    assert!(store.worktree_id(&c.root).unwrap().is_none());
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'uses'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 1);
+}
+
+#[test]
 fn a_schema_version_rebuild_gives_the_old_tables_space_back() {
     let (dir, repo) = setup(
         "rebuild-size",

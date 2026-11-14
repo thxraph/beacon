@@ -22,7 +22,7 @@ Six MCP tools. Each has the same command on the command line, so you can see exa
 | `read` | The source of symbols, from several pointers in one call, or a path and a name |
 | `pack` | A module's context: its files, public surface, what it needs, its tests, recorded decisions. `--card` gives just the public surface |
 | `schema` | A table's columns, keys, indexes and references, from the repo's schema dump |
-| `impact` | The files that import a file or symbol, and the tests to run for it |
+| `impact` | The files that import a file, or the symbols and files that use a symbol, and the tests to run for it |
 | `note` | Records a decision, a dead end, or a handoff for the next session on the branch |
 
 A pointer is one line, built for the calling worktree:
@@ -67,6 +67,7 @@ beacon impact src/cart/total.ts
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
 | `beacon run -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail |
 | `beacon ledger` | Calls and tokens served, by tool and by session |
+| `beacon graph modules\|module\|file\|symbol\|find ... [--json]` | The current worktree's module, file and symbol graphs: which module imports and uses which, a file's symbols and importers, what a symbol uses and what uses it |
 | `beacon stats overview\|activity\|baseline\|bench [--days N] [--repo R] [--json]` | The figures behind the page's statistics tabs: what Beacon holds, how it was used, the newest baseline and benchmark results |
 | `beacon baseline`, `beacon bench` | Measure where tokens go in existing session logs; run a task set with the tool off and on |
 | `beacon serve --mcp`, `beacon hook ...` | What Claude Code starts; not for use by hand |
