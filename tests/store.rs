@@ -545,3 +545,118 @@ fn sync_timing_with_a_huge_untracked_folder() {
     );
     assert_eq!((second.overlay, second.files_read), (300, 0));
 }
+
+/// A trace value of the sync, e.g. `count_dirs`.
+fn traced(line: &str, name: &str) -> u32 {
+    line.split_whitespace()
+        .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("{name} not in {line}"))
+        .parse()
+        .unwrap()
+}
+
+/// Syncs with tracing on and returns the sync's trace line.
+fn traced_sync(store: &mut Store, c: &Checkout) -> (store::SyncStats, String) {
+    beacon::trace::begin();
+    let s = store::sync(store, c).unwrap();
+    (s, beacon::trace::end().unwrap())
+}
+
+/// The count of a large folder stops only at counted files, so a folder whose first part holds
+/// only ignored files is walked far before it stops. The next sync checks the stamps of what
+/// that count depended on instead of walking the folder again.
+#[test]
+fn a_left_out_folder_is_not_counted_again_while_unchanged() {
+    let (dir, repo) = setup("recheck", &[(".gitignore", "*.log\n")]);
+    for d in 0..40 {
+        for i in 0..20 {
+            write(&repo, &format!("copies/a/d{d}/run{i}.log"), "noise\n");
+        }
+    }
+    write_many(&repo, "copies/b", 600);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let (s, first) = traced_sync(&mut store, &c);
+    assert_eq!(s.left_out, ["copies"]);
+    assert_eq!(traced(&first, "rechecked"), 0);
+    assert!(traced(&first, "count_dirs") > 0, "{first}");
+    let (s, second) = traced_sync(&mut store, &c);
+    assert_eq!(s.left_out, ["copies"]);
+    assert_eq!(traced(&second, "rechecked"), 1);
+    assert_eq!(traced(&second, "count_dirs"), 0, "{second}");
+    assert!(!s.changed);
+}
+
+/// Each change that can make a left-out folder's files stop counting makes the next sync count
+/// it again: an edited `.gitignore` inside it, an edited `info/exclude`, a nested repository.
+#[test]
+fn a_left_out_folder_is_counted_again_after_a_change() {
+    let (dir, repo) = setup("recount", &[("a.txt", "a\n")]);
+    write(&repo, "big/.gitignore", "*.log\n");
+    write_many(&repo, "big/files", 600);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let big = || vec!["big".to_string()];
+    let mut sync = || {
+        let (s, line) = traced_sync(&mut store, &c);
+        (s.left_out, traced(&line, "rechecked"))
+    };
+    assert_eq!(sync(), (big(), 0));
+    assert_eq!(sync(), (big(), 1));
+
+    // f1, f10 to f19 and f100 to f199: 111 files, so 489 are left.
+    write(&repo, "big/.gitignore", "*.log\nf1*.txt\n");
+    assert_eq!(sync(), (Vec::new(), 0));
+    write(&repo, "big/.gitignore", "*.log\n");
+    assert_eq!(sync(), (big(), 0));
+
+    write(&repo, ".git/info/exclude", "big/files/f1*.txt\n");
+    assert_eq!(sync(), (Vec::new(), 0));
+    write(&repo, ".git/info/exclude", "");
+    assert_eq!(sync(), (big(), 0));
+    assert_eq!(sync(), (big(), 1));
+
+    git(&repo.join("big/files"), &["init", "-q"]);
+    assert_eq!(sync(), (Vec::new(), 0));
+    drop(sync);
+    assert_eq!(under(&store, &c, "big/"), 1);
+}
+
+/// When the files that put a folder over the limit stop counting (here a new ignore rule), the
+/// folder is counted again.
+#[test]
+fn a_recheck_that_fails_counts_the_folder_again() {
+    let (dir, repo) = setup("recheck-fails", &[("a.txt", "a\n")]);
+    write_many(&repo, "big", 600);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert_eq!(store::sync(&mut store, &c).unwrap().left_out, ["big"]);
+    assert_eq!(store::sync(&mut store, &c).unwrap().left_out, ["big"]);
+    // f1, f10 to f19 and f100 to f199: 111 files.
+    write(&repo, ".gitignore", "big/f1*.txt\n");
+    let (s, line) = traced_sync(&mut store, &c);
+    assert!(s.left_out.is_empty(), "{line}");
+    assert_eq!(traced(&line, "rechecked"), 0);
+    assert_eq!(under(&store, &c, "big/"), 489);
+}
+
+/// A sync that finds nothing changed reports it and leaves the view as it was.
+#[test]
+fn an_unchanged_sync_says_so() {
+    let (dir, repo) = setup("unchanged", &[("a.txt", "a\n")]);
+    write(&repo, "new.txt", "new\n");
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert!(store::sync(&mut store, &c).unwrap().changed);
+    let before = effective(&store, &c);
+    assert!(!store::sync(&mut store, &c).unwrap().changed);
+    assert_eq!(effective(&store, &c), before);
+    write(&repo, "new.txt", "edited\n");
+    assert!(store::sync(&mut store, &c).unwrap().changed);
+    std::fs::remove_file(repo.join("new.txt")).unwrap();
+    assert!(store::sync(&mut store, &c).unwrap().changed);
+    assert!(!effective(&store, &c).contains_key("new.txt"));
+    git(&repo, &["rm", "-q", "a.txt"]);
+    assert!(store::sync(&mut store, &c).unwrap().changed);
+    assert!(effective(&store, &c).is_empty());
+}

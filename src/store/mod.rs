@@ -10,7 +10,10 @@ pub use sync::{SyncStats, sync, sync_except};
 use crate::git::Hash;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
@@ -100,8 +103,26 @@ pub(crate) const NOT_INDEXED: i64 = 0;
 pub(crate) const INDEXED: i64 = 1;
 pub(crate) const SKIPPED: i64 = 2;
 
+/// A worktree's effective files, shared.
+pub type SharedFiles = Arc<Vec<File>>;
+
+/// A symbol with its row id and its name in ASCII lower case.
+type NamedSymbol = (i64, String, StoredSymbol);
+
 pub struct Store {
     pub(crate) conn: Connection,
+    /// Bumped by every write that changes a view, a blob's state or the set of blobs (a sync
+    /// that changed the view, indexing that wrote, a prune that removed); `files` entries of an
+    /// older generation are stale.
+    pub(crate) generation: u64,
+    /// Per worktree id: its effective files and the generation they were read at.
+    files: RefCell<HashMap<i64, (u64, SharedFiles)>>,
+    /// Per indexed blob id: its symbols, each with its row id and its name in ASCII lower case.
+    /// An indexed blob's symbols never change; a prune that removes blobs clears it, since a
+    /// removed blob's id can be given to a new blob.
+    symbols: RefCell<HashMap<i64, Arc<Vec<NamedSymbol>>>>,
+    /// Per worktree id: what each folder the last sync left out was left out on.
+    pub(crate) proofs: HashMap<i64, HashMap<String, crate::git::Proof>>,
 }
 
 /// What `beacon status` shows for one worktree.
@@ -154,7 +175,21 @@ impl Store {
             conn.execute_batch(SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            generation: 0,
+            files: Default::default(),
+            symbols: Default::default(),
+            proofs: HashMap::new(),
+        })
+    }
+
+    /// Notes a write that changed blobs; with `removed`, that blobs may have been deleted.
+    pub(crate) fn changed(&mut self, removed: bool) {
+        self.generation += 1;
+        if removed {
+            self.symbols.get_mut().clear();
+        }
     }
 
     /// The worktree row's id for a root, if it was ever synced.
@@ -221,6 +256,26 @@ pub struct File {
 
 /// The effective view joined to the blob table, in path order.
 pub fn files(store: &Store, worktree_id: i64) -> Result<Vec<File>> {
+    Ok(files_shared(store, worktree_id)?.as_ref().clone())
+}
+
+/// Like [`files`], shared: read from the database only when the store changed since the last
+/// call for this worktree.
+pub fn files_shared(store: &Store, worktree_id: i64) -> Result<SharedFiles> {
+    if let Some((generation, files)) = store.files.borrow().get(&worktree_id)
+        && *generation == store.generation
+    {
+        return Ok(files.clone());
+    }
+    let files = Arc::new(read_files(store, worktree_id)?);
+    store
+        .files
+        .borrow_mut()
+        .insert(worktree_id, (store.generation, files.clone()));
+    Ok(files)
+}
+
+fn read_files(store: &Store, worktree_id: i64) -> Result<Vec<File>> {
     let mut stmt = store.conn.prepare(
         "SELECT v.path, v.hash, v.source, b.id, b.kind, b.state, b.lines
          FROM view v JOIN blob b ON b.hash = v.hash
@@ -272,6 +327,10 @@ pub struct StoredSymbol {
 const SYMBOL_COLUMNS: &str =
     "blob_id, name, parent, signature, start_line, end_line, exported, doc, kind FROM symbol";
 
+/// [`SYMBOL_COLUMNS`] and the row id last.
+const SYMBOL_ID_COLUMNS: &str =
+    "blob_id, name, parent, signature, start_line, end_line, exported, doc, kind, id FROM symbol";
+
 fn symbol_row(r: &rusqlite::Row) -> rusqlite::Result<StoredSymbol> {
     Ok(StoredSymbol {
         blob_id: r.get(0)?,
@@ -304,6 +363,70 @@ pub fn symbols_named_like(store: &Store, text: &str) -> Result<Vec<StoredSymbol>
         .replace('_', "\\_");
     let rows = stmt.query_map([format!("%{escaped}%")], symbol_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The symbols of the indexed blobs `blobs` whose name contains `text`, ignoring ASCII case
+/// (what `name LIKE '%text%'` matches), in row order: [`symbols_named_like`] restricted to
+/// those blobs. Symbols are kept in memory per blob after the first call that needs them.
+pub fn symbols_named_like_in(
+    store: &Store,
+    blobs: &[i64],
+    text: &str,
+) -> Result<Vec<StoredSymbol>> {
+    load_symbols(store, blobs)?;
+    let cache = store.symbols.borrow();
+    let text = text.to_ascii_lowercase();
+    let mut found: Vec<(i64, &StoredSymbol)> = blobs
+        .iter()
+        .filter_map(|b| cache.get(b))
+        .flat_map(|symbols| symbols.iter())
+        .filter(|(_, name, _)| name.contains(text.as_str()))
+        .map(|(id, _, s)| (*id, s))
+        .collect();
+    found.sort_unstable_by_key(|(id, _)| *id);
+    Ok(found.into_iter().map(|(_, s)| s.clone()).collect())
+}
+
+/// Puts the symbols of each of `blobs` not yet in memory there: one query per blob when there
+/// are few, else one pass over the symbol table.
+fn load_symbols(store: &Store, blobs: &[i64]) -> Result<()> {
+    let mut cache = store.symbols.borrow_mut();
+    let missing: std::collections::HashSet<i64> = blobs
+        .iter()
+        .copied()
+        .filter(|b| !cache.contains_key(b))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut loaded: HashMap<i64, Vec<NamedSymbol>> =
+        missing.iter().map(|&b| (b, Vec::new())).collect();
+    let mut add = |id: i64, s: StoredSymbol| {
+        if let Some(list) = loaded.get_mut(&s.blob_id) {
+            list.push((id, s.name.to_ascii_lowercase(), s));
+        }
+    };
+    if missing.len() <= 100 {
+        let sql = format!("SELECT {SYMBOL_ID_COLUMNS} WHERE blob_id = ?1");
+        let mut stmt = store.conn.prepare_cached(&sql)?;
+        for b in &missing {
+            for row in stmt.query_map([b], |r| Ok((r.get::<_, i64>(9)?, symbol_row(r)?)))? {
+                let (id, s) = row?;
+                add(id, s);
+            }
+        }
+    } else {
+        let sql = format!("SELECT {SYMBOL_ID_COLUMNS}");
+        let mut stmt = store.conn.prepare(&sql)?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(9)?, symbol_row(r)?)))? {
+            let (id, s) = row?;
+            add(id, s);
+        }
+    }
+    for (b, list) in loaded {
+        cache.insert(b, Arc::new(list));
+    }
+    Ok(())
 }
 
 /// A stored Markdown section.

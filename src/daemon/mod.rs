@@ -203,7 +203,7 @@ fn error(state: &State, id: Value, msg: String) -> Value {
 }
 
 /// Appends one timestamped line to the daemon log; logging failures are ignored.
-fn write_log(log: &Path, msg: &str) {
+pub(crate) fn write_log(log: &Path, msg: &str) {
     let t = time::OffsetDateTime::now_utc();
     let line = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z {msg}\n",

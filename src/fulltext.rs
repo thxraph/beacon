@@ -18,7 +18,7 @@ type Key = (Reverse<usize>, Reverse<usize>, usize, i64);
 
 /// Up to `keep` blobs of `files` (indexed by `by_blob`) that hold every one of `terms` (lower
 /// case, at least 3 characters each), best first: most lines holding every term, then most lines
-/// holding some term, then fewest lines, then blob id.
+/// holding some term, then fewest lines, then blob id. Each with the text read from it.
 pub fn best(
     store: &Store,
     checkout: &Checkout,
@@ -26,20 +26,22 @@ pub fn best(
     by_blob: &HashMap<i64, Vec<usize>>,
     terms: &[String],
     keep: usize,
-) -> Result<Vec<i64>> {
+) -> Result<Vec<(i64, String)>> {
     let mut cands: Vec<i64> = store::blobs_containing(store, terms)?
         .into_iter()
         .filter(|b| by_blob.contains_key(b))
         .collect();
+    crate::trace::add("fts_rows", cands.len());
     if cands.is_empty() {
-        return Ok(cands);
+        return Ok(Vec::new());
     }
     if cands.len() > READ_MAX {
         cands.sort_by_key(|b| (files[by_blob[b][0]].lines, *b));
         cands.truncate(READ_MAX);
     }
+    crate::trace::add("fulltext_read", cands.len());
     let shared = SharedReader::open(checkout)?;
-    let found: Vec<Option<Key>> = cands
+    let found: Vec<Option<(Key, String)>> = cands
         .par_iter()
         .map_init(
             || shared.reader(),
@@ -58,11 +60,15 @@ pub fn best(
                     every += usize::from(n == terms.len());
                     some += usize::from(n > 0);
                 }
-                Ok(Some((Reverse(every), Reverse(some), f.lines, blob)))
+                Ok(Some(((Reverse(every), Reverse(some), f.lines, blob), text)))
             },
         )
         .collect::<Result<_>>()?;
     let mut found: Vec<_> = found.into_iter().flatten().collect();
-    found.sort();
-    Ok(found.into_iter().take(keep).map(|k| k.3).collect())
+    found.sort_by_key(|f| f.0);
+    Ok(found
+        .into_iter()
+        .take(keep)
+        .map(|(k, text)| (k.3, text))
+        .collect())
 }

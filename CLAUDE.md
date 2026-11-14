@@ -92,7 +92,7 @@ Read the doc that matches the task before changing code:
 | [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0025 index size |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size |
 
 ## Session handoff
 
@@ -124,6 +124,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/ipc.rs`: the daemon's local socket name per Beacon home, and listen and connect through `interprocess`.
 - `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
 - `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process.
+- `src/trace.rs`: the daemon's per-request timing lines (`BEACON_TRACE=1`).
 - `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first.
 - `examples/daemon_client.rs`: a short-lived client that `tests/daemon.rs` runs.
 - `tests/daemon.rs`: daemon lifecycle, protocol and client tests.
@@ -176,6 +177,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.
 - `tests/store.rs`: sync tests against throwaway git repos.
+- `tests/speed.rs`: ignored timing tests that print the daemon's trace on two generated repos.
 - `tests/prune.rs`: prune tests against throwaway git repos.
 - `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, the parsed tables kept in memory per worktree and blob, and the three kinds of answer.
 - `tests/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).
