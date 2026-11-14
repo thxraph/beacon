@@ -34,7 +34,15 @@ fn main() {
         }
         Command::Schema { .. } => "schema",
         Command::Impact { .. } => "impact",
-        Command::Run { .. } => "run",
+        Command::Run { budget, command } => {
+            match beacon::home::dir().and_then(|home| beacon::run::run(&home, &command, budget)) {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
+                    eprintln!("beacon run: {e:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Command::Note { .. } => "note",
         Command::Ledger => "ledger",
         Command::Bench {

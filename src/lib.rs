@@ -14,5 +14,6 @@ pub mod ops;
 pub mod pointer;
 pub mod read;
 pub mod report;
+pub mod run;
 pub mod store;
 pub mod transcript;
