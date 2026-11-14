@@ -131,14 +131,20 @@ impl Served {
 }
 
 /// Asks the home's daemon, if one is running, to forget `session`, and with `worktree` every
-/// session reading from it; never starts one and ignores every failure.
+/// session reading from it; never starts one and ignores every failure. Gives up after half a
+/// second: a hook runs synchronously and must not wait on a busy or stopping daemon (the
+/// request is left to a thread that ends with the process).
 pub fn forget_in_daemon(home: &Path, session: &str, worktree: Option<&str>) {
-    if let Ok(Some(mut c)) = Client::connect_existing(home) {
-        let _ = c.call(
-            "forget",
-            json!({ "session": session, "worktree": worktree }),
-        );
-    }
+    let home = home.to_path_buf();
+    let params = json!({ "session": session, "worktree": worktree });
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok(Some(mut c)) = Client::connect_existing(&home) {
+            let _ = c.call("forget", params);
+        }
+        let _ = done.send(());
+    });
+    let _ = wait.recv_timeout(Duration::from_millis(500));
 }
 
 #[cfg(test)]

@@ -263,8 +263,15 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
     let home = beacon::home::dir()?;
     if !stop {
         let ops = std::sync::Arc::new(beacon::ops::Ops::open(&home)?);
+        // For tests only: with BEACON_TEST_SLEEP set, `test.sleep` holds a request `ms` long.
+        let sleep = std::env::var_os("BEACON_TEST_SLEEP").is_some();
         return beacon::daemon::run(&home, move |method, params| match method {
             "ui" => beacon::ui::start(&ops).map(|url| json!({ "url": url })),
+            "test.sleep" if sleep => {
+                let ms = params["ms"].as_u64().unwrap_or_default();
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(json!(null))
+            }
             _ => ops.handle(method, params),
         });
     }

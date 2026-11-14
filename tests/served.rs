@@ -457,3 +457,65 @@ fn a_repeated_read_through_the_mcp_process() {
     assert_eq!(child.wait().unwrap().code(), Some(0));
     assert!(beacon::mcp::overhead_tokens() <= 700);
 }
+
+/// B1: `beacon hook session-start` with `source` `clear` returns within about a second while
+/// a stopping daemon finishes a long request, and while a running daemon sits on `forget`.
+#[test]
+fn the_session_start_hook_never_waits_on_the_daemon() {
+    let (repo, home) = setup("hook-busy");
+    std::fs::create_dir_all(&home).unwrap();
+    let _guard = Guard(home.clone());
+    let timed = |label: &str| {
+        let start = Instant::now();
+        session_start(&repo, &home, "clear");
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(1500), "{label}: the hook took {took:?}");
+    };
+
+    // A stopping daemon finishing a request.
+    let mut daemon = Command::new(exe())
+        .arg("daemon")
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TEST_SLEEP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect_existing(&home).unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut held = BufReader::new(beacon::ipc::connect(&home).unwrap());
+    let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": 6000}});
+    writeln!(held.get_mut(), "{line}").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    c.call("shutdown", Value::Null).unwrap();
+    timed("stopping daemon");
+    let mut rest = String::new();
+    let _ = held.read_line(&mut rest);
+    daemon.wait().unwrap();
+
+    // A daemon that does not answer `forget`.
+    let h = home.clone();
+    let thread = std::thread::spawn(move || {
+        beacon::daemon::run(&h, |method, _| {
+            if method == "forget" {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Ok(Value::Null)
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect_existing(&home).unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    timed("silent forget");
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    c.call("shutdown", Value::Null).unwrap();
+    thread.join().unwrap().unwrap();
+}

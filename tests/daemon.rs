@@ -349,3 +349,52 @@ fn a_daemon_started_by_a_short_lived_client_is_detached() {
         pid
     );
 }
+
+/// Starts `beacon daemon` for `home` as a child of the test, with `test.sleep` enabled, and
+/// waits until it listens.
+fn sleepy_daemon(home: &Path) -> std::process::Child {
+    let child = Command::new(exe())
+        .arg("daemon")
+        .current_dir(home)
+        .env("BEACON_HOME", home)
+        .env("BEACON_TEST_SLEEP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(|| Client::connect_existing(home).unwrap().is_some()));
+    child
+}
+
+/// Sends `test.sleep` for `ms` on a connection of its own and returns once the daemon is
+/// holding it; the thread ends when the answer (or the end of the connection) arrives.
+fn hold(home: &Path, ms: u64) -> std::thread::JoinHandle<()> {
+    let mut conn = BufReader::new(beacon::ipc::connect(home).unwrap());
+    let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": ms}}).to_string();
+    conn.get_mut().write_all(format!("{line}\n").as_bytes()).unwrap();
+    let thread = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = conn.read_line(&mut out);
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    thread
+}
+
+/// B1: while a stopping daemon finishes a request, a new connection gives up within the
+/// client's own limit instead of waiting for the request to end.
+#[test]
+fn a_connect_to_a_stopping_daemon_gives_up_within_its_limit() {
+    let home = fresh_home("stopping");
+    let _guard = Guard(home.clone());
+    let mut daemon = sleepy_daemon(&home);
+    let held = hold(&home, 12_000);
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    c.call("shutdown", Value::Null).unwrap();
+    let start = Instant::now();
+    let _ = Client::connect_existing(&home);
+    let took = start.elapsed();
+    held.join().unwrap();
+    daemon.wait().unwrap();
+    assert!(took < Duration::from_secs(7), "connect took {took:?}");
+}

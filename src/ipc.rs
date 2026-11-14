@@ -7,7 +7,7 @@ use interprocess::local_socket::{
 };
 use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `beacon-<16 hex>`, from a stable hash (FNV-1a) of the home folder's identity string, so
 /// different homes never share a daemon and every build of Beacon computes the same name.
@@ -42,11 +42,25 @@ pub fn listen(home: &Path) -> io::Result<Listener> {
         })
 }
 
-/// Connects to the home's daemon. Fails at once when nothing is listening; waits up to five
-/// seconds while the daemon is busy accepting other connections.
+/// Connects to the home's daemon. Fails at once when nothing is listening; retries for up to
+/// five seconds while the name exists but no instance is free (the daemon is busy accepting,
+/// or is stopping and finishing a request). Each try waits for nothing: the system's own wait
+/// for a busy pipe can outlast its timeout until the stopping daemon exits.
 pub fn connect(home: &Path) -> io::Result<Stream> {
-    ConnectOptions::new()
-        .name(name(home)?)
-        .wait_mode(ConnectWaitMode::Timeout(Duration::from_secs(5)))
-        .connect_sync()
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let result = ConnectOptions::new()
+            .name(name(home)?)
+            .wait_mode(ConnectWaitMode::Timeout(Duration::ZERO))
+            .connect_sync();
+        match result {
+            Err(e)
+                if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
 }
