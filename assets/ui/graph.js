@@ -793,7 +793,9 @@ window.beaconGraph = function (h) {
       }
     });
     c.layer.prepend(sv('g', {}, boxes));
-    c.setBounds(0, 0, W, H);
+    // A group too large for the canvas is pushed apart past its top or bottom: the opening
+    // view then zooms out far enough to take it in.
+    c.setBounds(0, Math.min(0, ...pos.map((p, i) => p.y - radius[i] - M)), W, Math.max(H, ...pos.map((p, i) => p.y + radius[i] + M)));
     c.fit(false, 1);
     });
   }
