@@ -74,6 +74,8 @@ Everything derived from file content is stored once per git blob hash, so identi
 
 `store::sync` brings one worktree up to date in a single transaction: it re-reads the git index only if that file changed, replaces the overlay from a fresh status, and adds unseen hashes to `blob`. `store::effective` returns the view with the overlay applied.
 
+**Cleanup.** `store::prune` removes, in one transaction, the worktrees whose root folder no longer exists (their view rows, then repos left with no worktree) and every blob that no view row references, index or overlay, with its symbols, import edges, doc sections and full-text row. `beacon index` prunes after indexing and prints `pruned <N> worktrees, <M> blobs`; the automatic refresh before `locate` and `read` prunes on the daemon's first refresh and then at most once an hour. There is no grace period and no `VACUUM`: freed pages are reused by later indexing, and `beacon status` shows the size of `index.db`. See [decision 0014](decisions/0014-index-cleanup.md).
+
 ## The daemon
 
 There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; normally a client starts it on demand as a detached process, and `beacon daemon --stop` stops it. `beacon status` ends with a line saying whether it is running. The design is in [decision 0006](decisions/0006-daemon-transport.md).

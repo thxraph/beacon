@@ -1,8 +1,10 @@
 //! The index database: repositories, worktrees, one row per distinct blob, and each worktree's
 //! view from path to blob hash.
 
+mod prune;
 mod sync;
 
+pub use prune::{PruneStats, prune};
 pub use sync::{SyncStats, sync};
 
 use crate::git::Hash;
