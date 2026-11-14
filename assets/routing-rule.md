@@ -3,3 +3,4 @@ Beacon indexes this repository. Use its tools to find and open code:
 - Open code with `read` and a pointer from `locate` instead of `cat`, `sed -n` or reading a whole file, unless you will change most of the file.
 - To find an exact identifier you already know, grep for it directly.
 - A pointer's line numbers are for the worktree you called from.
+- Record a decision or a dead end with `note` when one is reached. Before ending a long session, save a `handoff` note: goal, what is done, next steps, open questions, with pointers.

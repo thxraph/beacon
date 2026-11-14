@@ -1,5 +1,5 @@
-//! The daemon's methods: `index`, `status`, `locate` and `read`, each answered as text for the
-//! worktree that holds the caller's `cwd`.
+//! The daemon's methods: `index`, `status`, `locate`, `read` and `note`, each answered as text
+//! for the worktree that holds the caller's `cwd`.
 
 use crate::git::{self, Checkout};
 use crate::state::{Call, State};
@@ -49,7 +49,7 @@ impl Ops {
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
-        if method != "locate" && method != "read" {
+        if !matches!(method, "locate" | "read" | "note") {
             return self.answer(method, params, &mut None);
         }
         let start = Instant::now();
@@ -93,6 +93,21 @@ impl Ops {
         }
     }
 
+    /// Answers a `note` request from `<home>/state.db`, opening it if needed.
+    fn note(&self, checkout: &Checkout, params: Value) -> Result<String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(State::open(&self.home.join("state.db"))?);
+        }
+        let state = guard.as_ref().expect("opened above");
+        crate::note::handle(
+            state,
+            checkout,
+            &serde_json::from_value(params)?,
+            crate::note::now(),
+        )
+    }
+
     /// Answers one request; `checkout` is set once the caller's worktree is found.
     fn answer(
         &self,
@@ -105,6 +120,9 @@ impl Ops {
         };
         let checkout = git::discover(Path::new(cwd))?;
         *checkout_out = Some(checkout.clone());
+        if method == "note" {
+            return Ok(Value::String(self.note(&checkout, params)?));
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(Inner {

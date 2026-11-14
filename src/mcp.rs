@@ -44,6 +44,20 @@ pub fn tools() -> Value {
                 },
                 "required": ["target"]
             }
+        },
+        {
+            "name": "note",
+            "description": "Save a decision, a dead end (kept 14 days) or a handoff for the next session on this branch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"enum": ["decision", "dead-end", "handoff"]},
+                    "text": {"type": "string"},
+                    "pointers": {"type": "array", "items": {"type": "string"}},
+                    "module": {"type": "string"}
+                },
+                "required": ["kind", "text"]
+            }
         }
     ]})
 }
@@ -169,6 +183,12 @@ impl Server {
                 "target": args["target"],
                 "symbol": args["symbol"],
                 "budget": args["budget"],
+            }),
+            "note" => json!({
+                "kind": args["kind"],
+                "text": args["text"],
+                "pointers": args["pointers"],
+                "module": args["module"],
             }),
             _ => return Err(format!("Unknown tool: {name}")),
         };
