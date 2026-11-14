@@ -1089,3 +1089,61 @@ fn the_default_budget_grows_with_the_targets_up_to_four_times() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Removes the loose object of `file`'s committed content.
+fn remove_object(repo: &Path, file: &str) {
+    let h = git(repo, &["hash-object", file]);
+    std::fs::remove_file(repo.join(".git/objects").join(&h[..2]).join(&h[2..])).unwrap();
+}
+
+#[test]
+fn a_blob_missing_from_the_object_database_fails_only_itself() {
+    let (dir, repo) = setup(
+        "missing_blob",
+        &[
+            ("src/a.ts", "export function alphaWidget() {}\n"),
+            ("src/b.ts", "export function betaWidget() {}\n"),
+            ("src/c.ts", "export function gammaWidget() {}\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    // An indexed blob gone: the text stage skips it, other targets still read.
+    remove_object(&repo, "src/b.ts");
+    let out = find(&store, &c, "widget");
+    assert!(out.contains("src/a.ts:1-1"), "{out}");
+    assert!(read_target(&store, &c, "src/a.ts:1-1").is_ok());
+    // A new blob gone before indexing: it stays pending, the rest is indexed.
+    write(&repo, "src/d.ts", "export function deltaWidget() {}\n");
+    write(&repo, "src/e.ts", "export function epsilonWidget() {}\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    remove_object(&repo, "src/d.ts");
+    store::sync(&mut store, &c).unwrap();
+    let stats = beacon::index::index_worktree(&mut store, &c).unwrap();
+    assert_eq!((stats.indexed, stats.left_pending), (1, 1));
+    assert!(find(&store, &c, "epsilonWidget").starts_with("src/e.ts:1-1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An untracked file another process holds open without sharing (Windows only: elsewhere
+/// any file the user can see can be opened by root, which the Linux checks run as).
+#[cfg(windows)]
+#[test]
+fn an_untracked_file_held_open_without_sharing_is_left_out() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (dir, repo) = setup("locked", &[("src/a.ts", "export function alpha() {}\n")]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    write(&repo, "app.log", "alpha\n");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(repo.join("app.log"))
+        .unwrap();
+    let c2 = refresh(&mut store, &repo);
+    assert!(find(&store, &c2, "alpha").starts_with("src/a.ts:1-1"));
+    assert!(read_target(&store, &c, "src/a.ts:1-1").is_ok());
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}

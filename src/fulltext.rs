@@ -47,7 +47,8 @@ pub fn best(
             || shared.reader(),
             |reader, &blob| -> Result<_> {
                 let f = &files[by_blob[&blob][0]];
-                let Some(text) = file_text(reader, f)? else {
+                // A file that cannot be read is left out, not the whole answer.
+                let Ok(Some(text)) = file_text(reader, f) else {
                     return Ok(None);
                 };
                 let lower = text.to_lowercase();

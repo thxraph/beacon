@@ -168,7 +168,7 @@ pub fn index_worktree_except(
                 || (shared.reader(), Extractor::default()),
                 |(reader, extractor), job| process(reader, extractor, job),
             )
-            .collect::<Result<_>>()?;
+            .collect();
         write(store, batch, outcomes, &mut stats)?;
         store.changed(false);
     }
@@ -214,21 +214,26 @@ fn pending_jobs(store: &Store, wt: i64, never: &dyn Fn(&str) -> bool) -> Result<
     Ok(jobs)
 }
 
-fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) -> Result<Outcome> {
+fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) -> Outcome {
     let markdown = job.kind == "docs" && md::is_markdown(&job.path);
     if job.kind != "code" && job.kind != "test" && !markdown {
-        return Ok(Outcome::Skipped);
+        return Outcome::Skipped;
     }
+    // A content that cannot be read now (a locked file, a blob missing from a partial clone)
+    // stays pending.
     let bytes = if job.overlay {
-        match reader.worktree_file(&job.path)? {
-            Some((bytes, hash)) if hash == job.hash => bytes,
-            _ => return Ok(Outcome::Pending),
+        match reader.worktree_file(&job.path) {
+            Ok(Some((bytes, hash))) if hash == job.hash => bytes,
+            _ => return Outcome::Pending,
         }
     } else {
-        reader.blob(&job.hash)?
+        match reader.blob(&job.hash) {
+            Ok(bytes) => bytes,
+            Err(_) => return Outcome::Pending,
+        }
     };
     if bytes.len() > MAX_SIZE || bytes[..bytes.len().min(BINARY_PROBE)].contains(&0) {
-        return Ok(Outcome::Skipped);
+        return Outcome::Skipped;
     }
     let extracted = extractor.extract(&job.path, &bytes);
     let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -237,14 +242,14 @@ fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) ->
     } else {
         Vec::new()
     };
-    Ok(Outcome::Indexed {
+    Outcome::Indexed {
         lang: lang(&job.path),
         lines: count_lines(&bytes),
         size: bytes.len(),
         text,
         extracted,
         sections,
-    })
+    }
 }
 
 fn count_lines(bytes: &[u8]) -> usize {

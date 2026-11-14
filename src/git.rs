@@ -251,7 +251,10 @@ pub fn overlay_with(
                     Some((h, old)) if *old == stat => (Some(*h), Some(stat)),
                     _ => {
                         out.read += 1;
-                        let hash = hash_file(&mut pipeline, &index, root, &path)?;
+                        // A file that cannot be read now gets no row; the next sync tries again.
+                        let Ok(hash) = hash_file(&mut pipeline, &index, root, &path) else {
+                            continue;
+                        };
                         (hash, hash.map(|_| stat))
                     }
                 },
