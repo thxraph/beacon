@@ -76,14 +76,7 @@ impl Client {
     /// exit; false if it still runs. Called once it stopped or is stopping, so a reconnect does
     /// not start a second daemon beside one still finishing its requests.
     pub fn wait_for_exit(self) -> bool {
-        let deadline = Instant::now() + STOP_WAIT;
-        while self.pid.is_some_and(spawn::is_alive) {
-            if Instant::now() > deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        true
+        self.pid.is_none_or(process_exited)
     }
 
     /// Connects only if a daemon is running; never starts one.
@@ -102,7 +95,10 @@ impl Client {
                 Ok(conn) => break Client::new(conn),
                 Err(e) if Instant::now() > deadline => {
                     return Err(e).with_context(|| {
-                        format!("the Beacon daemon for {} did not start", home.display())
+                        format!(
+                            "the Beacon daemon for {} did not start (see daemon.log there)",
+                            home.display()
+                        )
                     });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -150,6 +146,18 @@ impl Client {
         }
         Ok(resp["result"].take())
     }
+}
+
+/// Waits up to 15 seconds for the process `pid` to exit; false if it still runs.
+pub fn process_exited(pid: u32) -> bool {
+    let deadline = Instant::now() + STOP_WAIT;
+    while spawn::is_alive(pid) {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// The running executable's path, read on the first call. A long-lived process (the MCP

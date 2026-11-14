@@ -254,7 +254,7 @@ fn error(state: &State, id: Value, msg: String) -> Value {
 
 /// Appends one timestamped line to the daemon log, first moving a log past `LOG_LIMIT` to
 /// `<log>.1`; logging failures are ignored.
-pub(crate) fn write_log(log: &Path, msg: &str) {
+pub fn write_log(log: &Path, msg: &str) {
     if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_LIMIT) {
         let mut old = log.as_os_str().to_owned();
         old.push(".1");

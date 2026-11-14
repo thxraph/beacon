@@ -514,3 +514,42 @@ fn a_line_not_in_utf8_or_too_long_gets_an_error_and_the_connection_stays_open() 
         json!({"id": 4, "result": 4})
     );
 }
+
+/// B13: a daemon that cannot start because of a bad `BEACON_REFRESH_MS` says so in its log.
+#[test]
+fn a_bad_refresh_setting_is_logged() {
+    let home = fresh_home("bad-refresh");
+    let out = Command::new(exe())
+        .arg("daemon")
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_REFRESH_MS", "soon")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default();
+    assert!(log.contains("BEACON_REFRESH_MS"), "{log}");
+}
+
+/// B13: `beacon daemon --stop` says "stopped" only once the process is gone; it waits for
+/// requests in progress to end.
+#[test]
+fn daemon_stop_returns_once_the_process_is_gone() {
+    let home = fresh_home("stop-wait");
+    let _guard = Guard(home.clone());
+    let mut daemon = sleepy_daemon(&home);
+    let pid = daemon.id();
+    let held = hold(&home, 2000);
+    let out = beacon(&home, &["daemon", "--stop"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("stopped"),
+        "{out:?}"
+    );
+    assert!(
+        !is_alive(pid),
+        "daemon {pid} still runs after --stop said stopped"
+    );
+    held.join().unwrap();
+    daemon.wait().unwrap();
+}
