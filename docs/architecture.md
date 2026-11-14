@@ -534,7 +534,7 @@ The hooks use the exec form (`command` plus `args`) so that a Windows path with 
 - **Edits in place.** The JSON is parsed with key order kept (`serde_json`'s `preserve_order`) and written back with the file's own indentation and final newline, so other servers, hooks and unknown keys keep their place and form. A missing file is created. A file that is not a JSON object, or whose `mcpServers`, `hooks` or event entry has the wrong type, is reported as `PROBLEM` and not touched; the other file is still handled and `init` exits 1.
 - **Backup.** Before the first write to an existing file it is copied to `<file>.beacon-backup` (`std::fs::copy`, which keeps its permissions), unless that backup exists.
 - **Writing.** After the question each file is read again and planned again if its bytes changed. `Doc::save` refuses a file whose bytes are not the ones it loaded, then writes `<file>.beacon-<pid>.tmp` beside the real file (following a symlink) with the file's permissions and renames it over.
-- **Idempotent.** A file already holding exactly Beacon's entries is not written (`already up to date`); when neither changes it prints `nothing to change` and asks nothing. A Beacon entry that differs (another executable, matcher or `async`) is replaced in place and printed as `update ...: <old> -> <new>`.
+- **Idempotent.** A file already holding exactly Beacon's entries is not written (`already up to date`); when neither changes it prints `nothing to change` and asks nothing. A Beacon entry that differs (another executable, matcher or `async`) is replaced in place and printed as `update ...: <old> -> <new>`. An `mcpServers.beacon` that is not a Beacon entry (another server under that name) is left alone and reported as `PROBLEM`, saying Beacon's MCP server was not installed and why; the hooks are still handled and `init` exits 1.
 - **Uninstall.** `--uninstall` removes the `beacon` MCP entry (only when it is a Beacon entry) and every Beacon handler of the two hooks, with the matcher groups that held only those. It removes `mcpServers`, `hooks` or an event list it emptied only when the backup shows it did not exist before; without a backup it leaves them. It asks the same question, and keeps the profile, the index and the notes.
 
 Claude Code itself rewrites `.claude.json` while it runs; install with no session open.
@@ -547,8 +547,8 @@ Prints `ok  <what>` or `PROBLEM  <what>: <how to fix>` per check (plus `note:` l
 - The daemon answers, started if needed (an older build is replaced on connect), and its executable stamp is this build's.
 - The TypeScript, TSX and SQL grammars each find a symbol in a tiny sample, through the indexer's `Extractor`.
 - Inside a git worktree, from the daemon's `status` and `profile::find`: whether it was ever indexed and how many contents are not yet indexed (with a note per untracked folder the last sync left out); the profile that applies (`no profile` is a problem), that it parses, its adapter and module count (zero modules with an adapter is a problem), and that `[schema] source`, when named, is a file of the worktree. Outside one these are skipped with one line.
-- `mcpServers.beacon` exists and its command is an existing file; a note when it is not this executable.
-- A Beacon `SessionStart` handler exists and its matcher does not let `resume` through; a Beacon `PostToolUse` handler exists with `"async": true`.
+- `mcpServers.beacon` exists, is a Beacon entry (runs `beacon` with exactly `serve --mcp`), and its command is an existing file; a note when it is not this executable.
+- A Beacon `SessionStart` handler exists and its matcher does not let `resume` through; a Beacon `PostToolUse` handler exists with `"async": true`; every Beacon handler's executable is an existing file.
 
 ## What comes next (from the spec)
 

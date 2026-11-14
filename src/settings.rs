@@ -196,10 +196,20 @@ fn indent_of(text: &str) -> String {
 /// Whether a hook handler or MCP entry runs a `beacon` executable with exactly `args`, in exec
 /// form (`command` plus `args`) or shell form (one command string).
 pub fn runs_beacon(entry: &Value, args: &[&str]) -> bool {
-    let Some(command) = entry["command"].as_str() else {
+    let Some((exe, words)) = program(entry) else {
         return false;
     };
-    let (exe, words): (String, Vec<String>) = match entry["args"].as_array() {
+    let name = exe.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name = name.to_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    stem == "beacon" && words.iter().map(String::as_str).eq(args.iter().copied())
+}
+
+/// The executable a hook handler or MCP entry runs and its arguments, in exec form (`command`
+/// plus `args`) or shell form (one command string).
+pub fn program(entry: &Value) -> Option<(String, Vec<String>)> {
+    let command = entry["command"].as_str()?;
+    Some(match entry["args"].as_array() {
         Some(a) => (
             command.to_string(),
             a.iter()
@@ -207,11 +217,7 @@ pub fn runs_beacon(entry: &Value, args: &[&str]) -> bool {
                 .collect(),
         ),
         None => split_shell(command),
-    };
-    let name = exe.rsplit(['/', '\\']).next().unwrap_or_default();
-    let name = name.to_lowercase();
-    let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    stem == "beacon" && words.iter().map(String::as_str).eq(args.iter().copied())
+    })
 }
 
 /// The executable a shell-form command runs (quoted or not) and its other words.
@@ -261,7 +267,7 @@ fn object<'a>(map: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut Map<
         .ok_or_else(|| anyhow!("`{key}` is not an object; left alone"))
 }
 
-fn describe(entry: &Value) -> String {
+pub fn describe(entry: &Value) -> String {
     let mut s = entry["command"].as_str().unwrap_or_default().to_string();
     for a in entry["args"].as_array().into_iter().flatten() {
         s.push(' ');
@@ -279,6 +285,10 @@ pub fn install_mcp(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
     let servers = object(&mut doc.value, "mcpServers")?;
     let line = match servers.get("beacon") {
         Some(old) if *old == want => return Ok(Vec::new()),
+        Some(old) if !runs_beacon(old, &MCP_ARGS) => bail!(
+            "`mcpServers.beacon` runs `{}`, not Beacon; left alone, so Beacon's MCP server was not installed. Rename or remove that entry, then run beacon init again",
+            describe(old)
+        ),
         Some(old) => format!(
             "update mcpServers.beacon: {} -> {}",
             describe(old),

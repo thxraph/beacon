@@ -838,17 +838,63 @@ fn a_profile_file_name_stays_inside_the_profiles_folder() {
 }
 
 #[test]
-fn a_temp_file_beside_a_profile_is_not_read_as_one() {
-    let dir = folder("temp-profile");
+fn another_mcp_server_named_beacon_is_left_alone_and_reported() {
+    let dir = folder("foreign-mcp");
     let home = dir.join("home");
-    let a = repo_at(&dir, "a", &[("x.ts", "export const x = 1;\n")]);
-    let c = discover(&a).unwrap();
-    // What `registry::write_atomic` leaves behind if it is killed between write and rename.
-    write(&home, "profiles/repo.toml.4242.tmp", "this is = not toml [");
-    let said = profile_step(&home, &c, "2026-11-14").unwrap();
-    assert!(said.contains("proposed and wrote"), "{said}");
-    let found = profile::find(&home, &c).unwrap().unwrap();
-    assert_eq!(found.file, home.join("profiles/repo.toml"));
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    let foreign = "{\n  \"mcpServers\": {\n    \"beacon\": {\n      \"command\": \"node\",\n      \"args\": [\"lighthouse.js\"]\n    }\n  }\n}\n";
+    write(&claude, ".claude.json", foreign);
+    let out = beacon(&repo, &home, &claude, &["init", "--yes"]);
+    let said = text(&out);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("not Beacon"), "{said}");
+    assert!(said.contains("not installed"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(claude.join(".claude.json")).unwrap(),
+        foreign
+    );
+    // The hooks went in all the same.
+    assert!(read_json(&claude.join("settings.json"))["hooks"]["PostToolUse"].is_array());
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(!passed, "{said}");
+    assert!(said.contains("does not run Beacon"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_checks_the_mcp_arguments_and_the_hook_commands() {
+    let dir = folder("doctor-args");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+
+    let c = dir.join("wrong-args");
+    copy_claude(&claude, &c);
+    edit(&c.join(".claude.json"), |v| {
+        v["mcpServers"]["beacon"]["args"] = json!(["serve"]);
+    });
+    let (passed, said) = doctor(&repo, &home, &c);
+    assert!(!passed, "{said}");
+    assert!(said.contains("does not run Beacon"), "{said}");
+
+    let gone = dir.join("gone").join("beacon");
+    let c = dir.join("gone-hooks");
+    copy_claude(&claude, &c);
+    edit(&c.join("settings.json"), |v| {
+        v["hooks"]["SessionStart"][0]["hooks"][0]["command"] = json!(gone.to_string_lossy());
+        v["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = json!(gone.to_string_lossy());
+    });
+    let (passed, said) = doctor(&repo, &home, &c);
+    assert!(!passed, "{said}");
+    assert!(
+        said.contains("the SessionStart hook runs") && said.contains("which does not exist"),
+        "{said}"
+    );
+    assert!(said.contains("the PostToolUse hook runs"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -915,5 +961,20 @@ fn a_saved_settings_file_keeps_its_mode_its_backup_too_and_a_link_stays_a_link()
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&real), 0o600);
     assert_eq!(mode(&dir.join(".claude.json.beacon-backup")), 0o600);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_temp_file_beside_a_profile_is_not_read_as_one() {
+    let dir = folder("temp-profile");
+    let home = dir.join("home");
+    let a = repo_at(&dir, "a", &[("x.ts", "export const x = 1;\n")]);
+    let c = discover(&a).unwrap();
+    // What `registry::write_atomic` leaves behind if it is killed between write and rename.
+    write(&home, "profiles/repo.toml.4242.tmp", "this is = not toml [");
+    let said = profile_step(&home, &c, "2026-11-14").unwrap();
+    assert!(said.contains("proposed and wrote"), "{said}");
+    let found = profile::find(&home, &c).unwrap().unwrap();
+    assert_eq!(found.file, home.join("profiles/repo.toml"));
     let _ = std::fs::remove_dir_all(&dir);
 }
