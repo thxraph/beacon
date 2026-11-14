@@ -174,7 +174,7 @@ pub fn sync_except(
         let mut put =
             tx.prepare("INSERT OR IGNORE INTO blob(hash, kind, state) VALUES (?1, ?2, 0)")?;
         for (path, hash) in &unknown {
-            let kind = format!("{:?}", crate::filekind::classify(path)).to_lowercase();
+            let kind = super::kind_name(path);
             new_blobs += put.execute(params![hash, kind])?;
         }
     }

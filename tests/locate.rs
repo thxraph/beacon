@@ -1284,3 +1284,38 @@ fn large_working_files_are_sized_before_they_are_read() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_file_has_the_kind_of_its_path_in_the_view() {
+    let (dir, repo) = setup(
+        "kind_by_path",
+        &[
+            ("dist/gen.ts", "export function genThing() {}\n"),
+            ("tests/helper.ts", "export function helperThing() {}\n"),
+            ("tests/twin.ts", "export function twinThing() {}\n"),
+            ("src/a.ts", "export const a = 1;\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    refresh(&mut store, &repo);
+    git(&repo, &["mv", "dist/gen.ts", "src/gen.ts"]);
+    git(&repo, &["mv", "tests/helper.ts", "src/helper.ts"]);
+    // The same content at a test path and a code path.
+    write(&repo, "src/twin.ts", "export function twinThing() {}\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "moved"]);
+    let c = refresh(&mut store, &repo);
+    assert!(find(&store, &c, "genThing").starts_with("src/gen.ts:1-1"));
+    assert!(find(&store, &c, "helperThing").starts_with("src/helper.ts:1-1"));
+    let code = find(&store, &c, "twinThing");
+    assert!(
+        code.starts_with("src/twin.ts:1-1") && !code.contains("tests/"),
+        "{code}"
+    );
+    let tests = find_kind(&store, &c, "twinThing", Kind::Tests);
+    assert!(
+        tests.starts_with("tests/twin.ts:1-1") && !tests.contains("src/"),
+        "{tests}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

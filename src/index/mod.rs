@@ -6,11 +6,10 @@ mod sql;
 mod ts;
 
 use crate::git::{Checkout, Hash, SharedReader};
-use crate::store::{INDEXED, NOT_INDEXED, SKIPPED, Store};
+use crate::store::{EXCLUDED, INDEXED, NOT_INDEXED, SKIPPED, Store, kind_name};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 use rusqlite::params;
-use std::collections::HashSet;
 
 /// Files larger than this are skipped.
 const MAX_SIZE: usize = 1024 * 1024;
@@ -147,8 +146,9 @@ pub fn index_worktree(store: &mut Store, checkout: &Checkout) -> Result<IndexSta
     index_worktree_except(store, checkout, &|_| false)
 }
 
-/// Indexes the worktree, never reading a file whose path `never` accepts; its blob is left
-/// not indexed unless another path in the view holds the same content.
+/// Indexes the worktree, never reading a file whose path `never` accepts. A content whose
+/// every path in the view `never` accepts gets no rows: it is marked excluded, and one indexed
+/// before loses its rows unless another view holds it at a path that may be indexed.
 pub fn index_worktree_except(
     store: &mut Store,
     checkout: &Checkout,
@@ -158,7 +158,8 @@ pub fn index_worktree_except(
     let wt = store
         .worktree_id(&checkout.root)?
         .ok_or_else(|| anyhow!("{} was never synced", checkout.root))?;
-    let jobs = pending_jobs(store, wt, never)?;
+    let (jobs, excluded) = pending_jobs(store, wt, never)?;
+    exclude(store, wt, never, &excluded)?;
     let shared = SharedReader::open(checkout)?;
     let mut stats = IndexStats::default();
     for batch in jobs.chunks(BATCH) {
@@ -176,42 +177,157 @@ pub fn index_worktree_except(
     Ok(stats)
 }
 
-/// Each not-yet-indexed blob of the worktree's effective view once, read through its first
-/// index-sourced path if it has one, so the object database is preferred to the working tree.
-fn pending_jobs(store: &Store, wt: i64, never: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
+/// Whether a content at `path`, of `kind`, gets symbols and rows.
+fn indexable(kind: &str, path: &str) -> bool {
+    kind == "code" || kind == "test" || (kind == "docs" && md::is_markdown(path))
+}
+
+/// The blobs of the worktree's effective view to look at, each once: those not yet indexed,
+/// and those excluded or skipped for their kind, since a path in the view may now allow them.
+/// A blob is read through its first path that `never` refuses and whose kind is indexed
+/// (index-sourced first, so the object database is preferred to the working tree), else
+/// skipped for the kind of its first path `never` refuses. Also the ids of the blobs not yet
+/// excluded whose every path `never` accepts.
+fn pending_jobs(
+    store: &Store,
+    wt: i64,
+    never: &dyn Fn(&str) -> bool,
+) -> Result<(Vec<Job>, Vec<i64>)> {
     let mut stmt = store.conn.prepare(
-        "SELECT b.id, b.hash, v.path, v.source, b.kind FROM view v JOIN blob b ON b.hash = v.hash
-         WHERE v.worktree_id = ?1 AND b.state = ?2 AND (v.source = 1 OR NOT EXISTS
-             (SELECT 1 FROM view o WHERE o.worktree_id = ?1 AND o.source = 1 AND o.path = v.path))
+        "SELECT b.id, b.hash, v.path, v.source, b.state FROM view v JOIN blob b ON b.hash = v.hash
+         WHERE v.worktree_id = ?1
+             AND (b.state IN (?2, ?3) OR (b.state = ?4 AND b.kind NOT IN ('code', 'test', 'docs')))
+             AND (v.source = 1 OR NOT EXISTS (SELECT 1 FROM view o
+                 WHERE o.worktree_id = ?1 AND o.source = 1 AND o.path = v.path))
          ORDER BY b.id, v.source, v.path",
     )?;
-    let rows = stmt.query_map(params![wt, NOT_INDEXED], |r| {
+    let rows = stmt.query_map(params![wt, NOT_INDEXED, EXCLUDED, SKIPPED], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, Vec<u8>>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
+            r.get::<_, i64>(4)?,
         ))
     })?;
-    let mut seen = HashSet::new();
-    let mut jobs = Vec::new();
+    // Per blob, in id order: its id, hash, state and (path, source) rows.
+    type Rows = (i64, Vec<u8>, i64, Vec<(String, i64)>);
+    let mut blobs: Vec<Rows> = Vec::new();
     for row in rows {
-        let (blob_id, hash, path, source, kind) = row?;
-        if !never(&path) && seen.insert(blob_id) {
-            jobs.push(Job {
-                blob_id,
-                hash: hash
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow!("a stored hash is not 20 bytes long"))?,
-                path,
-                overlay: source == 1,
-                kind,
-            });
+        let (blob_id, hash, path, source, state) = row?;
+        match blobs.last_mut() {
+            Some(last) if last.0 == blob_id => last.3.push((path, source)),
+            _ => blobs.push((blob_id, hash, state, vec![(path, source)])),
         }
     }
-    Ok(jobs)
+    let mut jobs = Vec::new();
+    let mut excluded = Vec::new();
+    for (blob_id, hash, state, paths) in blobs {
+        let allowed: Vec<(String, String, i64)> = paths
+            .into_iter()
+            .filter(|(path, _)| !never(path))
+            .map(|(path, source)| (kind_name(&path), path, source))
+            .collect();
+        let Some((kind, path, source)) = allowed
+            .iter()
+            .find(|(kind, path, _)| indexable(kind, path))
+            .or(allowed.first())
+            .cloned()
+        else {
+            if state != EXCLUDED {
+                excluded.push(blob_id);
+            }
+            continue;
+        };
+        if state == SKIPPED && !indexable(&kind, &path) {
+            continue;
+        }
+        jobs.push(Job {
+            blob_id,
+            hash: hash
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("a stored hash is not 20 bytes long"))?,
+            path,
+            overlay: source == 1,
+            kind,
+        });
+    }
+    Ok((jobs, excluded))
+}
+
+/// Marks `blobs` excluded, and so every indexed blob of the worktree's view whose every path
+/// there `never` accepts, unless another worktree holds it at a path that may be indexed: one
+/// of another repo (whose profile this one does not know), or one `never` refuses. The rows
+/// derived from an indexed blob are dropped.
+fn exclude(store: &mut Store, wt: i64, never: &dyn Fn(&str) -> bool, blobs: &[i64]) -> Result<()> {
+    let mut paths: Vec<(i64, Vec<String>)> = Vec::new();
+    {
+        let mut stmt = store.conn.prepare(
+            "SELECT b.id, v.path FROM view v JOIN blob b ON b.hash = v.hash
+             WHERE v.worktree_id = ?1 AND b.state = ?2 AND (v.source = 1 OR NOT EXISTS
+                 (SELECT 1 FROM view o WHERE o.worktree_id = ?1 AND o.source = 1 AND o.path = v.path))
+             ORDER BY b.id",
+        )?;
+        for row in stmt.query_map(params![wt, INDEXED], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (id, path): (i64, String) = row?;
+            match paths.last_mut() {
+                Some(last) if last.0 == id => last.1.push(path),
+                _ => paths.push((id, vec![path])),
+            }
+        }
+    }
+    let candidates: Vec<i64> = paths
+        .into_iter()
+        .filter(|(_, p)| p.iter().all(|p| never(p)))
+        .map(|(id, _)| id)
+        .collect();
+    if blobs.is_empty() && candidates.is_empty() {
+        return Ok(());
+    }
+    let tx = store.conn.transaction()?;
+    let mut dropped = 0;
+    {
+        let mut elsewhere = tx.prepare(
+            "SELECT w.repo_id = (SELECT repo_id FROM worktree WHERE id = ?2), v.path
+             FROM view v JOIN worktree w ON w.id = v.worktree_id JOIN blob b ON b.hash = v.hash
+             WHERE b.id = ?1 AND v.worktree_id != ?2",
+        )?;
+        let mut mark = tx.prepare("UPDATE blob SET state = ?2 WHERE id = ?1")?;
+        for id in blobs {
+            mark.execute(params![id, EXCLUDED])?;
+        }
+        // The full-text rowid is the blob id.
+        let statements = [
+            "DELETE FROM symbol WHERE blob_id = ?1",
+            "DELETE FROM import_edge WHERE blob_id = ?1",
+            "DELETE FROM doc_section WHERE blob_id = ?1",
+            "DELETE FROM text_fts WHERE rowid = ?1",
+        ];
+        let mut derived = statements
+            .iter()
+            .map(|sql| tx.prepare(sql))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in candidates {
+            let held: Vec<(bool, String)> = elsewhere
+                .query_map(params![id, wt], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if held.iter().any(|(same, path)| !same || !never(path)) {
+                continue;
+            }
+            for stmt in &mut derived {
+                stmt.execute([id])?;
+            }
+            mark.execute(params![id, EXCLUDED])?;
+            dropped += 1;
+        }
+    }
+    tx.commit()?;
+    if !blobs.is_empty() || dropped > 0 {
+        // Dropped symbols must leave the in-memory symbols too.
+        store.changed(dropped > 0);
+    }
+    Ok(())
 }
 
 fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) -> Outcome {
@@ -275,7 +391,9 @@ fn write(
 ) -> Result<()> {
     let tx = store.conn.transaction()?;
     {
-        let mut skip = tx.prepare("UPDATE blob SET state = ?2 WHERE id = ?1")?;
+        // The kind of the path it was skipped through tells a content skipped for its kind
+        // (looked at again when another path may allow it) from one skipped for its content.
+        let mut skip = tx.prepare("UPDATE blob SET state = ?2, kind = ?3 WHERE id = ?1")?;
         // A hash the sync reused by size and time may be stale: hash the file next time.
         let mut rehash = tx.prepare(
             "UPDATE view SET size = NULL, mtime = NULL WHERE worktree_id = ?1 AND path = ?2
@@ -303,7 +421,7 @@ fn write(
                     stats.left_pending += 1;
                 }
                 Outcome::Skipped => {
-                    skip.execute(params![job.blob_id, SKIPPED])?;
+                    skip.execute(params![job.blob_id, SKIPPED, job.kind])?;
                     stats.skipped += 1;
                 }
                 Outcome::Indexed {

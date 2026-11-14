@@ -102,6 +102,14 @@ const OVERLAY: i64 = 1;
 pub(crate) const NOT_INDEXED: i64 = 0;
 pub(crate) const INDEXED: i64 = 1;
 pub(crate) const SKIPPED: i64 = 2;
+/// Every path the last indexing of a worktree saw it at is excluded by that worktree's
+/// profile (`never_index`): it has no derived rows.
+pub(crate) const EXCLUDED: i64 = 3;
+
+/// The kind `filekind` gives a path, as `blob.kind` and `File::kind` name it.
+pub(crate) fn kind_name(path: &str) -> String {
+    format!("{:?}", crate::filekind::classify(path)).to_lowercase()
+}
 
 /// A worktree's effective files, shared.
 pub type SharedFiles = Arc<Vec<File>>;
@@ -135,6 +143,8 @@ pub struct WorktreeInfo {
     pub unindexed: usize,
     pub indexed: usize,
     pub skipped: usize,
+    /// Of those, the ones the profile's `never_index` keeps from being indexed.
+    pub excluded: usize,
     /// Symbols of the indexed blobs.
     pub symbols: usize,
     /// Markdown sections of the indexed blobs.
@@ -249,6 +259,7 @@ pub struct File {
     /// Read from the working tree rather than the object database.
     pub overlay: bool,
     pub blob_id: i64,
+    /// The kind of this path (not of the first path the content was seen at).
     pub kind: String,
     pub indexed: bool,
     pub lines: usize,
@@ -277,7 +288,7 @@ pub fn files_shared(store: &Store, worktree_id: i64) -> Result<SharedFiles> {
 
 fn read_files(store: &Store, worktree_id: i64) -> Result<Vec<File>> {
     let mut stmt = store.conn.prepare(
-        "SELECT v.path, v.hash, v.source, b.id, b.kind, b.state, b.lines
+        "SELECT v.path, v.hash, v.source, b.id, b.state, b.lines
          FROM view v JOIN blob b ON b.hash = v.hash
          WHERE v.worktree_id = ?1 AND (v.source = ?2 OR NOT EXISTS
              (SELECT 1 FROM view o WHERE o.worktree_id = ?1 AND o.source = ?2 AND o.path = v.path))
@@ -289,19 +300,18 @@ fn read_files(store: &Store, worktree_id: i64) -> Result<Vec<File>> {
             r.get::<_, Vec<u8>>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<i64>>(5)?,
         ))
     })?;
     rows.map(|row| {
-        let (path, hash, source, blob_id, kind, state, lines) = row?;
+        let (path, hash, source, blob_id, state, lines) = row?;
         Ok(File {
+            kind: kind_name(&path),
             path,
             hash: to_hash(&hash)?,
             overlay: source == OVERLAY,
             blob_id,
-            kind,
             indexed: state == INDEXED,
             lines: lines.unwrap_or(0) as usize,
         })
@@ -558,7 +568,8 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
         .into_iter()
         .map(|(_, h)| h)
         .collect();
-    let (mut unindexed, mut indexed, mut skipped, mut symbols, mut doc_sections) = (0, 0, 0, 0, 0);
+    let (mut unindexed, mut indexed, mut skipped, mut excluded) = (0, 0, 0, 0);
+    let (mut symbols, mut doc_sections) = (0, 0);
     let mut stmt = store.conn.prepare(
         "SELECT state, (SELECT COUNT(*) FROM symbol WHERE blob_id = blob.id),
              (SELECT COUNT(*) FROM doc_section WHERE blob_id = blob.id) FROM blob
@@ -575,6 +586,7 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
                 doc_sections += d as usize;
             }
             Some((SKIPPED, _, _)) => skipped += 1,
+            Some((EXCLUDED, _, _)) => excluded += 1,
             _ => unindexed += 1,
         }
     }
@@ -590,6 +602,7 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
         unindexed,
         indexed,
         skipped,
+        excluded,
         symbols,
         doc_sections,
         left_out,

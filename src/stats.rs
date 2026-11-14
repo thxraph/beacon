@@ -124,7 +124,7 @@ fn overview(ops: &Ops) -> Result<Value> {
         let count = |sql: &str| -> Result<u64> {
             Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
         };
-        let mut states = [0u64; 3];
+        let mut states = [0u64; 4];
         let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM blob GROUP BY state")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
             let (state, c) = row?;
@@ -197,6 +197,8 @@ fn overview(ops: &Ops) -> Result<Value> {
             "indexed": states[store::INDEXED as usize],
             "skipped": states[store::SKIPPED as usize],
             "pending": states[store::NOT_INDEXED as usize],
+            // Kept from indexing by the profile's `never_index`: neither pending nor attention.
+            "excluded": states[store::EXCLUDED as usize],
             "symbols": count("SELECT COUNT(*) FROM symbol")?,
             "doc_sections": count("SELECT COUNT(*) FROM doc_section")?,
         }))
@@ -686,11 +688,12 @@ pub fn render(method: &str, v: &Value) -> String {
                 num(&t["worktrees"])
             ));
             o.push_str(&format!(
-                "files in views: {}; distinct contents: {} ({} indexed, {} skipped, {} to index)\n",
+                "files in views: {}; distinct contents: {} ({} indexed, {} skipped, {} never indexed by the profile, {} to index)\n",
                 num(&t["files"]),
                 num(&t["contents"]),
                 num(&t["indexed"]),
                 num(&t["skipped"]),
+                num(&t["excluded"]),
                 num(&t["pending"])
             ));
             o.push_str(&format!(

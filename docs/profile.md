@@ -72,7 +72,7 @@ task = 1000
 
 **Globs** are matched against repo-relative paths with `/`. `*` and `?` never cross a `/`; `**` does. A pattern is anchored at the repo root, so `.env*` matches `.env.local` but not `app/.env`; write `**/.env*` for every folder.
 
-A tracked file whose content is excluded by `never_index` keeps its index row in the worktree's view (git already lists it), but its blob stays not indexed unless the same content sits at another, allowed path. A modified or untracked file matching `never_index` is not read by the sync at all and gets no overlay row, so the view shows a modified one at its committed hash and does not hold an untracked one. The `[schema] source` file is the exception: the sync reads it whatever `never_index` says.
+A tracked file whose content is excluded by `never_index` keeps its index row in the worktree's view (git already lists it), but its content is never indexed unless the same content sits at another, allowed path: it has no symbols or search rows (rows from before the pattern was added are dropped at the next refresh), and `beacon status` counts it as `never indexed by the profile`, not as not yet indexed. A modified or untracked file matching `never_index` is not read by the sync at all and gets no overlay row, so the view shows a modified one at its committed hash and does not hold an untracked one. The `[schema] source` file is the exception: the sync reads it whatever `never_index` says.
 
 ## Modules
 

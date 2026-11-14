@@ -549,9 +549,14 @@ impl Inner {
         let info = store::worktree_info(&self.store, id)?;
         let refreshes = self.refreshed.get(&checkout.root).map_or(0, |r| r.1);
         let index_bytes = std::fs::metadata(self.store.conn.path().unwrap_or_default())?.len();
+        // Shown only when there are some, so the line reads as before otherwise.
+        let excluded = match info.excluded {
+            0 => String::new(),
+            n => format!("{n} never indexed by the profile, "),
+        };
         out.push_str(&format!(
             "\ntracked files: {}\noverlay entries: {}\n\
-             blobs: {} known, {} indexed, {} skipped, {} not yet indexed\n\
+             blobs: {} known, {} indexed, {} skipped, {excluded}{} not yet indexed\n\
              symbols: {}\ndoc sections: {}\nindex file: {:.1} MB\n\
              refreshes by this daemon: {refreshes}",
             info.tracked,

@@ -876,3 +876,61 @@ fn a_long_doc_comment_is_tidied_and_cut() {
     );
     assert_eq!(found[1].7.as_deref(), Some("a b"));
 }
+
+/// Syncs then indexes the worktree at `root`, never reading a path `never` accepts.
+fn sync_index_except(store: &mut Store, root: &Path, never: &dyn Fn(&str) -> bool) -> IndexStats {
+    let c = git::discover(root).unwrap();
+    store::sync_except(store, &c, never).unwrap();
+    index::index_worktree_except(store, &c, never).unwrap()
+}
+
+#[test]
+fn contents_the_profile_never_indexes_have_no_rows_and_are_counted_apart() {
+    let shared = b"export function sharedThing() {}\n";
+    let (dir, repo) = setup(
+        "never",
+        &[
+            (".env.example", b"SECRET=1\n"),
+            ("src/secret.ts", b"export function secretThing() {}\n"),
+            ("src/shared.ts", shared),
+            ("src/a.ts", b"export const a = 1;\n"),
+        ],
+    );
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    git(&other, &["config", "core.autocrlf", "false"]);
+    git(&other, &["config", "user.name", "t"]);
+    git(&other, &["config", "user.email", "t@example.com"]);
+    write(&other, "lib/shared.ts", shared);
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", "one"]);
+
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let env = |p: &str| p.starts_with(".env");
+    sync_index_except(&mut store, &repo, &env);
+    sync_index_except(&mut store, &other, &|_| false);
+    let c = git::discover(&repo).unwrap();
+    let wt = store.worktree_id(&c.root).unwrap().unwrap();
+    let info = store::worktree_info(&store, wt).unwrap();
+    assert_eq!((info.excluded, info.unindexed), (1, 0));
+
+    // A pattern added later drops what was derived; content indexable in another view stays.
+    let more = |p: &str| env(p) || p == "src/secret.ts" || p == "src/shared.ts";
+    sync_index_except(&mut store, &repo, &more);
+    let info = store::worktree_info(&store, wt).unwrap();
+    assert_eq!((info.excluded, info.unindexed, info.indexed), (2, 0, 2));
+    let db = Connection::open(db_path(&dir)).unwrap();
+    assert_eq!(
+        blob_rows(&db, &hash_object(&repo, "src/secret.ts")),
+        (3, 0, 0, 0)
+    );
+    assert_eq!(blob_rows(&db, &hash_object(&repo, "src/shared.ts")).0, 1);
+
+    // The pattern taken out again: indexed again.
+    sync_index_except(&mut store, &repo, &env);
+    assert_eq!(
+        blob_rows(&db, &hash_object(&repo, "src/secret.ts")),
+        (1, 1, 0, 1)
+    );
+}

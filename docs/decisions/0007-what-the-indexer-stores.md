@@ -15,7 +15,9 @@ Wave 1.2 had to decide which file contents get symbols and search rows, how sear
 - **A signature** is the declaration up to its body, whitespace collapsed, at most 200 characters. The doc line is the first line of a `/** */` block or `//` comment directly above. Methods count as exported when their class is.
   - 2026-11-14 (audit A5): the doc line is tidied like a signature (whitespace collapsed, at most 200 characters); a 5,000-character `//` line had made a 5,059-byte pointer. Blobs indexed before keep their doc until they are indexed again.
 - **Import edges** are the module specifiers exactly as written. Resolving them to files is left to the tool that needs it.
+  - 2026-11-14 (audit M1, C7): contents whose every path in the worktree's view matches the profile's `never_index` get blob state 3 (excluded) and no rows; rows of a content indexed before its pattern applied are dropped at the worktree's next indexing, unless another worktree holds it at a path that may be indexed. They are counted apart from "not yet indexed".
 - **A blob is indexed where it is first seen.** Indexing a worktree handles only the contents in that worktree's view that are not indexed yet; rows of old contents stay, because another worktree may still point at them.
+  - 2026-11-14 (audit A4): whether a content is indexed, and its kind in answers, follow its path in the caller's view, no longer the first path it was seen at. A content skipped for its kind is looked at again when it appears at a path of an indexed kind; `blob.kind` then names the kind of the path it was skipped through, which tells that case from a content skipped for its size or for being binary.
 
 ## Consequences
 

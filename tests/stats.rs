@@ -549,3 +549,33 @@ fn stats_command_prints_text_and_json() {
     assert_eq!(run(&["stats", "bench"]), "no benchmark results yet\n");
     assert!(run(&["stats", "baseline"]).starts_with("no baseline yet"));
 }
+
+#[test]
+fn contents_the_profile_never_indexes_are_counted_apart_and_need_no_attention() {
+    let (dir, home) = folder("never");
+    let shop = repo(&dir, "shop");
+    std::fs::write(shop.join(".env.example"), "SECRET=1\n").unwrap();
+    std::fs::write(shop.join("src/secret.ts"), "export const secret = 1;\n").unwrap();
+    git(&shop, &["add", "."]);
+    git(&shop, &["commit", "-q", "-m", "two"]);
+    let ops = Ops::open(&home).unwrap();
+    let cwd = json!({"cwd": shop.to_string_lossy()});
+    ops.handle("index", cwd.clone()).unwrap();
+    // A pattern added after `src/secret.ts` was indexed.
+    std::fs::write(
+        shop.join(".beacon.toml"),
+        "[exclude]\nnever_index = [\".env*\", \"src/secret.ts\"]\n",
+    )
+    .unwrap();
+    ops.handle("index", cwd.clone()).unwrap();
+    let status = ops.handle("status", cwd).unwrap();
+    let status = status.as_str().unwrap();
+    assert!(
+        status.contains(", 2 never indexed by the profile, 0 not yet indexed"),
+        "{status}"
+    );
+    let v = ops.handle("stats.overview", json!({})).unwrap();
+    assert_eq!(v["totals"]["excluded"], json!(2), "{v}");
+    assert_eq!(v["totals"]["pending"], json!(0));
+    assert_eq!(v["attention"], json!([]));
+}
