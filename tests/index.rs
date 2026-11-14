@@ -844,3 +844,20 @@ fn results_do_not_depend_on_thread_count() {
     assert_eq!(one.len(), 120);
     assert_eq!(one, dump(4));
 }
+
+#[test]
+fn an_unclosed_string_with_a_wide_character_does_not_fail_the_run() {
+    let src = "const a = require(\"\u{e9}\n);\nexport function after() {}\n";
+    let extracted = Extractor::default().extract("src/a.ts", src.as_bytes());
+    assert!(extracted.symbols.iter().any(|s| s.name == "after"));
+    let (dir, repo) = setup(
+        "unclosed",
+        &[
+            ("src/a.ts", src.as_bytes()),
+            ("src/b.ts", b"export const b = 1;\n"),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let stats = sync_index(&mut store, &repo);
+    assert_eq!((stats.indexed, stats.left_pending), (2, 0));
+}

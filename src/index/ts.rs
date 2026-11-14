@@ -277,7 +277,11 @@ fn push_string(node: Node, src: &[u8], out: &mut Vec<String>) {
         return;
     }
     let text = node_text(src, node);
-    if text.len() >= 2 {
-        out.push(text[1..text.len() - 1].to_string());
+    // By character: a string with no closing quote ends in whatever was typed.
+    let mut chars = text.chars();
+    if let (Some(open), Some(close)) = (chars.next(), chars.next_back())
+        && close == open
+    {
+        out.push(chars.as_str().to_string());
     }
 }
