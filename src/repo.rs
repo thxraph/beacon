@@ -134,17 +134,6 @@ fn str_param<'v>(params: &'v Value, key: &str) -> Result<&'v str> {
         .with_context(|| format!("the request has no {key}"))
 }
 
-fn strings(params: &Value, key: &str) -> Vec<String> {
-    params[key]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 impl Cx<'_> {
     /// A path argument, relative to the caller's folder when it has one.
     fn path(&self, arg: &str) -> PathBuf {
@@ -311,7 +300,6 @@ impl Cx<'_> {
                 "name": name(self.home, &checkout),
                 "repo": dir,
                 "state": list.state(&dir).name(),
-                "served": list.serves(&dir),
                 "exists": Path::new(&dir).is_dir(),
                 "profile": profile,
                 "profile_error": profile_error,
@@ -505,9 +493,9 @@ impl Cx<'_> {
         let dir = self.resolve(str_param(params, "repo")?)?;
         let checkout = self.checkout_of(&dir)?;
         let (search, never, remove) = (
-            strings(params, "search"),
-            strings(params, "never"),
-            strings(params, "remove"),
+            lines(&params["search"]),
+            lines(&params["never"]),
+            lines(&params["remove"]),
         );
         let mut note = None;
         if !(search.is_empty() && never.is_empty() && remove.is_empty()) {
@@ -776,6 +764,7 @@ fn when(v: &Value) -> String {
     )
 }
 
+/// The strings of a JSON array; nothing for anything else.
 fn lines(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
