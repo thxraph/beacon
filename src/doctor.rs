@@ -250,6 +250,17 @@ fn check_mcp(r: &mut Report, file: &Path) {
         );
         return;
     };
+    if !settings::runs_beacon(entry, &settings::MCP_ARGS) {
+        r.problem(
+            format!(
+                "the MCP server `beacon` in {} runs `{}`, which does not run Beacon",
+                file.display(),
+                settings::describe(entry)
+            ),
+            "rename or remove that entry, then run beacon init",
+        );
+        return;
+    }
     let command = entry["command"].as_str().unwrap_or_default();
     if !Path::new(command).is_file() {
         r.problem(
@@ -287,6 +298,17 @@ fn check_hooks(r: &mut Report, file: &Path) {
             "run beacon init to mark it async",
         ),
         Some(_) => r.ok("PostToolUse hook (in the background)"),
+    }
+    for (event, args) in [("SessionStart", SESSION_ARGS), ("PostToolUse", POST_ARGS)] {
+        for (_, h) in settings::beacon_hooks(&doc, event, &args) {
+            let exe = settings::program(h).map(|(exe, _)| exe).unwrap_or_default();
+            if !Path::new(&exe).is_file() {
+                r.problem(
+                    format!("the {event} hook runs {exe:?}, which does not exist"),
+                    "run beacon init from the Beacon you want to use",
+                );
+            }
+        }
     }
 }
 

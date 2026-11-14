@@ -1,47 +1,21 @@
 //! `store::prune` against throwaway git repos.
 
+mod common;
+
 use beacon::git::{self, Checkout};
 use beacon::store::{self, PruneStats, Store};
+use common::{git, open_store, write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
-}
 
 /// A fresh folder holding `repo/` with `files` committed.
 fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-prune-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    let (dir, repo) = common::repo("prune", name);
     for (path, content) in files {
         write(&repo, path, content);
     }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     (dir, repo)
-}
-
-fn open_store(dir: &Path) -> Store {
-    Store::open(&dir.join("home/index.db")).unwrap()
 }
 
 fn refresh(store: &mut Store, c: &Checkout) {

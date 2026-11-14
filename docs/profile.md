@@ -15,7 +15,7 @@ For a checkout, the first match wins:
 
 The daemon keeps each worktree's profile in memory and checks the size and modification time of `<home>/profiles/*.toml` and `.beacon.toml` on every request, so an added, changed or removed profile is picked up on the next call. A profile that fails to parse makes `index`, `status`, `locate`, `read`, `schema` and `beacon pack` fail with the parse error; Beacon never falls back to no profile.
 
-**Edited by Beacon.** `beacon repo exclude` and the page's folder and pattern buttons ([ui.md](ui.md)) change `[exclude]` in the home profile, keeping its comments. When only an in-repo `.beacon.toml` applies, they copy it to `<home>/profiles/<name>.toml` with `[repo] path` set and edit the copy, which wins from then on; the in-repo file is never written. An edit whose result does not parse is not written.
+**Edited by Beacon.** `beacon repo exclude` and the page's folder and pattern buttons ([ui.md](ui.md)) change `[exclude]` in the home profile, keeping its comments. When only an in-repo `.beacon.toml` applies, they copy it to `<home>/profiles/<name>.toml` with `[repo] path` set and edit the copy, which wins from then on; the in-repo file is never written. An edit whose result does not parse is not written; one that does replaces the file atomically. A file name made from a repo name keeps only letters, digits, `-`, `_` and `.` ([architecture.md](architecture.md#init-and-doctor)), so a profile is always written directly in `<home>/profiles/`.
 
 ## Keys
 

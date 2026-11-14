@@ -1,44 +1,18 @@
 //! `index`, `status`, `locate` and `read` served by the daemon and called through the CLI.
 //! Each test uses its own Beacon home and stops its daemon in a guard.
 
+mod common;
+
 use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
-use serde_json::{Value, json};
+use common::{Guard, exe, git, stdout, stop, write};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
-
-fn exe() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_beacon"))
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
-}
+use std::time::Instant;
 
 /// A fresh folder holding `repo/` with `files` committed, and the path of its Beacon home.
 fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-ops-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    let (dir, repo) = common::repo("ops", name);
     for (path, content) in files {
         write(&repo, path, content);
     }
@@ -46,31 +20,6 @@ fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
     git(&repo, &["commit", "-q", "-m", "one"]);
     let home = dir.join("home");
     (dir, repo, home)
-}
-
-/// Stops the home's daemon when dropped and waits for its process to exit.
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        stop(&self.0);
-    }
-}
-
-fn stop(home: &Path) {
-    let Ok(Some(mut c)) = Client::connect_existing(home) else {
-        return;
-    };
-    let Ok(ping) = c.call("ping", Value::Null) else {
-        return;
-    };
-    let _ = c.call("shutdown", Value::Null);
-    let pid = ping["pid"].as_u64().unwrap() as u32;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while is_alive(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(!is_alive(pid), "daemon {pid} did not exit");
 }
 
 fn command(dir: &Path, home: &Path, refresh_ms: &str, args: &[&str]) -> Command {
@@ -86,11 +35,6 @@ fn command(dir: &Path, home: &Path, refresh_ms: &str, args: &[&str]) -> Command 
 
 fn beacon(dir: &Path, home: &Path, refresh_ms: &str, args: &[&str]) -> Output {
     command(dir, home, refresh_ms, args).output().unwrap()
-}
-
-fn stdout(out: &Output) -> String {
-    assert!(out.status.success(), "{out:?}");
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[test]

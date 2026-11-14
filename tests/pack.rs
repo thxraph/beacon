@@ -2,37 +2,22 @@
 //! git repos with synthetic files and a profile in a temp Beacon home; then through the daemon,
 //! the CLI and the MCP process.
 
+mod common;
+
 use beacon::budget::tokens;
 use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
 use beacon::git::{self, Checkout};
 use beacon::note::{self, Kind};
 use beacon::pack::{self, Request};
 use beacon::profile::Repo;
 use beacon::state::State;
 use beacon::store::{self, Store};
+use common::{Guard, git, write};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
-}
+use std::time::Instant;
 
 const PROFILE: &str = r#"[modules]
 adapter = "manifest"
@@ -122,14 +107,7 @@ struct Fx {
 /// A fresh repo with `files` committed and `profile` as `<home>/profiles/repo.toml` (none if
 /// empty), synced, indexed and loaded.
 fn fixture(name: &str, files: &[(String, String)], profile: &str) -> Fx {
-    let dir = std::env::temp_dir().join(format!("beacon-pack-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let root = dir.join("repo");
-    std::fs::create_dir_all(&root).unwrap();
-    git(&root, &["init", "-q"]);
-    git(&root, &["config", "core.autocrlf", "false"]);
-    git(&root, &["config", "user.name", "t"]);
-    git(&root, &["config", "user.email", "t@example.com"]);
+    let (dir, root) = common::repo("pack", name);
     for (path, content) in files {
         write(&root, path, content);
     }
@@ -1347,26 +1325,6 @@ fn proposals_are_ordered_and_deterministic() {
 }
 
 // --- Through the daemon, the CLI and MCP ---
-
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!is_alive(pid), "daemon {pid} did not exit");
-    }
-}
 
 fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_beacon"))

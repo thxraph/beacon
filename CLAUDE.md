@@ -59,7 +59,7 @@ Beacon is a local context server that tells a coding agent where to look in a la
 
 - Build: `cargo build`
 - All tests: `cargo test`
-- One test: `cargo test <test name>` (for example `cargo test status_is_a_stub`); one test file: `cargo test --test cli`
+- One test: `cargo test <test name>` (for example `cargo test help_lists_every_command`); one test file: `cargo test --test cli`
 - Format check: `cargo fmt --check`
 - Lint: `cargo clippy --all-targets -- -D warnings`
 
@@ -162,17 +162,17 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines.
 - `src/read.rs`: the source lines for one or several pointers or symbols, following stale pointers to the moved symbol.
 - `src/served.rs`: session dedup: the line ranges `read` sent each session, in the daemon's memory, and `forget`.
-- `src/ops.rs`: the daemon's handler: `index`, `status`, `locate`, `read`, `modules`, with the refresh window and each worktree's profile and modules kept in memory.
+- `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, each worktree's profile and modules kept in memory, and the ledger row per call.
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters.
 - `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), and the importers and tests of a file or symbol.
 - `tests/impact.rs`: specifier resolution, impact for files and symbols, the budget cut, and the CLI.
 - `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
-- `tests/ops.rs`: the four methods through the daemon and the CLI, and the 3,000-file timing (ignored).
-- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards `locate` and `read` to the daemon.
+- `tests/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
+- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon.
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
-- `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger and notes; `beacon ledger`'s report.
+- `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger, notes, the hooks' touch log and task packs; `beacon ledger`'s report.
 - `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
 - `tests/served.rs`: session dedup through the daemon, the session-start hook and the MCP process.
 - `src/note.rs`: notes (decisions, dead ends, handoffs) in `state.db` per repo and branch; the resume block.
@@ -185,7 +185,11 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs.
 - `tests/run.rs`: `beacon run` tests.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
+- `tests/common/mod.rs`: helpers the test files share: `exe`, `git`, `write`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
 - `tests/cli.rs`: tests that run the built binary.
+- `src/lib.rs`: the library crate's module list; `src/main.rs` and the tests use Beacon through it.
+- `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
+- `tests/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
 - `tests/store.rs`: sync tests against throwaway git repos.
 - `tests/speed.rs`: ignored timing tests that print the daemon's trace on two generated repos.
 - `tests/prune.rs`: prune tests against throwaway git repos.
