@@ -476,7 +476,7 @@
           tile('Repos', num(t.repos), num(s.active) + ' active, ' + num(s.paused) + ' paused, ' + num(s.unlisted) + ' unlisted'),
           tile('Worktrees synced', num(t.worktrees)),
           tile('Files in views', num(t.files), 'over all synced worktrees'),
-          tile('Distinct contents', num(t.contents), num(t.indexed) + ' indexed, ' + num(t.skipped) + ' skipped, ' + num(t.pending) + ' to index'),
+          tile('Distinct contents', num(t.contents), num(t.indexed) + ' indexed, ' + num(t.skipped) + ' skipped, ' + (t.excluded ? num(t.excluded) + ' never indexed by the profile, ' : '') + num(t.pending) + ' to index'),
           tile('Symbols', num(t.symbols), num(t.doc_sections) + ' doc sections'),
           tile('Index size', bytes(o.index.bytes), 'tables, indexes and free pages')),
         panel('Index file', el('span', { class: 'path', text: o.index.file }),
