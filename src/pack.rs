@@ -558,13 +558,20 @@ fn slots(ctx: &mut Ctx, m: &Module) -> Result<Vec<String>> {
 /// many symbols were left out. A full pointer line per symbol when they all fit; else the
 /// compact form, one line per defining file (in the order the files first appear) listing its
 /// symbols' names, functions and classes first, then types, then the rest. When even that does
-/// not fit, names are cut from the end and `mark(left out)` (plus its newline) is reserved.
-fn fit(files: &[File], entries: &[Entry], room: usize, mark: &dyn Fn(usize) -> String) -> Surface {
+/// not fit, names are cut from the end and `mark(left out, whole)` (plus its newline) is
+/// reserved, `whole` being the bytes of the whole compact form.
+fn fit(
+    files: &[File],
+    entries: &[Entry],
+    room: usize,
+    mark: &dyn Fn(usize, usize) -> String,
+) -> Surface {
     let total: usize = entries.iter().map(|e| e.line.len() + 1).sum();
     if total <= room {
         return Surface {
             lines: entries.iter().map(|e| e.line.clone()).collect(),
             left: 0,
+            whole: total,
         };
     }
     let mut by_file: Vec<(usize, Vec<&Entry>)> = Vec::new();
@@ -608,24 +615,32 @@ fn fit(files: &[File], entries: &[Entry], room: usize, mark: &dyn Fn(usize) -> S
             }
             lines.push(line);
         }
-        (lines, shown)
+        (lines, shown, used)
     };
-    let (lines, shown) = compact(room);
+    let (lines, shown, whole) = compact(room);
     if shown == entries.len() {
-        return Surface { lines, left: 0 };
+        return Surface {
+            lines,
+            left: 0,
+            whole,
+        };
     }
+    let whole = compact(usize::MAX).2;
     // The mark with the most digits it can have.
-    let (lines, shown) = compact(room.saturating_sub(mark(entries.len()).len() + 1));
+    let (lines, shown, _) = compact(room.saturating_sub(mark(entries.len(), whole).len() + 1));
     Surface {
         lines,
         left: entries.len() - shown,
+        whole,
     }
 }
 
-/// The lines `fit` chose, and how many symbols they leave out.
+/// The lines `fit` chose, how many symbols they leave out, and the bytes of the form they were
+/// taken from, uncut (each line with its newline).
 struct Surface {
     lines: Vec<String>,
     left: usize,
+    whole: usize,
 }
 
 /// The last line of a compact card.
@@ -646,6 +661,8 @@ fn card(ctx: &mut Ctx, m: &Module, budget: usize) -> Result<String> {
     if !slots.is_empty() {
         tail.push(format!("slots: {}", slots.join(", ")));
     }
+    // The tail of a compact card that shows everything.
+    let whole_tail: Vec<String> = tail.iter().cloned().chain([OPEN_ONE.to_string()]).collect();
     let max = budget * 4;
     let len = |tail: &[String]| head.len() + tail.iter().map(|t| t.len() + 1).sum::<usize>();
     if len(&tail) > max {
@@ -660,12 +677,17 @@ fn card(ctx: &mut Ctx, m: &Module, budget: usize) -> Result<String> {
         }
     }
     let room = max.saturating_sub(len(&tail));
-    let mark = |left: usize| format!("… {left} more left out (budget {budget})");
+    // With the budget at which the whole compact card fits, rounded up to the next 50.
+    let around = len(&whole_tail);
+    let mark = |left: usize, whole: usize| {
+        let all = (around + whole).div_ceil(4).div_ceil(50) * 50;
+        format!("… {left} more left out (budget {budget}; all fit in {all})")
+    };
     let surface = fit(&ctx.files, &entries, room, &mark);
     let mut out = vec![head];
     out.extend(surface.lines);
     if surface.left > 0 {
-        out.push(mark(surface.left));
+        out.push(mark(surface.left, surface.whole));
     }
     out.extend(tail);
     Ok(out.join("\n"))
@@ -919,7 +941,7 @@ fn module_pack(ctx: &mut Ctx, m: &Module, decisions: &[Note], budget: usize) -> 
             None => {
                 let entries = entries.as_deref().unwrap_or_default();
                 let room = surface_room.saturating_sub("\n\nsurface:".len());
-                let surface = fit(&ctx.files, entries, room, &more);
+                let surface = fit(&ctx.files, entries, room, &|left, _| more(left));
                 out.push_str("surface:");
                 for l in surface.lines {
                     out.push('\n');

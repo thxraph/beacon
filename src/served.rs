@@ -5,7 +5,7 @@ use crate::client::Client;
 use crate::git::{Checkout, Hash};
 use crate::pointer;
 use crate::profile::Repo;
-use crate::read::{self, Target};
+use crate::read::{self, Request};
 use crate::store::Store;
 use anyhow::Result;
 use serde_json::json;
@@ -96,8 +96,9 @@ impl Served {
         format!("forgot {} sessions of {root}", before - sessions.len())
     }
 
-    /// The daemon's `read`: the source, or one line when `session` was already sent all of it
-    /// from the same blob. `again` and the `cli` session always get the source.
+    /// The daemon's `read`: per target the source, or one line when `session` was already sent
+    /// all of it from the same blob; with the bytes of the whole files the targets resolved to.
+    /// `again` and the `cli` session always get the source.
     pub fn read(
         &self,
         session: &str,
@@ -105,26 +106,27 @@ impl Served {
         store: &Store,
         checkout: &Checkout,
         repo: &Repo,
-        t: &Target,
-    ) -> Result<String> {
-        let r = read::resolve(store, checkout, repo, t)?;
-        let hash = &r.file.hash;
-        if session == CLI {
-            return Ok(r.render().0);
-        }
-        if !again && self.is_repeat(session, hash, r.start, r.end, Instant::now()) {
-            return Ok(format!(
-                "{}  already served to this session, unchanged; pass again=true to get it anyway",
-                pointer::format(&r.file.path, r.start, r.end, "", hash)
-            ));
-        }
-        let (text, last) = r.render();
-        self.record(session, hash, r.start, last, Instant::now());
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = sessions.get_mut(session) {
-            s.root.clone_from(&checkout.root);
-        }
-        Ok(text)
+        req: &Request,
+    ) -> Result<(String, usize)> {
+        read::read_many(store, checkout, repo, req, |r| {
+            let hash = &r.file.hash;
+            if session == CLI {
+                return r.render().0;
+            }
+            if !again && self.is_repeat(session, hash, r.start, r.end, Instant::now()) {
+                return format!(
+                    "{}  already served to this session, unchanged; pass again=true to get it anyway",
+                    pointer::format(&r.file.path, r.start, r.end, "", hash)
+                );
+            }
+            let (text, last) = r.render();
+            self.record(session, hash, r.start, last, Instant::now());
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = sessions.get_mut(session) {
+                s.root.clone_from(&checkout.root);
+            }
+            text
+        })
     }
 }
 

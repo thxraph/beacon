@@ -2,7 +2,7 @@
 //! and task packs). Never dropped:
 //! `PRAGMA user_version` counts the steps applied, and new steps only add.
 
-use crate::report::{n, percentile, table};
+use crate::report::{n, pct, percentile, table};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, params};
 use std::collections::HashMap;
@@ -72,6 +72,9 @@ CREATE TABLE task_pack_item(
     PRIMARY KEY(pack_id, position)
 );
 ",
+    "
+ALTER TABLE ledger ADD COLUMN full_bytes INTEGER;
+",
 ];
 
 pub struct State {
@@ -91,6 +94,8 @@ pub struct Call {
     pub tokens: usize,
     pub millis: u64,
     pub ok: bool,
+    /// For `read`: the bytes of the whole files its targets resolved to, each file once.
+    pub full_bytes: Option<u64>,
 }
 
 impl State {
@@ -143,8 +148,8 @@ impl State {
     pub fn record(&self, c: &Call) -> Result<()> {
         self.conn.execute(
             "INSERT INTO ledger(time, session, repo, worktree, tool, request_bytes, served_bytes,
-                 tokens, millis, ok)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 tokens, millis, ok, full_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 c.time,
                 c.session,
@@ -155,7 +160,8 @@ impl State {
                 c.served_bytes as i64,
                 c.tokens as i64,
                 c.millis as i64,
-                c.ok
+                c.ok,
+                c.full_bytes.map(|b| b as i64)
             ],
         )?;
         Ok(())
@@ -241,6 +247,10 @@ impl State {
             ],
             rows,
         );
+        if let Some(line) = self.read_line(since)? {
+            out.push_str(&line);
+            out.push_str("\n\n");
+        }
 
         let mut stmt = self.conn.prepare(
             "SELECT session, MIN(time), MAX(time), COUNT(*), SUM(tokens) FROM ledger
@@ -267,6 +277,36 @@ impl State {
             n(overhead as u64)
         ));
         Ok(out)
+    }
+
+    /// What `read` served against the whole files its targets named, when some row has the
+    /// figure (state step 5 and later).
+    fn read_line(&self, since: i64) -> Result<Option<String>> {
+        let has_column: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('ledger') WHERE name = 'full_bytes'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_column == 0 {
+            return Ok(None);
+        }
+        let (rows, tokens, full): (i64, Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT COUNT(*), SUM(tokens), SUM(full_bytes) FROM ledger
+             WHERE time >= ?1 AND full_bytes IS NOT NULL",
+            [since],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if rows == 0 {
+            return Ok(None);
+        }
+        let tokens = tokens.unwrap_or(0) as u64;
+        let whole = (full.unwrap_or(0) as u64).div_ceil(4);
+        Ok(Some(format!(
+            "read served {} tokens; reading the same files whole would be {} tokens ({} of that)",
+            n(tokens),
+            n(whole),
+            pct(tokens, whole)
+        )))
     }
 
     /// Whether the table exists (a read-only open cannot create it).
@@ -310,7 +350,32 @@ mod tests {
             tokens: 100,
             millis: 7,
             ok,
+            full_bytes: None,
         }
+    }
+
+    /// Writes a ledger row as a build before step 5 did, without `full_bytes`.
+    fn record_v4(state: &State, c: &Call) {
+        state
+            .conn
+            .execute(
+                "INSERT INTO ledger(time, session, repo, worktree, tool, request_bytes,
+                     served_bytes, tokens, millis, ok)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    c.time,
+                    c.session,
+                    c.repo,
+                    c.worktree,
+                    c.tool,
+                    c.request_bytes as i64,
+                    c.served_bytes as i64,
+                    c.tokens as i64,
+                    c.millis as i64,
+                    c.ok
+                ],
+            )
+            .unwrap();
     }
 
     #[test]
@@ -328,7 +393,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let ids: Vec<i64> = state
             .conn
             .prepare("SELECT id FROM ledger ORDER BY id")
@@ -379,8 +444,8 @@ mod tests {
         let old = State {
             conn: Connection::open(&path).unwrap(),
         };
-        old.record(&call("s1", "locate", true)).unwrap();
-        old.record(&call("s1", "read", true)).unwrap();
+        record_v4(&old, &call("s1", "locate", true));
+        record_v4(&old, &call("s1", "read", true));
         drop(old);
 
         let state = State::open(&path).unwrap();
@@ -388,7 +453,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let rows: i64 = state
             .conn
             .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
@@ -421,12 +486,12 @@ mod tests {
         )
         .unwrap();
         let old = State { conn: v2 };
-        old.record(&call("s1", "locate", true)).unwrap();
+        record_v4(&old, &call("s1", "locate", true));
         drop(old);
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 4);
+        assert_eq!(count("PRAGMA user_version"), 5);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(
             count("SELECT COUNT(*) FROM note WHERE text = 'next: tests'"),
@@ -462,17 +527,64 @@ mod tests {
         )
         .unwrap();
         let old = State { conn: v3 };
-        old.record(&call("s1", "locate", true)).unwrap();
+        record_v4(&old, &call("s1", "locate", true));
         drop(old);
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 4);
+        assert_eq!(count("PRAGMA user_version"), 5);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM note WHERE text = 'keep it'"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM touch WHERE path = 'a.ts'"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM task_pack"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM task_pack_item"), 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_5_adds_full_bytes_and_keeps_the_rows() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-v4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        // A file as a version-4 build left it.
+        let v4 = Connection::open(&path).unwrap();
+        for step in &STEPS[..4] {
+            v4.execute_batch(step).unwrap();
+        }
+        v4.pragma_update(None, "user_version", 4).unwrap();
+        v4.execute(
+            "INSERT INTO task_pack(repo, name, created) VALUES ('/r/.git', 'fix', 1)",
+            [],
+        )
+        .unwrap();
+        let old = State { conn: v4 };
+        record_v4(&old, &call("s1", "read", true));
+        // A step-4 file reports without the read line.
+        assert!(!old.report(0, 14, 500).unwrap().contains("whole"));
+        drop(old);
+
+        let state = State::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("PRAGMA user_version"), 5);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM ledger WHERE full_bytes IS NULL"),
+            1
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM task_pack"), 1);
+        // Old rows have no figure, so there is still no read line.
+        assert!(!state.report(0, 14, 500).unwrap().contains("whole"));
+        let mut read = call("s1", "read", true);
+        read.full_bytes = Some(3999);
+        state.record(&read).unwrap();
+        let report = state.report(0, 14, 500).unwrap();
+        assert!(
+            report.contains(
+                "read served 100 tokens; reading the same files whole would be 1,000 tokens (10.0% of that)\n"
+            ),
+            "{report}"
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

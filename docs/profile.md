@@ -59,7 +59,7 @@ task = 1000
 | `modules.roots` | Globs matched against folders, for `directory` and `manifest`. |
 | `modules.tests` | Globs with `{module}` replaced by each module's name, matched against files; each matching file joins that module. For `directory` and `manifest`. |
 | `modules.manifest` | The manifest file name inside a module folder, for `manifest`. Default `manifest.ts`. |
-| `modules.surface` | File names that, directly inside one of a module's member folders, hold its public surface: what its interface card shows. Default `["index.ts"]`. |
+| `modules.surface` | File names that, directly inside one of a module's member folders, hold its public surface: what its interface card shows. Default `["index.ts"]`. `beacon init` proposes it from the code files most modules hold directly in their folder ([architecture.md](architecture.md#beacon-init)), and writes no line when that is only `index.ts`. |
 | `schema.source` | The repo-relative path of one SQL file, usually a `pg_dump --schema-only` dump, that `beacon schema` and the MCP tool `schema` answer from (see [architecture.md](architecture.md#schema)). Read through the worktree's view, so an uncommitted edit counts; `never_index` does not apply to it. |
 | `tests.command` | The command `impact` puts on its `run:` line, with `{files}` replaced by the tests it chose (at most 20) joined by spaces. A module pack's `run:` line uses it too, with the module's test folders. Without it there is no `run:` line. |
 | `tests.pattern` | Parsed and kept for a later wave. |
