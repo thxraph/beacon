@@ -629,11 +629,16 @@ fn save(out: &Path, o: &Outcome) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs whose figures count towards the medians: the agent ran and left a transcript.
+/// Whether a run's figures count towards the medians: the agent ran and left a transcript.
+pub fn counts_toward_medians(status: &str, no_transcript: bool) -> bool {
+    !no_transcript && matches!(status, "ok" | "agent_error" | "timeout")
+}
+
+/// Runs whose figures count towards the medians.
 fn measured<'a>(runs: &[&'a Outcome]) -> Vec<&'a Outcome> {
     runs.iter()
         .copied()
-        .filter(|o| !o.no_transcript && matches!(o.status, "ok" | "agent_error" | "timeout"))
+        .filter(|o| counts_toward_medians(o.status, o.no_transcript))
         .collect()
 }
 

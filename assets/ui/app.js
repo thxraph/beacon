@@ -386,10 +386,291 @@
     });
   }
 
+  // ---- statistics: shared pieces ----
+  // One colour per tool, the same in every chart and legend; unknown tools are grey.
+  const TOOLS = ['locate', 'read', 'pack', 'impact', 'schema', 'note'];
+  const PALETTE = ['#5b9cf0', '#2fbe8f', '#f0a93a', '#3f78c4', '#1f9572', '#c2862a'];
+  const GREY = '#858e93';
+  const toolColor = (t) => (TOOLS.includes(t) ? PALETTE[TOOLS.indexOf(t)] : GREY);
+  const byToolOrder = (a, b) => {
+    const i = (t) => (TOOLS.includes(t) ? TOOLS.indexOf(t) : TOOLS.length);
+    return i(a) - i(b) || (a < b ? -1 : a > b ? 1 : 0);
+  };
+  const NS = 'http://www.w3.org/2000/svg';
+  function sv(tag, attrs, ...children) {
+    const node = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+    for (const c of children.flat()) {
+      if (c === null || c === undefined) continue;
+      node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return node;
+  }
+  const svTitle = (text) => sv('title', {}, text);
+  const swatch = (color) => sv('svg', { class: 'swatch', viewBox: '0 0 10 10', 'aria-hidden': 'true' },
+    sv('rect', { width: 10, height: 10, fill: color }));
+  function bytes(n) {
+    if (typeof n !== 'number') return '-';
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+  const share = (part, whole) => (whole ? (part * 100 / whole).toFixed(1) + '%' : '-');
+  const cmd = (text) => el('span', { class: 'end cmd', text: '$ ' + text });
+  const sentence = (text) => el('p', { class: 'panel-foot', text: text });
+  function tile(label, value, sub) {
+    return el('div', { class: 'tile' }, el('span', { class: 'label', text: label }),
+      el('span', { class: 'value', text: value }), sub ? el('span', { class: 'sub', text: sub }) : null);
+  }
+  // A table: `head` is [label, numeric?]; `rows` are arrays of cells (strings or nodes).
+  function grid(head, rows) {
+    return el('div', { class: 'scroll' }, el('table', {},
+      el('thead', {}, el('tr', {}, head.map(([h, n]) => el('th', { scope: 'col', class: n ? 'num' : null, text: h })))),
+      el('tbody', {}, rows.map((r) => el('tr', {}, r.map((c, i) => i === 0
+        ? el('th', { scope: 'row' }, c)
+        : el('td', { class: head[i][1] ? 'num' : null }, c)))))));
+  }
+  // One horizontal bar per row inside a table: label, bar, value, share.
+  function barTable(head, items, total) {
+    const max = Math.max(1, ...items.map((i) => i.value));
+    return el('div', { class: 'scroll' }, el('table', {},
+      el('thead', {}, el('tr', {}, head.map(([h, n]) => el('th', { scope: 'col', class: n ? 'num' : null, text: h })))),
+      el('tbody', {}, items.map((it) => el('tr', {},
+        el('th', { scope: 'row' }, it.label),
+        el('td', { class: 'bar' }, sv('svg', { viewBox: '0 0 100 10', preserveAspectRatio: 'none', role: 'img', 'aria-label': it.label + ': ' + it.text },
+          sv('rect', { width: 100, height: 10, fill: '#1f2428' }),
+          sv('rect', { width: Math.max(it.value ? 0.5 : 0, it.value * 100 / max), height: 10, fill: it.color || PALETTE[0] }, svTitle(it.label + ': ' + it.text)))),
+        el('td', { class: 'num', text: it.text }),
+        el('td', { class: 'num', text: share(it.value, total) }))))));
+  }
+
+  // ---- overview ----
+  const PART_COLORS = ['#5b9cf0', '#2fbe8f', '#f0a93a', '#3f78c4', '#6b747a', '#3a4146'];
+  async function viewOverview() {
+    const box = errorBox();
+    app.replaceChildren(box);
+    await attempt(box, async () => {
+      const o = await api('stats.overview');
+      const d = o.daemon, t = o.totals, s = t.repos_by_state;
+      const parts = o.index.parts;
+      const total = parts.reduce((a, p) => a + p.bytes, 0);
+      const bar = sv('svg', { class: 'hbar', viewBox: '0 0 1000 18', preserveAspectRatio: 'none', role: 'img',
+        'aria-label': 'Index file by part; the table below has the numbers' });
+      let x = 0;
+      parts.forEach((p, i) => {
+        if (!p.bytes) return;
+        const w = p.bytes * 1000 / total;
+        bar.append(sv('rect', { x: x, width: Math.max(w, 2), height: 18, fill: PART_COLORS[i],
+          stroke: '#13171a', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' },
+        svTitle(p.name + ': ' + num(p.bytes) + ' bytes (' + share(p.bytes, total) + ')')));
+        x += w;
+      });
+      app.append(
+        panel('Daemon', cmd('beacon stats overview'), el('p', { class: 'panel-foot mono small',
+          text: 'v' + d.version + ' · pid ' + d.pid + ' · up ' + uptime(d.uptime_seconds) + ' · ' + d.home })),
+        el('section', { class: 'tiles', 'aria-label': 'Totals' },
+          tile('Repos', num(t.repos), num(s.active) + ' active, ' + num(s.paused) + ' paused, ' + num(s.unlisted) + ' unlisted'),
+          tile('Worktrees synced', num(t.worktrees)),
+          tile('Files in views', num(t.files), 'over all synced worktrees'),
+          tile('Distinct contents', num(t.contents), num(t.indexed) + ' indexed, ' + num(t.skipped) + ' skipped, ' + num(t.pending) + ' to index'),
+          tile('Symbols', num(t.symbols), num(t.doc_sections) + ' doc sections'),
+          tile('Index size', bytes(o.index.bytes), 'tables, indexes and free pages')),
+        panel('Index file', el('span', { class: 'path', text: o.index.file }),
+          el('div', { class: 'panel-body' }, total ? bar : el('p', { class: 'secondary', text: 'The index file is empty.' })),
+          total ? grid([['Part'], ['Bytes', 1], ['Size', 1], ['Share', 1]],
+            parts.map((p, i) => [[swatch(PART_COLORS[i]), p.name], num(p.bytes), bytes(p.bytes), share(p.bytes, total)])) : null),
+        panel('Needs attention', null, o.attention.length
+          ? el('div', { class: 'panel-body' }, el('ul', { class: 'plain attention' },
+            o.attention.map((a) => el('li', {}, el('strong', { text: a.name }), ' ', el('span', { text: a.text })))))
+          : sentence('Nothing needs attention.')));
+    });
+  }
+
+  // ---- activity ----
+  const act = { days: 7, repo: '', metric: 'calls' };
+  let refocus = null;
+  function niceMax(v) {
+    const p = Math.pow(10, Math.floor(Math.log10(Math.max(v, 1))));
+    for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+    return 10 * p;
+  }
+  function dayChart(perDay, tools, metric) {
+    const W = 1000, H = 260, L = 56, R = 8, T = 10, B = 28;
+    const value = (d, t) => (d.tools[t] ? d.tools[t][metric] : 0);
+    const totals = perDay.map((d) => tools.reduce((a, t) => a + value(d, t), 0));
+    const max = niceMax(Math.max(...totals));
+    const ph = H - T - B, step = (W - L - R) / perDay.length, bw = Math.max(1, step * 0.7);
+    const unit = metric === 'calls' ? 'calls' : 'tokens served';
+    const s = sv('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img',
+      'aria-label': unit + ' per day by tool; the table below has the numbers' });
+    for (const f of [0, 0.5, 1]) {
+      const y = T + ph - f * ph;
+      s.append(sv('line', { x1: L, x2: W - R, y1: y, y2: y, class: f === 0 ? 'axis' : null }),
+        sv('text', { x: L - 6, y: y + 3, 'text-anchor': 'end' }, num(max * f)));
+    }
+    const every = Math.ceil(perDay.length / 12);
+    perDay.forEach((d, i) => {
+      const x = L + i * step + (step - bw) / 2;
+      let y = T + ph;
+      for (const t of tools) {
+        const v = value(d, t);
+        if (!v) continue;
+        const h = v * ph / max;
+        y -= h;
+        s.append(sv('rect', { x: x, y: y, width: bw, height: Math.max(h, 0.5), fill: toolColor(t), stroke: '#13171a', 'stroke-width': 1 },
+          svTitle(d.date + ' · ' + t + ': ' + num(v) + ' ' + unit)));
+      }
+      if (i % every === 0) s.append(sv('text', { x: x + bw / 2, y: H - 10, 'text-anchor': 'middle' }, d.date.slice(5)));
+    });
+    return s;
+  }
+  function legend(tools) {
+    return el('div', { class: 'legend', 'aria-hidden': 'true' },
+      tools.map((t) => el('span', {}, swatch(toolColor(t)), el('span', { text: t }))));
+  }
+  async function viewActivity() {
+    const box = errorBox();
+    const periods = [[1, 'Today'], [7, '7 days'], [30, '30 days'], [0, 'All']];
+    const rerender = (id) => { refocus = id; viewActivity(); };
+    const periodSwitch = el('div', { class: 'seg', role: 'group', 'aria-label': 'Period' },
+      periods.map(([d, label]) => el('button', { type: 'button', id: 'period-' + d, 'aria-pressed': String(act.days === d), text: label,
+        onclick: () => { act.days = d; rerender('period-' + d); } })));
+    const repoSelect = el('select', { id: 'activity-repo', 'aria-label': 'Repo' }, el('option', { value: '', text: 'All repos' }));
+    repoSelect.addEventListener('change', () => { act.repo = repoSelect.value; rerender('activity-repo'); });
+    app.replaceChildren(el('div', { class: 'controls' }, periodSwitch, repoSelect), box);
+    await attempt(box, async () => {
+      const [list, a] = await Promise.all([api('repo.list'), api('stats.activity', { days: act.days, repo: act.repo || null })]);
+      for (const r of list.repos) repoSelect.append(el('option', { value: r.repo, text: r.name, selected: r.repo === act.repo }));
+      const period = act.days === 0 ? 'all recorded days' : act.days === 1 ? 'today' : 'the last ' + act.days + ' days';
+      const zone = 'Days end at midnight ' + (a.zone === 'local' ? 'local time' : 'UTC') + '.';
+      const tools = a.tools.map((t) => t.tool).sort(byToolOrder);
+      const metricSwitch = el('div', { class: 'end' }, el('div', { class: 'seg', role: 'group', 'aria-label': 'Measure' },
+        [['calls', 'Calls'], ['tokens', 'Tokens served']].map(([m, label]) => el('button', { type: 'button', id: 'metric-' + m,
+          'aria-pressed': String(act.metric === m), text: label, onclick: () => { act.metric = m; rerender('metric-' + m); } }))));
+      const chartPanel = a.totals.calls
+        ? panel((act.metric === 'calls' ? 'Calls' : 'Tokens served') + ' per day', metricSwitch,
+          el('div', { class: 'panel-body' }, legend(tools), dayChart(a.per_day, tools, act.metric)),
+          el('div', { class: 'table-scroll' }, grid([['Date'], ...tools.map((t) => [t, 1]), ['Total', 1]],
+            a.per_day.slice().reverse().map((d) => {
+              const vals = tools.map((t) => (d.tools[t] ? d.tools[t][act.metric] : 0));
+              return [d.date, ...vals.map(num), num(vals.reduce((x, y) => x + y, 0))];
+            }))))
+        : panel('Calls per day', null, sentence('No Beacon tool was called in ' + period + '.'));
+      const toolPanel = panel('Per tool', cmd('beacon stats activity --days ' + act.days),
+        a.tools.length ? grid([['Tool'], ['Calls', 1], ['Tokens served', 1], ['Median ms', 1], ['95th pct ms', 1], ['Failed', 1]],
+          a.tools.slice().sort((x, y) => byToolOrder(x.tool, y.tool)).map((t) => [[swatch(toolColor(t.tool)), t.tool],
+            num(t.calls), num(t.tokens), num(t.median_ms), num(t.p95_ms), num(t.failed)])) : null,
+        sentence(num(a.totals.calls) + ' calls and ' + num(a.totals.tokens) + ' tokens served in ' + period + '. ' + zone));
+      const w = a.read_whole;
+      const readPanel = panel('read against whole files', null, sentence(w
+        ? 'read served ' + num(w.tokens) + ' tokens; reading the same files whole would be ' + num(w.whole_tokens) +
+          ' tokens (' + w.share + ' of that). This is a comparison, not a measured saving: an agent might not have read the whole files otherwise.'
+        : 'No read call in ' + period + ' recorded the size of its files.'));
+      const sessionPanel = panel('Sessions', null,
+        sentence(num(a.sessions.count) + ' sessions called a Beacon tool in ' + period + ' (command-line calls, session "cli", not counted).'),
+        a.sessions.recent.length ? grid([['Session'], ['First call'], ['Last call'], ['Calls', 1], ['Tokens', 1]],
+          a.sessions.recent.map((r) => [el('span', { class: 'mono small', text: r.session }), when(r.first), when(r.last), num(r.calls), num(r.tokens)])) : null);
+      app.append(chartPanel, toolPanel, readPanel, sessionPanel, hooksPanel(a.hooks, period));
+    });
+    if (refocus) {
+      const node = document.getElementById(refocus);
+      if (node) node.focus();
+      refocus = null;
+    }
+  }
+  function hooksPanel(h, period) {
+    if (!h.recorded) return panel('What still goes around Beacon', null, sentence(h.reason));
+    const o = h.opened;
+    const opened = [
+      { label: 'Beacon read', value: o.beacon_read, color: PALETTE[1] },
+      { label: 'Built-in Read', value: o.built_in_read, color: GREY },
+      { label: 'Shell commands (cat, sed, head, ...)', value: o.shell_read, color: '#5c6469' },
+    ].map((x) => Object.assign(x, { text: num(x.value) + ' bytes' }));
+    const total = opened.reduce((a, x) => a + x.value, 0);
+    const known = (b) => (b === null ? '-' : num(b));
+    return panel('What still goes around Beacon', null,
+      sentence('The hooks saw ' + num(h.sessions) + ' sessions in ' + period + '; ' + num(h.used_beacon) + ' (' +
+        share(h.used_beacon, h.sessions) + ') of them called a Beacon tool.'),
+      el('div', { class: 'panel-body' }, el('h3', { text: 'Bytes of files opened' })),
+      barTable([['Through'], [''], ['Bytes', 1], ['Share', 1]], opened, total),
+      el('div', { class: 'panel-body' }, el('h3', { text: 'Tool calls the hooks recorded' })),
+      grid([['Action'], ['Built-in tools', 1], ['Bytes', 1], ['Through the shell', 1], ['Bytes', 1]],
+        h.actions.map((x) => [x.action, num(x.built_in.rows), known(x.built_in.bytes), num(x.shell.rows), known(x.shell.bytes)])),
+      el('div', { class: 'panel-body' }, el('h3', { text: 'Files read most often outside Beacon' })),
+      h.most_read.length ? grid([['File'], ['Repo'], ['Reads', 1], ['Largest read, bytes', 1]],
+        h.most_read.map((m) => [el('span', { class: 'mono small', text: m.path }), m.name, num(m.reads), known(m.largest_bytes)])) : null,
+      sentence('Through the built-in Read and shell reads. The hook log does not record whether a read took the whole file, so the size is the largest a read returned.'));
+  }
+
+  // ---- token use ----
+  const CATEGORY = { Read: 'Reading files', Search: 'Searching', Test: 'Test runs', Mcp: 'MCP tools', Subagent: 'Subagent reports', Other: 'Other commands' };
+  async function viewTokens() {
+    const box = errorBox();
+    app.replaceChildren(box);
+    await attempt(box, async () => {
+      const b = await api('stats.baseline');
+      if (!b.report) {
+        app.append(panel('Token use', cmd('beacon baseline'), sentence(b.markdown
+          ? 'The newest baseline, ' + b.markdown.file + ' (' + b.markdown.date + '), has no figures file beside it. Run beacon baseline again to see it here.'
+          : 'No baseline yet. Run beacon baseline --logs <Claude Code project folder> to measure where tokens go.')));
+        return;
+      }
+      const r = b.report, t = r.totals;
+      const range = r.since.slice(0, 10) + ' to ' + r.now.slice(0, 10);
+      const cats = r.categories.slice().sort((x, y) => y.bytes - x.bytes).map((c) => ({
+        label: CATEGORY[c.name] || c.name, value: c.bytes, text: num(c.tokens) + ' est. tokens' }));
+      app.append(
+        panel('Where tool output goes', cmd('beacon baseline'),
+          sentence('Report of ' + b.date + ', covering ' + range + ': ' + num(r.runs.main) + ' sessions and ' + num(r.runs.subagent) +
+            ' subagent runs, ' + num(t.turns) + ' turns. Tokens are output bytes / 4.'),
+          cats.length ? barTable([['Category'], [''], ['Tool output', 1], ['Share', 1]], cats, t.tool_output_bytes)
+            : sentence('The report counted no tool output.')),
+        el('section', { class: 'tiles', 'aria-label': 'Input tokens' },
+          tile('Input tokens', num(t.input_total), num(t.input_uncached) + ' uncached, ' + num(t.input_cache_write) + ' written to cache'),
+          tile('Re-read from cache', share(t.input_cache_read, t.input_total), num(t.input_cache_read) + ' tokens'),
+          tile('Tokens per turn', t.turns ? num(Math.floor(t.input_total / t.turns)) : '-', 'input tokens / turns'),
+          tile('Output tokens', num(t.output))),
+        panel('Runs by agent type', el('span', { class: 'muted small', text: 'subagent runs; medians per run' }),
+          r.agent_types.length ? grid([['Agent type'], ['Runs', 1], ['Median turns', 1], ['Median input tokens', 1]],
+            r.agent_types.map((a) => [a.agent_type, num(a.runs), num(a.median_turns), num(a.median_input_total)]))
+            : sentence('The report has no subagent runs.'),
+          el('p', { class: 'panel-foot path', text: b.file })));
+    });
+  }
+
+  // ---- benchmark ----
+  async function viewBenchmark() {
+    const box = errorBox();
+    app.replaceChildren(box);
+    await attempt(box, async () => {
+      const v = await api('stats.bench');
+      if (!v.suites.length) {
+        app.append(panel('Benchmark', cmd('beacon bench'), sentence('No benchmark results yet.')));
+        return;
+      }
+      for (const s of v.suites) {
+        const cost = (c) => (typeof c === 'number' ? '$' + c.toFixed(2) : '-');
+        app.append(panel('Suite ' + s.suite, el('span', { class: 'muted small', text: 'results ' + s.results }),
+          s.both.length ? el('div', {},
+            el('div', { class: 'panel-body' }, el('h3', { text: 'Beacon off against on, medians per task' })),
+            grid([['Task'], ['Turns off', 1], ['Turns on', 1], ['Input tokens off', 1], ['Input tokens on', 1], ['Passed off', 1], ['Passed on', 1]],
+              s.both.map((b) => [b.task, num(b.off.median_turns), num(b.on.median_turns), num(b.off.median_input_tokens),
+                num(b.on.median_input_tokens), b.off.passed + ' of ' + b.off.runs, b.on.passed + ' of ' + b.on.runs])))
+            : sentence('No task has runs with Beacon both off and on in these results.'),
+          el('div', { class: 'panel-body' }, el('h3', { text: 'Runs' })),
+          grid([['Task'], ['Beacon'], ['Check'], ['Turns', 1], ['Input tokens', 1], ['Cost', 1]],
+            s.runs.map((r) => [r.task, r.arm, r.passed ? 'passed' : 'failed (' + r.status + ')', num(r.turns), num(r.input_tokens), cost(r.cost_usd)])),
+          el('p', { class: 'panel-foot path', text: s.folder })));
+      }
+    });
+  }
+
   // ---- routing ----
+  const TABS = ['overview', 'repos', 'activity', 'tokens', 'benchmark', 'settings'];
   function route() {
-    const hash = location.hash || '#repos';
-    const tab = hash.startsWith('#settings') ? 'settings' : 'repos';
+    const hash = location.hash || '#overview';
+    const name = hash.slice(1);
+    const tab = hash.startsWith('#repo/') ? 'repos' : TABS.includes(name) ? name : 'overview';
     for (const a of document.querySelectorAll('.tab')) {
       if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
@@ -401,7 +682,11 @@
     }
     if (hash.startsWith('#repo/')) viewRepo(decodeURIComponent(hash.slice(6)));
     else if (tab === 'settings') viewSettings();
-    else viewRepos();
+    else if (tab === 'repos') viewRepos();
+    else if (tab === 'activity') viewActivity();
+    else if (tab === 'tokens') viewTokens();
+    else if (tab === 'benchmark') viewBenchmark();
+    else viewOverview();
   }
   window.addEventListener('hashchange', route);
   route();

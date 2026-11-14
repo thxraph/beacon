@@ -453,3 +453,44 @@ fn a_full_flow_through_the_api_and_folder_names_only_from_fs_list() {
         "ignore"
     );
 }
+
+#[test]
+fn the_stats_methods_answer_through_the_api_and_other_daemon_methods_do_not() {
+    let (_dir, home) = folder("stats");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    let overview = page.api("stats.overview", json!({}));
+    assert_eq!(overview["totals"]["repos"], json!(0), "{overview}");
+    assert_eq!(overview["attention"], json!([]));
+    let activity = page.api("stats.activity", json!({"days": 30}));
+    assert_eq!(activity["days"], json!(30));
+    assert_eq!(activity["per_day"].as_array().unwrap().len(), 30);
+    assert_eq!(activity["hooks"]["recorded"], json!(false));
+    assert!(page.api("stats.baseline", json!({}))["message"].is_string());
+    assert_eq!(page.api("stats.bench", json!({})), json!({"suites": []}));
+
+    // Without the token a stats method is refused like the others.
+    let r = send(
+        page.port,
+        "POST",
+        "/api/stats.overview",
+        &[("Host", &page.host()), ("Content-Type", "application/json")],
+        b"{}",
+    );
+    assert_eq!(r.status, 403, "{}", r.body);
+    // The tool methods stay closed to the page.
+    for method in ["locate", "read", "status", "ledger", "stats.nothing"] {
+        let r = send(
+            page.port,
+            "POST",
+            &format!("/api/{method}"),
+            &[
+                ("Host", &page.host()),
+                ("Content-Type", "application/json"),
+                ("X-Beacon-Token", &page.token),
+            ],
+            b"{}",
+        );
+        assert_eq!(r.status, 404, "{method}: {}", r.body);
+    }
+}

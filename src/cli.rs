@@ -187,6 +187,20 @@ pub enum Command {
         #[command(subcommand)]
         command: RepoCommand,
     },
+    /// Prints what Beacon holds, how it was used, the newest baseline or benchmark results
+    Stats {
+        #[arg(value_enum)]
+        which: Stats,
+        /// The period for `activity`, in whole days ending today; 0 for everything
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// Only this repo's calls (`activity`): a repo's name or a path inside it
+        #[arg(long)]
+        repo: Option<String>,
+        /// Print the daemon's JSON answer instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Opens the page that manages the tracked repos in the default browser
     Ui {
         /// Only print the page's address
@@ -252,6 +266,18 @@ pub enum RepoCommand {
         #[arg(value_enum)]
         policy: Option<Unlisted>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Stats {
+    /// The daemon, the index's size and parts, totals, and what needs attention
+    Overview,
+    /// Calls, tokens and times per tool and day, sessions, and what the hooks saw
+    Activity,
+    /// The newest `beacon baseline` report's figures
+    Baseline,
+    /// The newest results of each benchmark suite
+    Bench,
 }
 
 #[derive(Clone, ValueEnum)]

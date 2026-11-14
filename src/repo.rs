@@ -41,6 +41,33 @@ pub fn name(home: &Path, checkout: &Checkout) -> String {
         .unwrap_or_else(|| profile::repo_name(&checkout.common_dir))
 }
 
+/// The repo's name from its common dir alone, looking the profile up from the main worktree.
+pub(crate) fn name_of_dir(home: &Path, common_dir: &str) -> String {
+    let root = main_root(common_dir).unwrap_or_else(|| common_dir.to_string());
+    name(
+        home,
+        &Checkout {
+            common_dir: common_dir.to_string(),
+            index_file: PathBuf::from(&root).join(".git").join("index"),
+            root,
+        },
+    )
+}
+
+/// The common dir a `<repo>` argument names: a path inside a repo, or a known repo's name or
+/// common dir.
+pub(crate) fn resolve(ops: &Ops, cwd: Option<&str>, arg: &str) -> Result<String> {
+    ops.with_inner(|inner| {
+        Cx {
+            ops,
+            home: ops.home(),
+            cwd,
+            inner,
+        }
+        .resolve(arg)
+    })
+}
+
 /// The `state:` line of `beacon status`.
 pub fn state_line(list: &List, common_dir: &str) -> String {
     match (list.state(common_dir), list.unlisted) {

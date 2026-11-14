@@ -42,6 +42,7 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/registry.rs` | `<home>/repos.toml`: the list of tracked repos, their states and the policy for unlisted repos (see The repo list). |
 | `src/repo.rs` | The daemon methods behind `beacon repo` and the page, and the text the commands print. |
 | `src/ui.rs` | `beacon ui`: the daemon's HTTP listener, its access rules, the page's API (see The page). |
+| `src/stats.rs` | The `stats.*` daemon methods behind `beacon stats` and the page's statistics tabs, and the text the command prints (see Statistics). |
 | `src/desktop.rs` | Opening the default browser and listing Windows drives for the page. OS-specific. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
@@ -160,7 +161,18 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
 
 ## The page
 
-`beacon ui` and its access rules are described in [ui.md](ui.md); decision [0028](decisions/0028-browser-ui.md) records why. In short: the daemon method `ui` (handled in `main.rs`, which holds `Ops` in an `Arc`) starts a `tiny_http` listener on `127.0.0.1:0` once, with a 32-byte token, and returns `http://127.0.0.1:<port>/?t=<token>`. One thread takes requests and starts a thread per request. `/`, `/app.css` and `/app.js` are the embedded files in `assets/ui/`; `/api/<method>` runs a `repo.*` method through `Ops::handle`, or the page-only `daemon` and `fs.list`. The listener lives until the daemon exits.
+`beacon ui` and its access rules are described in [ui.md](ui.md); decision [0028](decisions/0028-browser-ui.md) records why. In short: the daemon method `ui` (handled in `main.rs`, which holds `Ops` in an `Arc`) starts a `tiny_http` listener on `127.0.0.1:0` once, with a 32-byte token, and returns `http://127.0.0.1:<port>/?t=<token>`. One thread takes requests and starts a thread per request. `/`, `/app.css` and `/app.js` are the embedded files in `assets/ui/`; `/api/<method>` runs a `repo.*` or `stats.*` method through `Ops::handle`, or the page-only `daemon` and `fs.list`; no other daemon method is reachable from the page. The listener lives until the daemon exits.
+
+## Statistics
+
+`src/stats.rs` answers four daemon methods with JSON; `beacon stats <overview|activity|baseline|bench> [--days N] [--repo R] [--json]` sends one (working outside a repo) and prints `stats::render`'s text, or the JSON with `--json`. The page's Overview, Activity, Token use and Benchmark tabs call the same methods. They only read what Beacon already records; [ui.md](ui.md#statistics) says what each figure means.
+
+- **`stats.overview`.** The daemon (version, pid, uptime, home); `index.db`'s pages by table from `store::table_sizes` grouped into search text (`text_fts*`), symbols, doc sections, views, the rest and free space, their sum, and the file's own size (smaller while pages sit in the write-ahead log); totals from `repo.list` (repos by state) and the store (worktrees, effective view rows, blobs by state, symbols, doc sections); and a list of sentences that need attention: a repo folder or worktree that is gone, a folder left out for size, a profile that does not parse, blobs of a repo still to index.
+- **`stats.activity {days, repo}`.** `days` (default 7) whole days ending today, cut at midnight in the machine's local offset when `time` can read it (on Linux it cannot in the multi-threaded daemon, so there it is UTC; the answer's `zone` says which, and the offset is today's, so a daylight-saving change shifts older days by an hour); 0 for everything. `repo` is a stored common dir or anything `beacon repo` resolves. The ledger part uses the same queries as `beacon ledger` (`State::calls`, `state::by_tool`, `State::read_whole`, `State::sessions`), with percentiles from `report::percentile`; the hook part uses `hook::figures`, the query behind the hook part of `beacon ledger`. Sessions counted exclude `cli`. With no hook rows in the period the answer says why instead of giving zeros.
+- **`stats.baseline`.** The newest `<home>/reports/baseline-<date>.json` (see Baseline JSON in [benchmark.md](benchmark.md)); with only a Markdown report, its path and date and a message to run `beacon baseline` again. The Markdown is never parsed.
+- **`stats.bench`.** Per suite folder under `<home>/bench/`, the newest `results/<stamp>/` holding a `runs.jsonl`: each run (task, arm, status, passed, turns, input tokens as uncached + cache write + cache read, cost), and for each task with runs in both arms the median turns and input tokens per arm, over the runs `bench::counts_toward_medians` keeps, as in the bench report. Read-only.
+- **Reading `state.db`.** `stats.activity` opens the file read-only per request (WAL lets it read beside the daemon's writer) instead of taking the daemon's own connection, which records every tool call; [decision 0030](decisions/0030-stats-read-state-on-the-side.md). `stats.overview` takes the store mutex for a few counting queries.
+- **Empty data.** A missing file, an empty table or an empty home gives a well-formed answer with zeros, empty lists or a message, never an error.
 
 ## Locate and read
 

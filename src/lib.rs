@@ -33,6 +33,7 @@ pub mod schema;
 pub mod served;
 pub mod settings;
 pub mod state;
+pub mod stats;
 pub mod store;
 pub mod taskpack;
 pub mod trace;

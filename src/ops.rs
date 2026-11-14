@@ -152,6 +152,9 @@ impl Ops {
         if crate::repo::is_method(method) {
             return crate::repo::handle(self, method, &params);
         }
+        if crate::stats::is_method(method) {
+            return crate::stats::handle(self, method, &params);
+        }
         if !matches!(
             method,
             "locate" | "read" | "note" | "schema" | "impact" | "pack"

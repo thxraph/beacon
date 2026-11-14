@@ -15,7 +15,7 @@ rayon = "1.12.0"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
-time = "0.3.55"
+time = { version = "0.3.55", features = ["local-offset"] }
 tiny_http = "0.12.0"
 toml = "1.2.1"
 toml_edit = "0.25.19"
