@@ -210,9 +210,9 @@ pub fn serve(view: &View, pack: &TaskPack, budget: usize) -> Result<String> {
     Ok(out)
 }
 
-/// A task pack name is a plain word: letters, digits, `-`, `_`, `.` and `@`, not starting
-/// with `.`.
-fn plain(name: &str) -> bool {
+/// A task pack or contract card name is a plain word: letters, digits, `-`, `_`, `.` and `@`,
+/// not starting with `.`.
+pub fn plain(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
         && name

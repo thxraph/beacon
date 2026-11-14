@@ -29,3 +29,7 @@ A repo is often checked out as several worktrees whose files differ, and Beacon 
 - Proposals depend on the hooks being installed; without hook rows `--proposals` says so. The approved pack holds file items only; the user can save it again with symbols.
 - Approving by number recomputes the proposals; if new hook rows changed the numbering, what `--approve` saves is what `--proposals` would now print under that number.
 - A compact card costs the agent one `read` per symbol it wants to see, which it would have needed anyway for the source; the signatures are no longer on the card when it is compact.
+
+## Changes
+
+- **2026-11-14:** A compact card names each symbol name once per file: a value and a type exported under one name (`export const User`, `export type User`) are one name, and the `… N more` count counts names.
