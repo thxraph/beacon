@@ -23,8 +23,39 @@ fn main() {
             let params = json!({"text": query, "module": module, "kind": kind, "budget": budget});
             return exit_on_error("locate", call("locate", params));
         }
-        Command::Pack { name, card, budget } => {
-            let params = json!({"name": name, "card": card, "budget": budget});
+        Command::Pack {
+            name,
+            mut items,
+            card,
+            budget,
+            save,
+            note,
+            remove,
+            proposals,
+            approve,
+            as_name,
+        } => {
+            let usage = if save.is_some() {
+                items.splice(0..0, name.clone());
+                items.is_empty().then_some("--save needs at least one item")
+            } else if !items.is_empty() {
+                Some("items are given only with --save")
+            } else if note.is_some() && approve.is_none() {
+                Some("--note goes with --save or --approve")
+            } else {
+                None
+            };
+            if let Some(msg) = usage {
+                let mut cli = Cli::command();
+                cli.build();
+                let pack = cli.find_subcommand_mut("pack").expect("pack is a command");
+                pack.error(clap::error::ErrorKind::ArgumentConflict, msg)
+                    .exit();
+            }
+            let name = if approve.is_some() { as_name } else { name };
+            let params = json!({"name": name, "card": card, "budget": budget, "save": save,
+                "note": note, "items": items, "remove": remove, "proposals": proposals,
+                "approve": approve});
             return exit_on_error("pack", call("pack", params));
         }
         Command::Read {

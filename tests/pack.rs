@@ -169,13 +169,20 @@ impl Fx {
         card: bool,
         budget: Option<usize>,
     ) -> anyhow::Result<String> {
-        let decisions = |m: &str| note::module_decisions(&self.state, &self.c, m);
         let r = Request {
             name: name.map(str::to_string),
             card: Some(card),
             budget,
+            ..Default::default()
         };
-        let out = pack::pack(&self.store, &self.c, &self.repo, &self.home, &decisions, &r)?;
+        let out = pack::pack(
+            &self.store,
+            &self.c,
+            &self.repo,
+            &self.home,
+            &self.state,
+            &r,
+        )?;
         let budgets = self.repo.profile.as_ref().map(|l| &l.profile.budgets);
         let limit = budget.unwrap_or(if card {
             budgets.and_then(|b| b.card).unwrap_or(pack::CARD_BUDGET)
@@ -246,35 +253,219 @@ fn card_own_exports_re_exports_and_slots() {
 }
 
 #[test]
-fn a_cut_card_lists_functions_and_classes_then_types_then_constants() {
-    let fx = cart("a_cut_card_lists_functions_and_classes_then_types_then_constants");
+fn a_card_that_does_not_fit_turns_compact() {
+    let fx = cart("a_card_that_does_not_fit_turns_compact");
     let lines = cart_lines(&fx);
     let head = "card cart (domain)  # Shopping cart and totals.";
     let slots = "slots: cart.badge, cart.footer";
-    // Room for the functions and classes, the types, and the cut line, but not the constant.
-    let shown = [&lines[0], &lines[1], &lines[4], &lines[2], &lines[3]];
-    let mut text = head.to_string();
-    for l in shown {
-        text.push('\n');
-        text.push_str(l);
-    }
-    let budget = tokens(&format!("{text}\n… 1 more left out (budget 999)\n{slots}"));
-    let mut want = text.clone();
-    want.push_str(&format!("\n… 1 more left out (budget {budget})\n{slots}"));
-    assert_eq!(fx.ok(Some("cart"), true, Some(budget)), want);
+    let open = "open one with: read <path> <name>";
+    // The full form needs this budget; one less and the card is compact.
+    let full = tokens(&format!("{head}\n{}\n{slots}", lines.join("\n")));
+    assert!(!fx.ok(Some("cart"), true, Some(full)).contains(open));
+    let (index, pricing, model) = (
+        fx.hash(&format!("{API}/cart/index.ts")),
+        fx.hash(&format!("{API}/cart/pricing.ts")),
+        fx.hash(&format!("{API}/cart/model.ts")),
+    );
+    // One line per defining file, in file order; functions and classes, then types, then
+    // the rest.
+    let compact = [
+        format!("{API}/cart/index.ts  [{index}]: addToCart, CART_LIMIT"),
+        format!("{API}/cart/pricing.ts  [{pricing}]: priceOf, PriceRule"),
+        format!("{API}/cart/model.ts  [{model}]: Cart, CartId"),
+    ];
+    assert_eq!(
+        fx.ok(Some("cart"), true, Some(full - 1)),
+        format!("{head}\n{}\n{slots}\n{open}", compact.join("\n"))
+    );
 
-    // Less room: functions and classes only.
+    // Cut from the end of the last files; slots and the open line are kept.
     let budget = tokens(&format!(
-        "{head}\n{}\n{}\n{}\n… 3 more left out (budget 99)\n{slots}",
-        lines[0], lines[1], lines[4]
+        "{head}\n{}\n{}\n… 4 more left out (budget 99)\n{slots}\n{open}",
+        compact[0], compact[1]
     ));
-    let out = fx.ok(Some("cart"), true, Some(budget));
+    assert_eq!(
+        fx.ok(Some("cart"), true, Some(budget)),
+        format!(
+            "{head}\n{}\n{}\n… 2 more left out (budget {budget})\n{slots}\n{open}",
+            compact[0], compact[1]
+        )
+    );
+    let budget = tokens(&format!(
+        "{head}\n{}\n{API}/cart/pricing.ts  [{pricing}]: priceOf\n… 3 more left out (budget 99)\n{slots}\n{open}",
+        compact[0]
+    ));
+    assert_eq!(
+        fx.ok(Some("cart"), true, Some(budget)),
+        format!(
+            "{head}\n{}\n{API}/cart/pricing.ts  [{pricing}]: priceOf\n… 3 more left out (budget {budget})\n{slots}\n{open}",
+            compact[0]
+        )
+    );
+}
+
+/// A module `wide` exporting 80 symbols from four files: three of its own `index.ts`, 40 from
+/// `export *` of `parts/alpha.ts` (functions and constants mixed), two named re-exports of
+/// `parts/beta.ts` and 35 types from `export *` of `parts/gamma.ts`.
+fn wide() -> Vec<(String, String)> {
+    let dir = format!("{API}/wide");
+    let alpha: String = (0..40)
+        .map(|i| {
+            if i % 2 == 0 {
+                format!("export const alphaC{i} = {i};\n")
+            } else {
+                format!("export function alphaF{i}(): number {{\n  return {i};\n}}\n")
+            }
+        })
+        .collect();
+    let beta: String = (0..5)
+        .map(|i| format!("export function beta{i}() {{}}\n"))
+        .collect();
+    let gamma: String = (0..35)
+        .map(|i| format!("export type Gamma{i} = number;\n"))
+        .collect();
+    let index = "export function wideMain(): void {}
+export const WIDE = 1;
+export interface WideOpts {
+  a: number;
+}
+export * from './parts/alpha.js';
+export { beta0, beta1 as b1 } from './parts/beta';
+export * from './parts/gamma';
+";
+    let mut f = files();
+    f.push((format!("{dir}/index.ts"), index.to_string()));
+    f.push((format!("{dir}/parts/alpha.ts"), alpha));
+    f.push((format!("{dir}/parts/beta.ts"), beta));
+    f.push((format!("{dir}/parts/gamma.ts"), gamma));
+    f
+}
+
+/// The compact lines of `wide`, uncut.
+fn wide_lines(fx: &Fx) -> Vec<String> {
+    let dir = format!("{API}/wide");
+    let functions = (0..40).filter(|i| i % 2 == 1).map(|i| format!("alphaF{i}"));
+    let consts = (0..40).filter(|i| i % 2 == 0).map(|i| format!("alphaC{i}"));
+    let alpha: Vec<String> = functions.chain(consts).collect();
+    let gamma: Vec<String> = (0..35).map(|i| format!("Gamma{i}")).collect();
+    vec![
+        format!(
+            "{dir}/index.ts  [{}]: wideMain, WideOpts, WIDE",
+            fx.hash(&format!("{dir}/index.ts"))
+        ),
+        format!(
+            "{dir}/parts/alpha.ts  [{}]: {}",
+            fx.hash(&format!("{dir}/parts/alpha.ts")),
+            alpha.join(", ")
+        ),
+        format!(
+            "{dir}/parts/beta.ts  [{}]: beta0, beta1",
+            fx.hash(&format!("{dir}/parts/beta.ts"))
+        ),
+        format!(
+            "{dir}/parts/gamma.ts  [{}]: {}",
+            fx.hash(&format!("{dir}/parts/gamma.ts")),
+            gamma.join(", ")
+        ),
+    ]
+}
+
+/// The names on compact lines.
+fn names_on(lines: &[&str]) -> usize {
+    lines
+        .iter()
+        .map(|l| l.split_once("]: ").unwrap().1.split(", ").count())
+        .sum()
+}
+
+#[test]
+fn a_compact_card_of_80_exports_over_several_files() {
+    let fx = fixture("wide", &wide(), PROFILE);
+    let lines = wide_lines(&fx);
+    let out = fx.ok(Some("wide"), true, None);
     assert_eq!(
         out,
         format!(
-            "{head}\n{}\n{}\n{}\n… 3 more left out (budget {budget})\n{slots}",
-            lines[0], lines[1], lines[4]
+            "card wide\n{}\nopen one with: read <path> <name>",
+            lines.join("\n")
         )
+    );
+    // `read <path> <name>` from a compact line, including a re-exported symbol's file.
+    for (line, name, want) in [
+        (&lines[1], "alphaF7", "return 7;"),
+        (&lines[3], "Gamma3", "type Gamma3 = number;"),
+        (&lines[0], "WideOpts", "a: number;"),
+    ] {
+        let path = line.split("  [").next().unwrap();
+        let source = beacon::read::read(
+            &fx.store,
+            &fx.c,
+            &fx.repo,
+            &beacon::read::Target {
+                target: path.to_string(),
+                symbol: Some(name.to_string()),
+                budget: None,
+            },
+        )
+        .unwrap();
+        assert!(source.contains(want), "{source}");
+    }
+
+    // Cut: the missing symbols are counted.
+    for budget in [200, 150, 100, 60] {
+        let out = fx.ok(Some("wide"), true, Some(budget));
+        let all: Vec<&str> = out.lines().collect();
+        assert_eq!(all[0], "card wide");
+        assert_eq!(all[all.len() - 1], "open one with: read <path> <name>");
+        let mark = all[all.len() - 2];
+        let shown = names_on(&all[1..all.len() - 2]);
+        assert_eq!(
+            mark,
+            format!("… {} more left out (budget {budget})", 80 - shown),
+            "{out}"
+        );
+        // What is shown is a prefix of the uncut lines.
+        for (got, want) in all[1..all.len() - 2].iter().zip(&lines) {
+            assert!(want.starts_with(got), "{got}");
+        }
+    }
+}
+
+#[test]
+fn the_pack_surface_turns_compact_the_same_way() {
+    let fx = fixture("wide_pack", &wide(), PROFILE);
+    let lines = wide_lines(&fx);
+    let surface = |out: &str| -> Vec<String> {
+        out.split("\n\n")
+            .find(|s| s.starts_with("surface:"))
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(str::to_string)
+            .collect()
+    };
+    // Room for every full line: today's form.
+    let out = fx.ok(Some("wide"), false, Some(20_000));
+    let full = surface(&out);
+    assert_eq!(full.len(), 80, "{out}");
+    assert!(
+        full[0].starts_with(&format!(
+            "{API}/wide/index.ts:1-1  function wideMain(): void  ["
+        )),
+        "{out}"
+    );
+    // The default budget: compact.
+    let out = fx.ok(Some("wide"), false, None);
+    assert_eq!(surface(&out), lines, "{out}");
+    // Less room: cut, counting the missing symbols.
+    let out = fx.ok(Some("wide"), false, Some(400));
+    let got = surface(&out);
+    let (mark, shown) = got.split_last().unwrap();
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    assert_eq!(
+        mark,
+        &format!("… {} more (pack wide --card)", 80 - names_on(&shown)),
+        "{out}"
     );
 }
 
@@ -506,10 +697,10 @@ fn the_surface_gets_half_of_what_is_left_and_says_what_it_cut() {
         .split("\n\n")
         .find(|s| s.starts_with("surface:"))
         .unwrap();
-    let last = surface.lines().last().unwrap();
-    let shown = surface.lines().count() - 2;
+    let lines: Vec<&str> = surface.lines().collect();
+    let shown = names_on(&lines[1..lines.len() - 1]);
     assert_eq!(
-        last,
+        lines[lines.len() - 1],
         format!("… {} more (pack big --card)", 60 - shown),
         "{out}"
     );
@@ -623,6 +814,523 @@ fn the_module_list_always_shows_every_module() {
     let step3 = fx.ok(None, false, Some(tokens(&step2) - 1));
     all_shown(&step3);
     assert_eq!(step3.lines().next().unwrap(), "mod00  domain  1 files");
+}
+
+// --- Task packs ---
+
+impl Fx {
+    fn run(&self, r: Request) -> anyhow::Result<String> {
+        pack::pack(
+            &self.store,
+            &self.c,
+            &self.repo,
+            &self.home,
+            &self.state,
+            &r,
+        )
+    }
+
+    fn save(&self, name: &str, note: Option<&str>, items: &[&str]) -> anyhow::Result<String> {
+        self.run(Request {
+            save: Some(name.to_string()),
+            note: note.map(str::to_string),
+            items: Some(items.iter().map(|i| i.to_string()).collect()),
+            ..Default::default()
+        })
+    }
+
+    fn proposals(&self) -> String {
+        self.run(Request {
+            proposals: Some(true),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// Writes (or with `None` deletes) the file, commits, and brings the store and modules up
+    /// to date.
+    fn commit(&mut self, path: &str, content: Option<&str>) {
+        match content {
+            Some(c) => write(&self.root, path, c),
+            None => std::fs::remove_file(self.root.join(path)).unwrap(),
+        }
+        git(&self.root, &["add", "-A"]);
+        git(&self.root, &["commit", "-q", "-m", "change"]);
+        store::sync(&mut self.store, &self.c).unwrap();
+        beacon::index::index_worktree(&mut self.store, &self.c).unwrap();
+        self.reload();
+    }
+
+    /// A hook row as `beacon hook post-tool` writes it, `days` old.
+    fn touch(&self, session: &str, path: &str, action: &str, days: i64) {
+        rusqlite::Connection::open(self.home.join("state.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO touch(time, session, repo, worktree, tool, action, path)
+                 VALUES (?1, ?2, ?3, ?4, 'Read', ?5, ?6)",
+                rusqlite::params![
+                    note::now() - days * 86_400,
+                    session,
+                    self.c.common_dir,
+                    self.c.root,
+                    action,
+                    path
+                ],
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn task_packs_are_saved_served_and_listed() {
+    let fx = cart("task_packs_are_saved_served_and_listed");
+    let saved = fx
+        .save(
+            "checkout",
+            Some("the checkout flow"),
+            &[
+                &format!("{API}/cart/pricing.ts#priceOf"),
+                &format!("{API}/catalog/index.ts"),
+                &format!("{API}/cart/model.ts#Cart.total"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(saved, "saved task pack checkout (3 items)");
+    let (pricing, catalog, model) = (
+        fx.hash(&format!("{API}/cart/pricing.ts")),
+        fx.hash(&format!("{API}/catalog/index.ts")),
+        fx.hash(&format!("{API}/cart/model.ts")),
+    );
+    let want = format!(
+        "task pack checkout  # the checkout flow
+{API}/cart/pricing.ts:4-6  function priceOf(): number  [{pricing}]
+{API}/catalog/index.ts:1-1  file  [{catalog}]
+{API}/cart/model.ts:3-5  Cart.total(): number  [{model}]"
+    );
+    assert_eq!(fx.ok(Some("checkout"), false, None), want);
+    // `--card` makes no difference to a task pack.
+    assert_eq!(fx.ok(Some("checkout"), true, None), want);
+    let list = fx.ok(None, false, None);
+    assert!(list.ends_with("\ntask packs: checkout"), "{list}");
+    write(&fx.home, "cards/repo/billing.md", "billing card\n");
+    let list = fx.ok(None, false, None);
+    assert!(
+        list.ends_with("\ntask packs: checkout\ncontract cards: billing"),
+        "{list}"
+    );
+
+    // Saving again replaces it.
+    let saved = fx
+        .save("checkout", None, &[&format!("{API}/audit/index.ts")])
+        .unwrap();
+    assert_eq!(saved, "saved task pack checkout (1 items)");
+    let audit = fx.hash(&format!("{API}/audit/index.ts"));
+    assert_eq!(
+        fx.ok(Some("checkout"), false, None),
+        format!("task pack checkout\n{API}/audit/index.ts:1-1  file  [{audit}]")
+    );
+
+    // Removed.
+    let remove = |name: &str| {
+        fx.run(Request {
+            remove: Some(name.to_string()),
+            ..Default::default()
+        })
+    };
+    assert_eq!(remove("checkout").unwrap(), "removed task pack checkout");
+    assert_eq!(
+        remove("checkout").unwrap_err().to_string(),
+        "no task pack named checkout in this repo"
+    );
+    assert!(fx.pack(Some("checkout"), false, None).is_err());
+    assert!(!fx.ok(None, false, None).contains("task packs:"));
+}
+
+#[test]
+fn a_task_pack_save_is_checked() {
+    let fx = cart("a_task_pack_save_is_checked");
+    let err = fx
+        .save("cart", None, &[&format!("{API}/catalog/index.ts")])
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "cart is a module; give the task pack another name"
+    );
+    let err = fx
+        .save(
+            "flow",
+            None,
+            &[
+                &format!("{API}/catalog/index.ts"),
+                &format!("{API}/cart/pricing.ts#nope"),
+                "no/such.ts",
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "not saved; these items do not resolve: {API}/cart/pricing.ts#nope (no symbol named nope in {API}/cart/pricing.ts), no/such.ts (no/such.ts is not a file in this worktree)"
+        )
+    );
+    assert!(fx.save("flow", None, &["a.ts:1-2#x#"]).is_err());
+    assert!(
+        fx.save("has space", None, &[&format!("{API}/catalog/index.ts")])
+            .is_err()
+    );
+    assert!(!fx.ok(None, false, None).contains("task packs:"));
+}
+
+#[test]
+fn task_pack_items_resolve_per_worktree_and_go_missing() {
+    let mut fx = cart("task_pack_items_resolve_per_worktree_and_go_missing");
+    let pricing_path = format!("{API}/cart/pricing.ts");
+    fx.save(
+        "flow",
+        None,
+        &[
+            &format!("{pricing_path}#priceOf"),
+            &format!("{API}/cart/model.ts#Cart"),
+            &format!("{API}/catalog/index.ts"),
+        ],
+    )
+    .unwrap();
+
+    // A second worktree where pricing.ts has two more lines on top.
+    let wt = fx._dir.join("wt2");
+    git(
+        &fx.root,
+        &["worktree", "add", "-q", "-b", "other", wt.to_str().unwrap()],
+    );
+    let changed = format!("// one\n// two\n{}", files()[2].1);
+    write(&wt, &pricing_path, &changed);
+    let c2 = git::discover(&wt).unwrap();
+    store::sync(&mut fx.store, &c2).unwrap();
+    beacon::index::index_worktree(&mut fx.store, &c2).unwrap();
+    let repo2 = Repo::load(&fx.home, &fx.store, &c2).unwrap();
+    let r = Request {
+        name: Some("flow".into()),
+        ..Default::default()
+    };
+    let other = pack::pack(&fx.store, &c2, &repo2, &fx.home, &fx.state, &r).unwrap();
+    let line = other.lines().nth(1).unwrap();
+    assert!(
+        line.starts_with(&format!(
+            "{pricing_path}:6-8  function priceOf(): number  ["
+        )),
+        "{other}"
+    );
+    let here = fx.ok(Some("flow"), false, None);
+    assert!(
+        here.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with(&format!("{pricing_path}:4-6  ")),
+        "{here}"
+    );
+
+    // The class goes after a commit: listed as missing, not served.
+    fx.commit(
+        &format!("{API}/cart/model.ts"),
+        Some("export type CartId = string;\n"),
+    );
+    let out = fx.ok(Some("flow"), false, None);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    assert_eq!(lines[3], format!("missing: {API}/cart/model.ts Cart"));
+    assert!(lines[2].starts_with(&format!("{API}/catalog/index.ts:1-1  file  [")));
+
+    // Every item gone: only missing lines.
+    fx.commit(&pricing_path, None);
+    fx.commit(&format!("{API}/catalog/index.ts"), None);
+    assert_eq!(
+        fx.ok(Some("flow"), false, None),
+        format!(
+            "task pack flow\nmissing: {pricing_path} priceOf\nmissing: {API}/cart/model.ts Cart\nmissing: {API}/catalog/index.ts"
+        )
+    );
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&fx.root)
+        .args(["worktree", "remove", "--force", wt.to_str().unwrap()])
+        .output();
+}
+
+#[test]
+fn a_task_pack_is_cut_to_its_budget() {
+    let mut files = files();
+    for i in 0..60 {
+        files.push((
+            format!("docs/part{i:02}.ts"),
+            "export const x = 1;\n".into(),
+        ));
+    }
+    let fx = fixture("task_budget", &files, PROFILE);
+    let items: Vec<String> = (0..60).map(|i| format!("docs/part{i:02}.ts")).collect();
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    fx.save("docs", None, &items).unwrap();
+    // The default task budget holds all 60.
+    let out = fx.ok(Some("docs"), false, None);
+    assert_eq!(out.lines().count(), 61, "{out}");
+    let out = fx.ok(Some("docs"), false, Some(100));
+    let lines: Vec<&str> = out.lines().collect();
+    let shown = lines.len() - 2;
+    assert_eq!(
+        lines[lines.len() - 1],
+        format!("… {} more left out (budget 100)", 60 - shown)
+    );
+    assert!(shown > 5, "{out}");
+    // `[budgets] task` sets the default.
+    let mut fx = fx;
+    write(
+        &fx.home,
+        "profiles/repo.toml",
+        &format!("{PROFILE}\n[budgets]\ntask = 100\n"),
+    );
+    fx.reload();
+    assert_eq!(fx.ok(Some("docs"), false, Some(100)), out);
+    let r = Request {
+        name: Some("docs".into()),
+        ..Default::default()
+    };
+    assert_eq!(fx.run(r).unwrap(), out);
+}
+
+#[test]
+fn a_name_resolves_to_a_module_then_a_task_pack_then_a_contract_card() {
+    let mut fx = cart("resolution_order");
+    write(&fx.home, "cards/repo/flow.md", "the flow contract\n");
+    assert_eq!(fx.ok(Some("flow"), false, None), "the flow contract");
+    fx.save("flow", None, &[&format!("{API}/catalog/index.ts")])
+        .unwrap();
+    assert!(
+        fx.ok(Some("flow"), false, None)
+            .starts_with("task pack flow\n")
+    );
+    // A module named like the task pack appears: the module wins.
+    fx.commit(
+        &format!("{API}/flow/index.ts"),
+        Some("export function go() {}\n"),
+    );
+    assert!(
+        fx.ok(Some("flow"), false, None)
+            .starts_with("module flow\n")
+    );
+    assert!(fx.ok(Some("flow"), true, None).starts_with("card flow\n"));
+}
+
+#[test]
+fn task_packs_in_a_repo_without_modules() {
+    let fx = fixture("tasks_without_modules", &files(), "");
+    fx.save("flow", None, &[&format!("{API}/catalog/index.ts")])
+        .unwrap();
+    assert_eq!(fx.ok(None, false, None), "task packs: flow");
+    assert!(
+        fx.ok(Some("flow"), false, None)
+            .starts_with("task pack flow\n")
+    );
+    // Without modules a proposal must span two top-level folders.
+    let group = [
+        a("cart/index.ts"),
+        a("catalog/index.ts"),
+        "tests/cart/cart.test.ts".to_string(),
+    ];
+    for s in ["s1", "s2", "s3"] {
+        for p in &group {
+            fx.touch(s, p, "read", 1);
+        }
+    }
+    assert!(
+        fx.proposals()
+            .starts_with("1. 3 files in folders apps, tests, touched together by 3 sessions\n"),
+        "{}",
+        fx.proposals()
+    );
+}
+
+// --- Proposals ---
+
+fn a(path: &str) -> String {
+    format!("{API}/{path}")
+}
+
+#[test]
+fn proposals_from_the_hook_log() {
+    let fx = cart("proposals_from_the_hook_log");
+    assert_eq!(
+        fx.proposals(),
+        "no proposals: the hooks have not recorded any sessions for this repo"
+    );
+    let group = [
+        a("cart/index.ts"),
+        a("cart/pricing.ts"),
+        a("catalog/index.ts"),
+        a("audit/index.ts"),
+    ];
+    for session in ["s1", "s2"] {
+        for (i, p) in group.iter().enumerate() {
+            fx.touch(session, p, if i == 0 { "edit" } else { "read" }, 1);
+        }
+    }
+    // Searches, files outside the view and sessions with one file do not count.
+    fx.touch("s1", &a("cart/model.ts"), "search", 1);
+    fx.touch("s1", "gone.ts", "read", 1);
+    fx.touch("s9", &a("cart/model.ts"), "read", 1);
+    assert_eq!(fx.proposals(), "no proposals yet");
+
+    for p in &group {
+        fx.touch("s3", p, "read", 2);
+    }
+    let want = format!(
+        "1. 4 files in modules audit, cart, catalog, touched together by 3 sessions
+   {}  (audit)
+   {}  (cart)
+   {}  (cart)
+   {}  (catalog)
+   approve: beacon pack --approve 1 --name <name>",
+        group[3], group[0], group[1], group[2]
+    );
+    assert_eq!(fx.proposals(), want);
+    assert_eq!(fx.proposals(), want);
+
+    // Approve saves the files; the proposal goes.
+    let r = Request {
+        approve: Some(1),
+        name: Some("flow".into()),
+        note: Some("cart with its neighbours".into()),
+        ..Default::default()
+    };
+    assert_eq!(fx.run(r).unwrap(), "saved task pack flow (4 items)");
+    let out = fx.ok(Some("flow"), false, None);
+    assert!(
+        out.starts_with("task pack flow  # cart with its neighbours\n"),
+        "{out}"
+    );
+    assert_eq!(out.lines().count(), 5, "{out}");
+    assert!(
+        out.lines().skip(1).all(|l| l.contains("  file  [")),
+        "{out}"
+    );
+    assert_eq!(fx.proposals(), "no proposals yet");
+    let r = Request {
+        approve: Some(1),
+        name: Some("again".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        fx.run(r).unwrap_err().to_string(),
+        "no proposal 1; there are 0: run beacon pack --proposals"
+    );
+}
+
+#[test]
+fn proposals_need_three_recent_sessions_across_modules() {
+    let mut files = files();
+    for i in 0..40 {
+        files.push((
+            a(&format!("catalog/extra{i:02}.ts")),
+            "export const x = 1;\n".into(),
+        ));
+    }
+    let fx = fixture("proposals_rules", &files, PROFILE);
+    let group = [
+        a("cart/index.ts"),
+        a("cart/pricing.ts"),
+        a("catalog/index.ts"),
+    ];
+    for p in &group {
+        fx.touch("s1", p, "read", 1);
+        fx.touch("s2", p, "read", 1);
+    }
+    // A third session that touched more than 40 files is ignored.
+    for p in &group {
+        fx.touch("big", p, "read", 1);
+    }
+    for i in 0..40 {
+        fx.touch("big", &a(&format!("catalog/extra{i:02}.ts")), "read", 1);
+    }
+    assert_eq!(fx.proposals(), "no proposals yet");
+    // So is one older than 30 days.
+    for p in &group {
+        fx.touch("old", p, "read", 31);
+    }
+    assert_eq!(fx.proposals(), "no proposals yet");
+    // One within the window makes the proposal.
+    for p in &group {
+        fx.touch("s3", p, "read", 29);
+    }
+    assert!(
+        fx.proposals()
+            .starts_with("1. 3 files in modules cart, catalog, touched together by 3 sessions\n")
+    );
+
+    // A group inside one module is no proposal.
+    let inside = [a("cart/index.ts"), a("cart/pricing.ts"), a("cart/model.ts")];
+    let fx = cart("proposals_one_module");
+    for s in ["s1", "s2", "s3"] {
+        for p in &inside {
+            fx.touch(s, p, "read", 1);
+        }
+    }
+    assert_eq!(fx.proposals(), "no proposals yet");
+
+    // A group already inside a saved task pack is left out.
+    let fx = cart("proposals_covered");
+    for s in ["s1", "s2", "s3"] {
+        for p in &group {
+            fx.touch(s, p, "read", 1);
+        }
+    }
+    assert!(fx.proposals().starts_with("1. 3 files"));
+    let mut items: Vec<String> = group.to_vec();
+    items.push(format!("{}#auditLog", a("audit/index.ts")));
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    fx.save("covered", None, &items).unwrap();
+    assert_eq!(fx.proposals(), "no proposals yet");
+}
+
+#[test]
+fn proposals_are_ordered_and_deterministic() {
+    let fx = cart("proposals_ordered");
+    let small = [
+        a("audit/index.ts"),
+        a("catalog/index.ts"),
+        a("cart/routes/a.ts"),
+    ];
+    let large = [
+        a("cart/index.ts"),
+        a("cart/pricing.ts"),
+        a("pricing/price.ts"),
+        a("cart/model.ts"),
+    ];
+    for s in ["a1", "a2", "a3"] {
+        for p in &small {
+            fx.touch(s, p, "read", 1);
+        }
+    }
+    for s in ["b1", "b2", "b3", "b4"] {
+        for p in &large {
+            fx.touch(s, p, "edit", 1);
+        }
+    }
+    let out = fx.proposals();
+    assert!(
+        out.starts_with("1. 4 files in modules cart, pricing, touched together by 4 sessions\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\n\n2. 3 files in modules audit, cart, catalog, touched together by 3 sessions\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("approve: beacon pack --approve 2 --name <name>"),
+        "{out}"
+    );
+    for _ in 0..3 {
+        assert_eq!(fx.proposals(), out);
+    }
 }
 
 // --- Through the daemon, the CLI and MCP ---
@@ -754,6 +1462,142 @@ decisions:
   - Carts never shrink. (#1)"
         ),
         "{out}"
+    );
+}
+
+#[test]
+fn task_packs_through_the_cli_and_mcp() {
+    let fx = cart("task_packs_through_the_cli_and_mcp");
+    let _guard = Guard(fx.home.clone());
+    let (root, home) = (fx.root.clone(), fx.home.clone());
+    let priced = format!("{API}/cart/pricing.ts#priceOf");
+    let catalog = format!("{API}/catalog/index.ts");
+
+    // Wrong combinations are usage errors, before any daemon is started.
+    for args in [
+        vec!["pack", "--save", "flow"],
+        vec!["pack", "cart", "extra"],
+        vec!["pack", "--note", "x", "cart"],
+        vec!["pack", "--remove", "x", "--proposals"],
+        vec!["pack", "--remove", "x", "cart"],
+        vec!["pack", "--approve", "1"],
+        vec!["pack", "--name", "x"],
+        vec!["pack", "--approve", "1", "--name", "x", "cart"],
+        vec!["pack", "--proposals", "cart"],
+        vec!["pack", "--card", "--save", "x", "a.ts"],
+        vec!["pack", "--save", "x", "a.ts", "--budget", "5"],
+        vec![
+            "pack",
+            "--save",
+            "x",
+            "a.ts",
+            "--approve",
+            "1",
+            "--name",
+            "y",
+        ],
+    ] {
+        let out = beacon(&root, &home, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+    }
+    assert!(Client::connect_existing(&home).unwrap().is_none());
+
+    let saved = stdout(&beacon(
+        &root,
+        &home,
+        &[
+            "pack", "--save", "flow", "--note", "the flow", &priced, &catalog,
+        ],
+    ));
+    assert_eq!(saved, "saved task pack flow (2 items)");
+    let served = stdout(&beacon(&root, &home, &["pack", "flow"]));
+    assert_eq!(served, fx.ok(Some("flow"), false, None));
+    assert!(
+        served.starts_with("task pack flow  # the flow\n"),
+        "{served}"
+    );
+    assert!(stdout(&beacon(&root, &home, &["pack"])).ends_with("\ntask packs: flow"));
+    assert_eq!(
+        stdout(&beacon(&root, &home, &["pack", "--proposals"])),
+        "no proposals: the hooks have not recorded any sessions for this repo"
+    );
+    let out = beacon(&root, &home, &["pack", "--save", "cart", &catalog]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["serve", "--mcp"])
+        .current_dir(&root)
+        .env("BEACON_HOME", &home)
+        .env("CLAUDE_CODE_SESSION_ID", "task-session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |id: u64, method: &str, params: Value| -> Value {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    // The tool definition is unchanged: task packs are reached through `name`.
+    let list = request(1, "tools/list", json!({}))["result"].clone();
+    let tool = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "pack")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        tool,
+        json!({
+            "name": "pack",
+            "description": "A module's context; card: its public surface; no name: list modules.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "card": {"type": "boolean"},
+                    "budget": {"type": "integer"}
+                }
+            }
+        })
+    );
+    assert!(beacon::mcp::overhead_tokens() <= 700);
+    let r = request(
+        2,
+        "tools/call",
+        json!({"name": "pack", "arguments": {"name": "flow"}}),
+    );
+    assert_eq!(r["result"]["content"][0]["text"], served.as_str(), "{r}");
+    // Managing fields are not passed through.
+    let r = request(
+        3,
+        "tools/call",
+        json!({"name": "pack", "arguments": {"remove": "flow"}}),
+    );
+    assert!(
+        r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("\ntask packs: flow"),
+        "{r}"
+    );
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    assert_eq!(
+        stdout(&beacon(&root, &home, &["pack", "--remove", "flow"])),
+        "removed task pack flow"
+    );
+    assert_eq!(
+        beacon(&root, &home, &["pack", "flow"]).status.code(),
+        Some(1)
     );
 }
 

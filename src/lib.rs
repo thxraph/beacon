@@ -27,4 +27,5 @@ pub mod schema;
 pub mod served;
 pub mod state;
 pub mod store;
+pub mod taskpack;
 pub mod transcript;
