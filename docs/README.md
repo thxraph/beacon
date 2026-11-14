@@ -7,6 +7,7 @@
 | [architecture.md](architecture.md) | How Beacon is built: the modules that exist today, the data they read and write, and what the spec adds next |
 | [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions |
 | [benchmark.md](benchmark.md) | The baseline report and the benchmark: suite layout, the monorepo suite, how a task is written and validated, what a run costs |
+| [profile.md](profile.md) | The per-repo profile file: its keys, where it is looked up, and the three module adapters |
 | [decisions/](decisions/) | Decision records, one file per decision (below) |
 
 The behaviour Beacon is meant to have is specified outside this repo, in the doc "Beacon spec v1". The docs here cover what has been built and decided since.
@@ -28,6 +29,7 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0010](decisions/0010-mcp-by-hand-and-state-file.md) | The MCP server is written by hand, the routing rule travels in its `instructions`, and the ledger lives in a separate versioned state file |
 | [0011](decisions/0011-docs-layer.md) | Markdown is indexed by heading without a parser; a section's range includes its sub-sections; docs text goes into the search table |
 | [0012](decisions/0012-run-output-trimming.md) | `beacon run` trims with one generic failure rule, keeps the tail first, and keeps 50 logs |
+| [0013](decisions/0013-profile-and-modules.md) | Where a profile is looked up, modules kept in memory, the manifest read as a fixed shape, picked modules boosting instead of restricting |
 | [0014](decisions/0014-index-cleanup.md) | Contents no worktree references are removed on `beacon index` and hourly, with no grace period and no vacuum |
 | [0015](decisions/0015-notes.md) | Notes live in the state file by repo and branch; handoffs are free text and the newest wins; dead ends expire after 14 days |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
