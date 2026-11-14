@@ -74,6 +74,13 @@ pub struct Schema {
     tables: Vec<Table>,
 }
 
+impl Schema {
+    /// How many `CREATE TABLE` statements were understood.
+    pub fn table_count(&self) -> usize {
+        self.tables.len()
+    }
+}
+
 #[derive(Debug)]
 struct Table {
     schema: Option<String>,

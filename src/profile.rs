@@ -152,7 +152,7 @@ fn same_dir(a: &str) -> String {
 
 /// The repository's folder name: the folder holding `.git`, or a bare repo's folder without a
 /// trailing `.git`.
-fn repo_name(common_dir: &str) -> String {
+pub fn repo_name(common_dir: &str) -> String {
     let dir = common_dir.trim_end_matches('/');
     match dir.strip_suffix("/.git") {
         Some(parent) => parent.rsplit('/').next().unwrap_or(parent).to_string(),

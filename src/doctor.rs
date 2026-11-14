@@ -1,0 +1,289 @@
+//! `beacon doctor`: one line per check of the Beacon home, the daemon, the grammars, the repo's
+//! index and profile, and Beacon's entries in Claude Code's user settings. Changes nothing
+//! (apart from starting the daemon). See docs/architecture.md#init-and-doctor.
+
+use crate::daemon::ExeStamp;
+use crate::settings::{self, Doc, POST_ARGS, SESSION_ARGS};
+use anyhow::Result;
+use std::path::Path;
+
+struct Report {
+    problems: usize,
+}
+
+impl Report {
+    fn ok(&self, what: impl std::fmt::Display) {
+        println!("ok  {what}");
+    }
+
+    fn problem(&mut self, what: impl std::fmt::Display, fix: impl std::fmt::Display) {
+        self.problems += 1;
+        println!("PROBLEM  {what}: {fix}");
+    }
+}
+
+/// Runs every check; returns whether all passed.
+pub fn run(claude_dir: Option<&Path>) -> Result<bool> {
+    let mut r = Report { problems: 0 };
+    let home = crate::home::dir()?;
+    let home_ok = check_home(&mut r, &home);
+    if home_ok {
+        check_daemon(&mut r, &home);
+    }
+    check_grammars(&mut r);
+    let cwd = std::env::current_dir()?;
+    match crate::git::discover(&cwd) {
+        Ok(c) if home_ok => check_repo(&mut r, &home, &c),
+        Ok(_) => println!("skipped the repo checks: the Beacon home is not usable"),
+        Err(_) => println!("skipped the repo checks: not inside a git worktree"),
+    }
+    let paths = settings::paths(claude_dir)?;
+    check_mcp(&mut r, &paths.mcp);
+    check_hooks(&mut r, &paths.settings);
+    Ok(r.problems == 0)
+}
+
+fn check_home(r: &mut Report, home: &Path) -> bool {
+    if !home.is_dir() {
+        r.problem(
+            format!("Beacon home {} does not exist", home.display()),
+            "run beacon init",
+        );
+        return false;
+    }
+    let probe = home.join(".doctor-probe");
+    let writable = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    if !writable {
+        r.problem(
+            format!("Beacon home {} is not writable", home.display()),
+            "fix its permissions",
+        );
+        return false;
+    }
+    r.ok(format!("Beacon home {} is writable", home.display()));
+    let db = home.join("state.db");
+    let opened = crate::state::State::open_read_only(&db).and_then(|s| match s {
+        Some(s) => Ok(Some(s.conn().pragma_query_value(
+            None,
+            "user_version",
+            |row| row.get::<_, i64>(0),
+        )?)),
+        None => Ok(None),
+    });
+    match opened {
+        Ok(Some(v)) => r.ok(format!("state.db opens (version {v})")),
+        Ok(None) => r.ok("state.db not created yet (the first call creates it)"),
+        Err(e) => r.problem(
+            format!("state.db does not open ({e:#})"),
+            "move it aside; the notes and ledger in it are lost",
+        ),
+    }
+    true
+}
+
+fn check_daemon(r: &mut Report, home: &Path) {
+    let ping = crate::client::Client::connect(home)
+        .and_then(|mut c| c.call("ping", serde_json::Value::Null));
+    match ping {
+        Err(e) => r.problem(
+            format!("the daemon does not answer ({e:#})"),
+            "see <home>/daemon.log, then run beacon daemon --stop",
+        ),
+        Ok(p) => {
+            let theirs: Option<ExeStamp> = serde_json::from_value(p["exe_stamp"].clone()).ok();
+            if theirs.is_some() && theirs == ExeStamp::current().ok() {
+                r.ok(format!(
+                    "the daemon answers (pid {}) and runs this build",
+                    p["pid"]
+                ));
+            } else {
+                r.problem(
+                    "the daemon runs another build",
+                    "run beacon daemon --stop; the next call starts this one",
+                );
+            }
+        }
+    }
+}
+
+fn check_grammars(r: &mut Report) {
+    let mut ex = crate::index::Extractor::default();
+    for (name, path, src) in [
+        (
+            "TypeScript",
+            "doctor.ts",
+            "export function probe(): number { return 1; }\n",
+        ),
+        (
+            "TSX",
+            "doctor.tsx",
+            "export function Probe() { return <div />; }\n",
+        ),
+        ("SQL", "doctor.sql", "CREATE TABLE probe (id integer);\n"),
+    ] {
+        let found = ex
+            .extract(path, src.as_bytes())
+            .symbols
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case("probe"));
+        if found {
+            r.ok(format!("the {name} grammar parses"));
+        } else {
+            r.problem(
+                format!("the {name} grammar found nothing in a sample"),
+                "rebuild Beacon",
+            );
+        }
+    }
+}
+
+fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
+    // `status` answers from the store without refreshing it.
+    let status = crate::client::Client::connect(home)
+        .and_then(|mut client| client.call("status", serde_json::json!({"cwd": c.root.as_str()})));
+    let status = match status {
+        Ok(v) => v.as_str().unwrap_or_default().to_string(),
+        Err(e) => {
+            r.problem(
+                format!("the daemon cannot answer for {} ({e:#})", c.root),
+                "fix the error above",
+            );
+            return;
+        }
+    };
+    let line = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(str::to_string)
+    };
+    if status.contains("never synced") {
+        r.problem(format!("{} was never indexed", c.root), "run beacon index");
+    } else {
+        let pending = line("blobs: ")
+            .and_then(|b| {
+                b.split(", ")
+                    .find_map(|p| p.strip_suffix(" not yet indexed").map(str::to_string))
+            })
+            .unwrap_or_else(|| "?".to_string());
+        r.ok(format!(
+            "{} is indexed; {pending} contents not yet indexed",
+            c.root
+        ));
+    }
+    let loaded = match crate::profile::find(home, c) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            r.problem("no profile", "run beacon init");
+            return;
+        }
+        Err(e) => {
+            r.problem(format!("a profile does not parse ({e:#})"), "fix that file");
+            return;
+        }
+    };
+    r.ok(format!("profile {} parses", loaded.file.display()));
+    match loaded.profile.modules.adapter {
+        None => r.ok("no module adapter"),
+        Some(a) => {
+            let count = line("modules: ")
+                .and_then(|m| m.split(' ').next().and_then(|n| n.parse::<usize>().ok()))
+                .unwrap_or(0);
+            if count == 0 {
+                r.problem(
+                    format!("the {} adapter found no modules", a.name()),
+                    "fix [modules] in the profile",
+                );
+            } else {
+                r.ok(format!("{count} modules ({})", a.name()));
+            }
+        }
+    }
+    if let Some(source) = &loaded.profile.schema.source {
+        if Path::new(&c.root).join(source).is_file() {
+            r.ok(format!("schema source {source} exists"));
+        } else {
+            r.problem(
+                format!("schema source {source} is not a file of the worktree"),
+                "fix [schema] source in the profile",
+            );
+        }
+    }
+}
+
+fn load(r: &mut Report, path: &Path) -> Option<Doc> {
+    match Doc::load(path) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            r.problem(format!("{} ({e:#})", path.display()), "fix the file");
+            None
+        }
+    }
+}
+
+fn check_mcp(r: &mut Report, file: &Path) {
+    let Some(doc) = load(r, file) else { return };
+    let Some(entry) = settings::mcp_server(&doc) else {
+        r.problem(
+            format!("no MCP server `beacon` in {}", file.display()),
+            "run beacon init",
+        );
+        return;
+    };
+    let command = entry["command"].as_str().unwrap_or_default();
+    if !Path::new(command).is_file() {
+        r.problem(
+            format!("the MCP server `beacon` runs {command:?}, which does not exist"),
+            "run beacon init from the Beacon you want to use",
+        );
+        return;
+    }
+    r.ok(format!("MCP server `beacon` in {}", file.display()));
+    let same = std::env::current_exe()
+        .ok()
+        .and_then(|e| std::fs::canonicalize(e).ok())
+        == std::fs::canonicalize(command).ok();
+    if !same {
+        println!("note: the MCP server `beacon` runs {command}, not this executable");
+    }
+}
+
+fn check_hooks(r: &mut Report, file: &Path) {
+    let Some(doc) = load(r, file) else { return };
+    let fix = "run beacon init";
+    match settings::beacon_hooks(&doc, "SessionStart", &SESSION_ARGS).first() {
+        None => r.problem(format!("no SessionStart hook in {}", file.display()), fix),
+        Some((group, _)) if covers_resume(group["matcher"].as_str().unwrap_or_default()) => r
+            .problem(
+                "the SessionStart hook also runs on resume",
+                "run beacon init to set its matcher",
+            ),
+        Some(_) => r.ok("SessionStart hook (not on resume)"),
+    }
+    match settings::beacon_hooks(&doc, "PostToolUse", &POST_ARGS).first() {
+        None => r.problem(format!("no PostToolUse hook in {}", file.display()), fix),
+        Some((_, h)) if h["async"] != serde_json::Value::Bool(true) => r.problem(
+            "the PostToolUse hook does not run in the background",
+            "run beacon init to mark it async",
+        ),
+        Some(_) => r.ok("PostToolUse hook (in the background)"),
+    }
+}
+
+/// Whether a `SessionStart` matcher lets `resume` through: empty or `*` matches everything,
+/// a list matches its items, anything else is treated as a regular expression that does when
+/// it names `resume` or uses `.`.
+fn covers_resume(matcher: &str) -> bool {
+    let m = matcher.trim();
+    if m.is_empty() || m == "*" {
+        return true;
+    }
+    let plain = m
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_- ,|".contains(c));
+    if plain {
+        return m.split(['|', ',']).any(|w| w.trim() == "resume");
+    }
+    m.contains("resume") || m.contains('.')
+}

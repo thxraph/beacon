@@ -5,13 +5,26 @@ use std::path::PathBuf;
 use time::{Duration, OffsetDateTime};
 
 fn main() {
-    let name = match Cli::parse().command {
-        Command::Init => "init",
-        Command::Index => return exit_on_error("index", call("index", json!({}))),
+    match Cli::parse().command {
+        Command::Init {
+            claude_dir,
+            yes,
+            no_install,
+            uninstall,
+        } => {
+            let opts = beacon::init::Options {
+                claude_dir,
+                yes,
+                no_install,
+                uninstall,
+            };
+            exit_on_error("init", beacon::init::run(&opts))
+        }
+        Command::Index => exit_on_error("index", call("index", json!({}))),
         Command::Status => {
             let result = call("status", json!({}));
             println!("{}", daemon_status());
-            return exit_on_error("status", result);
+            exit_on_error("status", result)
         }
         Command::Locate {
             query,
@@ -21,7 +34,7 @@ fn main() {
         } => {
             let kind = kind.and_then(|k| k.to_possible_value().map(|v| v.get_name().to_string()));
             let params = json!({"text": query, "module": module, "kind": kind, "budget": budget});
-            return exit_on_error("locate", call("locate", params));
+            exit_on_error("locate", call("locate", params))
         }
         Command::Pack {
             name,
@@ -56,7 +69,7 @@ fn main() {
             let params = json!({"name": name, "card": card, "budget": budget, "save": save,
                 "note": note, "items": items, "remove": remove, "proposals": proposals,
                 "approve": approve});
-            return exit_on_error("pack", call("pack", params));
+            exit_on_error("pack", call("pack", params))
         }
         Command::Read {
             target,
@@ -66,15 +79,15 @@ fn main() {
         } => {
             let params =
                 json!({"target": target, "symbol": symbol, "budget": budget, "again": again});
-            return exit_on_error("read", call("read", params));
+            exit_on_error("read", call("read", params))
         }
         Command::Schema { name, budget } => {
             let params = json!({"name": name, "budget": budget});
-            return exit_on_error("schema", call("schema", params));
+            exit_on_error("schema", call("schema", params))
         }
         Command::Impact { target, budget } => {
             let params = json!({"target": target, "budget": budget});
-            return exit_on_error("impact", call("impact", params));
+            exit_on_error("impact", call("impact", params))
         }
         Command::Run { budget, command } => {
             match beacon::home::dir().and_then(|home| beacon::run::run(&home, &command, budget)) {
@@ -113,9 +126,9 @@ fn main() {
             let kind = kind.and_then(|k| k.to_possible_value().map(|v| v.get_name().to_string()));
             let params = json!({"kind": kind, "text": text, "module": module,
                 "pointers": pointer, "list": list, "delete": delete});
-            return exit_on_error("note", call("note", params));
+            exit_on_error("note", call("note", params))
         }
-        Command::Ledger { days } => return exit_on_error("ledger", ledger(days)),
+        Command::Ledger { days } => exit_on_error("ledger", ledger(days)),
         Command::Bench {
             suite,
             task,
@@ -140,7 +153,6 @@ fn main() {
                     std::process::exit(1);
                 }
             }
-            return;
         }
         Command::Baseline {
             logs,
@@ -152,17 +164,21 @@ fn main() {
                 eprintln!("beacon baseline: {e:#}");
                 std::process::exit(1);
             }
-            return;
         }
-        Command::Doctor => "doctor",
+        Command::Doctor { claude_dir } => match beacon::doctor::run(claude_dir.as_deref()) {
+            Ok(true) => (),
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                eprintln!("beacon doctor: {e:#}");
+                std::process::exit(1);
+            }
+        },
         Command::Serve { .. } => {
-            return exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve));
+            exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve))
         }
-        Command::Hook { event } => return hook(event),
-        Command::Daemon { stop } => return exit_on_error("daemon", daemon(stop)),
-    };
-    eprintln!("beacon {name}: not implemented yet");
-    std::process::exit(2);
+        Command::Hook { event } => hook(event),
+        Command::Daemon { stop } => exit_on_error("daemon", daemon(stop)),
+    }
 }
 
 fn exit_on_error(name: &str, result: anyhow::Result<()>) {
