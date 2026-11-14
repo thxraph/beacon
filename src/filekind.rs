@@ -35,7 +35,7 @@ pub fn classify(path: &str) -> FileKind {
         FileKind::Generated
     } else if name.contains(".test.") || name.contains(".spec.") || in_dir(TEST_DIRS) {
         FileKind::Test
-    } else if ext == "md" || ext == "mdx" {
+    } else if ext == "md" || ext == "mdx" || ext == "markdown" {
         FileKind::Docs
     } else if ["json", "yaml", "yml", "toml"].contains(&ext) {
         FileKind::Config

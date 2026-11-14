@@ -68,7 +68,7 @@ A change is done when the format check, the lint and the tests pass on Windows a
 ## Rules for this repo
 
 - Work on `dev`. Branch from `dev` and merge back into `dev`; never commit to `main`.
-- Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1) and `src/bench.rs` (shell helper). Store paths repo-relative with `/`.
+- Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1) `src/bench.rs` (shell helper) and `src/run.rs` (program lookup, signal exit status). Store paths repo-relative with `/`.
 - Beacon's own state lives in `~/.beacon/`. It never writes into a repo it indexes; `beacon bench` makes worktrees only from the suite's own copy of a repo.
 - No real session-log content and no code from indexed repos goes into this repo; test fixtures are synthetic.
 - Add a dependency in the change that first uses it.
@@ -131,6 +131,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows.
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
+- `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
+- `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.
 - `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
 - `src/budget.rs`: the token estimate (bytes / 4) and the default answer budget.
 - `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
@@ -143,7 +145,11 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
 - `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger; `beacon ledger`'s report.
 - `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
-- `tests/fixtures/`: synthetic TypeScript, TSX and SQL samples for the golden tests.
+- `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests.
+- `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
+- `src/run.rs`: `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget.
+- `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs.
+- `tests/run.rs`: `beacon run` tests.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.
 - `tests/store.rs`: sync tests against throwaway git repos.

@@ -2,6 +2,7 @@
 
 use crate::budget::DEFAULT_BUDGET;
 use crate::git::{Checkout, SharedReader};
+use crate::index::md::is_markdown;
 use crate::locate::{file_text, worktree};
 use crate::pointer::{self, Pointer};
 use crate::store::{self, File, Store, StoredSymbol};
@@ -31,6 +32,21 @@ pub fn read(store: &Store, checkout: &Checkout, t: &Target) -> Result<String> {
     if let Some(name) = &t.symbol {
         let path = pointer::normalize(&t.target);
         let f = find(&path)?;
+        if is_markdown(&path) {
+            let found = crate::docs::named(store, f, name)?;
+            let Some(s) = found.first() else {
+                bail!("no section named {name} in {path}");
+            };
+            let mut out = render(checkout, f, s.start, s.end, "", budget)?;
+            if found.len() > 1 {
+                out.push_str(&format!(
+                    "
+… {} more sections named {name} in this file",
+                    found.len() - 1
+                ));
+            }
+            return Ok(out);
+        }
         let (parent, base) = match name.rsplit_once('.') {
             Some((p, n)) => (Some(p), n),
             None => (None, name.as_str()),
@@ -56,7 +72,11 @@ pub fn read(store: &Store, checkout: &Checkout, t: &Target) -> Result<String> {
     let f = find(&p.path)?;
     match &p.hash {
         Some(h) if !pointer::hex(&f.hash).starts_with(h.as_str()) => {
-            let (start, end) = moved(store, f, &p, h)?;
+            let (start, end) = if is_markdown(&f.path) {
+                crate::docs::moved(store, f, &p, h)?
+            } else {
+                moved(store, f, &p, h)?
+            };
             render(checkout, f, start, end, "  (moved)", budget)
         }
         _ => render(checkout, f, p.start, p.end, "", budget),

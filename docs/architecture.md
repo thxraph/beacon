@@ -19,10 +19,11 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/client.rs` | The client a session uses: connects, starts the daemon on demand, and replaces it when the binary changed. |
 | `src/git.rs` | Finds the worktree for a folder and reads its index entries, working-tree changes and blobs through gix. Never writes to the repo. |
 | `src/store/` | The SQLite index database: schema, open, sync of one worktree's view, and the effective path-to-blob view. |
-| `src/index/` | The indexer. Reads each not-yet-indexed blob, parses it with tree-sitter and stores its symbols, import edges and full-text row. |
+| `src/index/` | The indexer. Reads each not-yet-indexed blob, parses it with tree-sitter and stores its symbols, import edges and full-text row; `md.rs` splits Markdown into sections. |
 | `src/budget.rs` | The token estimate (bytes divided by four, rounded up) and the default budget of 800. |
 | `src/pointer.rs` | Formats and parses the pointer line. |
 | `src/locate.rs` | `locate`: finds and ranks candidates in one worktree's effective view and cuts them to the budget. |
+| `src/docs.rs` | The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read` uses. |
 | `src/read.rs` | `read`: the source lines a pointer or a path and symbol name, following a stale pointer to the moved symbol. |
 | `src/ops.rs` | The daemon's handler: `index`, `status`, `locate` and `read` for the caller's worktree, the refresh window, and a ledger row per `locate` and `read`. |
 | `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate` and `read` to the daemon. |
@@ -53,6 +54,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
 | `~/.beacon/state.db` | The ledger (below). Original data: never dropped |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
+| `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
 
 ## The index store
@@ -67,6 +69,7 @@ Everything derived from file content is stored once per git blob hash, so identi
 | `view` | Worktree, path, source | The hash at that path. Source 0 = git index entry, 1 = overlay (modified, untracked, or deleted with a NULL hash) |
 | `symbol` | Id | A blob's top-level declarations and class members: name, kind, parent, signature, line range, exported flag and doc line |
 | `import_edge` | Blob | Each module specifier the blob imports, as written |
+| `doc_section` | Id | A Markdown blob's sections: level, trail, start line, end line and own end line (see Docs layer) |
 | `text_fts` | Rowid = blob id | FTS5 trigram index of the blob's text. Contentless: the text itself stays in git |
 
 `store::sync` brings one worktree up to date in a single transaction: it re-reads the git index only if that file changed, replaces the overlay from a fresh status, and adds unseen hashes to `blob`. `store::effective` returns the view with the overlay applied.
@@ -95,16 +98,16 @@ src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  [2c86f1a]
 
 The path is repo-relative with `/`, lines are 1-based and inclusive, and the bracket holds the first 7 hex characters of the blob hash the pointer was built from. The signature is the stored one without a leading `export` or `export default`; a method gets its class before its name. `  # <doc>` is there only when the symbol has a doc line. A text hit outside any symbol shows the matching line instead (trimmed, at most 160 characters), and a file hit shows `file` over the whole file. `pointer::parse` accepts a whole line or just `path:start-end`, with or without `[hash]`.
 
-**Finding candidates.** Only the caller's effective view counts (the overlay wins), and only indexed blobs of the asked kind: `code` by default, `tests` for test files. `docs` answers `docs are not indexed yet`; `--module` is an error until profiles exist. The query is split on whitespace and terms shorter than 2 characters are dropped.
+**Finding candidates.** Only the caller's effective view counts (the overlay wins), and only indexed blobs of the asked kind: `code` by default, `tests` for test files. `docs` is answered by the docs layer (below); `--module` is an error until profiles exist. The query is split on whitespace and terms shorter than 2 characters are dropped.
 
 | Stage | Finds | Score |
 | --- | --- | --- |
 | 1 | Symbol name equal to the whole query | 100 (same case), 90 (ignoring case) |
 | 2 | Symbol name equal to, starting with or containing a term, ignoring case | 80, 60, 45; +10 per further term in the name, signature or doc |
 | 3 | Blobs containing every term of 3+ characters (FTS, the 30 best); each matching line points at the smallest symbol around it | 35, +3 per extra matching line in that symbol (at most +15); 25 for a line outside any symbol; at most 3 per file |
-| 4 | Files whose path contains a term | 20 |
+| 4 | Files whose path contains a term | 20; 70 when the file name up to its first `.` equals the whole query or a term, ignoring case |
 
-Every candidate whose path contains a term gets +8. Stage 1 hits always rank first. Ties go to exported symbols, then code before tests, then the shorter path, the path, the start line. One pointer is kept per path and start line, the best scored.
+Every candidate whose path contains a term gets +8. Stage 1 hits always rank first. With two or more terms the others are then ordered by coverage before score: the number of distinct terms found, ignoring case, in the hit's own text or its path (a symbol's name, parent, signature and doc; a text hit's line, or its enclosing symbol's name, parent, signature and doc; nothing but the path for a file hit). Ties go to exported symbols, then code before tests, then the shorter path, the path, the start line. One pointer is kept per path and start line, the best scored.
 
 **The budget cut.** Lines are added in rank order while the estimated tokens of the answer stay within the budget (800 by default), always at least one. If any were cut, a last line says `… N more left out (budget B)`. Nothing found gives `nothing found for "<query>"`.
 
@@ -144,10 +147,39 @@ The query text and any served content are never stored. The daemon writes one ro
 
 `beacon ledger [--days N]` (default 14) opens the file read-only, without the daemon, and works outside a repo. It prints the totals, a table by tool (calls, failed, bytes served, tokens, median ms), the 20 most recent sessions (first and last time in UTC, calls, tokens), and the fixed overhead per session from the size cap above. With no file or no rows in the window it prints `no calls recorded`.
 
+## Docs layer
+
+Decision [0011](decisions/0011-docs-layer.md) records why it works this way.
+
+**Sections.** Files of kind `docs` ending in `.md`, `.mdx` or `.markdown` are indexed: their text goes into `text_fts` like code, and `index::md` splits them by line into sections. A heading is an ATX heading (`#` to `######` followed by a space or end of line, at most three leading spaces, a closing run of `#` dropped); lines inside ``` or ~~~ fences are never headings. Each heading is one section, and non-blank text before the first heading is a level-0 section `(top)` starting at line 1. A section's trail is the headings from the top down to it joined with ` > ` (`Guide > Install > On Linux`). It has two end lines: `end_line`, the line before the next heading of the same or a higher level, so its range includes its sub-sections; and `own_end`, the line before the next heading of any level. `beacon status` shows `doc sections: N` and `beacon index` reports the sections written.
+
+**`locate --kind docs`.** Docs never appear for the default kind. Terms are those of `locate`, matched ignoring case. Candidates and scores:
+
+| Finds | Score |
+| --- | --- |
+| Last heading of the trail equal to the whole query | 100 |
+| Trail containing every term | 80 |
+| Trail containing some term | 50, +10 per further term |
+| A line containing a term of 3+ characters, in a blob holding all of them (FTS, the 30 best); the line counts for the section whose own range holds it | 35, +3 per extra matching line (at most +15); at most 3 sections per file |
+| A file whose path contains a term: its first section | 20 |
+
+A section found several ways keeps its best score. Results sort by the number of distinct terms found in the trail, the path and the section's matching lines, then score, then lower level, shorter path, path, start line. One pointer per path and start line. A pointer is `path:start-end_line  <trail>  [hash7]`, cut to the budget as for code.
+
+**`read` on Markdown.** A pointer whose hash matches is served as for code. A stale one is followed by trail: the section that started at the pointer's line in the old blob, then the section with the same trail in the current file (the nearest to the old line), marked `(moved)`; otherwise the usual `stale pointer` error, which a renamed heading gives. `read <path> <name>` returns the section whose trail equals the name, or else whose last heading does, ignoring case, with a note line when several match, or `no section named <name> in <path>`.
+
+## beacon run
+
+`beacon run [--budget N] -- <program> [args...]` runs a test or build command and prints only what an agent needs. Decision [0012](decisions/0012-run-output-trimming.md) records why.
+
+- **Running.** The program is started directly, without a shell and without the daemon, in the current folder with stdin closed. Stdout and stderr are read line by line by two threads into one buffer, so they interleave as closely as two pipes allow. On Windows a bare name (no separator, no extension) is looked up on `PATH` with each `PATHEXT` extension, so `pnpm` finds `pnpm.cmd`. A program that cannot start gives `beacon run: cannot start <program>: <reason>` and exit 127; otherwise Beacon exits with the command's status (128 plus the signal number when a signal ended it on Unix).
+- **The log.** Everything the command printed goes unchanged to `<home>/logs/run-<UTC yyyymmddThhmmssZ>-<pid>.log`. Before each run all but the 50 newest `run-*.log` files (by name, which sorts by time) are deleted.
+- **The answer.** A header `exit <status> after <seconds> s; <N> lines; full log: <path>`, then the output with ANSI escapes removed and invalid UTF-8 replaced. If header and output fit in the budget (800 tokens by default, bytes / 4) the whole output follows. Otherwise the last 15 lines are kept, and on a non-zero exit failure blocks are added from the top (a failure line with 2 lines before and 6 after) until the next block would not fit; every run of skipped lines becomes `… <n> lines left out`.
+- **A failure line** contains `FAIL`, `failed`, `✗`, `×`, `✖`, `not ok`, `panicked at`, `AssertionError`, `Traceback`, or `error` in any case directly followed by `:` or `[` (so `TypeError:` counts too). The list is `FAILURE_MARKS` in `src/run.rs`.
+
 ## What comes next (from the spec)
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Tools.** `pack`, `schema`, `impact`, `note` and `run`, each answering under a token budget, added to the MCP server next to `locate` and `read`.
+- **Tools.** `pack`, `schema`, `impact` and `note`, each answering under a token budget, added to the MCP server next to `locate` and `read`.
 
 The order these are built in is in [build-plan.md](build-plan.md).

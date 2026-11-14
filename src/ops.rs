@@ -156,7 +156,7 @@ impl Inner {
         *entry = (Instant::now(), entry.1 + 1);
         Ok(format!(
             "synced {}: index {}, {} tracked, {} tracked changed, {} overlay, {} new blobs, {synced} ms\n\
-             indexed {} blobs, {} skipped, {} left pending, {} symbols, {} import edges, {} ms",
+             indexed {} blobs, {} skipped, {} left pending, {} symbols, {} import edges, {} doc sections, {} ms",
             checkout.root,
             if s.index_reread {
                 "reread"
@@ -172,6 +172,7 @@ impl Inner {
             i.left_pending,
             i.symbols,
             i.import_edges,
+            i.doc_sections,
             i.millis
         ))
     }
@@ -188,14 +189,15 @@ impl Inner {
         out.push_str(&format!(
             "\ntracked files: {}\noverlay entries: {}\n\
              blobs: {} known, {} indexed, {} skipped, {} not yet indexed\n\
-             symbols: {}\nrefreshes by this daemon: {refreshes}",
+             symbols: {}\ndoc sections: {}\nrefreshes by this daemon: {refreshes}",
             info.tracked,
             info.overlay,
             info.blobs,
             info.indexed,
             info.skipped,
             info.unindexed,
-            info.symbols
+            info.symbols,
+            info.doc_sections
         ));
         Ok(out)
     }

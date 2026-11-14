@@ -592,7 +592,7 @@ fn skipped_files_get_state_2_and_no_rows() {
             ("src/binary.ts", b"export const x = 1;\0\n"),
             ("src/big.ts", &big),
             ("package.json", b"{ \"name\": \"import x from 'y'\" }\n"),
-            ("README.md", b"# Title\n"),
+            ("notes.txt", b"# Title\n"),
             ("db/migrations/001_init.sql", b"CREATE TABLE t (id int);\n"),
             ("src/ok.ts", b"import x from 'y';\nexport const ok = x;\n"),
         ],
@@ -611,7 +611,7 @@ fn skipped_files_get_state_2_and_no_rows() {
         "src/binary.ts",
         "src/big.ts",
         "package.json",
-        "README.md",
+        "notes.txt",
         "db/migrations/001_init.sql",
     ] {
         assert_eq!(blob_rows(&db, &hash_object(&repo, f)), (2, 0, 0, 0), "{f}");

@@ -44,6 +44,9 @@ struct Hit {
     start: usize,
     end: usize,
     body: String,
+    /// The hit's own text, lower case, besides its path; used to count the terms it covers.
+    own: String,
+    covered: usize,
 }
 
 /// The worktree's row id, or an error saying it was never indexed.
@@ -73,7 +76,7 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
     let want = match q.kind.unwrap_or_default() {
         Kind::Code => "code",
         Kind::Tests => "test",
-        Kind::Docs => return Ok("docs are not indexed yet".to_string()),
+        Kind::Docs => return crate::docs::locate(store, checkout, q),
     };
     let budget = q.budget.unwrap_or(DEFAULT_BUDGET);
     let whole = q.text.trim();
@@ -137,32 +140,44 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
                 };
                 let found = text_hits(&text, &store::symbols_of(store, blob)?, &long);
                 for &file in at {
-                    hits.extend(found.iter().map(|(score, exported, start, end, body)| Hit {
-                        stage1: false,
-                        score: *score,
-                        exported: *exported,
-                        file,
-                        start: *start,
-                        end: *end,
-                        body: body.clone(),
-                    }));
+                    hits.extend(
+                        found
+                            .iter()
+                            .map(|(score, exported, start, end, body, own)| Hit {
+                                stage1: false,
+                                score: *score,
+                                exported: *exported,
+                                file,
+                                start: *start,
+                                end: *end,
+                                body: body.clone(),
+                                own: own.clone(),
+                                covered: 0,
+                            }),
+                    );
                 }
             }
         }
     }
 
-    // Stage 4: paths.
+    // Stage 4: paths; a file whose name's stem is the query or a term scores higher.
+    let whole_lower = whole.to_lowercase();
     for (file, f) in files.iter().enumerate() {
         let path = f.path.to_lowercase();
         if terms.iter().any(|t| path.contains(t.as_str())) {
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            let stem = name.split('.').next().unwrap_or(name);
+            let named = stem == whole_lower || terms.iter().any(|t| t == stem);
             hits.push(Hit {
                 stage1: false,
-                score: 20,
+                score: if named { 70 } else { 20 },
                 exported: false,
                 file,
                 start: 1,
                 end: f.lines.max(1),
                 body: "file".to_string(),
+                own: String::new(),
+                covered: 0,
             });
         }
     }
@@ -172,11 +187,19 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
         if terms.iter().any(|t| path.contains(t.as_str())) {
             h.score += 8;
         }
+        if terms.len() >= 2 {
+            let distinct: HashSet<&String> = terms
+                .iter()
+                .filter(|t| h.own.contains(t.as_str()) || path.contains(t.as_str()))
+                .collect();
+            h.covered = distinct.len();
+        }
     }
     hits.sort_by(|a, b| {
         let (fa, fb) = (&files[a.file], &files[b.file]);
-        (Reverse(a.stage1), Reverse(a.score), Reverse(a.exported))
-            .cmp(&(Reverse(b.stage1), Reverse(b.score), Reverse(b.exported)))
+        let key = |h: &Hit| (Reverse(h.stage1), Reverse(h.covered), Reverse(h.score));
+        (key(a), Reverse(a.exported))
+            .cmp(&(key(b), Reverse(b.exported)))
             .then((fa.kind != "code").cmp(&(fb.kind != "code")))
             .then(fa.path.len().cmp(&fb.path.len()))
             .then(fa.path.cmp(&fb.path))
@@ -263,15 +286,30 @@ fn symbol_hit(s: &StoredSymbol, file: usize, stage1: bool, score: i32) -> Hit {
         start: s.start,
         end: s.end,
         body: pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref()),
+        own: own_text(s),
+        covered: 0,
     }
 }
 
-/// The text stage for one file: (score, exported, start, end, body), at most three, best first.
+/// A symbol's name, parent, signature and doc, lower case.
+fn own_text(s: &StoredSymbol) -> String {
+    format!(
+        "{} {} {} {}",
+        s.name,
+        s.parent.as_deref().unwrap_or(""),
+        s.signature,
+        s.doc.as_deref().unwrap_or("")
+    )
+    .to_lowercase()
+}
+
+/// The text stage for one file: (score, exported, start, end, body, own text), at most three,
+/// best first.
 fn text_hits(
     text: &str,
     symbols: &[StoredSymbol],
     terms: &[String],
-) -> Vec<(i32, bool, usize, usize, String)> {
+) -> Vec<(i32, bool, usize, usize, String, String)> {
     let mut in_symbol: HashMap<usize, usize> = HashMap::new();
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -290,7 +328,8 @@ fn text_hits(
             Some(k) => *in_symbol.entry(k).or_default() += 1,
             None => {
                 let shown: String = line.trim().chars().take(LINE_CHARS).collect();
-                out.push((25, false, n, n, shown));
+                let own = shown.to_lowercase();
+                out.push((25, false, n, n, shown, own));
             }
         }
     }
@@ -299,7 +338,7 @@ fn text_hits(
         let score = 35 + (3 * (count as i32 - 1)).min(15);
         let body =
             pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());
-        out.push((score, s.exported, s.start, s.end, body));
+        out.push((score, s.exported, s.start, s.end, body, own_text(s)));
     }
     out.sort_by_key(|h| (Reverse(h.0), h.2));
     out.truncate(TEXT_PER_FILE);

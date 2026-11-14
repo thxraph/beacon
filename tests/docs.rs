@@ -1,0 +1,380 @@
+//! The docs layer: Markdown sections, `locate --kind docs` and `read` of sections, against
+//! synthetic fixtures and throwaway git repos.
+
+use beacon::git::{self, Checkout};
+use beacon::index::md::{Section, sections};
+use beacon::index::{self, IndexStats};
+use beacon::locate::{Kind, Query, locate};
+use beacon::read::{Target, read};
+use beacon::store::{self, Store};
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/md")
+            .join(name),
+    )
+    .unwrap()
+}
+
+fn rows(text: &str) -> Vec<(u8, String, usize, usize, usize)> {
+    sections(text)
+        .into_iter()
+        .map(|s: Section| (s.level, s.trail, s.start_line, s.end_line, s.own_end))
+        .collect()
+}
+
+fn row(
+    level: u8,
+    trail: &str,
+    start: usize,
+    end: usize,
+    own: usize,
+) -> (u8, String, usize, usize, usize) {
+    (level, trail.to_string(), start, end, own)
+}
+
+#[test]
+fn splitter_golden() {
+    assert_eq!(
+        rows(&fixture("guide.md")),
+        vec![
+            row(0, "(top)", 1, 2, 2),
+            row(1, "Guide", 3, 27, 6),
+            row(2, "Guide > Install", 7, 19, 15),
+            row(3, "Guide > Install > On Linux", 16, 19, 19),
+            row(2, "Guide > Usage", 20, 27, 27),
+            row(1, "Appendix", 28, 29, 29),
+        ]
+    );
+    assert_eq!(rows(&fixture("empty.md")), vec![]);
+    assert_eq!(rows(&fixture("plain.md")), vec![row(0, "(top)", 1, 2, 2)]);
+}
+
+#[test]
+fn splitter_edge_cases() {
+    // Blank lines before the first heading make no section; an empty heading is kept; a
+    // closing run of `#` needs a space before it.
+    assert_eq!(
+        rows("\n\n#\n## C# notes\n### Tail ###   \n####### seven\n"),
+        vec![
+            row(1, "", 3, 6, 3),
+            row(2, " > C# notes", 4, 6, 4),
+            row(3, " > C# notes > Tail", 5, 6, 6),
+        ]
+    );
+    // An unclosed fence runs to the end; a longer closing fence closes a shorter one.
+    assert_eq!(
+        rows("# A\n````\n```\n# no\n`````\n# B\n```\n# never\n"),
+        vec![row(1, "A", 1, 5, 5), row(1, "B", 6, 8, 8)]
+    );
+    assert_eq!(rows("# CRLF\r\ntext\r\n"), vec![row(1, "CRLF", 1, 2, 2)]);
+}
+
+// --- Throwaway repositories ---
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn hash7(dir: &Path, file: &str) -> String {
+    git(dir, &["hash-object", file])[..7].to_string()
+}
+
+fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-docs-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    (dir, repo)
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, content).unwrap();
+}
+
+fn db_path(dir: &Path) -> PathBuf {
+    dir.join("home/index.db")
+}
+
+fn refresh(store: &mut Store, root: &Path) -> (Checkout, IndexStats) {
+    let c = git::discover(root).unwrap();
+    store::sync(store, &c).unwrap();
+    let stats = index::index_worktree(store, &c).unwrap();
+    (c, stats)
+}
+
+fn docs(store: &Store, c: &Checkout, text: &str) -> String {
+    locate(
+        store,
+        c,
+        &Query {
+            text: text.to_string(),
+            kind: Some(Kind::Docs),
+            ..Query::default()
+        },
+    )
+    .unwrap()
+}
+
+fn read_section(store: &Store, c: &Checkout, path: &str, name: &str) -> anyhow::Result<String> {
+    read(
+        store,
+        c,
+        &Target {
+            target: path.to_string(),
+            symbol: Some(name.to_string()),
+            budget: None,
+        },
+    )
+}
+
+fn read_target(store: &Store, c: &Checkout, target: &str) -> anyhow::Result<String> {
+    read(
+        store,
+        c,
+        &Target {
+            target: target.to_string(),
+            ..Target::default()
+        },
+    )
+}
+
+const GUIDE: &str =
+    "# Guide\n\nWelcome.\n\n## Install\n\nRun the installer.\n\n## Usage\n\nCall it.\n";
+
+#[test]
+fn markdown_is_indexed_once_per_blob_and_only_searched_as_docs() {
+    let (dir, repo) = setup(
+        "index",
+        &[
+            ("docs/guide.md", GUIDE),
+            ("docs/copy.markdown", GUIDE),
+            ("notes.txt", "# Not markdown\n"),
+            ("src/install.ts", "export function install() {}\n"),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, stats) = refresh(&mut store, &repo);
+    assert_eq!((stats.indexed, stats.skipped), (2, 1));
+    assert_eq!(stats.doc_sections, 3);
+    let info = store::worktree_info(&store, store.worktree_id(&c.root).unwrap().unwrap()).unwrap();
+    assert_eq!((info.doc_sections, info.symbols), (3, 1));
+    assert_eq!(refresh(&mut store, &repo).1.doc_sections, 0);
+
+    let code = locate(
+        &store,
+        &c,
+        &Query {
+            text: "install".into(),
+            ..Query::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        code.lines().all(|l| l.starts_with("src/install.ts:")),
+        "{code}"
+    );
+
+    let h = hash7(&repo, "docs/guide.md");
+    assert_eq!(
+        docs(&store, &c, "install"),
+        format!(
+            "docs/guide.md:5-8  Guide > Install  [{h}]\n\
+             docs/copy.markdown:5-8  Guide > Install  [{h}]"
+        )
+    );
+    assert_eq!(
+        docs(&store, &c, "guide"),
+        format!(
+            "docs/guide.md:1-11  Guide  [{h}]\n\
+             docs/copy.markdown:1-11  Guide  [{h}]\n\
+             docs/guide.md:5-8  Guide > Install  [{h}]\n\
+             docs/guide.md:9-11  Guide > Usage  [{h}]\n\
+             docs/copy.markdown:5-8  Guide > Install  [{h}]\n\
+             docs/copy.markdown:9-11  Guide > Usage  [{h}]"
+        )
+    );
+    assert_eq!(docs(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
+    drop(store);
+
+    let db = Connection::open(db_path(&dir)).unwrap();
+    let n: i64 = db
+        .query_row("SELECT COUNT(*) FROM doc_section", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 3);
+    let fts: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM text_fts WHERE text_fts MATCH '\"installer\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fts, 1);
+}
+
+#[test]
+fn ranking() {
+    let (dir, repo) = setup(
+        "rank",
+        &[
+            (
+                "docs/deploy.md",
+                "# Steps\n\n## Deploy\n\nx\n\n# Deploy steps\n\ny\n",
+            ),
+            ("docs/one.md", "# Eviction\n\nsome text\n"),
+            (
+                "docs/two.md",
+                "# Cache layer\n\n## Cache eviction rules\n\nmore\n",
+            ),
+            (
+                "docs/z.md",
+                "# Top\n\nintro\n\n## Middle\n\n### Deep\n\nthe zebrafish lives here\n\n## Other\n",
+            ),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+
+    let out = docs(&store, &c, "deploy steps");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("docs/deploy.md:7-9  Deploy steps  ["),
+        "{out}"
+    );
+    assert!(
+        lines[1].starts_with("docs/deploy.md:3-6  Steps > Deploy  ["),
+        "{out}"
+    );
+
+    let out = docs(&store, &c, "cache eviction");
+    assert!(
+        out.lines()
+            .next()
+            .unwrap()
+            .starts_with("docs/two.md:3-5  Cache layer > Cache eviction rules  ["),
+        "{out}"
+    );
+
+    assert_eq!(
+        docs(&store, &c, "zebrafish"),
+        format!(
+            "docs/z.md:7-10  Top > Middle > Deep  [{}]",
+            hash7(&repo, "docs/z.md")
+        )
+    );
+}
+
+#[test]
+fn read_sections_by_pointer_and_name() {
+    let notes = "# Guide\n\n## Linux\n\n### Notes\n\nA.\n\n## Windows\n\n### Notes\n\nB.\n";
+    let (dir, repo) = setup(
+        "read",
+        &[("docs/guide.md", GUIDE), ("docs/notes.md", notes)],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let h = hash7(&repo, "docs/guide.md");
+    let install = format!("docs/guide.md:5-8  [{h}]\n## Install\n\nRun the installer.\n");
+
+    let pointer = docs(&store, &c, "install")
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(read_target(&store, &c, &pointer).unwrap(), install);
+    assert_eq!(
+        read_section(&store, &c, "docs/guide.md", "INSTALL").unwrap(),
+        install
+    );
+    assert_eq!(
+        read_section(&store, &c, "docs/guide.md", "guide > install").unwrap(),
+        install
+    );
+    assert_eq!(
+        read_section(&store, &c, "docs/guide.md", "Nope")
+            .unwrap_err()
+            .to_string(),
+        "no section named Nope in docs/guide.md"
+    );
+    let n = hash7(&repo, "docs/notes.md");
+    assert_eq!(
+        read_section(&store, &c, "docs/notes.md", "Notes").unwrap(),
+        format!(
+            "docs/notes.md:5-8  [{n}]\n### Notes\n\nA.\n\n… 1 more sections named Notes in this file"
+        )
+    );
+    assert_eq!(
+        read_section(&store, &c, "docs/notes.md", "Guide > Windows > Notes").unwrap(),
+        format!("docs/notes.md:11-13  [{n}]\n### Notes\n\nB.")
+    );
+
+    // Lines inserted above: the section is followed by its trail.
+    write(&repo, "docs/guide.md", &format!("Preface.\n\n{GUIDE}"));
+    let (c, _) = refresh(&mut store, &repo);
+    let h2 = hash7(&repo, "docs/guide.md");
+    assert_eq!(
+        read_target(&store, &c, &pointer).unwrap(),
+        format!("docs/guide.md:7-10  [{h2}]  (moved)\n## Install\n\nRun the installer.\n")
+    );
+
+    // The heading renamed: stale.
+    write(
+        &repo,
+        "docs/guide.md",
+        &GUIDE.replace("## Install", "## Setup"),
+    );
+    let (c, _) = refresh(&mut store, &repo);
+    assert_eq!(
+        read_target(&store, &c, &pointer).unwrap_err().to_string(),
+        "stale pointer: docs/guide.md changed and Guide > Install is no longer in it; run locate again"
+    );
+}
+
+#[test]
+fn untracked_and_modified_markdown_use_working_tree_lines() {
+    let (dir, repo) = setup("overlay", &[("docs/guide.md", GUIDE)]);
+    write(
+        &repo,
+        "docs/guide.md",
+        &format!("{GUIDE}\n## Freshly added\n\nNew.\n"),
+    );
+    write(&repo, "docs/new.md", "Intro.\n\n# Brand new topic\n");
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    assert_eq!(
+        docs(&store, &c, "freshly"),
+        format!(
+            "docs/guide.md:13-15  Guide > Freshly added  [{}]",
+            hash7(&repo, "docs/guide.md")
+        )
+    );
+    assert_eq!(
+        docs(&store, &c, "brand topic"),
+        format!(
+            "docs/new.md:3-3  Brand new topic  [{}]",
+            hash7(&repo, "docs/new.md")
+        )
+    );
+}

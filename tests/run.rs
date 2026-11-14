@@ -1,0 +1,247 @@
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+
+/// The run_fixture example; cargo builds it and reports where the executable is.
+fn fixture() -> &'static str {
+    static EXE: OnceLock<String> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = Command::new(cargo)
+            .args(["build", "--example", "run_fixture", "--message-format=json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "run_fixture")
+            .and_then(|m| m["executable"].as_str().map(String::from))
+            .unwrap_or_else(|| {
+                panic!(
+                    "cargo build --example run_fixture reported no executable ({})\nstderr: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+    })
+}
+
+/// A fresh Beacon home for one test.
+fn home(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("beacon-run-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Runs `beacon run <before> -- <command>` with the given home.
+fn beacon_run(home: &Path, before: &[&str], command: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .arg("run")
+        .args(before)
+        .arg("--")
+        .args(command)
+        .current_dir(home)
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap()
+}
+
+/// Runs the fixture with `args` through `beacon run`.
+fn run_fixture(home: &Path, before: &[&str], args: &[&str]) -> (Output, String) {
+    let mut command = vec![fixture()];
+    command.extend_from_slice(args);
+    let out = beacon_run(home, before, &command);
+    let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+    (out, stdout)
+}
+
+/// The log path named in the header line.
+fn log_path(stdout: &str) -> PathBuf {
+    let header = stdout.lines().next().unwrap();
+    PathBuf::from(header.split("full log: ").nth(1).unwrap())
+}
+
+fn out_lines(range: std::ops::RangeInclusive<usize>) -> String {
+    range.map(|i| format!("out {i:05}\n")).collect()
+}
+
+fn skip(n: usize) -> String {
+    format!("… {n} lines left out\n")
+}
+
+/// Estimated tokens, as `beacon::budget::tokens` counts them.
+fn tokens(s: &str) -> usize {
+    beacon::budget::tokens(s)
+}
+
+#[test]
+fn short_output_is_printed_whole_and_the_status_passes_through() {
+    let home = home("short");
+    let (out, stdout) = run_fixture(&home, &[], &["--out", "5"]);
+    assert_eq!(out.status.code(), Some(0));
+    let (header, body) = stdout.split_once('\n').unwrap();
+    assert!(header.starts_with("exit 0 after "), "{header}");
+    assert!(header.contains(" s; 5 lines; full log: "), "{header}");
+    assert_eq!(body, out_lines(1..=5));
+
+    let (out, stdout) = run_fixture(&home, &[], &["--out", "2", "--err", "2", "--exit", "3"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(stdout.starts_with("exit 3 after "), "{stdout}");
+    assert!(stdout.contains("; 4 lines; "), "{stdout}");
+    for line in ["out 00001", "out 00002", "err 00001", "err 00002"] {
+        assert!(stdout.contains(line), "{stdout}");
+    }
+}
+
+#[test]
+fn long_failing_output_keeps_the_failure_block_and_the_tail() {
+    let home = home("failing");
+    let (out, stdout) = run_fixture(
+        &home,
+        &[],
+        &["--out", "400", "--fail-at", "200", "--exit", "1"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(tokens(&stdout) <= beacon::budget::DEFAULT_BUDGET);
+    let body = stdout.split_once('\n').unwrap().1;
+    let expected = [
+        skip(197),
+        out_lines(198..=199),
+        "out 00200 FAILED: expected 1, got 2\n".to_string(),
+        out_lines(201..=206),
+        skip(179),
+        out_lines(386..=400),
+    ]
+    .concat();
+    assert_eq!(body, expected);
+
+    let log = std::fs::read_to_string(log_path(&stdout)).unwrap();
+    assert_eq!(log.lines().count(), 400);
+    assert!(log.contains("out 00001\n") && log.contains("out 00300\n"));
+}
+
+#[test]
+fn long_passing_output_keeps_only_the_tail() {
+    let home = home("passing");
+    let (out, stdout) = run_fixture(&home, &[], &["--out", "400"]);
+    assert_eq!(out.status.code(), Some(0));
+    let (header, body) = stdout.split_once('\n').unwrap();
+    assert!(header.contains("; 400 lines; "), "{header}");
+    assert_eq!(body, [skip(385), out_lines(386..=400)].concat());
+}
+
+#[test]
+fn colour_codes_are_removed_from_the_view_and_kept_in_the_log() {
+    let home = home("colour");
+    let (_, stdout) = run_fixture(&home, &[], &["--out", "3", "--color"]);
+    assert!(!stdout.contains('\x1b'), "{stdout:?}");
+    assert!(stdout.ends_with(&out_lines(1..=3)), "{stdout:?}");
+    let log = std::fs::read_to_string(log_path(&stdout)).unwrap();
+    assert!(log.contains("\x1b[31mout 00001\x1b[0m\n"), "{log:?}");
+}
+
+#[test]
+fn a_small_budget_keeps_the_tail_and_the_first_failure_block() {
+    let home = home("budget");
+    let args = [
+        "--out",
+        "1000",
+        "--fail-at",
+        "100",
+        "--fail-at",
+        "300",
+        "--fail-at",
+        "500",
+        "--fail-at",
+        "700",
+        "--exit",
+        "1",
+    ];
+    let (out, stdout) = run_fixture(&home, &["--budget", "150"], &args);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(tokens(&stdout) <= 150, "{stdout}");
+    assert!(stdout.ends_with(&out_lines(986..=1000)), "{stdout}");
+    assert!(stdout.contains("out 00098\nout 00099\nout 00100 FAILED"));
+    assert!(stdout.contains("out 00106\n"));
+    assert!(!stdout.contains("out 00700"), "{stdout}");
+    // Every line is either shown or counted by a skip line.
+    let body: Vec<&str> = stdout.lines().skip(1).collect();
+    let skipped: usize = body
+        .iter()
+        .filter_map(|l| l.strip_prefix("… "))
+        .map(|l| l.split(' ').next().unwrap().parse::<usize>().unwrap())
+        .sum();
+    let shown = body.iter().filter(|l| !l.starts_with("… ")).count();
+    assert_eq!(skipped + shown, 1000, "{stdout}");
+}
+
+#[test]
+fn a_missing_program_exits_127() {
+    let home = home("missing");
+    let out = beacon_run(&home, &[], &["beacon-no-such-program-xyz", "a"]);
+    assert_eq!(out.status.code(), Some(127));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("beacon run: cannot start beacon-no-such-program-xyz: "),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn only_the_newest_50_old_logs_are_kept() {
+    let home = home("prune");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let old = |i: usize| logs.join(format!("run-20200101T0000{i:02}Z-1.log"));
+    for i in 0..55 {
+        std::fs::write(old(i), "old\n").unwrap();
+    }
+    std::fs::write(logs.join("other.txt"), "x").unwrap();
+    let (out, stdout) = run_fixture(&home, &[], &["--out", "1"]);
+    assert_eq!(out.status.code(), Some(0));
+    let count = std::fs::read_dir(&logs)
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("run-") && name.ends_with(".log")
+        })
+        .count();
+    assert_eq!(count, 51);
+    assert!((0..5).all(|i| !old(i).exists()));
+    assert!((5..55).all(|i| old(i).exists()));
+    assert!(log_path(&stdout).exists());
+    assert!(logs.join("other.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_cmd_file_on_path_is_found_by_its_bare_name() {
+    let home = home("cmd");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("beacon-greet.cmd"),
+        "@echo hello from cmd %1\r\n@exit /b 4\r\n",
+    )
+    .unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["run", "--", "beacon-greet", "there"])
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(4), "{stdout}");
+    assert!(stdout.contains("hello from cmd there"), "{stdout}");
+}
