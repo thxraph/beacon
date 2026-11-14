@@ -3,12 +3,14 @@
 
 mod common;
 
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
 use common::{Guard, exe, git};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CART: &str = "/** A shopping cart. */\nexport class Cart {\n  items: number[] = [];\n\n  /** Sum of the items. */\n  total(): number {\n    return this.items.reduce((a, b) => a + b, 0);\n  }\n}\n";
 

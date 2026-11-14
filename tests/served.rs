@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const ALPHA: &str =
     "export function alpha() {\n  const a = 1;\n  const b = 2;\n  return a + b;\n}\n";
