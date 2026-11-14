@@ -169,7 +169,7 @@ pub fn index_worktree_except(
                 |(reader, extractor), job| process(reader, extractor, job),
             )
             .collect();
-        write(store, batch, outcomes, &mut stats)?;
+        write(store, wt, batch, outcomes, &mut stats)?;
         store.changed(false);
     }
     stats.millis = start.elapsed().as_millis();
@@ -259,6 +259,7 @@ fn count_lines(bytes: &[u8]) -> usize {
 
 fn write(
     store: &mut Store,
+    wt: i64,
     batch: &[Job],
     outcomes: Vec<Outcome>,
     stats: &mut IndexStats,
@@ -266,6 +267,11 @@ fn write(
     let tx = store.conn.transaction()?;
     {
         let mut skip = tx.prepare("UPDATE blob SET state = ?2 WHERE id = ?1")?;
+        // A hash the sync reused by size and time may be stale: hash the file next time.
+        let mut rehash = tx.prepare(
+            "UPDATE view SET size = NULL, mtime = NULL WHERE worktree_id = ?1 AND path = ?2
+                 AND source = 1",
+        )?;
         let mut done = tx.prepare(
             "UPDATE blob SET state = ?2, lang = ?3, lines = ?4, size = ?5 WHERE id = ?1",
         )?;
@@ -281,7 +287,12 @@ fn write(
         )?;
         for (job, outcome) in batch.iter().zip(outcomes) {
             match outcome {
-                Outcome::Pending => stats.left_pending += 1,
+                Outcome::Pending => {
+                    if job.overlay {
+                        rehash.execute(params![wt, job.path])?;
+                    }
+                    stats.left_pending += 1;
+                }
                 Outcome::Skipped => {
                     skip.execute(params![job.blob_id, SKIPPED])?;
                     stats.skipped += 1;

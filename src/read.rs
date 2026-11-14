@@ -2,7 +2,7 @@
 
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::index::md::is_markdown;
-use crate::locate::{file_text, worktree};
+use crate::locate::worktree;
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
@@ -20,14 +20,25 @@ pub struct Target {
 }
 
 pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<String> {
-    let (files, reader) = open(store, checkout)?;
-    Ok(resolve(store, repo, &files, &reader, t)?.render().0)
+    Ok(resolve(&open(store, checkout)?, repo, t)?.render().0)
 }
 
-/// The worktree's files and one reader, opened once per call.
-fn open(store: &Store, checkout: &Checkout) -> Result<(store::SharedFiles, Reader)> {
-    let files = store::files_shared(store, worktree(store, checkout)?)?;
-    Ok((files, SharedReader::open(checkout)?.reader()))
+/// What one `read` call works on, opened once: the worktree's row and files, and one reader.
+struct View<'a> {
+    store: &'a Store,
+    worktree: i64,
+    files: store::SharedFiles,
+    reader: Reader,
+}
+
+fn open<'a>(store: &'a Store, checkout: &Checkout) -> Result<View<'a>> {
+    let worktree = worktree(store, checkout)?;
+    Ok(View {
+        store,
+        worktree,
+        files: store::files_shared(store, worktree)?,
+        reader: SharedReader::open(checkout)?.reader(),
+    })
 }
 
 /// A `read` call: `target` (with `symbol`) and then `targets`, at least one between them.
@@ -94,11 +105,11 @@ pub fn read_many(
     mut serve: impl FnMut(&Resolved) -> String,
 ) -> Result<(String, usize)> {
     let mut items = req.items()?;
-    let (view, reader) = open(store, checkout)?;
+    let view = open(store, checkout)?;
     if items.len() == 1 {
         let mut t = items.remove(0);
         t.budget = req.budget;
-        let r = resolve(store, repo, &view, &reader, &t)?;
+        let r = resolve(&view, repo, &t)?;
         return Ok((serve(&r), r.text.len()));
     }
     let per = repo.budget();
@@ -112,7 +123,7 @@ pub fn read_many(
         let sep = if i == 0 { "" } else { "\n\n" };
         let left = budget.saturating_sub((out.len() + sep.len()).div_ceil(4));
         t.budget = Some(left);
-        let piece = match resolve(store, repo, &view, &reader, &t) {
+        let piece = match resolve(&view, repo, &t) {
             Err(e) => format!("{e:#}").replace('\n', " "),
             Ok(r) => {
                 if i > 0 && r.least() > left {
@@ -159,21 +170,15 @@ pub struct Resolved {
     text: String,
 }
 
-/// Resolves the pointer or symbol against the caller's current file (one of `files`, the
-/// worktree's view) and loads its text through `reader`.
-fn resolve(
-    store: &Store,
-    repo: &Repo,
-    files: &[File],
-    reader: &Reader,
-    t: &Target,
-) -> Result<Resolved> {
+/// Resolves the pointer or symbol against the caller's current file and loads its text.
+fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
+    let store = v.store;
     let budget = t.budget.unwrap_or(repo.budget());
     let find = |path: &str| -> Result<&File> {
         if repo.never_indexed(path) {
             bail!("{path} is excluded by the profile");
         }
-        files
+        v.files
             .iter()
             .find(|f| f.path == path)
             .ok_or_else(|| anyhow!("{path} is not a file in this worktree"))
@@ -210,7 +215,7 @@ fn resolve(
                 found.len() - 1
             )
         });
-        return load(reader, f, s.start, s.end, "", more, budget);
+        return load(v, f, s.start, s.end, "", more, budget);
     }
 
     let p = pointer::parse(&t.target)?;
@@ -222,9 +227,9 @@ fn resolve(
             } else {
                 moved(store, f, &p, h)?
             };
-            load(reader, f, start, end, "  (moved)", None, budget)
+            load(v, f, start, end, "  (moved)", None, budget)
         }
-        _ => load(reader, f, p.start, p.end, "", None, budget),
+        _ => load(v, f, p.start, p.end, "", None, budget),
     }
 }
 
@@ -314,7 +319,7 @@ fn moved(store: &Store, f: &File, p: &Pointer, old_hash: &str) -> Result<(usize,
 
 /// Reads the file's text and checks the range against it.
 fn load(
-    reader: &Reader,
+    v: &View,
     f: &File,
     start: usize,
     end: usize,
@@ -322,8 +327,21 @@ fn load(
     more: Option<String>,
     budget: usize,
 ) -> Result<Resolved> {
-    let text = file_text(reader, f)?
-        .ok_or_else(|| anyhow!("{} changed since the last refresh; try again", f.path))?;
+    // The working file, whatever the view's source, so a tracked file edited since the last
+    // refresh is not served at its old hash. A tracked file missing from the working tree
+    // (sparse, or deleted since the refresh) is served from its blob, which is its hash's text.
+    let bytes = match (v.reader.worktree_file(&f.path)?, f.overlay) {
+        (Some((bytes, hash)), _) if hash == f.hash => bytes,
+        (None, false) => v.reader.blob(&f.hash)?,
+        _ => {
+            // A hash the sync reused by size and time may be stale: hash the file next time.
+            if f.overlay {
+                store::forget_stat(v.store, v.worktree, &f.path)?;
+            }
+            bail!("{} changed since the last refresh; try again", f.path);
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     let count = text.lines().count();
     if start > count {
         bail!("{} has only {count} lines", f.path);

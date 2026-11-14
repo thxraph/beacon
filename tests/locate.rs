@@ -1189,3 +1189,67 @@ fn a_stale_file_pointer_is_not_taken_for_the_symbol_on_its_first_line() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_tracked_file_edited_since_the_last_refresh_is_not_read_at_its_old_hash() {
+    let (dir, repo) = setup("edited_clean", &[("src/a.ts", "export const a = 1;\n")]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    assert!(read_target(&store, &c, "src/a.ts:1-1").is_ok());
+    write(&repo, "src/a.ts", "export const a = 2;\n");
+    let err = read_target(&store, &c, "src/a.ts:1-1").unwrap_err();
+    assert!(
+        err.to_string()
+            .ends_with("changed since the last refresh; try again"),
+        "{err}"
+    );
+    refresh(&mut store, &repo);
+    assert!(
+        read_target(&store, &c, "src/a.ts:1-1")
+            .unwrap()
+            .ends_with("a = 2;")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Writes `content` to `path` and gives it back its old modification time.
+fn rewrite_keeping_mtime(root: &Path, path: &str, content: &str) {
+    let full = root.join(path);
+    let mtime = std::fs::metadata(&full).unwrap().modified().unwrap();
+    std::fs::write(&full, content).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&full)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+#[test]
+fn a_stale_reused_hash_is_dropped_when_read_or_indexing_finds_it() {
+    let (dir, repo) = setup("stale_stat", &[("src/a.ts", "export const a = 1;\n")]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    // Read: the sync reuses the old hash of an untracked file rewritten with the same stat.
+    write(&repo, "src/u.ts", "export const u = 1;\n");
+    refresh(&mut store, &repo);
+    rewrite_keeping_mtime(&repo, "src/u.ts", "export const u = 2;\n");
+    refresh(&mut store, &repo);
+    assert!(read_target(&store, &c, "src/u.ts:1-1").is_err());
+    refresh(&mut store, &repo);
+    assert!(
+        read_target(&store, &c, "src/u.ts:1-1")
+            .unwrap()
+            .ends_with("u = 2;")
+    );
+    // Indexing: a file rewritten between the sync and the indexing.
+    write(&repo, "src/v.ts", "export const v = 1;\n");
+    store::sync(&mut store, &c).unwrap();
+    rewrite_keeping_mtime(&repo, "src/v.ts", "export const v = 2;\n");
+    let first = beacon::index::index_worktree(&mut store, &c).unwrap();
+    assert_eq!(first.left_pending, 1);
+    store::sync(&mut store, &c).unwrap();
+    let second = beacon::index::index_worktree(&mut store, &c).unwrap();
+    assert_eq!((second.indexed, second.left_pending), (1, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

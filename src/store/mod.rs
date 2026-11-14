@@ -535,6 +535,16 @@ pub fn pending(store: &Store) -> Result<usize> {
     Ok(n as usize)
 }
 
+/// Drops the size and modification time kept with a worktree's overlay row, so the next sync
+/// hashes that file again instead of reusing a hash that turned out to be stale.
+pub fn forget_stat(store: &Store, worktree_id: i64, path: &str) -> Result<()> {
+    store.conn.execute(
+        "UPDATE view SET size = NULL, mtime = NULL WHERE worktree_id = ?1 AND path = ?2 AND source = ?3",
+        params![worktree_id, path, OVERLAY],
+    )?;
+    Ok(())
+}
+
 pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
     let count = |source: i64| -> Result<usize> {
         let n: i64 = store.conn.query_row(
