@@ -11,7 +11,7 @@ beacon baseline --logs <claude logs folder> [--logs ...] [--repo <path>]... [--d
 - `--logs` is a Claude Code project folder such as `~/.claude/projects/D--00-projects-otherapp`.
 - `--repo` keeps only records whose working directory is inside that path (worktrees under it included).
 - The report goes to `~/.beacon/reports/baseline-<date>.md` unless `--out` is given.
-- The same figures are written as JSON beside it, with the extension `json` (`baseline-<date>.json`). `beacon stats baseline` and the page's Token use tab read the newest of these; a report from an older build has no JSON, and `beacon baseline` must be run again to see it there.
+- The same figures are written as JSON beside it, with the extension `json` (`baseline-<date>.json`); when `--out` itself ends in `.json`, the JSON goes to `<stem>.data.json` so it never overwrites the report. The Markdown is rendered from that JSON, so the two always agree. `beacon stats baseline` and the page's Token use tab read the newest of these; a report from an older build has no JSON, and `beacon baseline` must be run again to see it there.
 
 ### Baseline JSON
 

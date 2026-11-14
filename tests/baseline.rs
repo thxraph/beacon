@@ -39,3 +39,23 @@ fn baseline_reports_fixture_figures() {
         );
     }
 }
+
+#[test]
+fn an_out_path_ending_in_json_keeps_the_report() {
+    let dir = std::env::temp_dir().join(format!("beacon-baseline-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = dir.join("report.json");
+    let logs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logs");
+    let run = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["baseline", "--logs", logs, "--days", "36500", "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    let report = std::fs::read_to_string(&out).unwrap();
+    let data = std::fs::read_to_string(dir.join("report.data.json")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(report.starts_with("# Beacon baseline\n"), "{report}");
+    let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(data["totals"]["turns"], 4);
+}
