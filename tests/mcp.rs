@@ -1,0 +1,327 @@
+//! `beacon serve --mcp` driven over stdin and stdout, and `beacon ledger`. Each test uses its
+//! own Beacon home and repo, and stops its daemon in a guard.
+
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_beacon"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+const CART: &str = "/** A shopping cart. */\nexport class Cart {\n  items: number[] = [];\n\n  /** Sum of the items. */\n  total(): number {\n    return this.items.reduce((a, b) => a + b, 0);\n  }\n}\n";
+
+/// A fresh folder holding `repo/` with a synthetic TypeScript file committed; returns the
+/// folder, the repo and the Beacon home.
+fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-mcp-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    std::fs::write(repo.join("src/cart.ts"), CART).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    (dir.clone(), repo, dir.join("home"))
+}
+
+/// Stops the home's daemon when dropped and waits for its process to exit.
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
+            return;
+        };
+        let Ok(ping) = c.call("ping", Value::Null) else {
+            return;
+        };
+        let _ = c.call("shutdown", Value::Null);
+        let pid = ping["pid"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!is_alive(pid), "daemon {pid} did not exit");
+    }
+}
+
+struct Mcp {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Mcp {
+    /// `beacon serve --mcp` in `dir`; `session` sets or clears `CLAUDE_CODE_SESSION_ID`.
+    fn start(dir: &Path, home: &Path, session: Option<&str>) -> Mcp {
+        let mut cmd = Command::new(exe());
+        cmd.args(["serve", "--mcp"])
+            .current_dir(dir)
+            .env("BEACON_HOME", home)
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(s) = session {
+            cmd.env("CLAUDE_CODE_SESSION_ID", s);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Mcp {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn send_line(&mut self, line: &str) {
+        writeln!(self.stdin, "{line}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        assert!(self.stdout.read_line(&mut line).unwrap() > 0, "no reply");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send_line(
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string(),
+        );
+        let reply = self.recv();
+        assert_eq!(reply["jsonrpc"], "2.0", "{reply}");
+        assert_eq!(reply["id"], json!(id), "{reply}");
+        reply
+    }
+
+    fn call(&mut self, id: u64, tool: &str, args: Value) -> Value {
+        let reply = self.request(id, "tools/call", json!({"name": tool, "arguments": args}));
+        reply["result"].clone()
+    }
+
+    fn initialize(&mut self) -> Value {
+        let reply = self.request(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+        );
+        self.send_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        reply
+    }
+
+    /// Closes stdin and expects the process to exit with status 0.
+    fn finish(mut self) {
+        drop(self.stdin);
+        let mut rest = String::new();
+        self.stdout.read_line(&mut rest).unwrap();
+        assert_eq!(rest, "", "unexpected output after the last reply");
+        assert_eq!(self.child.wait().unwrap().code(), Some(0));
+    }
+}
+
+fn text(result: &Value) -> &str {
+    result["content"][0]["text"].as_str().unwrap()
+}
+
+fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(exe())
+        .args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap()
+}
+
+fn ledger(dir: &Path, home: &Path) -> String {
+    let out = beacon(dir, home, &["ledger"]);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The sessions table rows of `beacon ledger`: (session, calls).
+fn sessions(ledger: &str) -> Vec<(String, String)> {
+    let start = ledger.find("| session |").expect(ledger);
+    ledger[start..]
+        .lines()
+        .skip(2)
+        .take_while(|l| l.starts_with('|'))
+        .map(|l| {
+            let cells: Vec<&str> = l.trim_matches('|').split('|').map(str::trim).collect();
+            (cells[0].to_string(), cells[3].to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn a_session_through_the_mcp_process() {
+    let (dir, repo, home) = setup("session");
+    let _guard = Guard(home.clone());
+    let mut mcp = Mcp::start(&repo, &home, Some("test-session-1"));
+
+    // 1. initialize, then the notification gets no reply (the next reply is for id 2).
+    let init = mcp.initialize();
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["capabilities"], json!({"tools": {}}));
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("locate"), "{instructions}");
+    assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
+
+    // 2. tools/list: exactly locate and read, within the size cap.
+    let list = mcp.request(3, "tools/list", json!({}))["result"].clone();
+    let names: Vec<&str> = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["locate", "read"]);
+    for t in list["tools"].as_array().unwrap() {
+        assert_eq!(t["inputSchema"]["type"], "object");
+        assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
+        for r in t["inputSchema"]["required"].as_array().unwrap() {
+            assert!(t["inputSchema"]["properties"][r.as_str().unwrap()].is_object());
+        }
+    }
+    let size = beacon::budget::tokens(&list.to_string()) + beacon::budget::tokens(instructions);
+    assert!(size <= 700, "{size} tokens");
+    assert_eq!(size, beacon::mcp::overhead_tokens());
+
+    // 3. locate, then read the pointer.
+    let found = mcp.call(4, "locate", json!({"query": "total"}));
+    assert_eq!(found.get("isError"), None, "{found}");
+    let pointer = text(&found).lines().next().unwrap().to_string();
+    let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
+    assert_eq!(
+        pointer,
+        format!("src/cart.ts:6-8  Cart.total(): number  # Sum of the items.  [{hash}]")
+    );
+    let source = mcp.call(5, "read", json!({"target": pointer}));
+    assert_eq!(
+        text(&source),
+        format!(
+            "src/cart.ts:6-8  [{hash}]\n  total(): number {{\n    return this.items.reduce((a, b) => a + b, 0);\n  }}\n"
+        )
+        .trim_end()
+    );
+
+    // 4. Failures, and the process keeps answering.
+    let missing = mcp.call(
+        6,
+        "read",
+        json!({"target": "src/nowhere.ts", "symbol": "x"}),
+    );
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert!(!text(&missing).is_empty());
+    let unknown = mcp.request(7, "tools/call", json!({"name": "grep", "arguments": {}}));
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    let method = mcp.request(8, "resources/list", json!({}));
+    assert_eq!(method["error"]["code"], -32601, "{method}");
+    mcp.send_line("{not json");
+    let bad = mcp.recv();
+    assert_eq!(bad["error"]["code"], -32700, "{bad}");
+    assert_eq!(bad["id"], Value::Null);
+    mcp.send_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#);
+    assert_eq!(mcp.request(9, "ping", json!({}))["result"], json!({}));
+    mcp.finish();
+
+    // 5. The ledger shows the session's three calls, then a cli session.
+    let out = ledger(&dir, &home);
+    assert_eq!(
+        sessions(&out),
+        [("test-session-1".into(), "3".into())],
+        "{out}"
+    );
+    assert!(out.starts_with("3 calls, "), "{out}");
+    assert!(out.contains("| read | 2 | 1 |"), "{out}");
+    assert!(
+        out.trim_end().ends_with(&format!(
+            "fixed overhead per session: {} tokens (tool definitions and routing rule)",
+            beacon::mcp::overhead_tokens()
+        )),
+        "{out}"
+    );
+    assert!(beacon(&repo, &home, &["locate", "Cart"]).status.success());
+    let out = ledger(&dir, &home);
+    assert_eq!(
+        sessions(&out),
+        [
+            ("cli".into(), "1".into()),
+            ("test-session-1".into(), "3".into())
+        ],
+        "{out}"
+    );
+}
+
+#[test]
+fn two_processes_get_different_session_ids() {
+    let (dir, repo, home) = setup("ids");
+    let _guard = Guard(home.clone());
+    for _ in 0..2 {
+        let mut mcp = Mcp::start(&repo, &home, None);
+        mcp.initialize();
+        let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+        assert_eq!(r.get("isError"), None, "{r}");
+        mcp.finish();
+    }
+    let out = ledger(&dir, &home);
+    let ids = sessions(&out);
+    assert_eq!(ids.len(), 2, "{out}");
+    assert_ne!(ids[0].0, ids[1].0);
+    for (id, calls) in &ids {
+        assert_eq!(id.len(), 16, "{id}");
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        assert_eq!(calls, "1");
+    }
+}
+
+#[test]
+fn ledger_without_a_state_file_and_serve_without_mcp() {
+    let (dir, _repo, home) = setup("empty");
+    assert_eq!(ledger(&dir, &home), "no calls recorded\n");
+    let out = beacon(&dir, &home, &["serve"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!home.join("state.db").exists());
+}
+
+/// Run with `cargo test --release --test mcp -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn start_to_initialize_timing() {
+    let (_dir, repo, home) = setup("timing");
+    let mut times: Vec<f64> = (0..20)
+        .map(|_| {
+            let start = Instant::now();
+            let mut mcp = Mcp::start(&repo, &home, None);
+            mcp.initialize();
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            mcp.finish();
+            ms
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    println!(
+        "start to initialize reply: median {:.1} ms over 20 (min {:.1}, max {:.1})",
+        times[10], times[0], times[19]
+    );
+}

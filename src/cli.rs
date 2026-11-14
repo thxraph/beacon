@@ -57,7 +57,10 @@ pub enum Command {
         pointer: Vec<String>,
     },
     /// Prints token and call figures by session and task
-    Ledger,
+    Ledger {
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
     /// Runs the task set with the tool on and off and prints the comparison
     Bench {
         /// The suite folder holding bench.toml and tasks/
@@ -92,7 +95,7 @@ pub enum Command {
     Doctor,
     /// Runs the stdio MCP process an agent session starts
     Serve {
-        #[arg(long)]
+        #[arg(long, required = true)]
         mcp: bool,
     },
     /// Runs the daemon in the foreground for the current Beacon home

@@ -139,6 +139,10 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/ops.rs`: the daemon's handler: `index`, `status`, `locate`, `read`, with the refresh window.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
 - `tests/ops.rs`: the four methods through the daemon and the CLI, and the 3,000-file timing (ignored).
+- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards `locate` and `read` to the daemon.
+- `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
+- `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger; `beacon ledger`'s report.
+- `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
 - `tests/fixtures/`: synthetic TypeScript, TSX and SQL samples for the golden tests.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.

@@ -36,7 +36,7 @@ fn main() {
         Command::Impact { .. } => "impact",
         Command::Run { .. } => "run",
         Command::Note { .. } => "note",
-        Command::Ledger => "ledger",
+        Command::Ledger { days } => return exit_on_error("ledger", ledger(days)),
         Command::Bench {
             suite,
             task,
@@ -76,7 +76,9 @@ fn main() {
             return;
         }
         Command::Doctor => "doctor",
-        Command::Serve { .. } => "serve",
+        Command::Serve { .. } => {
+            return exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve));
+        }
         Command::Daemon { stop } => return exit_on_error("daemon", daemon(stop)),
     };
     eprintln!("beacon {name}: not implemented yet");
@@ -131,6 +133,18 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
         }
         None => println!("no Beacon daemon is running for {}", home.display()),
     }
+    Ok(())
+}
+
+/// Reads `<home>/state.db` directly, without the daemon.
+fn ledger(days: u32) -> anyhow::Result<()> {
+    let path = beacon::home::dir()?.join("state.db");
+    let since = OffsetDateTime::now_utc().unix_timestamp() - i64::from(days) * 86_400;
+    let text = match beacon::state::State::open_read_only(&path)? {
+        Some(state) => state.report(since, days, beacon::mcp::overhead_tokens())?,
+        None => "no calls recorded".to_string(),
+    };
+    println!("{text}");
     Ok(())
 }
 

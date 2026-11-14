@@ -2,6 +2,7 @@
 //! worktree that holds the caller's `cwd`.
 
 use crate::git::{self, Checkout};
+use crate::state::{Call, State};
 use crate::store::{self, Store};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -18,6 +19,8 @@ pub struct Ops {
     /// Opened on the first request, so a daemon that lost the race to bind its socket never
     /// touches the database (opening a fresh one creates its tables).
     inner: Mutex<Option<Inner>>,
+    /// `<home>/state.db`, opened on the first call to record, for the same reason.
+    state: Mutex<Option<State>>,
     window: Duration,
 }
 
@@ -40,15 +43,68 @@ impl Ops {
         Ok(Ops {
             home: home.to_path_buf(),
             inner: Mutex::new(None),
+            state: Mutex::new(None),
             window: Duration::from_millis(ms),
         })
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
+        if method != "locate" && method != "read" {
+            return self.answer(method, params, &mut None);
+        }
+        let start = Instant::now();
+        let session = params["session"].as_str().unwrap_or("cli").to_string();
+        let mut args = params.clone();
+        if let Some(m) = args.as_object_mut() {
+            m.remove("cwd");
+            m.remove("session");
+        }
+        let mut checkout = None;
+        let result = self.answer(method, params, &mut checkout);
+        let served = match &result {
+            Ok(v) => v.as_str().unwrap_or_default().to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        self.record(Call {
+            time: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64),
+            session,
+            repo: checkout.as_ref().map(|c| c.common_dir.clone()),
+            worktree: checkout.map(|c| c.root),
+            tool: method.to_string(),
+            request_bytes: args.to_string().len(),
+            served_bytes: served.len(),
+            tokens: crate::budget::tokens(&served),
+            millis: start.elapsed().as_millis() as u64,
+            ok: result.is_ok(),
+        });
+        result
+    }
+
+    /// Writes one ledger row; a failure is dropped so it never fails the call.
+    fn record(&self, call: Call) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = State::open(&self.home.join("state.db")).ok();
+        }
+        if let Some(state) = guard.as_ref() {
+            let _ = state.record(&call);
+        }
+    }
+
+    /// Answers one request; `checkout` is set once the caller's worktree is found.
+    fn answer(
+        &self,
+        method: &str,
+        params: Value,
+        checkout_out: &mut Option<Checkout>,
+    ) -> Result<Value> {
         let Some(cwd) = params["cwd"].as_str() else {
             bail!("the request has no cwd");
         };
         let checkout = git::discover(Path::new(cwd))?;
+        *checkout_out = Some(checkout.clone());
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(Inner {

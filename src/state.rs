@@ -1,0 +1,310 @@
+//! `<home>/state.db`: data that cannot be rebuilt from git (the usage ledger). Never dropped:
+//! `PRAGMA user_version` counts the steps applied, and new steps only add.
+
+use crate::report::{n, percentile, table};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags, params};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+/// Step `i` takes the file from version `i` to `i + 1`. Append only; never edit a step.
+const STEPS: &[&str] = &["
+CREATE TABLE ledger(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time INTEGER NOT NULL,
+    session TEXT NOT NULL,
+    repo TEXT,
+    worktree TEXT,
+    tool TEXT NOT NULL,
+    request_bytes INTEGER NOT NULL,
+    served_bytes INTEGER NOT NULL,
+    tokens INTEGER NOT NULL,
+    millis INTEGER NOT NULL,
+    ok INTEGER NOT NULL
+);
+CREATE INDEX ledger_time ON ledger(time);
+"];
+
+pub struct State {
+    conn: Connection,
+}
+
+/// One `locate` or `read` call. Never holds the query or any content.
+pub struct Call {
+    pub time: i64,
+    pub session: String,
+    /// The checkout's common dir and root; `None` when the caller's folder is not in one.
+    pub repo: Option<String>,
+    pub worktree: Option<String>,
+    pub tool: String,
+    pub request_bytes: usize,
+    pub served_bytes: usize,
+    pub tokens: usize,
+    pub millis: u64,
+    pub ok: bool,
+}
+
+impl State {
+    /// Opens or creates the file and applies the steps it has not had yet.
+    pub fn open(path: &Path) -> Result<State> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+        }
+        let mut conn = Connection::open(path).with_context(|| path.display().to_string())?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > STEPS.len() as i64 {
+            bail!(
+                "{} is version {version}, newer than this build knows ({})",
+                path.display(),
+                STEPS.len()
+            );
+        }
+        for (i, step) in STEPS.iter().enumerate().skip(version as usize) {
+            let tx = conn.transaction()?;
+            tx.execute_batch(step)?;
+            tx.pragma_update(None, "user_version", i as i64 + 1)?;
+            tx.commit()?;
+        }
+        Ok(State { conn })
+    }
+
+    /// Opens an existing file read-only; `None` if there is none.
+    pub fn open_read_only(path: &Path) -> Result<Option<State>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| path.display().to_string())?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Some(State { conn }))
+    }
+
+    pub fn record(&self, c: &Call) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ledger(time, session, repo, worktree, tool, request_bytes, served_bytes,
+                 tokens, millis, ok)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                c.time,
+                c.session,
+                c.repo,
+                c.worktree,
+                c.tool,
+                c.request_bytes as i64,
+                c.served_bytes as i64,
+                c.tokens as i64,
+                c.millis as i64,
+                c.ok
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What `beacon ledger` prints for the calls at or after `since` (unix seconds);
+    /// `overhead` is the fixed token cost of one session.
+    pub fn report(&self, since: i64, days: u32, overhead: usize) -> Result<String> {
+        if !self.has_ledger()? {
+            return Ok("no calls recorded".into());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT tool, served_bytes, tokens, millis, ok FROM ledger WHERE time >= ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, i64>(3)? as u64,
+                r.get::<_, bool>(4)?,
+            ))
+        })?;
+        // Per tool: calls, failed, bytes, tokens, each call's millis.
+        let mut tools: HashMap<String, (u64, u64, u64, u64, Vec<u64>)> = HashMap::new();
+        for row in rows {
+            let (tool, bytes, tokens, millis, ok) = row?;
+            let t = tools.entry(tool).or_default();
+            t.0 += 1;
+            t.1 += u64::from(!ok);
+            t.2 += bytes;
+            t.3 += tokens;
+            t.4.push(millis);
+        }
+        if tools.is_empty() {
+            return Ok("no calls recorded".into());
+        }
+        let calls: u64 = tools.values().map(|t| t.0).sum();
+        let tokens: u64 = tools.values().map(|t| t.3).sum();
+        let mut out = format!(
+            "{} calls, {} tokens served in the last {days} days\n\n",
+            n(calls),
+            n(tokens)
+        );
+        let mut names: Vec<&String> = tools.keys().collect();
+        names.sort();
+        let rows = names
+            .into_iter()
+            .map(|name| {
+                let t = &tools[name];
+                vec![
+                    name.clone(),
+                    n(t.0),
+                    n(t.1),
+                    n(t.2),
+                    n(t.3),
+                    n(percentile(t.4.clone(), 50)),
+                ]
+            })
+            .collect();
+        table(
+            &mut out,
+            &[
+                "tool",
+                "calls",
+                "failed",
+                "bytes served",
+                "tokens",
+                "median ms",
+            ],
+            rows,
+        );
+
+        let mut stmt = self.conn.prepare(
+            "SELECT session, MIN(time), MAX(time), COUNT(*), SUM(tokens) FROM ledger
+             WHERE time >= ?1 GROUP BY session ORDER BY MAX(id) DESC LIMIT 20",
+        )?;
+        let rows = stmt
+            .query_map([since], |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    utc(r.get(1)?),
+                    utc(r.get(2)?),
+                    n(r.get::<_, i64>(3)? as u64),
+                    n(r.get::<_, i64>(4)? as u64),
+                ])
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        table(
+            &mut out,
+            &["session", "first (UTC)", "last (UTC)", "calls", "tokens"],
+            rows,
+        );
+        out.push_str(&format!(
+            "fixed overhead per session: {} tokens (tool definitions and routing rule)",
+            n(overhead as u64)
+        ));
+        Ok(out)
+    }
+
+    /// Whether the ledger table exists (a read-only open cannot create it).
+    fn has_ledger(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ledger'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? > 0)
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS` for unix seconds.
+fn utc(t: i64) -> String {
+    let t =
+        time::OffsetDateTime::from_unix_timestamp(t).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(session: &str, tool: &str, ok: bool) -> Call {
+        Call {
+            time: 1_700_000_000,
+            session: session.into(),
+            repo: Some("/r/.git".into()),
+            worktree: Some("/r".into()),
+            tool: tool.into(),
+            request_bytes: 20,
+            served_bytes: 400,
+            tokens: 100,
+            millis: 7,
+            ok,
+        }
+    }
+
+    #[test]
+    fn opening_twice_keeps_rows_and_does_not_rerun_the_step() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.db");
+        State::open(&path)
+            .unwrap()
+            .record(&call("s1", "locate", true))
+            .unwrap();
+        let state = State::open(&path).unwrap();
+        state.record(&call("s1", "read", false)).unwrap();
+        let version: i64 = state
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let ids: Vec<i64> = state
+            .conn
+            .prepare("SELECT id FROM ledger ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids, [1, 2]);
+        drop(state);
+
+        let ro = State::open_read_only(&path).unwrap().unwrap();
+        let report = ro.report(0, 14, 500).unwrap();
+        assert!(
+            report.starts_with("2 calls, 200 tokens served in the last 14 days"),
+            "{report}"
+        );
+        assert!(
+            report.contains("| read | 1 | 1 | 400 | 100 | 7 |"),
+            "{report}"
+        );
+        assert!(
+            report.contains("| s1 | 2023-11-14 22:13:20 | 2023-11-14 22:13:20 | 2 | 200 |"),
+            "{report}"
+        );
+        assert!(report.ends_with(
+            "fixed overhead per session: 500 tokens (tool definitions and routing rule)"
+        ));
+        assert_eq!(
+            ro.report(1_800_000_000, 14, 500).unwrap(),
+            "no calls recorded"
+        );
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_newer_file_is_refused_not_dropped() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.db");
+        State::open(&path)
+            .unwrap()
+            .conn
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        assert!(State::open(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
