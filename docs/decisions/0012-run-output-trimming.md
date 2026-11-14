@@ -9,7 +9,7 @@ Test and build commands are the largest tool outputs an agent reads: a full test
 
 ## Decision
 
-- **One generic failure rule, not a parser per runner.** A line looks like a failure if it contains `FAIL`, `failed`, `✗`, `×`, `✖`, `not ok`, `panicked at`, `AssertionError`, `Traceback`, or the word `error` (any case) directly followed by `:` or `[`. The list lives in one constant in `src/run.rs`. A failure block is that line with 2 lines before and 6 after.
+- **One generic failure rule, not a parser per runner.** A line looks like a failure if it contains `FAIL`, `failed`, `✗`, `×`, `✖`, `not ok`, `panicked at`, `AssertionError`, `Traceback`, or `error` in any case directly followed by `:` or `[` (so `TypeError:` counts too). The list lives in one constant in `src/run.rs`. A failure block is that line with 2 lines before and 6 after.
 - **The tail first.** The last 15 lines are always kept, because runners print their summary there. On a non-zero exit, failure blocks are then added from the top while the answer stays within the budget; the first block that does not fit stops the adding, so the earliest failures (usually the cause) win. On exit 0 only the tail is shown. Output that fits whole is shown whole.
 - **Skipped lines are counted.** Each run of left-out lines becomes `… <n> lines left out`, and the header names the full log, so nothing is hidden without saying where it is.
 - **The log is kept unchanged** (escapes and invalid bytes included) in `<home>/logs/`, and only the 50 newest run logs are kept from earlier runs.

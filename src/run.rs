@@ -199,13 +199,9 @@ pub fn is_failure(line: &str) -> bool {
         return true;
     }
     let lower = line.to_ascii_lowercase();
-    lower.match_indices("error").any(|(i, _)| {
-        let word_start = !lower[..i]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_');
-        word_start && matches!(lower.as_bytes().get(i + 5), Some(b':' | b'['))
-    })
+    lower
+        .match_indices("error")
+        .any(|(i, _)| matches!(lower.as_bytes().get(i + 5), Some(b':' | b'[')))
 }
 
 /// The printed answer: the header, then the whole output if it fits in
@@ -340,6 +336,7 @@ mod tests {
             "error[E0308]: mismatched types",
             "src/a.ts(1,2): ERROR: x",
             "[Error: boom]",
+            "TypeError: x is not a function",
         ] {
             assert!(is_failure(yes), "{yes}");
         }
@@ -347,8 +344,6 @@ mod tests {
             "ok 3 - adds",
             "0 errors",
             "TypeErrors: none",
-            "no_error: true",
-            "terror: x",
             "error handling done",
         ] {
             assert!(!is_failure(no), "{no}");
