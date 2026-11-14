@@ -51,6 +51,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | --- | --- |
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
+| `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
 
 ## The index store
@@ -101,9 +102,9 @@ The path is repo-relative with `/`, lines are 1-based and inclusive, and the bra
 | 1 | Symbol name equal to the whole query | 100 (same case), 90 (ignoring case) |
 | 2 | Symbol name equal to, starting with or containing a term, ignoring case | 80, 60, 45; +10 per further term in the name, signature or doc |
 | 3 | Blobs containing every term of 3+ characters (FTS, the 30 best); each matching line points at the smallest symbol around it | 35, +3 per extra matching line in that symbol (at most +15); 25 for a line outside any symbol; at most 3 per file |
-| 4 | Files whose path contains a term | 20 |
+| 4 | Files whose path contains a term | 20; 70 when the file name up to its first `.` equals the whole query or a term, ignoring case |
 
-Every candidate whose path contains a term gets +8. Stage 1 hits always rank first. Ties go to exported symbols, then code before tests, then the shorter path, the path, the start line. One pointer is kept per path and start line, the best scored.
+Every candidate whose path contains a term gets +8. Stage 1 hits always rank first. With two or more terms the others are then ordered by coverage before score: the number of distinct terms found, ignoring case, in the hit's own text or its path (a symbol's name, parent, signature and doc; a text hit's line, or its enclosing symbol's name, parent, signature and doc; nothing but the path for a file hit). Ties go to exported symbols, then code before tests, then the shorter path, the path, the start line. One pointer is kept per path and start line, the best scored.
 
 **The budget cut.** Lines are added in rank order while the estimated tokens of the answer stay within the budget (800 by default), always at least one. If any were cut, a last line says `… N more left out (budget B)`. Nothing found gives `nothing found for "<query>"`.
 
@@ -133,10 +134,19 @@ A section found several ways keeps its best score. Results sort by the number of
 
 **`read` on Markdown.** A pointer whose hash matches is served as for code. A stale one is followed by trail: the section that started at the pointer's line in the old blob, then the section with the same trail in the current file (the nearest to the old line), marked `(moved)`; otherwise the usual `stale pointer` error, which a renamed heading gives. `read <path> <name>` returns the section whose trail equals the name, or else whose last heading does, ignoring case, with a note line when several match, or `no section named <name> in <path>`.
 
+## beacon run
+
+`beacon run [--budget N] -- <program> [args...]` runs a test or build command and prints only what an agent needs. Decision [0012](decisions/0012-run-output-trimming.md) records why.
+
+- **Running.** The program is started directly, without a shell and without the daemon, in the current folder with stdin closed. Stdout and stderr are read line by line by two threads into one buffer, so they interleave as closely as two pipes allow. On Windows a bare name (no separator, no extension) is looked up on `PATH` with each `PATHEXT` extension, so `pnpm` finds `pnpm.cmd`. A program that cannot start gives `beacon run: cannot start <program>: <reason>` and exit 127; otherwise Beacon exits with the command's status (128 plus the signal number when a signal ended it on Unix).
+- **The log.** Everything the command printed goes unchanged to `<home>/logs/run-<UTC yyyymmddThhmmssZ>-<pid>.log`. Before each run all but the 50 newest `run-*.log` files (by name, which sorts by time) are deleted.
+- **The answer.** A header `exit <status> after <seconds> s; <N> lines; full log: <path>`, then the output with ANSI escapes removed and invalid UTF-8 replaced. If header and output fit in the budget (800 tokens by default, bytes / 4) the whole output follows. Otherwise the last 15 lines are kept, and on a non-zero exit failure blocks are added from the top (a failure line with 2 lines before and 6 after) until the next block would not fit; every run of skipped lines becomes `… <n> lines left out`.
+- **A failure line** contains `FAIL`, `failed`, `✗`, `×`, `✖`, `not ok`, `panicked at`, `AssertionError`, `Traceback`, or `error` in any case directly followed by `:` or `[` (so `TypeError:` counts too). The list is `FAILURE_MARKS` in `src/run.rs`.
+
 ## What comes next (from the spec)
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Tools.** `pack`, `schema`, `impact`, `note` and `run`, each answering under a token budget, and the MCP server that exposes them with `locate` and `read`.
+- **Tools.** `pack`, `schema`, `impact` and `note`, each answering under a token budget, and the MCP server that exposes them with `locate` and `read`.
 
 The order these are built in is in [build-plan.md](build-plan.md).
