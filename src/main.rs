@@ -1,5 +1,5 @@
-use beacon::cli::{Cli, Command};
-use clap::{Parser, ValueEnum};
+use beacon::cli::{Cli, Command, NoteKind};
+use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
 use time::{Duration, OffsetDateTime};
@@ -44,7 +44,36 @@ fn main() {
                 }
             }
         }
-        Command::Note { .. } => "note",
+        Command::Note {
+            kind,
+            text,
+            module,
+            pointer,
+            list,
+            delete,
+        } => {
+            let usage = match kind {
+                Some(NoteKind::Handoff) if module.is_some() => Some("a handoff takes no --module"),
+                Some(NoteKind::Handoff) if text.is_none() && !pointer.is_empty() => {
+                    Some("--pointer needs the handoff text")
+                }
+                Some(NoteKind::Decision | NoteKind::DeadEnd) if text.is_none() => {
+                    Some("a decision or dead-end needs its text")
+                }
+                _ => None,
+            };
+            if let Some(msg) = usage {
+                let mut cli = Cli::command();
+                cli.build();
+                let note = cli.find_subcommand_mut("note").expect("note is a command");
+                note.error(clap::error::ErrorKind::MissingRequiredArgument, msg)
+                    .exit();
+            }
+            let kind = kind.and_then(|k| k.to_possible_value().map(|v| v.get_name().to_string()));
+            let params = json!({"kind": kind, "text": text, "module": module,
+                "pointers": pointer, "list": list, "delete": delete});
+            return exit_on_error("note", call("note", params));
+        }
         Command::Ledger { days } => return exit_on_error("ledger", ledger(days)),
         Command::Bench {
             suite,

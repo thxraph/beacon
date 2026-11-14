@@ -90,7 +90,7 @@ Read the doc that matches the task before changing code:
 | [docs/architecture.md](docs/architecture.md) | Changing a module, the transcript rules, or what is stored where |
 | [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, or running the checks on Linux |
 | [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0014 index cleanup, 0015 notes |
 
 ## Session handoff
 
@@ -128,6 +128,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/git.rs`: finds a worktree and reads its index entries, working-tree changes and blobs through `gix`, read-only.
 - `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view).
 - `src/store/sync.rs`: brings one worktree's view and the blob table up to date with git in one transaction.
+- `src/store/prune.rs`: removes worktrees whose folder is gone and blobs no view references, with what was derived from them.
 - `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows.
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
@@ -146,8 +147,10 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/ops.rs`: the four methods through the daemon and the CLI, and the 3,000-file timing (ignored).
 - `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards `locate` and `read` to the daemon.
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
-- `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger; `beacon ledger`'s report.
+- `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger and notes; `beacon ledger`'s report.
 - `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
+- `src/note.rs`: notes (decisions, dead ends, handoffs) in `state.db` per repo and branch; the resume block.
+- `tests/note.rs`: notes in-process against temp repos, and through the CLI.
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests.
 - `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `src/run.rs`: `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget.
@@ -156,3 +159,4 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.
 - `tests/store.rs`: sync tests against throwaway git repos.
+- `tests/prune.rs`: prune tests against throwaway git repos.

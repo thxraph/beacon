@@ -1,5 +1,5 @@
-//! The daemon's methods: `index`, `status`, `locate`, `read` and `modules`, each answered as
-//! text for the worktree that holds the caller's `cwd`.
+//! The daemon's methods: `index`, `status`, `locate`, `read`, `modules` and `note`, each
+//! answered as text for the worktree that holds the caller's `cwd`.
 
 use crate::git::{self, Checkout};
 use crate::profile::{self, Repo, Stamp};
@@ -18,6 +18,9 @@ const REFRESH_MS: u64 = 2000;
 /// The budget of the module list when the profile gives none.
 const PACK_BUDGET: usize = 1500;
 
+/// The automatic refresh prunes the store at most this often.
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
 pub struct Ops {
     home: PathBuf,
     /// Opened on the first request, so a daemon that lost the race to bind its socket never
@@ -34,6 +37,8 @@ struct Inner {
     refreshed: HashMap<String, (Instant, u64)>,
     /// Per worktree root: its profile and modules.
     repos: HashMap<String, Cached>,
+    /// When this daemon last pruned the store.
+    pruned: Option<Instant>,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
@@ -66,7 +71,7 @@ impl Ops {
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
-        if method != "locate" && method != "read" {
+        if !matches!(method, "locate" | "read" | "note") {
             return self.answer(method, params, &mut None);
         }
         let start = Instant::now();
@@ -110,6 +115,21 @@ impl Ops {
         }
     }
 
+    /// Answers a `note` request from `<home>/state.db`, opening it if needed.
+    fn note(&self, checkout: &Checkout, params: Value) -> Result<String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(State::open(&self.home.join("state.db"))?);
+        }
+        let state = guard.as_ref().expect("opened above");
+        crate::note::handle(
+            state,
+            checkout,
+            &serde_json::from_value(params)?,
+            crate::note::now(),
+        )
+    }
+
     /// Answers one request; `checkout` is set once the caller's worktree is found.
     fn answer(
         &self,
@@ -122,29 +142,43 @@ impl Ops {
         };
         let checkout = git::discover(Path::new(cwd))?;
         *checkout_out = Some(checkout.clone());
+        if method == "note" {
+            return Ok(Value::String(self.note(&checkout, params)?));
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(Inner {
                 store: Store::open(&self.home.join("index.db"))?,
                 refreshed: HashMap::new(),
                 repos: HashMap::new(),
+                pruned: None,
             });
         }
         let inner = guard.as_mut().expect("opened above");
         let home = &self.home;
         let text = match method {
-            "index" => inner.setup(home, &checkout, Some(Duration::ZERO))?.1,
+            "index" => {
+                let text = inner.setup(home, &checkout, Some(Duration::ZERO))?.1;
+                let p = inner.prune()?;
+                format!(
+                    "{text}
+pruned {} worktrees, {} blobs",
+                    p.worktrees, p.blobs
+                )
+            }
             "status" => {
                 let (repo, _) = inner.setup(home, &checkout, None)?;
                 inner.status(&checkout, &repo)?
             }
             "locate" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                inner.prune_if_due()?;
                 let q = serde_json::from_value(params)?;
                 crate::locate::locate(&inner.store, &checkout, &repo, &q)?
             }
             "read" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                inner.prune_if_due()?;
                 let t = serde_json::from_value(params)?;
                 crate::read::read(&inner.store, &checkout, &repo, &t)?
             }
@@ -228,6 +262,20 @@ impl Inner {
         Ok((repo, report))
     }
 
+    fn prune(&mut self) -> Result<store::PruneStats> {
+        let p = store::prune(&mut self.store)?;
+        self.pruned = Some(Instant::now());
+        Ok(p)
+    }
+
+    /// Prunes when this daemon has not pruned yet or last did an hour ago or more.
+    fn prune_if_due(&mut self) -> Result<()> {
+        if self.pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+            self.prune()?;
+        }
+        Ok(())
+    }
+
     /// Syncs the worktree's view and indexes its new blobs, never reading a file `never`
     /// accepts; returns what `beacon index` prints.
     fn refresh(&mut self, checkout: &Checkout, never: &dyn Fn(&str) -> bool) -> Result<String> {
@@ -280,10 +328,12 @@ impl Inner {
         };
         let info = store::worktree_info(&self.store, id)?;
         let refreshes = self.refreshed.get(&checkout.root).map_or(0, |r| r.1);
+        let index_bytes = std::fs::metadata(self.store.conn.path().unwrap_or_default())?.len();
         out.push_str(&format!(
             "\ntracked files: {}\noverlay entries: {}\n\
              blobs: {} known, {} indexed, {} skipped, {} not yet indexed\n\
-             symbols: {}\ndoc sections: {}\nrefreshes by this daemon: {refreshes}",
+             symbols: {}\ndoc sections: {}\nindex file: {:.1} MB\n\
+             refreshes by this daemon: {refreshes}",
             info.tracked,
             info.overlay,
             info.blobs,
@@ -291,7 +341,8 @@ impl Inner {
             info.skipped,
             info.unindexed,
             info.symbols,
-            info.doc_sections
+            info.doc_sections,
+            index_bytes as f64 / 1_048_576.0
         ));
         Ok(out)
     }

@@ -1,4 +1,4 @@
-//! `<home>/state.db`: data that cannot be rebuilt from git (the usage ledger). Never dropped:
+//! `<home>/state.db`: data that cannot be rebuilt from git (the usage ledger and notes). Never dropped:
 //! `PRAGMA user_version` counts the steps applied, and new steps only add.
 
 use crate::report::{n, percentile, table};
@@ -9,7 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Step `i` takes the file from version `i` to `i + 1`. Append only; never edit a step.
-const STEPS: &[&str] = &["
+const STEPS: &[&str] = &[
+    "
 CREATE TABLE ledger(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     time INTEGER NOT NULL,
@@ -24,7 +25,22 @@ CREATE TABLE ledger(
     ok INTEGER NOT NULL
 );
 CREATE INDEX ledger_time ON ledger(time);
-"];
+",
+    "
+CREATE TABLE note(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time INTEGER NOT NULL,
+    repo TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    module TEXT,
+    text TEXT NOT NULL,
+    pointers TEXT NOT NULL,
+    expires INTEGER
+);
+CREATE INDEX note_repo ON note(repo, kind, branch);
+",
+];
 
 pub struct State {
     conn: Connection,
@@ -80,6 +96,10 @@ impl State {
             .with_context(|| path.display().to_string())?;
         conn.busy_timeout(Duration::from_secs(5))?;
         Ok(Some(State { conn }))
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn record(&self, c: &Call) -> Result<()> {
@@ -209,7 +229,7 @@ impl State {
 }
 
 /// `YYYY-MM-DD HH:MM:SS` for unix seconds.
-fn utc(t: i64) -> String {
+pub(crate) fn utc(t: i64) -> String {
     let t =
         time::OffsetDateTime::from_unix_timestamp(t).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     format!(
@@ -257,7 +277,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         let ids: Vec<i64> = state
             .conn
             .prepare("SELECT id FROM ledger ORDER BY id")
@@ -291,6 +311,44 @@ mod tests {
             "no calls recorded"
         );
         drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_2_adds_notes_and_keeps_the_ledger() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        // A file as a version-1 build left it.
+        let v1 = Connection::open(&path).unwrap();
+        v1.execute_batch(STEPS[0]).unwrap();
+        v1.pragma_update(None, "user_version", 1).unwrap();
+        drop(v1);
+        let old = State {
+            conn: Connection::open(&path).unwrap(),
+        };
+        old.record(&call("s1", "locate", true)).unwrap();
+        old.record(&call("s1", "read", true)).unwrap();
+        drop(old);
+
+        let state = State::open(&path).unwrap();
+        let version: i64 = state
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let rows: i64 = state
+            .conn
+            .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        let notes: i64 = state
+            .conn
+            .query_row("SELECT COUNT(*) FROM note", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notes, 0);
+        drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

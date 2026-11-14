@@ -28,6 +28,8 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0010](decisions/0010-mcp-by-hand-and-state-file.md) | The MCP server is written by hand, the routing rule travels in its `instructions`, and the ledger lives in a separate versioned state file |
 | [0011](decisions/0011-docs-layer.md) | Markdown is indexed by heading without a parser; a section's range includes its sub-sections; docs text goes into the search table |
 | [0012](decisions/0012-run-output-trimming.md) | `beacon run` trims with one generic failure rule, keeps the tail first, and keeps 50 logs |
+| [0014](decisions/0014-index-cleanup.md) | Contents no worktree references are removed on `beacon index` and hourly, with no grace period and no vacuum |
+| [0015](decisions/0015-notes.md) | Notes live in the state file by repo and branch; handoffs are free text and the newest wins; dead ends expire after 14 days |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->

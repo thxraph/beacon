@@ -13,6 +13,7 @@ pub mod ipc;
 pub mod locate;
 pub mod mcp;
 pub mod modules;
+pub mod note;
 pub mod ops;
 pub mod pointer;
 pub mod profile;
