@@ -2,7 +2,7 @@
 
 The spec's six milestones split into waves. Each wave is one brief, one builder branch and one check. The spec stays the reference for behaviour; this page says what gets built in what order, how it is checked and where it stands. Every milestone is split into waves below.
 
-Status as of 2026-11-14. Update the Status column in the same change that finishes a wave.
+Status as of 2026-11-14: every wave is done except the ten API benchmark tasks of wave 0.3, which are not needed while no comparison is planned. Update the Status column in the same change that finishes a wave.
 
 ## How it runs
 
@@ -31,10 +31,10 @@ Done when (spec): the baseline shows where tokens go, and the task set runs with
 | 1.4 Locate + read | `src/pointer.rs`, `src/locate.rs`, `src/budget.rs`: exact identifier match first, ranking, budget cut with a "N left out" line. Also the daemon's real handler: `index`, `status`, `locate` and `read` go through it, with the repo and worktree registry and a refresh before answering | Golden tests for the pointer line and the budget cut; 10 monorepo queries reviewed by hand; median `locate` under 100 ms; two CLIs in two worktrees get pointers for their own files. On monorepo: about 45 ms per `locate` after process start; a 3,000-file test repo gives a 26 ms median in a release build | Done |
 | 1.5 MCP + ledger | `src/mcp.rs` (`beacon serve --mcp`, hand-written MCP over stdio, `locate` and `read`), the ledger in `state.db`, `beacon ledger` | MCP start under 50 ms; a headless session and a subagent both call the tools; tool definitions plus routing rule against the 700-token target. Start to `initialize` reply 12.6 ms; tool definitions plus routing rule 297 tokens; a scripted MCP session against monorepo answered `locate`, `read` and a docs query. No real agent session has used it yet | Done |
 | 1.4b Ranking | Multi-word queries rank by how many of the words a result covers; a file whose name equals the query ranks near the top | The ten monorepo queries from wave 1.4 reviewed again by hand. On monorepo, "command center popup", "skills admin dialog" and "invitation token expiry" now lead with the right module; "timeline filter" still does not | Done |
-| 1.7 Large untracked folders | An untracked folder with more than 500 files is left out of the view; `never_index` applies before a file is read; unchanged uncommitted files are not read again on each sync | Temp-repo tests; a sync with a 20,000-file untracked folder stays well under a second after the first; mobileapp indexes | Not started |
+| 1.7 Large untracked folders | An untracked folder with more than 500 files is left out of the view; `never_index` applies before a file is read; unchanged uncommitted files are not read again on each sync | Temp-repo tests; a sync with a 20,000-file untracked folder stays well under a second after the first; mobileapp indexes. Measured: first sync 120 to 136 ms and repeat sync 40 ms with a 20,000-file untracked folder. mobileapp: `init` finishes in 53 s, `.claude/worktrees/` is left out, a repeat sync takes about 0.8 s | Done |
 | 1.6 Cleanup | Removes contents no worktree uses any more, and worktrees whose folder is gone | Temp-repo tests; the index file stops growing after a worktree is deleted. Runs on `beacon index` and at most hourly in the daemon | Done |
 
-Order: 1.1, then 1.2 and 1.3 in parallel, then 1.4, then 1.4b and 1.5 in parallel, then 1.6. The on/off comparison that was wave 1.6 is dropped.
+Order: 1.1, then 1.2 and 1.3 in parallel, then 1.4, then 1.4b and 1.5 in parallel, then 1.6. The on/off comparison that was wave 1.6 is dropped. Wave 1.7 was added last, after mobileapp showed the problem.
 
 ## M2: profile, modules, packs, cards, schema, docs
 
@@ -68,7 +68,7 @@ Order: 2.2 can run beside 1.5; 2.1 next; then 2.3 and 2.4 in parallel.
 | --- | --- | --- | --- |
 | 5.1 Init + doctor | `beacon init`: registers the repo, proposes a profile, installs the MCP entry, hooks and routing rule at user level. `beacon doctor` checks grammars, hooks and registration | Tests against a throwaway Claude settings folder. The real `~/.claude` is only written when the user runs `beacon init`. Run against monorepo with a scratch home and scratch settings folder: the proposed profile matches the hand-written one (manifest adapter, both roots, tests, schema source), install and uninstall leave other entries alone | Done |
 | 5.2 Run | `beacon run -- <command>`: keeps the full log on disk and returns failures, counts and the log path within the budget | Tests with fake test-runner output on both systems | Done |
-| 5.3 Second repo | A profile for mobileapp, and whatever grammar its main language needs | `beacon init` in a copy of the repo gives a working profile. `beacon init --no-install` proposes the right profile for mobileapp (directory adapter, `apps/*` and `packages/*`, vitest), but indexing does not finish: the checkout holds 76,516 untracked files | Blocked on 1.7 |
+| 5.3 Second repo | A profile for mobileapp, and whatever grammar its main language needs | `beacon init` in a copy of the repo gives a working profile. `beacon init --no-install` proposes the right profile for mobileapp (directory adapter, `apps/*` and `packages/*`, vitest), but indexing does not finish: the checkout holds 76,516 untracked files. After wave 1.7: 6 modules, 18,413 symbols, `locate` answers from the real project only; the index file is 429 MB | Done |
 
 Order: 5.2 depends on nothing and runs early, beside 1.5.
 
