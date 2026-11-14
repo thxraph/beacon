@@ -73,16 +73,25 @@ struct Mcp {
 impl Mcp {
     /// `beacon serve --mcp` in `dir`; `session` sets or clears `CLAUDE_CODE_SESSION_ID`.
     fn start(dir: &Path, home: &Path, session: Option<&str>) -> Mcp {
+        Mcp::start_with(dir, home, session, None)
+    }
+
+    /// As `start`; `project` sets or clears `CLAUDE_PROJECT_DIR`.
+    fn start_with(dir: &Path, home: &Path, session: Option<&str>, project: Option<&Path>) -> Mcp {
         let mut cmd = Command::new(exe());
         cmd.args(["serve", "--mcp"])
             .current_dir(dir)
             .env("BEACON_HOME", home)
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CLAUDE_PROJECT_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(s) = session {
             cmd.env("CLAUDE_CODE_SESSION_ID", s);
+        }
+        if let Some(p) = project {
+            cmd.env("CLAUDE_PROJECT_DIR", p);
         }
         let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
@@ -187,7 +196,7 @@ fn a_session_through_the_mcp_process() {
     assert!(instructions.contains("locate"), "{instructions}");
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
-    // 2. tools/list: exactly locate, read, note and impact, within the size cap.
+    // 2. tools/list: exactly locate, read, note, schema and impact, within the size cap.
     let list = mcp.request(3, "tools/list", json!({}))["result"].clone();
     let names: Vec<&str> = list["tools"]
         .as_array()
@@ -195,7 +204,7 @@ fn a_session_through_the_mcp_process() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["locate", "read", "note", "impact"]);
+    assert_eq!(names, ["locate", "read", "note", "schema", "impact"]);
     for t in list["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
         assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
@@ -342,6 +351,48 @@ fn two_processes_get_different_session_ids() {
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
         assert_eq!(calls, "1");
     }
+}
+
+#[test]
+fn the_schema_tool_from_the_project_dir() {
+    let (dir, repo, home) = setup("schema");
+    let _guard = Guard(home.clone());
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::write(
+        repo.join("docs/schema.sql"),
+        "CREATE TABLE public.carts (
+    id bigint NOT NULL
+);
+",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".beacon.toml"),
+        "[schema]
+source = \"docs/schema.sql\"
+",
+    )
+    .unwrap();
+    let hash = &git(&repo, &["hash-object", "docs/schema.sql"])[..7];
+    // Started outside the repo: CLAUDE_PROJECT_DIR is the folder sent to the daemon.
+    let mut mcp = Mcp::start_with(&dir, &home, None, Some(&repo));
+    mcp.initialize();
+    let r = mcp.call(2, "schema", json!({"name": "carts"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert_eq!(
+        text(&r),
+        format!(
+            "docs/schema.sql:1-3  public.carts  [{hash}]
+id bigint not null"
+        )
+    );
+    mcp.finish();
+    // Without it, the working folder is used, and it is not a repo.
+    let mut mcp = Mcp::start(&dir, &home, None);
+    mcp.initialize();
+    let r = mcp.call(2, "schema", json!({"name": "carts"}));
+    assert_eq!(r["isError"], true, "{r}");
+    mcp.finish();
 }
 
 #[test]

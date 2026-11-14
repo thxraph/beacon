@@ -35,9 +35,17 @@ pub enum Command {
         symbol: Option<String>,
         #[arg(long)]
         budget: Option<u32>,
+        /// Send the source even if this session already got it; the command line is never
+        /// deduplicated, so this has no effect here
+        #[arg(long)]
+        again: bool,
     },
     /// Returns a table's current definition
-    Schema { name: String },
+    Schema {
+        name: String,
+        #[arg(long)]
+        budget: Option<u32>,
+    },
     /// Lists files that import it and the tests that cover it
     Impact {
         /// A path or a symbol
@@ -112,6 +120,11 @@ pub enum Command {
         #[arg(long, required = true)]
         mcp: bool,
     },
+    /// Runs a Claude Code hook with its JSON on stdin; never fails the session
+    Hook {
+        #[arg(value_enum)]
+        event: HookEvent,
+    },
     /// Runs the daemon in the foreground for the current Beacon home
     #[command(hide = true)]
     Daemon {
@@ -140,4 +153,12 @@ pub enum NoteKind {
     Decision,
     DeadEnd,
     Handoff,
+}
+
+#[derive(Clone, ValueEnum)]
+pub enum HookEvent {
+    /// Hands the branch's saved handoff to a new session
+    SessionStart,
+    /// Logs the file a tool read, searched or edited (path and size only)
+    PostTool,
 }

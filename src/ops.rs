@@ -29,6 +29,8 @@ pub struct Ops {
     /// `<home>/state.db`, opened on the first call to record, for the same reason.
     state: Mutex<Option<State>>,
     window: Duration,
+    /// What each session was served by `read`.
+    served: crate::served::Served,
 }
 
 struct Inner {
@@ -39,6 +41,8 @@ struct Inner {
     repos: HashMap<String, Cached>,
     /// When this daemon last pruned the store.
     pruned: Option<Instant>,
+    /// Per worktree root: its parsed schema source.
+    schemas: crate::schema::Cache,
     /// Per worktree root: its import graph and the view hash it was built from.
     graphs: HashMap<String, (u64, Arc<crate::impact::Graph>)>,
 }
@@ -69,11 +73,22 @@ impl Ops {
             inner: Mutex::new(None),
             state: Mutex::new(None),
             window: Duration::from_millis(ms),
+            served: Default::default(),
         })
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
-        if !matches!(method, "locate" | "read" | "note" | "impact") {
+        if method == "forget" {
+            let Some(session) = params["session"].as_str() else {
+                bail!("the request has no session");
+            };
+            let mut text = self.served.forget(session);
+            if let Some(root) = params["worktree"].as_str() {
+                text = format!("{text}; {}", self.served.forget_worktree(root));
+            }
+            return Ok(Value::String(text));
+        }
+        if !matches!(method, "locate" | "read" | "note" | "schema" | "impact") {
             return self.answer(method, params, &mut None);
         }
         let start = Instant::now();
@@ -142,7 +157,7 @@ impl Ops {
         let Some(cwd) = params["cwd"].as_str() else {
             bail!("the request has no cwd");
         };
-        let checkout = git::discover(Path::new(cwd))?;
+        let checkout = git::discover_fast(Path::new(cwd))?;
         *checkout_out = Some(checkout.clone());
         if method == "note" {
             return Ok(Value::String(self.note(&checkout, params)?));
@@ -154,6 +169,7 @@ impl Ops {
                 refreshed: HashMap::new(),
                 repos: HashMap::new(),
                 pruned: None,
+                schemas: Default::default(),
                 graphs: HashMap::new(),
             });
         }
@@ -182,12 +198,20 @@ pruned {} worktrees, {} blobs",
             "read" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
-                let t = serde_json::from_value(params)?;
-                crate::read::read(&inner.store, &checkout, &repo, &t)?
+                let session = params["session"].as_str().unwrap_or(crate::served::CLI);
+                let again = params["again"].as_bool().unwrap_or(false);
+                let t = serde_json::from_value(params.clone())?;
+                self.served
+                    .read(session, again, &inner.store, &checkout, &repo, &t)?
             }
             "modules" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 modules(&inner.store, &checkout, &repo)?
+            }
+            "schema" => {
+                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                let q = serde_json::from_value(params)?;
+                crate::schema::schema(&inner.store, &mut inner.schemas, &checkout, &repo, &q)?
             }
             "impact" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
