@@ -13,6 +13,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 const INDEX: &str = include_str!("../assets/ui/index.html");
 const CSS: &str = include_str!("../assets/ui/app.css");
 const JS: &str = include_str!("../assets/ui/app.js");
+const GRAPH_JS: &str = include_str!("../assets/ui/graph.js");
 
 /// The API methods only the page has, beside the repo, stats and graph methods.
 const PAGE_METHODS: [&str; 2] = ["daemon", "fs.list"];
@@ -146,6 +147,7 @@ impl Listener {
             }
             "/app.css" if is_get => (200, "text/css; charset=utf-8", CSS.to_string()),
             "/app.js" if is_get => (200, "text/javascript; charset=utf-8", JS.to_string()),
+            "/graph.js" if is_get => (200, "text/javascript; charset=utf-8", GRAPH_JS.to_string()),
             _ => match path.strip_prefix("/api/") {
                 Some(method)
                     if crate::repo::is_method(method)

@@ -497,6 +497,33 @@ fn a_name_several_files_define_gives_matches_to_pick_from() {
 }
 
 #[test]
+fn graph_symbol_gives_the_chosen_symbols_pointer_line() {
+    let (_dir, repo, home) = setup("pointer", &modules_project());
+    let ops = Ops::open(&home).unwrap();
+    let hash = git(&repo, &["hash-object", "src/core/price.ts"]);
+    let s = ask(&ops, &repo, "graph.symbol", json!({"target": "price"}));
+    assert_eq!(
+        s["symbol"]["pointer"],
+        json!(format!(
+            "src/core/price.ts:1-3  function price(n: number): number  [{}]",
+            &hash[..7]
+        ))
+    );
+    // The line `beacon graph symbol` prints first, and one `read` takes.
+    let text = beacon::graph::render("graph.symbol", &s);
+    assert_eq!(text.lines().next(), s["symbol"]["pointer"].as_str());
+    // A file's own node: its path. Neighbours and matches carry no pointer.
+    let f = ask(
+        &ops,
+        &repo,
+        "graph.symbol",
+        json!({"target": "src/shop/cart.test.ts"}),
+    );
+    assert_eq!(f["symbol"]["pointer"], json!("src/shop/cart.test.ts"));
+    assert!(s["used_by"][0].get("pointer").is_none(), "{s}");
+}
+
+#[test]
 fn graph_lists_are_capped() {
     let mut files: Vec<(String, String)> = vec![(
         "src/hub/hub.ts".into(),

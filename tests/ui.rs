@@ -494,6 +494,118 @@ fn the_graph_methods_answer_through_the_api_with_the_token() {
 }
 
 #[test]
+fn the_graph_tab_its_script_and_each_graph_method_with_the_pages_parameters() {
+    let (dir, repo) = common::repo("ui", "graph-tab");
+    let home = dir.join("home");
+    let _guard = Guard(home.clone());
+    // Two modules by the manifest adapter: `shop` needs `core` and imports it through its barrel.
+    for (path, text) in [
+        (
+            "src/core/manifest.ts",
+            "export default { kind: 'domain' };
+",
+        ),
+        (
+            "src/core/price.ts",
+            "export function price(n: number): number {
+  return n;
+}
+",
+        ),
+        (
+            "src/core/index.ts",
+            "export * from './price';
+",
+        ),
+        (
+            "src/shop/manifest.ts",
+            "export default { kind: 'feature', requires: ['core'] };
+",
+        ),
+        (
+            "src/shop/cart.ts",
+            "import { price } from '../core';
+
+export function total(): number {
+  return price(2);
+}
+",
+        ),
+    ] {
+        common::write(&repo, path, text);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    common::write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]
+adapter = \"manifest\"
+roots = [\"src/*\"]
+",
+    );
+    let page = open(&home);
+
+    // The page has the tab and loads the graph's script, served like the other assets.
+    let html = page.get(&format!("/?t={}", page.token)).body;
+    assert!(html.contains("data-tab=\"graph\""), "{html}");
+    assert!(
+        html.contains("<script src=\"/graph.js\"></script>"),
+        "{html}"
+    );
+    let js = page.get("/graph.js");
+    assert_eq!(js.status, 200);
+    assert_eq!(
+        js.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        js.header("content-security-policy"),
+        Some("default-src 'self'; frame-ancestors 'none'")
+    );
+    assert_eq!(js.header("cache-control"), Some("no-store"));
+    assert!(js.body.contains("window.beaconGraph"), "{}", js.body);
+
+    // The page tracks the repo, then names it by `repo.list`'s `repo` in every graph call.
+    page.api("repo.add", json!({"path": repo.to_string_lossy()}));
+    let list = page.api("repo.list", json!({}));
+    let common = list["repos"][0]["repo"].as_str().unwrap().to_string();
+    let modules = page.api("graph.modules", json!({ "repo": common }));
+    assert_eq!(
+        modules["edges"],
+        json!([{"from": "shop", "to": "core", "imports": 1, "uses": 1, "declared": true}]),
+        "{modules}"
+    );
+    let module = page.api("graph.module", json!({"repo": common, "module": "core"}));
+    assert_eq!(
+        module["outside"],
+        json!([{"module": "shop", "in": 1, "out": 0}])
+    );
+    let file = page.api(
+        "graph.file",
+        json!({"repo": common, "path": "src/core/price.ts"}),
+    );
+    assert_eq!(file["symbols"][0]["used_by"], json!(1), "{file}");
+    let symbol = page.api(
+        "graph.symbol",
+        json!({"repo": common, "target": "src/core/price.ts:1-3"}),
+    );
+    assert_eq!(symbol["used_by"][0]["name"], json!("total"), "{symbol}");
+    assert!(
+        symbol["symbol"]["pointer"]
+            .as_str()
+            .unwrap()
+            .starts_with("src/core/price.ts:1-3  function price"),
+        "{symbol}"
+    );
+    let found = page.api(
+        "graph.find",
+        json!({"repo": common, "query": "pri", "limit": 10}),
+    );
+    assert_eq!(found["symbols"][0]["name"], json!("price"), "{found}");
+}
+
+#[test]
 fn folder_buttons_exclude_exactly_a_folder_with_glob_characters_in_its_name() {
     let (dir, home) = folder("glob-names");
     let _guard = Guard(home.clone());

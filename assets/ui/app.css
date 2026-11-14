@@ -120,3 +120,77 @@ td.bar svg { width: 100%; height: 10px; display: block; }
 ul.attention li { padding: 6px 0; border-bottom: 1px solid var(--row); }
 ul.attention li:last-child { border-bottom: none; }
 .controls { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+
+/* The Graph tab (graph.js). */
+.gtop { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.gsearch { position: relative; flex: 1 1 260px; max-width: 440px; display: flex; }
+.gsearch input[type="text"] { width: 100%; }
+.gresults { position: absolute; top: 30px; left: 0; right: 0; z-index: 5; max-height: 380px; overflow-y: auto; background: var(--card); border: 1px solid var(--border); padding: 6px 0; }
+.gresults .label, .gresults > p { padding: 4px 10px; }
+.gresults button { width: 100%; height: auto; padding: 5px 10px; border: none; background: none; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; text-align: left; }
+.gresults button:hover, .gresults button:focus-visible { background: var(--row); }
+.gcrumbs { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; font-family: var(--mono); font-size: 12px; min-width: 0; }
+.gcrumbs a { text-decoration: none; word-break: break-all; }
+.gcrumbs a[aria-current="page"] { color: var(--text); }
+.gcrumbs .sep { color: var(--muted); }
+.gbody { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
+.gdraw { min-width: 0; }
+.gcanvas { position: relative; height: max(440px, calc(100vh - 250px)); background: var(--page); }
+.gtools { position: absolute; bottom: 8px; right: 8px; }
+.gwide { grid-column: 1 / -1; }
+.gtools button { width: 32px; padding: 0; font-size: 14px; }
+.gtools button:last-child { width: auto; padding: 0 10px; font-size: 11.5px; }
+.gside { display: flex; flex-direction: column; gap: 12px; max-height: calc(100vh - 140px); overflow-y: auto; min-width: 0; }
+.gside .panel-body h3 { margin-top: 4px; }
+ul.glist li { display: flex; flex-direction: column; gap: 1px; padding: 5px 14px; border-bottom: 1px solid var(--row); }
+ul.glist li:last-child { border-bottom: none; }
+.panel-body ul.glist li { padding-left: 0; padding-right: 0; }
+ul.glist button.link { font-family: var(--mono); font-size: 12px; font-weight: 400; word-break: break-all; }
+ul.glist li.ghead { padding-top: 10px; padding-bottom: 2px; border-bottom: none; }
+ul.glist li.ghead + li, ul.glist li + li.ghead { border-top: none; }
+.gmeta { color: var(--muted); font-size: 11px; }
+.gpointer { flex-wrap: nowrap; align-items: flex-start; }
+.gpointer code { flex: 1 1 auto; color: var(--secondary); }
+.gkey { width: 28px; height: 10px; display: inline-block; vertical-align: middle; }
+@media (max-width: 1000px) {
+  .gbody { grid-template-columns: minmax(0, 1fr); }
+  .gside { max-height: none; overflow: visible; }
+}
+
+.gsvg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }
+.gsvg.panning { cursor: grabbing; }
+.gsvg text { font-family: var(--mono); font-size: 11px; fill: var(--secondary); }
+.gsvg text.strong { fill: var(--text); font-weight: 600; }
+.gsvg text.dim { fill: var(--muted); font-size: 10px; }
+.gsvg text.title { fill: var(--text); font-size: 13px; font-weight: 600; }
+.gsvg text.label { fill: var(--muted); font-size: 9px; letter-spacing: 0.08em; }
+.gsvg .halo { paint-order: stroke; stroke: var(--page); stroke-width: 3px; stroke-linejoin: round; }
+.edge { fill: none; stroke: #5c6469; marker-end: url(#g-arrow); }
+.gsvg .edge { opacity: 0.6; }
+.gsvg .edge.thin { stroke-width: 1; }
+.edge.undeclared { stroke: var(--accent); stroke-dasharray: 6 4; marker-end: url(#g-arrow-accent); }
+.edge.unused { stroke: var(--muted); stroke-dasharray: 1 4; stroke-linecap: round; marker-end: url(#g-arrow-muted); }
+.gkey .edge { stroke-width: 2; marker-end: none; }
+.gsvg .node { cursor: pointer; }
+.gsvg .node:focus { outline: none; }
+.gsvg .node .shape { stroke: var(--page); stroke-width: 1.5; }
+.gsvg .node:focus-visible .shape, .gsvg .node.cur .shape { stroke: var(--link); stroke-width: 2.5; }
+.gsvg .node.chosen .shape { stroke: var(--text); stroke-width: 2.5; }
+.gsvg.hl .edge, .gsvg.hl .node { opacity: 0.12; }
+.gsvg.hl .edge.on { opacity: 1; stroke: var(--link); marker-end: url(#g-arrow-on); }
+.gsvg.hl .edge.undeclared.on { stroke: var(--accent); marker-end: url(#g-arrow-accent); }
+.gsvg.hl .node.on { opacity: 1; }
+.gsvg .glabel { pointer-events: none; }
+.gsvg.hl .glabel { opacity: 0.15; }
+.gsvg.hl .glabel.on { opacity: 1; }
+.gsvg .glabel.cur, .gsvg .glabel.chosen { fill: var(--text); }
+.gsvg .lbl-x { display: none; }
+.gsvg .lbl-x.cur, .gsvg .lbl-x.chosen { display: inline; }
+.gsvg .mbox .shape, .gsvg .fbox .shape { fill: var(--raised); stroke: var(--border); stroke-width: 1; }
+.gsvg .mbox.plain { cursor: default; }
+.gsvg .card { fill: var(--card); stroke: var(--border); }
+.gsvg .group { fill: var(--card); stroke: var(--border); }
+.gsvg .row .shape { fill: transparent; stroke: none; }
+.gsvg .row:hover .shape, .gsvg .row:focus-visible .shape { fill: var(--row); stroke: var(--link); stroke-width: 1; }
+.gsvg .exp { fill: var(--good); }
+.gsig { white-space: pre-wrap; overflow-wrap: anywhere; }
