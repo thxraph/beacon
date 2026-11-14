@@ -49,6 +49,8 @@ pub struct Modules {
     pub roots: Vec<String>,
     pub tests: Vec<String>,
     pub manifest: Option<String>,
+    /// File names that, directly inside a member folder, hold the module's public surface.
+    pub surface: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

@@ -58,6 +58,18 @@ pub fn tools() -> Value {
                 },
                 "required": ["kind", "text"]
             }
+        },
+        {
+            "name": "pack",
+            "description": "A module's context; card: its public surface; no name: list modules.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "card": {"type": "boolean"},
+                    "budget": {"type": "integer"}
+                }
+            }
         }
     ]})
 }
@@ -189,6 +201,11 @@ impl Server {
                 "text": args["text"],
                 "pointers": args["pointers"],
                 "module": args["module"],
+            }),
+            "pack" => json!({
+                "name": args["name"],
+                "card": args["card"],
+                "budget": args["budget"],
             }),
             _ => return Err(format!("Unknown tool: {name}")),
         };

@@ -27,7 +27,14 @@ pub enum Command {
         budget: Option<u32>,
     },
     /// Returns the context pack for a module or task; with no name, lists the modules
-    Pack { name: Option<String> },
+    Pack {
+        name: Option<String>,
+        /// The module's interface card, or a contract card, instead of its pack
+        #[arg(long, requires = "name")]
+        card: bool,
+        #[arg(long)]
+        budget: Option<u32>,
+    },
     /// Returns one symbol's source
     Read {
         /// A pointer or a path

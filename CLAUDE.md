@@ -151,6 +151,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
 - `src/note.rs`: notes (decisions, dead ends, handoffs) in `state.db` per repo and branch; the resume block.
 - `tests/note.rs`: notes in-process against temp repos, and through the CLI.
+- `src/pack.rs`: `beacon pack`: the module list, a module's pack, its interface card, and hand-written contract cards.
+- `tests/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests.
 - `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `src/run.rs`: `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget.

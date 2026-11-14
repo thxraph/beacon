@@ -765,8 +765,8 @@ fn pack_lists_the_modules() {
          command_center  1 files\n\
          pricing  2 files\n"
     );
-    let out = beacon(&root, &home, &["pack", "cart"]);
-    assert_eq!(out.status.code(), Some(2));
+    let out = stdout(&beacon(&root, &home, &["pack", "cart"]));
+    assert!(out.starts_with("module cart (domain)"), "{out}");
 }
 
 /// The per-view owner table gives every path the module the member scan gives it.
