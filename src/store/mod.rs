@@ -148,6 +148,9 @@ impl Store {
                 conn.execute_batch(&format!("DROP TABLE IF EXISTS \"{t}\";"))?;
             }
             conn.pragma_update(None, "foreign_keys", true)?;
+            // The dropped tables' pages stay in the file as free pages; hand them back, or an
+            // index rebuilt under a smaller schema keeps its old size.
+            conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
             conn.execute_batch(SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }

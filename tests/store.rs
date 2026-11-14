@@ -318,6 +318,36 @@ fn another_schema_version_is_rebuilt() {
     assert!(store.worktree_id(&c.root).unwrap().is_some());
 }
 
+#[test]
+fn a_schema_version_rebuild_gives_the_old_tables_space_back() {
+    let (dir, repo) = setup(
+        "rebuild-size",
+        &[(
+            "a.ts",
+            "export const a = 1;
+",
+        )],
+    );
+    let c = git::discover(&repo).unwrap();
+    {
+        let mut store = open_store(&dir);
+        store::sync(&mut store, &c).unwrap();
+    }
+    let path = dir.join("home/index.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE big(x); INSERT INTO big VALUES (zeroblob(2000000));")
+        .unwrap();
+    conn.pragma_update(None, "user_version", 999).unwrap();
+    drop(conn);
+    drop(open_store(&dir));
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let free: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap();
+    assert!(free < 20, "{free} free pages left");
+    assert!(std::fs::metadata(&path).unwrap().len() < 500_000);
+}
+
 /// Writes `n` small files `<folder>/f<i>.txt`.
 fn write_many(root: &Path, folder: &str, n: usize) {
     std::fs::create_dir_all(root.join(folder)).unwrap();
