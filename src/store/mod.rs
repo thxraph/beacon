@@ -353,21 +353,9 @@ pub fn symbols_of(store: &Store, blob_id: i64) -> Result<Vec<StoredSymbol>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Symbols of any blob whose name contains `text`, ignoring ASCII case.
-pub fn symbols_named_like(store: &Store, text: &str) -> Result<Vec<StoredSymbol>> {
-    let sql = format!("SELECT {SYMBOL_COLUMNS} WHERE name LIKE ?1 ESCAPE '\\'");
-    let mut stmt = store.conn.prepare_cached(&sql)?;
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    let rows = stmt.query_map([format!("%{escaped}%")], symbol_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 /// The symbols of the indexed blobs `blobs` whose name contains `text`, ignoring ASCII case
-/// (what `name LIKE '%text%'` matches), in row order: [`symbols_named_like`] restricted to
-/// those blobs. Symbols are kept in memory per blob after the first call that needs them.
+/// (what `name LIKE '%text%'` matches), in row order. Symbols are kept in memory per blob
+/// after the first call that needs them.
 pub fn symbols_named_like_in(
     store: &Store,
     blobs: &[i64],

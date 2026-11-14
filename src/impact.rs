@@ -224,8 +224,16 @@ pub fn impact(
         for f in &files {
             by_blob.entry(f.blob_id).or_default().push(f);
         }
+        // Only indexed blobs: the symbol cache holds nothing else (decision 0024).
+        let mut blobs: Vec<i64> = files
+            .iter()
+            .filter(|f| f.indexed)
+            .map(|f| f.blob_id)
+            .collect();
+        blobs.sort_unstable();
+        blobs.dedup();
         let mut definers: Vec<(bool, &File, store::StoredSymbol)> = Vec::new();
-        for s in store::symbols_named_like(store, name)? {
+        for s in store::symbols_named_like_in(store, &blobs, name)? {
             if s.name != name || parent.is_some_and(|p| s.parent.as_deref() != Some(p)) {
                 continue;
             }

@@ -578,11 +578,6 @@ fn exclusions() {
         locate(&store, &c, &repo, &query("secretKey")).unwrap(),
         "nothing found for \"secretKey\""
     );
-    assert!(
-        store::symbols_named_like(&store, "secretKey")
-            .unwrap()
-            .is_empty()
-    );
     let id = store.worktree_id(&c.root).unwrap().unwrap();
     let secret = store::files(&store, id)
         .unwrap()
@@ -590,6 +585,11 @@ fn exclusions() {
         .find(|f| f.path == "src/secrets/keys.ts")
         .unwrap();
     assert!(!secret.indexed);
+    assert!(
+        store::symbols_of(&store, secret.blob_id)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         read(&store, &c, &repo, &target("src/secrets/keys.ts:1-1"))
             .unwrap_err()
