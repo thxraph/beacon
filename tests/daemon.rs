@@ -1,0 +1,351 @@
+//! Daemon lifecycle and client tests. Each test uses its own Beacon home and stops every
+//! daemon it started in a guard, so none outlives the test even when an assertion fails.
+
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Barrier, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_beacon"))
+}
+
+fn fresh_home(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("beacon-daemon-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Polls until `done` holds or five seconds pass.
+fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
+fn pid_of(client: &mut Client) -> u32 {
+    let ping = client.call("ping", Value::Null).unwrap();
+    ping["pid"].as_u64().unwrap() as u32
+}
+
+/// Stops the home's daemon, if any, and waits for its process to exit.
+fn stop(home: &Path) {
+    let Ok(Some(mut c)) = Client::connect_existing(home) else {
+        return;
+    };
+    let Ok(ping) = c.call("ping", Value::Null) else {
+        return;
+    };
+    let _ = c.call("shutdown", Value::Null);
+    if let Some(pid) = ping["pid"].as_u64() {
+        let pid = pid as u32;
+        if pid != std::process::id() {
+            assert!(wait_for(|| !is_alive(pid)), "daemon {pid} did not exit");
+        }
+    }
+}
+
+/// Stops the home's daemon when dropped.
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        stop(&self.0);
+    }
+}
+
+fn beacon(home: &Path, args: &[&str]) -> Output {
+    Command::new(exe())
+        .args(args)
+        .current_dir(home)
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn starts_on_demand_and_is_reused() {
+    let home = fresh_home("demand");
+    let _guard = Guard(home.clone());
+    let pid = pid_of(&mut Client::connect_exe(&home, exe()).unwrap());
+    assert_ne!(pid, std::process::id());
+    assert!(is_alive(pid));
+    let again = pid_of(&mut Client::connect_exe(&home, exe()).unwrap());
+    assert_eq!(again, pid);
+}
+
+#[test]
+fn racing_clients_share_one_daemon() {
+    let home = fresh_home("race");
+    let _guard = Guard(home.clone());
+    let barrier = Arc::new(Barrier::new(8));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (home, barrier) = (home.clone(), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                pid_of(&mut Client::connect_exe(&home, exe()).unwrap())
+            })
+        })
+        .collect();
+    let pids: Vec<u32> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(pids.iter().all(|p| *p == pids[0]), "{pids:?}");
+}
+
+#[test]
+fn many_connections_under_load() {
+    let home = fresh_home("load");
+    let _guard = Guard(home.clone());
+    let pid = pid_of(&mut Client::connect_exe(&home, exe()).unwrap());
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let home = home.clone();
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+                    assert_eq!(pid_of(&mut c), pid);
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn shutdown_stops_the_process_and_the_next_connect_starts_another() {
+    let home = fresh_home("shutdown");
+    let _guard = Guard(home.clone());
+    let mut c = Client::connect_exe(&home, exe()).unwrap();
+    let pid = pid_of(&mut c);
+    assert_eq!(
+        c.call("shutdown", Value::Null).unwrap(),
+        json!({"ok": true})
+    );
+    assert!(wait_for(|| !is_alive(pid)), "daemon {pid} did not exit");
+    let next = pid_of(&mut Client::connect_exe(&home, exe()).unwrap());
+    assert_ne!(next, pid);
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(log.contains(&format!("start pid {pid}")), "{log}");
+    assert!(log.contains(&format!("stop pid {pid}")), "{log}");
+}
+
+#[test]
+fn a_second_daemon_for_the_same_home_refuses_to_start() {
+    let home = fresh_home("single");
+    let _guard = Guard(home.clone());
+    Client::connect_exe(&home, exe()).unwrap();
+    let mut child = Command::new(exe())
+        .arg("daemon")
+        .env("BEACON_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if !wait_for(|| child.try_wait().unwrap().is_some()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("a second daemon kept running");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("a Beacon daemon is already running for"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn two_homes_get_two_daemons() {
+    let (a, b) = (fresh_home("two-a"), fresh_home("two-b"));
+    let (_ga, _gb) = (Guard(a.clone()), Guard(b.clone()));
+    assert_ne!(beacon::ipc::socket_name(&a), beacon::ipc::socket_name(&b));
+    let pa = pid_of(&mut Client::connect_exe(&a, exe()).unwrap());
+    let pb = pid_of(&mut Client::connect_exe(&b, exe()).unwrap());
+    assert_ne!(pa, pb);
+    stop(&a);
+    assert!(!is_alive(pa));
+    assert_eq!(
+        pid_of(&mut Client::connect_existing(&b).unwrap().unwrap()),
+        pb
+    );
+    stop(&b);
+    assert!(!is_alive(pb));
+}
+
+/// A daemon running on a thread of this process; shut down and joined when dropped.
+struct InProcess {
+    home: PathBuf,
+    thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+}
+
+impl InProcess {
+    fn start(name: &str) -> InProcess {
+        let home = fresh_home(name);
+        let h = home.clone();
+        let thread = std::thread::spawn(move || {
+            beacon::daemon::run(&h, |method, params| match method {
+                "echo" => Ok(params),
+                "fail" => anyhow::bail!("it failed"),
+                "boom" => panic!("handler blew up"),
+                _ => anyhow::bail!("unknown method {method}"),
+            })
+        });
+        assert!(wait_for(|| Client::connect_existing(&home)
+            .unwrap()
+            .is_some()));
+        InProcess {
+            home,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for InProcess {
+    fn drop(&mut self) {
+        stop(&self.home);
+        if let Some(t) = self.thread.take() {
+            let result = t.join().expect("the daemon thread panicked");
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn handler_results_errors_and_panics() {
+    let daemon = InProcess::start("handler");
+    let mut c = Client::connect_existing(&daemon.home).unwrap().unwrap();
+    let params = json!({"a": [1, 2, "three"]});
+    assert_eq!(c.call("echo", params.clone()).unwrap(), params);
+    let err = c.call("fail", Value::Null).unwrap_err();
+    assert_eq!(err.to_string(), "it failed");
+    let err = c.call("boom", Value::Null).unwrap_err();
+    assert!(err.to_string().contains("handler blew up"), "{err}");
+    assert_eq!(pid_of(&mut c), std::process::id());
+    let mut other = Client::connect_existing(&daemon.home).unwrap().unwrap();
+    assert_eq!(pid_of(&mut other), std::process::id());
+}
+
+#[test]
+fn a_malformed_line_gets_an_error_and_the_connection_stays_open() {
+    let daemon = InProcess::start("malformed");
+    let mut conn = BufReader::new(beacon::ipc::connect(&daemon.home).unwrap());
+    let mut exchange = |line: &str| -> Value {
+        conn.get_mut().write_all(line.as_bytes()).unwrap();
+        let mut out = String::new();
+        conn.read_line(&mut out).unwrap();
+        serde_json::from_str(&out).unwrap()
+    };
+    let bad = exchange("this is not json\n");
+    assert_eq!(bad["id"], Value::Null);
+    assert!(bad["error"].is_string(), "{bad}");
+    let two = exchange(
+        "{\"id\": 7, \"method\": \"echo\", \"params\": 1}\n{\"id\": 8, \"method\": \"ping\"}\n",
+    );
+    assert_eq!(two, json!({"id": 7, "result": 1}));
+    let mut out = String::new();
+    conn.read_line(&mut out).unwrap();
+    let ping: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(ping["id"], 8);
+    assert_eq!(ping["result"]["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn status_reports_the_daemon_and_daemon_stop_stops_it() {
+    let home = fresh_home("cli");
+    let _guard = Guard(home.clone());
+    let last_line = |out: &Output| {
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        stdout.lines().last().unwrap_or_default().to_string()
+    };
+    // The home folder is outside any git repo, so status fails but still reports the daemon.
+    assert_eq!(
+        last_line(&beacon(&home, &["status"])),
+        "daemon: not running"
+    );
+    let pid = pid_of(&mut Client::connect_exe(&home, exe()).unwrap());
+    let line = last_line(&beacon(&home, &["status"]));
+    assert!(
+        line.starts_with(&format!("daemon: running (pid {pid}, up ")),
+        "{line}"
+    );
+
+    let out = beacon(&home, &["daemon", "--stop"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("stopped"));
+    assert!(wait_for(|| !is_alive(pid)), "daemon {pid} did not exit");
+    let out = beacon(&home, &["daemon", "--stop"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no Beacon daemon"));
+    assert_eq!(
+        last_line(&beacon(&home, &["status"])),
+        "daemon: not running"
+    );
+}
+
+/// The daemon_client example; cargo builds it and reports where the executable is.
+fn daemon_client() -> &'static Path {
+    static CLIENT: OnceLock<PathBuf> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = Command::new(cargo)
+            .args([
+                "build",
+                "--example",
+                "daemon_client",
+                "--message-format=json",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "daemon_client")
+            .and_then(|m| m["executable"].as_str().map(PathBuf::from))
+            .unwrap_or_else(|| panic!("no daemon_client executable: {out:?}"))
+    })
+}
+
+#[test]
+fn a_daemon_started_by_a_short_lived_client_is_detached() {
+    let home = fresh_home("detach");
+    let _guard = Guard(home.clone());
+    let client = daemon_client();
+    let (tx, rx) = mpsc::channel();
+    let h = home.clone();
+    std::thread::spawn(move || {
+        let out = Command::new(client)
+            .arg(exe())
+            .env("BEACON_HOME", &h)
+            .stdin(Stdio::null())
+            .output();
+        let _ = tx.send(out);
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("capturing the client's output hung")
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    assert!(is_alive(pid));
+    assert_eq!(
+        pid_of(&mut Client::connect_existing(&home).unwrap().unwrap()),
+        pid
+    );
+}

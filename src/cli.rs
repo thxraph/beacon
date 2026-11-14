@@ -93,6 +93,13 @@ pub enum Command {
         #[arg(long)]
         mcp: bool,
     },
+    /// Runs the daemon in the foreground for the current Beacon home
+    #[command(hide = true)]
+    Daemon {
+        /// Stop the running daemon instead
+        #[arg(long)]
+        stop: bool,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
