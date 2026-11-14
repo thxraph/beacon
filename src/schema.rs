@@ -810,8 +810,8 @@ impl<'a> P<'a> {
     /// The index of the `)` matching the `(` at `open`, or the end.
     fn close(&self, open: usize) -> usize {
         let mut depth = 0;
-        for j in open..self.k.len() {
-            match self.k[j].k {
+        for (j, token) in self.k.iter().enumerate().skip(open) {
+            match token.k {
                 K::Open => depth += 1,
                 K::Close => {
                     depth -= 1;
@@ -838,8 +838,8 @@ impl<'a> P<'a> {
     fn items(&self, a: usize, b: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let (mut depth, mut from) = (0i32, a);
-        for j in a..b {
-            match self.k[j].k {
+        for (j, token) in self.k.iter().enumerate().take(b).skip(a) {
+            match token.k {
                 K::Open => depth += 1,
                 K::Close => depth -= 1,
                 K::Comma if depth == 0 => {
