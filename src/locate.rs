@@ -114,7 +114,11 @@ pub(crate) fn scope(
             bail!("no module named {name}; modules: {}", names.join(", "));
         }
     }
-    let files: Vec<File> = store::files(store, worktree(store, checkout)?)?
+    let mut lap = crate::trace::Lap::start();
+    let all = store::files(store, worktree(store, checkout)?)?;
+    crate::trace::add("view_files", all.len());
+    lap.lap("files");
+    let files: Vec<File> = all
         .into_iter()
         .filter(|f| f.kind == kind && f.indexed && !repo.hidden(&f.path))
         .filter(|f| {
@@ -145,6 +149,7 @@ pub(crate) fn scope(
             .collect();
         format!("modules: {}", names.join(", "))
     };
+    lap.lap("scope");
     Ok(Scope {
         terms,
         budget: q.budget.unwrap_or(repo.budget()),
@@ -198,12 +203,14 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         picked,
         head,
     } = scope(store, checkout, repo, q, want)?;
+    let mut lap = crate::trace::Lap::start();
     let whole = q.text.trim();
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         by_blob.entry(f.blob_id).or_default().push(i);
     }
     let mut hits = Vec::new();
+    let mut rows = 0;
 
     // Stages 1 and 2: symbol names.
     let mut seen = HashSet::new();
@@ -212,7 +219,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         lookups.push(whole);
     }
     for text in lookups {
-        for s in store::symbols_named_like(store, text)? {
+        let found = store::symbols_named_like(store, text)?;
+        rows += found.len();
+        for s in found {
             let Some(at) = by_blob.get(&s.blob_id) else {
                 continue;
             };
@@ -228,6 +237,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         }
     }
 
+    crate::trace::add("symbol_rows", rows);
+    lap.lap("symbols");
+
     // Stage 3: text.
     let long: Vec<String> = terms
         .iter()
@@ -235,13 +247,18 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         .cloned()
         .collect();
     if !long.is_empty() {
-        let blobs: Vec<i64> = store::blobs_containing(store, &long)?
+        let all = store::blobs_containing(store, &long)?;
+        crate::trace::add("fts_rows", all.len());
+        let blobs: Vec<i64> = all
             .into_iter()
             .filter(|b| by_blob.contains_key(b))
             .take(TEXT_BLOBS)
             .collect();
+        lap.lap("fts");
+        crate::trace::add("text_files", blobs.len());
         if !blobs.is_empty() {
             let reader = SharedReader::open(checkout)?.reader();
+            lap.lap("text_open");
             for blob in blobs {
                 let at = &by_blob[&blob];
                 let Some(text) = file_text(&reader, &files[at[0]])? else {
@@ -268,6 +285,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             }
         }
     }
+
+    lap.lap("text");
 
     // Stage 4: paths; a file whose name's stem is the query or a term scores higher.
     let whole_lower = whole.to_lowercase();
@@ -319,6 +338,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     });
     let mut kept = HashSet::new();
     hits.retain(|h| kept.insert((h.file, h.start)));
+    crate::trace::add("hits", hits.len());
+    lap.lap("score");
 
     if hits.is_empty() {
         return Ok(format!("nothing found for \"{whole}\""));
@@ -327,7 +348,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         let f = &files[h.file];
         pointer::format(&f.path, h.start, h.end, &h.body, &f.hash)
     });
-    Ok(cut(&head, lines, budget))
+    let out = cut(&head, lines, budget);
+    lap.lap("format");
+    Ok(out)
 }
 
 /// Whether the symbol is a stage-1 hit, and its score; `None` when its name matches nothing.

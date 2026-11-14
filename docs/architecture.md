@@ -105,6 +105,31 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
 - **Start-up wait.** A client waits up to 15 seconds for a daemon it spawned to listen; a freshly built binary's first start has taken over 5 seconds on Windows.
 - **Restart.** The stamp is the size and modification time of the daemon's executable, taken at start. A client whose own executable has a different stamp shuts the daemon down and starts a new one, so a rebuilt binary takes over.
 - **Log.** One line per start, stop and error, appended to `<home>/daemon.log`.
+- **Trace.** When the daemon's environment has `BEACON_TRACE=1` (read once at start, like `BEACON_REFRESH_MS`, so it comes from the client that started the daemon; stop the daemon to change it), every request appends one more line to `daemon.log`: `trace <method> total=<ms>` followed by ` name=value` pairs in the order they finished (`src/trace.rs`). A value with a decimal point is milliseconds spent in that phase; a whole number is a count. Off, each phase costs one thread-local check.
+
+  | Name | Phase |
+  | --- | --- |
+  | `discover`, `lock` | Finding the worktree from `cwd`; waiting for the store mutex (and opening `index.db` on the first request) |
+  | `profile` | Checking the profile files' stamps, loading the profile when they changed |
+  | `sync.begin`, `sync.tracked`, `index_reread` | The repo and worktree rows; the git index stamp, and re-reading the index entries when it changed (`index_reread=1`) |
+  | `sync.known` | Loading the overlay rows whose hash can be reused |
+  | `git.open` | Opening the repository and its index for the status |
+  | `git.status`, `status_read`, `status_bytes`, `racy_clean`, `to_update` | Comparing tracked files with the working tree, and the files and bytes it read to do so |
+  | `git.walk`, `walk_dirs`, `walk_seen` | The main untracked walk, with its directory reads and entries seen |
+  | `git.count`, `folders`, `count_dirs`, `count_seen` | The per-folder counting walks, the number of folders counted and what those walks read |
+  | `git.hash`, `untracked`, `hashed` | Stat of the untracked files and reading and hashing the new or changed ones |
+  | `sync.write`, `sync.commit` | Replacing the overlay and adding new blobs; the commit |
+  | `index`, `indexed` | Indexing the new blobs, and how many were looked at |
+  | `refresh` | The whole refresh, the phases above included |
+  | `modules` | Listing the view and recomputing the modules when the view or profile changed |
+  | `prune` | The store cleanup, when it ran |
+  | `files`, `view_files`, `scope` | `locate`: loading the worktree's file list, with its count; filtering it and picking modules |
+  | `symbols`, `symbol_rows` | `locate`: the symbol-name lookups, with the rows they returned |
+  | `fts`, `fts_rows` | `locate`: the full-text query, with its rows |
+  | `text_open`, `text`, `text_files` | `locate`: opening the repository for the text stage; reading those files and matching their lines |
+  | `score`, `hits` | `locate`: the path stage, scoring and sorting, with the hits kept |
+  | `format` | `locate`: the pointer lines and the budget cut |
+  | `ledger` | Writing the ledger row |
 
 ## Locate and read
 

@@ -124,6 +124,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/ipc.rs`: the daemon's local socket name per Beacon home, and listen and connect through `interprocess`.
 - `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
 - `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process.
+- `src/trace.rs`: the daemon's per-request timing lines (`BEACON_TRACE=1`).
 - `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first.
 - `examples/daemon_client.rs`: a short-lived client that `tests/daemon.rs` runs.
 - `tests/daemon.rs`: daemon lifecycle, protocol and client tests.
@@ -174,6 +175,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.
 - `tests/store.rs`: sync tests against throwaway git repos.
+- `tests/speed.rs`: ignored timing tests that print the daemon's trace on two generated repos.
 - `tests/prune.rs`: prune tests against throwaway git repos.
 - `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, the parsed tables kept in memory per worktree and blob, and the three kinds of answer.
 - `tests/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).

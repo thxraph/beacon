@@ -29,6 +29,7 @@ pub fn sync_except(
     checkout: &Checkout,
     never: &dyn Fn(&str) -> bool,
 ) -> Result<SyncStats> {
+    let mut lap = crate::trace::Lap::start();
     let tx = store.conn.transaction()?;
 
     tx.execute(
@@ -53,6 +54,7 @@ pub fn sync_except(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    lap.lap("sync.begin");
     let stamp = index_stamp(checkout);
     let index_reread = old_stamp.as_deref() != Some(stamp.as_str());
     let mut tracked_changed = 0;
@@ -92,6 +94,8 @@ pub fn sync_except(
         )?;
         n as usize
     };
+    crate::trace::add("index_reread", u8::from(index_reread));
+    lap.lap("sync.tracked");
 
     let known: HashMap<String, (git::Hash, git::Stat)> = tx
         .prepare(
@@ -114,7 +118,9 @@ pub fn sync_except(
             Err(e) => Some(Err(e)),
         })
         .collect::<rusqlite::Result<_>>()?;
+    lap.lap("sync.known");
     let overlay = git::overlay(checkout, never, &known)?;
+    let mut lap = crate::trace::Lap::start();
     tx.execute(
         "DELETE FROM view WHERE worktree_id = ?1 AND source = ?2",
         params![wt, OVERLAY],
@@ -158,7 +164,9 @@ pub fn sync_except(
         }
     }
 
+    lap.lap("sync.write");
     tx.commit()?;
+    lap.lap("sync.commit");
     Ok(SyncStats {
         index_reread,
         tracked,

@@ -26,6 +26,21 @@ cargo test
 
 One test: `cargo test <test name>`. One test file: `cargo test --test cli`.
 
+## Measuring speed
+
+Start the daemon with `BEACON_TRACE=1` in its environment (stop a running one first with `beacon daemon --stop`; the next command starts it with the caller's environment). Each request then appends a `trace` line to `<home>/daemon.log` with the milliseconds of each phase; [architecture.md](architecture.md#the-daemon) lists the names.
+
+Two ignored tests in `tests/speed.rs` build generated repos in the temp folder and print the trace lines:
+
+- `trace_of_locate_and_sync_on_10000_files`: 10,000 TypeScript files in 40 modules with a `directory` profile, 2,000 Markdown files; ten `locate` calls and two repeat syncs.
+- `trace_of_sync_with_ignored_and_untracked_trees`: 500 tracked files, an ignored `node_modules` of 30,000 files, an untracked folder of 100 copies each with its own ignored `node_modules`; three repeat syncs.
+
+```
+cargo test --release --test speed -- --ignored --nocapture --test-threads 1
+```
+
+Use `--release`: a debug build's times say little about the daemon users run.
+
 ## Test conventions
 
 - Fixtures are hand-written and synthetic. No real session-log content and no code from other repos goes into this repo.

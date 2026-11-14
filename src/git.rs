@@ -139,13 +139,15 @@ pub fn overlay(
     never: &dyn Fn(&str) -> bool,
     known: &HashMap<String, (Hash, Stat)>,
 ) -> Result<Overlay> {
+    let mut lap = crate::trace::Lap::start();
     let repo = open(c)?;
     let index = repo.index_or_empty()?;
     // Tracked files `never` accepts are left out of the comparison, so git does not read them.
     let mut compared = gix::index::State::clone(&index);
     compared.remove_entries(|_, path, _| path.to_str().is_ok_and(never));
     let mut collect = Collect::default();
-    repo.index_worktree_status(
+    lap.lap("git.open");
+    let status = repo.index_worktree_status(
         &compared,
         None::<&str>,
         &mut collect,
@@ -160,30 +162,47 @@ pub fn overlay(
             thread_limit: None,
         },
     )?;
+    let s = status.tracked_file_modification;
+    crate::trace::add("status_read", s.worktree_files_read);
+    crate::trace::add("status_bytes", s.worktree_bytes);
+    crate::trace::add("racy_clean", s.racy_clean);
+    crate::trace::add("to_update", s.entries_to_update);
+    lap.lap("git.status");
 
     let mut out = Overlay::default();
     let mut found = collect.found;
     let mut walk = Untracked::default();
     let interrupt = AtomicBool::new(false);
-    repo.dirwalk(
+    let main = repo.dirwalk(
         &index,
         None::<&str>,
         &interrupt,
         walk_options(&repo)?,
         &mut walk,
     )?;
+    crate::trace::add("walk_dirs", main.dirwalk.read_dir_calls);
+    crate::trace::add("walk_seen", main.dirwalk.seen_entries);
+    lap.lap("git.walk");
+    crate::trace::add("folders", walk.folders.len());
+    let (mut count_dirs, mut count_seen) = (0, 0);
     let mut untracked = walk.files;
     for folder in walk.folders {
         let mut count = Count::default();
         let pattern = format!(":(literal){folder}");
         let opts = walk_options(&repo)?.empty_patterns_match_prefix(true);
-        repo.dirwalk(&index, [pattern.as_str()], &interrupt, opts, &mut count)?;
+        let walked = repo.dirwalk(&index, [pattern.as_str()], &interrupt, opts, &mut count)?;
+        count_dirs += walked.dirwalk.read_dir_calls;
+        count_seen += walked.dirwalk.seen_entries;
         if count.files.len() > UNTRACKED_FOLDER_LIMIT {
             out.left_out.push(folder);
         } else {
             untracked.extend(count.files);
         }
     }
+    crate::trace::add("count_dirs", count_dirs);
+    crate::trace::add("count_seen", count_seen);
+    lap.lap("git.count");
+    crate::trace::add("untracked", untracked.len());
     for path in untracked {
         if !never(&path) {
             found.insert(path, Found::ReadFile);
@@ -214,6 +233,8 @@ pub fn overlay(
         out.files.push((path, hash, stat));
     }
     out.left_out.sort();
+    crate::trace::add("hashed", out.read);
+    lap.lap("git.hash");
     Ok(out)
 }
 
