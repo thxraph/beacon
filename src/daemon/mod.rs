@@ -40,6 +40,9 @@ impl ExeStamp {
     }
 }
 
+/// Past this size `daemon.log` is renamed to `daemon.log.1`, replacing an older one.
+const LOG_LIMIT: u64 = 5 << 20;
+
 /// The longest request line read; a longer one gets an error and the rest of it is dropped.
 const LINE_LIMIT: u64 = 4 << 20;
 
@@ -249,8 +252,14 @@ fn error(state: &State, id: Value, msg: String) -> Value {
     json!({"id": id, "error": msg})
 }
 
-/// Appends one timestamped line to the daemon log; logging failures are ignored.
+/// Appends one timestamped line to the daemon log, first moving a log past `LOG_LIMIT` to
+/// `<log>.1`; logging failures are ignored.
 pub(crate) fn write_log(log: &Path, msg: &str) {
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_LIMIT) {
+        let mut old = log.as_os_str().to_owned();
+        old.push(".1");
+        let _ = std::fs::rename(log, old);
+    }
     let t = time::OffsetDateTime::now_utc();
     let line = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z {msg}\n",
@@ -285,5 +294,24 @@ mod tests {
         gate.stopping.store(true, Ordering::SeqCst);
         assert!(gate.call("echo", || Ok(Value::Null)).is_none());
         assert_eq!(gate.in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_log_past_its_limit_is_moved_aside_and_started_anew() {
+        let dir = std::env::temp_dir().join(format!("beacon-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("daemon.log");
+        std::fs::write(dir.join("daemon.log.1"), "older\n").unwrap();
+        std::fs::write(&log, vec![b'x'; LOG_LIMIT as usize + 1]).unwrap();
+        write_log(&log, "next");
+        let old = std::fs::metadata(dir.join("daemon.log.1")).unwrap().len();
+        assert_eq!(old, LOG_LIMIT + 1);
+        let new = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            new.ends_with("Z next\n") && new.lines().count() == 1,
+            "{new}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
