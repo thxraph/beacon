@@ -238,12 +238,15 @@ pub struct Manifest {
     pub kind: Option<String>,
     pub requires: Vec<String>,
     pub uses: Vec<String>,
+    /// Names of the slots it declares.
+    pub slots: Vec<String>,
 }
 
 /// Reads the object literal of the file's `export default` statement, given directly or as the
 /// argument of a call, with the TypeScript grammar (TSX for other extensions). `kind` must be
 /// a string literal; `requires` and `uses` arrays of string literals or of object literals with
-/// a string `module`. Anything else is ignored.
+/// a string `module`; `slots` an array of calls whose first argument is an object literal
+/// with a string `name`. Anything else is ignored.
 pub fn read_manifest(path: &str, text: &str) -> Manifest {
     let mut out = Manifest::default();
     let ts = [".ts", ".mts", ".cts"].iter().any(|e| path.ends_with(e));
@@ -296,6 +299,7 @@ pub fn read_manifest(path: &str, text: &str) -> Manifest {
             "kind" => out.kind = string(value, src),
             "requires" => out.requires = names(value, src),
             "uses" => out.uses = names(value, src),
+            "slots" => out.slots = slots(value, src),
             _ => {}
         }
     }
@@ -342,6 +346,42 @@ fn names(array: tree_sitter::Node, src: &[u8]) -> Vec<String> {
             }
             _ => None,
         };
+        if let Some(n) = name
+            && !out.contains(&n)
+        {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The string `name` of each call's first argument, for an array of calls.
+fn slots(array: tree_sitter::Node, src: &[u8]) -> Vec<String> {
+    if array.kind() != "array" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = array.walk();
+    for call in array.named_children(&mut cursor) {
+        let Some(object) = call
+            .child_by_field_name("arguments")
+            .filter(|_| call.kind() == "call_expression")
+            .and_then(|a| a.named_child(0))
+            .filter(|a| a.kind() == "object")
+        else {
+            continue;
+        };
+        let mut c = object.walk();
+        let name = object
+            .named_children(&mut c)
+            .filter(|p| p.kind() == "pair")
+            .find(|p| {
+                p.child_by_field_name("key")
+                    .and_then(|k| key_name(k, src))
+                    .is_some_and(|k| k == "name")
+            })
+            .and_then(|p| p.child_by_field_name("value"))
+            .and_then(|v| string(v, src));
         if let Some(n) = name
             && !out.contains(&n)
         {

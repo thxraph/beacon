@@ -33,6 +33,10 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0014](decisions/0014-index-cleanup.md) | Contents no worktree references are removed on `beacon index` and hourly, with no grace period and no vacuum |
 | [0015](decisions/0015-notes.md) | Notes live in the state file by repo and branch; handoffs are free text and the newest wins; dead ends expire after 14 days |
 | [0016](decisions/0016-hooks.md) | The handoff is handed over only at session start, the hook log holds paths and sizes only, hooks write the state file directly and never fail a session |
+| [0017](decisions/0017-schema-from-a-dump.md) | `schema` reads one dump file with a small statement scanner and keeps it in memory per content |
+| [0018](decisions/0018-packs-and-cards.md) | Surface files named in the profile, re-exports followed one level, cards referenced by name from a pack, contract cards as hand-written files, no cache |
+| [0019](decisions/0019-impact-from-import-edges.md) | `impact` comes from import edges and name matching, with tests chosen by name, direct import and one further level |
+| [0020](decisions/0020-session-dedup.md) | A session is not sent the same unchanged source twice by `read`; kept in memory, with `again` and forgetting on clear and compact |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
