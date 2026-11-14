@@ -750,3 +750,10 @@ fn the_owner_table_agrees_with_the_member_scan() {
     assert_eq!(table["src/cart/pay/b.ts"], Some(1));
     assert_eq!(table["src/other.ts"], None);
 }
+
+#[test]
+fn a_manifest_string_cut_inside_a_character_does_not_panic() {
+    // No closing quote: the string node ends at the line's end, here right after `é`.
+    let m = read_manifest("m.ts", "export default { kind: \"é\n, uses: [\"é\n] };");
+    assert!(m.requires.is_empty());
+}

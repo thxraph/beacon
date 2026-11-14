@@ -328,7 +328,9 @@ pub fn string(node: tree_sitter::Node, src: &[u8]) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&src[node.byte_range()]);
-    (text.len() >= 2).then(|| text[1..text.len() - 1].to_string())
+    // By character: a string without its closing quote can end inside a multi-byte character.
+    let mut chars = text.chars();
+    (chars.next().is_some() && chars.next_back().is_some()).then(|| chars.as_str().to_string())
 }
 
 /// Module names from an array of strings or of objects with a string `module`.
