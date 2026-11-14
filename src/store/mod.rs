@@ -18,7 +18,7 @@ use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
 /// differs from this, every table is dropped and recreated.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE repo(
@@ -88,6 +88,7 @@ CREATE VIRTUAL TABLE text_fts USING fts5(
     body,
     content = '',
     contentless_delete = 1,
+    detail = none,
     tokenize = 'trigram'
 );
 ";
@@ -168,6 +169,9 @@ impl Store {
                 conn.execute_batch(&format!("DROP TABLE IF EXISTS \"{t}\";"))?;
             }
             conn.pragma_update(None, "foreign_keys", true)?;
+            // The dropped tables' pages stay in the file as free pages; hand them back, or an
+            // index rebuilt under a smaller schema keeps its old size.
+            conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
             conn.execute_batch(SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -197,6 +201,25 @@ impl Store {
             })
             .optional()?)
     }
+}
+
+/// Bytes per table and index of the database at `path`, largest first, then `(free pages)`.
+/// Opens the file read-only.
+pub fn table_sizes(path: &Path) -> Result<Vec<(String, i64)>> {
+    if !path.is_file() {
+        anyhow::bail!("no index file at {}", path.display());
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| path.display().to_string())?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let mut rows: Vec<(String, i64)> = conn
+        .prepare("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC, 1")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    rows.push(("(free pages)".to_string(), free * page));
+    Ok(rows)
 }
 
 /// The worktree's files: its overlay rows win over its index rows, deleted paths are absent.
@@ -451,17 +474,32 @@ pub fn sections_with_trail_like(store: &Store, text: &str) -> Result<Vec<StoredS
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Ids of blobs whose text contains every one of `terms` (case-insensitive), best match first.
+/// Ids of the blobs whose text may contain every one of `terms` (case-insensitive), in id order.
+///
+/// The table keeps no positions (`detail = none`), so a term is matched as the set of its
+/// trigrams: every blob holding all of them is returned, including some that do not hold the
+/// term itself. Callers check the text. Terms shorter than three characters match nothing.
 pub fn blobs_containing(store: &Store, terms: &[String]) -> Result<Vec<i64>> {
-    let query = terms
-        .iter()
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" AND ");
+    let mut trigrams: Vec<String> = Vec::new();
+    for t in terms {
+        let chars: Vec<char> = t.chars().collect();
+        if chars.len() < 3 {
+            return Ok(Vec::new());
+        }
+        for w in chars.windows(3) {
+            let quoted = format!("\"{}\"", w.iter().collect::<String>().replace('"', "\"\""));
+            if !trigrams.contains(&quoted) {
+                trigrams.push(quoted);
+            }
+        }
+    }
+    if trigrams.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut stmt = store
         .conn
-        .prepare_cached("SELECT rowid FROM text_fts WHERE text_fts MATCH ?1 ORDER BY rank")?;
-    let rows = stmt.query_map([query], |r| r.get(0))?;
+        .prepare_cached("SELECT rowid FROM text_fts WHERE text_fts MATCH ?1 ORDER BY rowid")?;
+    let rows = stmt.query_map([trigrams.join(" AND ")], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

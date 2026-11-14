@@ -82,7 +82,7 @@ Everything derived from file content is stored once per git blob hash, so identi
 | `symbol` | Id | A blob's top-level declarations and class members: name, kind, parent, signature, line range, exported flag and doc line |
 | `import_edge` | Blob | Each module specifier the blob imports, as written |
 | `doc_section` | Id | A Markdown blob's sections: level, trail, start line, end line and own end line (see Docs layer) |
-| `text_fts` | Rowid = blob id | FTS5 trigram index of the blob's text. Contentless: the text itself stays in git |
+| `text_fts` | Rowid = blob id | FTS5 trigram index of the blob's text: which trigrams it holds, without positions (below). Contentless: the text itself stays in git |
 
 `store::sync` brings one worktree up to date in a single transaction: it re-reads the git index only if that file changed, replaces the overlay from a fresh status, and adds unseen hashes to `blob`. `store::effective` returns the view with the overlay applied.
 
@@ -95,6 +95,10 @@ Everything derived from file content is stored once per git blob hash, so identi
 - **An unchanged overlay is not rewritten.** The sync compares the new overlay rows and left-out folders with the stored ones and writes only when they differ; when neither the index rows nor the overlay changed, it skips the search for hashes without a blob row and reports `SyncStats::changed = false`.
 
 **What the store keeps in memory.** Besides the proofs above, `Store` counts a generation, bumped by a sync that changed a view, by every batch of indexing, and by a prune that removed anything. `store::files_shared` keeps each worktree's effective files and returns them again while the generation is the one they were read at. `store::symbols_named_like_in` keeps each indexed blob's symbols (with the row id and the name in ASCII lower case) and matches names in memory, in row order, as `name LIKE '%text%'` would; an indexed blob's symbols never change, and a prune that removes blobs drops them all, since a removed blob's id can be given to the next new blob. Only the daemon writes `index.db`, so these never miss a write from elsewhere.
+
+**The full-text table.** `text_fts` is `fts5(body, content = '', contentless_delete = 1, detail = none, tokenize = 'trigram')`. Every indexed blob gets one row: code, tests and Markdown docs up to 1 MiB that are not binary. `detail = none` stores, per trigram, only the ids of the blobs holding it, with no positions, counts or columns; that makes the table about a tenth of its size with positions (decision [0025](decisions/0025-index-size.md)). The price: FTS5 refuses phrase queries on such a table, and a trigram tokenizer query of more than three characters is a phrase. So `store::blobs_containing` asks for every trigram of every term (`"ses" AND "ess" AND "ssi" AND …`) and gets every blob that holds them all, a few of which do not hold the term itself, in id order; `rank` is always 0. Terms under three characters match nothing, as before. The text stage checks and orders what comes back by reading it (Locate and read, below).
+
+**Size.** On the generated corpus of `tests/index_size.rs` (3,020 files, 48 MB: Beacon's own Rust and docs with identifiers varied, the TypeScript and SQL fixtures, 20 markup files of 0.4 to 1 MB) the file is 12 MB, of which the trigram table is 7 MB, symbols 2.4 MB with their indexes, doc sections 0.3 MB, the view 0.3 MB and free pages about 1.7 MB. With positions it was 100 MB, 94 MB of it the trigram table. `beacon status` shows the file's size as `index file:`; `beacon status --sizes` (hidden) opens `<home>/index.db` read-only, without the daemon, and prints the bytes of each table and index, the free pages and the total.
 
 **Cleanup.** `store::prune` removes, in one transaction, the worktrees whose root folder no longer exists (their view rows, then repos left with no worktree) and every blob that no view row references, index or overlay, with its symbols, import edges, doc sections and full-text row. `beacon index` prunes after indexing and prints `pruned <N> worktrees, <M> blobs`; the automatic refresh before `locate` and `read` prunes on the daemon's first refresh and then at most once an hour. There is no grace period and no `VACUUM`: freed pages are reused by later indexing, and `beacon status` shows the size of `index.db`. See [decision 0014](decisions/0014-index-cleanup.md).
 
@@ -129,8 +133,8 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
   | `prune` | The store cleanup, when it ran |
   | `files`, `view_files`, `scope` | `locate`: loading the worktree's file list, with its count; filtering it and picking modules |
   | `symbols`, `symbol_rows` | `locate`: the symbol-name lookups, with the rows they returned |
-  | `fts`, `fts_rows` | `locate`: the full-text query, with its rows |
-  | `text_open`, `text`, `text_files` | `locate`: opening the repository for the text stage; reading those files and matching their lines |
+  | `fulltext`, `fts_rows`, `fulltext_read`, `text_files` | `locate`: the full-text query and `fulltext::best` reading candidates to keep the best 30: the candidates in the view, the files read, the files kept |
+  | `text` | `locate`: matching the kept files' lines (their text is the one `fulltext::best` read) |
   | `score`, `hits` | `locate`: the path stage, scoring and sorting, with the hits kept |
   | `format` | `locate`: the pointer lines and the budget cut |
   | `ledger` | Writing the ledger row |
@@ -153,8 +157,10 @@ The path is repo-relative with `/`, lines are 1-based and inclusive, and the bra
 | --- | --- | --- |
 | 1 | Symbol name equal to the whole query | 100 (same case), 90 (ignoring case) |
 | 2 | Symbol name equal to, starting with or containing a term, ignoring case | 80, 60, 45; +10 per further term in the name, signature or doc |
-| 3 | Blobs containing every term of 3+ characters (FTS, the 30 best); each matching line points at the smallest symbol around it | 35, +3 per extra matching line in that symbol (at most +15); 25 for a line outside any symbol; at most 3 per file |
+| 3 | Blobs containing every term of 3+ characters (the 30 best, below); each matching line points at the smallest symbol around it | 35, +3 per extra matching line in that symbol (at most +15); 25 for a line outside any symbol; at most 3 per file |
 | 4 | Files whose path contains a term | 20; 70 when the file name up to its first `.` equals the whole query or a term, ignoring case |
+
+**The 30 best blobs for stage 3** (`fulltext::best`, also used by `locate --kind docs`). The trigram table's candidates are cut to the files in scope; if more than 500 remain, the 500 with the fewest lines are kept. They are read in parallel, and a blob whose text, lower case, does not contain every term is dropped. The rest are ordered by the number of lines holding every term, then the number of lines holding some term (both most first), then fewest lines, then blob id, and the first 30 are kept. This replaces FTS5's bm25 `rank`, which needs positions.
 
 Every candidate whose path contains a term gets +8. Stage 1 hits always rank first. With two or more terms the others are then ordered by coverage before score: the number of distinct terms found, ignoring case, in the hit's own text or its path (a symbol's name, parent, signature and doc; a text hit's line, or its enclosing symbol's name, parent, signature and doc; nothing but the path for a file hit). Ties go to exported symbols, then code before tests, then the shorter path, the path, the start line. One pointer is kept per path and start line, the best scored.
 
@@ -318,7 +324,7 @@ Decision [0011](decisions/0011-docs-layer.md) records why it works this way.
 | Last heading of the trail equal to the whole query | 100 |
 | Trail containing every term | 80 |
 | Trail containing some term | 50, +10 per further term |
-| A line containing a term of 3+ characters, in a blob holding all of them (FTS, the 30 best); the line counts for the section whose own range holds it | 35, +3 per extra matching line (at most +15); at most 3 sections per file |
+| A line containing a term of 3+ characters, in a blob holding all of them (the 30 best, as for code); the line counts for the section whose own range holds it | 35, +3 per extra matching line (at most +15); at most 3 sections per file |
 | A file whose path contains a term: its first section | 20 |
 
 A section found several ways keeps its best score. Results sort by the number of distinct terms found in the trail, the path and the section's matching lines, then score, then lower level, shorter path, path, start line. One pointer per path and start line. A pointer is `path:start-end_line  <trail>  [hash7]`, cut to the budget as for code.

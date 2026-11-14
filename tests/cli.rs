@@ -177,3 +177,40 @@ fn run_without_command_is_a_usage_error() {
     assert!(err.contains("Usage"));
     assert!(!err.contains("not implemented yet"));
 }
+
+#[test]
+fn status_sizes_prints_each_table_of_the_index_file() {
+    let dir = std::env::temp_dir().join(format!("beacon-cli-{}-sizes", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let out = beacon_in(&dir, &home, &["status", "--sizes"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("no index file at"),
+        "{}",
+        stderr(&out)
+    );
+
+    let sizes = || {
+        let out = beacon_in(&dir, &home, &["status", "--sizes"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        for part in [
+            "  text_fts_data  ",
+            "  symbol  ",
+            "  (free pages)  ",
+            "
+total  ",
+        ] {
+            assert!(stdout.contains(part), "{part} missing from {stdout}");
+        }
+    };
+    // While another connection holds the file open, as the daemon does, and after it closed.
+    let store = beacon::store::Store::open(&home.join("index.db")).unwrap();
+    sizes();
+    drop(store);
+    sizes();
+    assert!(!String::from_utf8_lossy(&beacon(&["status", "--help"]).stdout).contains("sizes"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

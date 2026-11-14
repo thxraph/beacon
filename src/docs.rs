@@ -2,8 +2,8 @@
 //! uses for Markdown files.
 
 use crate::budget::cut;
-use crate::git::{Checkout, SharedReader};
-use crate::locate::{PICKED_BONUS, Query, Scope, file_text, scope};
+use crate::git::Checkout;
+use crate::locate::{PICKED_BONUS, Query, Scope, scope};
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSection};
@@ -87,18 +87,10 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         .cloned()
         .collect();
     if !long.is_empty() {
-        let blobs: Vec<i64> = store::blobs_containing(store, &long)?
-            .into_iter()
-            .filter(|b| by_blob.contains_key(b))
-            .take(TEXT_BLOBS)
-            .collect();
+        let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long, TEXT_BLOBS)?;
         if !blobs.is_empty() {
-            let reader = SharedReader::open(checkout)?.reader();
-            for blob in blobs {
+            for (blob, text) in blobs {
                 let at = &by_blob[&blob];
-                let Some(text) = file_text(&reader, &files[at[0]])? else {
-                    continue;
-                };
                 let sections = store::sections_of(store, blob)?;
                 let mut counts: HashMap<usize, i32> = HashMap::new();
                 for (i, line) in text.lines().enumerate() {

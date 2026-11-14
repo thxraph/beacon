@@ -1,7 +1,7 @@
 //! `locate`: ranked pointers for a query, from one worktree's effective view, under a budget.
 
 use crate::budget::cut;
-use crate::git::{Checkout, Reader, SharedReader};
+use crate::git::{Checkout, Reader};
 use crate::modules::Module;
 use crate::pointer;
 use crate::profile::Repo;
@@ -249,23 +249,12 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         .cloned()
         .collect();
     if !long.is_empty() {
-        let all = store::blobs_containing(store, &long)?;
-        crate::trace::add("fts_rows", all.len());
-        let blobs: Vec<i64> = all
-            .into_iter()
-            .filter(|b| by_blob.contains_key(b))
-            .take(TEXT_BLOBS)
-            .collect();
-        lap.lap("fts");
+        let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long, TEXT_BLOBS)?;
+        lap.lap("fulltext");
         crate::trace::add("text_files", blobs.len());
         if !blobs.is_empty() {
-            let reader = SharedReader::open(checkout)?.reader();
-            lap.lap("text_open");
-            for blob in blobs {
+            for (blob, text) in blobs {
                 let at = &by_blob[&blob];
-                let Some(text) = file_text(&reader, &files[at[0]])? else {
-                    continue;
-                };
                 let found = text_hits(&text, &store::symbols_of(store, blob)?, &long);
                 for &file in at {
                     hits.extend(

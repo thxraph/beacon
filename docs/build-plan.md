@@ -2,7 +2,7 @@
 
 The spec's six milestones split into waves. Each wave is one brief, one builder branch and one check. The spec stays the reference for behaviour; this page says what gets built in what order, how it is checked and where it stands. Every milestone is split into waves below.
 
-Status as of 2026-11-14: every wave is done except the ten API benchmark tasks of wave 0.3, which are not needed while no comparison is planned. Update the Status column in the same change that finishes a wave.
+Status as of 2026-11-14: every wave of M0 to M5 is done except the ten API benchmark tasks of wave 0.3, which are not needed while no comparison is planned. The waves added afterwards are in the last table, "After the plan". Update the Status column in the same change that finishes a wave.
 
 ## How it runs
 
@@ -73,6 +73,19 @@ Order: 2.2 can run beside 1.5; 2.1 next; then 2.3 and 2.4 in parallel.
 Order: 5.2 depends on nothing and runs early, beside 1.5.
 
 Dropped: the search-exclusion hook ([decision 0004](decisions/0004-baseline-changes-the-plan.md)) and the on/off comparisons ([decision 0009](decisions/0009-no-comparisons-build-to-the-end.md)). Not scheduled: the Dashboard link (the spec gives it no milestone and the Dashboard repo is empty) and the git-signals layer (last change per file, files that change together); the spec lists that layer but puts it in no milestone.
+
+## After the plan: the weak points
+
+Added on 2026-11-14, after every wave above was merged. The user asked to fix the weak points the finished plan showed.
+
+| Wave | Builds | Checked by | Status |
+| --- | --- | --- | --- |
+| 6.1 Speed | Per-phase timings in the daemon (`BEACON_TRACE=1`), then speed-ups from what the timings show on the real repos | `locate` under 30 ms for an identifier and under 60 ms for several words on monorepo; a repeat sync under 150 ms on mobileapp; answers unchanged; a test per cache that it is dropped when its input changes | In progress |
+| 6.2 Index size | The trigram table keeps no positions; the text stage picks its files by reading the candidates; a schema-version rebuild compacts the file ([decision 0025](decisions/0025-index-size.md)) | At least half the size on the real repos; `locate` answers compared before and after on 15 monorepo queries. Measured: monorepo 313 MB to 46 MB, mobileapp 429 MB to 15.5 MB; 7 of 15 answers identical, the rest differ by one to four lines near the end | Done |
+| 6.3 Ranking | Words found in a symbol's body count toward coverage for short symbols only; `locate`'s answer ends with a line pointing at `read` | About twelve monorepo queries judged by hand before and after | Not started (after 6.1) |
+| 6.4 Use by agents | `read` takes several targets in one call; the routing rule says so; `beacon ledger` compares what `read` served with the whole files; a cut card says what budget shows all of it; `beacon init` proposes `[modules] surface` | Tests; the 700-token cap; `init --no-install` on monorepo proposes the surface files that were added by hand; a real session re-run to see whether `read` is used | In progress |
+
+Order: 6.1 and 6.2 in parallel, 6.4 beside 6.1, 6.3 after 6.1 (both edit `src/locate.rs`).
 
 ## What was learned about monorepo
 

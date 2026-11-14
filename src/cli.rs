@@ -31,7 +31,11 @@ pub enum Command {
     /// Builds or refreshes the index for the current worktree
     Index,
     /// Shows index freshness, blob counts and the daemon's state
-    Status,
+    Status {
+        /// Prints the bytes each table of the home's index file takes, read-only, instead
+        #[arg(long, hide = true)]
+        sizes: bool,
+    },
     /// Finds code by text or identifier and returns ranked pointers
     Locate {
         query: String,

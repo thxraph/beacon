@@ -92,7 +92,7 @@ Read the doc that matches the task before changing code:
 | [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0025 index size |
 
 ## Session handoff
 
@@ -145,9 +145,11 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
 - `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.
 - `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
+- `tests/index_size.rs`: ignored; builds a generated corpus and prints the index file's size per table and the text stage's times.
 - `src/budget.rs`: the token estimate (bytes / 4), the default answer budget, and the budget cut shared by the answers.
 - `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
 - `src/locate.rs`: ranked pointers for a query from one worktree's view, cut to the budget.
+- `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines.
 - `src/read.rs`: the source lines a pointer or symbol names, following stale pointers to the moved symbol.
 - `src/served.rs`: session dedup: the line ranges `read` sent each session, in the daemon's memory, and `forget`.
 - `src/ops.rs`: the daemon's handler: `index`, `status`, `locate`, `read`, `modules`, with the refresh window and each worktree's profile and modules kept in memory.

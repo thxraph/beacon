@@ -222,6 +222,8 @@ fn markdown_is_indexed_once_per_blob_and_only_searched_as_docs() {
         )
     );
     assert_eq!(docs(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
+    let fts = store::blobs_containing(&store, &["installer".to_string()]).unwrap();
+    assert_eq!(fts.len(), 1);
     drop(store);
 
     let db = Connection::open(db_path(&dir)).unwrap();
@@ -229,14 +231,6 @@ fn markdown_is_indexed_once_per_blob_and_only_searched_as_docs() {
         .query_row("SELECT COUNT(*) FROM doc_section", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 3);
-    let fts: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM text_fts WHERE text_fts MATCH '\"installer\"'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(fts, 1);
 }
 
 #[test]
