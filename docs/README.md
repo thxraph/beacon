@@ -50,5 +50,6 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0028](decisions/0028-browser-ui.md) | The page is served by the daemon on request, bound to 127.0.0.1 with a token and Host and Origin checks, plain files with no framework |
 | [0029](decisions/0029-multi-word-ranking.md) | With two or more words, question words are dropped, a short symbol's own lines count toward the words it covers, and docs sections whose headings cover more words rank first |
 | [0030](decisions/0030-stats-read-state-on-the-side.md) | The statistics read `state.db` through their own read-only connection per request; days are cut in local time where the offset can be had, else UTC |
+| [0031](decisions/0031-function-index-and-symbol-graph.md) | The indexer records, per file content, its import bindings, re-exports and what each symbol uses; the daemon resolves them into a symbol graph per worktree, which `impact <symbol>` and the `graph.*` methods answer from |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
