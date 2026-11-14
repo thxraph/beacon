@@ -528,3 +528,63 @@ fn a_call_while_the_daemon_stops_reconnects() {
     let _ = held.read_line(&mut rest);
     mcp.finish();
 }
+
+/// B4: an upgrade that replaces the executable under a running MCP process (on Linux the old
+/// file is unlinked, and `current_exe` then names a deleted file) does not break its later
+/// tool calls: the path read at start now holds the new build, which the reconnect starts.
+#[test]
+fn a_replaced_executable_does_not_break_the_mcp_process() {
+    let (dir, repo, home) = setup("upgrade");
+    let _guard = Guard(home.clone());
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let copy = bin.join(format!("beacon{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(exe(), &copy).unwrap();
+    let mut child = Command::new(&copy)
+        .args(["serve", "--mcp"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut mcp = Mcp {
+        stdin: child.stdin.take().unwrap(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        child,
+    };
+    mcp.initialize();
+    let first = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert!(text(&first).contains("src/cart.ts"), "{first}");
+
+    // The upgrade: a running executable cannot be deleted on Windows, only renamed.
+    if cfg!(windows) {
+        std::fs::rename(&copy, bin.join("beacon-old.exe")).unwrap();
+    } else {
+        std::fs::remove_file(&copy).unwrap();
+    }
+    std::fs::copy(exe(), &copy).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    let old = c.call("ping", Value::Null).unwrap()["pid"]
+        .as_u64()
+        .unwrap() as u32;
+    c.call("shutdown", Value::Null).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while is_alive(old) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let second = mcp.call(3, "locate", json!({"query": "Cart"}));
+    assert_eq!(second["isError"], Value::Null, "{second}");
+    assert!(text(&second).contains("src/cart.ts"), "{second}");
+    mcp.finish();
+}

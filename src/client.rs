@@ -5,7 +5,8 @@ use anyhow::{Context, Result, bail};
 use interprocess::local_socket::Stream;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -44,7 +45,7 @@ impl Client {
     /// Connects to the home's daemon, starting one from the current executable if none is
     /// running, and replacing it if it runs an older build.
     pub fn connect(home: &Path) -> Result<Client> {
-        Client::connect_exe(home, &std::env::current_exe()?)
+        Client::connect_exe(home, &own_exe()?)
     }
 
     /// `connect`, with `exe` as the Beacon binary to start and to compare stamps against.
@@ -149,6 +150,17 @@ impl Client {
         }
         Ok(resp["result"].take())
     }
+}
+
+/// The running executable's path, read on the first call. A long-lived process (the MCP
+/// server) calls it at start: after an upgrade unlinks the file on Linux, `current_exe` names
+/// the deleted file, while the path read before holds the new build. Its stamp is read afresh
+/// on each connect, so such a process keeps the new build's daemon instead of replacing it.
+pub fn own_exe() -> Result<PathBuf> {
+    static EXE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().map_err(|e| e.to_string()))
+        .clone()
+        .map_err(anyhow::Error::msg)
 }
 
 fn pid_of(ping: &Value) -> Option<u32> {

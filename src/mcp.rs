@@ -166,6 +166,8 @@ struct Server {
 
 /// Serves stdin until it ends.
 pub fn serve(home: PathBuf) -> Result<()> {
+    // Before an upgrade can replace the executable (see `own_exe`).
+    let _ = crate::client::own_exe();
     let cwd = cwd()?;
     let mut server = Server {
         served: serves(&home, &cwd),
