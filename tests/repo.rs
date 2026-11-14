@@ -4,6 +4,8 @@
 
 mod common;
 
+use beacon::client::Client;
+
 use common::{Guard, exe, git, write};
 use rusqlite::Connection;
 use serde_json::{Value, json};
