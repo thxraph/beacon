@@ -13,7 +13,7 @@ For a checkout, the first match wins:
 
 `<home>` is `BEACON_HOME` or `~/.beacon`. Every file in `<home>/profiles/` is parsed to look for a matching path, so one that fails to parse makes every lookup fail with its error.
 
-The daemon keeps each worktree's profile in memory and checks the size and modification time of `<home>/profiles/*.toml` and `.beacon.toml` on every request, so an added, changed or removed profile is picked up on the next call. A profile that fails to parse makes `index`, `status`, `locate`, `read` and `beacon pack` fail with the parse error; Beacon never falls back to no profile.
+The daemon keeps each worktree's profile in memory and checks the size and modification time of `<home>/profiles/*.toml` and `.beacon.toml` on every request, so an added, changed or removed profile is picked up on the next call. A profile that fails to parse makes `index`, `status`, `locate`, `read`, `schema` and `beacon pack` fail with the parse error; Beacon never falls back to no profile.
 
 ## Keys
 
@@ -57,7 +57,7 @@ card = 400
 | `modules.roots` | Globs matched against folders, for `directory` and `manifest`. |
 | `modules.tests` | Globs with `{module}` replaced by each module's name, matched against files; each matching file joins that module. For `directory` and `manifest`. |
 | `modules.manifest` | The manifest file name inside a module folder, for `manifest`. Default `manifest.ts`. |
-| `schema.source` | Parsed and kept for the schema wave. |
+| `schema.source` | The repo-relative path of one SQL file, usually a `pg_dump --schema-only` dump, that `beacon schema` and the MCP tool `schema` answer from (see [architecture.md](architecture.md#schema)). Read through the worktree's view, so an uncommitted edit counts; `never_index` does not apply to it. |
 | `tests.pattern`, `tests.command` | Parsed and kept for a later wave. |
 | `budgets.answer` | The default budget of `locate` and `read` when a call gives none (else 800). |
 | `budgets.pack` | The budget of `beacon pack`'s module list (else 1500). |
