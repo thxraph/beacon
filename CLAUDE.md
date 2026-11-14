@@ -122,6 +122,11 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/git.rs`: finds a worktree and reads its index entries, working-tree changes and blobs through `gix`, read-only.
 - `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view).
 - `src/store/sync.rs`: brings one worktree's view and the blob table up to date with git in one transaction.
+- `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows.
+- `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
+- `src/index/sql.rs`: symbols for SQL `CREATE` statements.
+- `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
+- `tests/fixtures/`: synthetic TypeScript, TSX and SQL samples for the golden tests.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/cli.rs`: tests that run the built binary.
 - `tests/store.rs`: sync tests against throwaway git repos.

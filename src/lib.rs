@@ -4,6 +4,7 @@ pub mod cli;
 pub mod filekind;
 pub mod git;
 pub mod home;
+pub mod index;
 pub mod report;
 pub mod store;
 pub mod transcript;

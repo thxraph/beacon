@@ -134,6 +134,20 @@ fn hash_file(
     root: &Path,
     path: &str,
 ) -> Result<Option<Hash>> {
+    match clean_file(pipeline, index, root, path)? {
+        Some(buf) => Ok(Some(blob_hash(&buf)?)),
+        None => Ok(None),
+    }
+}
+
+/// The working-tree file's content after git's clean conversion, or `None` if it is not a
+/// regular file.
+fn clean_file(
+    pipeline: &mut gix::filter::Pipeline<'_>,
+    index: &gix::index::State,
+    root: &Path,
+    path: &str,
+) -> Result<Option<Vec<u8>>> {
     let full = root.join(path);
     match std::fs::symlink_metadata(&full) {
         Ok(m) if m.is_file() => {}
@@ -143,8 +157,12 @@ fn hash_file(
     let mut converted = pipeline.convert_to_git(file, Path::new(path), index)?;
     let mut buf = Vec::new();
     std::io::Read::read_to_end(&mut converted, &mut buf)?;
-    let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)?;
-    Ok(Some(hash_of(&id)?))
+    Ok(Some(buf))
+}
+
+fn blob_hash(content: &[u8]) -> Result<Hash> {
+    let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)?;
+    hash_of(&id)
 }
 
 /// Reads a blob from the object database.
@@ -152,6 +170,54 @@ pub fn read_blob(c: &Checkout, hash: &Hash) -> Result<Vec<u8>> {
     let repo = open(c)?;
     let id = gix::ObjectId::try_from(&hash[..])?;
     Ok(repo.find_blob(id)?.detach().data)
+}
+
+/// Opens a worktree once so many threads can read from it, each through its own [`Reader`].
+pub struct SharedReader {
+    repo: gix::ThreadSafeRepository,
+    root: PathBuf,
+}
+
+impl SharedReader {
+    pub fn open(c: &Checkout) -> Result<SharedReader> {
+        Ok(SharedReader {
+            repo: open(c)?.into_sync(),
+            root: PathBuf::from(&c.root),
+        })
+    }
+
+    pub fn reader(&self) -> Reader {
+        Reader {
+            repo: self.repo.to_thread_local(),
+            root: self.root.clone(),
+        }
+    }
+}
+
+/// One thread's handle for reading blobs and working-tree files.
+pub struct Reader {
+    repo: gix::Repository,
+    root: PathBuf,
+}
+
+impl Reader {
+    /// Reads a blob from the object database.
+    pub fn blob(&self, hash: &Hash) -> Result<Vec<u8>> {
+        let id = gix::ObjectId::try_from(&hash[..])?;
+        Ok(self.repo.find_blob(id)?.detach().data)
+    }
+
+    /// The working-tree file at `path` after git's clean conversion, with the blob hash of
+    /// that content; `None` if it is no longer a regular file.
+    pub fn worktree_file(&self, path: &str) -> Result<Option<(Vec<u8>, Hash)>> {
+        let index = self.repo.index_or_empty()?;
+        let (mut pipeline, _) = self.repo.filter_pipeline(None)?;
+        let Some(content) = clean_file(&mut pipeline, &index, &self.root, path)? else {
+            return Ok(None);
+        };
+        let hash = blob_hash(&content)?;
+        Ok(Some((content, hash)))
+    }
 }
 
 enum Found {

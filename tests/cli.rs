@@ -66,6 +66,14 @@ fn index_then_status_in_a_repo() {
 ",
     )
     .unwrap();
+    std::fs::write(
+        repo.join("app.ts"),
+        "import { x } from './x';
+export function run() {}
+export const answer = 42;
+",
+    )
+    .unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     std::fs::write(
@@ -83,7 +91,11 @@ fn index_then_status_in_a_repo() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let line = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
-        line.contains("index reread, 2 tracked, 2 tracked changed, 1 overlay, 2 new blobs"),
+        line.contains("index reread, 3 tracked, 3 tracked changed, 1 overlay, 3 new blobs"),
+        "{line}"
+    );
+    assert!(
+        line.contains("indexed 1 blobs, 2 skipped, 0 left pending, 2 symbols, 1 import edges"),
         "{line}"
     );
     assert!(home.join("index.db").exists());
@@ -92,9 +104,10 @@ fn index_then_status_in_a_repo() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     for want in [
-        "tracked files: 2",
+        "tracked files: 3",
         "overlay entries: 1",
-        "blobs: 2 known, 2 not yet indexed",
+        "blobs: 3 known, 1 indexed, 2 skipped, 0 not yet indexed",
+        "symbols: 2",
     ] {
         assert!(text.contains(want), "missing {want:?} in {text}");
     }

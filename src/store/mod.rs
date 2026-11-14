@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
 /// differs from this, every table is dropped and recreated.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE repo(
@@ -30,7 +30,10 @@ CREATE TABLE blob(
     id INTEGER PRIMARY KEY,
     hash BLOB UNIQUE NOT NULL,
     kind TEXT NOT NULL,
-    state INTEGER NOT NULL
+    state INTEGER NOT NULL,
+    lang TEXT,
+    lines INTEGER,
+    size INTEGER
 );
 CREATE TABLE view(
     worktree_id INTEGER NOT NULL REFERENCES worktree(id),
@@ -40,6 +43,31 @@ CREATE TABLE view(
     PRIMARY KEY (worktree_id, path, source)
 ) WITHOUT ROWID;
 CREATE INDEX view_hash ON view(hash);
+CREATE TABLE symbol(
+    id INTEGER PRIMARY KEY,
+    blob_id INTEGER NOT NULL REFERENCES blob(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    parent TEXT,
+    signature TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    exported INTEGER NOT NULL,
+    doc TEXT
+);
+CREATE INDEX symbol_name ON symbol(name);
+CREATE INDEX symbol_blob ON symbol(blob_id);
+CREATE TABLE import_edge(
+    blob_id INTEGER NOT NULL REFERENCES blob(id),
+    target TEXT NOT NULL
+);
+CREATE INDEX import_edge_blob ON import_edge(blob_id);
+CREATE VIRTUAL TABLE text_fts USING fts5(
+    body,
+    content = '',
+    contentless_delete = 1,
+    tokenize = 'trigram'
+);
 ";
 
 /// `view.source` for a git index entry.
@@ -47,8 +75,13 @@ const INDEX: i64 = 0;
 /// `view.source` for a working-tree overlay entry.
 const OVERLAY: i64 = 1;
 
+/// `blob.state` values.
+pub(crate) const NOT_INDEXED: i64 = 0;
+pub(crate) const INDEXED: i64 = 1;
+pub(crate) const SKIPPED: i64 = 2;
+
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// What `beacon status` shows for one worktree.
@@ -59,6 +92,10 @@ pub struct WorktreeInfo {
     pub blobs: usize,
     /// Of those, the ones not yet indexed.
     pub unindexed: usize,
+    pub indexed: usize,
+    pub skipped: usize,
+    /// Symbols of the indexed blobs.
+    pub symbols: usize,
 }
 
 impl Store {
@@ -145,14 +182,22 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
         .into_iter()
         .map(|(_, h)| h)
         .collect();
-    let mut unindexed = 0;
-    let mut stmt = store
-        .conn
-        .prepare("SELECT state FROM blob WHERE hash = ?1")?;
+    let (mut unindexed, mut indexed, mut skipped, mut symbols) = (0, 0, 0, 0);
+    let mut stmt = store.conn.prepare(
+        "SELECT state, (SELECT COUNT(*) FROM symbol WHERE blob_id = blob.id) FROM blob
+         WHERE hash = ?1",
+    )?;
     for h in &hashes {
-        let state: Option<i64> = stmt.query_row([&h[..]], |r| r.get(0)).optional()?;
-        if state.is_none_or(|s| s == 0) {
-            unindexed += 1;
+        let row: Option<(i64, i64)> = stmt
+            .query_row([&h[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        match row {
+            Some((INDEXED, n)) => {
+                indexed += 1;
+                symbols += n as usize;
+            }
+            Some((SKIPPED, _)) => skipped += 1,
+            _ => unindexed += 1,
         }
     }
     Ok(WorktreeInfo {
@@ -160,6 +205,9 @@ pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
         overlay: count(OVERLAY)?,
         blobs: hashes.len(),
         unindexed,
+        indexed,
+        skipped,
+        symbols,
     })
 }
 

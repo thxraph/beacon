@@ -16,9 +16,10 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/home.rs` | Beacon's state folder: `BEACON_HOME` if set, else `~/.beacon`. |
 | `src/git.rs` | Finds the worktree for a folder and reads its index entries, working-tree changes and blobs through gix. Never writes to the repo. |
 | `src/store/` | The SQLite index database: schema, open, sync of one worktree's view, and the effective path-to-blob view. |
+| `src/index/` | The indexer. Reads each not-yet-indexed blob, parses it with tree-sitter and stores its symbols, import edges and full-text row. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), `beacon index` (syncs the current worktree's view; indexing proper comes with wave 1.2) and `beacon status` (prints what the store knows about the current worktree, without syncing).
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet) and `beacon status` (prints what the store knows about the current worktree, without syncing).
 
 ## Reading Claude Code transcripts
 
@@ -51,8 +52,11 @@ Everything derived from file content is stored once per git blob hash, so identi
 | --- | --- | --- |
 | `repo` | Common git dir | One row per repository |
 | `worktree` | Root folder | Its repo, and the size and time of its git index file at the last sync |
-| `blob` | Content hash | Kind (from `filekind`), and state: 0 = not yet indexed |
+| `blob` | Content hash | Kind (from `filekind`), state (0 = not yet indexed, 1 = indexed, 2 = skipped), and the language, line count and byte size of an indexed blob |
 | `view` | Worktree, path, source | The hash at that path. Source 0 = git index entry, 1 = overlay (modified, untracked, or deleted with a NULL hash) |
+| `symbol` | Id | A blob's top-level declarations and class members: name, kind, parent, signature, line range, exported flag and doc line |
+| `import_edge` | Blob | Each module specifier the blob imports, as written |
+| `text_fts` | Rowid = blob id | FTS5 trigram index of the blob's text. Contentless: the text itself stays in git |
 
 `store::sync` brings one worktree up to date in a single transaction: it re-reads the git index only if that file changed, replaces the overlay from a fresh status, and adds unseen hashes to `blob`. `store::effective` returns the view with the overlay applied.
 
@@ -60,7 +64,6 @@ Everything derived from file content is stored once per git blob hash, so identi
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Indexer.** Symbols, import edges, search rows and doc sections for every blob the store has not indexed yet.
 - **Refresh.** Before answering, the daemon checks the calling worktree for changes and indexes only blobs it has not seen.
 - **Tools.** `locate`, `pack`, `read`, `schema`, `impact`, `note`, each answering with pointers under a token budget.
 

@@ -1,0 +1,855 @@
+use beacon::git::{self, Hash};
+use beacon::index::{self, Extractor, IndexStats};
+use beacon::store::{self, Store};
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+type Row = (
+    &'static str,
+    String,
+    Option<String>,
+    String,
+    usize,
+    usize,
+    bool,
+    Option<String>,
+);
+
+fn symbols(path: &str, src: &[u8]) -> Vec<Row> {
+    Extractor::default()
+        .extract(path, src)
+        .symbols
+        .into_iter()
+        .map(|s| {
+            (
+                s.kind,
+                s.name,
+                s.parent,
+                s.signature,
+                s.start_line,
+                s.end_line,
+                s.exported,
+                s.doc,
+            )
+        })
+        .collect()
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .unwrap()
+}
+
+fn row(
+    kind: &'static str,
+    name: &str,
+    parent: Option<&str>,
+    signature: &str,
+    lines: (usize, usize),
+    exported: bool,
+    doc: Option<&str>,
+) -> Row {
+    (
+        kind,
+        name.to_string(),
+        parent.map(str::to_string),
+        signature.to_string(),
+        lines.0,
+        lines.1,
+        exported,
+        doc.map(str::to_string),
+    )
+}
+
+#[test]
+fn typescript_symbols() {
+    let long = "export function veryLongFunctionNameThatGoesOnAndOn(firstParameterWithLongName: \
+                string, secondParameterWithLongName: number, thirdParameterWithLongName: boolean, \
+                fourthParameterWithLongName: Record<st";
+    assert_eq!(long.chars().count(), 200);
+    let r = Some("Repository");
+    let want = vec![
+        row(
+            "function",
+            "loadSettings",
+            None,
+            "export async function loadSettings(path: string): Promise<Config>",
+            (8, 10),
+            true,
+            Some("Loads the settings file."),
+        ),
+        row(
+            "function",
+            "counter",
+            None,
+            "function* counter(start = 0)",
+            (13, 15),
+            false,
+            Some("Counts upward forever."),
+        ),
+        row(
+            "function",
+            "plain",
+            None,
+            "function plain(a: number, b: number)",
+            (17, 19),
+            false,
+            None,
+        ),
+        row(
+            "function",
+            "double",
+            None,
+            "export const double = (n: number): number => n * 2;",
+            (21, 21),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "legacy",
+            None,
+            "const legacy = function (x: string) {",
+            (23, 25),
+            false,
+            None,
+        ),
+        row(
+            "function",
+            "fetchAll",
+            None,
+            "export const fetchAll = async (urls: string[]) => {",
+            (27, 29),
+            true,
+            None,
+        ),
+        row(
+            "const",
+            "MAX_RETRIES",
+            None,
+            "export const MAX_RETRIES = 3;",
+            (32, 32),
+            true,
+            Some("Maximum retry count."),
+        ),
+        row(
+            "const",
+            "mutableCounter",
+            None,
+            "let mutableCounter = 0, second = \"two\";",
+            (33, 33),
+            false,
+            None,
+        ),
+        row(
+            "const",
+            "second",
+            None,
+            "let mutableCounter = 0, second = \"two\";",
+            (33, 33),
+            false,
+            None,
+        ),
+        row(
+            "const",
+            "oldStyle",
+            None,
+            "var oldStyle = true;",
+            (34, 34),
+            false,
+            None,
+        ),
+        row(
+            "class",
+            "Repository",
+            None,
+            "export class Repository<T> extends Base implements Store",
+            (37, 60),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "constructor",
+            r,
+            "constructor(private readonly name: string)",
+            (40, 42),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "size",
+            r,
+            "get size(): number",
+            (45, 47),
+            true,
+            Some("Returns the size."),
+        ),
+        row(
+            "method",
+            "label",
+            r,
+            "set label(value: string)",
+            (49, 51),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "add",
+            r,
+            "async add(item: T): Promise<void>",
+            (53, 55),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "create",
+            r,
+            "static create<T>(): Repository<T>",
+            (57, 59),
+            true,
+            None,
+        ),
+        row(
+            "interface",
+            "Settings",
+            None,
+            "export interface Settings",
+            (62, 65),
+            true,
+            None,
+        ),
+        row(
+            "type",
+            "Handler",
+            None,
+            "type Handler = (event: string, payload: unknown) => void;",
+            (67, 67),
+            false,
+            None,
+        ),
+        row(
+            "enum",
+            "Color",
+            None,
+            "export enum Color",
+            (69, 72),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "veryLongFunctionNameThatGoesOnAndOn",
+            None,
+            long,
+            (74, 76),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "default",
+            None,
+            "export default function ()",
+            (78, 80),
+            true,
+            None,
+        ),
+    ];
+    assert_eq!(symbols("src/sample.ts", &fixture("sample.ts")), want);
+}
+
+#[test]
+fn tsx_symbols() {
+    let s = Some("Store");
+    let want = vec![
+        row(
+            "type",
+            "Props",
+            None,
+            "type Props = { title: string; count?: number };",
+            (3, 3),
+            false,
+            None,
+        ),
+        row(
+            "function",
+            "Header",
+            None,
+            "export const Header = ({ title, count = 0 }: Props) => {",
+            (6, 9),
+            true,
+            Some("Shows a title and a counter."),
+        ),
+        row(
+            "class",
+            "Store",
+            None,
+            "export class Store",
+            (11, 32),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "constructor",
+            s,
+            "constructor(initial: string[])",
+            (14, 16),
+            true,
+            None,
+        ),
+        row("method", "count", s, "get count()", (18, 20), true, None),
+        row(
+            "method",
+            "first",
+            s,
+            "set first(value: string)",
+            (22, 24),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "add",
+            s,
+            "add(item: string)",
+            (29, 31),
+            true,
+            Some("Appends one item."),
+        ),
+        row(
+            "class",
+            "default",
+            None,
+            "export default class",
+            (34, 38),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "render",
+            Some("default"),
+            "render()",
+            (35, 37),
+            true,
+            None,
+        ),
+    ];
+    assert_eq!(symbols("web/Header.tsx", &fixture("sample.tsx")), want);
+}
+
+#[test]
+fn postgres_symbols() {
+    let want = vec![
+        row(
+            "table",
+            "public.users",
+            None,
+            "CREATE TABLE IF NOT EXISTS public.users (",
+            (2, 6),
+            true,
+            None,
+        ),
+        row(
+            "table",
+            "Order Items",
+            None,
+            "CREATE TABLE \"Order Items\" (id int, user_id bigint REFERENCES public.users (id))",
+            (8, 8),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "app.touch_updated",
+            None,
+            "CREATE OR REPLACE FUNCTION app.touch_updated() RETURNS trigger",
+            (10, 19),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "add_numbers",
+            None,
+            "CREATE FUNCTION add_numbers(a int, b int) RETURNS int AS $$ SELECT a + b $$ LANGUAGE sql",
+            (21, 21),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "app.archive",
+            None,
+            "CREATE OR REPLACE PROCEDURE app.archive(days int)",
+            (23, 28),
+            true,
+            None,
+        ),
+        row(
+            "view",
+            "active_users",
+            None,
+            "CREATE VIEW active_users AS SELECT * FROM public.users",
+            (30, 30),
+            true,
+            None,
+        ),
+        row(
+            "view",
+            "app.user_stats",
+            None,
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS app.user_stats AS",
+            (32, 33),
+            true,
+            None,
+        ),
+        row(
+            "index",
+            "users_name_idx",
+            None,
+            "CREATE UNIQUE INDEX IF NOT EXISTS users_name_idx ON public.users (lower(\"Display Name\"))",
+            (35, 35),
+            true,
+            None,
+        ),
+        row(
+            "index",
+            "order_items_user_idx",
+            None,
+            "CREATE INDEX order_items_user_idx ON \"Order Items\" (user_id)",
+            (37, 37),
+            true,
+            None,
+        ),
+        row(
+            "type",
+            "mood",
+            None,
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+            (39, 39),
+            true,
+            None,
+        ),
+        row(
+            "type",
+            "app.pair",
+            None,
+            "CREATE TYPE app.pair AS (a int, b text)",
+            (41, 41),
+            true,
+            None,
+        ),
+    ];
+    assert_eq!(symbols("db/schema.sql", &fixture("sample.sql")), want);
+}
+
+#[test]
+fn syntax_error_keeps_symbols_around_it() {
+    let src = "export function before() {\n  return 1;\n}\n\nfunction broken( {\n  return 2;\n\nexport const after = 3;\n\nclass Later {\n  run() {}\n}\n";
+    let names: Vec<(&str, String)> = symbols("a.ts", src.as_bytes())
+        .into_iter()
+        .map(|r| (r.0, r.1))
+        .collect();
+    for want in [
+        ("function", "before"),
+        ("const", "after"),
+        ("class", "Later"),
+        ("method", "run"),
+    ] {
+        assert!(
+            names.contains(&(want.0, want.1.to_string())),
+            "{want:?} missing from {names:?}"
+        );
+    }
+}
+
+#[test]
+fn import_edges_for_each_form() {
+    let src = r#"import { a } from "./named";
+import './side-effect.css';
+export { b } from "../reexport";
+export * from "pkg/all";
+const lazy = () => import("./lazy");
+const fs = require('node:fs');
+const notLiteral = require(name);
+"#;
+    for path in ["m.ts", "m.jsx"] {
+        let got = Extractor::default().extract(path, src.as_bytes()).imports;
+        assert_eq!(
+            got,
+            [
+                "./named",
+                "./side-effect.css",
+                "../reexport",
+                "pkg/all",
+                "./lazy",
+                "node:fs"
+            ],
+            "{path}"
+        );
+    }
+}
+
+// --- Indexing throwaway repositories ---
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn hash_object(dir: &Path, file: &str) -> Hash {
+    let s = git(dir, &["hash-object", file]);
+    let mut h = [0u8; 20];
+    for (i, b) in h.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    h
+}
+
+fn setup(name: &str, files: &[(&str, &[u8])]) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-index-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    (dir, repo)
+}
+
+fn write(root: &Path, path: &str, content: &[u8]) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, content).unwrap();
+}
+
+fn db_path(dir: &Path) -> PathBuf {
+    dir.join("home/index.db")
+}
+
+/// Syncs then indexes the worktree at `root`.
+fn sync_index(store: &mut Store, root: &Path) -> IndexStats {
+    let c = git::discover(root).unwrap();
+    store::sync(store, &c).unwrap();
+    index::index_worktree(store, &c).unwrap()
+}
+
+fn count(db: &Connection, sql: &str, id: i64) -> i64 {
+    db.query_row(sql, [id], |r| r.get(0)).unwrap()
+}
+
+/// `(state, symbols, import edges, text rows)` of the blob with this hash.
+fn blob_rows(db: &Connection, hash: &Hash) -> (i64, i64, i64, i64) {
+    let (id, state): (i64, i64) = db
+        .query_row(
+            "SELECT id, state FROM blob WHERE hash = ?1",
+            [&hash[..]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    (
+        state,
+        count(db, "SELECT COUNT(*) FROM symbol WHERE blob_id = ?1", id),
+        count(
+            db,
+            "SELECT COUNT(*) FROM import_edge WHERE blob_id = ?1",
+            id,
+        ),
+        count(db, "SELECT COUNT(*) FROM text_fts WHERE rowid = ?1", id),
+    )
+}
+
+#[test]
+fn skipped_files_get_state_2_and_no_rows() {
+    let mut big = b"export const big = 1;\n".to_vec();
+    big.resize(1_100_000, b' ');
+    let (dir, repo) = setup(
+        "skips",
+        &[
+            ("src/binary.ts", b"export const x = 1;\0\n"),
+            ("src/big.ts", &big),
+            ("package.json", b"{ \"name\": \"import x from 'y'\" }\n"),
+            ("README.md", b"# Title\n"),
+            ("db/migrations/001_init.sql", b"CREATE TABLE t (id int);\n"),
+            ("src/ok.ts", b"import x from 'y';\nexport const ok = x;\n"),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let stats = sync_index(&mut store, &repo);
+    assert_eq!(
+        (stats.indexed, stats.skipped, stats.left_pending),
+        (1, 5, 0)
+    );
+    assert_eq!((stats.symbols, stats.import_edges), (1, 1));
+    drop(store);
+
+    let db = Connection::open(db_path(&dir)).unwrap();
+    for f in [
+        "src/binary.ts",
+        "src/big.ts",
+        "package.json",
+        "README.md",
+        "db/migrations/001_init.sql",
+    ] {
+        assert_eq!(blob_rows(&db, &hash_object(&repo, f)), (2, 0, 0, 0), "{f}");
+    }
+    assert_eq!(
+        blob_rows(&db, &hash_object(&repo, "src/ok.ts")),
+        (1, 1, 1, 1)
+    );
+    let (lang, lines, size): (String, i64, i64) = db
+        .query_row(
+            "SELECT lang, lines, size FROM blob WHERE state = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((lang.as_str(), lines, size), ("typescript", 2, 40));
+}
+
+#[test]
+fn full_text_finds_substrings_case_insensitively() {
+    let (dir, repo) = setup(
+        "fts",
+        &[
+            ("a.ts", b"export const fooBarBaz = 1;\n"),
+            ("b.ts", b"const FOOBARQUX = 2;\n"),
+            ("c.ts", b"const other = 3;\n"),
+            ("d.rs", b"fn foo_bar() {}\n"),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    assert_eq!(sync_index(&mut store, &repo).indexed, 4);
+    drop(store);
+
+    let db = Connection::open(db_path(&dir)).unwrap();
+    let mut hits: Vec<Vec<u8>> = db
+        .prepare(
+            "SELECT b.hash FROM text_fts JOIN blob b ON b.id = text_fts.rowid
+             WHERE text_fts MATCH '\"obarq\" OR \"oBaRb\"' ORDER BY b.hash",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let mut want = vec![
+        hash_object(&repo, "a.ts").to_vec(),
+        hash_object(&repo, "b.ts").to_vec(),
+    ];
+    hits.sort();
+    want.sort();
+    assert_eq!(hits, want);
+}
+
+#[test]
+fn second_run_indexes_nothing_and_an_edit_indexes_one() {
+    let (dir, repo) = setup(
+        "idempotent",
+        &[
+            ("src/a.ts", b"export function a() {}\n"),
+            ("src/b.ts", b"export function b() {}\n"),
+            ("src/c.sql", b"CREATE TABLE c (id int);\n"),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    assert_eq!(sync_index(&mut store, &repo).indexed, 3);
+    let again = sync_index(&mut store, &repo);
+    assert_eq!(
+        (again.indexed, again.skipped, again.left_pending),
+        (0, 0, 0)
+    );
+
+    let old = hash_object(&repo, "src/a.ts");
+    write(&repo, "src/a.ts", b"export function a2() {}\n");
+    let edited = sync_index(&mut store, &repo);
+    assert_eq!((edited.indexed, edited.symbols), (1, 1));
+    drop(store);
+
+    let db = Connection::open(db_path(&dir)).unwrap();
+    assert_eq!(blob_rows(&db, &old), (1, 1, 0, 1));
+    assert_eq!(
+        blob_rows(&db, &hash_object(&repo, "src/a.ts")),
+        (1, 1, 0, 1)
+    );
+}
+
+#[test]
+fn overlay_files_are_read_from_the_working_tree() {
+    let (dir, repo) = setup(
+        "overlay",
+        &[
+            (".gitattributes", b"* text=auto eol=lf\n"),
+            ("src/a.ts", b"export const a = 1;\n"),
+        ],
+    );
+    write(&repo, "src/new.ts", b"export function fresh() {}\n");
+    let crlf = b"export const a = 1;\r\nexport function edited() {}\r\n";
+    let lf = b"export const a = 1;\nexport function edited() {}\n";
+    write(&repo, "src/a.ts", crlf);
+
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let c = git::discover(&repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    // An untracked file changed after the sync is left for the next one.
+    write(&repo, "src/late.ts", b"export const late = 1;\n");
+    store::sync(&mut store, &c).unwrap();
+    write(&repo, "src/late.ts", b"export const later = 2;\n");
+    let stats = index::index_worktree(&mut store, &c).unwrap();
+    assert_eq!(
+        (stats.indexed, stats.skipped, stats.left_pending),
+        (2, 1, 1)
+    );
+    drop(store);
+
+    let db = Connection::open(db_path(&dir)).unwrap();
+    let lf_hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, lf)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let (size, names): (i64, String) = db
+        .query_row(
+            "SELECT size, (SELECT group_concat(name, ',') FROM symbol WHERE blob_id = blob.id)
+             FROM blob WHERE hash = ?1 AND state = 1",
+            [&lf_hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((size, names.as_str()), (lf.len() as i64, "a,edited"));
+    assert_eq!(
+        blob_rows(&db, &hash_object(&repo, "src/new.ts")),
+        (1, 1, 0, 1)
+    );
+    let late = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Blob,
+        b"export const late = 1;
+",
+    )
+    .unwrap();
+    let late: Hash = late.as_bytes().try_into().unwrap();
+    assert_eq!(blob_rows(&db, &late), (0, 0, 0, 0));
+}
+
+#[test]
+fn second_worktree_indexes_only_its_new_blobs() {
+    let (dir, repo) = setup(
+        "worktrees",
+        &[
+            ("src/a.ts", b"export const a = 1;\n"),
+            ("src/b.ts", b"export const b = 1;\n"),
+            ("src/c.ts", b"export const c = 1;\n"),
+        ],
+    );
+    let wt2 = dir.join("wt2");
+    git(&repo, &["worktree", "add", "-q", wt2.to_str().unwrap()]);
+    write(&wt2, "src/b.ts", b"export const b = 2;\n");
+    write(&wt2, "src/d.ts", b"export const d = 1;\n");
+
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    assert_eq!(sync_index(&mut store, &repo).indexed, 3);
+    let second = sync_index(&mut store, &wt2);
+    assert_eq!((second.indexed, second.skipped, second.symbols), (2, 0, 2));
+}
+
+#[test]
+fn cold_index_of_3000_files() {
+    let dir = std::env::temp_dir().join(format!("beacon-index-{}-3000", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    for i in 0..3000usize {
+        let src = format!(
+            "import {{ helper{prev} }} from \"./mod{prev}\";\n\n\
+             /** Module {i}. */\n\
+             export interface Shape{i} {{\n  id: number;\n  label: string;\n}}\n\n\
+             export function build{i}(id: number): Shape{i} {{\n  return {{ id, label: helper{prev}(id) }};\n}}\n\n\
+             export const helper{i} = (n: number) => `item-${{n}}-{i}`;\n\n\
+             export class Service{i} {{\n  get(id: number) {{\n    return build{i}(id);\n  }}\n}}\n",
+            prev = i.saturating_sub(1)
+        );
+        write(&repo, &format!("src/m{}/mod{i}.ts", i % 30), src.as_bytes());
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["add", "."]);
+
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let c = git::discover(&repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    let stats = index::index_worktree(&mut store, &c).unwrap();
+    assert_eq!((stats.indexed, stats.symbols), (3000, 15000));
+    drop(store);
+    let size = std::fs::metadata(db_path(&dir)).unwrap().len();
+    println!(
+        "cold index of 3000 files: {} ms, index.db {} bytes",
+        stats.millis, size
+    );
+}
+
+#[test]
+fn results_do_not_depend_on_thread_count() {
+    let files: Vec<(String, Vec<u8>)> = (0..40)
+        .map(|i| {
+            (
+                format!("src/f{i}.ts"),
+                format!(
+                    "import x from './f{i}';\nexport function f{i}() {{}}\nconst c{i} = {i};\n"
+                )
+                .into_bytes(),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_slice()))
+        .collect();
+    let (dir, repo) = setup("threads", &refs);
+    let dump = |threads: usize| {
+        let path = dir.join(format!("home{threads}/index.db"));
+        let mut store = Store::open(&path).unwrap();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| sync_index(&mut store, &repo));
+        drop(store);
+        let db = Connection::open(path).unwrap();
+        let rows: Vec<String> = db
+            .prepare(
+                "SELECT s.id || s.blob_id || s.name || s.start_line FROM symbol s
+                 UNION ALL SELECT blob_id || target FROM import_edge",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows
+    };
+    let one = dump(1);
+    assert_eq!(one.len(), 120);
+    assert_eq!(one, dump(4));
+}

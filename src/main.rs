@@ -87,6 +87,11 @@ fn index() -> anyhow::Result<()> {
         s.new_blobs,
         start.elapsed().as_millis()
     );
+    let i = beacon::index::index_worktree(&mut store, &checkout)?;
+    println!(
+        "indexed {} blobs, {} skipped, {} left pending, {} symbols, {} import edges, {} ms",
+        i.indexed, i.skipped, i.left_pending, i.symbols, i.import_edges, i.millis
+    );
     Ok(())
 }
 
@@ -103,9 +108,10 @@ fn status() -> anyhow::Result<()> {
     println!("tracked files: {}", info.tracked);
     println!("overlay entries: {}", info.overlay);
     println!(
-        "blobs: {} known, {} not yet indexed",
-        info.blobs, info.unindexed
+        "blobs: {} known, {} indexed, {} skipped, {} not yet indexed",
+        info.blobs, info.indexed, info.skipped, info.unindexed
     );
+    println!("symbols: {}", info.symbols);
     Ok(())
 }
 
