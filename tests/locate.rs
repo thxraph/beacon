@@ -630,6 +630,80 @@ fn a_question_ranks_like_its_content_words() {
 }
 
 #[test]
+fn punctuation_at_word_ends_and_possessives_are_cleaned() {
+    let files = body_fixture();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let (dir, repo) = setup("bare", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let plain = find(&store, &c, "invitation expiry");
+    assert_eq!(find(&store, &c, "\"invitation's\" (expiry)?"), plain);
+    assert_eq!(find(&store, &c, "Where is an invitation’s expiry?"), plain);
+}
+
+#[test]
+fn is_and_in_drop_only_in_a_question_and_inner_punctuation_stays() {
+    let (dir, repo) = setup(
+        "is-in",
+        &[
+            (
+                "src/state.ts",
+                "export function isArchived() {
+  return true;
+}
+export function archivedAt() {
+  return 0;
+}
+",
+            ),
+            (
+                "src/cart.ts",
+                "export class Cart {
+  total(): number {
+    return 0;
+  }
+}
+export function cartTotalLabel() {
+  return \"Cart.total\";
+}
+",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    // Outside a question `is` stays a term, so the name holding both words comes first.
+    assert!(
+        first_line(&find(&store, &c, "is archived"))
+            .starts_with("src/state.ts:1-3  function isArchived()"),
+        "{}",
+        find(&store, &c, "is archived")
+    );
+    // In a question it is dropped: the answer is that of `archived` with `where` and `is` gone.
+    assert_eq!(
+        find(&store, &c, "where is archived"),
+        find(&store, &c, "archived")
+    );
+    // Inner punctuation stays: `Cart.total` is one term, found in the text as written.
+    assert!(
+        first_line(&find(&store, &c, "Cart.total?"))
+            .starts_with("src/cart.ts:6-8  function cartTotalLabel()"),
+        "{}",
+        find(&store, &c, "Cart.total?")
+    );
+    // A one-word query with its ends cleaned is still a stage-1 match.
+    assert!(
+        first_line(&find(&store, &c, "\"isArchived\"?"))
+            .starts_with("src/state.ts:1-3  function isArchived()"),
+        "{}",
+        find(&store, &c, "\"isArchived\"?")
+    );
+}
+
+#[test]
 fn stop_words_alone_still_answer_and_a_single_one_is_a_name() {
     let (dir, repo) = setup(
         "stop-only",

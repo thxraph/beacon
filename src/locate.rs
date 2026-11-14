@@ -166,17 +166,37 @@ const STOP_WORDS: &[&str] = &[
     "of", "on", "to", "for", "and", "or", "with", "that", "this", "it", "be",
 ];
 
-/// A query's terms: whitespace-separated, at least 2 characters, lower case, without the stop
-/// words unless only stop words are left.
+/// Question words: when the query starts with one, `is` and `in` are dropped too.
+const QUESTION_WORDS: &[&str] = &["where", "what", "which", "who", "how", "why", "when"];
+
+/// A word with its ends cleaned: characters other than letters, digits, `_` and `$` stripped
+/// from both ends, then a possessive `'s` or `’s`. Characters inside the word stay.
+fn bare(word: &str) -> &str {
+    let keep = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let w = word.trim_matches(|c: char| !keep(c));
+    w.strip_suffix("'s")
+        .or_else(|| w.strip_suffix("’s"))
+        .unwrap_or(w)
+        .trim_end_matches(|c: char| !keep(c))
+}
+
+/// A query's terms: whitespace-separated words with their ends cleaned (`bare`), at least 2
+/// characters, lower case, without the stop words (and, in a question, `is` and `in`) unless
+/// only such words are left.
 fn terms_of(text: &str) -> Vec<String> {
     let all: Vec<String> = text
         .split_whitespace()
+        .map(|w| bare(w).to_lowercase())
         .filter(|t| t.chars().count() >= 2)
-        .map(str::to_lowercase)
         .collect();
+    let question = all
+        .first()
+        .is_some_and(|t| QUESTION_WORDS.contains(&t.as_str()));
     let kept: Vec<String> = all
         .iter()
-        .filter(|t| !STOP_WORDS.contains(&t.as_str()))
+        .filter(|t| {
+            !STOP_WORDS.contains(&t.as_str()) && !(question && matches!(t.as_str(), "is" | "in"))
+        })
         .cloned()
         .collect();
     if kept.is_empty() { all } else { kept }
@@ -228,6 +248,12 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     } = scope(store, checkout, repo, q, want)?;
     let mut lap = crate::trace::Lap::start();
     let whole = q.text.trim();
+    // Stage 1 also compares a one-word query with its ends cleaned (`budgetStop?`).
+    let one = if whole.contains(char::is_whitespace) {
+        whole
+    } else {
+        bare(whole)
+    };
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         by_blob.entry(f.blob_id).or_default().push(i);
@@ -252,7 +278,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             if !seen.insert((s.blob_id, s.start, s.name.clone(), s.parent.clone())) {
                 continue;
             }
-            let Some((stage1, score)) = name_score(&s, whole, &terms) else {
+            let Some((stage1, score)) = name_score(&s, whole, one, &terms) else {
                 continue;
             };
             for &file in at {
@@ -356,12 +382,12 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
 }
 
 /// Whether the symbol is a stage-1 hit, and its score; `None` when its name matches nothing.
-fn name_score(s: &StoredSymbol, whole: &str, terms: &[String]) -> Option<(bool, i32)> {
-    if s.name == whole {
+fn name_score(s: &StoredSymbol, whole: &str, one: &str, terms: &[String]) -> Option<(bool, i32)> {
+    if s.name == whole || s.name == one {
         return Some((true, 100));
     }
     let name = s.name.to_lowercase();
-    if name == whole.to_lowercase() {
+    if name == whole.to_lowercase() || name == one.to_lowercase() {
         return Some((true, 90));
     }
     let (best, base) = terms
