@@ -114,6 +114,11 @@ pub enum Command {
         #[arg(long, required = true)]
         mcp: bool,
     },
+    /// Runs a Claude Code hook with its JSON on stdin; never fails the session
+    Hook {
+        #[arg(value_enum)]
+        event: HookEvent,
+    },
     /// Runs the daemon in the foreground for the current Beacon home
     #[command(hide = true)]
     Daemon {
@@ -142,4 +147,12 @@ pub enum NoteKind {
     Decision,
     DeadEnd,
     Handoff,
+}
+
+#[derive(Clone, ValueEnum)]
+pub enum HookEvent {
+    /// Hands the branch's saved handoff to a new session
+    SessionStart,
+    /// Logs the file a tool read, searched or edited (path and size only)
+    PostTool,
 }
