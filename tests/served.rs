@@ -469,7 +469,10 @@ fn the_session_start_hook_never_waits_on_the_daemon() {
         let start = Instant::now();
         session_start(&repo, &home, "clear");
         let took = start.elapsed();
-        assert!(took < Duration::from_millis(1500), "{label}: the hook took {took:?}");
+        assert!(
+            took < Duration::from_millis(1500),
+            "{label}: the hook took {took:?}"
+        );
     };
 
     // A stopping daemon finishing a request.

@@ -282,9 +282,13 @@ impl Server {
         let result = self.connected()?.call(method, params.clone());
         let result = match result {
             Err(e) if e.downcast_ref::<DaemonError>().is_none() => {
-                self.client = None;
+                let lost = self.client.take();
                 if !reused {
                     return Err(e);
+                }
+                // The daemon stopped or is stopping; let it exit before starting another.
+                if let Some(old) = lost {
+                    old.wait_for_exit();
                 }
                 self.connected()?.call(method, params)
             }

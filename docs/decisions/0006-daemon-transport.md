@@ -13,6 +13,7 @@ The spec has one long-running daemon per machine that owns the index and serves 
 - **The `interprocess` crate with a namespaced name**: a named pipe on Windows, an abstract Unix socket on Linux. The name is `beacon-<16 hex>`, an FNV-1a hash of the Beacon home's identity string, so two homes never share a daemon and every build computes the same name. There is no socket file, so nothing goes stale after a crash. Binding a name that is already bound fails, and that is the single-instance lock.
 - **Newline-delimited JSON.** `{"id", "method", "params"}` in, `{"id", "result"}` or `{"id", "error"}` out, many requests per connection, answered in order. Easy to read in a log and to drive by hand.
 - **Restart on a changed executable.** `ping` reports the size and modification time of the daemon's executable, taken at start. A client whose own executable differs sends `shutdown`, waits for the name to be free, and starts a new daemon.
+  - 2026-11-14: it now waits for the old daemon's process (pid from `ping`) to exit, up to 15 seconds, instead of for the name. On Linux the abstract name is free as soon as the listener is dropped, while requests in progress still run, so a second daemon could start beside one still writing `index.db`. The MCP process does the same before reconnecting after a lost connection.
 
 ## Consequences
 

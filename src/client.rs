@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(5);
 /// How long a newly spawned daemon may take to listen; a fresh build's first start is slow.
 const SPAWN_WAIT: Duration = Duration::from_secs(15);
+/// How long a client waits for a daemon it asked to stop, or lost, to finish its requests in
+/// progress and exit.
+const STOP_WAIT: Duration = Duration::from_secs(15);
 
 /// An error the daemon answered with, as opposed to a failure to reach it.
 #[derive(Debug)]
@@ -27,6 +30,8 @@ impl std::error::Error for DaemonError {}
 pub struct Client {
     conn: BufReader<Stream>,
     next_id: u64,
+    /// The daemon's pid, when `connect` learned it.
+    pid: Option<u32>,
 }
 
 /// Whether a daemon started from an executable with `daemon` stamp must be replaced by one
@@ -48,22 +53,36 @@ impl Client {
         let own = ExeStamp::of(exe)?;
         let mut client = Client::connect_or_spawn(home, exe)?;
         let ping = client.call("ping", Value::Null)?;
+        client.pid = pid_of(&ping);
         let theirs: ExeStamp = serde_json::from_value(ping["exe_stamp"].clone())
             .context("the daemon's ping has no exe_stamp")?;
         if !needs_restart(&theirs, &own) {
             return Ok(client);
         }
-        // Another client may be replacing it too; either way, wait for the name to be free.
+        // Another client may be replacing it too; either way, wait for the old process to
+        // exit. Its name can be free before that (on Linux as soon as it stops listening),
+        // while it still finishes a request and writes the index.
         let _ = client.call("shutdown", Value::Null);
-        drop(client);
-        let deadline = Instant::now() + WAIT;
-        while crate::ipc::connect(home).is_ok() {
-            if Instant::now() > deadline {
-                bail!("the old Beacon daemon for {} did not stop", home.display());
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if !client.wait_for_exit() {
+            bail!("the old Beacon daemon for {} did not stop", home.display());
         }
-        Client::connect_or_spawn(home, exe)
+        let mut client = Client::connect_or_spawn(home, exe)?;
+        client.pid = pid_of(&client.call("ping", Value::Null)?);
+        Ok(client)
+    }
+
+    /// Drops the connection and waits, up to 15 seconds, for the daemon `connect` reached to
+    /// exit; false if it still runs. Called once it stopped or is stopping, so a reconnect does
+    /// not start a second daemon beside one still finishing its requests.
+    pub fn wait_for_exit(self) -> bool {
+        let deadline = Instant::now() + STOP_WAIT;
+        while self.pid.is_some_and(spawn::is_alive) {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
     }
 
     /// Connects only if a daemon is running; never starts one.
@@ -104,6 +123,7 @@ impl Client {
         Client {
             conn: BufReader::new(conn),
             next_id: 1,
+            pid: None,
         }
     }
 
@@ -129,6 +149,10 @@ impl Client {
         }
         Ok(resp["result"].take())
     }
+}
+
+fn pid_of(ping: &Value) -> Option<u32> {
+    ping["pid"].as_u64().map(|p| p as u32)
 }
 
 #[cfg(test)]

@@ -363,7 +363,9 @@ fn sleepy_daemon(home: &Path) -> std::process::Child {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    assert!(wait_for(|| Client::connect_existing(home).unwrap().is_some()));
+    assert!(wait_for(|| Client::connect_existing(home)
+        .unwrap()
+        .is_some()));
     child
 }
 
@@ -372,7 +374,9 @@ fn sleepy_daemon(home: &Path) -> std::process::Child {
 fn hold(home: &Path, ms: u64) -> std::thread::JoinHandle<()> {
     let mut conn = BufReader::new(beacon::ipc::connect(home).unwrap());
     let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": ms}}).to_string();
-    conn.get_mut().write_all(format!("{line}\n").as_bytes()).unwrap();
+    conn.get_mut()
+        .write_all(format!("{line}\n").as_bytes())
+        .unwrap();
     let thread = std::thread::spawn(move || {
         let mut out = String::new();
         let _ = conn.read_line(&mut out);
@@ -397,4 +401,44 @@ fn a_connect_to_a_stopping_daemon_gives_up_within_its_limit() {
     held.join().unwrap();
     daemon.wait().unwrap();
     assert!(took < Duration::from_secs(7), "connect took {took:?}");
+}
+
+/// B3: a client replacing an older build's daemon starts the new one only after the old
+/// process has exited, not as soon as the name is free (on Linux that is when the old one
+/// stops listening, while it may still finish a request).
+#[test]
+fn a_replaced_daemon_has_exited_before_the_new_one_starts() {
+    let home = fresh_home("replace");
+    let _guard = Guard(home.clone());
+    let old_exe = home.join(format!("old-beacon{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(exe(), &old_exe).unwrap();
+    let day_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&old_exe)
+        .unwrap()
+        .set_modified(day_ago)
+        .unwrap();
+    let mut old = Command::new(&old_exe)
+        .arg("daemon")
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TEST_SLEEP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(|| Client::connect_existing(&home)
+        .unwrap()
+        .is_some()));
+    let held = hold(&home, 2000);
+    let new = pid_of(&mut Client::connect_exe(&home, exe()).unwrap());
+    assert!(
+        !is_alive(old.id()),
+        "the old daemon still runs beside {new}"
+    );
+    assert_ne!(new, old.id());
+    held.join().unwrap();
+    old.wait().unwrap();
 }

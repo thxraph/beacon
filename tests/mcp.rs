@@ -509,7 +509,9 @@ fn a_call_while_the_daemon_stops_reconnects() {
     let first = mcp.call(2, "locate", json!({"query": "Cart"}));
     assert!(text(&first).contains("src/cart.ts"), "{first}");
     let mut c = Client::connect_existing(&home).unwrap().unwrap();
-    let old = c.call("ping", Value::Null).unwrap()["pid"].as_u64().unwrap() as u32;
+    let old = c.call("ping", Value::Null).unwrap()["pid"]
+        .as_u64()
+        .unwrap() as u32;
 
     let mut held = BufReader::new(beacon::ipc::connect(&home).unwrap());
     let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": 2000}});
@@ -520,8 +522,9 @@ fn a_call_while_the_daemon_stops_reconnects() {
     let second = mcp.call(3, "locate", json!({"query": "Cart"}));
     assert_eq!(second["isError"], Value::Null, "{second}");
     assert!(text(&second).contains("src/cart.ts"), "{second}");
+    // The reconnect waited for the old daemon to exit before starting another.
+    assert!(!is_alive(old), "the old daemon {old} still runs");
     let mut rest = String::new();
     let _ = held.read_line(&mut rest);
-    assert!(!is_alive(old), "the old daemon {old} still runs");
     mcp.finish();
 }
