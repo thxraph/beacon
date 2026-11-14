@@ -37,7 +37,10 @@ const TEXT_BLOBS: usize = 30;
 const TEXT_PER_FILE: usize = 3;
 /// Longest matching line shown in a text hit, in characters.
 const LINE_CHARS: usize = 160;
+/// Longest symbol, in lines, whose body counts toward the terms it covers.
+const SHORT_LINES: usize = 40;
 
+#[derive(Clone)]
 struct Hit {
     stage1: bool,
     score: i32,
@@ -73,7 +76,7 @@ pub(crate) fn file_text(reader: &Reader, f: &File) -> Result<Option<String>> {
 
 /// What the profile and the modules make of one query.
 pub(crate) struct Scope {
-    /// The query's terms: whitespace-separated, at least 2 characters, lower case.
+    /// The query's terms (`terms_of`).
     pub terms: Vec<String>,
     pub budget: usize,
     /// The indexed files of the asked kind that the query may return.
@@ -99,12 +102,7 @@ pub(crate) fn scope(
     q: &Query,
     kind: &str,
 ) -> Result<Scope> {
-    let terms: Vec<String> = q
-        .text
-        .split_whitespace()
-        .filter(|t| t.chars().count() >= 2)
-        .map(str::to_lowercase)
-        .collect();
+    let terms = terms_of(&q.text);
     if let Some(name) = &q.module {
         if repo.modules.is_empty() {
             return Err(repo.no_modules());
@@ -160,6 +158,50 @@ pub(crate) fn scope(
     })
 }
 
+/// English question and function words left out of a query's terms when another term remains.
+/// `get`, `gets`, `is` and `in` are not here: they start identifiers (`getUser`, `isArchived`,
+/// `inProgress`) that queries such as `get user` must still find.
+const STOP_WORDS: &[&str] = &[
+    "where", "what", "which", "who", "how", "why", "when", "are", "was", "does", "do", "the", "an",
+    "of", "on", "to", "for", "and", "or", "with", "that", "this", "it", "be",
+];
+
+/// Question words: when the query starts with one, `is` and `in` are dropped too.
+const QUESTION_WORDS: &[&str] = &["where", "what", "which", "who", "how", "why", "when"];
+
+/// A word with its ends cleaned: characters other than letters, digits, `_` and `$` stripped
+/// from both ends, then a possessive `'s` or `’s`. Characters inside the word stay.
+fn bare(word: &str) -> &str {
+    let keep = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let w = word.trim_matches(|c: char| !keep(c));
+    w.strip_suffix("'s")
+        .or_else(|| w.strip_suffix("’s"))
+        .unwrap_or(w)
+        .trim_end_matches(|c: char| !keep(c))
+}
+
+/// A query's terms: whitespace-separated words with their ends cleaned (`bare`), at least 2
+/// characters, lower case, without the stop words (and, in a question, `is` and `in`) unless
+/// only such words are left.
+fn terms_of(text: &str) -> Vec<String> {
+    let all: Vec<String> = text
+        .split_whitespace()
+        .map(|w| bare(w).to_lowercase())
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    let question = all
+        .first()
+        .is_some_and(|t| QUESTION_WORDS.contains(&t.as_str()));
+    let kept: Vec<String> = all
+        .iter()
+        .filter(|t| {
+            !STOP_WORDS.contains(&t.as_str()) && !(question && matches!(t.as_str(), "is" | "in"))
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() { all } else { kept }
+}
+
 /// Whether the query picks the module: its name, lower case without `_`, `-` and spaces,
 /// equals one term or several consecutive terms joined; or every term is in its name or
 /// summary.
@@ -206,6 +248,12 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     } = scope(store, checkout, repo, q, want)?;
     let mut lap = crate::trace::Lap::start();
     let whole = q.text.trim();
+    // Stage 1 also compares a one-word query with its ends cleaned (`budgetStop?`).
+    let one = if whole.contains(char::is_whitespace) {
+        whole
+    } else {
+        bare(whole)
+    };
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         by_blob.entry(f.blob_id).or_default().push(i);
@@ -230,7 +278,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             if !seen.insert((s.blob_id, s.start, s.name.clone(), s.parent.clone())) {
                 continue;
             }
-            let Some((stage1, score)) = name_score(&s, whole, &terms) else {
+            let Some((stage1, score)) = name_score(&s, whole, one, &terms) else {
                 continue;
             };
             for &file in at {
@@ -242,7 +290,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     crate::trace::add("symbol_rows", rows);
     lap.lap("symbols");
 
-    // Stage 3: text.
+    // Stage 3: text. A short symbol in a file read here also covers the terms on its own lines.
+    let mut body: HashMap<(i64, usize, usize), u64> = HashMap::new();
     let long: Vec<String> = terms
         .iter()
         .filter(|t| t.chars().count() >= 3)
@@ -252,27 +301,15 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long, TEXT_BLOBS)?;
         lap.lap("fulltext");
         crate::trace::add("text_files", blobs.len());
-        if !blobs.is_empty() {
-            for (blob, text) in blobs {
-                let at = &by_blob[&blob];
-                let found = text_hits(&text, &store::symbols_of(store, blob)?, &long);
-                for &file in at {
-                    hits.extend(
-                        found
-                            .iter()
-                            .map(|(score, exported, start, end, body, own)| Hit {
-                                stage1: false,
-                                score: *score,
-                                exported: *exported,
-                                file,
-                                start: *start,
-                                end: *end,
-                                body: body.clone(),
-                                own: own.clone(),
-                                covered: 0,
-                            }),
-                    );
-                }
+        for (blob, text) in blobs {
+            let symbols = store::symbols_of(store, blob)?;
+            let masks = line_masks(&text, &terms);
+            let at = &by_blob[&blob];
+            let path = files[at[0]].path.to_lowercase();
+            let (found, inside) = text_hits(&text, &symbols, &masks, &terms, &path);
+            body.extend(inside.into_iter().map(|(s, e, m)| ((blob, s, e), m)));
+            for &file in at {
+                hits.extend(found.iter().map(|h| Hit { file, ..h.clone() }));
             }
         }
     }
@@ -310,11 +347,11 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             h.score += PICKED_BONUS;
         }
         if terms.len() >= 2 {
-            let distinct: HashSet<&String> = terms
-                .iter()
-                .filter(|t| h.own.contains(t.as_str()) || path.contains(t.as_str()))
-                .collect();
-            h.covered = distinct.len();
+            let inside = body
+                .get(&(files[h.file].blob_id, h.start, h.end))
+                .copied()
+                .unwrap_or(0);
+            h.covered = coverage(&terms, &h.own, &path, inside);
         }
     }
     hits.sort_by(|a, b| {
@@ -345,12 +382,12 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
 }
 
 /// Whether the symbol is a stage-1 hit, and its score; `None` when its name matches nothing.
-fn name_score(s: &StoredSymbol, whole: &str, terms: &[String]) -> Option<(bool, i32)> {
-    if s.name == whole {
+fn name_score(s: &StoredSymbol, whole: &str, one: &str, terms: &[String]) -> Option<(bool, i32)> {
+    if s.name == whole || s.name == one {
         return Some((true, 100));
     }
     let name = s.name.to_lowercase();
-    if name == whole.to_lowercase() {
+    if name == whole.to_lowercase() || name == one.to_lowercase() {
         return Some((true, 90));
     }
     let (best, base) = terms
@@ -411,18 +448,63 @@ fn own_text(s: &StoredSymbol) -> String {
     .to_lowercase()
 }
 
-/// The text stage for one file: (score, exported, start, end, body, own text), at most three,
-/// best first.
+/// Per line of `text`: bit `i` set when `terms[i]` (3+ characters, among the first 64) is on it.
+fn line_masks(text: &str, terms: &[String]) -> Vec<u64> {
+    text.lines()
+        .map(|line| {
+            let lower = line.to_lowercase();
+            terms
+                .iter()
+                .take(64)
+                .enumerate()
+                .filter(|(_, t)| t.chars().count() >= 3 && lower.contains(t.as_str()))
+                .fold(0, |m, (i, _)| m | 1 << i)
+        })
+        .collect()
+}
+
+/// Whether a symbol's body counts toward the terms it covers: at most `SHORT_LINES` lines, and
+/// not a `const` holding a value (its body is a list of rows that each say something else).
+fn body_counts(s: &StoredSymbol) -> bool {
+    s.end - s.start < SHORT_LINES && s.kind != "const"
+}
+
+/// How many distinct terms are in `own`, in `path` or (by index) in the `inside` mask; the mask
+/// counts only when `own` or `path` holds a term already.
+fn coverage(terms: &[String], own: &str, path: &str, inside: u64) -> usize {
+    let anchored = terms
+        .iter()
+        .any(|t| own.contains(t.as_str()) || path.contains(t.as_str()));
+    let inside = if anchored { inside } else { 0 };
+    let distinct: HashSet<&String> = terms
+        .iter()
+        .enumerate()
+        .filter(|&(i, t)| {
+            own.contains(t.as_str())
+                || path.contains(t.as_str())
+                || (i < 64 && inside & 1 << i != 0)
+        })
+        .map(|(_, t)| t)
+        .collect();
+    distinct.len()
+}
+
+/// The text stage for one file: at most three hits, best first, and with two or more terms the
+/// body of each symbol whose body counts: (start, end, terms on its own lines). A matching line
+/// belongs to the smallest symbol around it. With two or more terms, a hit covering more of them
+/// (in its own text, or in its body) comes first.
 fn text_hits(
     text: &str,
     symbols: &[StoredSymbol],
+    masks: &[u64],
     terms: &[String],
-) -> Vec<(i32, bool, usize, usize, String, String)> {
-    let mut in_symbol: HashMap<usize, usize> = HashMap::new();
+    path: &str,
+) -> (Vec<Hit>, Vec<(usize, usize, u64)>) {
+    let by_cover = terms.len() >= 2;
+    let mut in_symbol: HashMap<usize, (usize, u64)> = HashMap::new();
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let lower = line.to_lowercase();
-        if !terms.iter().any(|t| lower.contains(t.as_str())) {
+    for ((i, line), &mask) in text.lines().enumerate().zip(masks) {
+        if mask == 0 {
             continue;
         }
         let n = i + 1;
@@ -433,22 +515,64 @@ fn text_hits(
             .min_by_key(|(_, s)| (s.end - s.start, Reverse(s.start)))
             .map(|(k, _)| k);
         match smallest {
-            Some(k) => *in_symbol.entry(k).or_default() += 1,
+            Some(k) => {
+                let e = in_symbol.entry(k).or_default();
+                *e = (e.0 + 1, e.1 | mask);
+            }
             None => {
                 let shown: String = line.trim().chars().take(LINE_CHARS).collect();
                 let own = shown.to_lowercase();
-                out.push((25, false, n, n, shown, own));
+                let covered = if by_cover {
+                    coverage(terms, &own, path, 0)
+                } else {
+                    0
+                };
+                out.push(Hit {
+                    stage1: false,
+                    score: 25,
+                    exported: false,
+                    file: 0,
+                    start: n,
+                    end: n,
+                    body: shown,
+                    own,
+                    covered,
+                });
             }
         }
     }
-    for (k, count) in in_symbol {
+    let mut bodies = Vec::new();
+    for (k, (count, mask)) in in_symbol {
         let s = &symbols[k];
-        let score = 35 + (3 * (count as i32 - 1)).min(15);
-        let body =
-            pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());
-        out.push((score, s.exported, s.start, s.end, body, own_text(s)));
+        let own = own_text(s);
+        let inside = if by_cover && body_counts(s) {
+            bodies.push((s.start, s.end, mask));
+            mask
+        } else {
+            0
+        };
+        out.push(Hit {
+            stage1: false,
+            score: 35 + (3 * (count as i32 - 1)).min(15),
+            exported: s.exported,
+            file: 0,
+            start: s.start,
+            end: s.end,
+            body: pointer::symbol_body(
+                &s.signature,
+                &s.name,
+                s.parent.as_deref(),
+                s.doc.as_deref(),
+            ),
+            covered: if by_cover {
+                coverage(terms, &own, path, inside)
+            } else {
+                0
+            },
+            own,
+        });
     }
-    out.sort_by_key(|h| (Reverse(h.0), h.2));
+    out.sort_by_key(|h| (Reverse(h.covered), Reverse(h.score), h.start));
     out.truncate(TEXT_PER_FILE);
-    out
+    (out, bodies)
 }

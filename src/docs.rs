@@ -154,24 +154,36 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     crate::trace::add("path_files", path_files);
     lap.lap("paths");
 
-    let mut ranked: Vec<(usize, Cand)> = cands
+    // Covered terms in all, then those in the trail alone.
+    let mut ranked: Vec<((usize, usize), Cand)> = cands
         .into_values()
         .map(|mut c| {
             if picked[c.file] {
                 c.score += PICKED_BONUS;
             }
             let mut covered = covered_in(&c.section.trail);
+            let named = covered.len();
             covered.extend(covered_in(&files[c.file].path));
             if let Some(more) = line_terms.get(&(c.section.blob_id, c.section.start)) {
                 covered.extend(more);
             }
-            (covered.len(), c)
+            ((covered.len(), named), c)
         })
         .collect();
     ranked.sort_by(|(na, a), (nb, b)| {
         let (pa, pb) = (&files[a.file].path, &files[b.file].path);
-        (Reverse(*na), Reverse(a.score), a.section.level)
-            .cmp(&(Reverse(*nb), Reverse(b.score), b.section.level))
+        (
+            Reverse(na.0),
+            Reverse(na.1),
+            Reverse(a.score),
+            a.section.level,
+        )
+            .cmp(&(
+                Reverse(nb.0),
+                Reverse(nb.1),
+                Reverse(b.score),
+                b.section.level,
+            ))
             .then(pa.len().cmp(&pb.len()))
             .then(pa.cmp(pb))
             .then(a.section.start.cmp(&b.section.start))
