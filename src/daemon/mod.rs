@@ -256,7 +256,10 @@ mod tests {
     #[test]
     fn the_gate_answers_a_panic_and_refuses_once_stopping() {
         let gate = Gate::default();
-        let err = gate.call("boom", || panic!("blew up")).unwrap().unwrap_err();
+        let err = gate
+            .call("boom", || panic!("blew up"))
+            .unwrap()
+            .unwrap_err();
         assert_eq!(err.to_string(), "boom panicked: blew up");
         gate.stopping.store(true, Ordering::SeqCst);
         assert!(gate.call("echo", || Ok(Value::Null)).is_none());

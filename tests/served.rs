@@ -374,7 +374,7 @@ fn clear_and_compact_make_a_running_daemon_forget_the_session() {
 }
 
 /// After `/clear` the hook reports a new session id while the MCP process keeps its old one:
-/// the clear forgets every session of the worktree, and a compact under another id does not.
+/// the clear forgets every session of the worktree.
 #[test]
 fn a_clear_under_a_new_session_id_forgets_the_worktrees_sessions() {
     let (repo, home) = setup("hook-clear");
@@ -382,7 +382,6 @@ fn a_clear_under_a_new_session_id_forgets_the_worktrees_sessions() {
     let mut c = daemon(&repo, &home);
     let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
     let source = read(&mut c, &repo, Some("sess-1"), sym.clone());
-    session_start_as(&repo, &home, "compact", "sess-2");
     assert!(read(&mut c, &repo, Some("sess-1"), sym.clone()).contains(MARKER));
     session_start_as(&repo, &home, "clear", "sess-2");
     assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
@@ -521,4 +520,20 @@ fn the_session_start_hook_never_waits_on_the_daemon() {
     let mut c = Client::connect_existing(&home).unwrap().unwrap();
     c.call("shutdown", Value::Null).unwrap();
     thread.join().unwrap().unwrap();
+}
+
+/// B6: after a `/clear` the hook's session id differs from the MCP process's, so a later
+/// compaction (under the hook's id) forgets every session of the worktree, as a clear does.
+#[test]
+fn a_compact_after_a_clear_forgets_the_worktrees_sessions() {
+    let (repo, home) = setup("hook-compact");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let sym = json!({"target": "src/a.ts", "symbol": "alpha"});
+    let source = read(&mut c, &repo, Some("sess-1"), sym.clone());
+    session_start_as(&repo, &home, "clear", "sess-2");
+    assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
+    assert!(read(&mut c, &repo, Some("sess-1"), sym.clone()).contains(MARKER));
+    session_start_as(&repo, &home, "compact", "sess-2");
+    assert_eq!(read(&mut c, &repo, Some("sess-1"), sym.clone()), source);
 }

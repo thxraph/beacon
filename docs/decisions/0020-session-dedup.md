@@ -22,4 +22,5 @@ Checked against the Claude Code environment variables reference on 2026-11-14: `
 - A repeated read costs one line instead of the source; the ledger row shows the smaller served size, with no new column.
 - After `/clear` the hook gets a new session id while the MCP process keeps sending the old one, so the two cannot be matched. On `clear` the daemon therefore forgets every session that last read from the hook's worktree. Other sessions in that worktree are sent a source once more.
 - A restarted daemon serves everything again once.
+- 2026-11-14: `compact` now forgets every session of the worktree too, as `clear` does. After a `/clear` the hook's id is new and stays so through a later compaction, while the MCP process keeps the old id; forgetting by session id alone forgot nothing, and `read` then answered "already served" for text the compaction removed.
 - 2026-11-14: the hook's `forget` gives up after half a second (connect and answer together). A hook runs synchronously; with a request in flight and a shutdown sent, the hook had waited 41 seconds on Windows. A forget lost this way costs one extra send per range, as a restart does.
