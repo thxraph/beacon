@@ -3,6 +3,7 @@
 use beacon::budget::tokens;
 use beacon::git::{self, Checkout};
 use beacon::locate::{Kind, Query, locate};
+use beacon::profile::Repo;
 use beacon::read::{Target, read};
 use beacon::store::{self, Store};
 use std::path::{Path, PathBuf};
@@ -67,13 +68,14 @@ fn query(text: &str) -> Query {
 }
 
 fn find(store: &Store, c: &Checkout, text: &str) -> String {
-    locate(store, c, &query(text)).unwrap()
+    locate(store, c, &Repo::default(), &query(text)).unwrap()
 }
 
 fn read_target(store: &Store, c: &Checkout, target: &str) -> anyhow::Result<String> {
     read(
         store,
         c,
+        &Repo::default(),
         &Target {
             target: target.to_string(),
             ..Target::default()
@@ -173,6 +175,7 @@ fn kinds_and_modules() {
     let tests = locate(
         &store,
         &c,
+        &Repo::default(),
         &Query {
             kind: Some(Kind::Tests),
             ..query("widget")
@@ -189,7 +192,7 @@ fn kinds_and_modules() {
         ..query("widget")
     };
     assert_eq!(
-        locate(&store, &c, &docs).unwrap(),
+        locate(&store, &c, &Repo::default(), &docs).unwrap(),
         format!(
             "docs/widget.md:1-1  widget  [{}]",
             hash7(&repo, "docs/widget.md")
@@ -200,8 +203,10 @@ fn kinds_and_modules() {
         ..query("widget")
     };
     assert_eq!(
-        locate(&store, &c, &module).unwrap_err().to_string(),
-        "this repo has no modules yet (they come with a profile)"
+        locate(&store, &c, &Repo::default(), &module)
+            .unwrap_err()
+            .to_string(),
+        "this repo has no modules (no profile with a module adapter)"
     );
     assert_eq!(find(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
 }
@@ -271,6 +276,7 @@ fn the_budget_cuts_and_counts_what_was_left_out() {
     let out = locate(
         &store,
         &c,
+        &Repo::default(),
         &Query {
             budget: Some(100),
             ..query("item")
@@ -369,6 +375,7 @@ fn read_by_pointer_range_symbol_and_over_budget() {
         read(
             &store,
             &c,
+            &Repo::default(),
             &Target {
                 target: "src/cart.ts".into(),
                 symbol: Some(name.into()),
@@ -386,6 +393,7 @@ fn read_by_pointer_range_symbol_and_over_budget() {
     let cut = read(
         &store,
         &c,
+        &Repo::default(),
         &Target {
             target: "src/cart.ts:4-11".into(),
             symbol: None,
@@ -525,6 +533,7 @@ fn a_test_file_named_like_the_query_comes_first() {
     let tests = locate(
         &store,
         &c,
+        &Repo::default(),
         &Query {
             kind: Some(Kind::Tests),
             ..query("budgetStop")

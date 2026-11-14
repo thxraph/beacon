@@ -144,11 +144,21 @@ enum Outcome {
 }
 
 pub fn index_worktree(store: &mut Store, checkout: &Checkout) -> Result<IndexStats> {
+    index_worktree_except(store, checkout, &|_| false)
+}
+
+/// Indexes the worktree, never reading a file whose path `never` accepts; its blob is left
+/// not indexed unless another path in the view holds the same content.
+pub fn index_worktree_except(
+    store: &mut Store,
+    checkout: &Checkout,
+    never: &dyn Fn(&str) -> bool,
+) -> Result<IndexStats> {
     let start = std::time::Instant::now();
     let wt = store
         .worktree_id(&checkout.root)?
         .ok_or_else(|| anyhow!("{} was never synced", checkout.root))?;
-    let jobs = pending_jobs(store, wt)?;
+    let jobs = pending_jobs(store, wt, never)?;
     let shared = SharedReader::open(checkout)?;
     let mut stats = IndexStats::default();
     for batch in jobs.chunks(BATCH) {
@@ -167,7 +177,7 @@ pub fn index_worktree(store: &mut Store, checkout: &Checkout) -> Result<IndexSta
 
 /// Each not-yet-indexed blob of the worktree's effective view once, read through its first
 /// index-sourced path if it has one, so the object database is preferred to the working tree.
-fn pending_jobs(store: &Store, wt: i64) -> Result<Vec<Job>> {
+fn pending_jobs(store: &Store, wt: i64, never: &dyn Fn(&str) -> bool) -> Result<Vec<Job>> {
     let mut stmt = store.conn.prepare(
         "SELECT b.id, b.hash, v.path, v.source, b.kind FROM view v JOIN blob b ON b.hash = v.hash
          WHERE v.worktree_id = ?1 AND b.state = ?2 AND (v.source = 1 OR NOT EXISTS
@@ -187,7 +197,7 @@ fn pending_jobs(store: &Store, wt: i64) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     for row in rows {
         let (blob_id, hash, path, source, kind) = row?;
-        if seen.insert(blob_id) {
+        if !never(&path) && seen.insert(blob_id) {
             jobs.push(Job {
                 blob_id,
                 hash: hash

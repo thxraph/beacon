@@ -1,0 +1,278 @@
+//! The per-repo profile: which file applies to a checkout, what it says, and the repo setup
+//! (profile plus modules) that `locate`, `read` and `status` answer with. See docs/profile.md.
+
+use crate::budget::DEFAULT_BUDGET;
+use crate::git::Checkout;
+use crate::modules::{self, Module};
+use crate::store::{self, Store};
+use anyhow::{Context, Result};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// One profile file. Every section and key is optional; an unknown key is an error.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Profile {
+    pub repo: RepoSection,
+    pub exclude: Exclude,
+    pub modules: Modules,
+    pub schema: Schema,
+    pub tests: Tests,
+    pub budgets: Budgets,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RepoSection {
+    pub name: Option<String>,
+    /// The repo's common git dir.
+    pub path: Option<String>,
+    pub default_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Exclude {
+    /// Never returned by `locate`; still readable by path.
+    pub search: Vec<String>,
+    /// Never read, indexed or returned.
+    pub never_index: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Modules {
+    pub adapter: Option<Adapter>,
+    pub roots: Vec<String>,
+    pub tests: Vec<String>,
+    pub manifest: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Adapter {
+    Manifest,
+    Directory,
+    Workspaces,
+}
+
+impl Adapter {
+    pub fn name(self) -> &'static str {
+        match self {
+            Adapter::Manifest => "manifest",
+            Adapter::Directory => "directory",
+            Adapter::Workspaces => "workspaces",
+        }
+    }
+}
+
+/// Parsed and kept for a later wave.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Schema {
+    pub source: Option<String>,
+}
+
+/// Parsed and kept for a later wave.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Tests {
+    pub pattern: Vec<String>,
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Budgets {
+    pub answer: Option<usize>,
+    pub pack: Option<usize>,
+    pub card: Option<usize>,
+}
+
+/// A profile file that applies to a checkout, with its exclusion globs compiled.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub file: PathBuf,
+    pub profile: Profile,
+    search: GlobSet,
+    never: GlobSet,
+}
+
+impl Loaded {
+    /// Whether the file's content must never be read, indexed or returned.
+    pub fn never_indexed(&self, path: &str) -> bool {
+        self.never.is_match(path)
+    }
+
+    /// Whether `locate` must leave the file out.
+    pub fn hidden(&self, path: &str) -> bool {
+        self.search.is_match(path) || self.never.is_match(path)
+    }
+}
+
+/// A glob over repo-relative `/` paths, where `*` never crosses a `/`.
+pub(crate) fn glob(pattern: &str) -> Result<globset::Glob> {
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .with_context(|| format!("bad glob {pattern:?}"))
+}
+
+fn glob_set(patterns: &[String]) -> Result<GlobSet> {
+    let mut b = GlobSetBuilder::new();
+    for p in patterns {
+        b.add(glob(p)?);
+    }
+    Ok(b.build()?)
+}
+
+/// Reads and checks one profile file.
+pub fn parse(file: &Path) -> Result<Loaded> {
+    let what = || format!("profile {}", file.display());
+    let text = std::fs::read_to_string(file).with_context(what)?;
+    let profile: Profile = toml::from_str(&text).with_context(what)?;
+    Ok(Loaded {
+        file: file.to_path_buf(),
+        search: glob_set(&profile.exclude.search).with_context(what)?,
+        never: glob_set(&profile.exclude.never_index).with_context(what)?,
+        profile,
+    })
+}
+
+/// A path compared without regard to separators, a trailing `/` or case.
+fn same_dir(a: &str) -> String {
+    a.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// The repository's folder name: the folder holding `.git`, or a bare repo's folder without a
+/// trailing `.git`.
+fn repo_name(common_dir: &str) -> String {
+    let dir = common_dir.trim_end_matches('/');
+    match dir.strip_suffix("/.git") {
+        Some(parent) => parent.rsplit('/').next().unwrap_or(parent).to_string(),
+        None => {
+            let last = dir.rsplit('/').next().unwrap_or(dir);
+            last.strip_suffix(".git").unwrap_or(last).to_string()
+        }
+    }
+}
+
+/// `<home>/profiles/*.toml`, sorted.
+fn home_profiles(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join("profiles")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "toml") && p.is_file())
+        .collect();
+    files.sort();
+    files
+}
+
+/// The profile that applies to the checkout, first match wins: a home profile whose
+/// `[repo] path` is the common dir; a home profile `<name>.toml` with no path, `<name>` being
+/// the repository's folder name; `.beacon.toml` at the worktree root; none. Any home profile
+/// that fails to parse is an error, since it might be the one that applies.
+pub fn find(home: &Path, checkout: &Checkout) -> Result<Option<Loaded>> {
+    let mut loaded = Vec::new();
+    for file in home_profiles(home) {
+        loaded.push(parse(&file)?);
+    }
+    let common = same_dir(&checkout.common_dir);
+    if let Some(i) = loaded.iter().position(|l| {
+        l.profile
+            .repo
+            .path
+            .as_deref()
+            .is_some_and(|p| same_dir(p) == common)
+    }) {
+        return Ok(Some(loaded.swap_remove(i)));
+    }
+    let name = repo_name(&checkout.common_dir);
+    if let Some(i) = loaded.iter().position(|l| {
+        l.profile.repo.path.is_none() && l.file.file_stem().is_some_and(|s| s == name.as_str())
+    }) {
+        return Ok(Some(loaded.swap_remove(i)));
+    }
+    let local = Path::new(&checkout.root).join(".beacon.toml");
+    if local.is_file() {
+        return Ok(Some(parse(&local)?));
+    }
+    Ok(None)
+}
+
+/// Size and modification time of every file `find` looks at, so a daemon can tell when a
+/// profile was added, changed or removed.
+pub type Stamp = Vec<(PathBuf, u64, Option<SystemTime>)>;
+
+pub fn stamp(home: &Path, checkout: &Checkout) -> Stamp {
+    let mut files = home_profiles(home);
+    files.push(Path::new(&checkout.root).join(".beacon.toml"));
+    files
+        .into_iter()
+        .filter_map(|f| {
+            let meta = std::fs::metadata(&f).ok()?;
+            Some((f, meta.len(), meta.modified().ok()))
+        })
+        .collect()
+}
+
+/// What a worktree is answered with: its profile, if any, and its modules.
+#[derive(Debug, Clone, Default)]
+pub struct Repo {
+    pub profile: Option<Loaded>,
+    pub modules: Vec<Module>,
+}
+
+impl Repo {
+    /// Finds the checkout's profile and works out its modules from the stored view.
+    pub fn load(home: &Path, store: &Store, checkout: &Checkout) -> Result<Repo> {
+        let profile = find(home, checkout)?;
+        let files = match store.worktree_id(&checkout.root)? {
+            Some(id) => store::files(store, id)?,
+            None => Vec::new(),
+        };
+        let modules = modules::compute(profile.as_ref(), checkout, &files)?;
+        Ok(Repo { profile, modules })
+    }
+
+    /// The budget of `locate` and `read` when a call gives none.
+    pub fn budget(&self) -> usize {
+        self.profile
+            .as_ref()
+            .and_then(|l| l.profile.budgets.answer)
+            .unwrap_or(DEFAULT_BUDGET)
+    }
+
+    pub fn adapter(&self) -> Option<Adapter> {
+        self.profile
+            .as_ref()
+            .and_then(|l| l.profile.modules.adapter)
+    }
+
+    /// Whether the file's content must never be read, indexed or returned.
+    pub fn never_indexed(&self, path: &str) -> bool {
+        self.profile.as_ref().is_some_and(|l| l.never_indexed(path))
+    }
+
+    /// Whether `locate` must leave the file out.
+    pub fn hidden(&self, path: &str) -> bool {
+        self.profile.as_ref().is_some_and(|l| l.hidden(path))
+    }
+
+    /// The module with the longest member prefix holding the path.
+    pub fn module_of(&self, path: &str) -> Option<&Module> {
+        modules::module_of(&self.modules, path)
+    }
+
+    /// The error for a repo without modules: no adapter, or an adapter that found none.
+    pub fn no_modules(&self) -> anyhow::Error {
+        match self.adapter() {
+            None => anyhow::anyhow!("this repo has no modules (no profile with a module adapter)"),
+            Some(a) => anyhow::anyhow!("the {} adapter found no modules", a.name()),
+        }
+    }
+}

@@ -1,18 +1,22 @@
-//! The daemon's methods: `index`, `status`, `locate` and `read`, each answered as text for the
-//! worktree that holds the caller's `cwd`.
+//! The daemon's methods: `index`, `status`, `locate`, `read` and `modules`, each answered as
+//! text for the worktree that holds the caller's `cwd`.
 
 use crate::git::{self, Checkout};
+use crate::profile::{self, Repo, Stamp};
 use crate::state::{Call, State};
 use crate::store::{self, Store};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default for `BEACON_REFRESH_MS`.
 const REFRESH_MS: u64 = 2000;
+/// The budget of the module list when the profile gives none.
+const PACK_BUDGET: usize = 1500;
 
 pub struct Ops {
     home: PathBuf,
@@ -28,6 +32,19 @@ struct Inner {
     store: Store,
     /// Per worktree root: when it was last refreshed and how many times this daemon did it.
     refreshed: HashMap<String, (Instant, u64)>,
+    /// Per worktree root: its profile and modules.
+    repos: HashMap<String, Cached>,
+}
+
+/// A worktree's profile and modules, and what they were worked out from.
+struct Cached {
+    /// The profile files as they were when the profile was loaded.
+    stamp: Stamp,
+    /// The refresh count the modules were last checked at.
+    refreshes: u64,
+    /// A hash of the effective view the modules were computed from.
+    view: u64,
+    repo: Arc<Repo>,
 }
 
 impl Ops {
@@ -110,19 +127,30 @@ impl Ops {
             *guard = Some(Inner {
                 store: Store::open(&self.home.join("index.db"))?,
                 refreshed: HashMap::new(),
+                repos: HashMap::new(),
             });
         }
         let inner = guard.as_mut().expect("opened above");
+        let home = &self.home;
         let text = match method {
-            "index" => inner.refresh(&checkout)?,
-            "status" => inner.status(&checkout)?,
+            "index" => inner.setup(home, &checkout, Some(Duration::ZERO))?.1,
+            "status" => {
+                let (repo, _) = inner.setup(home, &checkout, None)?;
+                inner.status(&checkout, &repo)?
+            }
             "locate" => {
-                inner.refresh_within(&checkout, self.window)?;
-                crate::locate::locate(&inner.store, &checkout, &serde_json::from_value(params)?)?
+                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                let q = serde_json::from_value(params)?;
+                crate::locate::locate(&inner.store, &checkout, &repo, &q)?
             }
             "read" => {
-                inner.refresh_within(&checkout, self.window)?;
-                crate::read::read(&inner.store, &checkout, &serde_json::from_value(params)?)?
+                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                let t = serde_json::from_value(params)?;
+                crate::read::read(&inner.store, &checkout, &repo, &t)?
+            }
+            "modules" => {
+                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                modules(&inner.store, &checkout, &repo)?
             }
             _ => bail!("unknown method {method}"),
         };
@@ -131,24 +159,82 @@ impl Ops {
 }
 
 impl Inner {
-    /// Refreshes unless the worktree was refreshed less than `window` ago.
-    fn refresh_within(&mut self, checkout: &Checkout, window: Duration) -> Result<()> {
-        let fresh = self
-            .refreshed
-            .get(&checkout.root)
-            .is_some_and(|(at, _)| at.elapsed() < window);
-        if !fresh {
-            self.refresh(checkout)?;
+    /// The worktree's profile and modules, after refreshing it unless `window` is `None` or it
+    /// was refreshed less than `window` ago; with the refresh's report, empty if there was
+    /// none. The profile is reloaded when a profile file was added, changed or removed, and the
+    /// modules are recomputed when the profile or the effective view changed.
+    fn setup(
+        &mut self,
+        home: &Path,
+        checkout: &Checkout,
+        window: Option<Duration>,
+    ) -> Result<(Arc<Repo>, String)> {
+        let root = &checkout.root;
+        let stamp = profile::stamp(home, checkout);
+        let cached = self.repos.get(root).filter(|c| c.stamp == stamp);
+        let reloaded = cached.is_none();
+        let loaded = match cached {
+            Some(c) => c.repo.profile.clone(),
+            None => profile::find(home, checkout)?,
+        };
+        let stale = window.is_some_and(|w| {
+            self.refreshed
+                .get(root)
+                .is_none_or(|(at, _)| at.elapsed() >= w)
+        });
+        let report = if stale {
+            let never = |p: &str| loaded.as_ref().is_some_and(|l| l.never_indexed(p));
+            self.refresh(checkout, &never)?
+        } else {
+            String::new()
+        };
+        let refreshes = self.refreshed.get(root).map_or(0, |r| r.1);
+        if !reloaded
+            && let Some(c) = self.repos.get(root)
+            && c.refreshes == refreshes
+        {
+            return Ok((c.repo.clone(), report));
         }
-        Ok(())
+        let files = match self.store.worktree_id(root)? {
+            Some(id) => store::files(&self.store, id)?,
+            None => Vec::new(),
+        };
+        let mut hasher = DefaultHasher::new();
+        for f in &files {
+            (&f.path, f.hash).hash(&mut hasher);
+        }
+        let view = hasher.finish();
+        if !reloaded
+            && let Some(c) = self.repos.get_mut(root)
+            && c.view == view
+        {
+            c.refreshes = refreshes;
+            return Ok((c.repo.clone(), report));
+        }
+        let modules = crate::modules::compute(loaded.as_ref(), checkout, &files)?;
+        let repo = Arc::new(Repo {
+            profile: loaded,
+            modules,
+        });
+        self.repos.insert(
+            root.clone(),
+            Cached {
+                stamp,
+                refreshes,
+                view,
+                repo: repo.clone(),
+            },
+        );
+        Ok((repo, report))
     }
 
-    /// Syncs the worktree's view and indexes its new blobs; returns what `beacon index` prints.
-    fn refresh(&mut self, checkout: &Checkout) -> Result<String> {
+    /// Syncs the worktree's view and indexes its new blobs, never reading a file `never`
+    /// accepts; returns what `beacon index` prints.
+    fn refresh(&mut self, checkout: &Checkout, never: &dyn Fn(&str) -> bool) -> Result<String> {
         let start = Instant::now();
         let s = store::sync(&mut self.store, checkout)?;
         let synced = start.elapsed().as_millis();
-        let i = crate::index::index_worktree(&mut self.store, checkout)?;
+        let i = crate::index::index_worktree_except(&mut self.store, checkout, never)?;
         let entry = self
             .refreshed
             .entry(checkout.root.clone())
@@ -178,8 +264,16 @@ impl Inner {
     }
 
     /// What the store knows about the worktree, without refreshing it.
-    fn status(&self, checkout: &Checkout) -> Result<String> {
+    fn status(&self, checkout: &Checkout, repo: &Repo) -> Result<String> {
         let mut out = format!("repo: {}\nworktree: {}", checkout.common_dir, checkout.root);
+        match &repo.profile {
+            Some(l) => out.push_str(&format!("\nprofile: {}", l.file.display())),
+            None => out.push_str("\nprofile: none"),
+        }
+        match repo.adapter() {
+            Some(a) => out.push_str(&format!("\nmodules: {} ({})", repo.modules.len(), a.name())),
+            None => out.push_str("\nmodules: none"),
+        }
         let Some(id) = self.store.worktree_id(&checkout.root)? else {
             out.push_str("\nnever synced; run `beacon index`");
             return Ok(out);
@@ -201,4 +295,41 @@ impl Inner {
         ));
         Ok(out)
     }
+}
+
+/// One line per module, cut to the pack budget:
+/// `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, empty parts left out.
+fn modules(store: &Store, checkout: &Checkout, repo: &Repo) -> Result<String> {
+    if repo.modules.is_empty() {
+        return Err(repo.no_modules());
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for f in store::files(store, crate::locate::worktree(store, checkout)?)? {
+        if let Some(m) = repo.module_of(&f.path) {
+            *counts.entry(m.name.as_str()).or_default() += 1;
+        }
+    }
+    let lines = repo.modules.iter().map(|m| {
+        let mut parts = vec![m.name.clone()];
+        parts.extend(m.kind.clone());
+        if !m.requires.is_empty() {
+            parts.push(format!("requires: {}", m.requires.join(", ")));
+        }
+        if !m.uses.is_empty() {
+            parts.push(format!("uses: {}", m.uses.join(", ")));
+        }
+        let n = counts.get(m.name.as_str()).copied().unwrap_or(0);
+        parts.push(format!("{n} files"));
+        let mut line = parts.join("  ");
+        if let Some(s) = &m.summary {
+            line.push_str(&format!("  # {s}"));
+        }
+        line
+    });
+    let budget = repo
+        .profile
+        .as_ref()
+        .and_then(|l| l.profile.budgets.pack)
+        .unwrap_or(PACK_BUDGET);
+    Ok(crate::budget::cut("", lines, budget))
 }

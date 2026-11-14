@@ -26,8 +26,8 @@ pub enum Command {
         #[arg(long)]
         budget: Option<u32>,
     },
-    /// Returns the context pack for a module or task
-    Pack { name: String },
+    /// Returns the context pack for a module or task; with no name, lists the modules
+    Pack { name: Option<String> },
     /// Returns one symbol's source
     Read {
         /// A pointer or a path

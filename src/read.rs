@@ -1,10 +1,10 @@
 //! `read`: the source lines a pointer or a symbol names, from the caller's worktree.
 
-use crate::budget::DEFAULT_BUDGET;
 use crate::git::{Checkout, SharedReader};
 use crate::index::md::is_markdown;
 use crate::locate::{file_text, worktree};
 use crate::pointer::{self, Pointer};
+use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSymbol};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -19,10 +19,13 @@ pub struct Target {
     pub budget: Option<usize>,
 }
 
-pub fn read(store: &Store, checkout: &Checkout, t: &Target) -> Result<String> {
-    let budget = t.budget.unwrap_or(DEFAULT_BUDGET);
+pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<String> {
+    let budget = t.budget.unwrap_or(repo.budget());
     let files = store::files(store, worktree(store, checkout)?)?;
     let find = |path: &str| -> Result<&File> {
+        if repo.never_indexed(path) {
+            bail!("{path} is excluded by the profile");
+        }
         files
             .iter()
             .find(|f| f.path == path)

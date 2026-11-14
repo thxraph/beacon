@@ -1,10 +1,11 @@
 //! The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read`
 //! uses for Markdown files.
 
-use crate::budget::{DEFAULT_BUDGET, cut};
+use crate::budget::cut;
 use crate::git::{Checkout, SharedReader};
-use crate::locate::{Query, file_text, worktree};
+use crate::locate::{PICKED_BONUS, Query, Scope, file_text, scope};
 use crate::pointer::{self, Pointer};
+use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSection};
 use anyhow::Result;
 use std::cmp::Reverse;
@@ -22,18 +23,15 @@ struct Cand {
 }
 
 /// Ranked pointers to sections of the worktree's Markdown files, cut to the budget.
-pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
-    let budget = q.budget.unwrap_or(DEFAULT_BUDGET);
+pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Result<String> {
+    let Scope {
+        terms,
+        budget,
+        files,
+        picked,
+        head,
+    } = scope(store, checkout, repo, q, "docs")?;
     let whole = q.text.trim();
-    let terms: Vec<String> = whole
-        .split_whitespace()
-        .filter(|t| t.chars().count() >= 2)
-        .map(str::to_lowercase)
-        .collect();
-    let files: Vec<File> = store::files(store, worktree(store, checkout)?)?
-        .into_iter()
-        .filter(|f| f.kind == "docs" && f.indexed)
-        .collect();
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         by_blob.entry(f.blob_id).or_default().push(i);
@@ -151,7 +149,10 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
 
     let mut ranked: Vec<(usize, Cand)> = cands
         .into_values()
-        .map(|c| {
+        .map(|mut c| {
+            if picked[c.file] {
+                c.score += PICKED_BONUS;
+            }
             let mut covered = covered_in(&c.section.trail);
             covered.extend(covered_in(&files[c.file].path));
             if let Some(more) = line_terms.get(&(c.section.blob_id, c.section.start)) {
@@ -176,7 +177,7 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
         let (f, s) = (&files[c.file], &c.section);
         pointer::format(&f.path, s.start, s.end, &s.trail, &f.hash)
     });
-    Ok(cut("", lines, budget))
+    Ok(cut(&head, lines, budget))
 }
 
 /// The last heading of a trail.

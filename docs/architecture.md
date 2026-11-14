@@ -25,12 +25,14 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/locate.rs` | `locate`: finds and ranks candidates in one worktree's effective view and cuts them to the budget. |
 | `src/docs.rs` | The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read` uses. |
 | `src/read.rs` | `read`: the source lines a pointer or a path and symbol name, following a stale pointer to the moved symbol. |
-| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate` and `read` for the caller's worktree, the refresh window, and a ledger row per `locate` and `read`. |
+| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate`, `read` and `modules` for the caller's worktree, the refresh window, each worktree's profile and modules in memory, and a ledger row per `locate` and `read`. |
+| `src/profile.rs` | The per-repo profile: which file applies, its keys, the exclusions and the default budget ([profile.md](profile.md)). |
+| `src/modules.rs` | Modules worked out from a worktree's view by the `directory`, `manifest` or `workspaces` adapter. |
 | `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate` and `read` to the daemon. |
 | `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger), and the `beacon ledger` report. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]` and `beacon read <pointer | path symbol> [--budget N]`. Outside a git worktree these four fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), and `beacon ledger [--days N]` prints the usage ledger.
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack` (no name: the module list; `beacon pack <name>` is still a stub). Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), and `beacon ledger [--days N]` prints the usage ledger.
 
 ## Reading Claude Code transcripts
 
@@ -98,7 +100,7 @@ src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  [2c86f1a]
 
 The path is repo-relative with `/`, lines are 1-based and inclusive, and the bracket holds the first 7 hex characters of the blob hash the pointer was built from. The signature is the stored one without a leading `export` or `export default`; a method gets its class before its name. `  # <doc>` is there only when the symbol has a doc line. A text hit outside any symbol shows the matching line instead (trimmed, at most 160 characters), and a file hit shows `file` over the whole file. `pointer::parse` accepts a whole line or just `path:start-end`, with or without `[hash]`.
 
-**Finding candidates.** Only the caller's effective view counts (the overlay wins), and only indexed blobs of the asked kind: `code` by default, `tests` for test files. `docs` is answered by the docs layer (below); `--module` is an error until profiles exist. The query is split on whitespace and terms shorter than 2 characters are dropped.
+**Finding candidates.** Only the caller's effective view counts (the overlay wins), and only indexed blobs of the asked kind: `code` by default, `tests` for test files. `docs` is answered by the docs layer (below). Files the profile excludes from search or from indexing are never candidates, and `--module` keeps only that module's files (see Profile and modules). The query is split on whitespace and terms shorter than 2 characters are dropped.
 
 | Stage | Finds | Score |
 | --- | --- | --- |
@@ -109,13 +111,24 @@ The path is repo-relative with `/`, lines are 1-based and inclusive, and the bra
 
 Every candidate whose path contains a term gets +8. Stage 1 hits always rank first. With two or more terms the others are then ordered by coverage before score: the number of distinct terms found, ignoring case, in the hit's own text or its path (a symbol's name, parent, signature and doc; a text hit's line, or its enclosing symbol's name, parent, signature and doc; nothing but the path for a file hit). Ties go to exported symbols, then code before tests, then the shorter path, the path, the start line. One pointer is kept per path and start line, the best scored.
 
-**The budget cut.** Lines are added in rank order while the estimated tokens of the answer stay within the budget (800 by default), always at least one. If any were cut, a last line says `… N more left out (budget B)`. Nothing found gives `nothing found for "<query>"`.
+**The budget cut.** Lines are added in rank order while the estimated tokens of the answer stay within the budget (800 by default, or the profile's `[budgets] answer`), always at least one. A `modules:` line, when there is one, comes first and counts in the budget. If any were cut, a last line says `… N more left out (budget B)`. Nothing found gives `nothing found for "<query>"`.
 
 **Read.** `read` takes a pointer (a whole line or `path:start-end`, with or without the hash) or a path and a symbol name (`name` or `Class.name`; when several symbols share the name it returns the first and a last line counting the rest). It answers a header `<path>:<start>-<end>  [<hash7>]` and then the source lines, unnumbered and unmodified, cut at the budget (800 by default) with `… N more lines (read <path>:<next>-<end> for the rest)`. Text is read from git, or from the working tree after git's clean conversion for overlay files, never from the database.
 
 **Stale pointers.** When the pointer's hash is not the file's current hash in the caller's worktree, its line numbers are never served. The old blob is found by the hash prefix, then the symbol that started at the pointer's start line in it, then the symbol with the same name and parent in the current blob (the nearest to the old start if there are several). The header carries the new range followed by `  (moved)`. If the old blob is unknown, no symbol started at that line, or the symbol is gone, the answer is the error `stale pointer: <path> changed and <what is missing>; run locate again`.
 
 **The refresh window.** Before `locate` and `read` the daemon syncs the calling worktree and indexes its new blobs, unless it did so less than `BEACON_REFRESH_MS` milliseconds ago (default 2000; `0` refreshes every time). The value is read from the daemon's environment when it starts, which is the environment of the client that started it. `index` always refreshes; `status` never does, and reports how many refreshes this daemon made for the worktree. Inside the window an edit is not seen yet: `locate` answers from the last refresh, and `read` of an overlay file edited since then fails with `changed since the last refresh; try again` rather than mixing old line numbers with new text.
+
+## Profile and modules
+
+The profile file, where it is looked up, and the three module adapters are described in [profile.md](profile.md); decision [0013](decisions/0013-profile-and-modules.md) records why.
+
+- **In the daemon.** Each worktree's profile and modules are kept in memory, not in the database. On every request the daemon compares the size and modification time of the profile files with those it loaded; a difference reloads the profile. After a refresh it hashes the effective view (path and blob of every file) and recomputes the modules when that hash or the profile changed. A profile that fails to parse fails the request.
+- **Indexing.** The refresh skips files matching `exclude.never_index`: their content is not read, and their blob stays not indexed unless the same content is at another path.
+- **`locate`.** Files matching `exclude.search` or `exclude.never_index` are dropped from the candidates of every kind. With `--module` only files inside that module are kept, and no modules are picked. Without it, when the repo has modules, the query first picks modules: a module is picked when its name, lower case with `_`, `-` and spaces removed, equals one term or several consecutive terms joined (`command center` picks `command_center`), or when every term occurs in its name or summary. Hits inside a picked module get +30 before the ordering described above, and the answer starts with `modules: a, b` (at most five names). Nothing else changes, so a repo without modules answers exactly as before.
+- **`read`** refuses a `never_index` file with `<path> is excluded by the profile` and takes its default budget from the profile.
+- **`modules`** is the daemon method behind `beacon pack` with no name: one line per module under the pack budget.
+- **`status`** shows the profile file (or `none`) and the module count with its adapter (or `none`).
 
 ## The MCP process
 
