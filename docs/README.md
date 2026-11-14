@@ -8,6 +8,7 @@
 | [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions |
 | [benchmark.md](benchmark.md) | The baseline report and the benchmark: suite layout, the monorepo suite, how a task is written and validated, what a run costs |
 | [profile.md](profile.md) | The per-repo profile file: its keys, where it is looked up, and the three module adapters |
+| [ui.md](ui.md) | The repo list (active, paused, unlisted), `beacon repo`, and the page from `beacon ui` with its access rules |
 | [install.md](install.md) | Setting Beacon up for a repo: build, `beacon init`, what it asks, `beacon doctor`, how to remove it |
 | [decisions/](decisions/) | Decision records, one file per decision (below) |
 
@@ -44,6 +45,8 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0024](decisions/0024-speed-of-the-hot-paths.md) | Symbol names matched in memory, file lists and module checks kept until the index changes, unchanged syncs write nothing, a left-out folder is not counted again while unchanged; `BEACON_TRACE=1` |
 | [0025](decisions/0025-index-size.md) | The trigram table keeps no positions, so the index file is 7 to 28 times smaller; the text stage orders its files by reading them; a schema-version rebuild compacts the file |
 | [0026](decisions/0026-read-several-targets.md) | `read` takes several targets in one call, with a budget for the whole answer; the ledger's `full_bytes` compares `read` with reading whole files |
+| [0027](decisions/0027-repo-list-and-states.md) | A list file of tracked repos with three states; unlisted repos tracked by default; remove keeps notes and the profile |
+| [0028](decisions/0028-browser-ui.md) | The page is served by the daemon on request, bound to 127.0.0.1 with a token and Host and Origin checks, plain files with no framework |
 | [0029](decisions/0029-multi-word-ranking.md) | With two or more words, question words are dropped, a short symbol's own lines count toward the words it covers, and docs sections whose headings cover more words rank first |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 

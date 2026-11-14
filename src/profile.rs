@@ -152,7 +152,7 @@ pub fn from_text(file: &Path, text: &str) -> Result<Loaded> {
 }
 
 /// A path compared without regard to separators, a trailing `/` or case.
-fn same_dir(a: &str) -> String {
+pub(crate) fn same_dir(a: &str) -> String {
     a.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 

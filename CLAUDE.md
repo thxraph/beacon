@@ -68,7 +68,7 @@ A change is done when the format check, the lint and the tests pass on Windows a
 ## Rules for this repo
 
 - Work on `dev`. Branch from `dev` and merge back into `dev`; never commit to `main`.
-- Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1) `src/bench.rs` (shell helper) and `src/run.rs` (program lookup, signal exit status). Store paths repo-relative with `/`.
+- Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1) `src/bench.rs` (shell helper), `src/run.rs` (program lookup, signal exit status) and `src/desktop.rs` (browser opener, Windows drives). Store paths repo-relative with `/`.
 - Beacon's own state lives in `~/.beacon/`. It never writes into a repo it indexes; `beacon bench` makes worktrees only from the suite's own copy of a repo.
 - No real session-log content and no code from indexed repos goes into this repo; test fixtures are synthetic.
 - Add a dependency in the change that first uses it.
@@ -91,8 +91,9 @@ Read the doc that matches the task before changing code:
 | [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, or running the checks on Linux |
 | [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
+| [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0029 multi-word ranking |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking |
 
 ## Session handoff
 
@@ -141,6 +142,13 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/init.rs`: `beacon init`: proposes and writes a profile, indexes, installs the MCP server and hooks after asking.
 - `src/settings.rs`: Beacon's entries in Claude Code's user settings (`.claude.json`, `settings.json`): paths, install, uninstall, recognition.
 - `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing.
+- `src/registry.rs`: `<home>/repos.toml`, the list of tracked repos: states, the unlisted policy, comment-keeping atomic writes.
+- `src/repo.rs`: the `repo.*` daemon methods behind `beacon repo` and the page, and their text for the command line.
+- `tests/repo.rs`: paused and ignored repos through the daemon, hooks and MCP; each `beacon repo` subcommand; caches after forget and remove.
+- `src/ui.rs`: `beacon ui`: the daemon's HTTP listener, its access rules, the page's API (`daemon`, `fs.list`).
+- `src/desktop.rs`: opens the default browser and lists Windows drives (OS-specific).
+- `assets/ui/`: the page: `index.html`, `app.css`, `app.js`, embedded in the binary.
+- `tests/ui.rs`: the page and API over raw HTTP: access rules, headers, one full flow, `beacon ui --no-open`.
 - `tests/init.rs`: profile proposals, install, update, uninstall and `doctor`, against temp homes and temp Claude folders.
 - `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
 - `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.

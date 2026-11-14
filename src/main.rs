@@ -1,4 +1,4 @@
-use beacon::cli::{Cli, Command, HookEvent, NoteKind};
+use beacon::cli::{Cli, Command, HookEvent, NoteKind, RepoCommand};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
@@ -179,6 +179,8 @@ fn main() {
             exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve))
         }
         Command::Hook { event } => hook(event),
+        Command::Repo { command } => exit_on_error("repo", repo(command)),
+        Command::Ui { no_open } => exit_on_error("ui", ui(no_open)),
         Command::Daemon { stop } => exit_on_error("daemon", daemon(stop)),
     }
 }
@@ -254,8 +256,11 @@ fn hook(event: HookEvent) {
 fn daemon(stop: bool) -> anyhow::Result<()> {
     let home = beacon::home::dir()?;
     if !stop {
-        let ops = beacon::ops::Ops::open(&home)?;
-        return beacon::daemon::run(&home, move |method, params| ops.handle(method, params));
+        let ops = std::sync::Arc::new(beacon::ops::Ops::open(&home)?);
+        return beacon::daemon::run(&home, move |method, params| match method {
+            "ui" => beacon::ui::start(&ops).map(|url| json!({ "url": url })),
+            _ => ops.handle(method, params),
+        });
     }
     match beacon::client::Client::connect_existing(&home)? {
         Some(mut c) => {
@@ -263,6 +268,61 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
             println!("stopped the Beacon daemon for {}", home.display());
         }
         None => println!("no Beacon daemon is running for {}", home.display()),
+    }
+    Ok(())
+}
+
+/// Sends one `beacon repo` request to the daemon (starting it if needed) and prints its answer
+/// as text. Works outside a git worktree.
+fn repo(command: RepoCommand) -> anyhow::Result<()> {
+    let (method, mut params) = match command {
+        RepoCommand::List => ("repo.list", json!({})),
+        RepoCommand::Add { path, dry_run } => {
+            ("repo.add", json!({"path": path, "dry_run": dry_run}))
+        }
+        RepoCommand::Remove { repo, profile } => {
+            ("repo.remove", json!({"repo": repo, "profile": profile}))
+        }
+        RepoCommand::Pause { repo } => ("repo.pause", json!({ "repo": repo })),
+        RepoCommand::Resume { repo } => ("repo.resume", json!({ "repo": repo })),
+        RepoCommand::Worktrees { repo } => ("repo.worktrees", json!({ "repo": repo })),
+        RepoCommand::Forget { root } => ("repo.forget", json!({ "root": root })),
+        RepoCommand::Sync { root } => ("repo.sync", json!({ "root": root })),
+        RepoCommand::Exclude {
+            repo,
+            search,
+            never,
+            remove,
+        } => (
+            "repo.exclude",
+            json!({"repo": repo, "search": search, "never": never, "remove": remove}),
+        ),
+        RepoCommand::Folders { repo, path } => {
+            ("repo.folders", json!({"repo": repo, "path": path}))
+        }
+        RepoCommand::Unlisted { policy } => {
+            let policy =
+                policy.and_then(|p| p.to_possible_value().map(|v| v.get_name().to_string()));
+            ("repo.unlisted", json!({ "policy": policy }))
+        }
+    };
+    params["cwd"] = json!(std::env::current_dir()?.to_string_lossy());
+    let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
+    let result = client.call(method, params)?;
+    println!("{}", beacon::repo::render(method, &result));
+    Ok(())
+}
+
+/// Asks the daemon for the page's address, prints it and opens it unless `no_open`.
+fn ui(no_open: bool) -> anyhow::Result<()> {
+    let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
+    let url = client.call("ui", serde_json::Value::Null)?["url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    println!("{url}");
+    if !no_open && let Err(e) = beacon::desktop::open(&url) {
+        eprintln!("beacon ui: could not open the browser ({e:#}); open the address above");
     }
     Ok(())
 }

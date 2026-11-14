@@ -1,0 +1,455 @@
+//! `beacon ui`: the page and `/api/` over raw HTTP/1.1 on a `TcpStream`, the access rules, and
+//! one full flow. Each test uses its own Beacon home and stops its daemon in a guard.
+
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_beacon"))
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+fn folder(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-ui-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("home");
+    (dir, home)
+}
+
+fn repo(dir: &Path, name: &str) -> PathBuf {
+    let repo = dir.join(name);
+    for (path, text) in [
+        (
+            "src/cart.ts",
+            "export function cartTotal() {\n  return 1;\n}\n",
+        ),
+        ("vendor/v.ts", "export const v = 1;\n"),
+    ] {
+        let full = repo.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    repo
+}
+
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
+            return;
+        };
+        let Ok(ping) = c.call("ping", Value::Null) else {
+            return;
+        };
+        let _ = c.call("shutdown", Value::Null);
+        let pid = ping["pid"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!is_alive(pid), "daemon {pid} did not exit");
+    }
+}
+
+/// The page's port and token, from `beacon ui --no-open`.
+struct Page {
+    port: u16,
+    token: String,
+}
+
+fn open(home: &Path) -> Page {
+    let out = Command::new(exe())
+        .args(["ui", "--no-open"])
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let rest = url.strip_prefix("http://127.0.0.1:").expect(&url);
+    let (port, token) = rest.split_once("/?t=").expect(&url);
+    assert_eq!(token.len(), 64, "{url}");
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{url}");
+    Page {
+        port: port.parse().unwrap(),
+        token: token.to_string(),
+    }
+}
+
+/// A response: status, headers (names lower case) and body.
+struct Resp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Resp {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("{}", self.body))
+    }
+}
+
+/// Sends one HTTP/1.1 request, with `headers` as given (Host included), and reads the reply.
+fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = raw.split_once("\r\n\r\n").expect(&raw);
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+        .collect();
+    Resp {
+        status,
+        headers,
+        body: body.to_string(),
+    }
+}
+
+impl Page {
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn get(&self, path: &str) -> Resp {
+        send(self.port, "GET", path, &[("Host", &self.host())], b"")
+    }
+
+    /// An API call with the right headers.
+    fn api(&self, method: &str, params: Value) -> Value {
+        let r = send(
+            self.port,
+            "POST",
+            &format!("/api/{method}"),
+            &[
+                ("Host", &self.host()),
+                ("Content-Type", "application/json"),
+                ("X-Beacon-Token", &self.token),
+                ("Origin", &format!("http://{}", self.host())),
+            ],
+            params.to_string().as_bytes(),
+        );
+        assert_eq!(r.status, 200, "{}", r.body);
+        let v = r.json();
+        assert_eq!(v["ok"], json!(true), "{method}: {v}");
+        v["result"].clone()
+    }
+}
+
+#[test]
+fn ui_no_open_prints_an_address_that_serves_the_page() {
+    let (_dir, home) = folder("page");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    let r = page.get(&format!("/?t={}", page.token));
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("<main id=\"app\""), "{}", r.body);
+    assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+    for (name, value) in [
+        (
+            "content-security-policy",
+            "default-src 'self'; frame-ancestors 'none'",
+        ),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("cache-control", "no-store"),
+    ] {
+        assert_eq!(r.header(name), Some(value), "{name}");
+    }
+    assert!(r.header("access-control-allow-origin").is_none());
+
+    // Without the token, or with a wrong one: the short page that says to run `beacon ui`.
+    for path in ["/", "/?t=0123", &format!("/?t={}x", page.token)] {
+        let r = page.get(path);
+        assert_eq!(r.status, 403, "{path}");
+        assert!(r.body.contains("beacon ui"), "{}", r.body);
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+    }
+    assert_eq!(page.get("/app.js").status, 200);
+    assert_eq!(
+        page.get("/app.css").header("content-type"),
+        Some("text/css; charset=utf-8")
+    );
+    let r = page.get("/nothing");
+    assert_eq!(r.status, 404);
+    assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(page.get("/api/nothing").status, 404);
+
+    // The listener stays: a second `beacon ui` prints the same address.
+    let again = open(&home);
+    assert_eq!((again.port, again.token), (page.port, page.token));
+}
+
+/// Owned request headers.
+type Headers<'a> = Vec<(&'a str, String)>;
+
+fn refs<'a>(h: &'a [(&'a str, String)]) -> Vec<(&'a str, &'a str)> {
+    h.iter().map(|(k, v)| (*k, v.as_str())).collect()
+}
+
+#[test]
+fn api_calls_need_post_json_the_token_the_host_and_the_origin() {
+    let (_dir, home) = folder("access");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    let host = page.host();
+    let origin = format!("http://{host}");
+    let call = |method: &str, headers: &[(&str, &str)], body: &[u8]| {
+        send(page.port, method, "/api/repo.list", headers, body)
+    };
+    let good = [
+        ("Host", host.as_str()),
+        ("Content-Type", "application/json"),
+        ("X-Beacon-Token", page.token.as_str()),
+    ];
+    let r = call("POST", &good, b"{}");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["ok"], json!(true));
+    assert_eq!(
+        r.header("content-security-policy"),
+        Some("default-src 'self'; frame-ancestors 'none'")
+    );
+
+    let with = |replace: (&'static str, &str)| -> Vec<(&str, String)> {
+        good.iter()
+            .filter(|(k, _)| *k != replace.0)
+            .map(|(k, v)| (*k, v.to_string()))
+            .chain(std::iter::once((replace.0, replace.1.to_string())))
+            .collect()
+    };
+    let wrong_token = "0".repeat(64);
+    let cases: Vec<(&str, Headers, u16)> = vec![
+        ("wrong token", with(("X-Beacon-Token", &wrong_token)), 403),
+        ("short token", with(("X-Beacon-Token", "abc")), 403),
+        ("wrong host", with(("Host", "evil.example:80")), 403),
+        (
+            "rebound host",
+            with(("Host", &format!("attacker.test:{}", page.port))),
+            403,
+        ),
+        (
+            "foreign origin",
+            {
+                let mut h = with(("Host", &host));
+                h.push(("Origin", "http://evil.example".to_string()));
+                h
+            },
+            403,
+        ),
+        (
+            "null origin",
+            {
+                let mut h = with(("Host", &host));
+                h.push(("Origin", "null".to_string()));
+                h
+            },
+            403,
+        ),
+        ("not json", with(("Content-Type", "text/plain")), 415),
+    ];
+    for (what, headers, status) in &cases {
+        let r = call("POST", &refs(headers), b"{}");
+        assert_eq!(r.status, *status, "{what}: {}", r.body);
+        assert_eq!(r.json()["ok"], json!(false), "{what}");
+        assert_eq!(r.header("cache-control"), Some("no-store"), "{what}");
+    }
+    let no_token: Vec<(&str, &str)> = good
+        .iter()
+        .copied()
+        .filter(|(k, _)| *k != "X-Beacon-Token")
+        .collect();
+    assert_eq!(call("POST", &no_token, b"{}").status, 403);
+    assert_eq!(call("GET", &good, b"").status, 405);
+    // The page's own origin, and `localhost`, are accepted.
+    let mut own: Vec<(&str, &str)> = good.to_vec();
+    own.push(("Origin", &origin));
+    assert_eq!(call("POST", &own, b"{}").status, 200);
+    let local = format!("localhost:{}", page.port);
+    let local_headers = with(("Host", &local));
+    assert_eq!(call("POST", &refs(&local_headers), b"{}").status, 200);
+
+    // A body over 64 KB is refused, one at the limit is read.
+    let big = vec![b' '; beacon::ui::BODY_LIMIT + 1];
+    let r = call("POST", &good, &big);
+    assert_eq!(r.status, 413, "{}", r.body);
+    let mut at_limit = b"{}".to_vec();
+    at_limit.resize(beacon::ui::BODY_LIMIT, b' ');
+    assert_eq!(call("POST", &good, &at_limit).status, 200);
+    // A body that is not a JSON object is an API error, not a crash.
+    let r = call("POST", &good, b"[1]");
+    assert_eq!(r.json()["ok"], json!(false));
+}
+
+#[test]
+fn a_full_flow_through_the_api_and_folder_names_only_from_fs_list() {
+    let (dir, home) = folder("flow");
+    let _guard = Guard(home.clone());
+    let shop = repo(&dir, "shop");
+    std::fs::write(dir.join("notes.txt"), "a file, not a folder").unwrap();
+    let page = open(&home);
+
+    let d = page.api("daemon", json!({}));
+    assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
+    assert!(d["pid"].as_u64().is_some());
+
+    let fs = page.api("fs.list", json!({"path": dir.to_string_lossy()}));
+    let names: Vec<&str> = fs["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["home", "shop"], "{fs}");
+    assert_eq!(fs["folders"][1]["git"], json!(true));
+    assert_eq!(fs["folders"][0]["git"], json!(false));
+    assert!(!fs.to_string().contains("notes.txt"));
+    let fs = page.api("fs.list", json!({"path": shop.to_string_lossy()}));
+    let names: Vec<&str> = fs["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["src", "vendor"], "{fs}");
+    assert_eq!(fs["git"], json!(true));
+    let roots = page.api("fs.list", json!({}));
+    assert!(!roots["folders"].as_array().unwrap().is_empty());
+
+    let dry = page.api(
+        "repo.add",
+        json!({"path": shop.to_string_lossy(), "dry_run": true}),
+    );
+    assert_eq!(dry["profile"]["exists"], json!(false));
+    assert!(
+        dry["profile"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[exclude]")
+    );
+    assert!(!home.join("profiles").exists());
+    let added = page.api("repo.add", json!({"path": shop.to_string_lossy()}));
+    let common = added["repo"].as_str().unwrap().to_string();
+    assert!(
+        added["index"].as_str().unwrap().contains("indexed 2 blobs"),
+        "{added}"
+    );
+
+    let list = page.api("repo.list", json!({}));
+    let r = &list["repos"][0];
+    assert_eq!(r["name"], "shop");
+    assert_eq!(r["state"], "active");
+    assert_eq!(r["files"], json!(2));
+
+    let paused = page.api("repo.pause", json!({"repo": common}));
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(
+        page.api("repo.list", json!({}))["repos"][0]["state"],
+        "paused"
+    );
+    page.api("repo.resume", json!({"repo": common}));
+
+    let ex = page.api(
+        "repo.exclude",
+        json!({"repo": common, "search": ["vendor/**"]}),
+    );
+    assert!(
+        ex["search"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("vendor/**")),
+        "{ex}"
+    );
+    assert!(ex["text"].as_str().unwrap().contains("vendor/**"));
+    let folders = page.api("repo.folders", json!({"repo": common}));
+    assert_eq!(
+        folders["folders"][1]["state"], "search-excluded",
+        "{folders}"
+    );
+    let wt = page.api("repo.worktrees", json!({"repo": common}));
+    assert_eq!(wt["worktrees"].as_array().unwrap().len(), 1);
+    page.api("repo.sync", json!({"root": shop.to_string_lossy()}));
+
+    // An API error comes back as `ok: false` with the message.
+    let r = send(
+        page.port,
+        "POST",
+        "/api/repo.exclude",
+        &[
+            ("Host", &page.host()),
+            ("Content-Type", "application/json"),
+            ("X-Beacon-Token", &page.token),
+        ],
+        json!({"repo": common, "remove": ["nothing/**"]})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(r.status, 200);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("neither exclude list")
+    );
+
+    let removed = page.api("repo.remove", json!({"repo": common, "profile": true}));
+    assert_eq!(removed["profile"]["deleted"], json!(true));
+    assert!(
+        page.api("repo.list", json!({}))["repos"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        page.api("repo.unlisted", json!({"policy": "ignore"}))["policy"],
+        "ignore"
+    );
+}

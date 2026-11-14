@@ -27,10 +27,17 @@ pub fn run(opts: &Options) -> Result<()> {
     }
     let cwd = std::env::current_dir()?;
     let checkout = git::discover(&cwd)?;
-    println!("{}", profile_step(&home, &checkout, &today())?);
+    // `beacon repo add`: the profile step, the list entry and the index.
     let mut client = crate::client::Client::connect(&home)?;
-    let text = client.call("index", serde_json::json!({"cwd": checkout.root.as_str()}))?;
-    println!("{}", text.as_str().unwrap_or_default());
+    let added = client.call(
+        "repo.add",
+        serde_json::json!({"path": checkout.root.as_str()}),
+    )?;
+    println!(
+        "{}",
+        added["profile"]["message"].as_str().unwrap_or_default()
+    );
+    println!("{}", added["index"].as_str().unwrap_or_default());
     if opts.no_install {
         println!("skipped installing the MCP server and hooks (--no-install)");
     } else {
@@ -41,7 +48,7 @@ pub fn run(opts: &Options) -> Result<()> {
 }
 
 /// Today's date, `YYYY-MM-DD` in UTC.
-fn today() -> String {
+pub(crate) fn today() -> String {
     let d = time::OffsetDateTime::now_utc().date();
     format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
 }
@@ -57,20 +64,27 @@ pub fn profile_step(home: &Path, checkout: &Checkout, date: &str) -> Result<Stri
     }
     let name = profile::repo_name(&checkout.common_dir);
     let text = propose(checkout, &name, date)?;
-    let dir = home.join("profiles");
-    std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-    let mut file = dir.join(format!("{name}.toml"));
-    let mut n = 2;
-    while file.exists() {
-        file = dir.join(format!("{name}-{n}.toml"));
-        n += 1;
-    }
+    let file = proposed_file(home, &name);
+    std::fs::create_dir_all(home.join("profiles"))
+        .with_context(|| home.join("profiles").display().to_string())?;
     std::fs::write(&file, &text).with_context(|| file.display().to_string())?;
     Ok(format!(
         "profile: proposed and wrote {}; review it\n{}",
         file.display(),
         text.trim_end()
     ))
+}
+
+/// `<home>/profiles/<name>.toml`, or `<name>-2.toml`, `-3`, ... when that file exists.
+pub fn proposed_file(home: &Path, name: &str) -> PathBuf {
+    let dir = home.join("profiles");
+    let mut file = dir.join(format!("{name}.toml"));
+    let mut n = 2;
+    while file.exists() {
+        file = dir.join(format!("{name}-{n}.toml"));
+        n += 1;
+    }
+    file
 }
 
 /// The tracked files of the worktree and the folders that hold them.
