@@ -232,3 +232,22 @@ fn bad_arguments_fail_before_any_run() {
     assert!(!dir.join("results").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_process_the_agent_leaves_running_does_not_lose_its_result() {
+    let dir = suite("linger", "Please make the fix.", "");
+    let toml = std::fs::read_to_string(dir.join("bench.toml"))
+        .unwrap()
+        .replace(
+            "args = [\"--projects\"",
+            "args = [\"--linger\", \"--projects\"",
+        );
+    std::fs::write(dir.join("bench.toml"), toml).unwrap();
+    let out = bench(&dir, &[]);
+    assert_ok(&out);
+    let runs = runs(&results(&dir));
+    assert_eq!(runs[0]["status"], "ok", "{}", runs[0]);
+    assert_eq!(runs[0]["session_id"], "sess-t1-off-1");
+    assert_eq!(runs[0]["passed"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}

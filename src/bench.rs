@@ -1,5 +1,5 @@
 use crate::cli::Arm;
-use crate::report::{n, pct, percentile, table};
+use crate::report::{n, pct, percentile, stamp, table};
 use crate::transcript::{Filter, Tokens, summarize};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -8,7 +8,8 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -231,19 +232,6 @@ fn task_ids(dir: &Path) -> anyhow::Result<Vec<String>> {
     Ok(ids)
 }
 
-fn stamp() -> String {
-    let t = time::OffsetDateTime::now_utc();
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
-}
-
 fn run_one(s: &Suite, id: &str, task: &Task, arm: &'static str, n: u32, keep: bool) -> Outcome {
     let mut o = Outcome {
         task: id.into(),
@@ -309,13 +297,13 @@ fn remove_worktree(repo: &Path, work: &Path) -> anyhow::Result<()> {
 /// Steps 2 to 7: setup, agent, figures, patch, check.
 fn in_worktree(s: &Suite, task: &Task, work: &Path, o: &mut Outcome) {
     for line in &s.cfg.setup {
-        match s.output(shell(line), work) {
-            Ok(out) if out.status.success() => {}
+        match s.limited(shell(line), work, None) {
+            Ok(out) if out.code == Some(0) => {}
             Ok(out) => {
                 o.status = "setup_failed";
                 o.errors.push(format!(
-                    "setup {line:?} exited with {}:\n{}",
-                    out.status,
+                    "setup {line:?} {}:\n{}",
+                    ended(&out, s.cfg.timeout_minutes),
                     tail(&combined(&out), 60)
                 ));
                 return;
@@ -386,10 +374,14 @@ fn in_worktree(s: &Suite, task: &Task, work: &Path, o: &mut Outcome) {
         return;
     }
     let line = substitute(&s.cfg.check, &s.cfg.check_dir, &task.test_files);
-    match s.output(shell(&line), &work.join(&s.cfg.check_dir)) {
+    match s.limited(shell(&line), &work.join(&s.cfg.check_dir), None) {
         Ok(out) => {
-            o.passed = out.status.success();
+            o.passed = out.code == Some(0) && !out.timed_out;
             o.check_output = tail(&combined(&out), 60);
+            if out.timed_out {
+                o.check_output
+                    .push_str(&format!("check {}\n", ended(&out, s.cfg.timeout_minutes)));
+            }
         }
         Err(e) => o.check_output = format!("cannot run check {line:?}: {e}"),
     }
@@ -404,8 +396,19 @@ impl Suite {
         c
     }
 
-    fn output(&self, c: Command, cwd: &Path) -> std::io::Result<std::process::Output> {
-        self.prepare(c, cwd).stdin(Stdio::null()).output()
+    /// Runs `c` in `cwd` under the suite's time limit.
+    fn limited(&self, c: Command, cwd: &Path, input: Option<String>) -> std::io::Result<Finished> {
+        let limit = Duration::from_secs(self.cfg.timeout_minutes * 60);
+        run_limited(self.prepare(c, cwd), input, limit)
+    }
+}
+
+/// How a command that did not succeed ended, for a message.
+fn ended(out: &Finished, minutes: u64) -> String {
+    match out.code {
+        _ if out.timed_out => format!("timed out after {minutes} minutes"),
+        Some(code) => format!("exited with status {code}"),
+        None => "was ended by a signal".into(),
     }
 }
 
@@ -413,9 +416,11 @@ impl Suite {
 pub fn shell(line: &str) -> Command {
     #[cfg(windows)]
     {
+        // `/S` with the line in quotes: cmd strips exactly those quotes, so a
+        // line may start and end with its own.
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.arg("/C").raw_arg(line);
+        c.args(["/S", "/C"]).raw_arg(format!("\"{line}\""));
         c
     }
     #[cfg(not(windows))]
@@ -443,7 +448,8 @@ fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-struct AgentRun {
+/// What a command run under a time limit printed and how it ended.
+struct Finished {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     code: Option<i32>,
@@ -451,26 +457,42 @@ struct AgentRun {
     seconds: f64,
 }
 
-fn run_agent(s: &Suite, args: &[String], request: &str, cwd: &Path) -> anyhow::Result<AgentRun> {
+fn run_agent(s: &Suite, args: &[String], request: &str, cwd: &Path) -> anyhow::Result<Finished> {
     let mut c = Command::new(&s.cfg.agent);
     c.args(["-p", "--output-format", "json"]).args(args);
+    s.limited(c, cwd, Some(request.to_string()))
+        .map_err(|e| anyhow::anyhow!("cannot start {:?}: {e}", s.cfg.agent))
+}
+
+/// Runs `c` with `input` on its stdin (closed when `None`) and kills it and
+/// every process it started once it has run for `limit`.
+fn run_limited(
+    mut c: Command,
+    input: Option<String>,
+    limit: Duration,
+) -> std::io::Result<Finished> {
+    // Its own process group, so the whole tree can be signalled at the limit.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let start = Instant::now();
-    let mut child = s
-        .prepare(c, cwd)
-        .stdin(Stdio::piped())
+    let mut child = c
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("cannot start {:?}: {e}", s.cfg.agent))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let request = request.to_string();
-    // A thread, so a large request cannot block us while the agent is busy.
-    thread::spawn(move || {
-        let _ = stdin.write_all(request.as_bytes());
-    });
+        .spawn()?;
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().unwrap();
+        // A thread, so a large request cannot block us while the agent is busy.
+        thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
-    let limit = Duration::from_secs(s.cfg.timeout_minutes * 60);
     let mut timed_out = false;
     let status = loop {
         if let Some(st) = child.try_wait()? {
@@ -478,14 +500,13 @@ fn run_agent(s: &Suite, args: &[String], request: &str, cwd: &Path) -> anyhow::R
         }
         if start.elapsed() >= limit {
             timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             break None;
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(100));
     };
     let seconds = start.elapsed().as_secs_f64();
-    Ok(AgentRun {
+    Ok(Finished {
         stdout: collect(stdout),
         stderr: collect(stderr),
         code: status.and_then(|s| s.code()),
@@ -494,26 +515,53 @@ fn run_agent(s: &Suite, args: &[String], request: &str, cwd: &Path) -> anyhow::R
     })
 }
 
-fn drain(mut r: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = r.read_to_end(&mut b);
-        b
-    })
+/// Kills `child` and the processes it started: on Unix its process group, on
+/// Windows its process tree.
+fn kill_tree(child: &mut Child) {
+    let pid = child.id().to_string();
+    #[cfg(unix)]
+    let mut kill = {
+        let mut c = Command::new("kill");
+        c.args(["-KILL", "--", &format!("-{pid}")]);
+        c
+    };
+    #[cfg(windows)]
+    let mut kill = {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid]);
+        c
+    };
+    let _ = kill.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
-/// Joins a reader, giving up after a few seconds: a process the agent left
-/// running can hold the pipe open after the agent itself has exited.
-fn collect(h: JoinHandle<Vec<u8>>) -> Vec<u8> {
+/// A reader thread and the bytes it has read so far.
+type Drain = (Arc<Mutex<Vec<u8>>>, JoinHandle<()>);
+
+fn drain(mut r: impl Read + Send + 'static) -> Drain {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let out = buf.clone();
+    let h = thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = r.read(&mut chunk)
+            && n > 0
+        {
+            out.lock().unwrap().extend_from_slice(&chunk[..n]);
+        }
+    });
+    (buf, h)
+}
+
+/// What a reader has read once its pipe closes, or after a few seconds: a
+/// process the command left running can hold the pipe open after the command
+/// itself has exited.
+fn collect((buf, h): Drain) -> Vec<u8> {
     let start = Instant::now();
     while !h.is_finished() && start.elapsed() < Duration::from_secs(5) {
         thread::sleep(Duration::from_millis(20));
     }
-    if h.is_finished() {
-        h.join().unwrap_or_default()
-    } else {
-        Vec::new()
-    }
+    std::mem::take(&mut *buf.lock().unwrap())
 }
 
 /// Sums `<projects>/*/<sid>.jsonl` and its subagent transcripts; None when there is none.
@@ -561,7 +609,9 @@ fn figures(projects: &Path, sid: &str) -> anyhow::Result<Option<Figures>> {
     Ok(Some(f))
 }
 
-/// Replaces `{files}` with the test files relative to `check_dir`, `/`-separated.
+/// Replaces `{files}` with the test files relative to `check_dir`, `/`-separated,
+/// each in double quotes (which `sh` and `cmd` both read) so spaces and
+/// parentheses survive the shell.
 pub fn substitute(check: &str, check_dir: &str, files: &[String]) -> String {
     let parts = |p: &str| -> Vec<String> {
         p.replace('\\', "/")
@@ -578,13 +628,13 @@ pub fn substitute(check: &str, check_dir: &str, files: &[String]) -> String {
             let common = base.iter().zip(&f).take_while(|(a, b)| a == b).count();
             let mut out = vec![".."; base.len() - common];
             out.extend(f[common..].iter().map(String::as_str));
-            out.join("/")
+            format!("\"{}\"", out.join("/"))
         })
         .collect();
     check.replace("{files}", &rel.join(" "))
 }
 
-fn combined(out: &std::process::Output) -> String {
+fn combined(out: &Finished) -> String {
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -811,15 +861,15 @@ mod tests {
         ];
         assert_eq!(
             substitute("vitest run {files}", "apps/web", &files),
-            "vitest run src/a.test.tsx ../api/b.test.ts"
+            "vitest run \"src/a.test.tsx\" \"../api/b.test.ts\""
         );
         assert_eq!(
             substitute("t {files}", ".", &files[..1]),
-            "t apps/web/src/a.test.tsx"
+            "t \"apps/web/src/a.test.tsx\""
         );
         assert_eq!(
             substitute("t {files}", "./apps/web/", &files[..1]),
-            "t src/a.test.tsx"
+            "t \"src/a.test.tsx\""
         );
         assert_eq!(substitute("no files", "apps", &files), "no files");
     }
@@ -840,5 +890,49 @@ mod tests {
             toml::from_str("commit = \"abc\"\nrequest = \"do it\"\ntest_files = [\"a.rs\"]\n")
                 .unwrap();
         assert_eq!((t.commit.as_str(), t.test_files.len()), ("abc", 1));
+    }
+
+    #[test]
+    fn the_time_limit_ends_the_processes_the_command_started() {
+        // The shell starts a 30-second grandchild that holds the output pipes.
+        #[cfg(windows)]
+        let line = "ping -n 30 127.0.0.1 & echo done";
+        #[cfg(not(windows))]
+        let line = "sleep 30; echo done";
+        let start = Instant::now();
+        let out = run_limited(shell(line), None, Duration::from_secs(1)).unwrap();
+        assert!(out.timed_out);
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("done"));
+    }
+
+    #[test]
+    fn a_line_that_starts_and_ends_with_quotes_runs() {
+        let out = run_limited(
+            shell("\"git\" \"--version\""),
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(out.code, Some(0), "{}", combined(&out));
+    }
+
+    #[test]
+    fn file_paths_with_spaces_and_parentheses_reach_the_check() {
+        let dir = std::env::temp_dir().join(format!("beacon-bench-quote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a b")).unwrap();
+        std::fs::write(dir.join("a b/c (1).txt"), "x\n").unwrap();
+        let files = vec!["a b/c (1).txt".to_string()];
+        let line = substitute("git diff --no-index --quiet {files} {files}", ".", &files);
+        let mut c = shell(&line);
+        c.current_dir(&dir);
+        let out = run_limited(c, None, Duration::from_secs(60)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.code, Some(0), "{line}: {}", combined(&out));
     }
 }

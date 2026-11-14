@@ -245,3 +245,75 @@ fn a_cmd_file_on_path_is_found_by_its_bare_name() {
     assert_eq!(out.status.code(), Some(4), "{stdout}");
     assert!(stdout.contains("hello from cmd there"), "{stdout}");
 }
+
+/// The run-*.log files in `<home>/logs`.
+fn run_logs(home: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(home.join("logs"))
+        .map(|d| d.map(|e| e.unwrap().path()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_killed_run_leaves_the_output_so_far_in_its_log() {
+    let home = home("killed");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["run", "--", fixture(), "--out", "3", "--sleep-ms", "20000"])
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let has_output = || {
+        run_logs(&home)
+            .iter()
+            .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("out 00003\n")))
+    };
+    while !has_output() && start.elapsed() < std::time::Duration::from_secs(15) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let logs = run_logs(&home);
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert_eq!(std::fs::read_to_string(&logs[0]).unwrap(), out_lines(1..=3));
+}
+
+#[test]
+fn a_background_process_left_holding_the_pipes_does_not_hang_the_run() {
+    let home = home("sleeper");
+    // Into a file, not a pipe: on Windows the sleeper inherits every inheritable
+    // handle, so a pipe of ours would stay open for its 20 s whatever `run` does.
+    let answer = home.join("answer.txt");
+    let start = std::time::Instant::now();
+    let status = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["run", "--", fixture(), "--out", "2", "--spawn-sleeper"])
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .stdout(std::fs::File::create(&answer).unwrap())
+        .status()
+        .unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(12));
+    assert_eq!(status.code(), Some(0));
+    let stdout = std::fs::read_to_string(&answer).unwrap();
+    assert!(stdout.ends_with(&out_lines(1..=2)), "{stdout}");
+}
+
+#[test]
+fn an_old_log_that_cannot_be_deleted_does_not_fail_the_run() {
+    let home = home("undeletable");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    // A folder with a log's name: removing it as a file fails on every system.
+    std::fs::create_dir(logs.join("run-20200101T000000Z-1.log")).unwrap();
+    for i in 1..55 {
+        std::fs::write(
+            logs.join(format!("run-20200101T0000{i:02}Z-1.log")),
+            "old\n",
+        )
+        .unwrap();
+    }
+    let (out, stdout) = run_fixture(&home, &[], &["--out", "1"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(stdout.ends_with(&out_lines(1..=1)), "{stdout}");
+}

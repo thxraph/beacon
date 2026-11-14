@@ -1,6 +1,6 @@
 use crate::filekind::FileKind;
 use crate::report::{n, pct, percentile, table};
-use crate::transcript::{Filter, RunStats, Tokens, summarize};
+use crate::transcript::{Filter, RunStats, summarize};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -25,7 +25,8 @@ struct Run {
 }
 
 /// Writes the report, and the same figures as JSON beside it (`<out>` with the extension
-/// `json`), and returns the report's path and a one-line summary.
+/// `json`, or `data.json` when `<out>` ends in `.json`), and returns the report's path and a
+/// one-line summary.
 pub fn run(opts: &Options) -> anyhow::Result<(PathBuf, String)> {
     let mut files = Vec::new();
     for dir in &opts.logs {
@@ -55,23 +56,25 @@ pub fn run(opts: &Options) -> anyhow::Result<(PathBuf, String)> {
     let skipped: u64 = parsed.iter().map(|r| r.stats.skipped).sum();
     let runs: Vec<Run> = parsed.into_iter().filter(|r| r.stats.turns > 0).collect();
 
-    let report = render(opts, files.len(), skipped, &runs);
+    let figures = data(opts, files.len(), skipped, &runs);
     if let Some(dir) = opts.out.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&opts.out, report)?;
-    let figures = data(opts, files.len(), skipped, &runs);
-    std::fs::write(
-        opts.out.with_extension("json"),
-        serde_json::to_string_pretty(&figures)?,
-    )?;
-    let total = merge(&runs);
+    std::fs::write(&opts.out, render(&figures))?;
+    // Beside the report, never over it.
+    let json = if opts.out.extension().is_some_and(|e| e == "json") {
+        opts.out.with_extension("data.json")
+    } else {
+        opts.out.with_extension("json")
+    };
+    std::fs::write(json, serde_json::to_string_pretty(&figures)?)?;
+    let (t, runs) = (&figures["totals"], &figures["runs"]);
     let summary = format!(
         "{} runs, {} turns, {} input tokens, {} tool output bytes",
-        n(runs.len() as u64),
-        n(total.turns),
-        n(total.tokens.total_input()),
-        n(tool_bytes(&total))
+        n(u(&runs["main"]) + u(&runs["subagent"])),
+        n(u(&t["turns"])),
+        n(u(&t["input_total"])),
+        n(u(&t["tool_output_bytes"]))
     );
     Ok((opts.out.clone(), summary))
 }
@@ -166,54 +169,72 @@ fn tool_bytes(s: &RunStats) -> u64 {
     s.categories.values().map(|c| c.bytes).sum()
 }
 
-fn render(opts: &Options, files: usize, skipped: u64, runs: &[Run]) -> String {
-    let t = merge(runs);
-    let tok: &Tokens = &t.tokens;
-    let all_bytes = tool_bytes(&t);
-    let subs = runs.iter().filter(|r| r.subagent).count() as u64;
-    let list = |v: &[String]| {
-        if v.is_empty() {
+/// A JSON number as `u64`; 0 when it is not one.
+fn u(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+/// A JSON string; "" when it is not one.
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+/// The elements of a JSON array; none when it is not one.
+fn rows(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// The Markdown report, rendered from the figures `data` worked out.
+fn render(d: &Value) -> String {
+    let t = &d["totals"];
+    let all_bytes = u(&t["tool_output_bytes"]);
+    let (main, subs) = (u(&d["runs"]["main"]), u(&d["runs"]["subagent"]));
+    let list = |v: &Value| {
+        if rows(v).is_empty() {
             "(all)".to_string()
         } else {
-            v.iter()
-                .map(|s| format!("`{s}`"))
+            rows(v)
+                .iter()
+                .map(|x| format!("`{}`", s(x)))
                 .collect::<Vec<_>>()
                 .join(", ")
         }
     };
-    let logs: Vec<String> = opts.logs.iter().map(|p| p.display().to_string()).collect();
     let mut o = String::new();
 
     let _ = writeln!(o, "# Beacon baseline\n");
-    let _ = writeln!(o, "- Window: {} → {}", opts.since, opts.now);
-    let _ = writeln!(o, "- Logs folders: {}", list(&logs));
-    let _ = writeln!(o, "- Repo filters: {}", list(&opts.repos));
-    let _ = writeln!(o, "- Files parsed: {}", n(files as u64));
+    let _ = writeln!(o, "- Window: {} → {}", s(&d["since"]), s(&d["now"]));
+    let _ = writeln!(o, "- Logs folders: {}", list(&d["logs"]));
+    let _ = writeln!(o, "- Repo filters: {}", list(&d["repos"]));
+    let _ = writeln!(o, "- Files parsed: {}", n(u(&d["files_parsed"])));
     let _ = writeln!(
         o,
         "- Runs counted: {} (main {}, subagent {})",
-        n(runs.len() as u64),
-        n(runs.len() as u64 - subs),
+        n(main + subs),
+        n(main),
         n(subs)
     );
-    let _ = writeln!(o, "- Lines skipped: {}\n", n(skipped));
+    let _ = writeln!(o, "- Lines skipped: {}\n", n(u(&d["lines_skipped"])));
 
-    let new_context = tok.input + tok.cache_write;
+    let new_context = u(&t["input_uncached"]) + u(&t["input_cache_write"]);
     let _ = writeln!(o, "## Totals\n");
     table(
         &mut o,
         &["Figure", "Value"],
-        vec![
-            vec!["Turns".into(), n(t.turns)],
-            vec!["Input tokens, uncached".into(), n(tok.input)],
-            vec!["Input tokens, cache write".into(), n(tok.cache_write)],
-            vec!["Input tokens, cache read".into(), n(tok.cache_read)],
-            vec!["Input tokens, total".into(), n(tok.total_input())],
-            vec!["Output tokens".into(), n(tok.output)],
-            vec!["Typed prompts".into(), n(t.prompts)],
-            vec!["Compactions".into(), n(t.compactions)],
-            vec!["Image results (not in byte counts)".into(), n(t.images)],
-        ],
+        [
+            ("Turns", "turns"),
+            ("Input tokens, uncached", "input_uncached"),
+            ("Input tokens, cache write", "input_cache_write"),
+            ("Input tokens, cache read", "input_cache_read"),
+            ("Input tokens, total", "input_total"),
+            ("Output tokens", "output"),
+            ("Typed prompts", "prompts"),
+            ("Compactions", "compactions"),
+            ("Image results (not in byte counts)", "images"),
+        ]
+        .iter()
+        .map(|(label, key)| vec![label.to_string(), n(u(&t[*key]))])
+        .collect(),
     );
     let _ = writeln!(
         o,
@@ -234,82 +255,80 @@ fn render(opts: &Options, files: usize, skipped: u64, runs: &[Run]) -> String {
             "Share",
             "Persisted bytes",
         ],
-        t.categories
+        rows(&d["categories"])
             .iter()
-            .map(|(k, c)| {
+            .map(|c| {
                 vec![
-                    format!("{k:?}"),
-                    n(c.calls),
-                    n(c.bytes),
-                    n(c.bytes / 4),
-                    pct(c.bytes, all_bytes),
-                    n(c.persisted),
+                    s(&c["name"]).to_string(),
+                    n(u(&c["calls"])),
+                    n(u(&c["bytes"])),
+                    n(u(&c["tokens"])),
+                    pct(u(&c["bytes"]), all_bytes),
+                    n(u(&c["persisted_bytes"])),
                 ]
             })
             .collect(),
     );
 
+    // Name, calls and bytes; the name in backticks when `quote`.
+    let calls = |v: &Value, quote: bool| -> Vec<Vec<String>> {
+        rows(v)
+            .iter()
+            .map(|c| {
+                let name = if quote {
+                    format!("`{}`", s(&c["name"]))
+                } else {
+                    s(&c["name"]).to_string()
+                };
+                vec![name, n(u(&c["calls"])), n(u(&c["bytes"]))]
+            })
+            .collect()
+    };
     let _ = writeln!(o, "## By tool name (top 20 by bytes)\n");
-    let mut tools: Vec<_> = t.tools.iter().collect();
-    tools.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then(a.0.cmp(b.0)));
     table(
         &mut o,
         &["Tool", "Calls", "Bytes"],
-        tools
-            .iter()
-            .take(20)
-            .map(|(k, c)| vec![k.to_string(), n(c.calls), n(c.bytes)])
-            .collect(),
+        calls(&d["tools"], false),
     );
 
     let _ = writeln!(o, "## Bash by leading command (top 25 by bytes)\n");
-    let mut commands: Vec<_> = t.commands.iter().collect();
-    commands.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then(a.0.cmp(b.0)));
     table(
         &mut o,
         &["Command", "Calls", "Bytes"],
-        commands
-            .iter()
-            .take(25)
-            .map(|(k, c)| vec![format!("`{k}`"), n(c.calls), n(c.bytes)])
-            .collect(),
+        calls(&d["commands"], true),
     );
 
-    let read_bytes: u64 = t.reads.bytes_by_kind.values().sum();
+    let reads = &d["reads"];
+    let read_bytes: u64 = rows(&reads["bytes_by_kind"])
+        .iter()
+        .map(|k| u(&k["value"]))
+        .sum();
     let _ = writeln!(o, "## Reads\n");
-    kind_table(&mut o, "Bytes", &t.reads.bytes_by_kind);
+    kind_table(&mut o, "Bytes", &reads["bytes_by_kind"]);
     table(
         &mut o,
         &["Repeat", "Count", "Bytes", "Share of Read bytes"],
-        [
-            ("Same file", t.reads.same_file),
-            ("Same range", t.reads.same_range),
-        ]
-        .iter()
-        .map(|(k, c)| {
-            vec![
-                k.to_string(),
-                n(c.calls),
-                n(c.bytes),
-                pct(c.bytes, read_bytes),
-            ]
-        })
-        .collect(),
+        [("Same file", "same_file"), ("Same range", "same_range")]
+            .iter()
+            .map(|(label, key)| {
+                let c = &reads[*key];
+                vec![
+                    label.to_string(),
+                    n(u(&c["calls"])),
+                    n(u(&c["bytes"])),
+                    pct(u(&c["bytes"]), read_bytes),
+                ]
+            })
+            .collect(),
     );
-    let mut files_by_bytes: Vec<_> = t.reads.files.iter().collect();
-    files_by_bytes.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then(a.0.cmp(b.0)));
     table(
         &mut o,
         &["File", "Reads", "Bytes"],
-        files_by_bytes
-            .iter()
-            .take(20)
-            .map(|(k, c)| vec![format!("`{k}`"), n(c.calls), n(c.bytes)])
-            .collect(),
+        calls(&reads["files"], true),
     );
 
     let _ = writeln!(o, "## Search results\n");
-    kind_table(&mut o, "File names", &t.search_files);
+    kind_table(&mut o, "File names", &d["search_file_names_by_kind"]);
 
     let _ = writeln!(o, "## Per day\n");
     table(
@@ -321,23 +340,21 @@ fn render(opts: &Options, files: usize, skipped: u64, runs: &[Run]) -> String {
             "Input tokens",
             "Tool output bytes",
         ],
-        t.days
+        rows(&d["days"])
             .iter()
-            .map(|(day, d)| {
-                let active = runs.iter().filter(|r| r.stats.days.contains_key(day));
+            .map(|day| {
                 vec![
-                    day.clone(),
-                    n(active.count() as u64),
-                    n(d.turns),
-                    n(d.tokens.total_input()),
-                    n(d.tool_bytes),
+                    s(&day["date"]).to_string(),
+                    n(u(&day["runs_active"])),
+                    n(u(&day["turns"])),
+                    n(u(&day["input_total"])),
+                    n(u(&day["tool_output_bytes"])),
                 ]
             })
             .collect(),
     );
 
     let _ = writeln!(o, "## Per run\n");
-    let group = |sub: bool| runs.iter().filter(move |r| r.subagent == sub);
     table(
         &mut o,
         &[
@@ -348,59 +365,50 @@ fn render(opts: &Options, files: usize, skipped: u64, runs: &[Run]) -> String {
             "Input tokens",
             "Tool output bytes",
         ],
-        [("Main", false), ("Subagent", true)]
+        ["Main", "Subagent"]
             .iter()
-            .map(|(label, sub)| {
-                let turns: Vec<u64> = group(*sub).map(|r| r.stats.turns).collect();
+            .zip(rows(&d["per_run"]))
+            .map(|(label, r)| {
                 vec![
                     label.to_string(),
-                    n(turns.len() as u64),
-                    n(percentile(turns.clone(), 50)),
-                    n(percentile(turns, 90)),
-                    n(group(*sub).map(|r| r.stats.tokens.total_input()).sum()),
-                    n(group(*sub).map(|r| tool_bytes(&r.stats)).sum()),
+                    n(u(&r["count"])),
+                    n(u(&r["median_turns"])),
+                    n(u(&r["p90_turns"])),
+                    n(u(&r["input_total"])),
+                    n(u(&r["tool_output_bytes"])),
                 ]
             })
             .collect(),
     );
-    let mut by_type: BTreeMap<&str, Vec<&Run>> = BTreeMap::new();
-    for r in group(true) {
-        by_type.entry(&r.agent_type).or_default().push(r);
-    }
     table(
         &mut o,
         &["agentType", "Runs", "Median turns", "Median input tokens"],
-        by_type
+        rows(&d["agent_types"])
             .iter()
-            .map(|(k, rs)| {
+            .map(|a| {
                 vec![
-                    k.to_string(),
-                    n(rs.len() as u64),
-                    n(percentile(rs.iter().map(|r| r.stats.turns).collect(), 50)),
-                    n(percentile(
-                        rs.iter().map(|r| r.stats.tokens.total_input()).collect(),
-                        50,
-                    )),
+                    s(&a["agent_type"]).to_string(),
+                    n(u(&a["runs"])),
+                    n(u(&a["median_turns"])),
+                    n(u(&a["median_input_total"])),
                 ]
             })
             .collect(),
     );
 
     let _ = writeln!(o, "## Top 10 runs by input tokens\n");
-    let mut top: Vec<&Run> = runs.iter().collect();
-    top.sort_by_key(|r| std::cmp::Reverse(r.stats.tokens.total_input()));
     table(
         &mut o,
         &["File", "Kind", "agentType", "Turns", "Input tokens"],
-        top.iter()
-            .take(10)
+        rows(&d["top_runs"])
+            .iter()
             .map(|r| {
                 vec![
-                    format!("`{}`", r.file),
-                    if r.subagent { "subagent" } else { "main" }.into(),
-                    r.agent_type.clone(),
-                    n(r.stats.turns),
-                    n(r.stats.tokens.total_input()),
+                    format!("`{}`", s(&r["file"])),
+                    s(&r["kind"]).to_string(),
+                    s(&r["agent_type"]).to_string(),
+                    n(u(&r["turns"])),
+                    n(u(&r["input_total"])),
                 ]
             })
             .collect(),
@@ -510,14 +518,17 @@ fn data(opts: &Options, files: usize, skipped: u64, runs: &[Run]) -> Value {
     })
 }
 
-fn kind_table(o: &mut String, label: &str, by_kind: &BTreeMap<FileKind, u64>) {
-    let total: u64 = by_kind.values().sum();
+fn kind_table(o: &mut String, label: &str, by_kind: &Value) {
+    let total: u64 = rows(by_kind).iter().map(|k| u(&k["value"])).sum();
     table(
         o,
         &["File kind", label, "Share"],
-        by_kind
+        rows(by_kind)
             .iter()
-            .map(|(k, v)| vec![format!("{k:?}"), n(*v), pct(*v, total)])
+            .map(|k| {
+                let v = u(&k["value"]);
+                vec![s(&k["kind"]).to_string(), n(v), pct(v, total)]
+            })
             .collect(),
     );
 }

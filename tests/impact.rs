@@ -569,3 +569,41 @@ run: pnpm exec vitest run src/b.test.ts
     let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
     assert!(ledger.contains("| impact | 2 | 0 |"), "{ledger}");
 }
+
+#[test]
+fn a_same_name_test_matches_the_whole_name_before_the_extension() {
+    let (_dir, root, home) = setup(
+        "same_name_whole",
+        &[
+            ("src/core/user.service.ts", "export const service = 1;\n"),
+            ("src/core/user.service.spec.ts", "test('s', () => {});\n"),
+            (
+                "src/core/user.controller.ts",
+                "export const controller = 1;\n",
+            ),
+            ("src/core/user.controller.spec.ts", "test('c', () => {});\n"),
+            ("src/core/user.ts", "export const user = 1;\n"),
+            ("src/core/user.test.ts", "test('u', () => {});\n"),
+        ],
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest run {files}\"\n",
+    );
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "src/core/user.service.ts"),
+        "src/core/user.service.ts
+nothing imports it
+tests to run (1):
+  src/core/user.service.spec.ts  same name
+run: vitest run src/core/user.service.spec.ts"
+    );
+    let user = ask(&store, &c, &repo, &graph, "src/core/user.ts");
+    assert!(
+        user.contains("  src/core/user.test.ts  same name"),
+        "{user}"
+    );
+}
