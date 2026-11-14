@@ -189,7 +189,7 @@ fn doc(node: Node, src: &[u8]) -> Option<String> {
             .lines()
             .map(|l| l.trim().trim_start_matches('*').trim())
             .find(|l| !l.is_empty())
-            .map(str::to_string);
+            .map(tidy);
     }
     if !text.starts_with("//") {
         return None;
@@ -217,7 +217,7 @@ fn doc(node: Node, src: &[u8]) -> Option<String> {
     }
     lines
         .iter()
-        .map(|l| l.trim_start_matches('/').trim().to_string())
+        .map(|l| tidy(l.trim_start_matches('/')))
         .find(|l| !l.is_empty())
 }
 

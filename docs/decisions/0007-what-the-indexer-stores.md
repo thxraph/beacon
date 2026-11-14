@@ -13,6 +13,7 @@ Wave 1.2 had to decide which file contents get symbols and search rows, how sear
 - **Search text is not stored.** `text_fts` is a contentless FTS5 table with the trigram tokenizer, keyed by the blob's id. Line numbers and snippets are worked out at query time from the file content, which stays in git.
 - **Symbols** come from tree-sitter: functions (including arrow functions assigned to a `const`), other `const`/`let`/`var` declarators, classes and their members, interfaces, types and enums for TypeScript and TSX; tables, functions, views, indexes and types for SQL. JavaScript files are parsed with the TSX grammar. Other languages get search rows only.
 - **A signature** is the declaration up to its body, whitespace collapsed, at most 200 characters. The doc line is the first line of a `/** */` block or `//` comment directly above. Methods count as exported when their class is.
+  - 2026-11-14 (audit A5): the doc line is tidied like a signature (whitespace collapsed, at most 200 characters); a 5,000-character `//` line had made a 5,059-byte pointer. Blobs indexed before keep their doc until they are indexed again.
 - **Import edges** are the module specifiers exactly as written. Resolving them to files is left to the tool that needs it.
 - **A blob is indexed where it is first seen.** Indexing a worktree handles only the contents in that worktree's view that are not indexed yet; rows of old contents stay, because another worktree may still point at them.
 

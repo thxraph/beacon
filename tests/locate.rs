@@ -1253,3 +1253,15 @@ fn a_stale_reused_hash_is_dropped_when_read_or_indexing_finds_it() {
     assert_eq!((second.indexed, second.left_pending), (1, 0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_line_longer_than_the_budget_is_cut() {
+    let long = format!("export const huge = \"{}\";\n", "x".repeat(300_000));
+    let (dir, repo) = setup("long_line", &[("src/a.ts", &long)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = read_target(&store, &c, "src/a.ts:1-1").unwrap();
+    assert!(tokens(&out) <= 800, "{} bytes", out.len());
+    assert!(out.contains("export const huge = \"xxx"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -77,6 +77,9 @@ impl Request {
     }
 }
 
+/// Ends a line `read` cut because it alone was over the budget.
+const CUT: &str = " … (line cut to the budget)";
+
 /// The lines at least shown of a target after the first; with less budget left it is left out.
 const LEAST_LINES: usize = 3;
 
@@ -401,7 +404,20 @@ impl Resolved {
                 break;
             }
             out.push('\n');
-            out.push_str(line);
+            if bytes.div_ceil(4) > self.budget {
+                // The first line alone is over the budget: cut it.
+                let mut keep = (4 * self.budget)
+                    .saturating_sub(out.len() + CUT.len())
+                    .min(line.len());
+                while !line.is_char_boundary(keep) {
+                    keep -= 1;
+                }
+                out.push_str(&line[..keep]);
+                out.push_str(CUT);
+                bytes = out.len();
+            } else {
+                out.push_str(line);
+            }
         }
         if let Some(more) = &self.more {
             out.push('\n');

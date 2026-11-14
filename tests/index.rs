@@ -861,3 +861,18 @@ fn an_unclosed_string_with_a_wide_character_does_not_fail_the_run() {
     let stats = sync_index(&mut store, &repo);
     assert_eq!((stats.indexed, stats.left_pending), (2, 0));
 }
+
+#[test]
+fn a_long_doc_comment_is_tidied_and_cut() {
+    let src = format!(
+        "//   {}\nexport function f() {{}}\n/** a   b */\nexport function g() {{}}\n",
+        "word ".repeat(1000)
+    );
+    let found = symbols("a.ts", src.as_bytes());
+    let doc = found[0].7.as_deref().unwrap();
+    assert!(
+        doc.chars().count() <= 200 && doc.starts_with("word word"),
+        "{doc}"
+    );
+    assert_eq!(found[1].7.as_deref(), Some("a b"));
+}
