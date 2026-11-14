@@ -129,7 +129,7 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["kind", "text", "pointer", "module"])]
         delete: Option<i64>,
     },
-    /// Prints token and call figures by session and task
+    /// Prints token and call figures by tool and session
     Ledger {
         #[arg(long, default_value_t = 14)]
         days: u32,

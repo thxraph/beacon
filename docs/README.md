@@ -3,7 +3,7 @@
 | Doc | Purpose |
 | --- | ------- |
 | [handoff.md](handoff.md) | Running session log: current state, next steps, open questions. Read it first. |
-| [build-plan.md](build-plan.md) | The milestones M0 to M5 split into waves, with what each wave builds, how it is checked and where it stands |
+| [build-plan.md](build-plan.md) | The milestones M0 to M5 and the work added after them, split into waves, with what each wave builds, how it is checked and where it stands |
 | [architecture.md](architecture.md) | How Beacon is built: the modules that exist today, the data they read and write, and what the spec adds next |
 | [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions |
 | [benchmark.md](benchmark.md) | The baseline report and the benchmark: suite layout, the monorepo suite, how a task is written and validated, what a run costs |
@@ -24,6 +24,7 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0002](decisions/0002-windows-and-linux.md) | Beacon runs on Windows and Linux: OS-specific code in named files only, every change checked on both |
 | [0003](decisions/0003-other-repos-are-read-only.md) | Beacon never writes into another repo; the benchmark works on a private copy |
 | [0004](decisions/0004-baseline-changes-the-plan.md) | What the first baseline showed and the four plan changes that follow from it |
+| [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 | [0006](decisions/0006-daemon-transport.md) | The daemon's transport: blocking threads instead of an async runtime, a namespaced local socket, newline-delimited JSON, restart when the executable changed |
 | [0007](decisions/0007-what-the-indexer-stores.md) | What the indexer stores: code and test files only, search text kept out of the database, how symbols and signatures are cut, and what it costs in time and size |
 | [0008](decisions/0008-locate-ranking-and-pointers.md) | The one-line pointer, the four ranking stages of `locate`, stale pointers in `read`, and the daemon's 2-second refresh window |
@@ -49,6 +50,5 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0028](decisions/0028-browser-ui.md) | The page is served by the daemon on request, bound to 127.0.0.1 with a token and Host and Origin checks, plain files with no framework |
 | [0029](decisions/0029-multi-word-ranking.md) | With two or more words, question words are dropped, a short symbol's own lines count toward the words it covers, and docs sections whose headings cover more words rank first |
 | [0030](decisions/0030-stats-read-state-on-the-side.md) | The statistics read `state.db` through their own read-only connection per request; days are cut in local time where the offset can be had, else UTC |
-| [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
