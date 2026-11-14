@@ -65,9 +65,8 @@ pub fn profile_step(home: &Path, checkout: &Checkout, date: &str) -> Result<Stri
     let name = profile::repo_name(&checkout.common_dir);
     let text = propose(checkout, &name, date)?;
     let file = proposed_file(home, &name);
-    std::fs::create_dir_all(home.join("profiles"))
-        .with_context(|| home.join("profiles").display().to_string())?;
-    std::fs::write(&file, &text).with_context(|| file.display().to_string())?;
+    profile::from_text(&file, &text)?;
+    crate::registry::write_atomic(&file, &text)?;
     Ok(format!(
         "profile: proposed and wrote {}; review it\n{}",
         file.display(),
@@ -75,8 +74,10 @@ pub fn profile_step(home: &Path, checkout: &Checkout, date: &str) -> Result<Stri
     ))
 }
 
-/// `<home>/profiles/<name>.toml`, or `<name>-2.toml`, `-3`, ... when that file exists.
+/// `<home>/profiles/<name>.toml`, or `<name>-2.toml`, `-3`, ... when that file exists, with
+/// `<name>` made a file name (`file_name`), so the file is always directly in `profiles/`.
 pub fn proposed_file(home: &Path, name: &str) -> PathBuf {
+    let name = file_name(name);
     let dir = home.join("profiles");
     let mut file = dir.join(format!("{name}.toml"));
     let mut n = 2;
@@ -85,6 +86,40 @@ pub fn proposed_file(home: &Path, name: &str) -> PathBuf {
         n += 1;
     }
     file
+}
+
+/// A repo name as a file name on every system: characters other than letters, digits, `-`, `_`
+/// and `.` become `_`; trailing dots go; an empty or all-dot name is `repo`; a Windows device
+/// name (`CON`, `NUL`, `COM1`, ...) before the first dot gets a leading `_`.
+fn file_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = safe.trim_end_matches('.');
+    if safe.is_empty() {
+        return "repo".to_string();
+    }
+    let device = safe
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && device.ends_with(|c: char| c.is_ascii_digit()));
+    if reserved {
+        format!("_{safe}")
+    } else {
+        safe.to_string()
+    }
 }
 
 /// The tracked files of the worktree and the folders that hold them.

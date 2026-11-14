@@ -749,19 +749,12 @@ fn edit_exclude(
     Ok(doc.to_string())
 }
 
-/// Writes a profile only if it parses: to a temporary file beside it, checked, then renamed
-/// over it. A profile that does not parse is not written, and the error says why.
+/// Writes a profile only if it parses, atomically. A profile that does not parse is not
+/// written, and the error says why.
 fn write_profile(file: &Path, text: &str) -> Result<()> {
-    let dir = file.parent().context("a profile path has no folder")?;
-    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-    // Not `.toml`, so the daemon's profile lookup never reads it.
-    let tmp = file.with_extension(format!("toml.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).with_context(|| tmp.display().to_string())?;
-    if let Err(e) = profile::parse(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).context("the edited profile would not parse, so nothing was written");
-    }
-    std::fs::rename(&tmp, file).with_context(|| file.display().to_string())
+    profile::from_text(file, text)
+        .context("the edited profile would not parse, so nothing was written")?;
+    registry::write_atomic(file, text)
 }
 
 /// Seconds since the epoch as `YYYY-MM-DD HH:MM` UTC, or `never`.

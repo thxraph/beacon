@@ -790,3 +790,64 @@ fn the_installed_hooks_run() {
     assert!(out.stdout.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_profile_file_name_stays_inside_the_profiles_folder() {
+    let dir = folder("file-names");
+    let home = dir.join("home");
+    let profiles = home.join("profiles");
+    for common in [
+        "D:/.git",
+        "/.git",
+        "C:/w/a:b?c*d/.git",
+        "/w/CON/.git",
+        "/w/nul.git",
+        "/w/Com1/.git",
+        "/w/trail./.git",
+        "/w/trail /.git",
+        "/w/../.git",
+        "/w/<x>|\"y\"/.git",
+    ] {
+        let file = beacon::init::proposed_file(&home, &profile::repo_name(common));
+        assert_eq!(
+            file.parent(),
+            Some(profiles.as_path()),
+            "{common}: {file:?}"
+        );
+        let name = file.file_name().unwrap().to_str().unwrap().to_string();
+        let stem = name.strip_suffix(".toml").expect(&name);
+        assert!(!stem.is_empty() && !stem.ends_with('.'), "{common}: {name}");
+        assert!(
+            stem.chars()
+                .all(|c| c.is_alphanumeric() || "-_.".contains(c)),
+            "{common}: {name}"
+        );
+        assert!(stem.chars().any(|c| c != '.'), "{common}: {name}");
+        let device = stem.split('.').next().unwrap().to_ascii_uppercase();
+        assert!(
+            !["CON", "PRN", "AUX", "NUL", "COM1", "LPT1"].contains(&device.as_str()),
+            "{common}: {name}"
+        );
+    }
+    // An ordinary name is kept as it is.
+    assert_eq!(
+        beacon::init::proposed_file(&home, "my-shop_2.web"),
+        profiles.join("my-shop_2.web.toml")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_temp_file_beside_a_profile_is_not_read_as_one() {
+    let dir = folder("temp-profile");
+    let home = dir.join("home");
+    let a = repo_at(&dir, "a", &[("x.ts", "export const x = 1;\n")]);
+    let c = discover(&a).unwrap();
+    // What `registry::write_atomic` leaves behind if it is killed between write and rename.
+    write(&home, "profiles/repo.toml.4242.tmp", "this is = not toml [");
+    let said = profile_step(&home, &c, "2026-11-14").unwrap();
+    assert!(said.contains("proposed and wrote"), "{said}");
+    let found = profile::find(&home, &c).unwrap().unwrap();
+    assert_eq!(found.file, home.join("profiles/repo.toml"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
