@@ -1,0 +1,104 @@
+# The profile
+
+A profile tells Beacon how one repository is divided into modules, what to leave out of search, and which budgets to use. It is one TOML file. Every section and key is optional; an unknown section or key is an error that names it and the file. The code is in `src/profile.rs` (format and lookup) and `src/modules.rs` (adapters). Decision [0013](decisions/0013-profile-and-modules.md) records why it works this way.
+
+## Where profiles are looked up
+
+For a checkout, the first match wins:
+
+1. A file `<home>/profiles/*.toml` whose `[repo] path` equals the checkout's common git dir. The two are compared with `/` separators, without a trailing `/`, ignoring case.
+2. A file `<home>/profiles/<name>.toml` with no `[repo] path`, where `<name>` is the repository's folder name: the folder holding `.git` for a normal repo (linked worktrees share it), or a bare repo's folder name without a trailing `.git`.
+3. A file `.beacon.toml` at the worktree's root, read from the working tree.
+4. None: no modules, no exclusions, default budgets.
+
+`<home>` is `BEACON_HOME` or `~/.beacon`. Every file in `<home>/profiles/` is parsed to look for a matching path, so one that fails to parse makes every lookup fail with its error.
+
+The daemon keeps each worktree's profile in memory and checks the size and modification time of `<home>/profiles/*.toml` and `.beacon.toml` on every request, so an added, changed or removed profile is picked up on the next call. A profile that fails to parse makes `index`, `status`, `locate`, `read` and `beacon pack` fail with the parse error; Beacon never falls back to no profile.
+
+## Keys
+
+```toml
+[repo]
+name = "shop"
+path = "D:/work/shop/.git"
+default_branch = "main"
+
+[exclude]
+search = ["**/*.min.*", "vendor/**"]
+never_index = [".env*", "**/*.pem", "**/secrets/**"]
+
+[modules]
+adapter = "manifest"
+roots = ["apps/api/src/modules/*", "apps/web/src/modules/*"]
+tests = ["tests/{module}/**"]
+manifest = "manifest.ts"
+
+[schema]
+source = "docs/schema.sql"
+
+[tests]
+pattern = ["**/*.test.*"]
+command = "pnpm exec vitest run {files}"
+
+[budgets]
+answer = 800
+pack = 1500
+card = 400
+```
+
+| Key | Meaning |
+| --- | --- |
+| `repo.name` | A name for the repo. Kept; nothing uses it yet. |
+| `repo.path` | The repo's common git dir; makes a home profile apply to that repo (lookup step 1). |
+| `repo.default_branch` | Kept; nothing uses it yet. |
+| `exclude.search` | Globs. Matching files are never returned by `locate`, of any kind. `read` still serves them. |
+| `exclude.never_index` | Globs. Matching files are never read by the indexer, never returned by `locate`, and `read` refuses them with `<path> is excluded by the profile`. The adapters do not read them either. |
+| `modules.adapter` | `directory`, `manifest` or `workspaces` (below). Without it the repo has no modules. |
+| `modules.roots` | Globs matched against folders, for `directory` and `manifest`. |
+| `modules.tests` | Globs with `{module}` replaced by each module's name, matched against files; each matching file joins that module. For `directory` and `manifest`. |
+| `modules.manifest` | The manifest file name inside a module folder, for `manifest`. Default `manifest.ts`. |
+| `schema.source` | Parsed and kept for the schema wave. |
+| `tests.pattern`, `tests.command` | Parsed and kept for a later wave. |
+| `budgets.answer` | The default budget of `locate` and `read` when a call gives none (else 800). |
+| `budgets.pack` | The budget of `beacon pack`'s module list (else 1500). |
+| `budgets.card` | Parsed and kept for the cards wave. |
+
+**Globs** are matched against repo-relative paths with `/`. `*` and `?` never cross a `/`; `**` does. A pattern is anchored at the repo root, so `.env*` matches `.env.local` but not `app/.env`; write `**/.env*` for every folder.
+
+A file whose content is excluded by `never_index` keeps its row in the worktree's view (git already lists it), but its blob stays not indexed unless the same content sits at another, allowed path.
+
+## Modules
+
+A module has a name, an optional kind, an optional one-line summary, what it needs (`requires` and `uses`, two lists of module names), and member prefixes: folders, or single files added by `modules.tests`. A file belongs to the module with the longest member prefix that contains it; a file under none belongs to no module.
+
+Modules are worked out per worktree from its effective view (the files it holds now, overlay included), kept in the daemon's memory, and recomputed when a refresh changed the view or the profile changed. Nothing about modules is stored in the database.
+
+### `directory`
+
+Every folder matching one of `roots` is a member of the module named after its last path segment. Folders with the same name under different roots form one module. `tests` patterns then add files. No kind, summary or needs.
+
+### `manifest`
+
+Members exactly as `directory`. In addition, each member folder that holds the file named by `manifest` has it parsed with the TypeScript grammar (TSX for a `.js` or `.jsx` name), and only this shape is read:
+
+- the `export default` statement's value, when it is an object literal, or else the first argument of a call when that is an object literal (`export default defineModule({ … })`);
+- from that object, the properties `kind` (a string literal), `requires` and `uses` (arrays whose elements are string literals, or object literals with a `module` property that is a string literal).
+
+Everything else in the file is ignored, and a file without this shape contributes nothing. The code is never run.
+
+When several folders form one module, the first manifest (in path order) that gives a kind or summary wins, and `requires` and `uses` are merged without duplicates.
+
+**Summary:** the first sentence of the manifest's leading block comment, or else of `index.ts` in that folder, or none. Leading means the first thing in the file after whitespace and `//` line comments. The markers (`/*`, `/**`, `*/`, a leading `*` on each line) are stripped, the lines joined with single spaces, and the text cut after the first `.`, `!` or `?` followed by a space or the end, at most 160 characters.
+
+### `workspaces`
+
+The package globs come from `pnpm-workspace.yaml`, read line by line: a top-level `packages:` key followed by `- 'glob'` items (quotes optional, a trailing `# comment` dropped); the list ends at the first line that is not an item. A glob starting with `!` excludes folders. Without that file, `workspaces` in the root `package.json` is used: an array, or an object with `packages`.
+
+Each matching folder that holds a `package.json` with a `name` is a module of that name, with the folder as its member. Its summary is the `description`. `requires` is the other workspace packages among its `dependencies`; `uses` the other workspace packages among its `devDependencies` and `peerDependencies`. Both are sorted.
+
+## What uses modules
+
+- **`locate --module <name>`** searches only that module's files, for whichever kind was asked (code, tests or docs). An unknown name is the error `no module named <name>; modules: a, b, …`. A repo without modules answers `this repo has no modules (no profile with a module adapter)`, or `the <adapter> adapter found no modules`.
+- **`locate` without `--module`** picks modules first; hits inside a picked module get +30 and the answer starts with `modules: a, b`. See [architecture.md](architecture.md#locate-and-read).
+- **`beacon pack`** with no name lists the modules, one line each, under the pack budget: `<name>  <kind>  requires: a, b  uses: c  <N> files  # <summary>`, leaving out empty parts. `<N>` counts the module's files in the view, of every kind. `beacon pack <name>` is not built yet.
+- **`beacon status`** shows `profile: <file>` or `profile: none`, and `modules: <N> (<adapter>)` or `modules: none`.
