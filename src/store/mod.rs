@@ -132,7 +132,8 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?;
             conn.pragma_update(None, "foreign_keys", false)?;
             for t in tables {
-                conn.execute_batch(&format!("DROP TABLE \"{t}\";"))?;
+                // Dropping an FTS table drops its shadow tables, which are in this list too.
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS \"{t}\";"))?;
             }
             conn.pragma_update(None, "foreign_keys", true)?;
             conn.execute_batch(SCHEMA)?;

@@ -285,3 +285,30 @@ fn five_thousand_files_cold_and_warm() {
     let distinct: HashSet<Hash> = effective(&store, &c).into_values().collect();
     assert_eq!(distinct.len(), 5001);
 }
+
+/// A database written by another schema version is emptied and rebuilt on open, full-text
+/// table included (dropping it also drops its shadow tables).
+#[test]
+fn another_schema_version_is_rebuilt() {
+    let (dir, repo) = setup(
+        "rebuild",
+        &[(
+            "a.ts",
+            "export const a = 1;
+",
+        )],
+    );
+    let c = git::discover(&repo).unwrap();
+    {
+        let mut store = open_store(&dir);
+        store::sync(&mut store, &c).unwrap();
+        assert!(store.worktree_id(&c.root).unwrap().is_some());
+    }
+    let conn = rusqlite::Connection::open(dir.join("home/index.db")).unwrap();
+    conn.pragma_update(None, "user_version", 999).unwrap();
+    drop(conn);
+    let mut store = open_store(&dir);
+    assert!(store.worktree_id(&c.root).unwrap().is_none());
+    store::sync(&mut store, &c).unwrap();
+    assert!(store.worktree_id(&c.root).unwrap().is_some());
+}
