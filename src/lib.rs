@@ -4,6 +4,7 @@ pub mod budget;
 pub mod cli;
 pub mod client;
 pub mod daemon;
+pub mod docs;
 pub mod filekind;
 pub mod git;
 pub mod home;

@@ -190,7 +190,10 @@ fn kinds_and_modules() {
     };
     assert_eq!(
         locate(&store, &c, &docs).unwrap(),
-        "docs are not indexed yet"
+        format!(
+            "docs/widget.md:1-1  widget  [{}]",
+            hash7(&repo, "docs/widget.md")
+        )
     );
     let module = Query {
         module: Some("cart".into()),

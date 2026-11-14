@@ -73,7 +73,7 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
     let want = match q.kind.unwrap_or_default() {
         Kind::Code => "code",
         Kind::Tests => "test",
-        Kind::Docs => return Ok("docs are not indexed yet".to_string()),
+        Kind::Docs => return crate::docs::locate(store, checkout, q),
     };
     let budget = q.budget.unwrap_or(DEFAULT_BUDGET);
     let whole = q.text.trim();

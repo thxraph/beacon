@@ -1,0 +1,24 @@
+# 0011: Markdown is split into sections by line, and docs text joins the trigram table
+
+- **Date:** 2026-11-14
+- **Status:** accepted
+
+## Context
+
+Wave 2.2 adds the docs layer: `locate --kind docs` must point an agent at the part of a document that answers it, and `read` must return that part, the way code gets symbols. Decision 0007 left docs out of the index. Repos hold their docs mostly as Markdown, and the spec also mentions a "date of last change" per doc, which needs history from git.
+
+## Decision
+
+- **Only Markdown is indexed as docs:** files of kind `docs` ending in `.md`, `.mdx` or `.markdown` (`filekind` now also classifies `.markdown` as docs). Other docs files stay skipped.
+- **Split by line, without a parser.** ATX headings (`#` to `######`, at most three leading spaces, then a space or end of line) start sections; lines inside ``` or ~~~ fences are never headings. Setext headings, front matter and HTML are not treated specially. No Markdown parser dependency.
+- **A section is one heading.** Its trail is the headings from the top down to it, joined with ` > `. Text before the first heading is a level-0 section named `(top)`, kept only if it has a non-blank line.
+- **Two end lines.** `end_line` runs to the next heading of the same or a higher level, so a section's range includes its sub-sections, and a pointer opens the whole topic. `own_end` runs to the next heading of any level; it is used to assign a matching line to exactly one, the deepest, section.
+- **Docs text goes into `text_fts`**, the same trigram table as code, so phrases in a document body are found as fast as identifiers.
+- **No date of last change.** It needs the git-signals layer, which is not scheduled.
+
+## Consequences
+
+- A stale pointer to a section is followed by its trail: inserting text above it still finds it (`(moved)`), renaming its heading or any parent heading makes it stale.
+- The trigram table grows with every Markdown file. A generated repo of 100 Markdown files, 1.44 MB in all (20 sections each, lines of random words and numbers), gave a 3.4 MB index file after a checkpoint and vacuum: about 2.3 MB per MB of Markdown, nearly all of it the trigram table. Prose repeats trigrams more than that random text, so real docs should cost less. A repo with large generated docs may want them classified as generated.
+- A heading-like line inside an HTML block or an indented list item is taken as a heading; a setext heading is not. Both are rare in the target repos and cheap to change later.
+- A Markdown file under a test folder is classified as a test, so it gets a search row but no sections.
