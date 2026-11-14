@@ -31,9 +31,10 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate`, `read` and `note` to the daemon. |
 | `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger and notes), and the `beacon ledger` report. |
 | `src/note.rs` | Notes: decisions, dead ends and handoffs per repo and branch, `--list`, `--delete`, and the resume block. |
+| `src/hook.rs` | `beacon hook session-start` and `beacon hook post-tool`, the commands Claude Code hooks run, and the hook part of `beacon ledger`. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack` (no name: the module list; `beacon pack <name>` is still a stub). `beacon note` (below) also goes through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), and `beacon ledger [--days N]` prints the usage ledger.
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]`, `beacon read <pointer | path symbol> [--budget N]` and `beacon pack` (no name: the module list; `beacon pack <name>` is still a stub). `beacon note` (below) also goes through the daemon. Outside a git worktree these fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), `beacon ledger [--days N]` prints the usage ledger, and `beacon hook <session-start|post-tool>` is what Claude Code hooks run (see Hooks).
 
 ## Reading Claude Code transcripts
 
@@ -55,7 +56,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | Path | Holds |
 | --- | --- |
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
-| `~/.beacon/state.db` | The ledger and notes (below). Original data: never dropped |
+| `~/.beacon/state.db` | The ledger, notes and the hooks' touch log (below). Original data: never dropped |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
 | `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
@@ -146,7 +147,7 @@ The profile file, where it is looked up, and the three module adapters are descr
 
 ## The state file and the ledger
 
-`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger, step 2 the `note` table (see Notes). WAL mode, 5-second busy timeout.
+`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger, step 2 the `note` table (see Notes), step 3 the `touch` table (see Hooks). Each step runs in an immediate transaction that first rereads the version, so processes opening the file at once (hooks run in parallel) never apply a step twice. WAL mode, 5-second busy timeout.
 
 | Column | Holds |
 | --- | --- |
@@ -161,7 +162,7 @@ The profile file, where it is looked up, and the three module adapters are descr
 
 The query text, note text and any served content are never stored. The daemon writes one row per `locate`, `read` and `note` after computing the answer, opening the file on its first call (only the daemon that owns the socket gets calls). A failed write is dropped and never fails the call.
 
-`beacon ledger [--days N]` (default 14) opens the file read-only, without the daemon, and works outside a repo. It prints the totals, a table by tool (calls, failed, bytes served, tokens, median ms), the 20 most recent sessions (first and last time in UTC, calls, tokens), and the fixed overhead per session from the size cap above. With no file or no rows in the window it prints `no calls recorded`.
+`beacon ledger [--days N]` (default 14) opens the file read-only, without the daemon, and works outside a repo. It prints the totals, a table by tool (calls, failed, bytes served, tokens, median ms), the 20 most recent sessions (first and last time in UTC, calls, tokens), and the fixed overhead per session from the size cap above. With no file or no rows in the window it prints `no calls recorded`. When the hooks recorded rows in the window, a hook part follows (see Hooks).
 
 ## Docs layer
 
@@ -225,6 +226,47 @@ dead ends on this branch:
 The `pointers:` and dead-end parts are left out when empty; dead ends are newest first. A block over the budget (800 by default) is cut at the byte limit and ends with `… cut at the budget`.
 
 Invalid argument combinations (`--list` or `--delete` with a kind, text or pointer, `--delete` with `--module`, no text for a decision or dead end, `--module` on a handoff, `--pointer` on a handoff without text) are usage errors with status 2; empty or too long text is an error from the daemon with status 1.
+
+## Hooks
+
+Decision [0016](decisions/0016-hooks.md) records why hooks work this way. `beacon hook <event>` reads one hook input (JSON) from stdin. It never starts the daemon, opens `<home>/state.db` directly (WAL, 5-second busy timeout, `synchronous=NORMAL` for its own writes), always exits 0, prints nothing on stderr, and treats any failure (bad JSON, a folder outside git, a locked file) as nothing to do. Nothing installs the hooks yet; `beacon init` will.
+
+Hook events and fields relied on, checked against the Claude Code hooks reference (code.claude.com/docs/en/hooks and /tools-reference) on 2026-11-14:
+
+- **Common:** `session_id`, `cwd`.
+- **`SessionStart`:** nothing else (it also gets `source`: `startup`, `resume`, `clear`, `compact` or `fork`, unused). Output: `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "<text>"}}` on stdout with exit 0 adds the text to the context before the first prompt. Each hook string is capped at 10,000 characters; longer ones are saved to a file and only a 2,000-character preview is shown.
+- **`PostToolUse`:** `tool_name`, `tool_input` and `tool_response`. `Read`, `Edit` and `Write` take `file_path`; `Grep` and `Glob` an optional `path`; `Bash` and `PowerShell` a `command`, with `stdout` in the response. Sizes come from `tool_input.content` (`Write`), `tool_input.new_string` (`Edit`), `tool_response.stdout` (shell) and `tool_response.file.content` (`Read`; this one is what Claude Code sends but the reference does not describe it). `Grep` and `Glob` give no size.
+- **Exit codes:** 0 is success; 2 blocks on events that can block; anything else is a non-blocking error. A command hook marked `"async": true` runs in the background with the same stdin, cannot block, and has no timeout enforced.
+
+**`beacon hook session-start`.** Finds the worktree of `cwd` and records a `start` row, so a session that never calls a Beacon tool is still counted. If the branch has a handoff it prints the output above with `note::resume_block` as `additionalContext`, cut to the default budget (800 tokens, at most 3,200 bytes, well under the 10,000-character cap). With no handoff, outside a repo, or on bad input it prints nothing. It runs for every `source` it is given; which ones get the hook is the matcher's business (`beacon init`).
+
+**`beacon hook post-tool`.** Records at most one row per tool call and prints nothing. The tool is classified before any git lookup, so ignored tools cost only the process start.
+
+| Tool | Row |
+| --- | --- |
+| `Read` | `read`, its `file_path` |
+| `Grep`, `Glob` | `search`, its `path` if given (the worktree root or no path gives a NULL path) |
+| `Edit`, `Write` | `edit`, its `file_path` |
+| `Bash`, `PowerShell` | Classified by the leading command as in `src/transcript.rs`: `read` (`cat`, `head`, `tail`, `sed -n`, `Get-Content`, ...) or `search` (`grep`, `rg`, `find`, `ls`, `Select-String`, ...); the path is the first non-option argument of that command that names an existing file or folder inside the worktree, else NULL. Other commands, including tests and builds, are not recorded |
+| Anything else, including every `mcp__` tool | Nothing (the ledger has Beacon's own calls) |
+
+A built-in tool's path that does not exist or lies outside the worktree of `cwd` means no row. The `touch` table:
+
+| Column | Holds |
+| --- | --- |
+| `id`, `time` | Autoincrement key; unix seconds when the hook ran |
+| `session` | The hook's `session_id` (the same id the MCP process gets as `CLAUDE_CODE_SESSION_ID`) |
+| `repo`, `worktree` | The common git dir and worktree root of `cwd` |
+| `tool` | `tool_name`, or `SessionStart` for a start row |
+| `action` | `read`, `search`, `edit` or `start` |
+| `path` | Repo-relative with `/`, or NULL |
+| `bytes` | Size of what the tool returned or wrote, when the input gives it, else NULL |
+
+Never stored: file content, command text, search patterns, `old_string`/`new_string`, the transcript path, or any other input field.
+
+**In `beacon ledger`.** When the window has touch rows, after the ledger part: `sessions seen by the hooks: N, of which M (P%) called a Beacon tool` (hook sessions that also have a ledger row in the window), and a table with one row each for `read`, `search` and `edit`: rows and known bytes through the built-in tools and through the shell (`-` when no size is known). With no touch rows the report is unchanged.
+
+**Speed.** A release build of `beacon hook post-tool` recording a `Read` takes a median 30 ms on Windows (20 runs), an ignored tool 15 ms. Finding the worktree reads only the repository's own git config (`git::discover_fast`): loading the system and installation config costs about 40 ms on Windows.
 
 ## What comes next (from the spec)
 
