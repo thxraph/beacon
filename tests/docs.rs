@@ -434,3 +434,53 @@ fn untracked_and_modified_markdown_use_working_tree_lines() {
         )
     );
 }
+
+#[test]
+fn a_heading_equal_to_the_query_with_its_ends_cleaned_scores_as_exact() {
+    let (dir, repo) = setup(
+        "clean_heading",
+        &[
+            (
+                "docs/a-longer-folder/setup.md",
+                "# Installation\n\nSteps.\n",
+            ),
+            ("docs/b.md", "# Installation notes\n\nMore.\n"),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    for q in ["Installation", "Installation?"] {
+        let out = docs(&store, &c, q);
+        assert!(
+            out.starts_with("docs/a-longer-folder/setup.md:1-3  Installation"),
+            "{q}: {out}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_heading_lookup_reads_only_the_callers_view() {
+    let (dir, repo) = setup("view_headings", &[("docs/guide.md", "# Guide\n\nText.\n")]);
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    git(&other, &["config", "core.autocrlf", "false"]);
+    git(&other, &["config", "user.name", "t"]);
+    git(&other, &["config", "user.email", "t@example.com"]);
+    write(
+        &other,
+        "docs/guide.md",
+        "# Guide to the other repo\n\nText.\n",
+    );
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", "one"]);
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    refresh(&mut store, &other);
+    let wt = store.worktree_id(&c.root).unwrap().unwrap();
+    let found = store::sections_with_trail_like(&store, wt, "guide").unwrap();
+    let trails: Vec<&str> = found.iter().map(|s| s.trail.as_str()).collect();
+    assert_eq!(trails, ["Guide"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -61,6 +61,7 @@ What was left alone, and why:
 - **The git status (9 to 13 ms)** stats every tracked file; that is the minimum for seeing edits.
 - **Finding the worktree (2 ms), opening the repository (5 ms), the ledger write (2 ms) and the scope filter (3 ms)** are small.
 - **The docs layer's `LIKE` on headings** was not part of the targets.
+  - 2026-11-14 (audit D3): it now joins the caller's view, so it reads only the sections of that worktree's blobs instead of every repo's; the in-memory approach used for symbols was not needed.
 
 What to watch for:
 

@@ -11,12 +11,14 @@ use std::collections::HashMap;
 
 /// Most candidates read to order them; beyond this, the ones with the fewest lines are read.
 const READ_MAX: usize = 500;
+/// Blobs kept for the text stage.
+const KEEP: usize = 30;
 
 /// How a read candidate sorts: lines holding every term (most first), lines holding some term
 /// (most first), lines (fewest first), blob id.
 type Key = (Reverse<usize>, Reverse<usize>, usize, i64);
 
-/// Up to `keep` blobs of `files` (indexed by `by_blob`) that hold every one of `terms` (lower
+/// Up to [`KEEP`] blobs of `files` (indexed by `by_blob`) that hold every one of `terms` (lower
 /// case, at least 3 characters each), best first: most lines holding every term, then most lines
 /// holding some term, then fewest lines, then blob id. Each with the text read from it.
 pub fn best(
@@ -25,7 +27,6 @@ pub fn best(
     files: &[File],
     by_blob: &HashMap<i64, Vec<usize>>,
     terms: &[String],
-    keep: usize,
 ) -> Result<Vec<(i64, String)>> {
     let mut cands: Vec<i64> = store::blobs_containing(store, terms)?
         .into_iter()
@@ -69,7 +70,7 @@ pub fn best(
     found.sort_by_key(|f| f.0);
     Ok(found
         .into_iter()
-        .take(keep)
+        .take(KEEP)
         .map(|(k, text)| (k.3, text))
         .collect())
 }

@@ -3,18 +3,13 @@
 
 use crate::budget::cut;
 use crate::git::Checkout;
-use crate::locate::{PICKED_BONUS, Query, Scope, scope};
+use crate::locate::{PICKED_BONUS, Query, Scope, TEXT_PER_FILE, one_word, scope, worktree};
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSection};
 use anyhow::Result;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-
-/// Blobs read for the text stage.
-const TEXT_BLOBS: usize = 30;
-/// Sections one file may get from the text stage.
-const TEXT_PER_FILE: usize = 3;
 
 struct Cand {
     file: usize,
@@ -28,14 +23,15 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         terms,
         budget,
         files,
+        by_blob,
+        long,
         picked,
         head,
     } = scope(store, checkout, repo, q, "docs")?;
     let whole = q.text.trim();
-    let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
-    for (i, f) in files.iter().enumerate() {
-        by_blob.entry(f.blob_id).or_default().push(i);
-    }
+    // The heading equal to the query counts as typed, and a one-word query with its ends cleaned.
+    let exact = [whole.to_lowercase(), one_word(whole).to_lowercase()];
+    let wt = worktree(store, checkout)?;
     let covered_in = |hay: &str| -> HashSet<usize> {
         let hay = hay.to_lowercase();
         (0..terms.len())
@@ -57,7 +53,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     let mut rows = 0;
     let mut seen = HashSet::new();
     for t in &terms {
-        let found = store::sections_with_trail_like(store, t)?;
+        let found = store::sections_with_trail_like(store, wt, t)?;
         rows += found.len();
         for s in found {
             let Some(at) = by_blob.get(&s.blob_id) else {
@@ -70,7 +66,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             if n == 0 {
                 continue;
             }
-            let score = if last_heading(&s.trail).to_lowercase() == whole.to_lowercase() {
+            let score = if exact.contains(&last_heading(&s.trail).to_lowercase()) {
                 100
             } else if n as usize == terms.len() {
                 80
@@ -88,51 +84,44 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
 
     // Text: each matching line counts for the section whose own range holds it.
     let mut line_terms: HashMap<(i64, usize), HashSet<usize>> = HashMap::new();
-    let long: Vec<String> = terms
-        .iter()
-        .filter(|t| t.chars().count() >= 3)
-        .cloned()
-        .collect();
     if !long.is_empty() {
-        let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long, TEXT_BLOBS)?;
+        let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long)?;
         lap.lap("fulltext");
         crate::trace::add("text_files", blobs.len());
-        if !blobs.is_empty() {
-            for (blob, text) in blobs {
-                let at = &by_blob[&blob];
-                let sections = store::sections_of(store, blob)?;
-                let mut counts: HashMap<usize, i32> = HashMap::new();
-                for (i, line) in text.lines().enumerate() {
-                    let lower = line.to_lowercase();
-                    if !long.iter().any(|t| lower.contains(t.as_str())) {
-                        continue;
-                    }
-                    let n = i + 1;
-                    let Some(k) = sections
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| s.start <= n && n <= s.own_end)
-                        .max_by_key(|(_, s)| s.level)
-                        .map(|(k, _)| k)
-                    else {
-                        continue;
-                    };
-                    *counts.entry(k).or_default() += 1;
-                    line_terms
-                        .entry((blob, sections[k].start))
-                        .or_default()
-                        .extend(covered_in(line));
+        for (blob, text) in blobs {
+            let at = &by_blob[&blob];
+            let sections = store::sections_of(store, blob)?;
+            let mut counts: HashMap<usize, i32> = HashMap::new();
+            for (i, line) in text.lines().enumerate() {
+                let lower = line.to_lowercase();
+                if !long.iter().any(|t| lower.contains(t.as_str())) {
+                    continue;
                 }
-                let mut hits: Vec<(i32, usize)> = counts
-                    .into_iter()
-                    .map(|(k, c)| (35 + (3 * (c - 1)).min(15), k))
-                    .collect();
-                hits.sort_by_key(|&(score, k)| (Reverse(score), sections[k].start));
-                hits.truncate(TEXT_PER_FILE);
-                for (score, k) in hits {
-                    for &file in at {
-                        add(file, &sections[k], score);
-                    }
+                let n = i + 1;
+                let Some(k) = sections
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.start <= n && n <= s.own_end)
+                    .max_by_key(|(_, s)| s.level)
+                    .map(|(k, _)| k)
+                else {
+                    continue;
+                };
+                *counts.entry(k).or_default() += 1;
+                line_terms
+                    .entry((blob, sections[k].start))
+                    .or_default()
+                    .extend(covered_in(line));
+            }
+            let mut hits: Vec<(i32, usize)> = counts
+                .into_iter()
+                .map(|(k, c)| (35 + (3 * (c - 1)).min(15), k))
+                .collect();
+            hits.sort_by_key(|&(score, k)| (Reverse(score), sections[k].start));
+            hits.truncate(TEXT_PER_FILE);
+            for (score, k) in hits {
+                for &file in at {
+                    add(file, &sections[k], score);
                 }
             }
         }

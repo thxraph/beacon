@@ -472,15 +472,23 @@ pub fn sections_of(store: &Store, blob_id: i64) -> Result<Vec<StoredSection>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Sections of any blob whose trail contains `text`, ignoring ASCII case.
-pub fn sections_with_trail_like(store: &Store, text: &str) -> Result<Vec<StoredSection>> {
-    let sql = format!("SELECT {SECTION_COLUMNS} WHERE trail LIKE ?1 ESCAPE '\\'");
-    let mut stmt = store.conn.prepare_cached(&sql)?;
+/// Sections of the blobs in the worktree's view (index or overlay rows) whose trail contains
+/// `text`, ignoring ASCII case.
+pub fn sections_with_trail_like(
+    store: &Store,
+    worktree_id: i64,
+    text: &str,
+) -> Result<Vec<StoredSection>> {
+    let mut stmt = store.conn.prepare_cached(
+        "SELECT DISTINCT s.blob_id, s.level, s.trail, s.start_line, s.end_line, s.own_end
+         FROM view v JOIN blob b ON b.hash = v.hash JOIN doc_section s ON s.blob_id = b.id
+         WHERE v.worktree_id = ?1 AND s.trail LIKE ?2 ESCAPE '\\'",
+    )?;
     let escaped = text
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
-    let rows = stmt.query_map([format!("%{escaped}%")], section_row)?;
+    let rows = stmt.query_map(params![worktree_id, format!("%{escaped}%")], section_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

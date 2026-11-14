@@ -250,7 +250,7 @@ fn index_size_on_a_generated_corpus() {
         let mut n = 0;
         for _ in 0..5 {
             let t = Instant::now();
-            n = beacon::fulltext::best(&store, &c, &files, &by_blob, &terms, 30)
+            n = beacon::fulltext::best(&store, &c, &files, &by_blob, &terms)
                 .unwrap()
                 .len();
             best = best.min(t.elapsed().as_secs_f64() * 1000.0);

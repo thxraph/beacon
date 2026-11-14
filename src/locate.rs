@@ -31,10 +31,8 @@ pub struct Query {
     pub budget: Option<usize>,
 }
 
-/// Blobs read for the text stage.
-const TEXT_BLOBS: usize = 30;
-/// Pointers one file may get from the text stage.
-const TEXT_PER_FILE: usize = 3;
+/// Pointers (or docs sections) one file may get from the text stage.
+pub(crate) const TEXT_PER_FILE: usize = 3;
 /// Longest matching line shown in a text hit, in characters.
 const LINE_CHARS: usize = 160;
 /// Longest symbol, in lines, whose body counts toward the terms it covers.
@@ -81,6 +79,10 @@ pub(crate) struct Scope {
     pub budget: usize,
     /// The indexed files of the asked kind that the query may return.
     pub files: Vec<File>,
+    /// Per blob of `files`: the indices of the files holding it.
+    pub by_blob: HashMap<i64, Vec<usize>>,
+    /// The terms of 3 or more characters, which the text stage looks for.
+    pub long: Vec<String>,
     /// Per file: whether it is inside a module the query picked.
     pub picked: Vec<bool>,
     /// `modules: a, b` when the query picked modules, else empty.
@@ -148,11 +150,22 @@ pub(crate) fn scope(
             .collect();
         format!("modules: {}", names.join(", "))
     };
+    let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (i, f) in files.iter().enumerate() {
+        by_blob.entry(f.blob_id).or_default().push(i);
+    }
+    let long = terms
+        .iter()
+        .filter(|t| t.chars().count() >= 3)
+        .cloned()
+        .collect();
     lap.lap("scope");
     Ok(Scope {
         terms,
         budget: q.budget.unwrap_or(repo.budget()),
         files,
+        by_blob,
+        long,
         picked,
         head,
     })
@@ -168,6 +181,16 @@ const STOP_WORDS: &[&str] = &[
 
 /// Question words: when the query starts with one, `is` and `in` are dropped too.
 const QUESTION_WORDS: &[&str] = &["where", "what", "which", "who", "how", "why", "when"];
+
+/// The query as stage 1 compares it besides as typed: a one-word query with its ends cleaned
+/// (`budgetStop?`), else the query itself.
+pub(crate) fn one_word(whole: &str) -> &str {
+    if whole.contains(char::is_whitespace) {
+        whole
+    } else {
+        bare(whole)
+    }
+}
 
 /// A word with its ends cleaned: characters other than letters, digits, `_` and `$` stripped
 /// from both ends, then a possessive `'s` or `’s`. Characters inside the word stay.
@@ -243,21 +266,14 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         terms,
         budget,
         files,
+        by_blob,
+        long,
         picked,
         head,
     } = scope(store, checkout, repo, q, want)?;
     let mut lap = crate::trace::Lap::start();
     let whole = q.text.trim();
-    // Stage 1 also compares a one-word query with its ends cleaned (`budgetStop?`).
-    let one = if whole.contains(char::is_whitespace) {
-        whole
-    } else {
-        bare(whole)
-    };
-    let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
-    for (i, f) in files.iter().enumerate() {
-        by_blob.entry(f.blob_id).or_default().push(i);
-    }
+    let one = one_word(whole);
     let mut hits = Vec::new();
     let mut rows = 0;
     let blobs: Vec<i64> = by_blob.keys().copied().collect();
@@ -292,13 +308,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
 
     // Stage 3: text. A short symbol in a file read here also covers the terms on its own lines.
     let mut body: HashMap<(i64, usize, usize), u64> = HashMap::new();
-    let long: Vec<String> = terms
-        .iter()
-        .filter(|t| t.chars().count() >= 3)
-        .cloned()
-        .collect();
     if !long.is_empty() {
-        let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long, TEXT_BLOBS)?;
+        let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long)?;
         lap.lap("fulltext");
         crate::trace::add("text_files", blobs.len());
         for (blob, text) in blobs {

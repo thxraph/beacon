@@ -361,13 +361,13 @@ Decision [0011](decisions/0011-docs-layer.md) records why it works this way.
 
 | Finds | Score |
 | --- | --- |
-| Last heading of the trail equal to the whole query | 100 |
+| Last heading of the trail equal to the whole query, or to a one-word query with its ends cleaned (`Installation?`) | 100 |
 | Trail containing every term | 80 |
 | Trail containing some term | 50, +10 per further term |
 | A line containing a term of 3+ characters, in a blob holding all of them (the 30 best, as for code); the line counts for the section whose own range holds it | 35, +3 per extra matching line (at most +15); at most 3 sections per file |
 | A file whose path contains a term: its first section | 20 |
 
-A section found several ways keeps its best score. Results sort by the number of distinct terms found in the trail, the path and the section's matching lines, then the number found in the trail alone (decision [0029](decisions/0029-multi-word-ranking.md)), then score, then lower level, shorter path, path, start line. One pointer per path and start line. A pointer is `path:start-end_line  <trail>  [hash7]`, cut to the budget as for code.
+The trail lookup reads only the sections of blobs in the caller's view. A section found several ways keeps its best score. Results sort by the number of distinct terms found in the trail, the path and the section's matching lines, then the number found in the trail alone (decision [0029](decisions/0029-multi-word-ranking.md)), then score, then lower level, shorter path, path, start line. One pointer per path and start line. A pointer is `path:start-end_line  <trail>  [hash7]`, cut to the budget as for code.
 
 **`read` on Markdown.** A pointer whose hash matches is served as for code. A stale one is followed by trail: the section whose range in the old blob is exactly the pointer's range, then the section with the same trail in the current file (the nearest to the old line), marked `(moved)`; otherwise the usual `stale pointer` error, which a renamed heading gives. `read <path> <name>` returns the section whose trail equals the name, or else whose last heading does, ignoring case, with a note line when several match, or `no section named <name> in <path>`.
 
