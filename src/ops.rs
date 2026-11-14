@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 /// Default for `BEACON_REFRESH_MS`.
 const REFRESH_MS: u64 = 2000;
 
+/// The automatic refresh prunes the store at most this often.
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
 pub struct Ops {
     home: PathBuf,
     /// Opened on the first request, so a daemon that lost the race to bind its socket never
@@ -28,6 +31,8 @@ struct Inner {
     store: Store,
     /// Per worktree root: when it was last refreshed and how many times this daemon did it.
     refreshed: HashMap<String, (Instant, u64)>,
+    /// When this daemon last pruned the store.
+    pruned: Option<Instant>,
 }
 
 impl Ops {
@@ -128,11 +133,19 @@ impl Ops {
             *guard = Some(Inner {
                 store: Store::open(&self.home.join("index.db"))?,
                 refreshed: HashMap::new(),
+                pruned: None,
             });
         }
         let inner = guard.as_mut().expect("opened above");
         let text = match method {
-            "index" => inner.refresh(&checkout)?,
+            "index" => {
+                let text = inner.refresh(&checkout)?;
+                let p = inner.prune()?;
+                format!(
+                    "{text}\npruned {} worktrees, {} blobs",
+                    p.worktrees, p.blobs
+                )
+            }
             "status" => inner.status(&checkout)?,
             "locate" => {
                 inner.refresh_within(&checkout, self.window)?;
@@ -157,8 +170,17 @@ impl Inner {
             .is_some_and(|(at, _)| at.elapsed() < window);
         if !fresh {
             self.refresh(checkout)?;
+            if self.pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+                self.prune()?;
+            }
         }
         Ok(())
+    }
+
+    fn prune(&mut self) -> Result<store::PruneStats> {
+        let p = store::prune(&mut self.store)?;
+        self.pruned = Some(Instant::now());
+        Ok(p)
     }
 
     /// Syncs the worktree's view and indexes its new blobs; returns what `beacon index` prints.
@@ -204,10 +226,12 @@ impl Inner {
         };
         let info = store::worktree_info(&self.store, id)?;
         let refreshes = self.refreshed.get(&checkout.root).map_or(0, |r| r.1);
+        let index_bytes = std::fs::metadata(self.store.conn.path().unwrap_or_default())?.len();
         out.push_str(&format!(
             "\ntracked files: {}\noverlay entries: {}\n\
              blobs: {} known, {} indexed, {} skipped, {} not yet indexed\n\
-             symbols: {}\ndoc sections: {}\nrefreshes by this daemon: {refreshes}",
+             symbols: {}\ndoc sections: {}\nindex file: {:.1} MB\n\
+             refreshes by this daemon: {refreshes}",
             info.tracked,
             info.overlay,
             info.blobs,
@@ -215,7 +239,8 @@ impl Inner {
             info.skipped,
             info.unindexed,
             info.symbols,
-            info.doc_sections
+            info.doc_sections,
+            index_bytes as f64 / 1_048_576.0
         ));
         Ok(out)
     }

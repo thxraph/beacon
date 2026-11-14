@@ -197,6 +197,31 @@ fn nothing_found_exits_0_and_an_unknown_symbol_fails() {
     );
 }
 
+#[test]
+fn index_prunes_and_status_shows_the_file_size() {
+    let (dir, repo, home) = setup("prune", &[("src/g.ts", "export function gamma() {}\n")]);
+    let _guard = Guard(home.clone());
+    let wt2 = dir.join("wt2");
+    git(&repo, &["worktree", "add", "-q", wt2.to_str().unwrap()]);
+    write(&wt2, "src/own.ts", "export function own() {}\n");
+    let first = stdout(&beacon(&repo, &home, "2000", &["index"]));
+    assert!(first.ends_with("pruned 0 worktrees, 0 blobs\n"), "{first}");
+    stdout(&beacon(&wt2, &home, "2000", &["index"]));
+    std::fs::remove_dir_all(&wt2).unwrap();
+    let second = stdout(&beacon(&repo, &home, "2000", &["index"]));
+    assert!(
+        second.ends_with("pruned 1 worktrees, 1 blobs\n"),
+        "{second}"
+    );
+
+    let status = stdout(&beacon(&repo, &home, "2000", &["status"]));
+    let size = status
+        .lines()
+        .find_map(|l| l.strip_prefix("index file: "))
+        .unwrap_or_else(|| panic!("{status}"));
+    assert!(size.ends_with(" MB") && size.contains('.'), "{status}");
+}
+
 /// Run with `cargo test --test ops -- --ignored --nocapture`.
 #[test]
 #[ignore]
