@@ -1,6 +1,6 @@
 //! `locate`: ranked pointers for a query, from one worktree's effective view, under a budget.
 
-use crate::budget::{DEFAULT_BUDGET, tokens};
+use crate::budget::{DEFAULT_BUDGET, cut};
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::pointer;
 use crate::store::{self, File, Store, StoredSymbol};
@@ -211,29 +211,11 @@ pub fn locate(store: &Store, checkout: &Checkout, q: &Query) -> Result<String> {
     if hits.is_empty() {
         return Ok(format!("nothing found for \"{whole}\""));
     }
-    let mut out = String::new();
-    let mut shown = 0;
-    for h in &hits {
+    let lines = hits.iter().map(|h| {
         let f = &files[h.file];
-        let line = pointer::format(&f.path, h.start, h.end, &h.body, &f.hash);
-        let next = if out.is_empty() {
-            line
-        } else {
-            format!("{out}\n{line}")
-        };
-        if shown > 0 && tokens(&next) > budget {
-            break;
-        }
-        out = next;
-        shown += 1;
-    }
-    if shown < hits.len() {
-        out.push_str(&format!(
-            "\n… {} more left out (budget {budget})",
-            hits.len() - shown
-        ));
-    }
-    Ok(out)
+        pointer::format(&f.path, h.start, h.end, &h.body, &f.hash)
+    });
+    Ok(cut("", lines, budget))
 }
 
 /// Whether the symbol is a stage-1 hit, and its score; `None` when its name matches nothing.

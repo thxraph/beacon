@@ -8,6 +8,42 @@ pub fn tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
 
+/// `head` (left out when empty) and then `lines`, one per line, added in order while the
+/// estimated tokens stay within `budget`, always at least one of `lines`. If any were cut, a
+/// last line says how many: `… N more left out (budget B)`.
+pub fn cut<I>(head: &str, lines: I, budget: usize) -> String
+where
+    I: IntoIterator<Item = String>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let lines = lines.into_iter();
+    let total = lines.len();
+    let mut out = head.to_string();
+    let mut shown = 0;
+    for line in lines {
+        let len = if out.is_empty() {
+            line.len()
+        } else {
+            out.len() + 1 + line.len()
+        };
+        if shown > 0 && len.div_ceil(4) > budget {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+        shown += 1;
+    }
+    if shown < total {
+        out.push_str(&format!(
+            "\n… {} more left out (budget {budget})",
+            total - shown
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

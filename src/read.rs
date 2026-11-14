@@ -83,14 +83,14 @@ pub fn read(store: &Store, checkout: &Checkout, t: &Target) -> Result<String> {
     }
 }
 
+/// The error for a stale pointer that cannot be followed: `what` says what is missing.
+pub(crate) fn stale(path: &str, what: &str) -> anyhow::Error {
+    anyhow!("stale pointer: {path} changed and {what}; run locate again")
+}
+
 /// The current range of the symbol a stale pointer named.
 fn moved(store: &Store, f: &File, p: &Pointer, old_hash: &str) -> Result<(usize, usize)> {
-    let stale = |what: String| {
-        anyhow!(
-            "stale pointer: {} changed and {what}; run locate again",
-            p.path
-        )
-    };
+    let stale = |what: String| stale(&p.path, &what);
     let old_blobs = store::blobs_with_prefix(store, old_hash)?;
     if old_blobs.is_empty() {
         return Err(stale("its old version is unknown".into()));
