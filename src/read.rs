@@ -86,16 +86,6 @@ const CUT: &str = " … (line cut to the budget)";
 /// The lines at least shown of a target after the first; with less budget left it is left out.
 const LEAST_LINES: usize = 3;
 
-/// [`read_many`] without session dedup: what `read` answers on the command line.
-pub fn read_request(
-    store: &Store,
-    checkout: &Checkout,
-    repo: &Repo,
-    req: &Request,
-) -> Result<String> {
-    Ok(read_many(store, checkout, repo, req, |r| r.render().0)?.0)
-}
-
 /// Every target of `req`, in order, each answered by `serve` and separated by an empty line;
 /// with the total size in bytes of the distinct files they resolved to. One target answers
 /// exactly as [`read`] does, its error failing the call. With several, a target that fails

@@ -136,16 +136,8 @@ pub struct Overlay {
 /// neither read nor listed. A topmost untracked folder (one holding no tracked file, the way
 /// `git status` shows it) with more than [`UNTRACKED_FOLDER_LIMIT`] untracked, not ignored files
 /// is left out as a whole. A file whose stat equals its stat in `known` keeps its known hash.
-pub fn overlay(
-    c: &Checkout,
-    never: &dyn Fn(&str) -> bool,
-    known: &HashMap<String, (Hash, Stat)>,
-) -> Result<Overlay> {
-    overlay_with(c, never, known, &HashMap::new())
-}
-
-/// Like [`overlay`]. A folder with a proof in `proofs` (from [`Overlay::proofs`] of an earlier
-/// call) that still holds is left out again without being counted.
+/// A folder with a proof in `proofs` (from [`Overlay::proofs`] of an earlier call) that still
+/// holds is left out again without being counted.
 pub fn overlay_with(
     c: &Checkout,
     never: &dyn Fn(&str) -> bool,
@@ -457,13 +449,6 @@ fn clean_file(
 fn blob_hash(content: &[u8]) -> Result<Hash> {
     let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)?;
     hash_of(&id)
-}
-
-/// Reads a blob from the object database.
-pub fn read_blob(c: &Checkout, hash: &Hash) -> Result<Vec<u8>> {
-    let repo = open(c)?;
-    let id = gix::ObjectId::try_from(&hash[..])?;
-    Ok(repo.find_blob(id)?.detach().data)
 }
 
 /// Opens a worktree once so many threads can read from it, each through its own [`Reader`].

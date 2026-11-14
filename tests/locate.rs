@@ -4,7 +4,7 @@ use beacon::budget::tokens;
 use beacon::git::{self, Checkout};
 use beacon::locate::{Kind, Query, locate};
 use beacon::profile::Repo;
-use beacon::read::{Request, Target, read, read_many, read_request};
+use beacon::read::{Request, Target, read, read_many};
 use beacon::store::{self, Store};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -904,7 +904,9 @@ fn the_text_stage_reads_the_files_where_the_terms_meet_first() {
 // --- read with several targets ---
 
 fn read_req(store: &Store, c: &Checkout, req: Request) -> String {
-    read_request(store, c, &Repo::default(), &req).unwrap()
+    read_many(store, c, &Repo::default(), &req, |r| r.render().0)
+        .unwrap()
+        .0
 }
 
 fn targets(list: &[&str]) -> Request {
@@ -980,18 +982,22 @@ fn several_targets_in_order_with_a_failing_one_and_path_hash_symbol() {
     };
     assert_eq!(read_req(&store, &c, one), total);
     assert_eq!(read_req(&store, &c, targets(&["src/cart.ts:8-10"])), total);
-    let err = read_request(
+    let err = read_many(
         &store,
         &c,
         &Repo::default(),
         &targets(&["src/nowhere.ts:1-2"]),
+        |r| r.render().0,
     )
     .unwrap_err();
     assert_eq!(
         err.to_string(),
         "src/nowhere.ts is not a file in this worktree"
     );
-    let none = read_request(&store, &c, &Repo::default(), &Request::default()).unwrap_err();
+    let none = read_many(&store, &c, &Repo::default(), &Request::default(), |r| {
+        r.render().0
+    })
+    .unwrap_err();
     assert_eq!(none.to_string(), "read needs a target or targets");
 
     // The whole files' bytes, each file once; a failed target counts nothing.

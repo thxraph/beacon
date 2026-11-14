@@ -154,11 +154,6 @@ pub struct WorktreeInfo {
 }
 
 impl Store {
-    /// Opens `<home>/index.db`.
-    pub fn open_default() -> Result<Store> {
-        Store::open(&crate::home::dir()?.join("index.db"))
-    }
-
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
@@ -541,16 +536,6 @@ pub fn blobs_with_prefix(store: &Store, prefix: &str) -> Result<Vec<i64>> {
     let mut stmt = store.conn.prepare_cached(PREFIX_SQL)?;
     let rows = stmt.query_map(params![bound('0')?, bound('f')?], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Blobs not yet indexed.
-pub fn pending(store: &Store) -> Result<usize> {
-    let n: i64 = store
-        .conn
-        .query_row("SELECT COUNT(*) FROM blob WHERE state = 0", [], |r| {
-            r.get(0)
-        })?;
-    Ok(n as usize)
 }
 
 /// Drops the size and modification time kept with a worktree's overlay row, so the next sync

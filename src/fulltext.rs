@@ -18,7 +18,7 @@ const KEEP: usize = 30;
 /// (most first), lines (fewest first), blob id.
 type Key = (Reverse<usize>, Reverse<usize>, usize, i64);
 
-/// Up to [`KEEP`] blobs of `files` (indexed by `by_blob`) that hold every one of `terms` (lower
+/// Up to `KEEP` (30) blobs of `files` (indexed by `by_blob`) that hold every one of `terms` (lower
 /// case, at least 3 characters each), best first: most lines holding every term, then most lines
 /// holding some term, then fewest lines, then blob id. Each with the text read from it.
 pub fn best(

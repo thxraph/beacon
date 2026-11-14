@@ -62,7 +62,7 @@ fn effective(store: &Store, c: &Checkout) -> BTreeMap<String, Hash> {
 }
 
 fn overlay(c: &Checkout) -> BTreeMap<String, Option<Hash>> {
-    git::overlay(c, &|_| false, &HashMap::new())
+    git::overlay_with(c, &|_| false, &HashMap::new(), &HashMap::new())
         .unwrap()
         .files
         .into_iter()
@@ -101,7 +101,6 @@ fn two_worktrees_share_repo_and_blobs() {
     assert_eq!(first.new_blobs, 2);
     assert_eq!(second.overlay, 1);
     assert_eq!(second.new_blobs, 1);
-    assert_eq!(store::pending(&store).unwrap(), 3);
 
     // Both worktrees point at one repo row.
     let db = rusqlite::Connection::open(dir.join("home/index.db")).unwrap();
@@ -114,8 +113,18 @@ fn two_worktrees_share_repo_and_blobs() {
         })
         .unwrap();
     assert_eq!((repos, worktrees), (1, 1));
+    let pending: i64 = db
+        .query_row("SELECT COUNT(*) FROM blob WHERE state = 0", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(pending, 3);
 
-    let blob = git::read_blob(&linked, &hash_object(&repo, "src/c.rs")).unwrap();
+    let blob = git::SharedReader::open(&linked)
+        .unwrap()
+        .reader()
+        .blob(&hash_object(&repo, "src/c.rs"))
+        .unwrap();
     assert_eq!(blob, b"fn c() {}\n");
 }
 
