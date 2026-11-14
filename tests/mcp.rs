@@ -483,3 +483,45 @@ fn start_to_initialize_timing() {
         times[10], times[0], times[19]
     );
 }
+
+/// B2: a tool call on the kept connection while the daemon is stopping (here: finishing a
+/// held request after a shutdown) reconnects, starting a new daemon, instead of failing.
+#[test]
+fn a_call_while_the_daemon_stops_reconnects() {
+    let (_dir, repo, home) = setup("stopping");
+    let _guard = Guard(home.clone());
+    let mut cmd = Command::new(exe());
+    cmd.args(["serve", "--mcp"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TEST_SLEEP", "1")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut mcp = Mcp {
+        stdin: child.stdin.take().unwrap(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        child,
+    };
+    mcp.initialize();
+    let first = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert!(text(&first).contains("src/cart.ts"), "{first}");
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    let old = c.call("ping", Value::Null).unwrap()["pid"].as_u64().unwrap() as u32;
+
+    let mut held = BufReader::new(beacon::ipc::connect(&home).unwrap());
+    let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": 2000}});
+    writeln!(held.get_mut(), "{line}").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.call("shutdown", Value::Null).unwrap();
+
+    let second = mcp.call(3, "locate", json!({"query": "Cart"}));
+    assert_eq!(second["isError"], Value::Null, "{second}");
+    assert!(text(&second).contains("src/cart.ts"), "{second}");
+    let mut rest = String::new();
+    let _ = held.read_line(&mut rest);
+    assert!(!is_alive(old), "the old daemon {old} still runs");
+    mcp.finish();
+}

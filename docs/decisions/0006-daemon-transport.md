@@ -21,5 +21,6 @@ The spec has one long-running daemon per machine that owns the index and serves 
 - The daemon runs in its home folder, so it does not lock the caller's working folder on Windows.
 - In integration tests the current executable is the test binary, so the client also has `Client::connect_exe(home, exe)` and `spawn_detached` takes the executable; `Client::connect(home)` passes the current executable.
 - `shutdown` wakes the blocking accept loop by connecting to its own socket. Connections that are idle when the daemon stops are not waited for; only requests already being handled are.
+- 2026-11-14: a request that arrives on an open connection while the daemon stops is no longer answered "the daemon is stopping": the connection is closed instead. The MCP process reconnects after a lost connection but returned that answer to the agent as a failed tool call, so every session's call failed while a rebuilt binary replaced a daemon that was finishing another session's request.
 - A handler panic is caught and answered as an error. The default panic hook still prints it to stderr, which for a detached daemon goes nowhere.
 - On Windows the daemon is started with `CREATE_BREAKAWAY_FROM_JOB` when the caller's job allows it, so closing one terminal or agent session does not take the shared daemon with it. On Linux it gets its own process group.

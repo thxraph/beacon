@@ -132,7 +132,12 @@ fn serve(state: &State, conn: Stream) {
             continue;
         }
         state.in_flight.fetch_add(1, Ordering::SeqCst);
-        let (response, shutdown) = respond(state, &line);
+        let Some((response, shutdown)) = respond(state, &line) else {
+            // Stopping: close the connection unanswered, so the client reconnects to the next
+            // daemon as it does after any lost connection.
+            state.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return;
+        };
         let mut out = response.to_string();
         out.push('\n');
         let written = reader.get_mut().write_all(out.as_bytes());
@@ -150,8 +155,9 @@ fn serve(state: &State, conn: Stream) {
     }
 }
 
-/// The response to one request line, and whether it asked the daemon to stop.
-fn respond(state: &State, line: &str) -> (Value, bool) {
+/// The response to one request line, and whether it asked the daemon to stop; `None` once the
+/// daemon is stopping.
+fn respond(state: &State, line: &str) -> Option<(Value, bool)> {
     #[derive(Deserialize)]
     struct Request {
         id: Value,
@@ -162,14 +168,14 @@ fn respond(state: &State, line: &str) -> (Value, bool) {
     let req: Request = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(e) => {
-            return (
+            return Some((
                 error(state, Value::Null, format!("bad request: {e}")),
                 false,
-            );
+            ));
         }
     };
     if state.stopping.load(Ordering::SeqCst) {
-        return (error(state, req.id, "the daemon is stopping".into()), false);
+        return None;
     }
     let result = match req.method.as_str() {
         "ping" => Ok(json!({
@@ -178,7 +184,7 @@ fn respond(state: &State, line: &str) -> (Value, bool) {
             "exe_stamp": state.stamp,
             "version": env!("CARGO_PKG_VERSION"),
         })),
-        "shutdown" => return (json!({"id": req.id, "result": {"ok": true}}), true),
+        "shutdown" => return Some((json!({"id": req.id, "result": {"ok": true}}), true)),
         method => match catch_unwind(AssertUnwindSafe(|| (state.handler)(method, req.params))) {
             Ok(r) => r,
             Err(panic) => {
@@ -191,10 +197,10 @@ fn respond(state: &State, line: &str) -> (Value, bool) {
             }
         },
     };
-    match result {
+    Some(match result {
         Ok(v) => (json!({"id": req.id, "result": v}), false),
         Err(e) => (error(state, req.id, format!("{e:#}")), false),
-    }
+    })
 }
 
 fn error(state: &State, id: Value, msg: String) -> Value {
