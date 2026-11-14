@@ -7,7 +7,7 @@ use crate::profile::{Adapter, Loaded, glob};
 use crate::store::File;
 use anyhow::Result;
 use globset::GlobSetBuilder;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Longest summary kept, in characters.
 const SUMMARY_CHARS: usize = 160;
@@ -47,6 +47,38 @@ pub fn module_of<'a>(modules: &'a [Module], path: &str) -> Option<&'a Module> {
         .filter_map(|m| m.holds(path).map(|n| (n, m)))
         .max_by_key(|(n, _)| *n)
         .map(|(_, m)| m)
+}
+
+/// For each path, the index of the module `module_of` gives it, worked out once for a whole
+/// view: scanning every member per file is too slow when test patterns add thousands of
+/// single-file members.
+pub fn owners<'a>(
+    modules: &[Module],
+    paths: impl Iterator<Item = &'a str>,
+) -> HashMap<String, Option<usize>> {
+    let mut exact: HashMap<&str, usize> = HashMap::new();
+    let mut dirs: Vec<(&str, usize)> = Vec::new();
+    for (i, m) in modules.iter().enumerate() {
+        for member in &m.members {
+            if member.ends_with('/') {
+                dirs.push((member, i));
+            } else {
+                exact.insert(member, i);
+            }
+        }
+    }
+    paths
+        .map(|p| {
+            // A single-file member is the whole path, so no folder prefix is longer.
+            let owner = exact.get(p).copied().or_else(|| {
+                dirs.iter()
+                    .filter(|(d, _)| p.starts_with(d))
+                    .max_by_key(|(d, _)| d.len())
+                    .map(|(_, i)| *i)
+            });
+            (p.to_string(), owner)
+        })
+        .collect()
 }
 
 /// The modules of a worktree, sorted by name; none without a profile or an adapter. Files the

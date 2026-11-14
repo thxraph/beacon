@@ -768,3 +768,35 @@ fn pack_lists_the_modules() {
     let out = beacon(&root, &home, &["pack", "cart"]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// The per-view owner table gives every path the module the member scan gives it.
+#[test]
+fn the_owner_table_agrees_with_the_member_scan() {
+    use beacon::modules::{Module, module_of, owners};
+    let module = |name: &str, members: &[&str]| Module {
+        name: name.into(),
+        members: members.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    let modules = vec![
+        module("cart", &["src/cart/", "tests/cart.test.ts"]),
+        module("pay", &["src/cart/pay/", "src/pay/"]),
+    ];
+    let paths = [
+        "src/cart/a.ts",
+        "src/cart/pay/b.ts",
+        "src/pay/c.ts",
+        "tests/cart.test.ts",
+        "src/other.ts",
+    ];
+    let table = owners(&modules, paths.iter().copied());
+    for p in paths {
+        assert_eq!(
+            table[p].map(|i| &modules[i].name),
+            module_of(&modules, p).map(|m| &m.name),
+            "{p}"
+        );
+    }
+    assert_eq!(table["src/cart/pay/b.ts"], Some(1));
+    assert_eq!(table["src/other.ts"], None);
+}

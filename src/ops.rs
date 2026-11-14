@@ -246,10 +246,7 @@ impl Inner {
             return Ok((c.repo.clone(), report));
         }
         let modules = crate::modules::compute(loaded.as_ref(), checkout, &files)?;
-        let repo = Arc::new(Repo {
-            profile: loaded,
-            modules,
-        });
+        let repo = Arc::new(Repo::new(loaded, modules, &files));
         self.repos.insert(
             root.clone(),
             Cached {

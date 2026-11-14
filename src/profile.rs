@@ -8,6 +8,7 @@ use crate::store::{self, Store};
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -225,6 +226,8 @@ pub fn stamp(home: &Path, checkout: &Checkout) -> Stamp {
 pub struct Repo {
     pub profile: Option<Loaded>,
     pub modules: Vec<Module>,
+    /// The owning module's index for every file of the view the modules were computed from.
+    owners: HashMap<String, Option<usize>>,
 }
 
 impl Repo {
@@ -236,7 +239,17 @@ impl Repo {
             None => Vec::new(),
         };
         let modules = modules::compute(profile.as_ref(), checkout, &files)?;
-        Ok(Repo { profile, modules })
+        Ok(Repo::new(profile, modules, &files))
+    }
+
+    /// A repo setup for the view `files`, the one `modules` were computed from.
+    pub fn new(profile: Option<Loaded>, modules: Vec<Module>, files: &[store::File]) -> Repo {
+        let owners = modules::owners(&modules, files.iter().map(|f| f.path.as_str()));
+        Repo {
+            profile,
+            modules,
+            owners,
+        }
     }
 
     /// The budget of `locate` and `read` when a call gives none.
@@ -265,7 +278,11 @@ impl Repo {
 
     /// The module with the longest member prefix holding the path.
     pub fn module_of(&self, path: &str) -> Option<&Module> {
-        modules::module_of(&self.modules, path)
+        match self.owners.get(path) {
+            Some(owner) => owner.map(|i| &self.modules[i]),
+            // Not a file of the view the modules were computed from.
+            None => modules::module_of(&self.modules, path),
+        }
     }
 
     /// The error for a repo without modules: no adapter, or an adapter that found none.
