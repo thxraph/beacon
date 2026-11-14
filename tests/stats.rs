@@ -287,7 +287,7 @@ fn an_empty_home_gives_empty_answers() {
     assert_eq!(o["totals"]["repos"], json!(0), "{o}");
     assert_eq!(o["totals"]["files"], json!(0));
     assert_eq!(o["attention"], json!([]));
-    assert_eq!(o["index"]["parts"].as_array().unwrap().len(), 6);
+    assert_eq!(o["index"]["parts"].as_array().unwrap().len(), 7);
 
     let b = stats(&home, "stats.baseline", json!({}));
     assert_eq!(b["file"], Value::Null);
@@ -334,6 +334,7 @@ fn overview_counts_the_index_and_says_what_needs_attention() {
         [
             "search text",
             "symbols",
+            "symbol uses",
             "doc sections",
             "views",
             "the rest",

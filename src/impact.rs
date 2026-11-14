@@ -6,9 +6,11 @@ use crate::locate::{file_text, worktree};
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
+use crate::symgraph::{self, SymbolGraph};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Most tests listed and put in the `run:` command.
 const MAX_TESTS: usize = 20;
@@ -29,6 +31,10 @@ pub struct Graph {
     paths: Vec<String>,
     /// For each path, the indexes of the paths that import it, sorted, without repeats.
     importers: Vec<Vec<u32>>,
+    /// For each path, the indexes of the paths it imports, sorted, without repeats.
+    imports: Vec<Vec<u32>>,
+    /// Workspace package name to its entry file.
+    entries: HashMap<String, String>,
 }
 
 impl Graph {
@@ -79,14 +85,52 @@ impl Graph {
                 }
             }
         }
-        for list in &mut importers {
+        let mut imports: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
+        for (to, list) in importers.iter_mut().enumerate() {
             list.sort_unstable();
             list.dedup();
+            for &from in list.iter() {
+                imports[from as usize].push(to as u32);
+            }
         }
         Ok(Graph {
             paths: files.into_iter().map(|f| f.path).collect(),
             importers,
+            imports,
+            entries,
         })
+    }
+
+    /// The view's paths, sorted.
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    /// Workspace package name to its entry file.
+    pub fn entries(&self) -> &HashMap<String, String> {
+        &self.entries
+    }
+
+    /// The files `path` imports, sorted.
+    pub fn imports(&self, path: &str) -> Vec<&str> {
+        match self.paths.binary_search_by(|p| p.as_str().cmp(path)) {
+            Ok(i) => self.imports[i]
+                .iter()
+                .map(|&j| self.paths[j as usize].as_str())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Every import edge as (importing file, imported file), by importing file.
+    pub fn edges(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.imports
+            .iter()
+            .enumerate()
+            .flat_map(move |(from, list)| {
+                list.iter()
+                    .map(move |&to| (self.paths[from].as_str(), self.paths[to as usize].as_str()))
+            })
     }
 
     /// The files that import `path`, sorted.
@@ -178,23 +222,50 @@ pub fn resolve<'a>(
         .map(String::as_str)
 }
 
-/// What one file contributes to the answer.
+/// What one file or symbol contributes to the answer.
 struct Section {
     /// Its path line, or a symbol's pointer line.
     head: String,
     path: String,
-    /// Direct importers, non-test files first, each group by path.
-    importers: Vec<String>,
-    tested_importers: usize,
+    /// The line before the list: who imports or uses it, or that nothing does.
+    count: String,
+    /// Importers or users, non-test ones first.
+    list: Vec<String>,
+    /// Neither importers or users nor tests.
+    nothing: bool,
+    /// `imports` for a file, `uses` for a symbol.
+    verb: &'static str,
     /// Tests to run, with why each is there.
     tests: Vec<(String, &'static str)>,
 }
+
+/// What a symbol answer is based on and what it cannot see.
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, dynamic import(), path aliases, external packages";
 
 pub fn impact(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
     graph: &Graph,
+    t: &Target,
+) -> Result<String> {
+    impact_with(
+        store,
+        checkout,
+        repo,
+        graph,
+        &mut || Ok(Arc::new(SymbolGraph::build(store, checkout, graph)?)),
+        t,
+    )
+}
+
+/// `impact`, with the symbol graph from `symbols`, asked for only when the target is a symbol.
+pub fn impact_with(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    graph: &Graph,
+    symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
     t: &Target,
 ) -> Result<String> {
     let budget = t.budget.unwrap_or(repo.budget());
@@ -241,48 +312,78 @@ pub fn impact(
                 definers.push((s.exported, f, s.clone()));
             }
         }
+        // A plain name answers for top-level symbols when there are any, else for methods.
+        let resolved = parent.is_none() && definers.iter().any(|d| d.2.parent.is_none());
+        if resolved {
+            definers.retain(|d| d.2.parent.is_none());
+        }
         definers.sort_by(|a, b| (!a.0, &a.1.path, a.2.start).cmp(&(!b.0, &b.1.path, b.2.start)));
         let mut seen = HashSet::new();
         definers.retain(|d| seen.insert(d.1.path.clone()));
         if definers.is_empty() {
             return Ok(format!("no file or symbol matches {raw}"));
         }
-        first = format!("approximate: files that import the defining file and mention {name}");
+        first = if resolved {
+            RESOLVED.to_string()
+        } else {
+            format!("approximate: users of its class that mention {name}; {RESOLVED}")
+        };
         if definers.len() > MAX_DEFINERS {
             first.push_str(&format!(
                 "\n… {} more files define {name}",
                 definers.len() - MAX_DEFINERS
             ));
         }
+        let sg = symbols()?;
         let reader = SharedReader::open(checkout)?.reader();
-        let mut mentions: HashMap<String, bool> = HashMap::new();
-        let mut mentioned = |p: &str| -> bool {
-            if let Some(&m) = mentions.get(p) {
-                return m;
-            }
-            let m = by_path
-                .get(p)
-                .and_then(|f| file_text(&reader, f).ok().flatten())
-                .is_some_and(|text| text.contains(name));
-            mentions.insert(p.to_string(), m);
-            m
-        };
+        let mut texts: HashMap<String, Option<String>> = HashMap::new();
         for (_, f, s) in definers.iter().take(MAX_DEFINERS) {
             let body =
                 pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());
             let head = pointer::format(&f.path, s.start, s.end, &body, &f.hash);
-            sections.push(section(
-                head,
-                &f.path,
-                &files,
-                graph,
-                &is_test,
-                &mut mentioned,
-            ));
+            // The node whose users count: the symbol, or for a method its class.
+            let class = s.parent.as_deref().unwrap_or(&s.name);
+            let node = sg.file_of(&f.path).and_then(|i| {
+                let file = &sg.files()[i];
+                file.symbols()
+                    .position(|x| {
+                        x.parent.is_none()
+                            && x.name == class
+                            && (s.parent.is_some() || x.start == s.start)
+                    })
+                    .map(|k| sg.symbol_node(i, k))
+            });
+            let mut users: Vec<symgraph::Node> = node
+                .map(|n| sg.used_by(n).iter().map(|&u| sg.node(u)).collect())
+                .unwrap_or_default();
+            if s.parent.is_some() {
+                users.retain(|u| {
+                    let gf = &sg.files()[u.file];
+                    let text = texts.entry(gf.path.clone()).or_insert_with(|| {
+                        by_path
+                            .get(gf.path.as_str())
+                            .and_then(|f| file_text(&reader, f).ok().flatten())
+                    });
+                    let Some(text) = text else { return false };
+                    match u.symbol {
+                        Some(k) => {
+                            let x = gf.symbol(k);
+                            let lines: Vec<&str> = text
+                                .lines()
+                                .skip(x.start.saturating_sub(1))
+                                .take(x.end + 1 - x.start)
+                                .collect();
+                            lines.iter().any(|l| l.contains(name))
+                        }
+                        None => text.contains(name),
+                    }
+                });
+            }
+            sections.push(symbol_section(head, &f.path, &files, graph, &sg, users));
         }
     }
 
-    // Fixed lines are always kept; importer lists share what the budget leaves.
+    // Fixed lines are always kept; importer and user lists share what the budget leaves.
     let mut run_tests: Vec<&str> = Vec::new();
     let mut parts: Vec<(String, Vec<String>)> = Vec::new();
     for s in &sections {
@@ -291,21 +392,9 @@ pub fn impact(
                 run_tests.push(p);
             }
         }
-        let mut fixed = vec![s.head.clone()];
-        let nothing = s.importers.is_empty() && s.tests.is_empty();
-        fixed.push(match s.importers.len() {
-            _ if nothing => format!("nothing imports {} and no test covers it", s.path),
-            0 => "nothing imports it".to_string(),
-            n => {
-                let mut line = format!("imported by {n} file{}", if n == 1 { "" } else { "s" });
-                if s.tested_importers > 0 {
-                    line.push_str(&format!(", {} of them tests", s.tested_importers));
-                }
-                line + ":"
-            }
-        });
-        let importers = s.importers.iter().map(|p| format!("  {p}")).collect();
-        parts.push((fixed.join("\n"), importers));
+        let fixed = [s.head.clone(), s.count.clone()];
+        let list = s.list.iter().map(|p| format!("  {p}")).collect();
+        parts.push((fixed.join("\n"), list));
         let mut after = Vec::new();
         if s.tests.is_empty() {
             match repo.module_of(&s.path) {
@@ -318,11 +407,11 @@ pub fn impact(
                         })
                         .count();
                     after.push(format!(
-                        "no test imports it; module {0} has {n} test files (pack {0})",
-                        m.name
+                        "no test {1} it; module {0} has {n} test files (pack {0})",
+                        m.name, s.verb
                     ));
                 }
-                None if !nothing => after.push("no test imports it".to_string()),
+                None if !s.nothing => after.push(format!("no test {} it", s.verb)),
                 None => {}
             }
         } else {
@@ -387,6 +476,22 @@ pub fn impact(
     Ok(out.join("\n"))
 }
 
+/// Test files beside `path` whose name starts with its name minus the last extension and a
+/// `.`, by path.
+fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    // `user.service.ts` has `user.service.spec.ts`, not `user.controller.spec.ts`.
+    let prefix = format!("{}.", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
+    files
+        .iter()
+        .filter(|f| {
+            let (d, n) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
+            d == dir && n.starts_with(&prefix) && f.kind == "test" && f.path != path
+        })
+        .map(|f| f.path.as_str())
+        .collect()
+}
+
 /// The importers and tests of one file, counting only importers `keep` accepts. Tests: test
 /// files beside it whose name starts with its name minus the last extension and a `.`, test
 /// files importing it, test files importing one of
@@ -402,15 +507,11 @@ fn section(
     let mut direct = graph.importers(path);
     direct.retain(|p| keep(p));
     let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| is_test(p));
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    // `user.service.ts` has `user.service.spec.ts`, not `user.controller.spec.ts`.
-    let prefix = format!("{}.", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
     let mut out: Vec<(String, &'static str)> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::from([path]);
-    for f in files {
-        let (d, n) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-        if d == dir && n.starts_with(&prefix) && f.kind == "test" && seen.insert(&f.path) {
-            out.push((f.path.clone(), "same name"));
+    for p in same_name_tests(path, files) {
+        if seen.insert(p) {
+            out.push((p.to_string(), "same name"));
         }
     }
     for &p in &tests {
@@ -428,11 +529,115 @@ fn section(
             out.push((p.to_string(), "imports an importer"));
         }
     }
+    let nothing = direct.is_empty() && out.is_empty();
+    let count = match direct.len() {
+        _ if nothing => format!("nothing imports {path} and no test covers it"),
+        0 => "nothing imports it".to_string(),
+        n => {
+            let mut line = format!("imported by {n} file{}", if n == 1 { "" } else { "s" });
+            if !tests.is_empty() {
+                line.push_str(&format!(", {} of them tests", tests.len()));
+            }
+            line + ":"
+        }
+    };
     Section {
         head,
         path: path.to_string(),
-        tested_importers: tests.len(),
-        importers: code.into_iter().chain(tests).map(str::to_string).collect(),
+        count,
+        list: code.into_iter().chain(tests).map(str::to_string).collect(),
+        nothing,
+        verb: "imports",
+        tests: out,
+    }
+}
+
+/// The users and tests of one symbol defined in `path`. Users: non-test ones first, then tests,
+/// each by path then line, a file-level use as the path alone. Tests: test files beside it by
+/// name, test files that use it, test files importing a file that uses it.
+fn symbol_section(
+    head: String,
+    path: &str,
+    files: &[File],
+    graph: &Graph,
+    sg: &SymbolGraph,
+    users: Vec<symgraph::Node>,
+) -> Section {
+    let mut users: Vec<(bool, &str, usize, String)> = users
+        .into_iter()
+        .map(|u| {
+            let f = &sg.files()[u.file];
+            match u.symbol {
+                Some(k) => {
+                    let s = f.symbol(k);
+                    let label = match &s.parent {
+                        Some(p) => format!("{p}.{}", s.name),
+                        None => s.name.clone(),
+                    };
+                    let line = format!("{}:{}-{}  {label}", f.path, s.start, s.end);
+                    (f.is_test(), f.path.as_str(), s.start, line)
+                }
+                None => (f.is_test(), f.path.as_str(), 0, f.path.clone()),
+            }
+        })
+        .collect();
+    users.sort();
+    let user_files: BTreeSet<(bool, &str)> = users.iter().map(|u| (u.0, u.1)).collect();
+    let test_files: Vec<&str> = user_files
+        .iter()
+        .filter(|(t, _)| *t)
+        .map(|(_, p)| *p)
+        .collect();
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::from([path]);
+    for p in same_name_tests(path, files) {
+        if seen.insert(p) {
+            out.push((p.to_string(), "same name"));
+        }
+    }
+    for &p in &test_files {
+        if seen.insert(p) {
+            out.push((p.to_string(), "uses it"));
+        }
+    }
+    let kinds: HashMap<&str, &str> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.kind.as_str()))
+        .collect();
+    let second: BTreeSet<&str> = user_files
+        .iter()
+        .flat_map(|(_, p)| graph.importers(p))
+        .filter(|p| kinds.get(p) == Some(&"test"))
+        .collect();
+    for p in second {
+        if seen.insert(p) {
+            out.push((p.to_string(), "imports a user"));
+        }
+    }
+    let nothing = users.is_empty() && out.is_empty();
+    let count = match users.len() {
+        _ if nothing => "nothing uses it and no test covers it".to_string(),
+        0 => "nothing uses it".to_string(),
+        n => {
+            let f = user_files.len();
+            let mut line = format!(
+                "{n} use{} in {f} file{}",
+                if n == 1 { "" } else { "s" },
+                if f == 1 { "" } else { "s" }
+            );
+            if !test_files.is_empty() {
+                line.push_str(&format!(", {} of them tests", test_files.len()));
+            }
+            line + ":"
+        }
+    };
+    Section {
+        head,
+        path: path.to_string(),
+        count,
+        list: users.into_iter().map(|u| u.3).collect(),
+        nothing,
+        verb: "uses",
         tests: out,
     }
 }

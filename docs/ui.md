@@ -82,7 +82,7 @@ The page can remove index data and edit profiles, so only this machine, and only
 
 ### API
 
-`POST /api/<method>` with a JSON object, answered `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`. The methods are the `repo.*` methods above (`repo.list`, `repo.add`, `repo.remove`, `repo.pause`, `repo.resume`, `repo.worktrees`, `repo.forget`, `repo.sync`, `repo.exclude`, `repo.folders`, `repo.unlisted`), the `stats.*` methods below (`stats.overview`, `stats.activity`, `stats.baseline`, `stats.bench`), plus:
+`POST /api/<method>` with a JSON object, answered `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`. The methods are the `repo.*` methods above (`repo.list`, `repo.add`, `repo.remove`, `repo.pause`, `repo.resume`, `repo.worktrees`, `repo.forget`, `repo.sync`, `repo.exclude`, `repo.folders`, `repo.unlisted`), the `stats.*` methods below (`stats.overview`, `stats.activity`, `stats.baseline`, `stats.bench`), the `graph.*` methods (`graph.modules`, `graph.module`, `graph.file`, `graph.symbol`, `graph.find`; see [architecture.md](architecture.md#the-graph-methods)), plus:
 
 - `daemon`: version, pid, uptime, home folder, list file, index file size.
 - `fs.list {path}`: the folders directly under an absolute `path` (names only, never files or contents), each marked when it holds `.git`, and the parent. Without `path`: the home folder, then the drives on Windows or the root folder elsewhere.
@@ -103,7 +103,7 @@ Charts are inline SVG drawn by the page. Each tool has one colour in every chart
 | Files in views | Paths in all synced worktrees' effective views, summed over worktrees (a file in two worktrees counts twice) |
 | Distinct contents | Rows of `blob`: each distinct file content once, however many worktrees hold it; split into indexed, skipped (binary, too large) and still to index |
 | Symbols, doc sections | Rows of `symbol` and `doc_section` (per distinct content) |
-| Index size, Index file | The pages of `index.db` by table (`dbstat`, write-ahead log included), grouped into search text, symbols, doc sections, views, the rest and free pages; one stacked bar and a table. The file on disk can be smaller while pages sit in the write-ahead log |
+| Index size, Index file | The pages of `index.db` by table (`dbstat`, write-ahead log included), grouped into search text, symbols, symbol uses, doc sections, views, the rest and free pages; one stacked bar and a table. The file on disk can be smaller while pages sit in the write-ahead log |
 | Needs attention | One sentence per problem, with its repo: a repo folder or a worktree that is gone, a folder left out for size (more than 500 untracked files), a profile that does not parse, contents still to index. Or "Nothing needs attention" |
 
 ### Activity (`stats.activity`)

@@ -52,6 +52,9 @@ pub(crate) struct Inner {
     schemas: crate::schema::Cache,
     /// Per worktree root: its import graph and the view hash it was built from.
     graphs: HashMap<String, (u64, Arc<crate::impact::Graph>)>,
+    /// The symbol graphs of the last few worktrees asked about, with the view hash each was
+    /// built from.
+    symbol_graphs: crate::symgraph::Cache<crate::symgraph::SymbolGraph>,
     /// Per worktree root: the store generation right after an indexing run that left nothing
     /// pending, under the profile still loaded. While the generation is the same, indexing
     /// again would find nothing to do.
@@ -158,6 +161,9 @@ impl Ops {
         if crate::stats::is_method(method) {
             return crate::stats::handle(self, method, &params);
         }
+        if crate::graph::is_method(method) {
+            return crate::graph::handle(self, method, &params);
+        }
         if !matches!(
             method,
             "locate" | "read" | "note" | "schema" | "impact" | "pack"
@@ -226,6 +232,29 @@ impl Ops {
             &serde_json::from_value(params)?,
             crate::note::now(),
         )
+    }
+
+    /// Runs `f` on the worktree's store, profile and modules, import graph and symbol graph,
+    /// after refreshing it as the tools do.
+    pub(crate) fn with_graphs<T>(
+        &self,
+        checkout: &Checkout,
+        f: impl FnOnce(&Store, &Repo, &crate::impact::Graph, &crate::symgraph::SymbolGraph) -> Result<T>,
+    ) -> Result<T> {
+        self.with_inner(|inner| {
+            let (repo, _) = inner.setup(&self.home, checkout, Some(self.window))?;
+            inner.prune_if_due()?;
+            let graph = inner.import_graph(checkout)?;
+            let view = inner.repos.get(&checkout.root).map_or(0, |c| c.view);
+            let symbols = symbol_graph(
+                &inner.store,
+                &mut inner.symbol_graphs,
+                checkout,
+                view,
+                &graph,
+            )?;
+            f(&inner.store, &repo, &graph, &symbols)
+        })
     }
 
     /// Runs `f` on `<home>/state.db`, opening it if needed.
@@ -319,19 +348,18 @@ impl Ops {
             "impact" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
-                let view = inner.repos.get(&checkout.root).map_or(0, |c| c.view);
-                let graph = match inner.graphs.get(&checkout.root) {
-                    Some((v, g)) if *v == view => g.clone(),
-                    _ => {
-                        let g = Arc::new(crate::impact::Graph::build(&inner.store, &checkout)?);
-                        inner
-                            .graphs
-                            .insert(checkout.root.clone(), (view, g.clone()));
-                        g
-                    }
-                };
+                let graph = inner.import_graph(&checkout)?;
                 let t = serde_json::from_value(params)?;
-                crate::impact::impact(&inner.store, &checkout, &repo, &graph, &t)?
+                let view = inner.repos.get(&checkout.root).map_or(0, |c| c.view);
+                let (store, cache) = (&inner.store, &mut inner.symbol_graphs);
+                crate::impact::impact_with(
+                    store,
+                    &checkout,
+                    &repo,
+                    &graph,
+                    &mut || symbol_graph(store, cache, &checkout, view, &graph),
+                    &t,
+                )?
             }
             _ => bail!("unknown method {method}"),
         };
@@ -348,8 +376,22 @@ impl Inner {
             pruned: None,
             schemas: Default::default(),
             graphs: HashMap::new(),
+            symbol_graphs: Default::default(),
             indexed_at: HashMap::new(),
         })
+    }
+
+    /// The worktree's import graph, built again when its view changed since.
+    fn import_graph(&mut self, checkout: &Checkout) -> Result<Arc<crate::impact::Graph>> {
+        let view = self.repos.get(&checkout.root).map_or(0, |c| c.view);
+        if let Some((v, g)) = self.graphs.get(&checkout.root)
+            && *v == view
+        {
+            return Ok(g.clone());
+        }
+        let g = Arc::new(crate::impact::Graph::build(&self.store, checkout)?);
+        self.graphs.insert(checkout.root.clone(), (view, g.clone()));
+        Ok(g)
     }
 
     /// `beacon index`: refreshes the worktree now, then prunes the store.
@@ -369,6 +411,7 @@ impl Inner {
         self.repos.remove(root);
         self.schemas.forget(root);
         self.graphs.remove(root);
+        self.symbol_graphs.forget(root);
         self.indexed_at.remove(root);
     }
 
@@ -581,6 +624,22 @@ impl Inner {
         }
         Ok(out)
     }
+}
+
+/// The worktree's symbol graph from `cache`, built from the store when it holds none for `view`.
+fn symbol_graph(
+    store: &Store,
+    cache: &mut crate::symgraph::Cache<crate::symgraph::SymbolGraph>,
+    checkout: &Checkout,
+    view: u64,
+    graph: &crate::impact::Graph,
+) -> Result<Arc<crate::symgraph::SymbolGraph>> {
+    cache.get(&checkout.root, view, || {
+        let mut lap = crate::trace::Lap::start();
+        let g = crate::symgraph::SymbolGraph::build(store, checkout, graph);
+        lap.lap("symbol_graph");
+        g
+    })
 }
 
 /// How `beacon index` and `beacon status` name an untracked folder the sync left out.

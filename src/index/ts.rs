@@ -1,17 +1,52 @@
 //! Symbols and import specifiers for TypeScript, TSX and JavaScript.
 
+use super::uses::{Binding, Export, Use, Uses};
 use super::{Extracted, Symbol, first_line, node_text, tidy};
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
-    let mut out = Extracted::default();
-    top_level(tree.root_node(), src, &mut out.symbols);
-    imports(tree.root_node(), src, &mut out.imports);
-    out
+    let mut out = Out::default();
+    top_level(tree.root_node(), src, &mut out);
+    let mut imports_found = Vec::new();
+    imports(tree.root_node(), src, &mut imports_found);
+    let mut uses = Uses::default();
+    let statements = statements(tree.root_node());
+    for st in &statements {
+        if st.kind() == "import_statement" {
+            bindings(*st, src, &mut uses.bindings);
+        }
+    }
+    for st in &statements {
+        if st.kind() == "export_statement" {
+            exports(*st, src, &uses.bindings, &mut uses.exports);
+        }
+    }
+    uses.uses = references(tree.root_node(), src, &out, &uses.bindings);
+    Extracted {
+        symbols: out.symbols,
+        imports: imports_found,
+        uses,
+    }
+}
+
+/// The symbols found so far, and for each the node whose text belongs to it.
+#[derive(Default)]
+struct Out {
+    symbols: Vec<Symbol>,
+    /// Node id to the symbol's position in `symbols`.
+    owners: HashMap<usize, u32>,
+}
+
+impl Out {
+    fn push(&mut self, node: Node, s: Symbol) {
+        self.owners.insert(node.id(), self.symbols.len() as u32);
+        self.symbols.push(s);
+    }
 }
 
 /// Statements of the program; statements inside a top-level error node are still looked at.
-fn top_level(node: Node, src: &[u8], out: &mut Vec<Symbol>) {
+fn top_level(node: Node, src: &[u8], out: &mut Out) {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.is_error() {
@@ -29,7 +64,7 @@ fn top_level(node: Node, src: &[u8], out: &mut Vec<Symbol>) {
 }
 
 /// `export default function …` or `export default class …` given as an expression.
-fn default_export(value: Node, outer: Node, src: &[u8], out: &mut Vec<Symbol>) {
+fn default_export(value: Node, outer: Node, src: &[u8], out: &mut Out) {
     let name = || {
         value
             .child_by_field_name("name")
@@ -37,7 +72,10 @@ fn default_export(value: Node, outer: Node, src: &[u8], out: &mut Vec<Symbol>) {
     };
     match value.kind() {
         "function_expression" | "function" | "generator_function" => {
-            out.push(with_body("function", name(), value, outer, true, src));
+            out.push(
+                value,
+                with_body("function", name(), value, outer, true, src),
+            );
         }
         "class" => class(name(), value, outer, true, src, out),
         _ => {}
@@ -45,12 +83,12 @@ fn default_export(value: Node, outer: Node, src: &[u8], out: &mut Vec<Symbol>) {
 }
 
 /// One declaration; `outer` is the statement that holds it (the export, if any).
-fn declaration(decl: Node, outer: Node, exported: bool, src: &[u8], out: &mut Vec<Symbol>) {
+fn declaration(decl: Node, outer: Node, exported: bool, src: &[u8], out: &mut Out) {
     let name = |d: Node| d.child_by_field_name("name").map(|n| node_text(src, n));
     match decl.kind() {
         "function_declaration" | "generator_function_declaration" => {
             if let Some(n) = name(decl) {
-                out.push(with_body("function", n, decl, outer, exported, src));
+                out.push(decl, with_body("function", n, decl, outer, exported, src));
             }
         }
         "class_declaration" | "abstract_class_declaration" => {
@@ -60,17 +98,17 @@ fn declaration(decl: Node, outer: Node, exported: bool, src: &[u8], out: &mut Ve
         }
         "interface_declaration" => {
             if let Some(n) = name(decl) {
-                out.push(with_body("interface", n, decl, outer, exported, src));
+                out.push(decl, with_body("interface", n, decl, outer, exported, src));
             }
         }
         "enum_declaration" => {
             if let Some(n) = name(decl) {
-                out.push(with_body("enum", n, decl, outer, exported, src));
+                out.push(decl, with_body("enum", n, decl, outer, exported, src));
             }
         }
         "type_alias_declaration" => {
             if let Some(n) = name(decl) {
-                out.push(first_line_symbol("type", n, outer, exported, src));
+                out.push(decl, first_line_symbol("type", n, outer, exported, src));
             }
         }
         "lexical_declaration" | "variable_declaration" => {
@@ -96,13 +134,10 @@ fn declaration(decl: Node, outer: Node, exported: bool, src: &[u8], out: &mut Ve
                     )
                 });
                 let kind = if is_function { "function" } else { "const" };
-                out.push(first_line_symbol(
-                    kind,
-                    node_text(src, n),
-                    outer,
-                    exported,
-                    src,
-                ));
+                out.push(
+                    d,
+                    first_line_symbol(kind, node_text(src, n), outer, exported, src),
+                );
             }
         }
         _ => {}
@@ -110,8 +145,11 @@ fn declaration(decl: Node, outer: Node, exported: bool, src: &[u8], out: &mut Ve
 }
 
 /// The class and its methods, getters, setters and constructor.
-fn class(name: String, decl: Node, outer: Node, exported: bool, src: &[u8], out: &mut Vec<Symbol>) {
-    out.push(with_body("class", name.clone(), decl, outer, exported, src));
+fn class(name: String, decl: Node, outer: Node, exported: bool, src: &[u8], out: &mut Out) {
+    out.push(
+        decl,
+        with_body("class", name.clone(), decl, outer, exported, src),
+    );
     let Some(body) = decl.child_by_field_name("body") else {
         return;
     };
@@ -123,7 +161,7 @@ fn class(name: String, decl: Node, outer: Node, exported: bool, src: &[u8], out:
         if let Some(n) = member.child_by_field_name("name") {
             let mut s = with_body("method", node_text(src, n), member, member, exported, src);
             s.parent = Some(name.clone());
-            out.push(s);
+            out.push(member, s);
         }
     }
 }
@@ -273,8 +311,15 @@ fn imports(root: Node, src: &[u8], out: &mut Vec<String>) {
 }
 
 fn push_string(node: Node, src: &[u8], out: &mut Vec<String>) {
+    if let Some(s) = string_value(node, src) {
+        out.push(s);
+    }
+}
+
+/// The text inside a string literal's quotes.
+fn string_value(node: Node, src: &[u8]) -> Option<String> {
     if node.kind() != "string" {
-        return;
+        return None;
     }
     let text = node_text(src, node);
     // By character: a string with no closing quote ends in whatever was typed.
@@ -282,6 +327,407 @@ fn push_string(node: Node, src: &[u8], out: &mut Vec<String>) {
     if let (Some(open), Some(close)) = (chars.next(), chars.next_back())
         && close == open
     {
-        out.push(chars.as_str().to_string());
+        return Some(chars.as_str().to_string());
+    }
+    None
+}
+
+/// The program's statements, those inside a top-level error node included.
+fn statements(root: Node) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        if child.is_error() {
+            out.extend(statements(child));
+        } else {
+            out.push(child);
+        }
+    }
+    out
+}
+
+/// An import or export name: an identifier, or a string literal's text.
+fn name_text(node: Node, src: &[u8]) -> Option<String> {
+    match node.kind() {
+        "string" => string_value(node, src),
+        _ => Some(node_text(src, node)),
+    }
+}
+
+/// The bindings of one `import` statement with a source; `import x = require(…)` has none.
+fn bindings(st: Node, src: &[u8], out: &mut Vec<Binding>) {
+    let Some(spec) = st
+        .child_by_field_name("source")
+        .and_then(|s| string_value(s, src))
+    else {
+        return;
+    };
+    let mut push = |local: String, imported: &str| {
+        out.push(Binding {
+            local,
+            imported: imported.to_string(),
+            spec: spec.clone(),
+        })
+    };
+    let mut cursor = st.walk();
+    for clause in st.named_children(&mut cursor) {
+        if clause.kind() != "import_clause" {
+            continue;
+        }
+        let mut cursor = clause.walk();
+        for c in clause.named_children(&mut cursor) {
+            match c.kind() {
+                "identifier" => push(node_text(src, c), "default"),
+                "namespace_import" => {
+                    if let Some(id) = c.named_child(0) {
+                        push(node_text(src, id), "*");
+                    }
+                }
+                "named_imports" => {
+                    let mut cursor = c.walk();
+                    for s in c.named_children(&mut cursor) {
+                        let Some(name) = s
+                            .child_by_field_name("name")
+                            .and_then(|n| name_text(n, src))
+                        else {
+                            continue;
+                        };
+                        let local = s
+                            .child_by_field_name("alias")
+                            .map_or(name.clone(), |a| node_text(src, a));
+                        push(local, &name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The rows of one `export` statement that is not a plain declaration.
+fn exports(st: Node, src: &[u8], bindings: &[Binding], out: &mut Vec<Export>) {
+    let (mut is_default, mut star) = (false, false);
+    let mut cursor = st.walk();
+    for c in st.children(&mut cursor) {
+        match c.kind() {
+            "default" => is_default = true,
+            "*" => star = true,
+            _ => {}
+        }
+    }
+    let specifiers = |clause: Node| -> Vec<(String, String)> {
+        let mut cursor = clause.walk();
+        clause
+            .named_children(&mut cursor)
+            .filter_map(|s| {
+                let name = name_text(s.child_by_field_name("name")?, src)?;
+                let alias = match s.child_by_field_name("alias") {
+                    Some(a) => name_text(a, src)?,
+                    None => name.clone(),
+                };
+                Some((alias, name))
+            })
+            .collect()
+    };
+    let mut cursor = st.walk();
+    let children: Vec<Node> = st.named_children(&mut cursor).collect();
+    if let Some(spec) = st
+        .child_by_field_name("source")
+        .and_then(|s| string_value(s, src))
+    {
+        let mut named = false;
+        for c in &children {
+            match c.kind() {
+                "export_clause" => {
+                    named = true;
+                    for (name, target) in specifiers(*c) {
+                        out.push(Export {
+                            name,
+                            target,
+                            spec: Some(spec.clone()),
+                        });
+                    }
+                }
+                "namespace_export" => {
+                    named = true;
+                    if let Some(name) = c.named_child(0).and_then(|n| name_text(n, src)) {
+                        out.push(Export {
+                            name,
+                            target: "*".to_string(),
+                            spec: Some(spec.clone()),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if star && !named {
+            out.push(Export {
+                name: "*".to_string(),
+                target: "*".to_string(),
+                spec: Some(spec),
+            });
+        }
+        return;
+    }
+    // A local name stands for its import binding when it is one.
+    let local = |name: String, target: String| match bindings.iter().find(|b| b.local == target) {
+        Some(b) => Export {
+            name,
+            target: b.imported.clone(),
+            spec: Some(b.spec.clone()),
+        },
+        None => Export {
+            name,
+            target,
+            spec: None,
+        },
+    };
+    for c in &children {
+        if c.kind() == "export_clause" {
+            for (name, target) in specifiers(*c) {
+                out.push(local(name, target));
+            }
+        }
+    }
+    if !is_default {
+        return;
+    }
+    if let Some(decl) = st.child_by_field_name("declaration") {
+        if let Some(n) = decl.child_by_field_name("name") {
+            out.push(Export {
+                name: "default".to_string(),
+                target: node_text(src, n),
+                spec: None,
+            });
+        }
+    } else if let Some(v) = st
+        .child_by_field_name("value")
+        .filter(|v| v.kind() == "identifier")
+    {
+        out.push(local("default".to_string(), node_text(src, v)));
+    }
+}
+
+/// For each symbol (and for the file, owner `None`), the import bindings and top-level symbols
+/// of the file it refers to, each (owner, name, member) once, sorted. A reference belongs to the
+/// innermost symbol holding it; a name declared inside a symbol hides the outer one there.
+fn references(root: Node, src: &[u8], out: &Out, bindings: &[Binding]) -> Vec<Use> {
+    // Name to whether it is a namespace binding.
+    let mut wanted: HashMap<String, bool> = out
+        .symbols
+        .iter()
+        .filter(|s| s.parent.is_none())
+        .map(|s| (s.name.clone(), false))
+        .collect();
+    for b in bindings {
+        wanted.insert(b.local.clone(), b.imported == "*");
+    }
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<Use> = Vec::new();
+    let mut declared: HashMap<Option<u32>, HashSet<String>> = HashMap::new();
+    // Declaration names, not references.
+    let mut skip: HashSet<usize> = HashSet::new();
+    // (depth, owner) of the symbols the walk is inside.
+    let mut stack: Vec<(usize, u32)> = Vec::new();
+    let mut cursor = root.walk();
+    let mut depth = 0usize;
+    loop {
+        let node = cursor.node();
+        while stack.last().is_some_and(|(d, _)| *d >= depth) {
+            stack.pop();
+        }
+        let is_owner = match out.owners.get(&node.id()) {
+            Some(&o) => {
+                stack.push((depth, o));
+                true
+            }
+            None => false,
+        };
+        let owner = stack.last().map(|(_, o)| *o);
+        let mut descend = true;
+        match node.kind() {
+            "import_statement" | "export_clause" | "comment" | "string" => descend = false,
+            "export_statement" => {
+                if let Some(v) = node
+                    .child_by_field_name("value")
+                    .filter(|v| v.kind() == "identifier")
+                {
+                    skip.insert(v.id());
+                }
+            }
+            "nested_type_identifier" => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    skip.insert(n.id());
+                }
+            }
+            "identifier" | "type_identifier" | "shorthand_property_identifier" => {
+                if !skip.contains(&node.id()) {
+                    let name = node_text(src, node);
+                    if let Some(&namespace) = wanted.get(&name) {
+                        let member = if namespace {
+                            member_of(node, src)
+                        } else {
+                            None
+                        };
+                        found.push(Use {
+                            owner,
+                            name,
+                            member,
+                        });
+                    }
+                }
+            }
+            _ => {
+                let mut names = Vec::new();
+                declares(node, is_owner, &mut names, &mut skip);
+                if !names.is_empty() {
+                    let set = declared.entry(owner).or_default();
+                    set.extend(names.into_iter().map(|n| node_text(src, n)));
+                }
+            }
+        }
+        if descend && cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                found.retain(|u| {
+                    let hidden = declared.get(&u.owner).is_some_and(|d| d.contains(&u.name));
+                    let itself = u.owner.is_some_and(|o| {
+                        let s = &out.symbols[o as usize];
+                        s.parent.is_none() && s.name == u.name
+                    });
+                    !hidden && !itself
+                });
+                found.sort();
+                found.dedup();
+                return found;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+/// The member read from a namespace binding: `ns.member` as a value, a type or a JSX name.
+fn member_of(node: Node, src: &[u8]) -> Option<String> {
+    let parent = node.parent()?;
+    let field = match parent.kind() {
+        "member_expression" if field_is(parent, "object", node) => "property",
+        "nested_identifier" if field_is(parent, "object", node) => "property",
+        "nested_type_identifier" if field_is(parent, "module", node) => "name",
+        _ => return None,
+    };
+    parent
+        .child_by_field_name(field)
+        .filter(|p| p.kind() != "private_property_identifier")
+        .map(|p| node_text(src, p))
+}
+
+fn field_is(parent: Node, field: &str, node: Node) -> bool {
+    parent
+        .child_by_field_name(field)
+        .is_some_and(|c| c.id() == node.id())
+}
+
+/// The names `node` declares in the scope it is in, added to `names` and their nodes to `skip`.
+/// A symbol's own name is skipped but not declared.
+fn declares<'t>(
+    node: Node<'t>,
+    is_owner: bool,
+    names: &mut Vec<Node<'t>>,
+    skip: &mut HashSet<usize>,
+) {
+    let mut add = |n: Node<'t>, names: &mut Vec<Node<'t>>| {
+        let mut found = Vec::new();
+        pattern_names(n, &mut found);
+        for f in found {
+            skip.insert(f.id());
+            names.push(f);
+        }
+    };
+    match node.kind() {
+        "function_declaration"
+        | "generator_function_declaration"
+        | "function_expression"
+        | "generator_function"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "class"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "type_alias_declaration"
+        | "variable_declarator" => {
+            if let Some(n) = node.child_by_field_name("name") {
+                if is_owner {
+                    skip.insert(n.id());
+                } else {
+                    add(n, names);
+                }
+            }
+        }
+        "required_parameter" | "optional_parameter" => {
+            for field in ["pattern", "name"] {
+                if let Some(n) = node.child_by_field_name(field) {
+                    add(n, names);
+                }
+            }
+        }
+        "arrow_function" => {
+            if let Some(n) = node.child_by_field_name("parameter") {
+                add(n, names);
+            }
+        }
+        "catch_clause" => {
+            if let Some(n) = node.child_by_field_name("parameter") {
+                add(n, names);
+            }
+        }
+        "for_in_statement" => {
+            if node.child_by_field_name("kind").is_some()
+                && let Some(n) = node.child_by_field_name("left")
+            {
+                add(n, names);
+            }
+        }
+        "type_parameter" => {
+            if let Some(n) = node.child_by_field_name("name") {
+                skip.insert(n.id());
+                names.push(n);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The identifiers a binding pattern declares; default values are not part of it.
+fn pattern_names<'t>(node: Node<'t>, out: &mut Vec<Node<'t>>) {
+    match node.kind() {
+        "identifier" | "type_identifier" | "shorthand_property_identifier_pattern" => {
+            out.push(node)
+        }
+        "object_pattern" | "array_pattern" | "rest_pattern" => {
+            let mut cursor = node.walk();
+            for c in node.named_children(&mut cursor) {
+                pattern_names(c, out);
+            }
+        }
+        "pair_pattern" => {
+            if let Some(v) = node.child_by_field_name("value") {
+                pattern_names(v, out);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(l) = node.child_by_field_name("left") {
+                pattern_names(l, out);
+            }
+        }
+        _ => {}
     }
 }

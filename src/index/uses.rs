@@ -1,0 +1,256 @@
+//! What a TypeScript or JavaScript file's symbols use, as written: its import bindings, its
+//! exports that are not a declaration, and per symbol the names it refers to. Stored as one
+//! compact row per blob (`uses`), read whole to build the symbol graph. See decision 0031.
+
+use anyhow::{Result, bail};
+
+/// `import d from 's'` is (`d`, `default`, `s`); `import { b as c }` is (`c`, `b`, `s`);
+/// `import * as ns` is (`ns`, `*`, `s`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub local: String,
+    pub imported: String,
+    pub spec: String,
+}
+
+/// An export that is not a declaration: the exported name, the name it stands for, and the
+/// specifier it comes from, if any (`export * from 's'` is (`*`, `*`, `s`)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Export {
+    pub name: String,
+    pub target: String,
+    pub spec: Option<String>,
+}
+
+/// A name a symbol (by its position in the blob's symbols) or the file itself (`None`) refers
+/// to, with the member read from it when it is a namespace binding.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Use {
+    pub owner: Option<u32>,
+    pub name: String,
+    pub member: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Uses {
+    pub bindings: Vec<Binding>,
+    pub exports: Vec<Export>,
+    pub uses: Vec<Use>,
+}
+
+/// The first byte of an encoded row.
+const VERSION: u8 = 1;
+
+impl Uses {
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty() && self.exports.is_empty() && self.uses.is_empty()
+    }
+
+    /// The compact form: a version byte, a string table, then each list as indexes into it,
+    /// all numbers as LEB128. An optional string or owner is stored plus one, 0 for none.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut strings: Vec<&str> = Vec::new();
+        let mut index: std::collections::HashMap<&str, u64> = Default::default();
+        for s in self.strings() {
+            if !index.contains_key(s) {
+                index.insert(s, strings.len() as u64);
+                strings.push(s);
+            }
+        }
+        let mut out = vec![VERSION];
+        varint(&mut out, strings.len() as u64);
+        for s in &strings {
+            varint(&mut out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let at = |s: &str| index[s];
+        varint(&mut out, self.bindings.len() as u64);
+        for b in &self.bindings {
+            for s in [&b.local, &b.imported, &b.spec] {
+                varint(&mut out, at(s));
+            }
+        }
+        varint(&mut out, self.exports.len() as u64);
+        for e in &self.exports {
+            varint(&mut out, at(&e.name));
+            varint(&mut out, at(&e.target));
+            varint(&mut out, e.spec.as_deref().map_or(0, |s| at(s) + 1));
+        }
+        varint(&mut out, self.uses.len() as u64);
+        for u in &self.uses {
+            varint(&mut out, u.owner.map_or(0, |o| u64::from(o) + 1));
+            varint(&mut out, at(&u.name));
+            varint(&mut out, u.member.as_deref().map_or(0, |s| at(s) + 1));
+        }
+        out
+    }
+
+    /// Every string the lists hold, in order.
+    fn strings(&self) -> impl Iterator<Item = &str> {
+        let b = self
+            .bindings
+            .iter()
+            .flat_map(|b| [b.local.as_str(), b.imported.as_str(), b.spec.as_str()]);
+        let e = self.exports.iter().flat_map(|e| {
+            [
+                Some(e.name.as_str()),
+                Some(e.target.as_str()),
+                e.spec.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+        });
+        let u = self.uses.iter().flat_map(|u| {
+            [Some(u.name.as_str()), u.member.as_deref()]
+                .into_iter()
+                .flatten()
+        });
+        b.chain(e).chain(u)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Uses> {
+        let mut r = Reader { bytes, at: 0 };
+        if r.byte()? != VERSION {
+            bail!("a stored uses row has an unknown version");
+        }
+        let n = r.count()?;
+        let mut strings = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = r.count()?;
+            let end = r.at.checked_add(len).filter(|&e| e <= bytes.len());
+            let Some(end) = end else {
+                bail!("a stored uses row is cut short");
+            };
+            strings.push(String::from_utf8_lossy(&bytes[r.at..end]).into_owned());
+            r.at = end;
+        }
+        let s = |i: u64| -> Result<String> {
+            match strings.get(i as usize) {
+                Some(s) => Ok(s.clone()),
+                None => bail!("a stored uses row names a string it does not hold"),
+            }
+        };
+        let opt = |i: u64| -> Result<Option<String>> {
+            if i == 0 { Ok(None) } else { s(i - 1).map(Some) }
+        };
+        let mut out = Uses::default();
+        for _ in 0..r.count()? {
+            out.bindings.push(Binding {
+                local: s(r.num()?)?,
+                imported: s(r.num()?)?,
+                spec: s(r.num()?)?,
+            });
+        }
+        for _ in 0..r.count()? {
+            out.exports.push(Export {
+                name: s(r.num()?)?,
+                target: s(r.num()?)?,
+                spec: opt(r.num()?)?,
+            });
+        }
+        for _ in 0..r.count()? {
+            let owner = match r.num()? {
+                0 => None,
+                o => Some((o - 1) as u32),
+            };
+            out.uses.push(Use {
+                owner,
+                name: s(r.num()?)?,
+                member: opt(r.num()?)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn varint(out: &mut Vec<u8>, mut n: u64) {
+    loop {
+        let b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn byte(&mut self) -> Result<u8> {
+        let Some(&b) = self.bytes.get(self.at) else {
+            bail!("a stored uses row is cut short");
+        };
+        self.at += 1;
+        Ok(b)
+    }
+
+    fn num(&mut self) -> Result<u64> {
+        let mut n = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            n |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(n);
+            }
+        }
+        bail!("a stored uses row holds a number that is too long")
+    }
+
+    /// A length or count, which cannot exceed the bytes left.
+    fn count(&mut self) -> Result<usize> {
+        let n = self.num()?;
+        if n > self.bytes.len() as u64 {
+            bail!("a stored uses row holds an impossible count");
+        }
+        Ok(n as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_round_trips() {
+        let u = Uses {
+            bindings: vec![Binding {
+                local: "c".into(),
+                imported: "b".into(),
+                spec: "./s".into(),
+            }],
+            exports: vec![
+                Export {
+                    name: "*".into(),
+                    target: "*".into(),
+                    spec: Some("./s".into()),
+                },
+                Export {
+                    name: "default".into(),
+                    target: "foo".into(),
+                    spec: None,
+                },
+            ],
+            uses: vec![
+                Use {
+                    owner: None,
+                    name: "c".into(),
+                    member: None,
+                },
+                Use {
+                    owner: Some(300),
+                    name: "ns".into(),
+                    member: Some("b".into()),
+                },
+            ],
+        };
+        let bytes = u.encode();
+        assert_eq!(Uses::decode(&bytes).unwrap(), u);
+        assert!(Uses::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(Uses::decode(&[]).is_err());
+    }
+}

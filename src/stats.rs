@@ -47,9 +47,10 @@ pub(crate) fn daemon_info(ops: &Ops) -> Value {
 }
 
 /// The parts the index file's bytes are grouped into, in the order they are shown.
-const PARTS: [&str; 6] = [
+const PARTS: [&str; 7] = [
     "search text",
     "symbols",
+    "symbol uses",
     "doc sections",
     "views",
     "the rest",
@@ -61,10 +62,11 @@ fn part_of(name: &str) -> usize {
     match name {
         _ if name.starts_with("text_fts") => 0,
         _ if name.starts_with("symbol") => 1,
-        _ if name.starts_with("doc_section") => 2,
-        "view" | "view_hash" => 3,
-        "(free pages)" => 5,
-        _ => 4,
+        "uses" => 2,
+        _ if name.starts_with("doc_section") => 3,
+        "view" | "view_hash" => 4,
+        "(free pages)" => 6,
+        _ => 5,
     }
 }
 
@@ -72,7 +74,7 @@ fn overview(ops: &Ops) -> Result<Value> {
     let home = ops.home();
     let path = home.join("index.db");
     let file_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-    let mut parts = [0i64; 6];
+    let mut parts = [0i64; PARTS.len()];
     if path.is_file() {
         for (name, bytes) in store::table_sizes(&path)? {
             parts[part_of(&name)] += bytes;

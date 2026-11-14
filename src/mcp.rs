@@ -71,7 +71,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "impact",
-            "description": "Files importing a file or symbol, and the tests to run.",
+            "description": "Users of a file or symbol, and the tests to run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"target": {"type": "string"}, "budget": {"type": "integer"}},

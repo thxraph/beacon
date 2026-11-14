@@ -438,6 +438,8 @@ fn symbols_project() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, dynamic import(), path aliases, external packages";
+
 #[test]
 fn a_symbol_defined_in_two_files() {
     let (_dir, repo, home) = setup("symbol", &symbols_project());
@@ -448,24 +450,24 @@ fn a_symbol_defined_in_two_files() {
     assert_eq!(
         ask(&store, &c, &r, &graph, "format"),
         format!(
-            "approximate: files that import the defining file and mention format
+            "{RESOLVED}
 src/money.ts:2-4  function format(x: number): string  # Formats an amount.  [{money}]
-imported by 1 file:
-  src/cart.ts
+1 use in 1 file:
+  src/cart.ts:2-2  show
 tests to run (2):
   src/money.test.ts  same name
-  src/cart.test.ts  imports an importer
+  src/cart.test.ts  imports a user
 src/dates.ts:1-3  function format(d: Date): string  [{dates}]
-nothing imports src/dates.ts and no test covers it"
+nothing uses it and no test covers it"
         )
     );
     assert_eq!(
         ask(&store, &c, &r, &graph, "Wallet.total"),
         format!(
-            "approximate: files that import the defining file and mention total
+            "approximate: users of its class that mention total; {RESOLVED}
 src/money.ts:11-13  Wallet.total(): number  [{money}]
-imported by 1 file:
-  src/pay.ts
+1 use in 1 file:
+  src/pay.ts:2-2  t
 tests to run (1):
   src/money.test.ts  same name"
         )
@@ -478,6 +480,56 @@ tests to run (1):
         ask(&store, &c, &r, &graph, "src/gone.ts"),
         "no file or symbol matches src/gone.ts"
     );
+}
+
+#[test]
+fn a_symbol_used_only_through_a_barrel() {
+    let (_dir, repo, home) = setup(
+        "barrel",
+        &[
+            (
+                "src/core/price.ts",
+                "export function price(n: number) {\n  return n;\n}\n",
+            ),
+            ("src/core/index.ts", "export * from './price';\n"),
+            (
+                "src/shop/cart.ts",
+                "import { price } from '../core';\n\nexport function total() {\n  return price(2);\n}\n",
+            ),
+            (
+                "src/shop/cart.test.ts",
+                "import { total } from './cart';\ntest('t', () => total());\n",
+            ),
+            (
+                "tests/price.test.ts",
+                "import { price } from '../src/core';\ntest('p', () => price(1));\n",
+            ),
+            // Imports the defining file and contains the word, but uses nothing.
+            (
+                "src/label.ts",
+                "import './core/price';\nexport const label = 'price';\n",
+            ),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let h = &git(&repo, &["hash-object", "src/core/price.ts"])[..7];
+    let expected = format!(
+        "{RESOLVED}
+src/core/price.ts:1-3  function price(n: number)  [{h}]
+2 uses in 2 files, 1 of them tests:
+  src/shop/cart.ts:3-5  total
+  tests/price.test.ts
+tests to run (2):
+  tests/price.test.ts  uses it
+  src/shop/cart.test.ts  imports a user"
+    );
+    assert_eq!(ask(&store, &c, &r, &graph, "price"), expected);
+    drop(store);
+    // The daemon answers the same from the symbol graph it keeps.
+    let out = stdout(&beacon(&repo, &home, &["impact", "price"]));
+    assert_eq!(out, format!("{expected}\n"));
 }
 
 /// Builds the graph of a generated repo of 10,000 files and 40,000 import edges. Run with

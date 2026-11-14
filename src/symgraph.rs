@@ -1,0 +1,473 @@
+//! The symbol graph of one worktree's view: which symbol, or file, uses which. Built from the
+//! stored uses (`index::uses`) by resolving each name through the file's import bindings and
+//! the re-exports of the files they name, and kept in the daemon's memory. See decision 0031.
+
+use crate::git::{Checkout, Hash};
+use crate::impact::{self, Graph};
+use crate::index::uses::Uses;
+use crate::locate::worktree;
+use crate::store::{self, NamedSymbol, Store, StoredSymbol};
+use anyhow::Result;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// Symbol graphs kept in memory, the least recently used dropped first.
+pub const KEEP: usize = 4;
+/// Re-exports followed for one name, at most.
+const MAX_HOPS: usize = 8;
+
+/// An indexed code or test file of the view.
+pub struct GraphFile {
+    pub path: String,
+    pub hash: Hash,
+    pub kind: String,
+    pub lines: usize,
+    pub blob: i64,
+    /// Its symbols in the order the indexer wrote them, shared with the store's memory.
+    symbols: Arc<Vec<NamedSymbol>>,
+}
+
+impl GraphFile {
+    pub fn symbols(&self) -> impl Iterator<Item = &StoredSymbol> {
+        self.symbols.iter().map(|(_, _, s)| s)
+    }
+
+    pub fn symbol(&self, k: usize) -> &StoredSymbol {
+        &self.symbols[k].2
+    }
+
+    pub fn is_test(&self) -> bool {
+        self.kind == "test"
+    }
+}
+
+/// A node: a file (its file-level uses) or one of its symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    pub file: usize,
+    pub symbol: Option<usize>,
+}
+
+/// Nodes are numbered per file in path order: the file's own node, then one per symbol.
+/// Edges are kept both ways as offsets into one list of targets.
+#[derive(Default)]
+pub struct SymbolGraph {
+    files: Vec<GraphFile>,
+    /// The first node of each file, and one past the last node.
+    start: Vec<u32>,
+    out_at: Vec<u32>,
+    out: Vec<u32>,
+    in_at: Vec<u32>,
+    inn: Vec<u32>,
+}
+
+impl SymbolGraph {
+    pub fn files(&self) -> &[GraphFile] {
+        &self.files
+    }
+
+    /// The file's position in `files`.
+    pub fn file_of(&self, path: &str) -> Option<usize> {
+        self.files
+            .binary_search_by(|f| f.path.as_str().cmp(path))
+            .ok()
+    }
+
+    pub fn file_node(&self, file: usize) -> u32 {
+        self.start[file]
+    }
+
+    pub fn symbol_node(&self, file: usize, symbol: usize) -> u32 {
+        self.start[file] + 1 + symbol as u32
+    }
+
+    pub fn node(&self, id: u32) -> Node {
+        let file = self.start.partition_point(|&s| s <= id) - 1;
+        let at = id - self.start[file];
+        Node {
+            file,
+            symbol: (at > 0).then(|| at as usize - 1),
+        }
+    }
+
+    /// The nodes `id` uses, in node order.
+    pub fn uses(&self, id: u32) -> &[u32] {
+        let i = id as usize;
+        &self.out[self.out_at[i] as usize..self.out_at[i + 1] as usize]
+    }
+
+    /// The nodes that use `id`, in node order.
+    pub fn used_by(&self, id: u32) -> &[u32] {
+        let i = id as usize;
+        &self.inn[self.in_at[i] as usize..self.in_at[i + 1] as usize]
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.start.last().copied().unwrap_or(0) as usize
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Bytes the graph holds itself, estimated; the symbols it shares with the store are not
+    /// counted (see `symbol_bytes`).
+    pub fn bytes(&self) -> usize {
+        let files: usize = self
+            .files
+            .iter()
+            .map(|f| std::mem::size_of::<GraphFile>() + f.path.capacity() + f.kind.capacity())
+            .sum();
+        files
+            + 4 * (self.start.capacity()
+                + self.out_at.capacity()
+                + self.out.capacity()
+                + self.in_at.capacity()
+                + self.inn.capacity())
+    }
+
+    /// Bytes of the symbols the graph shares with the store's memory, estimated.
+    pub fn symbol_bytes(&self) -> usize {
+        self.files
+            .iter()
+            .flat_map(|f| f.symbols.iter())
+            .map(|(_, lower, s)| {
+                std::mem::size_of::<NamedSymbol>()
+                    + lower.capacity()
+                    + s.name.capacity()
+                    + s.kind.capacity()
+                    + s.signature.capacity()
+                    + s.parent.as_ref().map_or(0, |p| p.capacity())
+                    + s.doc.as_ref().map_or(0, |d| d.capacity())
+            })
+            .sum()
+    }
+
+    /// Builds the graph of the worktree's view from its stored symbols and uses; `graph` is the
+    /// import graph of the same view, whose workspace package entries resolve specifiers.
+    pub fn build(store: &Store, checkout: &Checkout, graph: &Graph) -> Result<SymbolGraph> {
+        let id = worktree(store, checkout)?;
+        let all = store::files_shared(store, id)?;
+        let paths: HashSet<&str> = all.iter().map(|f| f.path.as_str()).collect();
+        let chosen: Vec<&store::File> = all
+            .iter()
+            .filter(|f| f.indexed && (f.kind == "code" || f.kind == "test"))
+            .collect();
+        let mut blobs: Vec<i64> = chosen.iter().map(|f| f.blob_id).collect();
+        blobs.sort_unstable();
+        blobs.dedup();
+        let symbols = store::symbols_by_blob(store, &blobs)?;
+        let mut rows: HashMap<i64, Uses> = HashMap::new();
+        {
+            let mut stmt = store.conn.prepare(
+                "SELECT u.blob_id, u.data FROM uses u WHERE u.blob_id IN
+                     (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
+            )?;
+            let raw =
+                stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+            for row in raw {
+                let (blob, data) = row?;
+                rows.insert(blob, Uses::decode(&data)?);
+            }
+        }
+        let empty = Arc::new(Vec::new());
+        let files: Vec<GraphFile> = chosen
+            .iter()
+            .map(|f| GraphFile {
+                path: f.path.clone(),
+                hash: f.hash,
+                kind: f.kind.clone(),
+                lines: f.lines,
+                blob: f.blob_id,
+                symbols: symbols.get(&f.blob_id).cloned().unwrap_or(empty.clone()),
+            })
+            .collect();
+        let mut start = Vec::with_capacity(files.len() + 1);
+        let mut next = 0u32;
+        for f in &files {
+            start.push(next);
+            next += 1 + f.symbols.len() as u32;
+        }
+        start.push(next);
+        let mut g = SymbolGraph {
+            files,
+            start,
+            ..SymbolGraph::default()
+        };
+        let no_uses = Uses::default();
+        let data = Data {
+            graph: &g,
+            uses: g
+                .files
+                .iter()
+                .map(|f| rows.get(&f.blob).unwrap_or(&no_uses))
+                .collect(),
+            tops: g.files.iter().map(|f| names(f, false)).collect(),
+            exported: g.files.iter().map(|f| names(f, true)).collect(),
+            index: g
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.path.as_str(), i))
+                .collect(),
+            paths,
+            entries: graph.entries(),
+        };
+        let mut state = State {
+            buf: String::new(),
+            memo: vec![HashMap::new(); g.files.len()],
+            targets: vec![None; g.files.len()],
+            visited: vec![0; g.files.len()],
+            lookup: 0,
+        };
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        for f in 0..g.files.len() {
+            let u = data.uses[f];
+            let count = g.files[f].symbols.len();
+            // Per binding: the node a bare use reaches, and the file it names.
+            let mut bound: HashMap<&str, (Option<u32>, Option<usize>, bool)> = HashMap::new();
+            for b in &u.bindings {
+                let file = data.resolve(&mut state, f, &b.spec);
+                let reached = file.map(|h| {
+                    if b.imported == "*" {
+                        g.file_node(h)
+                    } else {
+                        data.find_top(&mut state, h, &b.imported)
+                            .unwrap_or(g.file_node(h))
+                    }
+                });
+                bound
+                    .entry(b.local.as_str())
+                    .or_insert((reached, file, b.imported == "*"));
+            }
+            for us in &u.uses {
+                let from = match us.owner {
+                    None => g.file_node(f),
+                    Some(k) if (k as usize) < count => g.symbol_node(f, k as usize),
+                    Some(_) => continue,
+                };
+                let to = if let Some(k) = top(&data.tops[f], &us.name) {
+                    Some(g.symbol_node(f, k))
+                } else {
+                    match bound.get(us.name.as_str()) {
+                        Some(&(_, Some(h), true)) => match &us.member {
+                            Some(m) => {
+                                Some(data.find_top(&mut state, h, m).unwrap_or(g.file_node(h)))
+                            }
+                            None => Some(g.file_node(h)),
+                        },
+                        Some(&(reached, _, _)) => reached,
+                        None => None,
+                    }
+                };
+                if let Some(to) = to
+                    && to != from
+                {
+                    edges.push((from, to));
+                }
+            }
+        }
+        drop(data);
+        edges.sort_unstable();
+        edges.dedup();
+        let n = g.node_count();
+        (g.out_at, g.out) = offsets(n, edges.iter().copied());
+        edges.sort_unstable_by_key(|&(a, b)| (b, a));
+        (g.in_at, g.inn) = offsets(n, edges.iter().map(|&(a, b)| (b, a)));
+        Ok(g)
+    }
+}
+
+/// The offsets and targets of `edges`, sorted by source, for `n` nodes.
+fn offsets(n: usize, edges: impl Iterator<Item = (u32, u32)>) -> (Vec<u32>, Vec<u32>) {
+    let mut at = vec![0u32; n + 1];
+    let mut targets = Vec::new();
+    for (from, to) in edges {
+        at[from as usize + 1] += 1;
+        targets.push(to);
+    }
+    for i in 0..n {
+        at[i + 1] += at[i];
+    }
+    targets.shrink_to_fit();
+    (at, targets)
+}
+
+/// The file's top-level symbols (exported ones only with `exported`) by name, sorted, the first
+/// of each name kept.
+fn names(f: &GraphFile, exported: bool) -> Vec<(&str, usize)> {
+    let mut out: Vec<(&str, usize)> = f
+        .symbols()
+        .enumerate()
+        .filter(|(_, s)| s.parent.is_none() && (s.exported || !exported))
+        .map(|(k, s)| (s.name.as_str(), k))
+        .collect();
+    out.sort_by_key(|&(name, k)| (name, k));
+    out.dedup_by_key(|(name, _)| *name);
+    out
+}
+
+fn top(names: &[(&str, usize)], name: &str) -> Option<usize> {
+    names
+        .binary_search_by(|(n, _)| (*n).cmp(name))
+        .ok()
+        .map(|i| names[i].1)
+}
+
+/// What resolution reads.
+struct Data<'a> {
+    graph: &'a SymbolGraph,
+    uses: Vec<&'a Uses>,
+    tops: Vec<Vec<(&'a str, usize)>>,
+    exported: Vec<Vec<(&'a str, usize)>>,
+    index: HashMap<&'a str, usize>,
+    paths: HashSet<&'a str>,
+    entries: &'a HashMap<String, String>,
+}
+
+/// What resolution writes: scratch space, and per file the node each exported name reached.
+struct State {
+    buf: String,
+    memo: Vec<HashMap<String, Option<u32>>>,
+    /// Per file, the file each of its export rows' specifiers names, resolved on first need.
+    targets: Vec<Option<Rc<Vec<Option<usize>>>>>,
+    /// Per file, the lookup that last visited it.
+    visited: Vec<u32>,
+    lookup: u32,
+}
+
+impl Data<'_> {
+    /// The graph file a specifier written in `from` names, through `impact::resolve`.
+    fn resolve(&self, state: &mut State, from: usize, spec: &str) -> Option<usize> {
+        let path = &self.graph.files[from].path;
+        let to = impact::resolve(path, spec, &self.paths, self.entries, &mut state.buf)?;
+        self.index.get(to).copied()
+    }
+
+    /// The node the export `name` of file `g` stands for, remembered per file and name.
+    fn find_top(&self, state: &mut State, g: usize, name: &str) -> Option<u32> {
+        if let Some(&hit) = state.memo[g].get(name) {
+            return hit;
+        }
+        state.lookup += 1;
+        let hit = self.find(state, g, name, 0);
+        state.memo[g].insert(name.to_string(), hit);
+        hit
+    }
+
+    /// The files the export rows of `g` name, in row order.
+    fn targets(&self, state: &mut State, g: usize) -> Rc<Vec<Option<usize>>> {
+        if let Some(t) = &state.targets[g] {
+            return t.clone();
+        }
+        let t: Rc<Vec<Option<usize>>> = Rc::new(
+            self.uses[g]
+                .exports
+                .iter()
+                .map(|e| e.spec.as_ref().and_then(|s| self.resolve(state, g, s)))
+                .collect(),
+        );
+        state.targets[g] = Some(t.clone());
+        t
+    }
+
+    /// The export `name` of file `g`: an exported top-level symbol of that name (for `default`,
+    /// an anonymous default export), else an export row of that name, else each `export *`
+    /// (never for `default`). At most `MAX_HOPS` re-exports deep, and no file twice in one
+    /// lookup.
+    fn find(&self, state: &mut State, g: usize, name: &str, depth: usize) -> Option<u32> {
+        if depth > MAX_HOPS || state.visited[g] == state.lookup {
+            return None;
+        }
+        state.visited[g] = state.lookup;
+        if let Some(k) = top(&self.exported[g], name) {
+            return Some(self.graph.symbol_node(g, k));
+        }
+        let rows = &self.uses[g].exports;
+        if rows.is_empty() {
+            return None;
+        }
+        let targets = self.targets(state, g);
+        for (e, target) in rows.iter().zip(targets.iter()) {
+            if e.name != name {
+                continue;
+            }
+            match (&e.spec, target) {
+                (None, _) => {
+                    if let Some(k) = top(&self.tops[g], &e.target) {
+                        return Some(self.graph.symbol_node(g, k));
+                    }
+                }
+                (Some(_), Some(h)) => {
+                    if e.target == "*" {
+                        return Some(self.graph.file_node(*h));
+                    }
+                    let found = self.find(state, *h, &e.target, depth + 1);
+                    return Some(found.unwrap_or(self.graph.file_node(*h)));
+                }
+                (Some(_), None) => {}
+            }
+        }
+        if name != "default" {
+            for (e, target) in rows.iter().zip(targets.iter()) {
+                if e.name == "*"
+                    && let Some(h) = target
+                    && let Some(found) = self.find(state, *h, name, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The symbol graphs of a few worktrees, each with the view hash it was built from.
+pub struct Cache<T> {
+    /// Least recently used first.
+    entries: Vec<(String, u64, Arc<T>)>,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Cache {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> Cache<T> {
+    /// The graph of `root` built from `view`, built now if there is none or it is of another
+    /// view; keeps at most `KEEP`, dropping the least recently used.
+    pub fn get(
+        &mut self,
+        root: &str,
+        view: u64,
+        build: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        if let Some(i) = self.entries.iter().position(|(r, _, _)| r == root) {
+            let entry = self.entries.remove(i);
+            if entry.1 == view {
+                let g = entry.2.clone();
+                self.entries.push(entry);
+                return Ok(g);
+            }
+        }
+        let g = Arc::new(build()?);
+        self.entries.push((root.to_string(), view, g.clone()));
+        if self.entries.len() > KEEP {
+            self.entries.remove(0);
+        }
+        Ok(g)
+    }
+
+    pub fn forget(&mut self, root: &str) {
+        self.entries.retain(|(r, _, _)| r != root);
+    }
+
+    /// The roots held, least recently used first.
+    pub fn roots(&self) -> Vec<&str> {
+        self.entries.iter().map(|(r, _, _)| r.as_str()).collect()
+    }
+}

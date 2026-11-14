@@ -1,6 +1,7 @@
 mod common;
 
 use beacon::git::{self, Hash};
+use beacon::index::uses::{Binding, Export, Use};
 use beacon::index::{self, Extractor, IndexStats};
 use beacon::store::{self, Store};
 use common::git;
@@ -503,6 +504,147 @@ const notLiteral = require(name);
     }
 }
 
+// --- Uses: import bindings, exports, and what each symbol refers to ---
+
+fn bind(local: &str, imported: &str, spec: &str) -> Binding {
+    Binding {
+        local: local.into(),
+        imported: imported.into(),
+        spec: spec.into(),
+    }
+}
+
+fn export(name: &str, target: &str, spec: Option<&str>) -> Export {
+    Export {
+        name: name.into(),
+        target: target.into(),
+        spec: spec.map(str::to_string),
+    }
+}
+
+fn used(owner: Option<u32>, name: &str, member: Option<&str>) -> Use {
+    Use {
+        owner,
+        name: name.into(),
+        member: member.map(str::to_string),
+    }
+}
+
+#[test]
+fn uses_of_every_binding_and_export_form() {
+    let got = Extractor::default().extract("uses.ts", &fixture("uses.ts"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("lazy", None),
+            ("local", None),
+            ("helper", None),
+            ("shadow", None),
+            ("Box", None),
+            ("open", Some("Box")),
+            ("make", Some("Box")),
+        ]
+    );
+    let u = got.uses;
+    // `import fs = require(…)` and `require(…)` give no binding.
+    assert_eq!(
+        u.bindings,
+        [
+            bind("def", "default", "./def"),
+            bind("a", "a", "./ab"),
+            bind("c", "b", "./ab"),
+            bind("ns", "*", "./ns"),
+            bind("Shape", "Shape", "./types"),
+        ]
+    );
+    assert_eq!(
+        u.exports,
+        [
+            export("aa", "a", Some("./re")),
+            export("*", "*", Some("./star")),
+            export("nsx", "*", Some("./nsx")),
+            // A local name that is an import binding stands for what it imports.
+            export("cc", "b", Some("./ab")),
+            export("localOut", "local", None),
+            export("default", "Box", None),
+        ]
+    );
+    assert_eq!(
+        u.uses,
+        [
+            // Outside every symbol: the file's own.
+            used(None, "a", None),
+            used(Some(1), "def", None),
+            // Type position, a renamed import, a top-level symbol, namespace members in type
+            // and value position.
+            used(Some(2), "Shape", None),
+            used(Some(2), "c", None),
+            used(Some(2), "local", None),
+            used(Some(2), "ns", Some("Kind")),
+            used(Some(2), "ns", Some("make")),
+            // A parameter, a local, a loop variable and a catch parameter hide the imports;
+            // a namespace used bare is the binding alone.
+            used(Some(3), "ns", None),
+            // The class: its heritage and its field, not its methods' uses.
+            used(Some(4), "local", None),
+            used(Some(4), "ns", Some("Sized")),
+            // A method's uses are its own; shorthand properties count, each name once.
+            used(Some(5), "Shape", None),
+            used(Some(5), "a", None),
+            used(Some(5), "helper", None),
+            // `new X` of its own class: not itself.
+            used(Some(6), "Box", None),
+        ]
+    );
+}
+
+#[test]
+fn uses_in_jsx() {
+    let u = Extractor::default()
+        .extract("uses.tsx", &fixture("uses.tsx"))
+        .uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind("React", "default", "react"),
+            bind("useState", "useState", "react"),
+            bind("ui", "*", "./ui"),
+            bind("Card", "default", "./card"),
+        ]
+    );
+    assert_eq!(u.exports, [export("default", "App", None)]);
+    assert_eq!(
+        u.uses,
+        [
+            used(Some(0), "Badge", None),
+            used(Some(0), "Card", None),
+            used(Some(0), "ui", Some("Frame")),
+            used(Some(0), "useState", None),
+            // A default binding read with a dot is not a namespace: no member.
+            used(Some(1), "React", None),
+            used(Some(2), "Panel", None),
+        ]
+    );
+}
+
+#[test]
+fn uses_of_a_file_with_a_syntax_error() {
+    let src = "import { a } from './a';\nexport function ok() {\n  return a;\n}\n\nfunction broken( {\n  return a;\n\nexport const after = a;\n";
+    let got = Extractor::default().extract("a.ts", src.as_bytes());
+    assert_eq!(got.uses.bindings, [bind("a", "a", "./a")]);
+    let ok = got.symbols.iter().position(|s| s.name == "ok").unwrap() as u32;
+    assert!(
+        got.uses.uses.contains(&used(Some(ok), "a", None)),
+        "{:?}",
+        got.uses.uses
+    );
+}
+
 // --- Indexing throwaway repositories ---
 
 fn hash_object(dir: &Path, file: &str) -> Hash {
@@ -917,4 +1059,34 @@ fn contents_the_profile_never_indexes_have_no_rows_and_are_counted_apart() {
         blob_rows(&db, &hash_object(&repo, "src/secret.ts")),
         (1, 1, 0, 1)
     );
+}
+
+#[test]
+fn a_blob_s_uses_go_with_never_index_and_come_back_on_re_index() {
+    let (dir, repo) = setup(
+        "never_uses",
+        &[(
+            "src/secret.ts",
+            b"import { x } from './x';\nexport const s = x;\n",
+        )],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    sync_index_except(&mut store, &repo, &|_| false);
+    let db = Connection::open(db_path(&dir)).unwrap();
+    let rows = |db: &Connection| -> i64 {
+        db.query_row("SELECT COUNT(*) FROM uses", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(rows(&db), 1);
+    let secret = |p: &str| p == "src/secret.ts";
+    sync_index_except(&mut store, &repo, &secret);
+    assert_eq!(rows(&db), 0);
+    sync_index_except(&mut store, &repo, &|_| false);
+    assert_eq!(rows(&db), 1);
+    let data: Vec<u8> = db
+        .query_row("SELECT data FROM uses", [], |r| r.get(0))
+        .unwrap();
+    let uses = index::uses::Uses::decode(&data).unwrap();
+    assert_eq!(uses.bindings, [bind("x", "x", "./x")]);
+    assert_eq!(uses.uses, [used(Some(0), "x", None)]);
 }
