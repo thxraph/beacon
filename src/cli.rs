@@ -76,11 +76,14 @@ pub enum Command {
         #[arg(long = "name", value_name = "NAME", requires = "approve")]
         as_name: Option<String>,
     },
-    /// Returns one symbol's source
+    /// Returns the source of one or more symbols
     Read {
-        /// A pointer or a path
+        /// A pointer, a path (with a symbol) or path#symbol
         target: String,
         symbol: Option<String>,
+        /// A further target, read after the first; repeatable
+        #[arg(long = "and", value_name = "TARGET")]
+        and: Vec<String>,
         #[arg(long)]
         budget: Option<u32>,
         /// Send the source even if this session already got it; the command line is never

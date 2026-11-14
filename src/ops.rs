@@ -156,7 +156,7 @@ impl Ops {
             method,
             "locate" | "read" | "note" | "schema" | "impact" | "pack"
         ) {
-            return self.answer(method, params, &mut None);
+            return self.answer(method, params, &mut None, &mut None);
         }
         let start = Instant::now();
         let session = params["session"].as_str().unwrap_or("cli").to_string();
@@ -166,7 +166,8 @@ impl Ops {
             m.remove("session");
         }
         let mut checkout = None;
-        let result = self.answer(method, params, &mut checkout);
+        let mut full_bytes = None;
+        let result = self.answer(method, params, &mut checkout, &mut full_bytes);
         // A paused or ignored repo's one-line answer is not a call Beacon served.
         if result.is_ok() && checkout.is_none() {
             return result;
@@ -189,6 +190,7 @@ impl Ops {
             tokens: crate::budget::tokens(&served),
             millis: start.elapsed().as_millis() as u64,
             ok: result.is_ok(),
+            full_bytes,
         });
         lap.lap("ledger");
         result
@@ -229,12 +231,14 @@ impl Ops {
         f(guard.as_ref().expect("opened above"))
     }
 
-    /// Answers one request; `checkout` is set once the caller's worktree is found.
+    /// Answers one request; `checkout` is set once the caller's worktree is found, and for
+    /// `read` `full_bytes` to the bytes of the whole files its targets resolved to.
     fn answer(
         &self,
         method: &str,
         params: Value,
         checkout_out: &mut Option<Checkout>,
+        full_bytes: &mut Option<u64>,
     ) -> Result<Value> {
         let Some(cwd) = params["cwd"].as_str() else {
             bail!("the request has no cwd");
@@ -282,9 +286,13 @@ impl Ops {
                 inner.prune_if_due()?;
                 let session = params["session"].as_str().unwrap_or(crate::served::CLI);
                 let again = params["again"].as_bool().unwrap_or(false);
-                let t = serde_json::from_value(params.clone())?;
-                self.served
-                    .read(session, again, &inner.store, &checkout, &repo, &t)?
+                let req = serde_json::from_value(params.clone())?;
+                *full_bytes = Some(0);
+                let (text, bytes) =
+                    self.served
+                        .read(session, again, &inner.store, &checkout, &repo, &req)?;
+                *full_bytes = Some(bytes as u64);
+                text
             }
             "pack" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;

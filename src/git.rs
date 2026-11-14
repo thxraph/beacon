@@ -576,6 +576,24 @@ impl gix::dir::walk::Delegate for Count {
         }
         Action::Continue(())
     }
+
+    /// Never into an ignored folder: with a pathspec, gix would walk into one the pathspec
+    /// matches (as git does for an ignored path named on the command line), and nothing in it
+    /// counts, since git cannot re-include a file below an excluded folder.
+    fn can_recurse(
+        &mut self,
+        entry: gix::dir::EntryRef<'_>,
+        for_deletion: Option<gix::dir::walk::ForDeletionMode>,
+        worktree_root_is_repository: bool,
+    ) -> bool {
+        !matches!(entry.status, DirStatus::Ignored(_))
+            && entry.status.can_recurse(
+                entry.disk_kind,
+                entry.pathspec_match,
+                for_deletion,
+                worktree_root_is_repository,
+            )
+    }
 }
 
 #[derive(Clone)]

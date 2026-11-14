@@ -19,7 +19,7 @@ Six MCP tools. Each has the same command on the command line, so you can see exa
 | Tool | Answers |
 | --- | --- |
 | `locate` | "Where is X" and "how does X work": ranked pointers to symbols, tests or doc sections |
-| `read` | The source of one symbol, from a pointer or a path and a name |
+| `read` | The source of symbols, from several pointers in one call, or a path and a name |
 | `pack` | A module's context: its files, public surface, what it needs, its tests, recorded decisions. `--card` gives just the public surface |
 | `schema` | A table's columns, keys, indexes and references, from the repo's schema dump |
 | `impact` | The files that import a file or symbol, and the tests to run for it |
@@ -49,6 +49,7 @@ Then try it by hand:
 ```
 beacon locate "invitation expiry"
 beacon read src/cart/total.ts cartTotal
+beacon read src/cart/total.ts cartTotal --and src/cart/tax.ts#taxOf
 beacon pack                    # lists the repo's modules
 beacon pack invitations
 beacon schema orders

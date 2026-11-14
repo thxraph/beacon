@@ -136,7 +136,13 @@ fn glob_set(patterns: &[String]) -> Result<GlobSet> {
 pub fn parse(file: &Path) -> Result<Loaded> {
     let what = || format!("profile {}", file.display());
     let text = std::fs::read_to_string(file).with_context(what)?;
-    let profile: Profile = toml::from_str(&text).with_context(what)?;
+    from_text(file, &text)
+}
+
+/// Checks a profile's text; `file` names it in errors.
+pub fn from_text(file: &Path, text: &str) -> Result<Loaded> {
+    let what = || format!("profile {}", file.display());
+    let profile: Profile = toml::from_str(text).with_context(what)?;
     Ok(Loaded {
         file: file.to_path_buf(),
         search: glob_set(&profile.exclude.search).with_context(what)?,
