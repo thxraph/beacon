@@ -11,7 +11,7 @@ beacon baseline --logs <claude logs folder> [--logs ...] [--repo <path>]... [--d
 - `--logs` is a Claude Code project folder such as `~/.claude/projects/D--00-projects-otherapp`.
 - `--repo` keeps only records whose working directory is inside that path (worktrees under it included).
 - The report goes to `~/.beacon/reports/baseline-<date>.md` unless `--out` is given.
-- The same figures are written as JSON beside it, with the extension `json` (`baseline-<date>.json`). `beacon stats baseline` and the page's Token use tab read the newest of these; a report from an older build has no JSON, and `beacon baseline` must be run again to see it there.
+- The same figures are written as JSON beside it, with the extension `json` (`baseline-<date>.json`); when `--out` itself ends in `.json`, the JSON goes to `<stem>.data.json` so it never overwrites the report. The Markdown is rendered from that JSON, so the two always agree. `beacon stats baseline` and the page's Token use tab read the newest of these; a report from an older build has no JSON, and `beacon baseline` must be run again to see it there.
 
 ### Baseline JSON
 
@@ -46,6 +46,8 @@ work/               throwaway worktrees, created and removed by the harness
 
 A failed run never stops the others. Medians in the report count runs where the agent ran and left a transcript.
 
+Setup commands, the agent and the check each run under `timeout_minutes`. At the limit the whole process tree is killed (on Unix the command runs in its own process group and the group gets `SIGKILL`; on Windows `taskkill /T /F`); a setup command that times out fails the run as `setup_failed`, a check that times out is not a pass. Once a command has exited, its output pipes are read for 5 more seconds and what arrived by then is kept: a process the command left running can hold them open. Shell lines (`setup`, `check`) run through `sh -c <line>`, or `cmd /S /C "<line>"` on Windows, so a line may start with a quoted program path.
+
 ### Settings (`bench.toml`)
 
 | Key | Meaning |
@@ -57,8 +59,8 @@ A failed run never stops the others. Medians in the report count runs where the 
 | `args` | Extra agent arguments for both arms |
 | `on_args` | Extra agent arguments for the "on" arm only; required for `--arm on` or `both` |
 | `request_suffix` | Text appended to every request |
-| `check_dir`, `check` | Where and how the check runs; `{files}` is the task's test files relative to `check_dir` |
-| `timeout_minutes` | Wall-clock cap per agent run; default 30 |
+| `check_dir`, `check` | Where and how the check runs; `{files}` is the task's test files relative to `check_dir`, each in double quotes |
+| `timeout_minutes` | Wall-clock cap per setup command, agent run and check; default 30 |
 | `claude_projects` | Override of `~/.claude/projects`, for tests |
 
 A task file has `commit` (the real commit), `request` (what the agent is asked) and `test_files` (paths taken from that commit). Unknown keys are rejected.

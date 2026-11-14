@@ -2,8 +2,9 @@
 //! hand-written contract cards. See docs/architecture.md, "Packs and cards".
 
 use crate::git::{Checkout, Reader, SharedReader};
+use crate::impact;
 use crate::locate::file_text;
-use crate::modules::{Module, read_manifest};
+use crate::modules::{MANIFEST, Module, parse_ts, read_manifest};
 use crate::note::{self, Note};
 use crate::pointer;
 use crate::profile::{Adapter, Repo};
@@ -99,7 +100,10 @@ pub fn pack(
     }
     let Some(name) = r.name.as_deref() else {
         let tasks = taskpack::names(state, checkout)?;
-        return list(&ctx, &tasks, &contract_cards(cards.as_deref()), pack_budget);
+        // A card named like a module or a task pack is never served, so not listed.
+        let mut contract = contract_cards(cards.as_deref());
+        contract.retain(|c| !repo.modules.iter().any(|m| &m.name == c) && !tasks.contains(c));
+        return list(&ctx, &tasks, &contract, pack_budget);
     };
     if let Some(m) = repo.modules.iter().find(|m| m.name == name) {
         return if r.card.unwrap_or(false) {
@@ -190,34 +194,15 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// The file a relative specifier written in `dir` (with a trailing `/`) resolves to.
-    fn resolve(&self, dir: &str, spec: &str) -> Option<usize> {
+    /// The file a relative specifier written in the file `from` resolves to, by `impact`'s
+    /// rules (workspace package names are not followed).
+    fn resolve(&self, paths: &HashSet<&str>, from: &str, spec: &str) -> Option<usize> {
         if !(spec.starts_with("./") || spec.starts_with("../")) {
             return None;
         }
-        let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-        for seg in spec.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop()?;
-                }
-                s => parts.push(s),
-            }
-        }
-        let joined = parts.join("/");
-        let mut candidates = vec![joined.clone()];
-        if let Some(stem) = joined.strip_suffix(".js") {
-            candidates.push(format!("{stem}.ts"));
-            candidates.push(format!("{stem}.tsx"));
-        }
-        for ext in [".ts", ".tsx", "/index.ts"] {
-            candidates.push(format!("{joined}{ext}"));
-        }
-        candidates
-            .iter()
-            .find_map(|c| self.by_path.get(c).copied())
-            .filter(|&i| !self.repo.never_indexed(&self.files[i].path))
+        let packages = HashMap::new();
+        let hit = impact::resolve(from, spec, paths, &packages, &mut String::new())?;
+        (!self.repo.never_indexed(hit)).then(|| self.by_path[hit])
     }
 
     /// A blob's exported top-level symbols, in line order.
@@ -253,7 +238,8 @@ fn cards_dir(home: &Path, repo: &Repo) -> Option<PathBuf> {
     Some(home.join("cards").join(stem))
 }
 
-/// The names of the contract cards, sorted.
+/// The names of the contract cards, sorted: the stems of the `.md` files (that extension
+/// exactly) whose stem is a plain name.
 fn contract_cards(dir: Option<&Path>) -> Vec<String> {
     let Some(Ok(entries)) = dir.map(std::fs::read_dir) else {
         return Vec::new();
@@ -262,19 +248,15 @@ fn contract_cards(dir: Option<&Path>) -> Vec<String> {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "md") && p.is_file())
         .filter_map(|p| Some(p.file_stem()?.to_str()?.to_string()))
+        .filter(|n| taskpack::plain(n))
         .collect();
     names.sort();
     names
 }
 
-/// The contract card's text, if there is one; a name that is not a plain file name has none.
+/// The contract card's text, if `contract_cards` names it.
 fn contract_card(dir: Option<&Path>, name: &str) -> Option<String> {
-    let plain = !name.is_empty()
-        && !name.starts_with('.')
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || "-_.@".contains(c));
-    if !plain {
+    if !contract_cards(dir).iter().any(|n| n == name) {
         return None;
     }
     let text = std::fs::read_to_string(dir?.join(format!("{name}.md"))).ok()?;
@@ -428,18 +410,23 @@ fn surface(ctx: &mut Ctx, m: &Module) -> Result<Option<Vec<Entry>>> {
             .map(|s| (s.start, 0, file, s))
             .collect();
         if let Some(text) = ctx.text(file)? {
+            let paths: HashSet<&str> = ctx.files.iter().map(|f| f.path.as_str()).collect();
             let path = &ctx.files[file].path;
-            let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
             for (line, spec, names) in re_exports(path, &text) {
-                let Some(target) = ctx.resolve(dir, &spec) else {
+                let Some(target) = ctx.resolve(&paths, path, &spec) else {
                     continue;
                 };
                 let symbols = ctx.exported(target)?;
+                // `default` is the target's `export default` symbol, whatever its name.
+                let named = |s: &StoredSymbol, n: &str| match n {
+                    "default" => s.signature.starts_with("export default"),
+                    n => s.name == n,
+                };
                 let picked: Vec<StoredSymbol> = match names {
                     None => symbols,
                     Some(names) => names
                         .iter()
-                        .filter_map(|n| symbols.iter().find(|s| &s.name == n).cloned())
+                        .filter_map(|n| symbols.iter().find(|s| named(s, n)).cloned())
                         .collect(),
                 };
                 for (i, s) in picked.into_iter().enumerate() {
@@ -471,27 +458,13 @@ fn surface(ctx: &mut Ctx, m: &Module) -> Result<Option<Vec<Entry>>> {
 /// The surface file's re-export statements with a source: (line, specifier, the names given,
 /// or `None` for `export *`).
 fn re_exports(path: &str, text: &str) -> Vec<(usize, String, Option<Vec<String>>)> {
-    let ts = [".ts", ".mts", ".cts"].iter().any(|e| path.ends_with(e));
-    let language: tree_sitter::Language = if ts {
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-    } else {
-        tree_sitter_typescript::LANGUAGE_TSX.into()
-    };
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&language)
-        .expect("grammar matches the tree-sitter version");
     let src = text.as_bytes();
-    let Some(tree) = parser.parse(src, None) else {
+    let Some(tree) = parse_ts(path, text) else {
         return Vec::new();
     };
     let unquote = |node: tree_sitter::Node| {
-        let t = String::from_utf8_lossy(&src[node.byte_range()]).into_owned();
-        if node.kind() == "string" && t.len() >= 2 {
-            t[1..t.len() - 1].to_string()
-        } else {
-            t
-        }
+        crate::modules::string(node, src)
+            .unwrap_or_else(|| String::from_utf8_lossy(&src[node.byte_range()]).into_owned())
     };
     let root = tree.root_node();
     let mut out = Vec::new();
@@ -533,7 +506,7 @@ fn slots(ctx: &mut Ctx, m: &Module) -> Result<Vec<String>> {
         .modules
         .manifest
         .clone()
-        .unwrap_or_else(|| "manifest.ts".to_string());
+        .unwrap_or_else(|| MANIFEST.to_string());
     let mut out: Vec<String> = Vec::new();
     for dir in m.members.iter().filter(|d| d.ends_with('/')) {
         let path = format!("{dir}{manifest}");
@@ -574,13 +547,16 @@ fn fit(
             whole: total,
         };
     }
+    // Each name once per file: `export const User` and `export type User` are one name.
     let mut by_file: Vec<(usize, Vec<&Entry>)> = Vec::new();
     for e in entries {
         match by_file.iter_mut().find(|(f, _)| *f == e.file) {
+            Some((_, names)) if names.iter().any(|n| n.name == e.name) => {}
             Some((_, names)) => names.push(e),
             None => by_file.push((e.file, vec![e])),
         }
     }
+    let count: usize = by_file.iter().map(|(_, names)| names.len()).sum();
     for (_, names) in &mut by_file {
         names.sort_by_key(|e| e.group);
     }
@@ -618,7 +594,7 @@ fn fit(
         (lines, shown, used)
     };
     let (lines, shown, whole) = compact(room);
-    if shown == entries.len() {
+    if shown == count {
         return Surface {
             lines,
             left: 0,
@@ -627,10 +603,10 @@ fn fit(
     }
     let whole = compact(usize::MAX).2;
     // The mark with the most digits it can have.
-    let (lines, shown, _) = compact(room.saturating_sub(mark(entries.len(), whole).len() + 1));
+    let (lines, shown, _) = compact(room.saturating_sub(mark(count, whole).len() + 1));
     Surface {
         lines,
-        left: entries.len() - shown,
+        left: count - shown,
         whole,
     }
 }
@@ -851,20 +827,20 @@ fn tests_section(ctx: &Ctx, m: &Module, mine: &[usize]) -> Option<String> {
     Some(out)
 }
 
-/// `decisions:`: the module's decision notes, newest first.
-fn decisions_section(decisions: &[Note]) -> Option<String> {
-    if decisions.is_empty() {
-        return None;
-    }
-    let mut out = "decisions:".to_string();
-    for d in decisions {
-        out.push_str(&format!(
-            "\n  - {} (#{})",
-            shorten(&d.text, DECISION_CHARS),
-            d.id
-        ));
-    }
-    Some(out)
+/// `decisions:`: the module's decision notes, newest first, within `room` bytes: all of them,
+/// or the newest that fit and a line `… N more`; `None` when not one fits.
+fn decisions_section(decisions: &[Note], room: usize) -> Option<String> {
+    let lines: Vec<String> = decisions
+        .iter()
+        .map(|d| format!("\n  - {} (#{})", shorten(&d.text, DECISION_CHARS), d.id))
+        .collect();
+    (1..=lines.len()).rev().find_map(|k| {
+        let mut out = format!("decisions:{}", lines[..k].concat());
+        if k < lines.len() {
+            out.push_str(&format!("\n  … {} more", lines.len() - k));
+        }
+        (out.len() <= room).then_some(out)
+    })
 }
 
 /// `beacon pack <module>`: the title, `requires` and `uses` lines, then the sections `files`,
@@ -887,12 +863,12 @@ fn module_pack(ctx: &mut Ctx, m: &Module, decisions: &[Note], budget: usize) -> 
         .as_ref()
         .map(|e| "\n\nsurface:".len() + 1 + more(e.len()).len());
     // In order; `None` for the surface, which is rendered once the room for it is known.
-    let sections: Vec<Option<String>> = vec![
+    let mut sections: Vec<Option<String>> = vec![
         files_section(ctx, m, &mine),
         None,
         needs_section(ctx, m),
         tests_section(ctx, m, &mine),
-        decisions_section(decisions),
+        decisions_section(decisions, usize::MAX),
     ];
     let present: Vec<bool> = sections
         .iter()
@@ -926,6 +902,15 @@ fn module_pack(ctx: &mut Ctx, m: &Module, decisions: &[Note], budget: usize) -> 
             break;
         }
         match (0..kept.len()).rev().find(|&i| kept[i]) {
+            // The decisions, last, give up their oldest before going whole.
+            Some(4) => {
+                let len = sections[4].as_ref().map_or(0, |s| s.len());
+                let room = (max + len).saturating_sub(used);
+                match decisions_section(decisions, room) {
+                    Some(s) if s.len() < len => sections[4] = Some(s),
+                    _ => kept[4] = false,
+                }
+            }
             Some(i) => kept[i] = false,
             None => break,
         }

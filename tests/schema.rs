@@ -308,3 +308,26 @@ fn schema_through_the_daemon_and_the_cli() {
     let ledger = stdout(&beacon(&dir, &home, &["ledger"]));
     assert!(ledger.contains("| schema | 6 | 2 |"), "{ledger}");
 }
+
+#[test]
+fn a_column_named_exclude_is_a_column() {
+    let src = "CREATE TABLE public.rules (\n    id bigint NOT NULL,\n    exclude boolean DEFAULT false,\n    EXCLUDE USING gist (id WITH =)\n);\n";
+    assert_eq!(
+        parse(src).answer("s.sql", &HASH, "rules", 800),
+        "s.sql:1-5  public.rules  [abababa]\nid bigint not null\nexclude boolean default false"
+    );
+}
+
+#[test]
+fn an_escape_string_with_a_backslash_quote_does_not_end_early() {
+    let src = "CREATE TABLE public.a (\n    note text DEFAULT E'it\\'s; here'\n);\nCREATE TABLE public.b (\n    id bigint\n);\n";
+    let schema = parse(src);
+    assert_eq!(
+        schema.answer("s.sql", &HASH, "a", 800),
+        "s.sql:1-3  public.a  [abababa]\nnote text default E'it\\'s; here'"
+    );
+    assert_eq!(
+        schema.answer("s.sql", &HASH, "b", 800),
+        "s.sql:4-6  public.b  [abababa]\nid bigint"
+    );
+}

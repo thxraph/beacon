@@ -298,7 +298,7 @@ fn surface(tree: &Tree, checkout: &Checkout, section: &str) -> Result<Vec<String
         .modules
         .manifest
         .as_deref()
-        .unwrap_or("manifest.ts");
+        .unwrap_or(crate::modules::MANIFEST);
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for m in &modules {
         let mut names = BTreeSet::new();

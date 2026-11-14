@@ -108,7 +108,7 @@ pub fn compute(
         Adapter::Directory => directories(&view, &m.roots, &m.tests)?,
         Adapter::Manifest => {
             let mut modules = directories(&view, &m.roots, &m.tests)?;
-            let manifest = m.manifest.as_deref().unwrap_or("manifest.ts");
+            let manifest = m.manifest.as_deref().unwrap_or(MANIFEST);
             for module in &mut modules {
                 manifests(&mut view, module, manifest)?;
             }
@@ -249,18 +249,8 @@ pub struct Manifest {
 /// with a string `name`. Anything else is ignored.
 pub fn read_manifest(path: &str, text: &str) -> Manifest {
     let mut out = Manifest::default();
-    let ts = [".ts", ".mts", ".cts"].iter().any(|e| path.ends_with(e));
-    let language: tree_sitter::Language = if ts {
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-    } else {
-        tree_sitter_typescript::LANGUAGE_TSX.into()
-    };
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&language)
-        .expect("grammar matches the tree-sitter version");
     let src = text.as_bytes();
-    let Some(tree) = parser.parse(src, None) else {
+    let Some(tree) = parse_ts(path, text) else {
         return out;
     };
     let root = tree.root_node();
@@ -313,13 +303,34 @@ fn key_name(key: tree_sitter::Node, src: &[u8]) -> Option<String> {
     }
 }
 
+/// The manifest file name of the `manifest` adapter when the profile gives none.
+pub const MANIFEST: &str = "manifest.ts";
+
+/// `text` parsed with the TypeScript grammar for `.ts`, `.mts` and `.cts` files and with the
+/// TSX grammar for any other.
+pub fn parse_ts(path: &str, text: &str) -> Option<tree_sitter::Tree> {
+    let ts = [".ts", ".mts", ".cts"].iter().any(|e| path.ends_with(e));
+    let language: tree_sitter::Language = if ts {
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+    } else {
+        tree_sitter_typescript::LANGUAGE_TSX.into()
+    };
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&language)
+        .expect("grammar matches the tree-sitter version");
+    parser.parse(text.as_bytes(), None)
+}
+
 /// A string literal's content.
-fn string(node: tree_sitter::Node, src: &[u8]) -> Option<String> {
+pub fn string(node: tree_sitter::Node, src: &[u8]) -> Option<String> {
     if node.kind() != "string" {
         return None;
     }
     let text = String::from_utf8_lossy(&src[node.byte_range()]);
-    (text.len() >= 2).then(|| text[1..text.len() - 1].to_string())
+    // By character: a string without its closing quote can end inside a multi-byte character.
+    let mut chars = text.chars();
+    (chars.next().is_some() && chars.next_back().is_some()).then(|| chars.as_str().to_string())
 }
 
 /// Module names from an array of strings or of objects with a string `module`.

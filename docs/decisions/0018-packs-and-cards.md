@@ -23,3 +23,7 @@ Wave 2.4 builds `beacon pack <module>`, the ready-made context an agent asks for
 - A named re-export is shown with the target's own name; `b as c` shows `b`.
 - The `slots` line reads only the manifest shape `slots: [call({ name: '…' }), …]`; other shapes give no slots.
 - Contract cards are per profile file, so a repo without a profile has none, and two repos sharing a profile share their cards.
+
+## Changes
+
+- **2026-11-14:** Re-export specifiers are resolved by `impact::resolve` (decision 0019), the one resolver for relative specifiers, instead of a copy with fewer rules. Cards of repos whose surface files re-export from `.jsx` files (written `.jsx` or without an extension), from `index.tsx` or `index.js` folders, or from `.js`/`.mjs` files now show those symbols, where they were silently missing. `export { default as X } from` now shows the target's `export default` symbol instead of nothing.

@@ -224,8 +224,16 @@ pub fn impact(
         for f in &files {
             by_blob.entry(f.blob_id).or_default().push(f);
         }
+        // Only indexed blobs: the symbol cache holds nothing else (decision 0024).
+        let mut blobs: Vec<i64> = files
+            .iter()
+            .filter(|f| f.indexed)
+            .map(|f| f.blob_id)
+            .collect();
+        blobs.sort_unstable();
+        blobs.dedup();
         let mut definers: Vec<(bool, &File, store::StoredSymbol)> = Vec::new();
-        for s in store::symbols_named_like(store, name)? {
+        for s in store::symbols_named_like_in(store, &blobs, name)? {
             if s.name != name || parent.is_some_and(|p| s.parent.as_deref() != Some(p)) {
                 continue;
             }
@@ -380,7 +388,8 @@ pub fn impact(
 }
 
 /// The importers and tests of one file, counting only importers `keep` accepts. Tests: test
-/// files beside it with the same stem, test files importing it, test files importing one of
+/// files beside it whose name starts with its name minus the last extension and a `.`, test
+/// files importing it, test files importing one of
 /// its (kept) importers; in that order, each group by path, without repeats.
 fn section(
     head: String,
@@ -394,13 +403,13 @@ fn section(
     direct.retain(|p| keep(p));
     let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| is_test(p));
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let stem = name.split('.').next().unwrap_or(name);
+    // `user.service.ts` has `user.service.spec.ts`, not `user.controller.spec.ts`.
+    let prefix = format!("{}.", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
     let mut out: Vec<(String, &'static str)> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::from([path]);
     for f in files {
         let (d, n) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-        if d == dir && n.split('.').next() == Some(stem) && f.kind == "test" && seen.insert(&f.path)
-        {
+        if d == dir && n.starts_with(&prefix) && f.kind == "test" && seen.insert(&f.path) {
             out.push((f.path.clone(), "same name"));
         }
     }
