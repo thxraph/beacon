@@ -3,12 +3,14 @@
 
 mod common;
 
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
 use common::{Guard, exe, git};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CART: &str = "/** A shopping cart. */\nexport class Cart {\n  items: number[] = [];\n\n  /** Sum of the items. */\n  total(): number {\n    return this.items.reduce((a, b) => a + b, 0);\n  }\n}\n";
 
@@ -441,4 +443,109 @@ fn start_to_initialize_timing() {
         "start to initialize reply: median {:.1} ms over 20 (min {:.1}, max {:.1})",
         times[10], times[0], times[19]
     );
+}
+
+/// B2: a tool call on the kept connection while the daemon is stopping (here: finishing a
+/// held request after a shutdown) reconnects, starting a new daemon, instead of failing.
+#[test]
+fn a_call_while_the_daemon_stops_reconnects() {
+    let (_dir, repo, home) = setup("stopping");
+    let _guard = Guard(home.clone());
+    let mut cmd = Command::new(exe());
+    cmd.args(["serve", "--mcp"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TEST_SLEEP", "1")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut mcp = Mcp {
+        stdin: child.stdin.take().unwrap(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        child,
+    };
+    mcp.initialize();
+    let first = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert!(text(&first).contains("src/cart.ts"), "{first}");
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    let old = c.call("ping", Value::Null).unwrap()["pid"]
+        .as_u64()
+        .unwrap() as u32;
+
+    let mut held = BufReader::new(beacon::ipc::connect(&home).unwrap());
+    let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": 2000}});
+    writeln!(held.get_mut(), "{line}").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.call("shutdown", Value::Null).unwrap();
+
+    let second = mcp.call(3, "locate", json!({"query": "Cart"}));
+    assert_eq!(second["isError"], Value::Null, "{second}");
+    assert!(text(&second).contains("src/cart.ts"), "{second}");
+    // The reconnect waited for the old daemon to exit before starting another.
+    assert!(!is_alive(old), "the old daemon {old} still runs");
+    let mut rest = String::new();
+    let _ = held.read_line(&mut rest);
+    mcp.finish();
+}
+
+/// B4: an upgrade that replaces the executable under a running MCP process (on Linux the old
+/// file is unlinked, and `current_exe` then names a deleted file) does not break its later
+/// tool calls: the path read at start now holds the new build, which the reconnect starts.
+#[test]
+fn a_replaced_executable_does_not_break_the_mcp_process() {
+    let (dir, repo, home) = setup("upgrade");
+    let _guard = Guard(home.clone());
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let copy = bin.join(format!("beacon{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(exe(), &copy).unwrap();
+    let mut child = Command::new(&copy)
+        .args(["serve", "--mcp"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut mcp = Mcp {
+        stdin: child.stdin.take().unwrap(),
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        child,
+    };
+    mcp.initialize();
+    let first = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert!(text(&first).contains("src/cart.ts"), "{first}");
+
+    // The upgrade: a running executable cannot be deleted on Windows, only renamed.
+    if cfg!(windows) {
+        std::fs::rename(&copy, bin.join("beacon-old.exe")).unwrap();
+    } else {
+        std::fs::remove_file(&copy).unwrap();
+    }
+    std::fs::copy(exe(), &copy).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    let old = c.call("ping", Value::Null).unwrap()["pid"]
+        .as_u64()
+        .unwrap() as u32;
+    c.call("shutdown", Value::Null).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while is_alive(old) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let second = mcp.call(3, "locate", json!({"query": "Cart"}));
+    assert_eq!(second["isError"], Value::Null, "{second}");
+    assert!(text(&second).contains("src/cart.ts"), "{second}");
+    mcp.finish();
 }

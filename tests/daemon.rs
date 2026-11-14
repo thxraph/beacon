@@ -196,7 +196,7 @@ impl InProcess {
         let home = fresh_home(name);
         let h = home.clone();
         let thread = std::thread::spawn(move || {
-            beacon::daemon::run(&h, |method, params| match method {
+            beacon::daemon::run(&h, Default::default(), |method, params| match method {
                 "echo" => Ok(params),
                 "fail" => anyhow::bail!("it failed"),
                 "boom" => panic!("handler blew up"),
@@ -347,4 +347,208 @@ fn a_daemon_started_by_a_short_lived_client_is_detached() {
         pid_of(&mut Client::connect_existing(&home).unwrap().unwrap()),
         pid
     );
+}
+
+/// Starts `beacon daemon` for `home` as a child of the test, with `test.sleep` enabled, and
+/// waits until it listens.
+fn sleepy_daemon(home: &Path) -> std::process::Child {
+    let child = Command::new(exe())
+        .arg("daemon")
+        .current_dir(home)
+        .env("BEACON_HOME", home)
+        .env("BEACON_TEST_SLEEP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(|| Client::connect_existing(home)
+        .unwrap()
+        .is_some()));
+    child
+}
+
+/// Sends `test.sleep` for `ms` on a connection of its own and returns once the daemon is
+/// holding it; the thread ends when the answer (or the end of the connection) arrives.
+fn hold(home: &Path, ms: u64) -> std::thread::JoinHandle<()> {
+    let mut conn = BufReader::new(beacon::ipc::connect(home).unwrap());
+    let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": ms}}).to_string();
+    conn.get_mut()
+        .write_all(format!("{line}\n").as_bytes())
+        .unwrap();
+    let thread = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = conn.read_line(&mut out);
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    thread
+}
+
+/// B1: while a stopping daemon finishes a request, a new connection gives up within the
+/// client's own limit instead of waiting for the request to end.
+#[test]
+fn a_connect_to_a_stopping_daemon_gives_up_within_its_limit() {
+    let home = fresh_home("stopping");
+    let _guard = Guard(home.clone());
+    let mut daemon = sleepy_daemon(&home);
+    let held = hold(&home, 12_000);
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    c.call("shutdown", Value::Null).unwrap();
+    let start = Instant::now();
+    let _ = Client::connect_existing(&home);
+    let took = start.elapsed();
+    held.join().unwrap();
+    daemon.wait().unwrap();
+    assert!(took < Duration::from_secs(7), "connect took {took:?}");
+}
+
+/// B3: a client replacing an older build's daemon starts the new one only after the old
+/// process has exited, not as soon as the name is free (on Linux that is when the old one
+/// stops listening, while it may still finish a request).
+#[test]
+fn a_replaced_daemon_has_exited_before_the_new_one_starts() {
+    let home = fresh_home("replace");
+    let _guard = Guard(home.clone());
+    let old_exe = home.join(format!("old-beacon{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(exe(), &old_exe).unwrap();
+    let day_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&old_exe)
+        .unwrap()
+        .set_modified(day_ago)
+        .unwrap();
+    let mut old = Command::new(&old_exe)
+        .arg("daemon")
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TEST_SLEEP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_for(|| Client::connect_existing(&home)
+        .unwrap()
+        .is_some()));
+    let held = hold(&home, 2000);
+    let new = pid_of(&mut Client::connect_exe(&home, exe()).unwrap());
+    assert!(
+        !is_alive(old.id()),
+        "the old daemon still runs beside {new}"
+    );
+    assert_ne!(new, old.id());
+    held.join().unwrap();
+    old.wait().unwrap();
+}
+
+/// B5: a page request goes through the same gate as a socket request: refused once the daemon
+/// is stopping (it would otherwise run while the process exits under it).
+#[test]
+fn a_page_request_is_refused_while_the_daemon_stops() {
+    let home = fresh_home("page-stopping");
+    let _guard = Guard(home.clone());
+    let mut daemon = sleepy_daemon(&home);
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    let url = c.call("ui", Value::Null).unwrap()["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (host, token) = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once("/?t=")
+        .unwrap();
+    let post = |method: &str| -> String {
+        use std::io::Read;
+        let mut s = std::net::TcpStream::connect(host).unwrap();
+        let req = format!(
+            "POST /api/{method} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             X-Beacon-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(post("daemon").contains("\"ok\":true"));
+    let held = hold(&home, 3000);
+    c.call("shutdown", Value::Null).unwrap();
+    let answer = post("daemon");
+    assert!(answer.contains("the daemon is stopping"), "{answer}");
+    held.join().unwrap();
+    daemon.wait().unwrap();
+}
+
+/// B11: a request line that is not UTF-8, or longer than the cap (4 MiB), gets an error and
+/// the connection stays usable for the next line.
+#[test]
+fn a_line_not_in_utf8_or_too_long_gets_an_error_and_the_connection_stays_open() {
+    let daemon = InProcess::start("bytes");
+    let mut conn = BufReader::new(beacon::ipc::connect(&daemon.home).unwrap());
+    let mut exchange = |bytes: &[u8]| -> Value {
+        conn.get_mut().write_all(bytes).unwrap();
+        let mut out = String::new();
+        conn.read_line(&mut out).unwrap();
+        serde_json::from_str(&out).unwrap()
+    };
+    let bad = exchange(b"{\"id\": 1, \"method\": \"echo\", \"params\": \"\xff\xfe\"}\n");
+    assert_eq!(bad["id"], Value::Null, "{bad}");
+    assert!(bad["error"].as_str().unwrap().contains("UTF-8"), "{bad}");
+    assert_eq!(
+        exchange(b"{\"id\": 2, \"method\": \"echo\", \"params\": 2}\n"),
+        json!({"id": 2, "result": 2})
+    );
+    let mut long = b"{\"id\": 3, \"method\": \"echo\", \"params\": \"".to_vec();
+    long.resize(5 << 20, b'a');
+    long.extend_from_slice(b"\"}\n");
+    let too_long = exchange(&long);
+    assert_eq!(too_long["id"], Value::Null, "{too_long}");
+    assert!(
+        too_long["error"].as_str().unwrap().contains("longer"),
+        "{too_long}"
+    );
+    assert_eq!(
+        exchange(b"{\"id\": 4, \"method\": \"echo\", \"params\": 4}\n"),
+        json!({"id": 4, "result": 4})
+    );
+}
+
+/// B13: a daemon that cannot start because of a bad `BEACON_REFRESH_MS` says so in its log.
+#[test]
+fn a_bad_refresh_setting_is_logged() {
+    let home = fresh_home("bad-refresh");
+    let out = Command::new(exe())
+        .arg("daemon")
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_REFRESH_MS", "soon")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default();
+    assert!(log.contains("BEACON_REFRESH_MS"), "{log}");
+}
+
+/// B13: `beacon daemon --stop` says "stopped" only once the process is gone; it waits for
+/// requests in progress to end.
+#[test]
+fn daemon_stop_returns_once_the_process_is_gone() {
+    let home = fresh_home("stop-wait");
+    let _guard = Guard(home.clone());
+    let mut daemon = sleepy_daemon(&home);
+    let pid = daemon.id();
+    let held = hold(&home, 2000);
+    let out = beacon(&home, &["daemon", "--stop"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("stopped"),
+        "{out:?}"
+    );
+    assert!(
+        !is_alive(pid),
+        "daemon {pid} still runs after --stop said stopped"
+    );
+    held.join().unwrap();
+    daemon.wait().unwrap();
 }
