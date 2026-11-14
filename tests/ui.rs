@@ -1,28 +1,14 @@
 //! `beacon ui`: the page and `/api/` over raw HTTP/1.1 on a `TcpStream`, the access rules, and
 //! one full flow. Each test uses its own Beacon home and stops its daemon in a guard.
 
-use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
+mod common;
+
+use common::{Guard, exe, git};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
-
-fn exe() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_beacon"))
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
 
 fn folder(name: &str) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!("beacon-ui-{}-{name}", std::process::id()));
@@ -52,26 +38,6 @@ fn repo(dir: &Path, name: &str) -> PathBuf {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     repo
-}
-
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!is_alive(pid), "daemon {pid} did not exit");
-    }
 }
 
 /// The page's port and token, from `beacon ui --no-open`.

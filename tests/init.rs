@@ -2,35 +2,19 @@
 //! temp Beacon home and a temp Claude Code folder (`--claude-dir`, and `CLAUDE_CONFIG_DIR` set
 //! to the same folder), so nothing touches the real settings; each daemon is stopped by a guard.
 
-use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
+mod common;
+
 use beacon::git::{Checkout, discover};
 use beacon::init::profile_step;
 use beacon::note::{self, Kind};
 use beacon::profile;
 use beacon::settings::{mcp_entry, post_group, session_group};
 use beacon::state::State;
+use common::{Guard, git, write};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
-}
 
 /// A fresh folder for one test.
 fn folder(name: &str) -> PathBuf {
@@ -319,27 +303,6 @@ fn an_existing_profile_is_left_unchanged_and_a_name_clash_gets_a_suffix() {
 }
 
 // --- Through the binary ---
-
-/// Stops the home's daemon when dropped and waits for its process to exit.
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!is_alive(pid), "daemon {pid} did not exit");
-    }
-}
 
 /// Runs the binary in `cwd` with the temp home and Claude folder; stdin is closed.
 fn beacon(cwd: &Path, home: &Path, claude: &Path, args: &[&str]) -> Output {

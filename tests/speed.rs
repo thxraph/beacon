@@ -2,65 +2,24 @@
 //! (`BEACON_TRACE=1`). Both tests are ignored; run them with
 //! `cargo test --release --test speed -- --ignored --nocapture --test-threads 1`.
 
+mod common;
+
 use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
-use serde_json::{Value, json};
+use common::{Guard, git, write};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
-
-fn write(root: &Path, path: &str, content: &str) {
-    let full = root.join(path);
-    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-    std::fs::write(full, content).unwrap();
-}
+use std::time::Instant;
 
 /// A fresh folder holding an empty `repo/`, and the path of its Beacon home.
 fn setup(name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-speed-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    let (dir, repo) = common::repo("speed", name);
     (repo, dir.join("home"))
 }
 
 fn commit(repo: &Path) {
     git(repo, &["add", "."]);
     git(repo, &["commit", "-q", "-m", "files"]);
-}
-
-/// Stops the home's daemon when dropped and waits for its process to exit.
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
 }
 
 /// Runs `beacon index` with tracing on, which starts the daemon, and returns a client to it.

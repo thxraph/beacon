@@ -1,6 +1,8 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use common::{Guard, git};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
 
 fn beacon(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_beacon"))
@@ -33,36 +35,6 @@ fn beacon_in(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .env("BEACON_HOME", home)
         .output()
         .unwrap()
-}
-
-/// Stops the home's daemon when dropped, and waits for its process to exit.
-struct Guard(PathBuf);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let Ok(Some(mut c)) = beacon::client::Client::connect_existing(&self.0) else {
-            return;
-        };
-        let Ok(ping) = c.call("ping", serde_json::Value::Null) else {
-            return;
-        };
-        let _ = c.call("shutdown", serde_json::Value::Null);
-        let pid = ping["pid"].as_u64().unwrap() as u32;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while beacon::daemon::spawn::is_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
 #[test]
