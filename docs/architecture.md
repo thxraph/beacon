@@ -25,10 +25,12 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/locate.rs` | `locate`: finds and ranks candidates in one worktree's effective view and cuts them to the budget. |
 | `src/docs.rs` | The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read` uses. |
 | `src/read.rs` | `read`: the source lines a pointer or a path and symbol name, following a stale pointer to the moved symbol. |
-| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate` and `read` for the caller's worktree, and the refresh window. |
+| `src/ops.rs` | The daemon's handler: `index`, `status`, `locate` and `read` for the caller's worktree, the refresh window, and a ledger row per `locate` and `read`. |
+| `src/mcp.rs` | `beacon serve --mcp`: the stdio MCP server an agent session starts. Forwards `locate` and `read` to the daemon. |
+| `src/state.rs` | `<home>/state.db`: the versioned file of original data (the ledger), and the `beacon ledger` report. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |
 
-Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]` and `beacon read <pointer | path symbol> [--budget N]`. Outside a git worktree these four fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr.
+Built commands: `beacon baseline` and `beacon bench` (described in [benchmark.md](benchmark.md)), and four that go through the daemon and print its text unchanged (the same text an MCP tool will return): `beacon index` (syncs the current worktree's view, then indexes the blobs not indexed yet), `beacon status` (what the store knows about the current worktree, without syncing, then a `daemon:` line), `beacon locate <query> [--kind code|tests|docs] [--module M] [--budget N]` and `beacon read <pointer | path symbol> [--budget N]`. Outside a git worktree these four fail before starting the daemon. An error from the daemon exits with status 1 and the message on stderr. `beacon serve --mcp` runs the MCP server (below; `serve` without `--mcp` is a usage error), and `beacon ledger [--days N]` prints the usage ledger.
 
 ## Reading Claude Code transcripts
 
@@ -50,6 +52,7 @@ Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME
 | Path | Holds |
 | --- | --- |
 | `~/.beacon/index.db` | The index store (below). Rebuildable from git |
+| `~/.beacon/state.db` | The ledger (below). Original data: never dropped |
 | `~/.beacon/reports/` | Baseline reports, one per day run |
 | `~/.beacon/logs/` | The full output of the last runs of `beacon run`, 50 kept plus the newest |
 | `~/.beacon/bench/<suite>/` | A benchmark suite: settings, tasks, results, throwaway worktrees, and the private repo copy |
@@ -114,6 +117,36 @@ Every candidate whose path contains a term gets +8. Stage 1 hits always rank fir
 
 **The refresh window.** Before `locate` and `read` the daemon syncs the calling worktree and indexes its new blobs, unless it did so less than `BEACON_REFRESH_MS` milliseconds ago (default 2000; `0` refreshes every time). The value is read from the daemon's environment when it starts, which is the environment of the client that started it. `index` always refreshes; `status` never does, and reports how many refreshes this daemon made for the worktree. Inside the window an edit is not seen yet: `locate` answers from the last refresh, and `read` of an overlay file edited since then fails with `changed since the last refresh; try again` rather than mixing old line numbers with new text.
 
+## The MCP process
+
+`beacon serve --mcp` is what an agent session starts. It speaks the Model Context Protocol over stdin and stdout: JSON-RPC 2.0, one message per line, written by hand without an SDK or async runtime ([decision 0010](decisions/0010-mcp-by-hand-and-state-file.md)). It implements the `initialize` handshake of protocol revisions 2024-11-05 to 2025-11-25, answering with the client's version when it is one of those and 2025-11-25 otherwise.
+
+- **Messages.** `initialize` (answered at once, without the daemon; only the `tools` capability), `notifications/initialized`, `ping`, `tools/list` and `tools/call`. Any other request gets -32601, so a client probing with the newer revision's `server/discover` falls back to `initialize`; other notifications are ignored. A line that is not JSON gets -32700 and the process carries on. End of stdin ends it with status 0. Nothing but replies is written to stdout.
+- **Tools.** `locate` (`query`, `kind`, `module`, `budget`) goes to the daemon's `locate` with the query as `text`; `read` (`target`, `symbol`, `budget`) goes to `read`. The daemon's text comes back as one text content item. A daemon error, or no daemon, comes back as the error text with `isError: true`; an unknown tool is JSON-RPC error -32602.
+- **Daemon connection.** Opened on the first tool call through `Client::connect` (which starts or replaces the daemon) and kept. A call on the kept connection that fails for any reason other than an error answered by the daemon drops the connection and is retried once on a new one, which covers a daemon that replaced itself.
+- **Context.** Each call carries `cwd`, the process's working folder at start, and `session`. The session is `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the stdio MCP servers it starts, or else 16 hex characters from a randomly keyed hash of the pid and the time.
+- **Routing rule.** `assets/routing-rule.md`, embedded in the binary, is sent as the `initialize` result's `instructions`, so the agent gets it without anything being written into its own instruction files. It says when to use `locate` and `read` instead of shell searches and whole-file reads.
+- **Size cap.** The `tools/list` result as JSON plus the routing rule must stay within 700 tokens by `budget::tokens` (a test checks it); this is what every session pays up front. It is 297 now.
+
+## The state file and the ledger
+
+`<home>/state.db` holds data that cannot be rebuilt, so unlike `index.db` it is never dropped. `PRAGMA user_version` counts the steps applied; opening the file applies the missing steps in order, each in its own transaction, and refuses a file newer than the build. Step 1 creates the ledger. WAL mode, 5-second busy timeout.
+
+| Column | Holds |
+| --- | --- |
+| `id` | Autoincrement key; gives the order of calls within a session |
+| `time` | Unix seconds when the call finished |
+| `session` | The MCP process's session id, or `cli` for a command-line call |
+| `repo`, `worktree` | The caller's common git dir and worktree root; NULL when the folder is not in one |
+| `tool` | `locate` or `read` |
+| `request_bytes` | Bytes of the call's parameters as JSON, without `cwd` and `session` |
+| `served_bytes`, `tokens` | Bytes and `budget::tokens` of the text served: the answer, or the error message for a failed call |
+| `millis`, `ok` | Time spent in the handler, including the refresh; 1 if it succeeded |
+
+The query text and any served content are never stored. The daemon writes one row per `locate` and `read` after computing the answer, opening the file on its first call (only the daemon that owns the socket gets calls). A failed write is dropped and never fails the call.
+
+`beacon ledger [--days N]` (default 14) opens the file read-only, without the daemon, and works outside a repo. It prints the totals, a table by tool (calls, failed, bytes served, tokens, median ms), the 20 most recent sessions (first and last time in UTC, calls, tokens), and the fixed overhead per session from the size cap above. With no file or no rows in the window it prints `no calls recorded`.
+
 ## Docs layer
 
 Decision [0011](decisions/0011-docs-layer.md) records why it works this way.
@@ -147,6 +180,6 @@ A section found several ways keeps its best score. Results sort by the number of
 
 One long-running daemon per machine owns the index and serves every agent session through a thin MCP process.
 
-- **Tools.** `pack`, `schema`, `impact` and `note`, each answering under a token budget, and the MCP server that exposes them with `locate` and `read`.
+- **Tools.** `pack`, `schema`, `impact` and `note`, each answering under a token budget, added to the MCP server next to `locate` and `read`.
 
 The order these are built in is in [build-plan.md](build-plan.md).

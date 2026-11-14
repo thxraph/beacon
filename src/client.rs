@@ -1,7 +1,7 @@
 //! The thin client every session uses to reach its home's daemon.
 
 use crate::daemon::{ExeStamp, spawn};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use interprocess::local_socket::Stream;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -11,6 +11,18 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(5);
 /// How long a newly spawned daemon may take to listen; a fresh build's first start is slow.
 const SPAWN_WAIT: Duration = Duration::from_secs(15);
+
+/// An error the daemon answered with, as opposed to a failure to reach it.
+#[derive(Debug)]
+pub struct DaemonError(pub String);
+
+impl std::fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DaemonError {}
 
 pub struct Client {
     conn: BufReader<Stream>,
@@ -113,7 +125,7 @@ impl Client {
             bail!("response id {} does not match request {id}", resp["id"]);
         }
         if let Some(e) = resp.get("error") {
-            return Err(anyhow!("{}", e.as_str().unwrap_or_default()));
+            return Err(DaemonError(e.as_str().unwrap_or_default().to_string()).into());
         }
         Ok(resp["result"].take())
     }

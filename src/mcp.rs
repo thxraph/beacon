@@ -1,0 +1,234 @@
+//! `beacon serve --mcp`: the stdio MCP server an agent session starts. JSON-RPC 2.0, one
+//! message per line, written by hand (decision 0010). Tool calls go to the daemon.
+
+use crate::client::{Client, DaemonError};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+/// Sent to the agent as the `instructions` of the `initialize` result.
+pub const ROUTING_RULE: &str = include_str!("../assets/routing-rule.md");
+
+/// Protocol revisions with the `initialize` handshake, newest first. The tool messages this
+/// server uses are the same in all of them.
+const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The `tools/list` result.
+pub fn tools() -> Value {
+    json!({"tools": [
+        {
+            "name": "locate",
+            "description": "Find code by identifier or words. Returns ranked one-line pointers: path:lines signature [hash].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "kind": {"enum": ["code", "tests", "docs"]},
+                    "module": {"type": "string"},
+                    "budget": {"type": "integer", "description": "Max tokens (default 800)"}
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "read",
+            "description": "Source of one symbol, from a locate pointer, or a path and a symbol name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Pointer line or path"},
+                    "symbol": {"type": "string"},
+                    "budget": {"type": "integer", "description": "Max tokens (default 800)"}
+                },
+                "required": ["target"]
+            }
+        }
+    ]})
+}
+
+/// Tokens every session pays up front: the tool definitions plus the routing rule.
+pub fn overhead_tokens() -> usize {
+    crate::budget::tokens(&tools().to_string()) + crate::budget::tokens(ROUTING_RULE)
+}
+
+/// The `initialize` result for the client's requested protocol version.
+fn initialize(requested: Option<&str>) -> Value {
+    let version = VERSIONS
+        .iter()
+        .find(|v| Some(**v) == requested)
+        .unwrap_or(&VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": "beacon", "version": env!("CARGO_PKG_VERSION")},
+        "instructions": ROUTING_RULE,
+    })
+}
+
+/// The session id: Claude Code's `CLAUDE_CODE_SESSION_ID` if set, else 16 hex characters
+/// from a randomly keyed hash of the pid and the time.
+fn session_id() -> String {
+    if let Ok(id) = std::env::var("CLAUDE_CODE_SESSION_ID")
+        && !id.trim().is_empty()
+    {
+        return id.trim().to_string();
+    }
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    format!("{:016x}", h.finish())
+}
+
+struct Server {
+    home: PathBuf,
+    cwd: String,
+    session: String,
+    client: Option<Client>,
+}
+
+/// Serves stdin until it ends.
+pub fn serve(home: PathBuf) -> Result<()> {
+    let mut server = Server {
+        home,
+        cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
+        session: session_id(),
+        client: None,
+    };
+    let mut input = std::io::stdin().lock();
+    let mut out = std::io::stdout().lock();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if input.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = server.handle_line(&line) {
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+        }
+    }
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+impl Server {
+    /// The reply to one line, or `None` for a notification.
+    fn handle_line(&mut self, line: &str) -> Option<Value> {
+        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+            return Some(error(Value::Null, -32700, "Parse error"));
+        };
+        let id = msg.get("id").cloned();
+        let Some(method) = msg["method"].as_str() else {
+            return Some(error(id.unwrap_or(Value::Null), -32600, "Invalid Request"));
+        };
+        // Notifications, `notifications/initialized` among them, need nothing back.
+        let id = id?;
+        let params = &msg["params"];
+        let result = match method {
+            "initialize" => initialize(params["protocolVersion"].as_str()),
+            "ping" => json!({}),
+            "tools/list" => tools(),
+            "tools/call" => match self.call_tool(params) {
+                Ok(r) => r,
+                Err(e) => return Some(error(id, -32602, &e)),
+            },
+            _ => return Some(error(id, -32601, &format!("Method not found: {method}"))),
+        };
+        Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }
+
+    /// A `tools/call` result; `Err` only for an unknown tool or malformed params.
+    fn call_tool(&mut self, params: &Value) -> Result<Value, String> {
+        let name = params["name"].as_str().unwrap_or_default();
+        let args = match &params["arguments"] {
+            Value::Null => json!({}),
+            a @ Value::Object(_) => a.clone(),
+            _ => return Err("arguments must be an object".into()),
+        };
+        let request = match name {
+            "locate" => json!({
+                "text": args["query"],
+                "kind": args["kind"],
+                "module": args["module"],
+                "budget": args["budget"],
+            }),
+            "read" => json!({
+                "target": args["target"],
+                "symbol": args["symbol"],
+                "budget": args["budget"],
+            }),
+            _ => return Err(format!("Unknown tool: {name}")),
+        };
+        let result = match self.forward(name, request) {
+            Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+            Err(e) => {
+                json!({"content": [{"type": "text", "text": format!("{e:#}")}], "isError": true})
+            }
+        };
+        Ok(result)
+    }
+
+    /// Sends one request to the daemon, connecting on first use and reconnecting once if the
+    /// connection was lost (the daemon replaces itself when the binary changes).
+    fn forward(&mut self, method: &str, mut params: Value) -> Result<String> {
+        params["cwd"] = json!(self.cwd);
+        params["session"] = json!(self.session);
+        let reused = self.client.is_some();
+        let result = self.connected()?.call(method, params.clone());
+        let result = match result {
+            Err(e) if e.downcast_ref::<DaemonError>().is_none() => {
+                self.client = None;
+                if !reused {
+                    return Err(e);
+                }
+                self.connected()?.call(method, params)
+            }
+            r => r,
+        };
+        Ok(result?.as_str().unwrap_or_default().to_string())
+    }
+
+    fn connected(&mut self) -> Result<&mut Client> {
+        if self.client.is_none() {
+            self.client = Some(Client::connect(&self.home)?);
+        }
+        Ok(self.client.as_mut().expect("connected above"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiates_a_known_version_or_offers_the_newest() {
+        assert_eq!(
+            initialize(Some("2025-06-18"))["protocolVersion"],
+            "2025-06-18"
+        );
+        assert_eq!(
+            initialize(Some("2099-01-01"))["protocolVersion"],
+            VERSIONS[0]
+        );
+        assert_eq!(initialize(None)["protocolVersion"], VERSIONS[0]);
+    }
+
+    #[test]
+    fn the_fixed_overhead_fits_the_cap() {
+        let tokens = overhead_tokens();
+        assert!(tokens <= 700, "{tokens} tokens");
+    }
+}
