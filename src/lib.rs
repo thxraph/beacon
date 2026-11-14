@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod docs;
 pub mod doctor;
 pub mod filekind;
+pub mod fulltext;
 pub mod git;
 pub mod home;
 pub mod hook;

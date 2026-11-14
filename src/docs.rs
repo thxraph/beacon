@@ -87,11 +87,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         .cloned()
         .collect();
     if !long.is_empty() {
-        let blobs: Vec<i64> = store::blobs_containing(store, &long)?
-            .into_iter()
-            .filter(|b| by_blob.contains_key(b))
-            .take(TEXT_BLOBS)
-            .collect();
+        let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long, TEXT_BLOBS)?;
         if !blobs.is_empty() {
             let reader = SharedReader::open(checkout)?.reader();
             for blob in blobs {

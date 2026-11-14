@@ -643,23 +643,14 @@ fn full_text_finds_substrings_case_insensitively() {
     );
     let mut store = Store::open(&db_path(&dir)).unwrap();
     assert_eq!(sync_index(&mut store, &repo).indexed, 4);
-    drop(store);
-
-    let db = Connection::open(db_path(&dir)).unwrap();
-    let mut hits: Vec<Vec<u8>> = db
-        .prepare(
-            "SELECT b.hash FROM text_fts JOIN blob b ON b.id = text_fts.rowid
-             WHERE text_fts MATCH '\"obarq\" OR \"oBaRb\"' ORDER BY b.hash",
-        )
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    let mut want = vec![
-        hash_object(&repo, "a.ts").to_vec(),
-        hash_object(&repo, "b.ts").to_vec(),
-    ];
+    let mut hits: Vec<i64> = ["obarq", "oBaRb"]
+        .iter()
+        .flat_map(|t| store::blobs_containing(&store, &[t.to_string()]).unwrap())
+        .collect();
+    let mut want: Vec<i64> = ["a.ts", "b.ts"]
+        .iter()
+        .map(|f| store::blobs_with_prefix(&store, &git(&repo, &["hash-object", f])).unwrap()[0])
+        .collect();
     hits.sort();
     want.sort();
     assert_eq!(hits, want);

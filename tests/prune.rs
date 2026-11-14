@@ -130,6 +130,8 @@ fn a_commit_drops_the_old_content() {
     write(&repo, "docs/a.md", "# Newheading\n\ntext\n");
     git(&repo, &["commit", "-q", "-am", "two"]);
     refresh(&mut store, &c);
+    // Both Markdown contents hold "text" until the old one is pruned.
+    assert_eq!(found(&store, "text"), 2);
     let p = store::prune(&mut store).unwrap();
     assert_eq!((p.worktrees, p.blobs), (0, 2));
 
@@ -145,6 +147,7 @@ fn a_commit_drops_the_old_content() {
     assert_eq!(found(&store, "Oldheading"), 0);
     assert_eq!(found(&store, "newName"), 1);
     assert_eq!(found(&store, "Newheading"), 1);
+    assert_eq!(found(&store, "text"), 1);
     assert_eq!(store::prune(&mut store).unwrap(), PruneStats::default());
 }
 

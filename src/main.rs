@@ -21,7 +21,8 @@ fn main() {
             exit_on_error("init", beacon::init::run(&opts))
         }
         Command::Index => exit_on_error("index", call("index", json!({}))),
-        Command::Status => {
+        Command::Status { sizes: true } => exit_on_error("status", print_sizes()),
+        Command::Status { sizes: false } => {
             let result = call("status", json!({}));
             println!("{}", daemon_status());
             exit_on_error("status", result)
@@ -186,6 +187,20 @@ fn exit_on_error(name: &str, result: anyhow::Result<()>) {
         eprintln!("beacon {name}: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// `beacon status --sizes`: each table of `<home>/index.db` with its bytes, largest first, then
+/// the free pages and the total. Reads the file directly, without the daemon.
+fn print_sizes() -> anyhow::Result<()> {
+    let path = beacon::home::dir()?.join("index.db");
+    let rows = beacon::store::table_sizes(&path)?;
+    let mb = |b: i64| format!("{:.1} MB", b as f64 / 1_048_576.0);
+    println!("{}", path.display());
+    for (name, bytes) in &rows {
+        println!("  {name}  {}", mb(*bytes));
+    }
+    println!("total  {}", mb(rows.iter().map(|r| r.1).sum()));
+    Ok(())
 }
 
 /// Sends one request for the current folder's worktree to the daemon (starting it if needed)

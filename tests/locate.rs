@@ -546,3 +546,107 @@ fn a_test_file_named_like_the_query_comes_first() {
     );
     assert!(tests.contains("function checkTest()"), "{tests}");
 }
+
+fn find_kind(store: &Store, c: &Checkout, text: &str, kind: Kind) -> String {
+    let q = Query {
+        text: text.to_string(),
+        kind: Some(kind),
+        ..Query::default()
+    };
+    locate(store, c, &Repo::default(), &q).unwrap()
+}
+
+#[test]
+fn text_search_finds_substrings_and_checks_the_text() {
+    let (dir, repo) = setup(
+        "substrings",
+        &[
+            (
+                "src/price.ts",
+                "export function run() {\n  return computeTotalPrice(cart);\n}\n",
+            ),
+            (
+                "src/limits.ts",
+                "export function limits(config) {\n  return config[\"retry-limit\"];\n}\n",
+            ),
+            (
+                "src/log.ts",
+                "export function report() {\n  log(\"(qzx) happened\");\n}\n",
+            ),
+            // Holds every trigram of "session" but not the word.
+            (
+                "src/near.ts",
+                "export function near() {\n  return \"sess ssion\";\n}\n",
+            ),
+            (
+                "docs/guide.md",
+                "# Guide\n\n## Settings\n\nThe frobnicator reads its settings at start.\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    // In the middle of an identifier, in mixed case.
+    assert!(
+        first_line(&find(&store, &c, "TotalPri")).starts_with("src/price.ts:1-3  function run()")
+    );
+    // With punctuation in the term and around it.
+    assert!(first_line(&find(&store, &c, "retry-limit")).starts_with("src/limits.ts:1-3"));
+    assert!(first_line(&find(&store, &c, "\"retry-limit\"]")).starts_with("src/limits.ts:1-3"));
+    // Three characters, between parentheses.
+    assert!(first_line(&find(&store, &c, "qzx")).starts_with("src/log.ts:1-3  function report()"));
+    // Markdown with --kind docs; never for the default kind.
+    assert!(
+        first_line(&find_kind(&store, &c, "Frobnic", Kind::Docs))
+            .starts_with("docs/guide.md:3-5  Guide > Settings")
+    );
+    assert_eq!(find(&store, &c, "frobnic"), "nothing found for \"frobnic\"");
+    // Absent, and present only as trigrams.
+    assert_eq!(find(&store, &c, "nowhere"), "nothing found for \"nowhere\"");
+    assert_eq!(find(&store, &c, "session"), "nothing found for \"session\"");
+    // A file holding one term and only the trigrams of the other is not a text hit.
+    assert_eq!(
+        find(&store, &c, "return session"),
+        "nothing found for \"return session\""
+    );
+}
+
+#[test]
+fn the_text_stage_reads_the_files_where_the_terms_meet_first() {
+    // 40 small files mention each word once, on separate lines; the last file, larger than any
+    // of them, has both on many lines. With more candidates than the 30 the stage keeps, it
+    // must still be read, and its lines (covering both terms) come first.
+    let mut files: Vec<(String, String)> = (0..40)
+        .map(|i| {
+            (
+                format!("src/f{i:02}.ts"),
+                format!("export const n{i} = {i};\nlog(\"alpha\");\nlog(\"omega\");\n"),
+            )
+        })
+        .collect();
+    let mut both = String::from("export const z = 0;\n");
+    for i in 0..20 {
+        both.push_str(&format!("log(\"alpha then omega {i}\");\n"));
+    }
+    files.push(("src/zz.ts".to_string(), both));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let (dir, repo) = setup("textrank", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let q = Query {
+        text: "alpha omega".to_string(),
+        budget: Some(100_000),
+        ..Query::default()
+    };
+    let out = locate(&store, &c, &Repo::default(), &q).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[..3].iter().all(|l| l.starts_with("src/zz.ts:")),
+        "{out}"
+    );
+    // 30 files read, at most 3 pointers each.
+    assert_eq!(lines.len(), 3 + 29 * 2, "{out}");
+}
