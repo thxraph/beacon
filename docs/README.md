@@ -48,6 +48,7 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0027](decisions/0027-repo-list-and-states.md) | A list file of tracked repos with three states; unlisted repos tracked by default; remove keeps notes and the profile |
 | [0028](decisions/0028-browser-ui.md) | The page is served by the daemon on request, bound to 127.0.0.1 with a token and Host and Origin checks, plain files with no framework |
 | [0029](decisions/0029-multi-word-ranking.md) | With two or more words, question words are dropped, a short symbol's own lines count toward the words it covers, and docs sections whose headings cover more words rank first |
+| [0030](decisions/0030-stats-read-state-on-the-side.md) | The statistics read `state.db` through their own read-only connection per request; days are cut in local time where the offset can be had, else UTC |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->

@@ -11,6 +11,11 @@ beacon baseline --logs <claude logs folder> [--logs ...] [--repo <path>]... [--d
 - `--logs` is a Claude Code project folder such as `~/.claude/projects/D--00-projects-otherapp`.
 - `--repo` keeps only records whose working directory is inside that path (worktrees under it included).
 - The report goes to `~/.beacon/reports/baseline-<date>.md` unless `--out` is given.
+- The same figures are written as JSON beside it, with the extension `json` (`baseline-<date>.json`). `beacon stats baseline` and the page's Token use tab read the newest of these; a report from an older build has no JSON, and `beacon baseline` must be run again to see it there.
+
+### Baseline JSON
+
+One object: `since`, `now` (the window), `logs`, `repos` (the filters), `files_parsed`, `runs` (`main`, `subagent`), `lines_skipped`; `totals` (`turns`, `input_uncached`, `input_cache_write`, `input_cache_read`, `input_total`, `output`, `prompts`, `compactions`, `images`, `tool_output_bytes`); `categories` (`name` as in the report's category table, `calls`, `bytes`, `tokens` = bytes / 4, `persisted_bytes`); `tools` (top 20) and `commands` (top 25) as `name`, `calls`, `bytes`; `reads` (`bytes_by_kind`, `same_file`, `same_range`, `files` top 20); `search_file_names_by_kind`; `days`; `per_run` (main and subagent: count, median and p90 turns, input, tool output); `agent_types` (runs, median turns, median input); `top_runs` (top 10 by input).
 
 The report gives totals (turns, input tokens split by cache use, output tokens), tool output by category and by tool, shell commands by leading command, what the Read tool returned by file type, repeat reads, per-day and per-run figures. How the figures are worked out is in [architecture.md](architecture.md). What the first one showed is in [decision 0004](decisions/0004-baseline-changes-the-plan.md).
 

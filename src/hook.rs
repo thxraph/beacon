@@ -144,62 +144,105 @@ fn record(
     Ok(())
 }
 
-/// The part of `beacon ledger` about what the hooks saw since `since`; `None` when they
-/// recorded nothing.
-pub(crate) fn report(state: &State, since: i64) -> Result<Option<String>> {
+/// Rows and known bytes through one route (the built-in tools, or the shell).
+#[derive(Clone, Copy, Default)]
+pub struct Through {
+    pub rows: u64,
+    /// `None` when no row of the route had a size.
+    pub bytes: Option<u64>,
+}
+
+/// What the hooks recorded in a window.
+pub struct Figures {
+    /// Sessions the hooks saw.
+    pub sessions: u64,
+    /// Of those, the ones with a ledger row in the window.
+    pub used: u64,
+    /// `read`, `search` and `edit`, each through the built-in tools and through the shell.
+    pub actions: [(&'static str, Through, Through); 3],
+}
+
+/// What the hooks recorded at or after `since` (with `repo`, only that common dir's); `None`
+/// when they recorded nothing.
+pub fn figures(state: &State, since: i64, repo: Option<&str>) -> Result<Option<Figures>> {
     if !state.has_table("touch")? {
         return Ok(None);
     }
     let conn = state.conn();
     let (sessions, used): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COUNT(l.session)
-         FROM (SELECT DISTINCT session FROM touch WHERE time >= ?1) t
-         LEFT JOIN (SELECT DISTINCT session FROM ledger WHERE time >= ?1) l
+         FROM (SELECT DISTINCT session FROM touch
+               WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)) t
+         LEFT JOIN (SELECT DISTINCT session FROM ledger
+                    WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)) l
            ON l.session = t.session",
-        [since],
+        params![since, repo],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if sessions == 0 {
         return Ok(None);
     }
-    let mut out = format!(
-        "sessions seen by the hooks: {}, of which {} ({}) called a Beacon tool\n\n",
-        n(sessions as u64),
-        n(used as u64),
-        pct(used as u64, sessions as u64)
-    );
-    // Per action: rows and known bytes through the built-in tools, then through the shell.
-    let mut counts = [[(0u64, None::<u64>); 2]; 3];
+    let mut actions = [
+        ("read", Through::default(), Through::default()),
+        ("search", Through::default(), Through::default()),
+        ("edit", Through::default(), Through::default()),
+    ];
     let mut stmt = conn.prepare(
         "SELECT action, tool IN ('Bash', 'PowerShell'), COUNT(*), SUM(bytes) FROM touch
-         WHERE time >= ?1 AND action != 'start' GROUP BY 1, 2",
+         WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action != 'start' GROUP BY 1, 2",
     )?;
-    let rows = stmt.query_map([since], |r| {
+    let rows = stmt.query_map(params![since, repo], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, bool>(1)?,
-            r.get::<_, i64>(2)? as u64,
-            r.get::<_, Option<i64>>(3)?.map(|b| b as u64),
+            Through {
+                rows: r.get::<_, i64>(2)? as u64,
+                bytes: r.get::<_, Option<i64>>(3)?.map(|b| b as u64),
+            },
         ))
     })?;
-    const ACTIONS: [&str; 3] = ["read", "search", "edit"];
     for row in rows {
-        let (action, shell, rows, bytes) = row?;
-        if let Some(i) = ACTIONS.iter().position(|a| *a == action) {
-            counts[i][usize::from(shell)] = (rows, bytes);
+        let (action, shell, through) = row?;
+        if let Some(a) = actions.iter_mut().find(|a| a.0 == action) {
+            if shell {
+                a.2 = through;
+            } else {
+                a.1 = through;
+            }
         }
     }
+    Ok(Some(Figures {
+        sessions: sessions as u64,
+        used: used as u64,
+        actions,
+    }))
+}
+
+/// The part of `beacon ledger` about what the hooks saw since `since`; `None` when they
+/// recorded nothing.
+pub(crate) fn report(state: &State, since: i64) -> Result<Option<String>> {
+    let Some(f) = figures(state, since, None)? else {
+        return Ok(None);
+    };
+    let mut out = format!(
+        "sessions seen by the hooks: {}, of which {} ({}) called a Beacon tool
+
+",
+        n(f.sessions),
+        n(f.used),
+        pct(f.used, f.sessions)
+    );
     let bytes = |b: Option<u64>| b.map_or("-".to_string(), n);
-    let rows = ACTIONS
+    let rows = f
+        .actions
         .iter()
-        .zip(counts)
-        .map(|(a, [built_in, shell])| {
+        .map(|(a, built_in, shell)| {
             vec![
                 a.to_string(),
-                n(built_in.0),
-                bytes(built_in.1),
-                n(shell.0),
-                bytes(shell.1),
+                n(built_in.rows),
+                bytes(built_in.bytes),
+                n(shell.rows),
+                bytes(shell.bytes),
             ]
         })
         .collect();

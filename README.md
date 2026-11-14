@@ -67,6 +67,7 @@ beacon impact src/cart/total.ts
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
 | `beacon run -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail |
 | `beacon ledger` | Calls and tokens served, by tool and by session |
+| `beacon stats overview\|activity\|baseline\|bench [--days N] [--repo R] [--json]` | The figures behind the page's statistics tabs: what Beacon holds, how it was used, the newest baseline and benchmark results |
 | `beacon baseline`, `beacon bench` | Measure where tokens go in existing session logs; run a task set with the tool off and on |
 | `beacon serve --mcp`, `beacon hook ...` | What Claude Code starts; not for use by hand |
 

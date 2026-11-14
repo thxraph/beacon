@@ -1,0 +1,974 @@
+//! The daemon methods behind `beacon stats` and the page's statistics tabs: what Beacon holds
+//! (`stats.overview`), how it was used (`stats.activity`), the newest baseline
+//! (`stats.baseline`) and the newest benchmark results (`stats.bench`). Each answers JSON from
+//! data Beacon already records; `render` turns it into the command's text. See docs/ui.md.
+
+use crate::ops::Ops;
+use crate::profile::same_dir;
+use crate::report::{n, pct, percentile, table};
+use crate::state::{self, State};
+use crate::store;
+use anyhow::{Context, Result, bail};
+use rusqlite::params;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+const METHODS: &[&str] = &[
+    "stats.overview",
+    "stats.activity",
+    "stats.baseline",
+    "stats.bench",
+];
+
+/// Whether `method` is one of this module's.
+pub fn is_method(method: &str) -> bool {
+    METHODS.contains(&method)
+}
+
+pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
+    match method {
+        "stats.overview" => overview(ops),
+        "stats.activity" => activity(ops, params),
+        "stats.baseline" => baseline(ops.home()),
+        "stats.bench" => bench(ops.home()),
+        _ => bail!("unknown method {method}"),
+    }
+}
+
+/// The daemon's version, pid, uptime and home folder.
+pub(crate) fn daemon_info(ops: &Ops) -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "uptime_seconds": ops.started.elapsed().as_secs(),
+        "home": ops.home().to_string_lossy(),
+    })
+}
+
+/// The parts the index file's bytes are grouped into, in the order they are shown.
+const PARTS: [&str; 6] = [
+    "search text",
+    "symbols",
+    "doc sections",
+    "views",
+    "the rest",
+    "free space",
+];
+
+/// The part a table or index of `index.db` belongs to (an index of `PARTS`).
+fn part_of(name: &str) -> usize {
+    match name {
+        _ if name.starts_with("text_fts") => 0,
+        _ if name.starts_with("symbol") => 1,
+        _ if name.starts_with("doc_section") => 2,
+        "view" | "view_hash" => 3,
+        "(free pages)" => 5,
+        _ => 4,
+    }
+}
+
+fn overview(ops: &Ops) -> Result<Value> {
+    let home = ops.home();
+    let path = home.join("index.db");
+    let file_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let mut parts = [0i64; 6];
+    if path.is_file() {
+        for (name, bytes) in store::table_sizes(&path)? {
+            parts[part_of(&name)] += bytes;
+        }
+    }
+    // Before taking the store: `repo.list` takes it itself.
+    let list = crate::repo::handle(ops, "repo.list", &json!({}))?;
+    let repos = list["repos"].as_array().cloned().unwrap_or_default();
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut by_state: BTreeMap<String, u64> = ["active", "paused", "unlisted"]
+        .iter()
+        .map(|s| (s.to_string(), 0))
+        .collect();
+    let mut attention = Vec::new();
+    let mut gone = Vec::new();
+    for r in &repos {
+        let dir = r["repo"].as_str().unwrap_or_default().to_string();
+        let name = r["name"].as_str().unwrap_or_default().to_string();
+        *by_state
+            .entry(r["state"].as_str().unwrap_or_default().to_string())
+            .or_default() += 1;
+        if r["exists"] == json!(false) {
+            attention.push(concern(
+                &dir,
+                &name,
+                format!(
+                    "The folder of {name} is gone ({dir}); `beacon repo remove {name}` drops it."
+                ),
+            ));
+            gone.push(same_dir(&dir));
+        }
+        if let Some(e) = r["profile_error"].as_str() {
+            attention.push(concern(
+                &dir,
+                &name,
+                format!("The profile of {name} does not parse: {e}"),
+            ));
+        }
+        names.insert(same_dir(&dir), name);
+    }
+    let name_of = |dir: &str| {
+        names
+            .get(&same_dir(dir))
+            .cloned()
+            .unwrap_or_else(|| crate::repo::name_of_dir(home, dir))
+    };
+    let totals = ops.with_inner(|inner| {
+        let conn = &inner.store.conn;
+        let count = |sql: &str| -> Result<u64> {
+            Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
+        };
+        let mut states = [0u64; 3];
+        let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM blob GROUP BY state")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (state, c) = row?;
+            if let Some(s) = states.get_mut(state as usize) {
+                *s = c as u64;
+            }
+        }
+        let worktrees: Vec<(String, String)> = conn
+            .prepare("SELECT w.root, r.common_dir FROM worktree w JOIN repo r ON r.id = w.repo_id ORDER BY w.root")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (root, dir) in &worktrees {
+            if !Path::new(root).is_dir() && !gone.contains(&same_dir(dir)) {
+                attention.push(concern(
+                    dir,
+                    &name_of(dir),
+                    format!(
+                        "The worktree {root} is gone; the next cleanup drops it, or `beacon repo forget {root}` does now."
+                    ),
+                ));
+            }
+        }
+        let left_out: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT w.root, r.common_dir, l.path FROM left_out l
+                 JOIN worktree w ON w.id = l.worktree_id JOIN repo r ON r.id = w.repo_id
+                 ORDER BY w.root, l.path",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (root, dir, folder) in left_out {
+            attention.push(concern(
+                &dir,
+                &name_of(&dir),
+                format!(
+                    "{root}: {folder}/ is left out of the index for size (more than {} untracked files).",
+                    crate::git::UNTRACKED_FOLDER_LIMIT
+                ),
+            ));
+        }
+        let pending: Vec<(String, i64)> = conn
+            .prepare(
+                "SELECT r.common_dir, COUNT(DISTINCT b.id) FROM blob b
+                 JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
+                 JOIN repo r ON r.id = w.repo_id
+                 WHERE b.state = 0 GROUP BY r.common_dir ORDER BY r.common_dir",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (dir, c) in pending {
+            let name = name_of(&dir);
+            attention.push(concern(
+                &dir,
+                &name,
+                format!(
+                    "{} contents of {name} are still to index; the next call in it indexes them, or `beacon repo sync <worktree>` does now.",
+                    n(c as u64)
+                ),
+            ));
+        }
+        Ok(json!({
+            "worktrees": worktrees.len(),
+            // The effective views: overlay rows win over index rows, deleted paths are absent.
+            "files": count(
+                "SELECT COUNT(*) FROM view v WHERE v.hash IS NOT NULL AND (v.source = 1 OR NOT EXISTS
+                     (SELECT 1 FROM view o WHERE o.worktree_id = v.worktree_id AND o.source = 1
+                      AND o.path = v.path))",
+            )?,
+            "contents": states.iter().sum::<u64>(),
+            "indexed": states[store::INDEXED as usize],
+            "skipped": states[store::SKIPPED as usize],
+            "pending": states[store::NOT_INDEXED as usize],
+            "symbols": count("SELECT COUNT(*) FROM symbol")?,
+            "doc_sections": count("SELECT COUNT(*) FROM doc_section")?,
+        }))
+    })?;
+    let mut totals = totals;
+    totals["repos"] = json!(repos.len());
+    totals["repos_by_state"] = json!(by_state);
+    Ok(json!({
+        "daemon": daemon_info(ops),
+        "index": {
+            "file": path.to_string_lossy(),
+            "file_bytes": file_bytes,
+            // The pages the tables and indexes use, write-ahead log included.
+            "bytes": parts.iter().sum::<i64>(),
+            "parts": PARTS.iter().zip(parts).map(|(name, bytes)| json!({"name": name, "bytes": bytes})).collect::<Vec<_>>(),
+        },
+        "totals": totals,
+        "attention": attention,
+    }))
+}
+
+fn concern(dir: &str, name: &str, text: String) -> Value {
+    json!({"repo": dir, "name": name, "text": text})
+}
+
+/// The offset days are cut at: the machine's local offset now when `time` can tell it (it
+/// cannot in a multi-threaded process on Linux), else UTC.
+pub fn day_offset() -> (&'static str, i64) {
+    match time::UtcOffset::current_local_offset() {
+        Ok(o) => ("local", i64::from(o.whole_seconds())),
+        Err(_) => ("UTC", 0),
+    }
+}
+
+/// The day number of unix seconds `t` at `offset` seconds east of UTC.
+fn day(t: i64, offset: i64) -> i64 {
+    (t + offset).div_euclid(86_400)
+}
+
+/// `YYYY-MM-DD` of a day number.
+fn date(day: i64) -> String {
+    let d = time::OffsetDateTime::from_unix_timestamp(day * 86_400)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
+}
+
+/// The first second of the period of `days` whole days ending today (0: everything).
+pub fn period_start(now: i64, days: u64, offset: i64) -> i64 {
+    if days == 0 {
+        return 0;
+    }
+    (day(now, offset) - days as i64 + 1) * 86_400 - offset
+}
+
+/// The repo value the rows store for a `repo` argument: a stored common dir it names, else
+/// the repo it resolves to as `beacon repo` resolves one.
+fn repo_key(ops: &Ops, state: Option<&State>, cwd: Option<&str>, arg: &str) -> Result<String> {
+    let mut stored: Vec<String> = Vec::new();
+    if let Some(s) = state {
+        for table in ["ledger", "touch"] {
+            if s.has_table(table)? {
+                let sql = format!("SELECT DISTINCT repo FROM {table} WHERE repo IS NOT NULL");
+                let mut stmt = s.conn().prepare(&sql)?;
+                for r in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                    stored.push(r?);
+                }
+            }
+        }
+    }
+    let find = |dir: &str| {
+        stored
+            .iter()
+            .find(|s| same_dir(s) == same_dir(dir))
+            .cloned()
+    };
+    if let Some(s) = find(arg) {
+        return Ok(s);
+    }
+    let dir = crate::repo::resolve(ops, cwd, arg)?;
+    Ok(find(&dir).unwrap_or(dir))
+}
+
+fn activity(ops: &Ops, params: &Value) -> Result<Value> {
+    let home = ops.home();
+    let days = params["days"].as_u64().unwrap_or(7);
+    let (zone, offset) = day_offset();
+    let now = crate::note::now();
+    let since = period_start(now, days, offset);
+    // Read-only on the side, so these queries never wait for or hold the daemon's own
+    // connection, which records every tool call (decision 0030).
+    let state = State::open_read_only(&home.join("state.db"))?;
+    let state = state.as_ref();
+    let repo = match params["repo"].as_str().filter(|r| !r.is_empty()) {
+        Some(arg) => Some(repo_key(ops, state, params["cwd"].as_str(), arg)?),
+        None => None,
+    };
+    let repo = repo.as_deref();
+
+    let rows = match state {
+        Some(s) => s.calls(since, repo)?,
+        None => Vec::new(),
+    };
+    let tools = state::by_tool(&rows);
+    let tool_rows: Vec<Value> = tools
+        .iter()
+        .map(|(name, t)| {
+            json!({
+                "tool": name,
+                "calls": t.calls,
+                "tokens": t.tokens,
+                "bytes": t.bytes,
+                "median_ms": percentile(t.millis.clone(), 50),
+                "p95_ms": percentile(t.millis.clone(), 95),
+                "failed": t.failed,
+            })
+        })
+        .collect();
+
+    let today = day(now, offset);
+    // Rows are in call order, which is not quite time order.
+    let first = match (days, rows.iter().map(|r| r.time).min()) {
+        (0, Some(t)) => day(t, offset).min(today),
+        (0, None) => today,
+        _ => day(since, offset),
+    };
+    let mut per_day: BTreeMap<i64, BTreeMap<String, (u64, u64)>> =
+        (first..=today).map(|d| (d, BTreeMap::new())).collect();
+    for r in &rows {
+        if let Some(d) = per_day.get_mut(&day(r.time, offset)) {
+            let e = d.entry(r.tool.clone()).or_default();
+            e.0 += 1;
+            e.1 += r.tokens;
+        }
+    }
+    let per_day: Vec<Value> = per_day
+        .into_iter()
+        .map(|(d, tools)| {
+            let tools: Map<String, Value> = tools
+                .into_iter()
+                .map(|(t, (calls, tokens))| (t, json!({"calls": calls, "tokens": tokens})))
+                .collect();
+            json!({"date": date(d), "tools": tools})
+        })
+        .collect();
+
+    let read_whole = match state {
+        Some(s) => s.read_whole(since, repo)?.map(|w| {
+            json!({
+                "tokens": w.tokens,
+                "whole_tokens": w.whole_tokens,
+                "share": pct(w.tokens, w.whole_tokens),
+            })
+        }),
+        None => None,
+    };
+
+    let (session_count, recent) = match state {
+        Some(s) if s.has_table("ledger")? => (
+            s.conn().query_row(
+                "SELECT COUNT(DISTINCT session) FROM ledger
+                 WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND session != 'cli'",
+                params![since, repo],
+                |r| r.get::<_, i64>(0),
+            )? as u64,
+            s.sessions(since, repo, 20)?,
+        ),
+        _ => (0, Vec::new()),
+    };
+    let recent: Vec<Value> = recent
+        .into_iter()
+        .map(|s| {
+            json!({
+                "session": s.session,
+                "first": s.first,
+                "last": s.last,
+                "calls": s.calls,
+                "tokens": s.tokens,
+            })
+        })
+        .collect();
+
+    let beacon_read = tools.get("read").map_or(0, |t| t.bytes);
+    let hooks = match state {
+        Some(s) => hooks(home, s, since, repo, beacon_read)?,
+        None => no_hooks(false),
+    };
+
+    Ok(json!({
+        "days": days,
+        "since": since,
+        "now": now,
+        "zone": zone,
+        "utc_offset_seconds": offset,
+        "repo": repo.map(|r| json!({"repo": r, "name": crate::repo::name_of_dir(home, r)})),
+        "totals": {
+            "calls": rows.len(),
+            "tokens": tools.values().map(|t| t.tokens).sum::<u64>(),
+            "failed": tools.values().map(|t| t.failed).sum::<u64>(),
+        },
+        "tools": tool_rows,
+        "per_day": per_day,
+        "read_whole": read_whole,
+        "sessions": {"count": session_count, "recent": recent},
+        "hooks": hooks,
+    }))
+}
+
+/// The hook part of `stats.activity`; `beacon_read` is the bytes `read` served in the period.
+fn hooks(
+    home: &Path,
+    s: &State,
+    since: i64,
+    repo: Option<&str>,
+    beacon_read: u64,
+) -> Result<Value> {
+    let Some(f) = crate::hook::figures(s, since, repo)? else {
+        let any: i64 = if s.has_table("touch")? {
+            s.conn()
+                .query_row("SELECT EXISTS(SELECT 1 FROM touch)", [], |r| r.get(0))?
+        } else {
+            0
+        };
+        return Ok(no_hooks(any > 0));
+    };
+    let through = |t: crate::hook::Through| json!({"rows": t.rows, "bytes": t.bytes});
+    let actions: Vec<Value> = f
+        .actions
+        .iter()
+        .map(|(a, built_in, shell)| {
+            json!({"action": a, "built_in": through(*built_in), "shell": through(*shell)})
+        })
+        .collect();
+    let (_, read_built_in, read_shell) = f.actions[0];
+    let mut stmt = s.conn().prepare(
+        "SELECT repo, path, COUNT(*), MAX(bytes) FROM touch
+         WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action = 'read' AND path IS NOT NULL
+         GROUP BY repo, path ORDER BY 3 DESC, 4 DESC, path LIMIT 10",
+    )?;
+    let most_read: Vec<Value> = stmt
+        .query_map(params![since, repo], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .map(|row| {
+            let (dir, path, reads, bytes) = row?;
+            Ok(json!({
+                "repo": dir,
+                "name": crate::repo::name_of_dir(home, &dir),
+                "path": path,
+                "reads": reads,
+                "largest_bytes": bytes,
+            }))
+        })
+        .collect::<Result<_>>()?;
+    Ok(json!({
+        "recorded": true,
+        "sessions": f.sessions,
+        "used_beacon": f.used,
+        "actions": actions,
+        "opened": {
+            "beacon_read": beacon_read,
+            "built_in_read": read_built_in.bytes.unwrap_or(0),
+            "shell_read": read_shell.bytes.unwrap_or(0),
+        },
+        "most_read": most_read,
+    }))
+}
+
+/// The hook part when the hooks recorded nothing in the period; `ever` says whether they
+/// recorded anything at all.
+fn no_hooks(ever: bool) -> Value {
+    let reason = if ever {
+        "The hooks recorded nothing in this period."
+    } else {
+        "The hooks have recorded nothing: they are not installed (`beacon init` installs them), or no session has run since."
+    };
+    json!({"recorded": false, "reason": reason})
+}
+
+/// The newest file in `dir` named `baseline-<date><ext>`.
+fn newest_report(dir: &Path, ext: &str) -> Option<(PathBuf, String)> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let date = name
+                .strip_prefix("baseline-")?
+                .strip_suffix(ext)?
+                .to_string();
+            Some((e.path(), date))
+        })
+        .max_by(|a, b| a.1.cmp(&b.1))
+}
+
+fn baseline(home: &Path) -> Result<Value> {
+    let dir = home.join("reports");
+    if let Some((file, date)) = newest_report(&dir, ".json") {
+        let text = std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+        let report: Value =
+            serde_json::from_str(&text).with_context(|| file.display().to_string())?;
+        return Ok(json!({"file": file.to_string_lossy(), "date": date, "report": report}));
+    }
+    let markdown = newest_report(&dir, ".md");
+    let message = match &markdown {
+        Some((file, _)) => format!(
+            "the newest baseline, {}, has no JSON beside it; run `beacon baseline` again to see it here",
+            file.display()
+        ),
+        None => "no baseline yet; run `beacon baseline --logs <Claude Code project folder>`".into(),
+    };
+    Ok(json!({
+        "file": null,
+        "markdown": markdown.map(|(f, d)| json!({"file": f.to_string_lossy(), "date": d})),
+        "message": message,
+    }))
+}
+
+/// One benchmark run as `stats.bench` shows it.
+struct BenchRun {
+    task: String,
+    arm: String,
+    measured: bool,
+    passed: bool,
+    turns: u64,
+    input: u64,
+}
+
+fn bench(home: &Path) -> Result<Value> {
+    let mut suites = Vec::new();
+    let mut dirs: Vec<PathBuf> = match std::fs::read_dir(home.join("bench")) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    dirs.sort();
+    for suite in dirs {
+        let newest = std::fs::read_dir(suite.join("results"))
+            .ok()
+            .and_then(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.join("runs.jsonl").is_file())
+                    .max()
+            });
+        let Some(results) = newest else { continue };
+        let text = std::fs::read_to_string(results.join("runs.jsonl"))
+            .with_context(|| results.display().to_string())?;
+        let mut runs = Vec::new();
+        let mut parsed = Vec::new();
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let f = &v["figures"];
+            let u = |k: &str| f[k].as_u64().unwrap_or(0);
+            let run = BenchRun {
+                task: v["task"].as_str().unwrap_or_default().to_string(),
+                arm: v["arm"].as_str().unwrap_or_default().to_string(),
+                measured: crate::bench::counts_toward_medians(
+                    v["status"].as_str().unwrap_or_default(),
+                    v["no_transcript"].as_bool().unwrap_or(false),
+                ),
+                passed: v["passed"].as_bool().unwrap_or(false),
+                turns: u("turns"),
+                input: u("input") + u("cache_write") + u("cache_read"),
+            };
+            runs.push(json!({
+                "task": run.task,
+                "arm": run.arm,
+                "n": v["n"],
+                "status": v["status"],
+                "passed": run.passed,
+                "turns": run.turns,
+                "input_tokens": run.input,
+                "cost_usd": v["cost_usd"],
+            }));
+            parsed.push(run);
+        }
+        let mut tasks: Vec<&str> = parsed.iter().map(|r| r.task.as_str()).collect();
+        tasks.sort();
+        tasks.dedup();
+        let arm = |task: &str, arm: &str| -> Option<Value> {
+            let rs: Vec<&BenchRun> = parsed
+                .iter()
+                .filter(|r| r.task == task && r.arm == arm)
+                .collect();
+            if rs.is_empty() {
+                return None;
+            }
+            let m: Vec<&&BenchRun> = rs.iter().filter(|r| r.measured).collect();
+            Some(json!({
+                "runs": rs.len(),
+                "passed": rs.iter().filter(|r| r.passed).count(),
+                "median_turns": percentile(m.iter().map(|r| r.turns).collect(), 50),
+                "median_input_tokens": percentile(m.iter().map(|r| r.input).collect(), 50),
+            }))
+        };
+        let both: Vec<Value> = tasks
+            .iter()
+            .filter_map(|t| {
+                let (off, on) = (arm(t, "off")?, arm(t, "on")?);
+                Some(json!({"task": t, "off": off, "on": on}))
+            })
+            .collect();
+        suites.push(json!({
+            "suite": suite.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "results": results.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "folder": results.to_string_lossy(),
+            "runs": runs,
+            "both": both,
+        }));
+    }
+    Ok(json!({"suites": suites}))
+}
+
+fn num(v: &Value) -> String {
+    v.as_u64().map_or("-".to_string(), n)
+}
+
+/// Bytes in KB below a megabyte, else in MB.
+fn size(v: &Value) -> String {
+    let b = v.as_f64().unwrap_or(0.0);
+    if b < 1_048_576.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{:.1} MB", b / 1_048_576.0)
+    }
+}
+
+fn arr(v: &Value) -> Vec<Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+/// The text `beacon stats` prints for a method's JSON answer.
+pub fn render(method: &str, v: &Value) -> String {
+    let mut o = String::new();
+    match method {
+        "stats.overview" => {
+            let d = &v["daemon"];
+            o.push_str(&format!(
+                "daemon: v{}, pid {}, up {}s, home {}\n",
+                d["version"].as_str().unwrap_or_default(),
+                d["pid"],
+                d["uptime_seconds"],
+                d["home"].as_str().unwrap_or_default()
+            ));
+            let i = &v["index"];
+            o.push_str(&format!(
+                "index: {} in tables, indexes and free pages; the file itself {}\n\n",
+                size(&i["bytes"]),
+                size(&i["file_bytes"])
+            ));
+            let total: u64 = arr(&i["parts"])
+                .iter()
+                .filter_map(|p| p["bytes"].as_u64())
+                .sum();
+            table(
+                &mut o,
+                &["part", "bytes", "share"],
+                arr(&i["parts"])
+                    .iter()
+                    .map(|p| {
+                        vec![
+                            p["name"].as_str().unwrap_or_default().to_string(),
+                            num(&p["bytes"]),
+                            pct(p["bytes"].as_u64().unwrap_or(0), total),
+                        ]
+                    })
+                    .collect(),
+            );
+            let t = &v["totals"];
+            let s = &t["repos_by_state"];
+            o.push_str(&format!(
+                "repos: {} ({} active, {} paused, {} unlisted); worktrees synced: {}\n",
+                num(&t["repos"]),
+                num(&s["active"]),
+                num(&s["paused"]),
+                num(&s["unlisted"]),
+                num(&t["worktrees"])
+            ));
+            o.push_str(&format!(
+                "files in views: {}; distinct contents: {} ({} indexed, {} skipped, {} to index)\n",
+                num(&t["files"]),
+                num(&t["contents"]),
+                num(&t["indexed"]),
+                num(&t["skipped"]),
+                num(&t["pending"])
+            ));
+            o.push_str(&format!(
+                "symbols: {}; doc sections: {}\n\n",
+                num(&t["symbols"]),
+                num(&t["doc_sections"])
+            ));
+            let attention = arr(&v["attention"]);
+            if attention.is_empty() {
+                o.push_str("nothing needs attention");
+            } else {
+                o.push_str("needs attention:");
+                for a in attention {
+                    o.push_str(&format!(
+                        "\n- {}: {}",
+                        a["name"].as_str().unwrap_or_default(),
+                        a["text"].as_str().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        "stats.activity" => {
+            let period = match v["days"].as_u64() {
+                Some(0) => "all recorded days".to_string(),
+                Some(1) => "today".to_string(),
+                Some(d) => format!("the last {d} days"),
+                None => String::new(),
+            };
+            let repo = v["repo"]["name"]
+                .as_str()
+                .map_or(String::new(), |r| format!(" in {r}"));
+            let t = &v["totals"];
+            o.push_str(&format!(
+                "{} calls, {} tokens served{repo} in {period} (days cut in {} time)\n\n",
+                num(&t["calls"]),
+                num(&t["tokens"]),
+                v["zone"].as_str().unwrap_or_default()
+            ));
+            let tools = arr(&v["tools"]);
+            if tools.is_empty() {
+                o.push_str("no calls recorded\n\n");
+            } else {
+                table(
+                    &mut o,
+                    &["tool", "calls", "tokens", "median ms", "p95 ms", "failed"],
+                    tools
+                        .iter()
+                        .map(|t| {
+                            vec![
+                                t["tool"].as_str().unwrap_or_default().to_string(),
+                                num(&t["calls"]),
+                                num(&t["tokens"]),
+                                num(&t["median_ms"]),
+                                num(&t["p95_ms"]),
+                                num(&t["failed"]),
+                            ]
+                        })
+                        .collect(),
+                );
+                let names: Vec<String> = tools
+                    .iter()
+                    .filter_map(|t| t["tool"].as_str().map(str::to_string))
+                    .collect();
+                let mut head: Vec<&str> = vec!["date"];
+                head.extend(names.iter().map(|s| s.as_str()));
+                head.push("tokens");
+                table(
+                    &mut o,
+                    &head,
+                    arr(&v["per_day"])
+                        .iter()
+                        .map(|d| {
+                            let mut row = vec![d["date"].as_str().unwrap_or_default().to_string()];
+                            let mut tokens = 0;
+                            for name in &names {
+                                let e = &d["tools"][name];
+                                row.push(e["calls"].as_u64().map_or("0".into(), n));
+                                tokens += e["tokens"].as_u64().unwrap_or(0);
+                            }
+                            row.push(n(tokens));
+                            row
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(w) = v["read_whole"].as_object() {
+                o.push_str(&format!(
+                    "read served {} tokens; reading the same files whole would be {} tokens ({} of that)\n\n",
+                    num(&w["tokens"]),
+                    num(&w["whole_tokens"]),
+                    w["share"].as_str().unwrap_or_default()
+                ));
+            }
+            let s = &v["sessions"];
+            o.push_str(&format!(
+                "sessions that called a Beacon tool: {}\n\n",
+                num(&s["count"])
+            ));
+            let recent = arr(&s["recent"]);
+            if !recent.is_empty() {
+                table(
+                    &mut o,
+                    &["session", "first (UTC)", "last (UTC)", "calls", "tokens"],
+                    recent
+                        .iter()
+                        .map(|r| {
+                            vec![
+                                r["session"].as_str().unwrap_or_default().to_string(),
+                                state::utc(r["first"].as_i64().unwrap_or(0)),
+                                state::utc(r["last"].as_i64().unwrap_or(0)),
+                                num(&r["calls"]),
+                                num(&r["tokens"]),
+                            ]
+                        })
+                        .collect(),
+                );
+            }
+            let h = &v["hooks"];
+            if h["recorded"] != json!(true) {
+                o.push_str(h["reason"].as_str().unwrap_or_default());
+            } else {
+                let (seen, used) = (
+                    h["sessions"].as_u64().unwrap_or(0),
+                    h["used_beacon"].as_u64().unwrap_or(0),
+                );
+                o.push_str(&format!(
+                    "sessions seen by the hooks: {}, of which {} ({}) called a Beacon tool\n\n",
+                    n(seen),
+                    n(used),
+                    pct(used, seen)
+                ));
+                let op = &h["opened"];
+                table(
+                    &mut o,
+                    &["files opened through", "bytes"],
+                    vec![
+                        vec!["Beacon read".into(), num(&op["beacon_read"])],
+                        vec!["built-in Read".into(), num(&op["built_in_read"])],
+                        vec!["shell commands".into(), num(&op["shell_read"])],
+                    ],
+                );
+                let most = arr(&h["most_read"]);
+                if !most.is_empty() {
+                    table(
+                        &mut o,
+                        &["read most outside Beacon", "repo", "reads", "largest bytes"],
+                        most.iter()
+                            .map(|m| {
+                                vec![
+                                    m["path"].as_str().unwrap_or_default().to_string(),
+                                    m["name"].as_str().unwrap_or_default().to_string(),
+                                    num(&m["reads"]),
+                                    num(&m["largest_bytes"]),
+                                ]
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+        "stats.baseline" => {
+            let Some(r) = v["report"].as_object() else {
+                return v["message"].as_str().unwrap_or_default().to_string();
+            };
+            let t = &r["totals"];
+            let total = t["input_total"].as_u64().unwrap_or(0);
+            let turns = t["turns"].as_u64().unwrap_or(0);
+            o.push_str(&format!(
+                "baseline of {} ({})\nwindow: {} to {}\n",
+                v["date"].as_str().unwrap_or_default(),
+                v["file"].as_str().unwrap_or_default(),
+                r["since"].as_str().unwrap_or_default(),
+                r["now"].as_str().unwrap_or_default()
+            ));
+            o.push_str(&format!(
+                "input tokens: {}; re-read from cache: {}; tokens per turn: {}\n\n",
+                n(total),
+                pct(t["input_cache_read"].as_u64().unwrap_or(0), total),
+                total.checked_div(turns).map_or("-".to_string(), n)
+            ));
+            let bytes = t["tool_output_bytes"].as_u64().unwrap_or(0);
+            table(
+                &mut o,
+                &["tool output", "calls", "bytes", "share"],
+                arr(&r["categories"])
+                    .iter()
+                    .map(|c| {
+                        vec![
+                            c["name"].as_str().unwrap_or_default().to_string(),
+                            num(&c["calls"]),
+                            num(&c["bytes"]),
+                            pct(c["bytes"].as_u64().unwrap_or(0), bytes),
+                        ]
+                    })
+                    .collect(),
+            );
+            table(
+                &mut o,
+                &["agent type", "runs", "median turns", "median input tokens"],
+                arr(&r["agent_types"])
+                    .iter()
+                    .map(|a| {
+                        vec![
+                            a["agent_type"].as_str().unwrap_or_default().to_string(),
+                            num(&a["runs"]),
+                            num(&a["median_turns"]),
+                            num(&a["median_input_total"]),
+                        ]
+                    })
+                    .collect(),
+            );
+        }
+        "stats.bench" => {
+            let suites = arr(&v["suites"]);
+            if suites.is_empty() {
+                return "no benchmark results yet".to_string();
+            }
+            for s in suites {
+                o.push_str(&format!(
+                    "suite {}, results {}\n\n",
+                    s["suite"].as_str().unwrap_or_default(),
+                    s["results"].as_str().unwrap_or_default()
+                ));
+                table(
+                    &mut o,
+                    &["task", "arm", "check", "turns", "input tokens", "cost"],
+                    arr(&s["runs"])
+                        .iter()
+                        .map(|r| {
+                            vec![
+                                r["task"].as_str().unwrap_or_default().to_string(),
+                                r["arm"].as_str().unwrap_or_default().to_string(),
+                                if r["passed"] == json!(true) {
+                                    "passed".into()
+                                } else {
+                                    "failed".into()
+                                },
+                                num(&r["turns"]),
+                                num(&r["input_tokens"]),
+                                r["cost_usd"]
+                                    .as_f64()
+                                    .map_or("-".into(), |c| format!("${c:.2}")),
+                            ]
+                        })
+                        .collect(),
+                );
+                let both = arr(&s["both"]);
+                if !both.is_empty() {
+                    table(
+                        &mut o,
+                        &[
+                            "task",
+                            "turns off",
+                            "turns on",
+                            "input off",
+                            "input on",
+                            "passed off",
+                            "passed on",
+                        ],
+                        both.iter()
+                            .map(|b| {
+                                let (off, on) = (&b["off"], &b["on"]);
+                                vec![
+                                    b["task"].as_str().unwrap_or_default().to_string(),
+                                    num(&off["median_turns"]),
+                                    num(&on["median_turns"]),
+                                    num(&off["median_input_tokens"]),
+                                    num(&on["median_input_tokens"]),
+                                    format!("{} of {}", off["passed"], off["runs"]),
+                                    format!("{} of {}", on["passed"], on["runs"]),
+                                ]
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+        _ => return v.to_string(),
+    }
+    o.trim_end().to_string()
+}

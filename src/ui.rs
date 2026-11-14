@@ -14,7 +14,7 @@ const INDEX: &str = include_str!("../assets/ui/index.html");
 const CSS: &str = include_str!("../assets/ui/app.css");
 const JS: &str = include_str!("../assets/ui/app.js");
 
-/// The API methods only the page has, beside the repo methods.
+/// The API methods only the page has, beside the repo and stats methods.
 const PAGE_METHODS: [&str; 2] = ["daemon", "fs.list"];
 
 /// The largest request body accepted.
@@ -148,7 +148,9 @@ impl Listener {
             "/app.js" if is_get => (200, "text/javascript; charset=utf-8", JS.to_string()),
             _ => match path.strip_prefix("/api/") {
                 Some(method)
-                    if crate::repo::is_method(method) || PAGE_METHODS.contains(&method) =>
+                    if crate::repo::is_method(method)
+                        || crate::stats::is_method(method)
+                        || PAGE_METHODS.contains(&method) =>
                 {
                     if *req.method() != Method::Post {
                         return refuse(405, "API calls must be POST");
@@ -185,14 +187,10 @@ impl Listener {
     /// `daemon`: version, pid, uptime, home folder, list file and index file size.
     fn daemon(&self) -> Value {
         let home = self.ops.home();
-        json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "pid": std::process::id(),
-            "uptime_seconds": self.ops.started.elapsed().as_secs(),
-            "home": home.to_string_lossy(),
-            "list_file": crate::registry::file(home).to_string_lossy(),
-            "index_bytes": std::fs::metadata(home.join("index.db")).map_or(0, |m| m.len()),
-        })
+        let mut v = crate::stats::daemon_info(&self.ops);
+        v["list_file"] = json!(crate::registry::file(home).to_string_lossy());
+        v["index_bytes"] = json!(std::fs::metadata(home.join("index.db")).map_or(0, |m| m.len()));
+        v
     }
 
     /// Runs one API method through the daemon's handler.

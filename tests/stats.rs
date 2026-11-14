@@ -1,0 +1,551 @@
+//! The `stats.*` methods in-process against temp homes with synthetic `state.db` rows, an
+//! index of throwaway repos, baseline reports and bench results; and `beacon stats` through
+//! the built binary.
+
+use beacon::client::Client;
+use beacon::daemon::spawn::is_alive;
+use beacon::ops::Ops;
+use beacon::state::{Call, State};
+use beacon::stats::{day_offset, period_start};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_beacon"))
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A fresh folder for one test, and the Beacon home inside it.
+fn folder(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-stats-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("home");
+    (dir, home)
+}
+
+fn repo(dir: &Path, name: &str) -> PathBuf {
+    let repo = dir.join(name);
+    for (path, text) in [
+        (
+            "src/cart.ts",
+            "export function cartTotal() {\n  return 1;\n}\n",
+        ),
+        ("docs/guide.md", "# Guide\n\n## Setup\n\nRun it.\n"),
+    ] {
+        let full = repo.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    repo
+}
+
+fn now() -> i64 {
+    beacon::note::now()
+}
+
+fn call(time: i64, session: &str, repo: &str, tool: &str, tokens: usize, millis: u64) -> Call {
+    Call {
+        time,
+        session: session.into(),
+        repo: Some(repo.into()),
+        worktree: Some(repo.trim_end_matches("/.git").into()),
+        tool: tool.into(),
+        request_bytes: 10,
+        served_bytes: tokens * 4,
+        tokens,
+        millis,
+        ok: true,
+        full_bytes: None,
+    }
+}
+
+/// A hook row: the tool, its action, the path and the bytes.
+type Touch<'a> = (&'a str, &'a str, Option<&'a str>, Option<i64>);
+
+fn touch(home: &Path, time: i64, session: &str, repo: &str, row: Touch) {
+    let (tool, action, path, bytes) = row;
+    let conn = Connection::open(home.join("state.db")).unwrap();
+    conn.execute(
+        "INSERT INTO touch(time, session, repo, worktree, tool, action, path, bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            time,
+            session,
+            repo,
+            repo.trim_end_matches("/.git"),
+            tool,
+            action,
+            path,
+            bytes
+        ],
+    )
+    .unwrap();
+}
+
+fn stats(home: &Path, method: &str, params: Value) -> Value {
+    Ops::open(home).unwrap().handle(method, params).unwrap()
+}
+
+const SHOP: &str = "/work/shop/.git";
+const MAPS: &str = "/work/maps/.git";
+
+#[test]
+fn activity_per_tool_figures_and_read_against_whole_files() {
+    let (_dir, home) = folder("tools");
+    let state = State::open(&home.join("state.db")).unwrap();
+    let t = now() - 60;
+    // locate: 20 calls taking 1..=20 ms, the last one failed.
+    for ms in 1..=20u64 {
+        let mut c = call(t, "s1", SHOP, "locate", 10, ms);
+        c.ok = ms != 20;
+        state.record(&c).unwrap();
+    }
+    let mut r = call(t, "s1", SHOP, "read", 100, 5);
+    r.full_bytes = Some(3999);
+    state.record(&r).unwrap();
+    drop(state);
+
+    let v = stats(&home, "stats.activity", json!({"days": 7}));
+    assert_eq!(v["totals"]["calls"], json!(21), "{v}");
+    assert_eq!(v["totals"]["tokens"], json!(300));
+    assert_eq!(v["totals"]["failed"], json!(1));
+    let locate = &v["tools"][0];
+    assert_eq!(locate["tool"], json!("locate"));
+    assert_eq!(locate["calls"], json!(20));
+    assert_eq!(locate["tokens"], json!(200));
+    assert_eq!(locate["median_ms"], json!(10));
+    assert_eq!(locate["p95_ms"], json!(19));
+    assert_eq!(locate["failed"], json!(1));
+    assert_eq!(v["tools"][1]["tool"], json!("read"));
+    assert_eq!(
+        v["read_whole"],
+        json!({"tokens": 100, "whole_tokens": 1000, "share": "10.0%"})
+    );
+    assert_eq!(v["per_day"].as_array().unwrap().len(), 7);
+}
+
+#[test]
+fn activity_splits_days_at_midnight_and_filters_period_and_repo() {
+    let (_dir, home) = folder("days");
+    let (zone, offset) = day_offset();
+    let n = now();
+    let today = period_start(n, 1, offset);
+    let state = State::open(&home.join("state.db")).unwrap();
+    // One second before and after the start of today, an old call, and another repo.
+    state
+        .record(&call(today - 1, "s1", SHOP, "locate", 10, 3))
+        .unwrap();
+    state
+        .record(&call(today, "s2", SHOP, "locate", 20, 3))
+        .unwrap();
+    state
+        .record(&call(today, "s2", SHOP, "read", 30, 3))
+        .unwrap();
+    state
+        .record(&call(n - 40 * 86_400, "s0", SHOP, "pack", 7, 3))
+        .unwrap();
+    state
+        .record(&call(today, "s3", MAPS, "locate", 50, 3))
+        .unwrap();
+    drop(state);
+
+    let v = stats(&home, "stats.activity", json!({"days": 2}));
+    assert_eq!(v["zone"], json!(zone));
+    let days = v["per_day"].as_array().unwrap();
+    assert_eq!(days.len(), 2, "{v}");
+    assert_eq!(
+        days[0]["tools"],
+        json!({"locate": {"calls": 1, "tokens": 10}})
+    );
+    assert_eq!(
+        days[1]["tools"],
+        json!({"locate": {"calls": 2, "tokens": 70}, "read": {"calls": 1, "tokens": 30}})
+    );
+
+    let today_only = stats(&home, "stats.activity", json!({"days": 1}));
+    assert_eq!(today_only["totals"]["calls"], json!(3));
+
+    let all = stats(&home, "stats.activity", json!({"days": 0}));
+    assert_eq!(all["totals"]["calls"], json!(5));
+    assert!(all["per_day"].as_array().unwrap().len() >= 41);
+    assert_eq!(all["per_day"][0]["tools"]["pack"]["calls"], json!(1));
+
+    let shop = stats(&home, "stats.activity", json!({"days": 2, "repo": SHOP}));
+    assert_eq!(shop["totals"]["calls"], json!(3), "{shop}");
+    assert_eq!(shop["repo"]["repo"], json!(SHOP));
+    assert_eq!(shop["repo"]["name"], json!("shop"));
+}
+
+#[test]
+fn activity_sessions_and_hook_figures() {
+    let (_dir, home) = folder("hooks");
+    let t = now() - 100;
+    let state = State::open(&home.join("state.db")).unwrap();
+    state.record(&call(t, "a", SHOP, "locate", 10, 1)).unwrap();
+    state
+        .record(&call(t + 1, "cli", SHOP, "locate", 10, 1))
+        .unwrap();
+    let mut read = call(t + 2, "b", SHOP, "read", 25, 1);
+    read.served_bytes = 100;
+    state.record(&read).unwrap();
+    drop(state);
+
+    // Before any hook row: the answer says the hooks recorded nothing, not zeros.
+    let v = stats(&home, "stats.activity", json!({}));
+    assert_eq!(v["hooks"]["recorded"], json!(false));
+    assert!(
+        v["hooks"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not installed"),
+        "{v}"
+    );
+    assert_eq!(v["sessions"]["count"], json!(2));
+    let recent: Vec<&str> = v["sessions"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session"].as_str().unwrap())
+        .collect();
+    assert_eq!(recent, ["b", "cli", "a"]);
+
+    for (session, tool, action, path, bytes) in [
+        ("a", "SessionStart", "start", None, None),
+        ("a", "Read", "read", Some("src/big.ts"), Some(900)),
+        ("a", "Read", "read", Some("src/big.ts"), Some(1000)),
+        ("c", "Bash", "read", Some("README.md"), Some(50)),
+        ("c", "Grep", "search", None, None),
+        ("c", "Edit", "edit", Some("src/big.ts"), Some(7)),
+    ] {
+        touch(&home, t, session, SHOP, (tool, action, path, bytes));
+    }
+    // Old rows outside the period.
+    let old = t - 30 * 86_400;
+    touch(
+        &home,
+        old,
+        "z",
+        SHOP,
+        ("Read", "read", Some("old.ts"), Some(5)),
+    );
+    touch(
+        &home,
+        old,
+        "y",
+        MAPS,
+        ("Read", "read", Some("map.ts"), Some(5)),
+    );
+
+    let v = stats(&home, "stats.activity", json!({"days": 7}));
+    let h = &v["hooks"];
+    assert_eq!(h["recorded"], json!(true), "{v}");
+    assert_eq!(h["sessions"], json!(2));
+    assert_eq!(h["used_beacon"], json!(1));
+    assert_eq!(
+        h["opened"],
+        json!({"beacon_read": 100, "built_in_read": 1900, "shell_read": 50})
+    );
+    assert_eq!(
+        h["actions"][0],
+        json!({"action": "read", "built_in": {"rows": 2, "bytes": 1900}, "shell": {"rows": 1, "bytes": 50}})
+    );
+    assert_eq!(
+        h["actions"][1]["built_in"],
+        json!({"rows": 1, "bytes": null})
+    );
+    assert_eq!(h["most_read"][0]["path"], json!("src/big.ts"));
+    assert_eq!(h["most_read"][0]["reads"], json!(2));
+    assert_eq!(h["most_read"][0]["largest_bytes"], json!(1000));
+    assert_eq!(h["most_read"].as_array().unwrap().len(), 2);
+
+    // Rows exist, but none in an empty period of another repo.
+    let other = stats(&home, "stats.activity", json!({"days": 7, "repo": MAPS}));
+    assert_eq!(other["hooks"]["recorded"], json!(false), "{other}");
+    assert_eq!(
+        other["hooks"]["reason"],
+        json!("The hooks recorded nothing in this period.")
+    );
+}
+
+#[test]
+fn an_empty_home_gives_empty_answers() {
+    let (_dir, home) = folder("empty");
+    let v = stats(&home, "stats.activity", json!({"days": 0}));
+    assert_eq!(v["totals"]["calls"], json!(0));
+    assert_eq!(v["tools"], json!([]));
+    assert_eq!(v["per_day"].as_array().unwrap().len(), 1);
+    assert_eq!(v["read_whole"], Value::Null);
+    assert_eq!(v["sessions"]["count"], json!(0));
+    assert_eq!(v["hooks"]["recorded"], json!(false));
+
+    let o = stats(&home, "stats.overview", json!({}));
+    assert_eq!(o["totals"]["repos"], json!(0), "{o}");
+    assert_eq!(o["totals"]["files"], json!(0));
+    assert_eq!(o["attention"], json!([]));
+    assert_eq!(o["index"]["parts"].as_array().unwrap().len(), 6);
+
+    let b = stats(&home, "stats.baseline", json!({}));
+    assert_eq!(b["file"], Value::Null);
+    assert_eq!(b["markdown"], Value::Null);
+    assert!(b["message"].as_str().unwrap().contains("beacon baseline"));
+
+    assert_eq!(
+        stats(&home, "stats.bench", json!({})),
+        json!({"suites": []})
+    );
+}
+
+#[test]
+fn overview_counts_the_index_and_says_what_needs_attention() {
+    let (dir, home) = folder("overview");
+    let shop = repo(&dir, "shop");
+    let linked = dir.join("shop-linked");
+    git(&shop, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let ops = Ops::open(&home).unwrap();
+    for root in [&shop, &linked] {
+        ops.handle("index", json!({"cwd": root.to_string_lossy()}))
+            .unwrap();
+    }
+    let v = ops.handle("stats.overview", json!({})).unwrap();
+    let t = &v["totals"];
+    assert_eq!(t["repos"], json!(1), "{v}");
+    assert_eq!(t["repos_by_state"]["unlisted"], json!(1));
+    assert_eq!(t["worktrees"], json!(2));
+    assert_eq!(t["files"], json!(4));
+    assert_eq!(t["contents"], json!(2));
+    assert_eq!(t["indexed"], json!(2));
+    assert_eq!(t["pending"], json!(0));
+    assert_eq!(t["symbols"], json!(1));
+    assert_eq!(t["doc_sections"], json!(2));
+    assert!(v["index"]["file_bytes"].as_u64().unwrap() > 0);
+    let parts: Vec<&str> = v["index"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            "search text",
+            "symbols",
+            "doc sections",
+            "views",
+            "the rest",
+            "free space"
+        ]
+    );
+    assert!(v["index"]["parts"][0]["bytes"].as_i64().unwrap() > 0);
+    assert_eq!(v["attention"], json!([]));
+    assert_eq!(v["daemon"]["version"], json!(env!("CARGO_PKG_VERSION")));
+
+    // A worktree whose folder is gone.
+    std::fs::remove_dir_all(&linked).unwrap();
+    let v = ops.handle("stats.overview", json!({})).unwrap();
+    let attention = v["attention"].as_array().unwrap();
+    assert_eq!(attention.len(), 1, "{v}");
+    assert_eq!(attention[0]["name"], json!("shop"));
+    let text = attention[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("The worktree ") && text.contains("is gone"),
+        "{text}"
+    );
+}
+
+#[test]
+fn baseline_writes_json_beside_the_report_and_stats_returns_the_newest() {
+    let (_dir, home) = folder("baseline");
+    let reports = home.join("reports");
+    let logs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logs");
+    for date in ["2026-01-02", "2026-01-01"] {
+        let out = Command::new(exe())
+            .args(["baseline", "--logs", logs, "--days", "36500", "--out"])
+            .arg(reports.join(format!("baseline-{date}.md")))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let json: Value = serde_json::from_str(
+        &std::fs::read_to_string(reports.join("baseline-2026-01-01.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json["totals"]["turns"], json!(4));
+    assert_eq!(json["totals"]["input_total"], json!(19_918));
+    assert_eq!(json["runs"], json!({"main": 1, "subagent": 1}));
+    assert_eq!(json["agent_types"][0]["agent_type"], json!("builder"));
+
+    // Only a Markdown report on a newer day: the newest JSON still answers.
+    std::fs::write(
+        reports.join("baseline-2026-01-03.md"),
+        "# Beacon baseline\n",
+    )
+    .unwrap();
+    let v = stats(&home, "stats.baseline", json!({}));
+    assert_eq!(v["date"], json!("2026-01-02"), "{v}");
+    assert_eq!(v["report"]["totals"]["output"], json!(180));
+
+    let (_dir, md_only) = folder("baseline-md");
+    std::fs::create_dir_all(md_only.join("reports")).unwrap();
+    std::fs::write(
+        md_only.join("reports").join("baseline-2026-01-03.md"),
+        "# Beacon baseline\n",
+    )
+    .unwrap();
+    let v = stats(&md_only, "stats.baseline", json!({}));
+    assert_eq!(v["file"], Value::Null);
+    assert_eq!(v["markdown"]["date"], json!("2026-01-03"));
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("run `beacon baseline` again"),
+        "{v}"
+    );
+}
+
+fn run_line(
+    task: &str,
+    arm: &str,
+    n: u32,
+    passed: bool,
+    turns: u64,
+    input: u64,
+    cost: f64,
+) -> String {
+    json!({
+        "task": task, "arm": arm, "n": n, "status": "ok", "passed": passed,
+        "no_transcript": false,
+        "figures": {"turns": turns, "input": input, "cache_write": 0, "cache_read": 1000,
+                    "output": 5, "tools": {}},
+        "cost_usd": cost, "wall_seconds": 1.0, "session_id": null,
+    })
+    .to_string()
+}
+
+#[test]
+fn bench_shows_the_newest_results_and_medians_when_both_arms_ran() {
+    let (_dir, home) = folder("bench");
+    let results = home.join("bench").join("demo").join("results");
+    let old = results.join("20260101T000000Z");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(
+        old.join("runs.jsonl"),
+        run_line("t1", "off", 1, true, 1, 1, 0.1),
+    )
+    .unwrap();
+    let new = results.join("20260102T000000Z");
+    std::fs::create_dir_all(&new).unwrap();
+    let lines = [
+        run_line("t1", "off", 1, true, 10, 500, 0.5),
+        run_line("t1", "on", 1, true, 6, 300, 0.3),
+        run_line("t1", "off", 2, false, 14, 700, 0.7),
+        run_line("t1", "on", 2, true, 8, 100, 0.2),
+        run_line("t2", "off", 1, true, 9, 900, 0.9),
+    ];
+    std::fs::write(new.join("runs.jsonl"), lines.join("\n") + "\n").unwrap();
+    // A results folder without runs.jsonl is not a result.
+    std::fs::create_dir_all(results.join("20260103T000000Z")).unwrap();
+
+    let v = stats(&home, "stats.bench", json!({}));
+    let s = &v["suites"][0];
+    assert_eq!(s["suite"], json!("demo"), "{v}");
+    assert_eq!(s["results"], json!("20260102T000000Z"));
+    assert_eq!(s["runs"].as_array().unwrap().len(), 5);
+    assert_eq!(s["runs"][0]["input_tokens"], json!(1500));
+    assert_eq!(s["runs"][0]["cost_usd"], json!(0.5));
+    // t1 ran in both arms, t2 only off.
+    let both = s["both"].as_array().unwrap();
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0]["task"], json!("t1"));
+    assert_eq!(
+        both[0]["off"],
+        json!({"runs": 2, "passed": 1, "median_turns": 10, "median_input_tokens": 1500})
+    );
+    assert_eq!(
+        both[0]["on"],
+        json!({"runs": 2, "passed": 2, "median_turns": 6, "median_input_tokens": 1100})
+    );
+}
+
+struct Guard(PathBuf);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Ok(Some(mut c)) = Client::connect_existing(&self.0) else {
+            return;
+        };
+        let Ok(ping) = c.call("ping", Value::Null) else {
+            return;
+        };
+        let _ = c.call("shutdown", Value::Null);
+        let pid = ping["pid"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!is_alive(pid), "daemon {pid} did not exit");
+    }
+}
+
+#[test]
+fn stats_command_prints_text_and_json() {
+    let (dir, home) = folder("cli");
+    let _guard = Guard(home.clone());
+    let state = State::open(&home.join("state.db")).unwrap();
+    for ms in [4, 8] {
+        state
+            .record(&call(now() - 10, "s1", SHOP, "locate", 1234, ms))
+            .unwrap();
+    }
+    drop(state);
+    let run = |args: &[&str]| {
+        let out = Command::new(exe())
+            .args(args)
+            .current_dir(&dir)
+            .env("BEACON_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = run(&["stats", "activity"]);
+    assert!(
+        text.starts_with("2 calls, 2,468 tokens served in the last 7 days"),
+        "{text}"
+    );
+    assert!(
+        text.contains("| locate | 2 | 2,468 | 4 | 8 | 0 |"),
+        "{text}"
+    );
+    assert!(text.contains("The hooks have recorded nothing"), "{text}");
+
+    let v: Value =
+        serde_json::from_str(&run(&["stats", "activity", "--days", "1", "--json"])).unwrap();
+    assert_eq!(v["days"], json!(1));
+    assert_eq!(v["tools"][0]["calls"], json!(2));
+
+    let text = run(&["stats", "overview"]);
+    assert!(text.starts_with("daemon: v"), "{text}");
+    assert!(text.ends_with("nothing needs attention\n"), "{text}");
+    assert_eq!(run(&["stats", "bench"]), "no benchmark results yet\n");
+    assert!(run(&["stats", "baseline"]).starts_with("no baseline yet"));
+}

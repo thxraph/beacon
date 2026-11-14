@@ -5,7 +5,7 @@
 use crate::report::{n, pct, percentile, table};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, params};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -183,55 +183,27 @@ impl State {
     }
 
     fn ledger_report(&self, since: i64, days: u32, overhead: usize) -> Result<String> {
-        if !self.has_table("ledger")? {
-            return Ok("no calls recorded".into());
-        }
-        let mut stmt = self.conn.prepare(
-            "SELECT tool, served_bytes, tokens, millis, ok FROM ledger WHERE time >= ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map([since], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
-                r.get::<_, i64>(3)? as u64,
-                r.get::<_, bool>(4)?,
-            ))
-        })?;
-        // Per tool: calls, failed, bytes, tokens, each call's millis.
-        let mut tools: HashMap<String, (u64, u64, u64, u64, Vec<u64>)> = HashMap::new();
-        for row in rows {
-            let (tool, bytes, tokens, millis, ok) = row?;
-            let t = tools.entry(tool).or_default();
-            t.0 += 1;
-            t.1 += u64::from(!ok);
-            t.2 += bytes;
-            t.3 += tokens;
-            t.4.push(millis);
-        }
+        let tools = by_tool(&self.calls(since, None)?);
         if tools.is_empty() {
             return Ok("no calls recorded".into());
         }
-        let calls: u64 = tools.values().map(|t| t.0).sum();
-        let tokens: u64 = tools.values().map(|t| t.3).sum();
+        let calls: u64 = tools.values().map(|t| t.calls).sum();
+        let tokens: u64 = tools.values().map(|t| t.tokens).sum();
         let mut out = format!(
             "{} calls, {} tokens served in the last {days} days\n\n",
             n(calls),
             n(tokens)
         );
-        let mut names: Vec<&String> = tools.keys().collect();
-        names.sort();
-        let rows = names
-            .into_iter()
-            .map(|name| {
-                let t = &tools[name];
+        let rows = tools
+            .iter()
+            .map(|(name, t)| {
                 vec![
                     name.clone(),
-                    n(t.0),
-                    n(t.1),
-                    n(t.2),
-                    n(t.3),
-                    n(percentile(t.4.clone(), 50)),
+                    n(t.calls),
+                    n(t.failed),
+                    n(t.bytes),
+                    n(t.tokens),
+                    n(percentile(t.millis.clone(), 50)),
                 ]
             })
             .collect();
@@ -247,26 +219,29 @@ impl State {
             ],
             rows,
         );
-        if let Some(line) = self.read_line(since)? {
-            out.push_str(&line);
+        if let Some(w) = self.read_whole(since, None)? {
+            out.push_str(&format!(
+                "read served {} tokens; reading the same files whole would be {} tokens ({} of that)",
+                n(w.tokens),
+                n(w.whole_tokens),
+                pct(w.tokens, w.whole_tokens)
+            ));
             out.push_str("\n\n");
         }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT session, MIN(time), MAX(time), COUNT(*), SUM(tokens) FROM ledger
-             WHERE time >= ?1 GROUP BY session ORDER BY MAX(id) DESC LIMIT 20",
-        )?;
-        let rows = stmt
-            .query_map([since], |r| {
-                Ok(vec![
-                    r.get::<_, String>(0)?,
-                    utc(r.get(1)?),
-                    utc(r.get(2)?),
-                    n(r.get::<_, i64>(3)? as u64),
-                    n(r.get::<_, i64>(4)? as u64),
-                ])
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let rows = self
+            .sessions(since, None, 20)?
+            .into_iter()
+            .map(|s| {
+                vec![
+                    s.session,
+                    utc(s.first),
+                    utc(s.last),
+                    n(s.calls),
+                    n(s.tokens),
+                ]
+            })
+            .collect();
         table(
             &mut out,
             &["session", "first (UTC)", "last (UTC)", "calls", "tokens"],
@@ -279,9 +254,35 @@ impl State {
         Ok(out)
     }
 
+    /// The ledger rows at or after `since` (unix seconds), in call order; with `repo`, only
+    /// that common dir's. Empty when the file has no ledger.
+    pub fn calls(&self, since: i64, repo: Option<&str>) -> Result<Vec<CallRow>> {
+        if !self.has_table("ledger")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT time, tool, served_bytes, tokens, millis, ok FROM ledger
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![since, repo], |r| {
+            Ok(CallRow {
+                time: r.get(0)?,
+                tool: r.get(1)?,
+                served_bytes: r.get::<_, i64>(2)? as u64,
+                tokens: r.get::<_, i64>(3)? as u64,
+                millis: r.get::<_, i64>(4)? as u64,
+                ok: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// What `read` served against the whole files its targets named, when some row has the
-    /// figure (state step 5 and later).
-    fn read_line(&self, since: i64) -> Result<Option<String>> {
+    /// figure (state step 5 and later). A comparison, not a measured saving.
+    pub fn read_whole(&self, since: i64, repo: Option<&str>) -> Result<Option<ReadWhole>> {
+        if !self.has_table("ledger")? {
+            return Ok(None);
+        }
         let has_column: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('ledger') WHERE name = 'full_bytes'",
             [],
@@ -292,21 +293,39 @@ impl State {
         }
         let (rows, tokens, full): (i64, Option<i64>, Option<i64>) = self.conn.query_row(
             "SELECT COUNT(*), SUM(tokens), SUM(full_bytes) FROM ledger
-             WHERE time >= ?1 AND full_bytes IS NOT NULL",
-            [since],
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND full_bytes IS NOT NULL",
+            params![since, repo],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         if rows == 0 {
             return Ok(None);
         }
-        let tokens = tokens.unwrap_or(0) as u64;
-        let whole = (full.unwrap_or(0) as u64).div_ceil(4);
-        Ok(Some(format!(
-            "read served {} tokens; reading the same files whole would be {} tokens ({} of that)",
-            n(tokens),
-            n(whole),
-            pct(tokens, whole)
-        )))
+        Ok(Some(ReadWhole {
+            tokens: tokens.unwrap_or(0) as u64,
+            whole_tokens: (full.unwrap_or(0) as u64).div_ceil(4),
+        }))
+    }
+
+    /// The `limit` sessions with the most recent calls at or after `since`, newest first.
+    pub fn sessions(&self, since: i64, repo: Option<&str>, limit: usize) -> Result<Vec<Session>> {
+        if !self.has_table("ledger")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT session, MIN(time), MAX(time), COUNT(*), SUM(tokens) FROM ledger
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)
+             GROUP BY session ORDER BY MAX(id) DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![since, repo, limit as i64], |r| {
+            Ok(Session {
+                session: r.get(0)?,
+                first: r.get(1)?,
+                last: r.get(2)?,
+                calls: r.get::<_, i64>(3)? as u64,
+                tokens: r.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Whether the table exists (a read-only open cannot create it).
@@ -317,6 +336,55 @@ impl State {
             |r| r.get::<_, i64>(0),
         )? > 0)
     }
+}
+
+/// One ledger row as the reports read it.
+pub struct CallRow {
+    pub time: i64,
+    pub tool: String,
+    pub served_bytes: u64,
+    pub tokens: u64,
+    pub millis: u64,
+    pub ok: bool,
+}
+
+/// One tool's calls: counts, sums, and each call's milliseconds.
+#[derive(Default)]
+pub struct ToolFigures {
+    pub calls: u64,
+    pub failed: u64,
+    pub bytes: u64,
+    pub tokens: u64,
+    pub millis: Vec<u64>,
+}
+
+/// The ledger rows summed per tool, by tool name.
+pub fn by_tool(rows: &[CallRow]) -> BTreeMap<String, ToolFigures> {
+    let mut tools: BTreeMap<String, ToolFigures> = BTreeMap::new();
+    for r in rows {
+        let t = tools.entry(r.tool.clone()).or_default();
+        t.calls += 1;
+        t.failed += u64::from(!r.ok);
+        t.bytes += r.served_bytes;
+        t.tokens += r.tokens;
+        t.millis.push(r.millis);
+    }
+    tools
+}
+
+/// `read`'s tokens served, and the tokens of the whole files its targets resolved to.
+pub struct ReadWhole {
+    pub tokens: u64,
+    pub whole_tokens: u64,
+}
+
+/// One session's calls in a window.
+pub struct Session {
+    pub session: String,
+    pub first: i64,
+    pub last: i64,
+    pub calls: u64,
+    pub tokens: u64,
 }
 
 /// `YYYY-MM-DD HH:MM:SS` for unix seconds.

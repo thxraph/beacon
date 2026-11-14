@@ -1,4 +1,4 @@
-use beacon::cli::{Cli, Command, HookEvent, NoteKind, RepoCommand};
+use beacon::cli::{Cli, Command, HookEvent, NoteKind, RepoCommand, Stats};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
@@ -180,6 +180,12 @@ fn main() {
         }
         Command::Hook { event } => hook(event),
         Command::Repo { command } => exit_on_error("repo", repo(command)),
+        Command::Stats {
+            which,
+            days,
+            repo,
+            json,
+        } => exit_on_error("stats", stats(which, days, repo, json)),
         Command::Ui { no_open } => exit_on_error("ui", ui(no_open)),
         Command::Daemon { stop } => exit_on_error("daemon", daemon(stop)),
     }
@@ -310,6 +316,30 @@ fn repo(command: RepoCommand) -> anyhow::Result<()> {
     let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
     let result = client.call(method, params)?;
     println!("{}", beacon::repo::render(method, &result));
+    Ok(())
+}
+
+/// Sends one `stats.*` request to the daemon (starting it if needed) and prints its answer as
+/// text, or as JSON with `json`. Works outside a git worktree.
+fn stats(which: Stats, days: u32, repo: Option<String>, json: bool) -> anyhow::Result<()> {
+    let method = match which {
+        Stats::Overview => "stats.overview",
+        Stats::Activity => "stats.activity",
+        Stats::Baseline => "stats.baseline",
+        Stats::Bench => "stats.bench",
+    };
+    let params = json!({
+        "days": days,
+        "repo": repo,
+        "cwd": std::env::current_dir()?.to_string_lossy(),
+    });
+    let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
+    let result = client.call(method, params)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("{}", beacon::stats::render(method, &result));
+    }
     Ok(())
 }
 
