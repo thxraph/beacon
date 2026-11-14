@@ -7,7 +7,7 @@ use interprocess::local_socket::Stream;
 use interprocess::local_socket::traits::Listener as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +39,9 @@ impl ExeStamp {
         ExeStamp::of(&std::env::current_exe()?)
     }
 }
+
+/// The longest request line read; a longer one gets an error and the rest of it is dropped.
+const LINE_LIMIT: u64 = 4 << 20;
 
 type Handler = dyn Fn(&str, Value) -> Result<Value> + Send + Sync;
 
@@ -145,10 +148,13 @@ pub fn run(
 /// Answers one connection's requests in order until the client hangs up.
 fn serve(state: &State, conn: Stream) {
     let mut reader = BufReader::new(conn);
-    let mut line = String::new();
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        buf.clear();
+        match (&mut reader)
+            .take(LINE_LIMIT + 1)
+            .read_until(b'\n', &mut buf)
+        {
             Ok(0) => return,
             Ok(_) => {}
             Err(e) => {
@@ -156,12 +162,27 @@ fn serve(state: &State, conn: Stream) {
                 return;
             }
         }
-        if line.trim().is_empty() {
+        let line = if buf.len() as u64 > LINE_LIMIT && buf.last() != Some(&b'\n') {
+            if let Err(e) = reader.skip_until(b'\n') {
+                write_log(&state.log, &format!("error: read: {e}"));
+                return;
+            }
+            Err(format!(
+                "bad request: the line is longer than {LINE_LIMIT} bytes"
+            ))
+        } else {
+            std::str::from_utf8(&buf).map_err(|e| format!("bad request: not UTF-8 ({e})"))
+        };
+        if line.as_ref().is_ok_and(|l| l.trim().is_empty()) {
             continue;
         }
         // Counted until the answer is written, so the process does not exit before it.
         state.gate.in_flight.fetch_add(1, Ordering::SeqCst);
-        let Some((response, shutdown)) = respond(state, &line) else {
+        let answer = match line {
+            Ok(line) => respond(state, line),
+            Err(msg) => Some((error(state, Value::Null, msg), false)),
+        };
+        let Some((response, shutdown)) = answer else {
             // Stopping: close the connection unanswered, so the client reconnects to the next
             // daemon as it does after any lost connection.
             state.gate.in_flight.fetch_sub(1, Ordering::SeqCst);

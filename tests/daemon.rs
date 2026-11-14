@@ -480,3 +480,37 @@ fn a_page_request_is_refused_while_the_daemon_stops() {
     held.join().unwrap();
     daemon.wait().unwrap();
 }
+
+/// B11: a request line that is not UTF-8, or longer than the cap (4 MiB), gets an error and
+/// the connection stays usable for the next line.
+#[test]
+fn a_line_not_in_utf8_or_too_long_gets_an_error_and_the_connection_stays_open() {
+    let daemon = InProcess::start("bytes");
+    let mut conn = BufReader::new(beacon::ipc::connect(&daemon.home).unwrap());
+    let mut exchange = |bytes: &[u8]| -> Value {
+        conn.get_mut().write_all(bytes).unwrap();
+        let mut out = String::new();
+        conn.read_line(&mut out).unwrap();
+        serde_json::from_str(&out).unwrap()
+    };
+    let bad = exchange(b"{\"id\": 1, \"method\": \"echo\", \"params\": \"\xff\xfe\"}\n");
+    assert_eq!(bad["id"], Value::Null, "{bad}");
+    assert!(bad["error"].as_str().unwrap().contains("UTF-8"), "{bad}");
+    assert_eq!(
+        exchange(b"{\"id\": 2, \"method\": \"echo\", \"params\": 2}\n"),
+        json!({"id": 2, "result": 2})
+    );
+    let mut long = b"{\"id\": 3, \"method\": \"echo\", \"params\": \"".to_vec();
+    long.resize(5 << 20, b'a');
+    long.extend_from_slice(b"\"}\n");
+    let too_long = exchange(&long);
+    assert_eq!(too_long["id"], Value::Null, "{too_long}");
+    assert!(
+        too_long["error"].as_str().unwrap().contains("longer"),
+        "{too_long}"
+    );
+    assert_eq!(
+        exchange(b"{\"id\": 4, \"method\": \"echo\", \"params\": 4}\n"),
+        json!({"id": 4, "result": 4})
+    );
+}
