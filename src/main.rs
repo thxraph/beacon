@@ -1,4 +1,4 @@
-use beacon::cli::{Cli, Command, NoteKind};
+use beacon::cli::{Cli, Command, HookEvent, NoteKind};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
@@ -116,6 +116,7 @@ fn main() {
         Command::Serve { .. } => {
             return exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve));
         }
+        Command::Hook { event } => return hook(event),
         Command::Daemon { stop } => return exit_on_error("daemon", daemon(stop)),
     };
     eprintln!("beacon {name}: not implemented yet");
@@ -154,6 +155,25 @@ fn daemon_status() -> String {
             p["pid"], p["uptime_seconds"]
         ),
         _ => "daemon: not running".to_string(),
+    }
+}
+
+/// Reads the hook's JSON from stdin; prints only what Claude Code should act on and always
+/// exits 0.
+fn hook(event: HookEvent) {
+    use std::io::{Read, Write};
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let Ok(home) = beacon::home::dir() else {
+        return;
+    };
+    match event {
+        HookEvent::SessionStart => {
+            if let Some(out) = beacon::hook::session_start(&home, &input) {
+                let _ = writeln!(std::io::stdout(), "{out}");
+            }
+        }
+        HookEvent::PostTool => beacon::hook::post_tool(&home, &input),
     }
 }
 
