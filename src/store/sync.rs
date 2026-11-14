@@ -15,6 +15,8 @@ pub struct SyncStats {
     pub left_out: Vec<String>,
     /// Overlay files read and hashed; the others kept their hash from the last sync.
     pub files_read: usize,
+    /// Whether the worktree's view changed.
+    pub changed: bool,
 }
 
 /// Brings the worktree's view up to date with git, in one transaction.
@@ -29,6 +31,7 @@ pub fn sync_except(
     checkout: &Checkout,
     never: &dyn Fn(&str) -> bool,
 ) -> Result<SyncStats> {
+    let mut lap = crate::trace::Lap::start();
     let tx = store.conn.transaction()?;
 
     tx.execute(
@@ -53,6 +56,7 @@ pub fn sync_except(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    lap.lap("sync.begin");
     let stamp = index_stamp(checkout);
     let index_reread = old_stamp.as_deref() != Some(stamp.as_str());
     let mut tracked_changed = 0;
@@ -92,64 +96,81 @@ pub fn sync_except(
         )?;
         n as usize
     };
+    crate::trace::add("index_reread", u8::from(index_reread));
+    lap.lap("sync.tracked");
 
-    let known: HashMap<String, (git::Hash, git::Stat)> = tx
+    // The overlay as the last sync left it: (path, hash, size, mtime).
+    type Row = (String, Option<Vec<u8>>, Option<i64>, Option<i64>);
+    let old: Vec<Row> = tx
         .prepare(
             "SELECT path, hash, size, mtime FROM view WHERE worktree_id = ?1 AND source = ?2
-             AND hash IS NOT NULL AND size IS NOT NULL AND mtime IS NOT NULL",
+             ORDER BY path",
         )?
         .query_map(params![wt, OVERLAY], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
-        .filter_map(|row| match row {
-            Ok((path, hash, size, mtime)) => {
-                let hash = hash.try_into().ok()?;
-                Some(Ok((path, (hash, (size as u64, mtime)))))
-            }
-            Err(e) => Some(Err(e)),
-        })
         .collect::<rusqlite::Result<_>>()?;
-    let overlay = git::overlay(checkout, never, &known)?;
-    tx.execute(
-        "DELETE FROM view WHERE worktree_id = ?1 AND source = ?2",
-        params![wt, OVERLAY],
-    )?;
-    tx.execute("DELETE FROM left_out WHERE worktree_id = ?1", [wt])?;
-    {
+    let known: HashMap<String, (git::Hash, git::Stat)> = old
+        .iter()
+        .filter_map(|(path, hash, size, mtime)| {
+            let hash = hash.as_deref()?.try_into().ok()?;
+            Some((path.clone(), (hash, ((*size)? as u64, (*mtime)?))))
+        })
+        .collect();
+    let old_left_out: Vec<String> = tx
+        .prepare("SELECT path FROM left_out WHERE worktree_id = ?1 ORDER BY path")?
+        .query_map([wt], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    lap.lap("sync.known");
+    let proofs = store.proofs.remove(&wt).unwrap_or_default();
+    let overlay = git::overlay_with(checkout, never, &known, &proofs)?;
+    store.proofs.insert(wt, overlay.proofs.clone());
+    let mut lap = crate::trace::Lap::start();
+    let new: Vec<Row> = overlay
+        .files
+        .iter()
+        .map(|(path, hash, stat)| {
+            (
+                path.clone(),
+                hash.map(|h| h.to_vec()),
+                stat.map(|s| s.0 as i64),
+                stat.map(|s| s.1),
+            )
+        })
+        .collect();
+    let overlay_changed = new != old;
+    if overlay_changed {
+        tx.execute(
+            "DELETE FROM view WHERE worktree_id = ?1 AND source = ?2",
+            params![wt, OVERLAY],
+        )?;
         let mut put = tx.prepare(
             "INSERT INTO view(worktree_id, path, source, hash, size, mtime)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
-        for (path, hash, stat) in &overlay.files {
-            put.execute(params![
-                wt,
-                path,
-                OVERLAY,
-                hash.as_ref().map(|h| &h[..]),
-                stat.map(|s| s.0 as i64),
-                stat.map(|s| s.1)
-            ])?;
+        for (path, hash, size, mtime) in &new {
+            put.execute(params![wt, path, OVERLAY, hash, size, mtime])?;
         }
+    }
+    if overlay.left_out != old_left_out {
+        tx.execute("DELETE FROM left_out WHERE worktree_id = ?1", [wt])?;
         let mut put = tx.prepare("INSERT INTO left_out(worktree_id, path) VALUES (?1, ?2)")?;
         for path in &overlay.left_out {
             put.execute(params![wt, path])?;
         }
     }
 
-    let unknown: Vec<(String, Vec<u8>)> = tx
-        .prepare(
-            "SELECT path, hash FROM view v WHERE worktree_id = ?1 AND hash IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM blob b WHERE b.hash = v.hash)",
-        )?
-        .query_map([wt], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    // Every hash of an unchanged view already has its blob row.
+    let changed = tracked_changed > 0 || overlay_changed;
     let mut new_blobs = 0;
-    {
+    if changed {
+        let unknown: Vec<(String, Vec<u8>)> = tx
+            .prepare(
+                "SELECT path, hash FROM view v WHERE worktree_id = ?1 AND hash IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM blob b WHERE b.hash = v.hash)",
+            )?
+            .query_map([wt], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         let mut put =
             tx.prepare("INSERT OR IGNORE INTO blob(hash, kind, state) VALUES (?1, ?2, 0)")?;
         for (path, hash) in &unknown {
@@ -158,7 +179,12 @@ pub fn sync_except(
         }
     }
 
+    lap.lap("sync.write");
     tx.commit()?;
+    if changed {
+        store.changed(false);
+    }
+    lap.lap("sync.commit");
     Ok(SyncStats {
         index_reread,
         tracked,
@@ -167,6 +193,7 @@ pub fn sync_except(
         new_blobs,
         left_out: overlay.left_out,
         files_read: overlay.read,
+        changed,
     })
 }
 

@@ -63,6 +63,9 @@ pub fn prune(store: &mut Store) -> Result<PruneStats> {
     }
 
     tx.commit()?;
+    if !gone.is_empty() || !dead.is_empty() {
+        store.changed(true);
+    }
     Ok(PruneStats {
         worktrees: gone.len(),
         blobs: dead.len(),

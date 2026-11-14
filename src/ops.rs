@@ -27,6 +27,8 @@ pub struct Ops {
     /// `<home>/state.db`, opened on the first call to record, for the same reason.
     state: Mutex<Option<State>>,
     window: Duration,
+    /// `BEACON_TRACE=1`: one trace line per request in `<home>/daemon.log`.
+    trace: bool,
     /// What each session was served by `read`.
     served: crate::served::Served,
 }
@@ -43,14 +45,18 @@ struct Inner {
     schemas: crate::schema::Cache,
     /// Per worktree root: its import graph and the view hash it was built from.
     graphs: HashMap<String, (u64, Arc<crate::impact::Graph>)>,
+    /// Per worktree root: the store generation right after an indexing run that left nothing
+    /// pending, under the profile still loaded. While the generation is the same, indexing
+    /// again would find nothing to do.
+    indexed_at: HashMap<String, u64>,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
 struct Cached {
     /// The profile files as they were when the profile was loaded.
     stamp: Stamp,
-    /// The refresh count the modules were last checked at.
-    refreshes: u64,
+    /// The store generation the modules were last checked at.
+    generation: u64,
     /// A hash of the effective view the modules were computed from.
     view: u64,
     repo: Arc<Repo>,
@@ -71,11 +77,28 @@ impl Ops {
             inner: Mutex::new(None),
             state: Mutex::new(None),
             window: Duration::from_millis(ms),
+            trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
             served: Default::default(),
         })
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
+        if self.trace {
+            crate::trace::begin();
+        }
+        let start = Instant::now();
+        let result = self.serve(method, params);
+        if let Some(pairs) = crate::trace::end() {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            crate::daemon::write_log(
+                &self.home.join("daemon.log"),
+                &format!("trace {method} total={ms:.1}{pairs}"),
+            );
+        }
+        result
+    }
+
+    fn serve(&self, method: &str, params: Value) -> Result<Value> {
         if method == "forget" {
             let Some(session) = params["session"].as_str() else {
                 bail!("the request has no session");
@@ -102,6 +125,7 @@ impl Ops {
         let mut checkout = None;
         let mut full_bytes = None;
         let result = self.answer(method, params, &mut checkout, &mut full_bytes);
+        let mut lap = crate::trace::Lap::start();
         let served = match &result {
             Ok(v) => v.as_str().unwrap_or_default().to_string(),
             Err(e) => format!("{e:#}"),
@@ -121,6 +145,7 @@ impl Ops {
             ok: result.is_ok(),
             full_bytes,
         });
+        lap.lap("ledger");
         result
     }
 
@@ -171,7 +196,9 @@ impl Ops {
         let Some(cwd) = params["cwd"].as_str() else {
             bail!("the request has no cwd");
         };
+        let mut lap = crate::trace::Lap::start();
         let checkout = git::discover_fast(Path::new(cwd))?;
+        lap.lap("discover");
         *checkout_out = Some(checkout.clone());
         if method == "note" {
             return Ok(Value::String(self.note(&checkout, params)?));
@@ -185,9 +212,11 @@ impl Ops {
                 pruned: None,
                 schemas: Default::default(),
                 graphs: HashMap::new(),
+                indexed_at: HashMap::new(),
             });
         }
         let inner = guard.as_mut().expect("opened above");
+        lap.lap("lock");
         let home = &self.home;
         let text = match method {
             "index" => {
@@ -268,6 +297,7 @@ impl Inner {
         checkout: &Checkout,
         window: Option<Duration>,
     ) -> Result<(Arc<Repo>, String)> {
+        let mut lap = crate::trace::Lap::start();
         let root = &checkout.root;
         let stamp = profile::stamp(home, checkout);
         let cached = self.repos.get(root).filter(|c| c.stamp == stamp);
@@ -276,6 +306,10 @@ impl Inner {
             Some(c) => c.repo.profile.clone(),
             None => profile::find(home, checkout)?,
         };
+        lap.lap("profile");
+        if reloaded {
+            self.indexed_at.remove(root);
+        }
         let stale = window.is_some_and(|w| {
             self.refreshed
                 .get(root)
@@ -288,23 +322,26 @@ impl Inner {
                 .as_ref()
                 .and_then(|l| l.profile.schema.source.as_deref());
             let unsynced = |p: &str| never(p) && source != Some(p);
-            self.refresh(checkout, &unsynced, &never)?
+            let report = self.refresh(checkout, &unsynced, &never)?;
+            lap.lap("refresh");
+            report
         } else {
             String::new()
         };
-        let refreshes = self.refreshed.get(root).map_or(0, |r| r.1);
+        let generation = self.store.generation;
         if !reloaded
             && let Some(c) = self.repos.get(root)
-            && c.refreshes == refreshes
+            && c.generation == generation
         {
+            lap.lap("modules");
             return Ok((c.repo.clone(), report));
         }
         let files = match self.store.worktree_id(root)? {
-            Some(id) => store::files(&self.store, id)?,
-            None => Vec::new(),
+            Some(id) => store::files_shared(&self.store, id)?,
+            None => Arc::new(Vec::new()),
         };
         let mut hasher = DefaultHasher::new();
-        for f in &files {
+        for f in files.iter() {
             (&f.path, f.hash).hash(&mut hasher);
         }
         let view = hasher.finish();
@@ -312,7 +349,8 @@ impl Inner {
             && let Some(c) = self.repos.get_mut(root)
             && c.view == view
         {
-            c.refreshes = refreshes;
+            c.generation = generation;
+            lap.lap("modules");
             return Ok((c.repo.clone(), report));
         }
         let modules = crate::modules::compute(loaded.as_ref(), checkout, &files)?;
@@ -321,16 +359,19 @@ impl Inner {
             root.clone(),
             Cached {
                 stamp,
-                refreshes,
+                generation,
                 view,
                 repo: repo.clone(),
             },
         );
+        lap.lap("modules");
         Ok((repo, report))
     }
 
     fn prune(&mut self) -> Result<store::PruneStats> {
+        let mut lap = crate::trace::Lap::start();
         let p = store::prune(&mut self.store)?;
+        lap.lap("prune");
         self.pruned = Some(Instant::now());
         Ok(p)
     }
@@ -355,7 +396,20 @@ impl Inner {
         let start = Instant::now();
         let s = store::sync_except(&mut self.store, checkout, unsynced)?;
         let synced = start.elapsed().as_millis();
-        let i = crate::index::index_worktree_except(&mut self.store, checkout, never)?;
+        let mut lap = crate::trace::Lap::start();
+        let root = &checkout.root;
+        let i = if self.indexed_at.get(root) == Some(&self.store.generation) {
+            crate::index::IndexStats::default()
+        } else {
+            self.indexed_at.remove(root);
+            let i = crate::index::index_worktree_except(&mut self.store, checkout, never)?;
+            if i.left_pending == 0 {
+                self.indexed_at.insert(root.clone(), self.store.generation);
+            }
+            i
+        };
+        lap.lap("index");
+        crate::trace::add("indexed", i.indexed + i.skipped + i.left_pending);
         let entry = self
             .refreshed
             .entry(checkout.root.clone())

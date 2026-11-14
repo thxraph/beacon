@@ -41,6 +41,8 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0021](decisions/0021-init-and-doctor.md) | `init` proposes a profile but never overwrites one, edits Claude Code's settings in place with a backup and a question, and writes nothing into instruction files |
 | [0022](decisions/0022-task-packs.md) | Task-pack items are a path and a symbol name resolved per worktree; proposals come from files three sessions touched together; the compact card form |
 | [0023](decisions/0023-large-untracked-folders.md) | An untracked folder with more than 500 files is left out of the view; uncommitted files are re-read only when their size or time changed |
+| [0024](decisions/0024-speed-of-the-hot-paths.md) | Symbol names matched in memory, file lists and module checks kept until the index changes, unchanged syncs write nothing, a left-out folder is not counted again while unchanged; `BEACON_TRACE=1` |
+| [0025](decisions/0025-index-size.md) | The trigram table keeps no positions, so the index file is 7 to 28 times smaller; the text stage orders its files by reading them; a schema-version rebuild compacts the file |
 | [0026](decisions/0026-read-several-targets.md) | `read` takes several targets in one call, with a budget for the whole answer; the ledger's `full_bytes` compares `read` with reading whole files |
 | [0005](decisions/0005-index-store.md) | The index store: one rebuildable SQLite file with no migrations, a view made of index rows plus overlay rows, git read through gix and never written to |
 

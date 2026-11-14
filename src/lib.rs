@@ -32,4 +32,5 @@ pub mod settings;
 pub mod state;
 pub mod store;
 pub mod taskpack;
+pub mod trace;
 pub mod transcript;

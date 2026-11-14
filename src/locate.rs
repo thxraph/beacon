@@ -1,7 +1,7 @@
 //! `locate`: ranked pointers for a query, from one worktree's effective view, under a budget.
 
 use crate::budget::cut;
-use crate::git::{Checkout, Reader, SharedReader};
+use crate::git::{Checkout, Reader};
 use crate::modules::Module;
 use crate::pointer;
 use crate::profile::Repo;
@@ -114,14 +114,19 @@ pub(crate) fn scope(
             bail!("no module named {name}; modules: {}", names.join(", "));
         }
     }
-    let files: Vec<File> = store::files(store, worktree(store, checkout)?)?
-        .into_iter()
+    let mut lap = crate::trace::Lap::start();
+    let all = store::files_shared(store, worktree(store, checkout)?)?;
+    crate::trace::add("view_files", all.len());
+    lap.lap("files");
+    let files: Vec<File> = all
+        .iter()
         .filter(|f| f.kind == kind && f.indexed && !repo.hidden(&f.path))
         .filter(|f| {
             q.module
                 .as_ref()
                 .is_none_or(|name| repo.module_of(&f.path).is_some_and(|m| m.name == *name))
         })
+        .cloned()
         .collect();
     let chosen: Vec<&Module> = if q.module.is_none() {
         repo.modules.iter().filter(|m| picks(m, &terms)).collect()
@@ -145,6 +150,7 @@ pub(crate) fn scope(
             .collect();
         format!("modules: {}", names.join(", "))
     };
+    lap.lap("scope");
     Ok(Scope {
         terms,
         budget: q.budget.unwrap_or(repo.budget()),
@@ -198,12 +204,15 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         picked,
         head,
     } = scope(store, checkout, repo, q, want)?;
+    let mut lap = crate::trace::Lap::start();
     let whole = q.text.trim();
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         by_blob.entry(f.blob_id).or_default().push(i);
     }
     let mut hits = Vec::new();
+    let mut rows = 0;
+    let blobs: Vec<i64> = by_blob.keys().copied().collect();
 
     // Stages 1 and 2: symbol names.
     let mut seen = HashSet::new();
@@ -212,7 +221,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         lookups.push(whole);
     }
     for text in lookups {
-        for s in store::symbols_named_like(store, text)? {
+        let found = store::symbols_named_like_in(store, &blobs, text)?;
+        rows += found.len();
+        for s in found {
             let Some(at) = by_blob.get(&s.blob_id) else {
                 continue;
             };
@@ -228,6 +239,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         }
     }
 
+    crate::trace::add("symbol_rows", rows);
+    lap.lap("symbols");
+
     // Stage 3: text.
     let long: Vec<String> = terms
         .iter()
@@ -236,13 +250,11 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         .collect();
     if !long.is_empty() {
         let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long, TEXT_BLOBS)?;
+        lap.lap("fulltext");
+        crate::trace::add("text_files", blobs.len());
         if !blobs.is_empty() {
-            let reader = SharedReader::open(checkout)?.reader();
-            for blob in blobs {
+            for (blob, text) in blobs {
                 let at = &by_blob[&blob];
-                let Some(text) = file_text(&reader, &files[at[0]])? else {
-                    continue;
-                };
                 let found = text_hits(&text, &store::symbols_of(store, blob)?, &long);
                 for &file in at {
                     hits.extend(
@@ -264,6 +276,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             }
         }
     }
+
+    lap.lap("text");
 
     // Stage 4: paths; a file whose name's stem is the query or a term scores higher.
     let whole_lower = whole.to_lowercase();
@@ -315,6 +329,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     });
     let mut kept = HashSet::new();
     hits.retain(|h| kept.insert((h.file, h.start)));
+    crate::trace::add("hits", hits.len());
+    lap.lap("score");
 
     if hits.is_empty() {
         return Ok(format!("nothing found for \"{whole}\""));
@@ -323,7 +339,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         let f = &files[h.file];
         pointer::format(&f.path, h.start, h.end, &h.body, &f.hash)
     });
-    Ok(cut(&head, lines, budget))
+    let out = cut(&head, lines, budget);
+    lap.lap("format");
+    Ok(out)
 }
 
 /// Whether the symbol is a stage-1 hit, and its score; `None` when its name matches nothing.

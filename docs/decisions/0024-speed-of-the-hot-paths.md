@@ -1,0 +1,68 @@
+# 0024: The hot paths keep what only a write can change in memory, and a left-out folder is not recounted while its proof holds
+
+- **Date:** 2026-11-14
+- **Status:** accepted
+
+## Context
+
+The daemon measured, on two real TypeScript repositories:
+
+- Repo A (10,456 files, 62,000 symbols): `locate` of one identifier took 70 ms, a few words 110 to 170 ms, and a repeat sync with nothing changed 105 to 120 ms.
+- Repo B (4,225 tracked files, an untracked `.claude/worktrees/` of 76,512 files that the sync leaves out): a repeat sync took 830 to 1,100 ms. Before `locate` and `read`, the daemon syncs if the last sync is more than 2 seconds old, so users pay this cost often.
+
+Tracing (`BEACON_TRACE=1`, see architecture.md) showed where the time went:
+
+- **Repo B:** almost all of it (885 to 1,750 ms) was spent counting the left-out folder: 11,161 directories read and 69,920 entries classified. The count stops at the 501st untracked file that git does not ignore. But the walk classifies every entry it meets, and gix hands the delegate only entries that are not ignored. So when the first parts of a folder hold mostly ignored files, or many folders with few counted files, the walk goes a long way before it stops. A generated folder of 140 copies, each with 20 folders holding one counted file and 15 ignored ones, reproduces this: 1,132 directories and 175 to 250 ms for one count.
+- **Repo A `locate`:** the symbol-name lookup took 34 ms even when it returned 2 rows. `name LIKE '%x%'` reads the whole symbol table, once per term and once more for the whole query. Loading the worktree's file list took another 19 ms on every call. Together that was 54 of 73 ms.
+- **Repo A repeat sync:**
+  - the untracked walk took 48 ms over 1,079 folders;
+  - reloading the file list to hash the view for the module check took 18 ms;
+  - indexing with nothing to index took 13 ms (its query and opening the repository);
+  - the git status took 13 ms;
+  - opening the repository took 7 ms;
+  - rewriting an unchanged overlay took 6 ms.
+
+## Decision
+
+- **A proof per left-out folder.** After a count leaves a folder out, the store keeps in memory (`git::Proof`) the size and modification time of:
+  - every folder from the left-out folder down to each of the 501 files it counted;
+  - every `.gitignore` in those folders and in the folders above;
+  - `info/exclude` and the user's excludes file, with their paths.
+
+  The next sync stats those paths in parallel. If nothing changed, the folder is left out again without a walk; any difference counts the folder in full as before. A file added, removed or renamed in a folder changes that folder's time, so a deleted counted file, a new `.gitignore` and a new `.git` all show; an edited ignore file shows by its own stamp.
+- **A store generation.** `Store::generation` is bumped by a sync that changed a view, by every batch of indexing, and by a prune that removed anything. Only the daemon writes `index.db`.
+  - `store::files_shared` keeps each worktree's file list until the generation moves.
+  - The module check runs only when the generation has changed since the modules were last checked.
+- **Symbols in memory per indexed blob.** `store::symbols_named_like_in` matches names in memory, in row order, with ASCII case folding, exactly as `LIKE '%x%'` does, and only over the blobs `locate` can return. An indexed blob's symbols never change. A prune that removes blobs drops them all, since the next new blob can be given a removed blob's id.
+- **A sync that changed nothing writes nothing.** It does not rewrite the overlay or the left-out list, and it skips the search for hashes without a blob row. It reports `SyncStats::changed`.
+- **Skipped indexing.** The daemon skips indexing while the generation is the one it noted after an indexing run that left nothing pending, as long as the profile was not reloaded.
+- **The text stage reuses texts.** It takes the texts `fulltext::best` (wave 6.2) already read for the files it keeps, instead of reading them again.
+
+## Consequences
+
+Measured on Windows with release builds. "Before" is the stage-1 commit and "after" is this wave merged with 6.2. Times are inside the daemon.
+
+| Generated repo | Before | After |
+| --- | --- | --- |
+| Repo A shape, `locate` of one identifier | 76 ms | 24 ms |
+| Repo A shape, `locate` of several words | 140 to 190 ms | 35 to 85 ms |
+| Repo A shape, repeat sync (`index`, prune included) | 125 to 138 ms | 56 ms |
+| Repo B shape, repeat sync | 27 to 34 ms | 13 to 15 ms |
+| Scattered left-out folder, repeat sync | 211 ms | 18 ms |
+
+About the several-words row: the generated repo is far denser than Repo A. One of those queries matches 9,000 to 16,000 symbols, where the same kind of query matched 856 on Repo A. The remaining cost is scoring those rows.
+
+Answers are unchanged. The suite passes unchanged, and 25 `locate` queries of every kind give byte-identical output from `dev` and from this branch on the Repo A shape.
+
+What was left alone, and why:
+
+- **The untracked walk (30 to 48 ms on Repo A)** reads every folder of the worktree. Avoiding it would need git's untracked cache or a file watcher.
+- **The git status (9 to 13 ms)** stats every tracked file; that is the minimum for seeing edits.
+- **Finding the worktree (2 ms), opening the repository (5 ms), the ledger write (2 ms) and the scope filter (3 ms)** are small.
+- **The docs layer's `LIKE` on headings** was not part of the targets.
+
+What to watch for:
+
+- **Blind spots of the proof.** The proof trusts modification times. It is wrong when a change restores a folder's or file's time. It is also wrong on a file system that does not update a folder's time when its entries change.
+- **The first request after a daemon start.** A fresh daemon has no proofs and no symbols in memory, so its first sync counts every folder and its first `locate` reads the symbol table once (60 ms on the Repo A shape, about the cost of one old `LIKE` scan).
+- **Memory.** The daemon now holds the symbols of every blob it was asked about: a few tens of MB for a repo of Repo A's size.

@@ -128,6 +128,8 @@ pub struct Overlay {
     pub left_out: Vec<String>,
     /// Files read and hashed by this call; the others reused a known hash or came from git.
     pub read: usize,
+    /// Per left-out folder: what its count depended on.
+    pub proofs: HashMap<String, Proof>,
 }
 
 /// Every path whose working-tree state differs from the index. A path `never` accepts is
@@ -139,13 +141,26 @@ pub fn overlay(
     never: &dyn Fn(&str) -> bool,
     known: &HashMap<String, (Hash, Stat)>,
 ) -> Result<Overlay> {
+    overlay_with(c, never, known, &HashMap::new())
+}
+
+/// Like [`overlay`]. A folder with a proof in `proofs` (from [`Overlay::proofs`] of an earlier
+/// call) that still holds is left out again without being counted.
+pub fn overlay_with(
+    c: &Checkout,
+    never: &dyn Fn(&str) -> bool,
+    known: &HashMap<String, (Hash, Stat)>,
+    proofs: &HashMap<String, Proof>,
+) -> Result<Overlay> {
+    let mut lap = crate::trace::Lap::start();
     let repo = open(c)?;
     let index = repo.index_or_empty()?;
     // Tracked files `never` accepts are left out of the comparison, so git does not read them.
     let mut compared = gix::index::State::clone(&index);
     compared.remove_entries(|_, path, _| path.to_str().is_ok_and(never));
     let mut collect = Collect::default();
-    repo.index_worktree_status(
+    lap.lap("git.open");
+    let status = repo.index_worktree_status(
         &compared,
         None::<&str>,
         &mut collect,
@@ -160,30 +175,61 @@ pub fn overlay(
             thread_limit: None,
         },
     )?;
+    let s = status.tracked_file_modification;
+    crate::trace::add("status_read", s.worktree_files_read);
+    crate::trace::add("status_bytes", s.worktree_bytes);
+    crate::trace::add("racy_clean", s.racy_clean);
+    crate::trace::add("to_update", s.entries_to_update);
+    lap.lap("git.status");
 
     let mut out = Overlay::default();
     let mut found = collect.found;
     let mut walk = Untracked::default();
     let interrupt = AtomicBool::new(false);
-    repo.dirwalk(
+    let main = repo.dirwalk(
         &index,
         None::<&str>,
         &interrupt,
         walk_options(&repo)?,
         &mut walk,
     )?;
+    crate::trace::add("walk_dirs", main.dirwalk.read_dir_calls);
+    crate::trace::add("walk_seen", main.dirwalk.seen_entries);
+    lap.lap("git.walk");
+    crate::trace::add("folders", walk.folders.len());
+    let (mut count_dirs, mut count_seen, mut count_returned, mut rechecked) = (0, 0, 0, 0);
     let mut untracked = walk.files;
+    let globals = Proof::globals(&repo);
     for folder in walk.folders {
+        if let Some(proof) = proofs.get(&folder)
+            && proof.holds(&globals)
+        {
+            rechecked += 1;
+            out.proofs.insert(folder.clone(), proof.clone());
+            out.left_out.push(folder);
+            continue;
+        }
         let mut count = Count::default();
         let pattern = format!(":(literal){folder}");
         let opts = walk_options(&repo)?.empty_patterns_match_prefix(true);
-        repo.dirwalk(&index, [pattern.as_str()], &interrupt, opts, &mut count)?;
+        let walked = repo.dirwalk(&index, [pattern.as_str()], &interrupt, opts, &mut count)?;
+        count_dirs += walked.dirwalk.read_dir_calls;
+        count_seen += walked.dirwalk.seen_entries;
+        count_returned += walked.dirwalk.returned_entries;
         if count.files.len() > UNTRACKED_FOLDER_LIMIT {
+            let proof = Proof::new(globals.clone(), Path::new(&c.root), &folder, &count.files);
+            out.proofs.insert(folder.clone(), proof);
             out.left_out.push(folder);
         } else {
             untracked.extend(count.files);
         }
     }
+    crate::trace::add("count_dirs", count_dirs);
+    crate::trace::add("count_seen", count_seen);
+    crate::trace::add("count_returned", count_returned);
+    crate::trace::add("rechecked", rechecked);
+    lap.lap("git.count");
+    crate::trace::add("untracked", untracked.len());
     for path in untracked {
         if !never(&path) {
             found.insert(path, Found::ReadFile);
@@ -214,7 +260,97 @@ pub fn overlay(
         out.files.push((path, hash, stat));
     }
     out.left_out.sort();
+    crate::trace::add("hashed", out.read);
+    lap.lap("git.hash");
     Ok(out)
+}
+
+/// What a left-out folder's count depended on: the more than [`UNTRACKED_FOLDER_LIMIT`]
+/// files it found are still there, still untracked and still not ignored while none of these
+/// changed: the size and modification time of every folder from the left-out folder down to
+/// each of those files (a file added, removed or renamed in a folder, `.git` included, changes
+/// the folder's time), of every `.gitignore` in those folders and in the folders above them, and
+/// of the repository's and the user's exclude files, whose paths must be the same too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proof {
+    globals: Vec<PathBuf>,
+    stamps: Vec<(PathBuf, Option<Stat>)>,
+}
+
+impl Proof {
+    /// The exclude files outside the worktree that git reads: `info/exclude` and
+    /// `core.excludesFile` (or its default under the user's config folder).
+    fn globals(repo: &gix::Repository) -> Vec<PathBuf> {
+        let mut out = vec![
+            repo.git_dir().join("info/exclude"),
+            repo.common_dir().join("info/exclude"),
+        ];
+        let user = repo
+            .config_snapshot()
+            .trusted_path("core.excludesFile")
+            .ok()
+            .flatten()
+            .or_else(|| gix::path::env::xdg_config("ignore", &mut |name| std::env::var_os(name)));
+        out.extend(user);
+        out
+    }
+
+    fn new(globals: Vec<PathBuf>, root: &Path, folder: &str, files: &[String]) -> Proof {
+        let mut paths: std::collections::BTreeSet<PathBuf> = globals.iter().cloned().collect();
+        paths.insert(root.join(".gitignore"));
+        let mut above = String::new();
+        for part in folder.split('/') {
+            if !above.is_empty() {
+                paths.insert(root.join(&above).join(".gitignore"));
+                above.push('/');
+            }
+            above.push_str(part);
+        }
+        let mut dirs = std::collections::BTreeSet::new();
+        for f in files {
+            let mut dir = f.as_str();
+            while let Some((parent, _)) = dir.rsplit_once('/') {
+                if parent.len() < folder.len() || !dirs.insert(parent) {
+                    break;
+                }
+                dir = parent;
+            }
+        }
+        for dir in dirs {
+            let full = root.join(dir);
+            let ignore = full.join(".gitignore");
+            if ignore.is_file() {
+                paths.insert(ignore);
+            }
+            paths.insert(full);
+        }
+        use rayon::prelude::*;
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        let stamps = paths
+            .into_par_iter()
+            .map(|p| {
+                let stamp = stamp(&p);
+                (p, stamp)
+            })
+            .collect();
+        Proof { globals, stamps }
+    }
+
+    fn holds(&self, globals: &[PathBuf]) -> bool {
+        use rayon::prelude::*;
+        self.globals == globals && self.stamps.par_iter().all(|(p, s)| stamp(p) == *s)
+    }
+}
+
+/// The size and modification time of a file or folder, `None` if there is nothing there.
+fn stamp(path: &Path) -> Option<Stat> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i64);
+    Some((meta.len(), mtime))
 }
 
 fn walk_options(repo: &gix::Repository) -> Result<gix::dirwalk::Options> {
