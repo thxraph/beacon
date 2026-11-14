@@ -54,7 +54,7 @@ task = 1000
 | `repo.path` | The repo's common git dir; makes a home profile apply to that repo (lookup step 1). |
 | `repo.default_branch` | Kept; nothing uses it yet. |
 | `exclude.search` | Globs. Matching files are never returned by `locate`, of any kind. `read` still serves them. |
-| `exclude.never_index` | Globs. Matching files are never read by the indexer, never returned by `locate`, and `read` refuses them with `<path> is excluded by the profile`. The adapters do not read them either. |
+| `exclude.never_index` | Globs. Matching files are never read by the indexer, never returned by `locate`, and `read` refuses them with `<path> is excluded by the profile`. The adapters do not read them either, and the sync does not read or hash a matching modified or untracked file. |
 | `modules.adapter` | `directory`, `manifest` or `workspaces` (below). Without it the repo has no modules. |
 | `modules.roots` | Globs matched against folders, for `directory` and `manifest`. |
 | `modules.tests` | Globs with `{module}` replaced by each module's name, matched against files; each matching file joins that module. For `directory` and `manifest`. |
@@ -70,7 +70,7 @@ task = 1000
 
 **Globs** are matched against repo-relative paths with `/`. `*` and `?` never cross a `/`; `**` does. A pattern is anchored at the repo root, so `.env*` matches `.env.local` but not `app/.env`; write `**/.env*` for every folder.
 
-A file whose content is excluded by `never_index` keeps its row in the worktree's view (git already lists it), but its blob stays not indexed unless the same content sits at another, allowed path.
+A tracked file whose content is excluded by `never_index` keeps its index row in the worktree's view (git already lists it), but its blob stays not indexed unless the same content sits at another, allowed path. A modified or untracked file matching `never_index` is not read by the sync at all and gets no overlay row, so the view shows a modified one at its committed hash and does not hold an untracked one. The `[schema] source` file is the exception: the sync reads it whatever `never_index` says.
 
 ## Modules
 

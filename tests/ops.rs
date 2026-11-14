@@ -222,6 +222,36 @@ fn index_prunes_and_status_shows_the_file_size() {
     assert!(size.ends_with(" MB") && size.contains('.'), "{status}");
 }
 
+#[test]
+fn index_and_status_name_a_left_out_folder() {
+    let (_dir, repo, home) = setup(
+        "left-out",
+        &[(
+            "src/g.ts",
+            "export function gamma() {}
+",
+        )],
+    );
+    let _guard = Guard(home.clone());
+    for i in 0..600 {
+        write(
+            &repo,
+            &format!("copies/f{i}.ts"),
+            &format!(
+                "export const c{i} = {i};
+"
+            ),
+        );
+    }
+    let line = "left out copies/: more than 500 untracked files";
+    let index = stdout(&beacon(&repo, &home, "2000", &["index"]));
+    assert!(index.lines().any(|l| l == line), "{index}");
+    let status = stdout(&beacon(&repo, &home, "2000", &["status"]));
+    assert!(status.lines().any(|l| l == line), "{status}");
+    let out = stdout(&beacon(&repo, &home, "2000", &["locate", "c42"]));
+    assert!(!out.contains("copies/"), "{out}");
+}
+
 /// Run with `cargo test --test ops -- --ignored --nocapture`.
 #[test]
 #[ignore]

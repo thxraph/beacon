@@ -3,11 +3,13 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use gix::bstr::ByteSlice;
+use gix::dir::entry::{Kind as DirKind, Status as DirStatus};
+use gix::dir::walk::Action;
 use gix::index::entry::{Flags, Mode, Stage};
 use gix::status::plumbing::index_as_worktree::traits::HashEq;
 use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 use gix::status::plumbing::index_as_worktree_with_renames::{Entry, VisitEntry};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -109,21 +111,42 @@ pub fn tracked(c: &Checkout) -> Result<Vec<(String, Hash)>> {
     Ok(out)
 }
 
-/// Every path whose working-tree state differs from the index: `Some(hash)` for a modified or
-/// untracked file (hashed after git's clean conversion), `None` for a deleted tracked file.
-pub fn overlay(c: &Checkout) -> Result<Vec<(String, Option<Hash>)>> {
-    use gix::dir::walk::EmissionMode;
+/// An untracked folder holding more untracked files than this is left out of the overlay.
+pub const UNTRACKED_FOLDER_LIMIT: usize = 500;
 
+/// A working-tree file's size and modification time (nanoseconds since the Unix epoch).
+pub type Stat = (u64, i64);
+
+/// What differs between the working tree and the index.
+#[derive(Debug, Default)]
+pub struct Overlay {
+    /// Path, hash, and the file's stat when the hash came from reading the file: `Some(hash)`
+    /// for a modified or untracked file (hashed after git's clean conversion), `None` for a
+    /// deleted tracked file.
+    pub files: Vec<(String, Option<Hash>, Option<Stat>)>,
+    /// Untracked folders left out as a whole, without a trailing `/`.
+    pub left_out: Vec<String>,
+    /// Files read and hashed by this call; the others reused a known hash or came from git.
+    pub read: usize,
+}
+
+/// Every path whose working-tree state differs from the index. A path `never` accepts is
+/// neither read nor listed. A topmost untracked folder (one holding no tracked file, the way
+/// `git status` shows it) with more than [`UNTRACKED_FOLDER_LIMIT`] untracked, not ignored files
+/// is left out as a whole. A file whose stat equals its stat in `known` keeps its known hash.
+pub fn overlay(
+    c: &Checkout,
+    never: &dyn Fn(&str) -> bool,
+    known: &HashMap<String, (Hash, Stat)>,
+) -> Result<Overlay> {
     let repo = open(c)?;
     let index = repo.index_or_empty()?;
-    let dirwalk = repo
-        .dirwalk_options()?
-        .emit_untracked(EmissionMode::Matching)
-        .emit_ignored(None)
-        .recurse_repositories(false);
+    // Tracked files `never` accepts are left out of the comparison, so git does not read them.
+    let mut compared = gix::index::State::clone(&index);
+    compared.remove_entries(|_, path, _| path.to_str().is_ok_and(never));
     let mut collect = Collect::default();
     repo.index_worktree_status(
-        &index,
+        &compared,
         None::<&str>,
         &mut collect,
         HashEq,
@@ -132,25 +155,89 @@ pub fn overlay(c: &Checkout) -> Result<Vec<(String, Option<Hash>)>> {
         &AtomicBool::new(false),
         gix::status::index_worktree::Options {
             sorting: None,
-            dirwalk_options: Some(dirwalk),
+            dirwalk_options: None,
             rewrites: None,
             thread_limit: None,
         },
     )?;
 
-    // Files git has no usable hash for yet: hash them as `git hash-object` would.
+    let mut out = Overlay::default();
+    let mut found = collect.found;
+    let mut walk = Untracked::default();
+    let interrupt = AtomicBool::new(false);
+    repo.dirwalk(
+        &index,
+        None::<&str>,
+        &interrupt,
+        walk_options(&repo)?,
+        &mut walk,
+    )?;
+    let mut untracked = walk.files;
+    for folder in walk.folders {
+        let mut count = Count::default();
+        let pattern = format!(":(literal){folder}");
+        let opts = walk_options(&repo)?.empty_patterns_match_prefix(true);
+        repo.dirwalk(&index, [pattern.as_str()], &interrupt, opts, &mut count)?;
+        if count.files.len() > UNTRACKED_FOLDER_LIMIT {
+            out.left_out.push(folder);
+        } else {
+            untracked.extend(count.files);
+        }
+    }
+    for path in untracked {
+        if !never(&path) {
+            found.insert(path, Found::ReadFile);
+        }
+    }
+
+    // Files git has no usable hash for: keep the known hash of an unchanged file, else hash
+    // the file as `git hash-object` would.
     let (mut pipeline, _) = repo.filter_pipeline(None)?;
     let root = Path::new(&c.root);
-    let mut out = Vec::with_capacity(collect.found.len());
-    for (path, found) in collect.found {
-        let hash = match found {
-            Found::Hash(h) => Some(h),
-            Found::Gone => None,
-            Found::ReadFile => hash_file(&mut pipeline, &index, root, &path)?,
+    out.files.reserve(found.len());
+    for (path, found) in found {
+        let (hash, stat) = match found {
+            Found::Hash(h) => (Some(h), None),
+            Found::Gone => (None, None),
+            Found::ReadFile => match file_stat(&root.join(&path)) {
+                None => (None, None),
+                Some(stat) => match known.get(&path) {
+                    Some((h, old)) if *old == stat => (Some(*h), Some(stat)),
+                    _ => {
+                        out.read += 1;
+                        let hash = hash_file(&mut pipeline, &index, root, &path)?;
+                        (hash, hash.map(|_| stat))
+                    }
+                },
+            },
         };
-        out.push((path, hash));
+        out.files.push((path, hash, stat));
     }
+    out.left_out.sort();
     Ok(out)
+}
+
+fn walk_options(repo: &gix::Repository) -> Result<gix::dirwalk::Options> {
+    use gix::dir::walk::EmissionMode;
+    Ok(repo
+        .dirwalk_options()?
+        .emit_untracked(EmissionMode::Matching)
+        .emit_ignored(None)
+        .recurse_repositories(false))
+}
+
+/// The size and modification time of a regular file; `None` for anything else.
+fn file_stat(full: &Path) -> Option<Stat> {
+    let meta = std::fs::symlink_metadata(full).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i64);
+    Some((meta.len(), mtime))
 }
 
 /// The blob id git would store for the working-tree file, or `None` if it is not a regular file.
@@ -285,24 +372,73 @@ impl<'index> VisitEntry<'index> for Collect {
                 };
                 (rela_path, found)
             }
-            Entry::DirectoryContents { entry, .. } => {
-                if entry.status != gix::dir::entry::Status::Untracked
-                    || entry.disk_kind != Some(gix::dir::entry::Kind::File)
-                {
-                    return;
-                }
-                let Ok(path) = entry.rela_path.to_str() else {
-                    return;
-                };
-                self.found.insert(path.to_string(), Found::ReadFile);
-                return;
-            }
-            // Rename tracking is off.
-            Entry::Rewrite { .. } => return,
+            // The untracked walk is separate and rename tracking is off.
+            Entry::DirectoryContents { .. } | Entry::Rewrite { .. } => return,
         };
         if let Ok(path) = path.to_str() {
             self.found.insert(path.to_string(), found);
         }
+    }
+}
+
+/// Collects the untracked files outside untracked folders, and the topmost untracked folders
+/// (folders holding no tracked file) without walking into them.
+#[derive(Default)]
+struct Untracked {
+    files: Vec<String>,
+    folders: Vec<String>,
+}
+
+impl gix::dir::walk::Delegate for Untracked {
+    fn emit(&mut self, entry: gix::dir::EntryRef<'_>, _: Option<DirStatus>) -> Action {
+        if entry.status == DirStatus::Untracked
+            && let Ok(path) = entry.rela_path.to_str()
+        {
+            match entry.disk_kind {
+                Some(DirKind::File) => self.files.push(path.to_string()),
+                Some(DirKind::Directory) => self.folders.push(path.to_string()),
+                _ => {}
+            }
+        }
+        Action::Continue(())
+    }
+
+    fn can_recurse(
+        &mut self,
+        entry: gix::dir::EntryRef<'_>,
+        for_deletion: Option<gix::dir::walk::ForDeletionMode>,
+        worktree_root_is_repository: bool,
+    ) -> bool {
+        // The root is walked even in a repository with nothing tracked yet.
+        (entry.rela_path.is_empty() || entry.status != DirStatus::Untracked)
+            && entry.status.can_recurse(
+                entry.disk_kind,
+                entry.pathspec_match,
+                for_deletion,
+                worktree_root_is_repository,
+            )
+    }
+}
+
+/// Collects the untracked, not ignored files of one folder, stopping once there are more than
+/// [`UNTRACKED_FOLDER_LIMIT`].
+#[derive(Default)]
+struct Count {
+    files: Vec<String>,
+}
+
+impl gix::dir::walk::Delegate for Count {
+    fn emit(&mut self, entry: gix::dir::EntryRef<'_>, _: Option<DirStatus>) -> Action {
+        if entry.status == DirStatus::Untracked
+            && entry.disk_kind == Some(DirKind::File)
+            && let Ok(path) = entry.rela_path.to_str()
+        {
+            self.files.push(path.to_string());
+            if self.files.len() > UNTRACKED_FOLDER_LIMIT {
+                return Action::Break(());
+            }
+        }
+        Action::Continue(())
     }
 }
 

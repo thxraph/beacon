@@ -77,13 +77,20 @@ Everything derived from file content is stored once per git blob hash, so identi
 | `repo` | Common git dir | One row per repository |
 | `worktree` | Root folder | Its repo, and the size and time of its git index file at the last sync |
 | `blob` | Content hash | Kind (from `filekind`), state (0 = not yet indexed, 1 = indexed, 2 = skipped), and the language, line count and byte size of an indexed blob |
-| `view` | Worktree, path, source | The hash at that path. Source 0 = git index entry, 1 = overlay (modified, untracked, or deleted with a NULL hash) |
+| `view` | Worktree, path, source | The hash at that path. Source 0 = git index entry, 1 = overlay (modified, untracked, or deleted with a NULL hash); an overlay row whose hash Beacon computed also keeps the file's size and modification time |
+| `left_out` | Worktree, path | The untracked folders the last sync left out (below) |
 | `symbol` | Id | A blob's top-level declarations and class members: name, kind, parent, signature, line range, exported flag and doc line |
 | `import_edge` | Blob | Each module specifier the blob imports, as written |
 | `doc_section` | Id | A Markdown blob's sections: level, trail, start line, end line and own end line (see Docs layer) |
 | `text_fts` | Rowid = blob id | FTS5 trigram index of the blob's text. Contentless: the text itself stays in git |
 
 `store::sync` brings one worktree up to date in a single transaction: it re-reads the git index only if that file changed, replaces the overlay from a fresh status, and adds unseen hashes to `blob`. `store::effective` returns the view with the overlay applied.
+
+**What the overlay holds.** The overlay is every modified, deleted and untracked file, with three limits (decision [0023](decisions/0023-large-untracked-folders.md)):
+
+- **Large untracked folders are left out.** Untracked files are found the way `git status` shows them: a folder that holds no tracked file is one entry (the topmost such folder) and is not walked by the status. For each such folder the sync counts its untracked files that git does not ignore, stopping at 501. A folder with more than 500 (`git::UNTRACKED_FOLDER_LIMIT`) is left out whole: none of its files is read or enters the view, and it is listed in `SyncStats::left_out`, stored in `left_out`, and named by `beacon index` and `beacon status` as `left out <folder>/: more than 500 untracked files` (`beacon doctor` repeats it as a note). A folder of 500 or fewer is expanded file by file. Untracked files directly inside a folder that holds a tracked file are always kept; so once a file of a left-out folder is added to git's index, its untracked files directly beside it enter the view and each of its sub-folders without a tracked file is counted on its own.
+- **`never_index` applies before reading.** A modified or untracked file matching the profile's `never_index` is not read or hashed by the sync and gets no overlay row (a tracked one keeps its index row). The profile's `[schema] source` is exempt, since `schema` reads it through the view.
+- **Unchanged files are not read again.** A file Beacon hashes itself (untracked, or a conflict, intent-to-add or type change) keeps its size and modification time in its overlay row; the next sync reuses the hash when both are unchanged and reads only new or changed files. Modified tracked files keep the hash git's status computes. The blind spot: a file rewritten with the same size and its modification time restored keeps its old hash until either changes, and so does an unchanged file whose clean conversion changed (a new `.gitattributes` rule).
 
 **Cleanup.** `store::prune` removes, in one transaction, the worktrees whose root folder no longer exists (their view rows, then repos left with no worktree) and every blob that no view row references, index or overlay, with its symbols, import edges, doc sections and full-text row. `beacon index` prunes after indexing and prints `pruned <N> worktrees, <M> blobs`; the automatic refresh before `locate` and `read` prunes on the daemon's first refresh and then at most once an hour. There is no grace period and no `VACUUM`: freed pages are reused by later indexing, and `beacon status` shows the size of `index.db`. See [decision 0014](decisions/0014-index-cleanup.md).
 
@@ -463,7 +470,7 @@ Prints `ok  <what>` or `PROBLEM  <what>: <how to fix>` per check (plus `note:` l
 - The Beacon home exists and a file can be created in it (a probe file, removed at once); `state.db` opens read-only, or does not exist yet.
 - The daemon answers, started if needed (an older build is replaced on connect), and its executable stamp is this build's.
 - The TypeScript, TSX and SQL grammars each find a symbol in a tiny sample, through the indexer's `Extractor`.
-- Inside a git worktree, from the daemon's `status` and `profile::find`: whether it was ever indexed and how many contents are not yet indexed; the profile that applies (`no profile` is a problem), that it parses, its adapter and module count (zero modules with an adapter is a problem), and that `[schema] source`, when named, is a file of the worktree. Outside one these are skipped with one line.
+- Inside a git worktree, from the daemon's `status` and `profile::find`: whether it was ever indexed and how many contents are not yet indexed (with a note per untracked folder the last sync left out); the profile that applies (`no profile` is a problem), that it parses, its adapter and module count (zero modules with an adapter is a problem), and that `[schema] source`, when named, is a file of the worktree. Outside one these are skipped with one line.
 - `mcpServers.beacon` exists and its command is an existing file; a note when it is not this executable.
 - A Beacon `SessionStart` handler exists and its matcher does not let `resume` through; a Beacon `PostToolUse` handler exists with `"async": true`.
 

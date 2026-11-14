@@ -23,9 +23,11 @@ pub fn prune(store: &mut Store) -> Result<PruneStats> {
         .collect();
     {
         let mut views = tx.prepare("DELETE FROM view WHERE worktree_id = ?1")?;
+        let mut left_out = tx.prepare("DELETE FROM left_out WHERE worktree_id = ?1")?;
         let mut worktree = tx.prepare("DELETE FROM worktree WHERE id = ?1")?;
         for id in &gone {
             views.execute([id])?;
+            left_out.execute([id])?;
             worktree.execute([id])?;
         }
     }

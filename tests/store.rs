@@ -1,6 +1,6 @@
 use beacon::git::{self, Checkout, Hash};
 use beacon::store::{self, Store};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -62,7 +62,12 @@ fn effective(store: &Store, c: &Checkout) -> BTreeMap<String, Hash> {
 }
 
 fn overlay(c: &Checkout) -> BTreeMap<String, Option<Hash>> {
-    git::overlay(c).unwrap().into_iter().collect()
+    git::overlay(c, &|_| false, &HashMap::new())
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|(path, hash, _)| (path, hash))
+        .collect()
 }
 
 fn tracked(c: &Checkout) -> BTreeMap<String, Hash> {
@@ -311,4 +316,202 @@ fn another_schema_version_is_rebuilt() {
     assert!(store.worktree_id(&c.root).unwrap().is_none());
     store::sync(&mut store, &c).unwrap();
     assert!(store.worktree_id(&c.root).unwrap().is_some());
+}
+
+/// Writes `n` small files `<folder>/f<i>.txt`.
+fn write_many(root: &Path, folder: &str, n: usize) {
+    std::fs::create_dir_all(root.join(folder)).unwrap();
+    for i in 0..n {
+        std::fs::write(
+            root.join(format!("{folder}/f{i}.txt")),
+            format!("{folder} {i}\n"),
+        )
+        .unwrap();
+    }
+}
+
+/// How many paths of the effective view start with `prefix`.
+fn under(store: &Store, c: &Checkout, prefix: &str) -> usize {
+    effective(store, c)
+        .keys()
+        .filter(|p| p.starts_with(prefix))
+        .count()
+}
+
+#[test]
+fn a_large_untracked_folder_is_left_out() {
+    let (dir, repo) = setup("left-out", &[("a.txt", "a\n"), ("src/b.txt", "b\n")]);
+    write_many(&repo, "big", 600);
+    write_many(&repo, "small", 20);
+    write(&repo, "src/loose.txt", "loose\n");
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let s = store::sync(&mut store, &c).unwrap();
+    assert_eq!(s.left_out, ["big"]);
+    assert_eq!(s.files_read, 21);
+    assert_eq!(under(&store, &c, "big/"), 0);
+    assert_eq!(under(&store, &c, "small/"), 20);
+    assert!(effective(&store, &c).contains_key("src/loose.txt"));
+    let id = store.worktree_id(&c.root).unwrap().unwrap();
+    assert_eq!(store::worktree_info(&store, id).unwrap().left_out, ["big"]);
+}
+
+#[test]
+fn the_limit_is_500_files() {
+    let (dir, repo) = setup("limit", &[("a.txt", "a\n")]);
+    write_many(&repo, "at500", 500);
+    write_many(&repo, "at501", 501);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let s = store::sync(&mut store, &c).unwrap();
+    assert_eq!(s.left_out, ["at501"]);
+    assert_eq!(under(&store, &c, "at500/"), 500);
+    assert_eq!(under(&store, &c, "at501/"), 0);
+}
+
+#[test]
+fn ignored_files_do_not_count() {
+    let (dir, repo) = setup("ignored-count", &[(".gitignore", "*.log\n")]);
+    write_many(&repo, "logs", 400);
+    for i in 0..300 {
+        write(&repo, &format!("logs/run{i}.log"), "noise\n");
+    }
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let s = store::sync(&mut store, &c).unwrap();
+    assert!(s.left_out.is_empty());
+    assert_eq!(under(&store, &c, "logs/"), 400);
+}
+
+#[test]
+fn a_nested_untracked_folder_is_left_out_as_one() {
+    let (dir, repo) = setup("nested", &[("a.txt", "a\n")]);
+    for j in 0..30 {
+        write_many(&repo, &format!("copies/s{j}"), 30);
+    }
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let s = store::sync(&mut store, &c).unwrap();
+    assert_eq!(s.left_out, ["copies"]);
+    assert_eq!(under(&store, &c, "copies/"), 0);
+}
+
+/// Once a folder holds a tracked file it is no longer one untracked folder: each of its
+/// sub-folders without a tracked file is counted on its own, and the untracked files directly
+/// in it are kept like any file beside a tracked one.
+#[test]
+fn a_tracked_file_splits_a_left_out_folder() {
+    let (dir, repo) = setup("split", &[("a.txt", "a\n")]);
+    write_many(&repo, "big/many", 600);
+    write_many(&repo, "big/few", 10);
+    write(&repo, "big/x.txt", "x\n");
+    write(&repo, "big/y.txt", "y\n");
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert_eq!(store::sync(&mut store, &c).unwrap().left_out, ["big"]);
+
+    git(&repo, &["add", "big/x.txt"]);
+    let s = store::sync(&mut store, &c).unwrap();
+    assert_eq!(s.left_out, ["big/many"]);
+    assert_eq!(under(&store, &c, "big/many/"), 0);
+    assert_eq!(under(&store, &c, "big/few/"), 10);
+    let view = effective(&store, &c);
+    assert!(view.contains_key("big/x.txt") && view.contains_key("big/y.txt"));
+}
+
+#[test]
+fn a_folder_back_under_the_limit_comes_back() {
+    let (dir, repo) = setup("back", &[("a.txt", "a\n")]);
+    write_many(&repo, "big", 600);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert_eq!(store::sync(&mut store, &c).unwrap().left_out, ["big"]);
+    for i in 499..600 {
+        std::fs::remove_file(repo.join(format!("big/f{i}.txt"))).unwrap();
+    }
+    let s = store::sync(&mut store, &c).unwrap();
+    assert!(s.left_out.is_empty());
+    assert_eq!(under(&store, &c, "big/"), 499);
+    let id = store.worktree_id(&c.root).unwrap().unwrap();
+    assert!(
+        store::worktree_info(&store, id)
+            .unwrap()
+            .left_out
+            .is_empty()
+    );
+}
+
+#[test]
+fn never_index_files_are_not_read_by_the_sync() {
+    let (dir, repo) = setup("never", &[("a.txt", "a\n"), ("keys.pem", "old key\n")]);
+    write(&repo, "secret.env", "TOKEN=1\n");
+    write(&repo, "keys.pem", "new key\n");
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let never = |p: &str| p.ends_with(".env") || p.ends_with(".pem");
+    let s = store::sync_except(&mut store, &c, &never).unwrap();
+    assert_eq!((s.files_read, s.overlay), (0, 0));
+    let view = effective(&store, &c);
+    assert!(!view.contains_key("secret.env"));
+    // The tracked file keeps its index row; its edit is not seen.
+    assert_eq!(view["keys.pem"], tracked(&c)["keys.pem"]);
+}
+
+#[test]
+fn unchanged_overlay_files_are_not_read_again() {
+    let (dir, repo) = setup("reuse", &[("a.txt", "a\n")]);
+    write_many(&repo, "new", 50);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert_eq!(store::sync(&mut store, &c).unwrap().files_read, 50);
+    let second = store::sync(&mut store, &c).unwrap();
+    assert_eq!((second.files_read, second.overlay), (0, 50));
+
+    write(&repo, "new/f7.txt", "edited, and longer\n");
+    let third = store::sync(&mut store, &c).unwrap();
+    assert_eq!((third.files_read, third.new_blobs), (1, 1));
+    assert_eq!(
+        effective(&store, &c)["new/f7.txt"],
+        hash_object(&repo, "new/f7.txt")
+    );
+    std::fs::remove_file(repo.join("new/f8.txt")).unwrap();
+    let fourth = store::sync(&mut store, &c).unwrap();
+    assert_eq!((fourth.files_read, fourth.overlay), (0, 49));
+}
+
+/// Run with `cargo test --release --test store -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn sync_timing_with_a_huge_untracked_folder() {
+    let (dir, repo) = setup("huge", &[("seed.txt", "seed\n")]);
+    for j in 0..30 {
+        write_many(&repo, &format!("src/m{j}"), 10);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "tracked"]);
+    for j in 0..100 {
+        write_many(&repo, &format!("copies/c{j}"), 200);
+    }
+    for j in 0..30 {
+        write_many(&repo, &format!("work/w{j}"), 10);
+    }
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+
+    let t = std::time::Instant::now();
+    let first = store::sync(&mut store, &c).unwrap();
+    let first_ms = t.elapsed().as_millis();
+    let t = std::time::Instant::now();
+    let second = store::sync(&mut store, &c).unwrap();
+    let second_ms = t.elapsed().as_millis();
+    println!(
+        "301 tracked, 20,000 untracked in one folder, 300 untracked elsewhere: \
+         first sync {first_ms} ms, second {second_ms} ms"
+    );
+    assert_eq!(first.left_out, ["copies"]);
+    assert_eq!(
+        (first.tracked, first.overlay, first.files_read),
+        (301, 300, 300)
+    );
+    assert_eq!((second.overlay, second.files_read), (300, 0));
 }

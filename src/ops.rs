@@ -275,7 +275,12 @@ impl Inner {
         });
         let report = if stale {
             let never = |p: &str| loaded.as_ref().is_some_and(|l| l.never_indexed(p));
-            self.refresh(checkout, &never)?
+            // The schema source is read through the view whatever `never_index` says.
+            let source = loaded
+                .as_ref()
+                .and_then(|l| l.profile.schema.source.as_deref());
+            let unsynced = |p: &str| never(p) && source != Some(p);
+            self.refresh(checkout, &unsynced, &never)?
         } else {
             String::new()
         };
@@ -330,11 +335,17 @@ impl Inner {
         Ok(())
     }
 
-    /// Syncs the worktree's view and indexes its new blobs, never reading a file `never`
-    /// accepts; returns what `beacon index` prints.
-    fn refresh(&mut self, checkout: &Checkout, never: &dyn Fn(&str) -> bool) -> Result<String> {
+    /// Syncs the worktree's view and indexes its new blobs; the sync does not read a file
+    /// `unsynced` accepts (nor give it an overlay row), the indexer one `never` accepts. Returns
+    /// what `beacon index` prints.
+    fn refresh(
+        &mut self,
+        checkout: &Checkout,
+        unsynced: &dyn Fn(&str) -> bool,
+        never: &dyn Fn(&str) -> bool,
+    ) -> Result<String> {
         let start = Instant::now();
-        let s = store::sync(&mut self.store, checkout)?;
+        let s = store::sync_except(&mut self.store, checkout, unsynced)?;
         let synced = start.elapsed().as_millis();
         let i = crate::index::index_worktree_except(&mut self.store, checkout, never)?;
         let entry = self
@@ -342,8 +353,13 @@ impl Inner {
             .entry(checkout.root.clone())
             .or_insert((Instant::now(), 0));
         *entry = (Instant::now(), entry.1 + 1);
+        let left_out: String = s
+            .left_out
+            .iter()
+            .map(|f| format!("\n{}", left_out_line(f)))
+            .collect();
         Ok(format!(
-            "synced {}: index {}, {} tracked, {} tracked changed, {} overlay, {} new blobs, {synced} ms\n\
+            "synced {}: index {}, {} tracked, {} tracked changed, {} overlay, {} new blobs, {synced} ms{left_out}\n\
              indexed {} blobs, {} skipped, {} left pending, {} symbols, {} import edges, {} doc sections, {} ms",
             checkout.root,
             if s.index_reread {
@@ -398,6 +414,17 @@ impl Inner {
             info.doc_sections,
             index_bytes as f64 / 1_048_576.0
         ));
+        for folder in &info.left_out {
+            out.push_str(&format!("\n{}", left_out_line(folder)));
+        }
         Ok(out)
     }
+}
+
+/// How `beacon index` and `beacon status` name an untracked folder the sync left out.
+fn left_out_line(folder: &str) -> String {
+    format!(
+        "left out {folder}/: more than {} untracked files",
+        git::UNTRACKED_FOLDER_LIMIT
+    )
 }
