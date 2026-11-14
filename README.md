@@ -60,6 +60,7 @@ beacon impact src/cart/total.ts
 | Command | What it does |
 | --- | --- |
 | `beacon init`, `beacon doctor` | Set a repo up; check the setup |
+| `beacon repo list`, `add`, `remove`, `pause`, `resume`, ... | The repos Beacon tracks: add, remove, pause and resume them, see their worktrees, edit what is left out |
 | `beacon index`, `beacon status` | Refresh the index for the current worktree; show what it holds |
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
 | `beacon run -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail |
@@ -72,7 +73,8 @@ beacon impact src/cart/total.ts
 - **Index by content.** Symbols, search text and doc sections are stored once per git blob hash, so any number of worktrees and branches share one index and a new worktree costs only what differs.
 - **A view per worktree.** Git's index plus the worktree's uncommitted files. The daemon refreshes it before answering, so pointers match the files the agent will open.
 - **A profile per repo** (`~/.beacon/profiles/<repo>.toml`) says how the repo divides into modules, where its schema dump is, how tests are run and what to leave out. `beacon init` proposes one. See [docs/profile.md](docs/profile.md).
-- **Hard budgets.** Every answer is cut to a token budget (800 by default) and says how much was left out.
+- **A list of repos** (`~/.beacon/repos.toml`). A repo can be paused, and unlisted repos can be ignored; Beacon then does nothing there. `beacon repo` manages it. See [docs/ui.md](docs/ui.md).
+- **Hard budgets. Every answer is cut to a token budget (800 by default) and says how much was left out.
 - **Session features.** A handoff note is handed to the next session on the same branch; a repeated `read` of unchanged code is answered with one line.
 
 ## Documentation
@@ -81,6 +83,7 @@ beacon impact src/cart/total.ts
 | --- | --- |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo, and removing it |
 | [docs/profile.md](docs/profile.md) | The profile file, key by key |
+| [docs/ui.md](docs/ui.md) | The repo list and `beacon repo` |
 | [docs/architecture.md](docs/architecture.md) | How each part works and what is stored where |
 | [docs/benchmark.md](docs/benchmark.md) | The baseline report and the benchmark harness |
 | [docs/handoff.md](docs/handoff.md) | Current state, next steps, open questions |

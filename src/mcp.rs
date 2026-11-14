@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Sent to the agent as the `instructions` of the `initialize` result.
 pub const ROUTING_RULE: &str = include_str!("../assets/routing-rule.md");
@@ -98,18 +98,31 @@ pub fn overhead_tokens() -> usize {
     crate::budget::tokens(&tools().to_string()) + crate::budget::tokens(ROUTING_RULE)
 }
 
-/// The `initialize` result for the client's requested protocol version.
-fn initialize(requested: Option<&str>) -> Value {
+/// The `initialize` result for the client's requested protocol version; without the routing
+/// rule when Beacon does not serve the session's repo.
+fn initialize(requested: Option<&str>, served: bool) -> Value {
     let version = VERSIONS
         .iter()
         .find(|v| Some(**v) == requested)
         .unwrap_or(&VERSIONS[0]);
-    json!({
+    let mut out = json!({
         "protocolVersion": version,
         "capabilities": {"tools": {}},
         "serverInfo": {"name": "beacon", "version": env!("CARGO_PKG_VERSION")},
-        "instructions": ROUTING_RULE,
-    })
+    });
+    if served {
+        out["instructions"] = json!(ROUTING_RULE);
+    }
+    out
+}
+
+/// Whether Beacon serves the repo of `cwd` by the repo list, read once at start. A folder
+/// outside git, or a list that cannot be read, counts as served: the daemon reports those.
+fn serves(home: &Path, cwd: &str) -> bool {
+    let Ok(c) = crate::git::discover_fast(Path::new(cwd)) else {
+        return true;
+    };
+    crate::registry::load(home).map_or(true, |l| l.serves(&c.common_dir))
 }
 
 /// The session id: Claude Code's `CLAUDE_CODE_SESSION_ID` if set, else 16 hex characters
@@ -147,13 +160,17 @@ struct Server {
     cwd: String,
     session: String,
     client: Option<Client>,
+    /// Whether the session's repo is served; when not, no instructions and no tools.
+    served: bool,
 }
 
 /// Serves stdin until it ends.
 pub fn serve(home: PathBuf) -> Result<()> {
+    let cwd = cwd()?;
     let mut server = Server {
+        served: serves(&home, &cwd),
         home,
-        cwd: cwd()?,
+        cwd,
         session: session_id(),
         client: None,
     };
@@ -194,9 +211,13 @@ impl Server {
         let id = id?;
         let params = &msg["params"];
         let result = match method {
-            "initialize" => initialize(params["protocolVersion"].as_str()),
+            "initialize" => initialize(params["protocolVersion"].as_str(), self.served),
             "ping" => json!({}),
+            "tools/list" if !self.served => json!({"tools": []}),
             "tools/list" => tools(),
+            "tools/call" if !self.served => {
+                return Some(error(id, -32602, "Beacon is not serving this repository"));
+            }
             "tools/call" => match self.call_tool(params) {
                 Ok(r) => r,
                 Err(e) => return Some(error(id, -32602, &e)),
@@ -286,14 +307,14 @@ mod tests {
     #[test]
     fn negotiates_a_known_version_or_offers_the_newest() {
         assert_eq!(
-            initialize(Some("2025-06-18"))["protocolVersion"],
+            initialize(Some("2025-06-18"), true)["protocolVersion"],
             "2025-06-18"
         );
         assert_eq!(
-            initialize(Some("2099-01-01"))["protocolVersion"],
+            initialize(Some("2099-01-01"), true)["protocolVersion"],
             VERSIONS[0]
         );
-        assert_eq!(initialize(None)["protocolVersion"], VERSIONS[0]);
+        assert_eq!(initialize(None, true)["protocolVersion"], VERSIONS[0]);
     }
 
     #[test]

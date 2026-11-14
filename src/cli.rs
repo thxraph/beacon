@@ -178,6 +178,12 @@ pub enum Command {
         #[arg(value_enum)]
         event: HookEvent,
     },
+    /// Lists, adds, removes, pauses and resumes the repos Beacon tracks, and edits what it
+    /// leaves out of them
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
     /// Runs the daemon in the foreground for the current Beacon home
     #[command(hide = true)]
     Daemon {
@@ -185,6 +191,66 @@ pub enum Command {
         #[arg(long)]
         stop: bool,
     },
+}
+
+/// `<repo>` is a repo's name or a path inside it.
+#[derive(Subcommand)]
+pub enum RepoCommand {
+    /// Every repo Beacon knows, listed or in the index, with its state and counts
+    List,
+    /// Tracks the repo holding the path (default: the current folder): writes a proposed
+    /// profile if none applies, lists it and indexes that worktree
+    Add {
+        path: Option<String>,
+        /// Only print what it would do
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Removes the repo from the list and its index data; keeps notes, ledger and task packs
+    Remove {
+        repo: String,
+        /// Also delete its profile in the Beacon home
+        #[arg(long)]
+        profile: bool,
+    },
+    /// Stops serving the repo until it is resumed
+    Pause { repo: String },
+    /// Serves a paused repo again
+    Resume { repo: String },
+    /// The repo's synced worktrees
+    Worktrees { repo: String },
+    /// Drops a worktree's index data; it is synced again on its next call
+    Forget { root: String },
+    /// Syncs and indexes a worktree now, as `beacon index` in it does
+    Sync { root: String },
+    /// Prints, adds or removes the profile's exclusion patterns
+    Exclude {
+        repo: String,
+        /// Adds a pattern to [exclude] search
+        #[arg(long, value_name = "GLOB")]
+        search: Vec<String>,
+        /// Adds a pattern to [exclude] never_index
+        #[arg(long, value_name = "GLOB")]
+        never: Vec<String>,
+        /// Removes a pattern from both lists
+        #[arg(long, value_name = "GLOB")]
+        remove: Vec<String>,
+    },
+    /// The folders under a path of the repo's main worktree, with their file counts and states
+    Folders { repo: String, path: Option<String> },
+    /// Prints or sets what Beacon does with a repo that is not listed
+    Unlisted {
+        #[arg(value_enum)]
+        policy: Option<Unlisted>,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+pub enum Unlisted {
+    /// Track it on first use
+    Track,
+    /// Do nothing for it
+    Ignore,
 }
 
 #[derive(Clone, ValueEnum)]

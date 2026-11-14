@@ -24,6 +24,8 @@ pub mod pack;
 pub mod pointer;
 pub mod profile;
 pub mod read;
+pub mod registry;
+pub mod repo;
 pub mod report;
 pub mod run;
 pub mod schema;

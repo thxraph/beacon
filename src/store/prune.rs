@@ -71,3 +71,26 @@ pub fn prune(store: &mut Store) -> Result<PruneStats> {
         blobs: dead.len(),
     })
 }
+
+/// Removes one worktree's view, its left-out folders and its row (and its repo's row when it
+/// was the last worktree), and drops what the store keeps in memory for it. Its blobs stay
+/// until the next prune. Returns whether the worktree was synced.
+pub fn drop_worktree(store: &mut Store, root: &str) -> Result<bool> {
+    let Some(id) = store.worktree_id(root)? else {
+        return Ok(false);
+    };
+    let tx = store.conn.transaction()?;
+    tx.execute("DELETE FROM view WHERE worktree_id = ?1", [id])?;
+    tx.execute("DELETE FROM left_out WHERE worktree_id = ?1", [id])?;
+    tx.execute("DELETE FROM worktree WHERE id = ?1", [id])?;
+    tx.execute(
+        "DELETE FROM repo WHERE NOT EXISTS (SELECT 1 FROM worktree w WHERE w.repo_id = repo.id)",
+        [],
+    )?;
+    tx.commit()?;
+    // A new worktree row can be given this id again; nothing of the old one may answer for it.
+    store.proofs.remove(&id);
+    store.files.get_mut().remove(&id);
+    store.changed(false);
+    Ok(true)
+}

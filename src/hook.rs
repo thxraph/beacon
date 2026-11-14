@@ -20,6 +20,9 @@ pub fn session_start(home: &Path, input: &str) -> Option<String> {
     let input: Value = serde_json::from_str(input).ok()?;
     let session = input["session_id"].as_str()?;
     let c = git::discover_fast(Path::new(input["cwd"].as_str()?)).ok()?;
+    if !served(home, &c) {
+        return None;
+    }
     // After a clear or a compact the session no longer holds what `read` served it. A clear
     // also gives the hook a new session id, while the MCP process keeps its old one, so there
     // every session of this worktree is forgotten.
@@ -36,6 +39,12 @@ pub fn session_start(home: &Path, input: &str) -> Option<String> {
         "additionalContext": block,
     }});
     Some(out.to_string())
+}
+
+/// Whether Beacon serves the checkout's repo by the repo list; a list that cannot be read
+/// counts as not served, since a hook never fails a session.
+fn served(home: &Path, c: &Checkout) -> bool {
+    crate::registry::load(home).is_ok_and(|l| l.serves(&c.common_dir))
 }
 
 /// For a `PostToolUse` hook input: records the file the tool read, searched or edited, if any.
@@ -62,6 +71,9 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         _ => return None,
     };
     let c = git::discover_fast(cwd).ok()?;
+    if !served(home, &c) {
+        return None;
+    }
     let given = |raw: Option<&str>| raw.map(|p| inside(&c, cwd, p));
     let (path, bytes) = match tool {
         // `tool_response.file.content` is what Claude Code sends but the docs do not describe.
