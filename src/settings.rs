@@ -124,18 +124,47 @@ impl Doc {
     }
 
     /// Writes the object, first copying the original to `<file>.beacon-backup` unless that
-    /// backup exists.
+    /// backup exists. Refuses when the file's bytes are no longer the ones loaded. Writes a
+    /// temp file beside the real file (through a symlink) with its permissions, then renames
+    /// it over, so a kill never leaves a truncated file.
     pub fn save(&self) -> Result<()> {
-        if let Some(bytes) = &self.original {
+        let is_link = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_symlink());
+        let target = if is_link {
+            std::fs::canonicalize(&self.path)?
+        } else {
+            self.path.clone()
+        };
+        let now = match std::fs::read(&target) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => bail!("cannot read it again: {e}"),
+        };
+        if now != self.original {
+            bail!("it changed since Beacon read it; nothing written, run the command again");
+        }
+        if self.original.is_some() {
             let backup = backup_path(&self.path);
             if !backup.exists() {
-                std::fs::write(&backup, bytes)?;
+                // `copy` keeps the file's permissions: it can hold other servers' secrets.
+                std::fs::copy(&target, &backup)?;
             }
         }
-        if let Some(dir) = self.path.parent() {
+        if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&self.path, self.render()?)?;
+        let mut tmp = target.as_os_str().to_owned();
+        tmp.push(format!(".beacon-{}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        let written = std::fs::write(&tmp, self.render()?)
+            .and_then(|()| match std::fs::metadata(&target) {
+                Ok(m) => std::fs::set_permissions(&tmp, m.permissions()),
+                Err(_) => Ok(()),
+            })
+            .and_then(|()| std::fs::rename(&tmp, &target));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 

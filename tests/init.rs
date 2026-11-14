@@ -851,3 +851,69 @@ fn a_temp_file_beside_a_profile_is_not_read_as_one() {
     assert_eq!(found.file, home.join("profiles/repo.toml"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_settings_file_changed_after_loading_is_not_overwritten() {
+    use beacon::settings::{Doc, install_mcp};
+    let dir = folder("changed");
+    let file = dir.join(".claude.json");
+    std::fs::write(&file, "{\"numStartups\": 1}\n").unwrap();
+    let mut doc = Doc::load(&file).unwrap();
+    install_mcp(&mut doc, "/opt/beacon").unwrap();
+    // Claude Code writes the file meanwhile.
+    std::fs::write(&file, "{\"numStartups\": 2}\n").unwrap();
+    assert!(doc.save().is_err());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "{\"numStartups\": 2}\n"
+    );
+    // Loaded again, it saves, through a temp file that is gone afterwards.
+    let mut doc = Doc::load(&file).unwrap();
+    install_mcp(&mut doc, "/opt/beacon").unwrap();
+    doc.save().unwrap();
+    let v = read_json(&file);
+    assert_eq!(v["numStartups"], json!(2));
+    assert!(v["mcpServers"]["beacon"].is_object());
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![".claude.json", ".claude.json.beacon-backup"]);
+    // A second save keeps the first backup.
+    let mut doc = Doc::load(&file).unwrap();
+    install_mcp(&mut doc, "/opt/other/beacon").unwrap();
+    doc.save().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".claude.json.beacon-backup")).unwrap(),
+        "{\"numStartups\": 2}\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_saved_settings_file_keeps_its_mode_its_backup_too_and_a_link_stays_a_link() {
+    use beacon::settings::{Doc, install_mcp};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("modes");
+    let real = dir.join("real.json");
+    std::fs::write(&real, "{\"secret\": \"x\"}\n").unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.join(".claude.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut doc = Doc::load(&link).unwrap();
+    install_mcp(&mut doc, "/opt/beacon").unwrap();
+    doc.save().unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(read_json(&real)["mcpServers"]["beacon"].is_object());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&real), 0o600);
+    assert_eq!(mode(&dir.join(".claude.json.beacon-backup")), 0o600);
+    let _ = std::fs::remove_dir_all(&dir);
+}

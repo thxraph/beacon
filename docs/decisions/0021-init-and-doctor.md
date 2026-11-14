@@ -26,3 +26,7 @@ Checked against the Claude Code documentation on 2026-11-14 (code.claude.com/doc
 - A Claude Code version that predates handler `args` would run the bare executable and the hooks would do nothing; `doctor` cannot see that.
 - Moving or rebuilding the binary elsewhere leaves the old path in the settings until `init` runs again; `doctor` reports a missing command.
 - A profile proposal can be wrong for unusual layouts; the fix is editing the file, since `init` will not touch it again.
+
+## Changes
+
+- 2026-11-14 (audit findings C3, C9): settings are read again after the question and planned again when their bytes changed since they were loaded; `Doc::save` refuses a file whose bytes are not the ones it loaded, writes a temp file beside the real file (through a symlink, which stays a link) with that file's permissions and renames it over, so a kill cannot truncate it. The backup is made with a file copy, which keeps the file's permissions, and an earlier backup is never overwritten. This narrows the race with Claude Code's own writes to the moment between the last read and the rename; it does not remove it.
