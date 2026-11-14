@@ -80,4 +80,21 @@ Ten web tasks, each a real commit whose tests fail on the parent and pass on the
 
 ### Cost
 
-The first two runs (tasks 06 and 07, tool off) took 10 and 14 turns, 0.33 and 0.65 million input tokens, about 2 to 3 minutes of agent time each, and $1.01 together. A full comparison is tasks × runs × 2 arms; start one only when asked.
+One run of each of the ten web tasks with the tool off (2026-11-14): all ten passed, for $7.16 in total.
+
+| Task | Turns | Input tokens | Cost |
+| --- | --- | --- | --- |
+| 05 | 16 | 623,746 | $0.57 |
+| 06 | 10 | 331,358 | $0.35 |
+| 07 | 14 | 650,826 | $0.66 |
+| 08 | 14 | 613,009 | $0.61 |
+| 12 | 6 | 157,928 | $0.17 |
+| 15 | 17 | 856,558 | $0.72 |
+| 16 | 26 | 1,778,880 | $1.28 |
+| 18 | 16 | 596,097 | $0.54 |
+| 19 | 22 | 1,282,710 | $0.90 |
+| 20 | 26 | 1,971,755 | $1.36 |
+
+Each run made 2 to 13 file reads and 2 to 15 searches, and took 1 to 10 minutes of agent time. These tasks are small next to real builder runs on monorepo (median 81 turns), so there is limited room for a saving to show on them.
+
+A full comparison is tasks × runs × 2 arms: 60 runs for three runs per arm, about $45 at this rate. Start one only when asked.

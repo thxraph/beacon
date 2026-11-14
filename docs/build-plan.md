@@ -19,7 +19,7 @@ Status as of 2026-11-14. Update the Status column in the same change that finish
 | 0.3 Task set | Benchmark tasks from real monorepo commits | Each check fails on the parent and passes on the commit | 10 web tasks done; 10 API tasks wait for a test database |
 | 0.4 Bench harness | `src/bench.rs`, `beacon bench` | Tests with a fake agent; a two-task smoke run with the tool off (2 of 2 passed) | Done |
 
-Done when (spec): the baseline shows where tokens go, and the task set runs with the tool off. The baseline is in; eight of the ten web tasks have not yet been run with the tool off.
+Done when (spec): the baseline shows where tokens go, and the task set runs with the tool off. Both are met for the ten web tasks: all ten pass with the tool off, in 6 to 26 turns each (2026-11-14).
 
 ## M1: locator
 
