@@ -268,6 +268,154 @@ fn the_graph_from_a_repo() {
     assert_eq!(graph.importers("src/deep/d.ts"), ["src/e.ts"]);
 }
 
+// --- tsconfig path aliases ---
+
+/// A root `tsconfig.json` with comments and trailing commas, a nested app with its own, one
+/// that extends the root's, a `jsconfig.json` with `baseUrl` alone, a broken one, and a
+/// workspace package whose name an alias shadows.
+fn alias_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "tsconfig.json",
+            "// The root config.
+{
+  \"compilerOptions\": {
+    /* aliases */
+    \"paths\": {
+      \"@/*\": [\"./src/*\"],
+      \"~/*\": [\"./lib/*\",],
+      \"config\": [\"./src/config/main.ts\"],
+      \"#gen/*\": [\"./generated/*\", \"./src/gen/*\"],
+      \"outside/*\": [\"../outside/*\"],
+      \"@acme/ui/*\": [\"./src/ui/*\"],
+    },
+  },
+}
+",
+        ),
+        (
+            "src/app.ts",
+            "import { Button } from '@/components/button';
+import { util } from '~/util';
+import { config } from 'config';
+import { types } from '#gen/types';
+import { thing } from 'outside/thing';
+import { widget } from '@acme/ui/widget';
+import { ui } from '@acme/ui';
+import { page } from '@/page';
+export function main() {
+  return [Button(), util, config, types, thing, widget, ui, page];
+}
+",
+        ),
+        (
+            "src/components/button.ts",
+            "export function Button() {\n  return 1;\n}\n",
+        ),
+        ("src/page.ts", "export const page = 'root';\n"),
+        ("lib/util.ts", "export const util = 1;\n"),
+        ("src/config/main.ts", "export const config = 1;\n"),
+        ("src/gen/types.ts", "export const types = 1;\n"),
+        ("src/ui/widget.ts", "export const widget = 1;\n"),
+        // Inside the repo, but `../outside/*` from the root names a folder above it.
+        ("outside/thing.ts", "export const thing = 1;\n"),
+        ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+        ("packages/ui/package.json", "{\"name\": \"@acme/ui\"}\n"),
+        ("packages/ui/src/index.ts", "export const ui = 1;\n"),
+        ("packages/ui/src/widget.ts", "export const widget = 2;\n"),
+        // A nested app with its own config: its `@/` is its own `src/`.
+        (
+            "apps/web/tsconfig.json",
+            "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"./src/*\"]}}}\n",
+        ),
+        ("apps/web/src/page.ts", "export const page = 'web';\n"),
+        (
+            "apps/web/src/main.ts",
+            "import { page } from '@/page';\nexport const m = page;\n",
+        ),
+        // Extends the root config: its `paths`, relative to the root's folder.
+        (
+            "apps/admin/tsconfig.json",
+            "{\"extends\": \"../../tsconfig\"}\n",
+        ),
+        (
+            "apps/admin/main.ts",
+            "import { Button } from '@/components/button';\nexport const a = Button;\n",
+        ),
+        // `baseUrl` alone, in a `jsconfig.json`.
+        (
+            "tools/jsconfig.json",
+            "{\"compilerOptions\": {\"baseUrl\": \"./src\"}}\n",
+        ),
+        ("tools/src/helpers/fmt.js", "export const fmt = 1;\n"),
+        (
+            "tools/src/run.js",
+            "import { fmt } from 'helpers/fmt';\nexport const r = fmt;\n",
+        ),
+        // A config that does not parse is absent: the root's applies.
+        (
+            "broken/tsconfig.json",
+            "{ \"compilerOptions\": { \"paths\": \n",
+        ),
+        (
+            "broken/x.ts",
+            "import { Button } from '@/components/button';\nexport const x = Button;\n",
+        ),
+    ]
+}
+
+#[test]
+fn tsconfig_path_aliases_resolve() {
+    let (_dir, repo, home) = setup("aliases", &alias_project());
+    let mut store = open(&home);
+    let (_, _, graph) = refresh(&mut store, &home, &repo);
+    // `@/*`, `~/*`, an exact pattern, a second target when the first has no file, an alias
+    // before a workspace package of the same name, and the package itself; not `../outside`.
+    assert_eq!(
+        graph.imports("src/app.ts"),
+        [
+            "lib/util.ts",
+            "packages/ui/src/index.ts",
+            "src/components/button.ts",
+            "src/config/main.ts",
+            "src/gen/types.ts",
+            "src/page.ts",
+            "src/ui/widget.ts",
+        ]
+    );
+    assert!(graph.importers("outside/thing.ts").is_empty());
+    assert!(graph.importers("packages/ui/src/widget.ts").is_empty());
+    // The nested app's own config, not the root's.
+    assert_eq!(
+        graph.imports("apps/web/src/main.ts"),
+        ["apps/web/src/page.ts"]
+    );
+    assert_eq!(graph.importers("src/page.ts"), ["src/app.ts"]);
+    // `extends`, `baseUrl` alone, and a broken config treated as absent.
+    assert_eq!(
+        graph.importers("src/components/button.ts"),
+        ["apps/admin/main.ts", "broken/x.ts", "src/app.ts"]
+    );
+    assert_eq!(
+        graph.imports("tools/src/run.js"),
+        ["tools/src/helpers/fmt.js"]
+    );
+}
+
+#[test]
+fn a_symbol_imported_through_an_alias_has_its_user() {
+    let (_dir, repo, home) = setup("alias_symbol", &alias_project());
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let out = ask(&store, &c, &r, &graph, "Button");
+    assert!(
+        out.contains(
+            "3 uses in 3 files:\n  apps/admin/main.ts:2-2  a\n  broken/x.ts:2-2  x\n  src/app.ts:9-11  main"
+        ),
+        "{out}"
+    );
+}
+
 // --- A file ---
 
 #[test]
@@ -495,7 +643,7 @@ fn symbols_project() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, path aliases, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
 
 #[test]
 fn a_symbol_defined_in_two_files() {

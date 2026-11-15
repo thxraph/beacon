@@ -348,6 +348,44 @@ export function s() { return sql(); }
     assert_eq!(u("w"), ["packages/kit/src/re.ts#reexported"]);
 }
 
+/// Wave 10.1: a binding through a tsconfig path alias reaches the symbol, through a barrel too;
+/// a specifier the aliases do not name still goes to the workspace package.
+#[test]
+fn a_binding_through_a_tsconfig_alias_reaches_the_symbol() {
+    let files = [
+        (
+            "tsconfig.json",
+            "{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    // aliases\n    \"paths\": {\"@/*\": [\"src/*\"], \"@kit\": [\"src/kit/index.ts\"],},\n  },\n}\n",
+        ),
+        ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+        ("packages/kit/package.json", "{\"name\": \"@kit/real\"}\n"),
+        ("packages/kit/src/index.ts", "export function real() {}\n"),
+        ("src/kit/index.ts", "export * from './tool';\n"),
+        ("src/kit/tool.ts", "export function tool() {}\n"),
+        ("src/lib/a.ts", "export function alpha() {}\n"),
+        (
+            "src/user.ts",
+            "import { alpha } from '@/lib/a';
+import { tool } from '@kit';
+import { alpha as viaBase } from 'src/lib/a';
+import { real } from '@kit/real';
+export function u() { return alpha() + tool() + viaBase() + real(); }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("alias", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    assert_eq!(
+        uses(&sg, "src/user.ts", Some("u")),
+        [
+            "packages/kit/src/index.ts#real",
+            "src/kit/tool.ts#tool",
+            "src/lib/a.ts#alpha",
+        ]
+    );
+}
+
 #[test]
 fn a_binding_to_no_file_of_the_graph_falls_back_to_the_top_level_symbol() {
     let files = [

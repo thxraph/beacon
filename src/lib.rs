@@ -40,4 +40,5 @@ pub mod symgraph;
 pub mod taskpack;
 pub mod trace;
 pub mod transcript;
+pub mod tsconfig;
 pub mod ui;

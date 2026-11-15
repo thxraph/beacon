@@ -83,6 +83,14 @@ impl Graph {
                         .map(|p| (name, p))
                 })
                 .collect();
+        // Per file, the tsconfig or jsconfig that applies to it, when any sets `paths` or
+        // `baseUrl`.
+        let aliases = crate::tsconfig::Aliases::read(checkout, &files)?;
+        let configs: Vec<Option<&crate::tsconfig::Config>> = if aliases.is_empty() {
+            Vec::new()
+        } else {
+            files.iter().map(|f| aliases.nearest(&f.path)).collect()
+        };
         let mut stmt = store.conn.prepare(
             "SELECT blob_id, target FROM import_edge WHERE blob_id IN
                  (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
@@ -96,7 +104,14 @@ impl Graph {
             let first = by_blob.partition_point(|(b, _)| *b < blob);
             for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
                 let path = files[from as usize].path.as_str();
-                if let Some(to) = resolve(path, &spec, &paths, &entries, &mut buf) {
+                let aliased = configs
+                    .get(from as usize)
+                    .copied()
+                    .flatten()
+                    .and_then(|c| c.resolve(&spec, &paths, &mut buf));
+                if let Some(to) =
+                    aliased.or_else(|| resolve(path, &spec, &paths, &entries, &mut buf))
+                {
                     let at = index[to];
                     specs[from as usize].push((spec_hash(&spec), at));
                     if to != path {
@@ -236,7 +251,7 @@ const ENTRY_FILES: [&str; 4] = ["src/index.ts", "src/index.tsx", "index.ts", "in
 
 /// The file of `paths` the relative path `rel` names from the folder `dir`, tried as written,
 /// with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a folder's index.
-fn file_at<'a>(
+pub(crate) fn file_at<'a>(
     dir: &str,
     rel: &str,
     paths: &HashSet<&'a str>,
@@ -317,7 +332,7 @@ struct Section {
 }
 
 /// What a symbol answer is based on and what it cannot see.
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, path aliases, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
 
 pub fn impact(
     store: &Store,
