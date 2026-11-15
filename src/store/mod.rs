@@ -398,15 +398,39 @@ pub fn symbols_by_blob(
         .collect())
 }
 
-/// Puts the symbols of each of `blobs` not yet in memory there, in row id order: one query per
-/// blob when there are few, else one pass over the symbol table.
+/// Puts the symbols of each indexed blob of `blobs` not yet in memory there, in row id order:
+/// one query per blob when there are few, else one pass over the symbol table. A blob that is
+/// not indexed is left out: it has no symbols now, and indexing it later does not clear what
+/// is kept.
 fn load_symbols(store: &Store, blobs: &[i64]) -> Result<()> {
     let mut cache = store.symbols.borrow_mut();
-    let missing: std::collections::HashSet<i64> = blobs
+    let mut missing: std::collections::HashSet<i64> = blobs
         .iter()
         .copied()
         .filter(|b| !cache.contains_key(b))
         .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let indexed: std::collections::HashSet<i64> = if missing.len() <= 100 {
+        let mut stmt = store
+            .conn
+            .prepare_cached("SELECT id FROM blob WHERE id = ?1 AND state = ?2")?;
+        let mut found = std::collections::HashSet::new();
+        for b in &missing {
+            if stmt.exists(params![b, INDEXED])? {
+                found.insert(*b);
+            }
+        }
+        found
+    } else {
+        store
+            .conn
+            .prepare("SELECT id FROM blob WHERE state = ?1")?
+            .query_map([INDEXED], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    missing.retain(|b| indexed.contains(b));
     if missing.is_empty() {
         return Ok(());
     }
