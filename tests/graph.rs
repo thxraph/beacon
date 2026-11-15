@@ -773,3 +773,275 @@ fn a_paused_repo_is_refused() {
         "{err:#}"
     );
 }
+
+/// The generated repo of `symbol_graph_build_timing`: 10,000 files in 100 folders with a
+/// barrel each, every file using three symbols of other files, one through a barrel.
+fn timing_corpus(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, repo, home) = setup(name, &[("README.md", "x\n")]);
+    for d in 0..100 {
+        let mut barrel = String::new();
+        for k in 0..100 {
+            let i = d * 100 + k;
+            barrel.push_str(&format!("export * from './f{i}';\n"));
+            let (a, b, c) = (
+                (i * 7 + 131) % 10_000,
+                (i * 13 + 17) % 10_000,
+                (i * 31 + 3) % 10_000,
+            );
+            let text = format!(
+                "import {{ fn{a} }} from '../d{}/f{a}';
+import {{ fn{b} }} from '../d{}';
+import {{ Type{c} }} from '../d{}/f{c}.js';
+import {{ external }} from 'some-package';
+
+export interface Type{i} {{
+  id: string;
+  next?: Type{c};
+}}
+
+export function fn{i}(x: Type{i}): number {{
+  const local = fn{a}(x) + fn{b}(x);
+  return local + external(x);
+}}
+
+export class Service{i} {{
+  run(input: Type{i}): number {{
+    return fn{i}(input) + fn{b}(input);
+  }}
+}}
+",
+                a / 100,
+                b / 100,
+                c / 100,
+            );
+            write(&repo, &format!("src/d{d}/f{i}.ts"), &text);
+        }
+        write(&repo, &format!("src/d{d}/index.ts"), &barrel);
+    }
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n",
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    (dir, repo, home)
+}
+
+/// The median of `runs` calls of `f`, in milliseconds.
+fn median_ms(runs: usize, mut f: impl FnMut()) -> f64 {
+    let mut times: Vec<f64> = (0..runs)
+        .map(|_| {
+            let start = Instant::now();
+            f();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times[runs / 2]
+}
+
+/// Per call times of the graph methods and `impact` on the corpus of `timing_corpus`, through
+/// an in-process daemon handler that does not refresh between calls, and the import graph's
+/// rebuild. Run alone, with
+/// `cargo test --release --test graph graph_methods_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn graph_methods_timing() {
+    // SAFETY: an ignored test run on its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("BEACON_REFRESH_MS", "600000") };
+    let (_dir, repo, home) = timing_corpus("methods_timing");
+    let ops = Ops::open(&home).unwrap();
+    let start = Instant::now();
+    ask(&ops, &repo, "index", json!({}));
+    println!("index: {:.0} ms", start.elapsed().as_secs_f64() * 1000.0);
+    let start = Instant::now();
+    ask(&ops, &repo, "graph.symbol", json!({"target": "fn5000"}));
+    println!(
+        "first graph.symbol (both graphs built): {:.1} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    let runs = 21;
+    let ms = median_ms(runs, || {
+        ask(&ops, &repo, "graph.modules", json!({}));
+    });
+    println!("graph.modules: median {ms:.1} ms");
+    for q in ["f", "fn", "service", "fn500", "zzzz"] {
+        let ms = median_ms(runs, || {
+            ask(&ops, &repo, "graph.find", json!({ "query": q }));
+        });
+        println!("graph.find {q:?}: median {ms:.1} ms");
+    }
+    for t in ["fn5000", "Service42.run", "src/d50/f5000.ts"] {
+        let ms = median_ms(runs, || {
+            ask(&ops, &repo, "impact", json!({ "target": t }));
+        });
+        println!("impact {t:?}: median {ms:.1} ms");
+    }
+    let ms = median_ms(runs, || {
+        ask(&ops, &repo, "graph.symbol", json!({"target": "fn5000"}));
+    });
+    println!("graph.symbol \"fn5000\": median {ms:.1} ms");
+    let store = Store::open(&home.join("index.db")).unwrap();
+    let c = git::discover(&repo).unwrap();
+    let ms = median_ms(5, || {
+        Graph::build(&store, &c).unwrap();
+    });
+    println!("import graph rebuild: median {ms:.1} ms");
+}
+
+// --- The second audit: graphs follow the indexed state, and what is kept with them ---
+
+/// `src/a.ts` defines `alpha`; `src/b.ts` and `src/secret/c.ts` use it, and `c.ts` also
+/// defines `gammaOnly`.
+fn secret_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("src/a.ts", "export function alpha() {\n  return 1;\n}\n"),
+        (
+            "src/b.ts",
+            "import { alpha } from './a';\nexport function useB() {\n  return alpha();\n}\n",
+        ),
+        (
+            "src/secret/c.ts",
+            "import { alpha } from '../a';\nexport function useC() {\n  return alpha();\n}\nexport function gammaOnly() {\n  return 2;\n}\n",
+        ),
+    ]
+}
+
+const NEVER_SECRET: &str = "[exclude]\nnever_index = [\"src/secret/**\"]\n";
+
+/// `impact` of `target` through the in-process handler.
+fn impact_text(ops: &Ops, root: &Path, target: &str) -> String {
+    ask(ops, root, "impact", json!({ "target": target }))
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// G1: a `never_index` pattern added after the graphs were built takes the excluded file out
+/// of both graphs.
+#[test]
+fn graphs_follow_a_never_index_pattern_added() {
+    let (_dir, repo, home) = setup("never_added", &secret_project());
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    assert!(impact_text(&ops, &repo, "alpha").contains("2 uses in 2 files"));
+    assert_eq!(
+        ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}))["used_by_total"],
+        json!(2)
+    );
+    write(&home, "profiles/repo.toml", NEVER_SECRET);
+    ask(&ops, &repo, "index", json!({}));
+    let text = impact_text(&ops, &repo, "alpha");
+    assert!(text.contains("1 use in 1 file:"), "{text}");
+    assert!(!text.contains("src/secret/c.ts"), "{text}");
+    assert_eq!(
+        ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}))["used_by_total"],
+        json!(1)
+    );
+    let file = impact_text(&ops, &repo, "src/a.ts");
+    assert!(file.contains("imported by 1 file:"), "{file}");
+    let c = ask(
+        &ops,
+        &repo,
+        "graph.file",
+        json!({"path": "src/secret/c.ts"}),
+    );
+    assert_eq!(c["symbols_total"], json!(0), "{c}");
+}
+
+/// G1: a `never_index` pattern taken out brings the file back into both graphs.
+#[test]
+fn graphs_follow_a_never_index_pattern_removed() {
+    let (_dir, repo, home) = setup("never_removed", &secret_project());
+    write(&home, "profiles/repo.toml", NEVER_SECRET);
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    assert!(impact_text(&ops, &repo, "alpha").contains("1 use in 1 file:"));
+    assert!(impact_text(&ops, &repo, "src/a.ts").contains("imported by 1 file:"));
+    std::fs::remove_file(home.join("profiles/repo.toml")).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    let text = impact_text(&ops, &repo, "alpha");
+    assert!(text.contains("2 uses in 2 files"), "{text}");
+    assert!(text.contains("src/secret/c.ts:2-4  useC"), "{text}");
+    assert_eq!(
+        ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}))["used_by_total"],
+        json!(2)
+    );
+    let file = impact_text(&ops, &repo, "src/a.ts");
+    assert!(file.contains("imported by 2 files:"), "{file}");
+}
+
+/// G1: a file whose content could not be read is left pending; once it is indexed, the graphs
+/// built without it are not served again.
+#[test]
+fn graphs_follow_a_file_left_pending_and_indexed_later() {
+    let (_dir, repo, home) = setup("pending", &secret_project());
+    // The blob of `c.ts` goes missing from the object database, as in a partial clone.
+    let hash = git(&repo, &["hash-object", "src/secret/c.ts"]);
+    let object = repo.join(".git/objects").join(&hash[..2]).join(&hash[2..]);
+    std::fs::remove_file(&object).unwrap();
+    let ops = Ops::open(&home).unwrap();
+    let report = ask(&ops, &repo, "index", json!({}));
+    assert!(
+        report.as_str().unwrap().contains("1 left pending"),
+        "{report}"
+    );
+    assert!(impact_text(&ops, &repo, "alpha").contains("1 use in 1 file:"));
+    git(&repo, &["hash-object", "-w", "src/secret/c.ts"]);
+    let report = ask(&ops, &repo, "index", json!({}));
+    assert!(
+        report.as_str().unwrap().contains("0 left pending"),
+        "{report}"
+    );
+    let text = impact_text(&ops, &repo, "alpha");
+    assert!(text.contains("2 uses in 2 files"), "{text}");
+    assert_eq!(
+        ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}))["used_by_total"],
+        json!(2)
+    );
+}
+
+/// G2: `graph.find` while a file is excluded, then the pattern taken out: the file's symbols
+/// are found again by `graph.find` and `impact`.
+#[test]
+fn graph_find_on_an_excluded_file_leaves_no_trace() {
+    let (_dir, repo, home) = setup("find_excluded", &secret_project());
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}));
+    write(&home, "profiles/repo.toml", NEVER_SECRET);
+    ask(&ops, &repo, "index", json!({}));
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "gammaOnly"}));
+    assert_eq!(found["symbols"], json!([]), "{found}");
+    std::fs::remove_file(home.join("profiles/repo.toml")).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "gammaOnly"}));
+    assert_eq!(found["symbols"][0]["name"], json!("gammaOnly"), "{found}");
+    let text = impact_text(&ops, &repo, "gammaOnly");
+    assert!(text.contains("src/secret/c.ts:5-7"), "{text}");
+}
+
+/// G2: the store keeps no symbols in memory for a blob that is not indexed yet, so its
+/// symbols are found once it is.
+#[test]
+fn the_symbol_cache_keeps_nothing_for_a_blob_not_indexed() {
+    let (_dir, repo, home) = setup("symbol_cache", &secret_project());
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let c = git::discover(&repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    let id = store.worktree_id(&c.root).unwrap().unwrap();
+    let blobs: Vec<i64> = store::files(&store, id)
+        .unwrap()
+        .iter()
+        .map(|f| f.blob_id)
+        .collect();
+    assert!(
+        store::symbols_named_like_in(&store, &blobs, "alpha")
+            .unwrap()
+            .is_empty()
+    );
+    beacon::index::index_worktree(&mut store, &c).unwrap();
+    let found = store::symbols_named_like_in(&store, &blobs, "alpha").unwrap();
+    assert_eq!(found.len(), 1);
+}

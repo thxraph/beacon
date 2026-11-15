@@ -50,12 +50,12 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     {
         bail!(line);
     }
-    ops.with_graphs(&checkout, |store, repo, graph, sg| {
+    ops.with_graphs(&checkout, |store, repo, graphs, sg| {
         let cx = Cx {
             store,
             checkout: &checkout,
             repo,
-            graph,
+            graph: &graphs.import,
             sg,
         };
         match method {
