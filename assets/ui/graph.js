@@ -168,18 +168,23 @@ window.beaconGraph = function (h) {
       // Draws with `draw` now, and again whenever the canvas changes size, for drawings laid
       // out in the canvas's own shape.
       paint(draw) {
-        let done = size();
+        // Observer calls are gathered into one relayout per frame.
+        let done = size(), frame = 0;
         draw();
         const watch = new ResizeObserver(() => {
-          if (!svg.isConnected) { watch.disconnect(); return; }
-          const now = size();
-          if (Math.abs(now[0] - done[0]) < 3 && Math.abs(now[1] - done[1]) < 3) return;
-          done = now;
-          const focused = items.includes(document.activeElement);
-          items = [];
-          layer.replaceChildren();
-          draw();
-          if (focused && items[cur]) items[cur].focus({ preventScroll: true });
+          if (frame) return;
+          frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (!svg.isConnected) { watch.disconnect(); return; }
+            const now = size();
+            if (Math.abs(now[0] - done[0]) < 3 && Math.abs(now[1] - done[1]) < 3) return;
+            done = now;
+            const focused = items.includes(document.activeElement);
+            items = [];
+            layer.replaceChildren();
+            draw();
+            if (focused && items[cur]) items[cur].focus({ preventScroll: true });
+          });
         });
         watch.observe(svg);
       },
@@ -383,13 +388,10 @@ window.beaconGraph = function (h) {
     }
   }
 
-  // The files of a module laid out in a box of w by h pixels. Files with no import among the
-  // drawn ones go in a grid strip under the rest. The others form groups that import each
-  // other (connected components); each group is laid out by forces, the groups are packed in
-  // rows, largest first, at the row width that lets them fill the box best, and the whole is
-  // scaled (at most 3 times) to fill it; radii and text keep their size. Returns each file's
-  // centre, the strip's label position, and the groups.
-  function fileLayout(n, pairs, r, w, h) {
+  // The files of a module in groups that import each other (connected components), each laid
+  // out by forces; files with no import among the drawn ones are `lone`. This does not depend
+  // on the canvas's size, so it runs once per answer.
+  function fileGroups(n, pairs, r) {
     const up = range(n);
     const find = (i) => { while (up[i] !== i) { up[i] = up[up[i]]; i = up[i]; } return i; };
     const deg = new Array(n).fill(0);
@@ -398,18 +400,25 @@ window.beaconGraph = function (h) {
     for (let i = 0; i < n; i++) if (deg[i]) { const k = find(i); if (!byRoot.has(k)) byRoot.set(k, []); byRoot.get(k).push(i); }
     const groups = [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]);
     const lone = range(n).filter((i) => !deg[i]);
-    const pos = range(n).map(() => ({ x: 0, y: 0 }));
     const boxes = groups.map((g) => {
       const at = new Map(g.map((v, i) => [v, i]));
       const local = pairs.filter((e) => at.has(e.a)).map((e) => ({ a: at.get(e.a), b: at.get(e.b) }));
       const p = force(g.length, local, g.map((v) => r[v]));
-      g.forEach((v, i) => { pos[v] = p[i]; });
-      const x0 = Math.min(...g.map((v) => pos[v].x - r[v])), y0 = Math.min(...g.map((v) => pos[v].y - r[v]));
-      return { g: g, x0: x0, y0: y0, w: Math.max(...g.map((v) => pos[v].x + r[v])) - x0, h: Math.max(...g.map((v) => pos[v].y + r[v])) - y0 };
+      const x0 = Math.min(...g.map((v, i) => p[i].x - r[v])), y0 = Math.min(...g.map((v, i) => p[i].y - r[v]));
+      return { g: g, p: p, x0: x0, y0: y0, w: Math.max(...g.map((v, i) => p[i].x + r[v])) - x0, h: Math.max(...g.map((v, i) => p[i].y + r[v])) - y0 };
     });
+    return { boxes: boxes, lone: lone, deg: deg };
+  }
+  // Those groups placed in a box of w by h pixels: the lone files in a grid strip under the
+  // rest, the groups packed in rows, largest first, at the row width that lets them fill the
+  // box best, and the whole scaled (at most 3 times) to fill it; radii and text keep their
+  // size. Returns each file's centre and the strip's label position.
+  function fileLayout(fg, r, w, h) {
+    const { boxes, lone } = fg;
+    const pos = r.map(() => ({ x: 0, y: 0 }));
     const CELL = 22, cols = Math.max(1, Math.floor(w / CELL)), rows = Math.ceil(lone.length / cols);
     const strip = lone.length ? 22 + rows * CELL : 0;
-    const aw = w, ah = Math.max(40, h - strip - (lone.length && groups.length ? 18 : 0));
+    const aw = w, ah = Math.max(40, h - strip - (lone.length && boxes.length ? 18 : 0));
     // Rows of groups no wider than `limit`; returns each group's offset and the size.
     const GAP = 30;
     function pack(limit) {
@@ -435,24 +444,24 @@ window.beaconGraph = function (h) {
       scale = Math.min(3, scale);
     }
     const used = best ? best.h * scale : 0;
-    const top = (h - used - (lone.length ? strip + (groups.length ? 18 : 0) : 0)) / 2;
+    const top = (h - used - (lone.length ? strip + (boxes.length ? 18 : 0) : 0)) / 2;
     if (best) {
       const left = (w - best.w * scale) / 2;
       boxes.forEach((b, k) => {
-        for (const v of b.g) {
-          pos[v] = { x: left + (best.at[k].x + pos[v].x - b.x0) * scale, y: top + (best.at[k].y + pos[v].y - b.y0) * scale };
-        }
+        b.g.forEach((v, i) => {
+          pos[v] = { x: left + (best.at[k].x + b.p[i].x - b.x0) * scale, y: top + (best.at[k].y + b.p[i].y - b.y0) * scale };
+        });
         if (scale < 1) separate(pos, r, b.g);
       });
     }
     let label = null;
     if (lone.length) {
-      const sy = top + used + (groups.length ? 18 : 0);
+      const sy = top + used + (boxes.length ? 18 : 0);
       const sx = (w - Math.min(lone.length, cols) * CELL) / 2;
       label = { x: sx, y: sy + 12 };
       lone.forEach((v, i) => { pos[v] = { x: sx + (i % cols) * CELL + CELL / 2, y: sy + 22 + Math.floor(i / cols) * CELL + CELL / 2 }; });
     }
-    return { pos: pos, strip: label, lone: lone, deg: deg };
+    return { pos: pos, strip: label, lone: lone, deg: fg.deg };
   }
 
   // Places a label beside each circle `ids` in turn: right, left, above, below, or slightly
@@ -805,6 +814,11 @@ window.beaconGraph = function (h) {
         section('Files (' + num(n) + ')', glist(files.map((f) => [open(f.path, () => ctx.go('file', f.path)),
           meta(f.kind + ' · ' + plural(f.symbols, 'symbol') + ' · imported by ' + num(f.in) + ' · imports ' + num(f.out))]))),
         outsideList));
+    // The groups' force layouts do not depend on the canvas, so they are made once.
+    const pairs = v.edges.map(([a, b]) => ({ a: a, b: b }));
+    const radius = files.map((f) => Math.min(13, 3 + 1.6 * Math.log2(1 + f.in + f.out)));
+    const groups = fileGroups(n, pairs, radius);
+    for (const i of groups.lone) radius[i] = Math.min(radius[i], 8);
     // Laid out in the canvas's own pixels, shown at 1:1: a column of module boxes at each edge
     // (as tall as the canvas allows, the rest as "N more"), the files between them.
     c.paint(() => {
@@ -813,10 +827,7 @@ window.beaconGraph = function (h) {
       const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
       const rowsFit = Math.max(2, Math.floor((H - 2 * M - TOOLS + BG) / (BH + BG)));
       const fx0 = sides[0].length ? M + BW + 60 : M + 8, fx1 = sides[1].length ? W - M - BW - 60 : W - M - 8;
-      const pairs = v.edges.map(([a, b]) => ({ a: a, b: b }));
-      const radius = files.map((f) => Math.min(13, 3 + 1.6 * Math.log2(1 + f.in + f.out)));
-      const lay = fileLayout(n, pairs, radius, fx1 - fx0, H - 2 * M - TOOLS);
-      for (const i of lay.lone) radius[i] = Math.min(radius[i], 8);
+      const lay = fileLayout(groups, radius, fx1 - fx0, H - 2 * M - TOOLS);
       const pos = lay.pos.map((p) => ({ x: fx0 + p.x, y: M + p.y }));
       const edgeEls = pairs.map(({ a, b }) => {
         const ex = pos[b].x - pos[a].x, ey = pos[b].y - pos[a].y, d = Math.hypot(ex, ey) || 1;
