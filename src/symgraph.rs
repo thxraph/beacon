@@ -4,7 +4,7 @@
 
 use crate::git::{Checkout, Hash};
 use crate::impact::{self, Graph};
-use crate::index::uses::Uses;
+use crate::index::uses::Row;
 use crate::locate::worktree;
 use crate::store::{self, NamedSymbol, Store, StoredSymbol};
 use anyhow::Result;
@@ -158,7 +158,7 @@ impl SymbolGraph {
         blobs.sort_unstable();
         blobs.dedup();
         let symbols = store::symbols_by_blob(store, &blobs)?;
-        let mut rows: HashMap<i64, Uses> = HashMap::new();
+        let mut rows: HashMap<i64, Row> = HashMap::new();
         {
             let mut stmt = store.conn.prepare(
                 "SELECT u.blob_id, u.data FROM uses u WHERE u.blob_id IN
@@ -168,7 +168,7 @@ impl SymbolGraph {
                 stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
             for row in raw {
                 let (blob, data) = row?;
-                rows.insert(blob, Uses::decode(&data)?);
+                rows.insert(blob, Row::decode(&data)?);
             }
         }
         let empty = Arc::new(Vec::new());
@@ -195,7 +195,7 @@ impl SymbolGraph {
             start,
             ..SymbolGraph::default()
         };
-        let no_uses = Uses::default();
+        let no_uses = Row::default();
         let data = Data {
             graph: &g,
             uses: g
@@ -218,6 +218,7 @@ impl SymbolGraph {
             buf: String::new(),
             memo: vec![HashMap::new(); g.files.len()],
             targets: vec![None; g.files.len()],
+            offers: vec![None; g.files.len()],
             visited: vec![0; g.files.len()],
             lookup: 0,
         };
@@ -225,17 +226,18 @@ impl SymbolGraph {
         for f in 0..g.files.len() {
             let u = data.uses[f];
             let count = g.files[f].symbols.len();
-            // Per binding, by the symbol it applies to (none: the whole file) and local name: the
-            // node a bare use reaches, and the file it names.
+            // Per binding, by the symbol it applies to (none: the whole file) and local name (its
+            // index in the row's strings): the node a bare use reaches, and the file it names.
             type Bound = (Option<u32>, Option<usize>, bool);
-            let mut bound: HashMap<(Option<u32>, &str), Bound> = HashMap::new();
+            let mut bound: HashMap<(Option<u32>, u32), Bound> = HashMap::new();
             for b in &u.bindings {
-                let (file, reached) = match data.resolve(&mut state, f, &b.spec) {
+                let imported = u.str(b.imported);
+                let (file, reached) = match data.resolve(&mut state, f, u.str(b.spec)) {
                     Some((h, true)) => {
-                        let reached = if b.imported == "*" {
+                        let reached = if imported == "*" {
                             g.file_node(h)
                         } else {
-                            data.find_top(&mut state, h, &b.imported)
+                            data.find_top(&mut state, h, imported)
                                 .unwrap_or(g.file_node(h))
                         };
                         (Some(h), Some(reached))
@@ -245,11 +247,9 @@ impl SymbolGraph {
                     Some((h, false)) => (None, Some(g.file_node(h))),
                     None => (None, None),
                 };
-                bound.entry((b.owner, b.local.as_str())).or_insert((
-                    reached,
-                    file,
-                    b.imported == "*",
-                ));
+                bound
+                    .entry((b.owner, b.local))
+                    .or_insert((reached, file, imported == "*"));
             }
             for us in &u.uses {
                 let from = match us.owner {
@@ -260,20 +260,22 @@ impl SymbolGraph {
                 // A binding first, one declared inside the symbol before one of the file: a static
                 // import cannot share a top-level symbol's name, and `const m = await import(…)`
                 // binds the name its own declarator declares.
-                let name = us.name.as_str();
                 let binding = us
                     .owner
-                    .and_then(|k| bound.get(&(Some(k), name)))
-                    .or_else(|| bound.get(&(None, name)));
+                    .and_then(|k| bound.get(&(Some(k), us.name)))
+                    .or_else(|| bound.get(&(None, us.name)));
                 let to = match binding {
-                    Some(&(_, Some(h), true)) => match &us.member {
-                        Some(m) => Some(data.find_top(&mut state, h, m).unwrap_or(g.file_node(h))),
+                    Some(&(_, Some(h), true)) => match us.member {
+                        Some(m) => Some(
+                            data.find_top(&mut state, h, u.str(m))
+                                .unwrap_or(g.file_node(h)),
+                        ),
                         None => Some(g.file_node(h)),
                     },
                     Some(&(Some(reached), _, _)) => Some(reached),
                     // No binding, or one to no file of the graph (an external package, JSON):
                     // the file's own top-level symbol of that name.
-                    _ => top(&data.tops[f], name).map(|k| g.symbol_node(f, k)),
+                    _ => top(&data.tops[f], u.str(us.name)).map(|k| g.symbol_node(f, k)),
                 };
                 if let Some(to) = to
                     && to != from
@@ -332,7 +334,7 @@ fn top(names: &[(&str, usize)], name: &str) -> Option<usize> {
 /// What resolution reads.
 struct Data<'a> {
     graph: &'a SymbolGraph,
-    uses: Vec<&'a Uses>,
+    uses: Vec<&'a Row>,
     tops: Vec<Vec<(&'a str, usize)>>,
     exported: Vec<Vec<(&'a str, usize)>>,
     index: HashMap<&'a str, usize>,
@@ -340,22 +342,35 @@ struct Data<'a> {
     entries: &'a HashMap<String, String>,
 }
 
+/// The file an export row's specifier names (`Data::resolve`).
+type Target = Option<(usize, bool)>;
+
+/// What a file's `export *` rows offer, built on first need: per name, the rows (by position)
+/// whose file exports it itself; and the rows whose file has `export *` rows of its own, which
+/// may offer any name. Any other row cannot offer a name it does not list.
+#[derive(Default)]
+struct Offers<'a> {
+    named: HashMap<&'a str, Vec<u32>>,
+    open: Vec<u32>,
+}
+
 /// What resolution writes: scratch space, and per file the node each exported name reached.
-struct State {
+struct State<'a> {
     buf: String,
-    memo: Vec<HashMap<String, Option<u32>>>,
-    /// Per file, the file each of its export rows' specifiers names (`Data::resolve`), resolved
-    /// on first need.
-    targets: Vec<Option<Rc<Vec<Option<(usize, bool)>>>>>,
+    memo: Vec<HashMap<&'a str, Option<u32>>>,
+    /// Per file, the file each of its export rows' specifiers names, resolved on first need.
+    targets: Vec<Option<Rc<Vec<Target>>>>,
+    /// Per file, what its `export *` rows offer.
+    offers: Vec<Option<Rc<Offers<'a>>>>,
     /// Per file, the lookup that last visited it.
     visited: Vec<u32>,
     lookup: u32,
 }
 
-impl Data<'_> {
+impl<'a> Data<'a> {
     /// The graph file a specifier written in `from` names, through `impact::resolve_file`, and
     /// whether it is the file named (not a workspace package's entry standing in for it).
-    fn resolve(&self, state: &mut State, from: usize, spec: &str) -> Option<(usize, bool)> {
+    fn resolve(&self, state: &mut State<'a>, from: usize, spec: &str) -> Option<(usize, bool)> {
         let path = &self.graph.files[from].path;
         let (to, exact) =
             impact::resolve_file(path, spec, &self.paths, self.entries, &mut state.buf)?;
@@ -363,37 +378,69 @@ impl Data<'_> {
     }
 
     /// The node the export `name` of file `g` stands for, remembered per file and name.
-    fn find_top(&self, state: &mut State, g: usize, name: &str) -> Option<u32> {
+    fn find_top(&self, state: &mut State<'a>, g: usize, name: &'a str) -> Option<u32> {
         if let Some(&hit) = state.memo[g].get(name) {
             return hit;
         }
         state.lookup += 1;
         let hit = self.find(state, g, name, 0);
-        state.memo[g].insert(name.to_string(), hit);
+        state.memo[g].insert(name, hit);
         hit
     }
 
     /// The files the export rows of `g` name, in row order.
-    fn targets(&self, state: &mut State, g: usize) -> Rc<Vec<Option<(usize, bool)>>> {
+    fn targets(&self, state: &mut State<'a>, g: usize) -> Rc<Vec<Target>> {
         if let Some(t) = &state.targets[g] {
             return t.clone();
         }
-        let t: Rc<Vec<Option<(usize, bool)>>> = Rc::new(
-            self.uses[g]
-                .exports
+        let row = self.uses[g];
+        let t: Rc<Vec<Target>> = Rc::new(
+            row.exports
                 .iter()
-                .map(|e| e.spec.as_ref().and_then(|s| self.resolve(state, g, s)))
+                .map(|e| e.spec.and_then(|s| self.resolve(state, g, row.str(s))))
                 .collect(),
         );
         state.targets[g] = Some(t.clone());
         t
     }
 
+    /// What the `export *` rows of `g` offer (see `Offers`).
+    fn offers(&self, state: &mut State<'a>, g: usize, targets: &[Target]) -> Rc<Offers<'a>> {
+        if let Some(o) = &state.offers[g] {
+            return o.clone();
+        }
+        let row = self.uses[g];
+        let mut offers = Offers::default();
+        for (at, (e, target)) in row.exports.iter().zip(targets).enumerate() {
+            let (at, Some((h, true))) = (at as u32, *target) else {
+                continue;
+            };
+            if row.str(e.name) != "*" {
+                continue;
+            }
+            let theirs = self.uses[h];
+            if theirs.exports.iter().any(|x| theirs.str(x.name) == "*") {
+                offers.open.push(at);
+                continue;
+            }
+            let names = self.exported[h].iter().map(|&(n, _)| n);
+            for n in names.chain(theirs.exports.iter().map(|x| theirs.str(x.name))) {
+                let list = offers.named.entry(n).or_default();
+                if list.last() != Some(&at) {
+                    list.push(at);
+                }
+            }
+        }
+        let offers = Rc::new(offers);
+        state.offers[g] = Some(offers.clone());
+        offers
+    }
+
     /// The export `name` of file `g`: an exported top-level symbol of that name (for `default`,
-    /// an anonymous default export), else an export row of that name, else each `export *`
-    /// (never for `default`). At most `MAX_HOPS` re-exports deep, and no file twice while
+    /// an anonymous default export), else an export row of that name, else each `export *` in
+    /// turn (never for `default`). At most `MAX_HOPS` re-exports deep, and no file twice while
     /// looking for one name (a renaming re-export starts afresh for the name it stands for).
-    fn find(&self, state: &mut State, g: usize, name: &str, depth: usize) -> Option<u32> {
+    fn find(&self, state: &mut State<'a>, g: usize, name: &'a str, depth: usize) -> Option<u32> {
         if depth > MAX_HOPS || state.visited[g] == state.lookup {
             return None;
         }
@@ -401,43 +448,55 @@ impl Data<'_> {
         if let Some(k) = top(&self.exported[g], name) {
             return Some(self.graph.symbol_node(g, k));
         }
-        let rows = &self.uses[g].exports;
-        if rows.is_empty() {
+        let row = self.uses[g];
+        if row.exports.is_empty() {
             return None;
         }
         let targets = self.targets(state, g);
-        for (e, target) in rows.iter().zip(targets.iter()) {
-            if e.name != name {
+        for (e, target) in row.exports.iter().zip(targets.iter()) {
+            if row.str(e.name) != name {
                 continue;
             }
-            match (&e.spec, target) {
+            let wanted = row.str(e.target);
+            match (e.spec, target) {
                 (None, _) => {
-                    if let Some(k) = top(&self.tops[g], &e.target) {
+                    if let Some(k) = top(&self.tops[g], wanted) {
                         return Some(self.graph.symbol_node(g, k));
                     }
                 }
                 (Some(_), Some((h, exact))) => {
-                    if e.target == "*" || !exact {
+                    if wanted == "*" || !exact {
                         return Some(self.graph.file_node(*h));
                     }
                     // Another name: a file seen while looking for this one may hold it.
-                    if e.target != name {
+                    if wanted != name {
                         state.lookup += 1;
                     }
-                    let found = self.find(state, *h, &e.target, depth + 1);
+                    let found = self.find(state, *h, wanted, depth + 1);
                     return Some(found.unwrap_or(self.graph.file_node(*h)));
                 }
                 (Some(_), None) => {}
             }
         }
-        if name != "default" {
-            for (e, target) in rows.iter().zip(targets.iter()) {
-                if e.name == "*"
-                    && let Some((h, true)) = target
-                    && let Some(found) = self.find(state, *h, name, depth + 1)
-                {
-                    return Some(found);
-                }
+        if name == "default" {
+            return None;
+        }
+        // The `export *` rows that may offer the name, in row order.
+        let offers = self.offers(state, g, &targets);
+        let named = offers.named.get(name).map_or(&[][..], Vec::as_slice);
+        let (mut i, mut j) = (0, 0);
+        while i < named.len() || j < offers.open.len() {
+            let at = if j == offers.open.len() || (i < named.len() && named[i] < offers.open[j]) {
+                i += 1;
+                named[i - 1]
+            } else {
+                j += 1;
+                offers.open[j - 1]
+            };
+            if let Some((h, _)) = targets[at as usize]
+                && let Some(found) = self.find(state, h, name, depth + 1)
+            {
+                return Some(found);
             }
         }
         None

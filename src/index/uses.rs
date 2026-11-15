@@ -113,34 +113,119 @@ impl Uses {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Uses> {
+        let row = Row::decode(bytes)?;
+        let s = |i: u32| row.str(i).to_string();
+        Ok(Uses {
+            bindings: row
+                .bindings
+                .iter()
+                .map(|b| Binding {
+                    local: s(b.local),
+                    imported: s(b.imported),
+                    spec: s(b.spec),
+                    owner: b.owner,
+                })
+                .collect(),
+            exports: row
+                .exports
+                .iter()
+                .map(|e| Export {
+                    name: s(e.name),
+                    target: s(e.target),
+                    spec: e.spec.map(s),
+                })
+                .collect(),
+            uses: row
+                .uses
+                .iter()
+                .map(|u| Use {
+                    owner: u.owner,
+                    name: s(u.name),
+                    member: u.member.map(s),
+                })
+                .collect(),
+        })
+    }
+}
+
+/// A decoded row whose lists name their strings by index into one string table, read without
+/// a string per reference. Equal strings of a row have one index (`encode` keeps each once).
+#[derive(Debug, Default)]
+pub struct Row {
+    text: String,
+    /// Where each string of the table ends in `text`; it starts where the one before ends.
+    ends: Vec<u32>,
+    pub bindings: Vec<RowBinding>,
+    pub exports: Vec<RowExport>,
+    pub uses: Vec<RowUse>,
+}
+
+/// A `Binding` by string indexes.
+#[derive(Debug, Clone, Copy)]
+pub struct RowBinding {
+    pub local: u32,
+    pub imported: u32,
+    pub spec: u32,
+    pub owner: Option<u32>,
+}
+
+/// An `Export` by string indexes.
+#[derive(Debug, Clone, Copy)]
+pub struct RowExport {
+    pub name: u32,
+    pub target: u32,
+    pub spec: Option<u32>,
+}
+
+/// A `Use` by string indexes.
+#[derive(Debug, Clone, Copy)]
+pub struct RowUse {
+    pub owner: Option<u32>,
+    pub name: u32,
+    pub member: Option<u32>,
+}
+
+impl Row {
+    /// The string at `i` of the table; `decode` checked every index.
+    pub fn str(&self, i: u32) -> &str {
+        let i = i as usize;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.text[start..self.ends[i] as usize]
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Row> {
         let mut r = Reader { bytes, at: 0 };
         if r.byte()? != VERSION {
             bail!("a stored uses row has an unknown version");
         }
         let n = r.count()?;
-        let mut strings = Vec::with_capacity(n);
+        let mut row = Row {
+            ends: Vec::with_capacity(n),
+            ..Row::default()
+        };
         for _ in 0..n {
             let len = r.count()?;
             let end = r.at.checked_add(len).filter(|&e| e <= bytes.len());
             let Some(end) = end else {
                 bail!("a stored uses row is cut short");
             };
-            strings.push(String::from_utf8_lossy(&bytes[r.at..end]).into_owned());
+            row.text
+                .push_str(&String::from_utf8_lossy(&bytes[r.at..end]));
+            row.ends.push(row.text.len() as u32);
             r.at = end;
         }
-        let s = |i: u64| -> Result<String> {
-            match strings.get(i as usize) {
-                Some(s) => Ok(s.clone()),
-                None => bail!("a stored uses row names a string it does not hold"),
+        let s = |i: u64| -> Result<u32> {
+            if i < n as u64 {
+                Ok(i as u32)
+            } else {
+                bail!("a stored uses row names a string it does not hold")
             }
         };
-        let opt = |i: u64| -> Result<Option<String>> {
-            if i == 0 { Ok(None) } else { s(i - 1).map(Some) }
-        };
+        let opt =
+            |i: u64| -> Result<Option<u32>> { if i == 0 { Ok(None) } else { s(i - 1).map(Some) } };
         let owner = |o: u64| (o > 0).then(|| (o - 1) as u32);
-        let mut out = Uses::default();
         for _ in 0..r.count()? {
-            out.bindings.push(Binding {
+            row.bindings.push(RowBinding {
                 local: s(r.num()?)?,
                 imported: s(r.num()?)?,
                 spec: s(r.num()?)?,
@@ -148,20 +233,20 @@ impl Uses {
             });
         }
         for _ in 0..r.count()? {
-            out.exports.push(Export {
+            row.exports.push(RowExport {
                 name: s(r.num()?)?,
                 target: s(r.num()?)?,
                 spec: opt(r.num()?)?,
             });
         }
         for _ in 0..r.count()? {
-            out.uses.push(Use {
+            row.uses.push(RowUse {
                 owner: owner(r.num()?),
                 name: s(r.num()?)?,
                 member: opt(r.num()?)?,
             });
         }
-        Ok(out)
+        Ok(row)
     }
 }
 

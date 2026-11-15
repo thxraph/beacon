@@ -396,6 +396,52 @@ export function u() { return bar; }
 }
 
 #[test]
+fn the_first_export_star_offering_a_name_wins() {
+    let files = [
+        (
+            "src/barrel.ts",
+            "export * from './plain';
+export * from './inner';
+export * from './y';
+",
+        ),
+        (
+            "src/plain.ts",
+            "export const other = 1;
+",
+        ),
+        (
+            "src/inner.ts",
+            "export * from './x';
+",
+        ),
+        (
+            "src/x.ts",
+            "export const v = 1;
+",
+        ),
+        (
+            "src/y.ts",
+            "export const v = 2;
+export const w = 3;
+",
+        ),
+        (
+            "src/user.ts",
+            "import { v, w } from './barrel';
+export function u() { return v; }
+export function t() { return w; }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("first-star", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    assert_eq!(uses(&sg, "src/user.ts", Some("u")), ["src/x.ts#v"]);
+    assert_eq!(uses(&sg, "src/user.ts", Some("t")), ["src/y.ts#w"]);
+}
+
+#[test]
 fn an_overloaded_function_is_not_used_by_its_own_file() {
     let files = [
         (
