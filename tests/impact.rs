@@ -1158,3 +1158,63 @@ fn impact_changed_through_the_cli() {
     let both = beacon(&repo, &home, &["impact", "src/money.ts", "--changed"]);
     assert!(!both.status.success());
 }
+
+/// A class is changed only when its own lines outside its methods changed: a change inside a
+/// method, or a method added, reports the method alone; a new field reports the class.
+#[test]
+fn a_class_is_changed_only_by_its_own_lines() {
+    let svc = "export class Svc {\n  run() {\n    return 1;\n  }\n}\n";
+    let (_dir, repo, home) = setup(
+        "changed_class",
+        &[
+            ("src/svc.ts", svc),
+            (
+                "src/use.ts",
+                "import { Svc } from './svc';\nexport function go() {\n  return new Svc().run();\n}\n",
+            ),
+            (
+                "src/other.ts",
+                "import { Svc } from './svc';\nexport const make = () => new Svc();\n",
+            ),
+        ],
+    );
+    write(
+        &repo,
+        "src/svc.ts",
+        "export class Svc {\n  run() {\n    return 2;\n  }\n\n  stop() {\n    return 0;\n  }\n}\n",
+    );
+    let out = changed(&Ops::open(&home).unwrap(), &repo, None);
+    assert!(
+        out.starts_with(
+            "1 file changed against HEAD: 1 symbol changed, 1 added, 0 removed\nsrc/svc.ts:2-4  Svc.run()"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("\nchanged, 1 use in 1 file:\n  src/use.ts:2-4  go\n"),
+        "{out}"
+    );
+    assert!(out.contains("\nsrc/svc.ts:6-8  Svc.stop()"), "{out}");
+    assert!(!out.contains("class Svc"), "{out}");
+
+    // A new field is the class's own text.
+    write(
+        &repo,
+        "src/svc.ts",
+        "export class Svc {\n  count = 0;\n  run() {\n    return 1;\n  }\n}\n",
+    );
+    let out = changed(&Ops::open(&home).unwrap(), &repo, None);
+    assert!(
+        out.starts_with(
+            "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed\nsrc/svc.ts:1-6  class Svc"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\nchanged, 2 uses in 2 files:\n  src/other.ts:2-2  make\n  src/use.ts:2-4  go\n"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("Svc.run"), "{out}");
+}

@@ -28,6 +28,21 @@ fn lines_of(text: &str, start: usize, end: usize) -> impl Iterator<Item = &str> 
         .take((end + 1).saturating_sub(start))
 }
 
+/// A container's own lines of `text` (`start..=end`, 1-based) outside its members' line
+/// ranges, blank lines left out, so a member added or removed does not change them.
+fn own_lines<'t>(
+    text: &'t str,
+    start: usize,
+    end: usize,
+    members: &[(usize, usize)],
+) -> Vec<&'t str> {
+    lines_of(text, start, end)
+        .zip(start..)
+        .filter(|(l, n)| !l.trim().is_empty() && !members.iter().any(|&(a, b)| (a..=b).contains(n)))
+        .map(|(l, _)| l)
+        .collect()
+}
+
 /// `Class.name` for a method, else the name.
 fn label(name: &str, parent: Option<&str>) -> String {
     match parent {
@@ -162,7 +177,8 @@ pub(super) fn changed(
         let mut any = false;
         if let Some((at, text)) = &current {
             let g = sg.as_ref().expect("built above");
-            for (k, s) in g.files()[*at].symbols().enumerate() {
+            let now_symbols: Vec<_> = g.files()[*at].symbols().collect();
+            for (k, s) in now_symbols.iter().enumerate() {
                 let key = (s.name.as_str(), s.parent.as_deref());
                 match by_key.get_mut(&key).and_then(Vec::pop) {
                     None => {
@@ -171,12 +187,35 @@ pub(super) fn changed(
                     }
                     Some(o) => {
                         let o = &old[o];
+                        // A container (a class) counts only its own lines, outside its members'.
+                        let (mut new_members, mut old_members) = (Vec::new(), Vec::new());
+                        if s.parent.is_none() {
+                            new_members = now_symbols
+                                .iter()
+                                .filter(|m| m.parent.as_deref() == Some(s.name.as_str()))
+                                .filter(|m| m.start >= s.start && m.end <= s.end)
+                                .map(|m| (m.start, m.end))
+                                .collect();
+                            old_members = old
+                                .iter()
+                                .filter(|m| m.parent.as_deref() == Some(o.name.as_str()))
+                                .filter(|m| {
+                                    m.start_line >= o.start_line && m.end_line <= o.end_line
+                                })
+                                .map(|m| (m.start_line, m.end_line))
+                                .collect();
+                        }
                         let same = text.as_ref().is_some_and(|t| {
-                            lines_of(t, s.start, s.end).eq(lines_of(
-                                &old_text,
-                                o.start_line,
-                                o.end_line,
-                            ))
+                            if new_members.is_empty() && old_members.is_empty() {
+                                lines_of(t, s.start, s.end).eq(lines_of(
+                                    &old_text,
+                                    o.start_line,
+                                    o.end_line,
+                                ))
+                            } else {
+                                own_lines(t, s.start, s.end, &new_members)
+                                    == own_lines(&old_text, o.start_line, o.end_line, &old_members)
+                            }
                         });
                         if !same {
                             touched.push((*at, k, false));
