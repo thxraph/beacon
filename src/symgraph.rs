@@ -239,9 +239,11 @@ impl SymbolGraph {
                             .unwrap_or(g.file_node(h))
                     }
                 });
-                bound
-                    .entry((b.owner, b.local.as_str()))
-                    .or_insert((reached, file, b.imported == "*"));
+                bound.entry((b.owner, b.local.as_str())).or_insert((
+                    reached,
+                    file,
+                    b.imported == "*",
+                ));
             }
             for us in &u.uses {
                 let from = match us.owner {
