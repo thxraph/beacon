@@ -231,21 +231,15 @@ impl SymbolGraph {
             let mut bound: HashMap<(Option<u32>, u32), Bound> = HashMap::new();
             for b in &u.bindings {
                 let imported = u.str(b.imported);
-                let (file, reached) = match data.resolve(f, u.str(b.spec)) {
-                    Some((h, true)) => {
-                        let reached = if imported == "*" {
-                            g.file_node(h)
-                        } else {
-                            data.find_top(&mut state, h, imported)
-                                .unwrap_or(g.file_node(h))
-                        };
-                        (Some(h), Some(reached))
+                let file = data.resolve(f, u.str(b.spec));
+                let reached = file.map(|h| {
+                    if imported == "*" {
+                        g.file_node(h)
+                    } else {
+                        data.find_top(&mut state, h, imported)
+                            .unwrap_or(g.file_node(h))
                     }
-                    // A sub-path of a workspace package that names no file: the package's
-                    // entry file, its exports not looked at.
-                    Some((h, false)) => (None, Some(g.file_node(h))),
-                    None => (None, None),
-                };
+                });
                 bound
                     .entry((b.owner, b.local))
                     .or_insert((reached, file, imported == "*"));
@@ -348,7 +342,7 @@ struct Data<'a> {
 const NO_FILE: u32 = u32::MAX;
 
 /// The file an export row's specifier names (`Data::resolve`).
-type Target = Option<(usize, bool)>;
+type Target = Option<usize>;
 
 /// What a file's `export *` rows offer, built on first need: per name, the rows (by position)
 /// whose file exports it itself; and the rows whose file has `export *` rows of its own, which
@@ -372,12 +366,10 @@ struct State<'a> {
 }
 
 impl<'a> Data<'a> {
-    /// The graph file a specifier written in `from` names, as the import graph resolved it,
-    /// and whether it is the file named (not a workspace package's entry standing in for it).
-    fn resolve(&self, from: usize, spec: &str) -> Option<(usize, bool)> {
-        let (to, exact) = self.imports.resolved(self.at[from]?, spec)?;
-        let h = self.file_at[to];
-        (h != NO_FILE).then_some((h as usize, exact))
+    /// The graph file a specifier written in `from` names, as the import graph resolved it.
+    fn resolve(&self, from: usize, spec: &str) -> Option<usize> {
+        let h = self.file_at[self.imports.resolved(self.at[from]?, spec)?];
+        (h != NO_FILE).then_some(h as usize)
     }
 
     /// The node the export `name` of file `g` stands for, remembered per file and name.
@@ -415,7 +407,7 @@ impl<'a> Data<'a> {
         let row = self.uses[g];
         let mut offers = Offers::default();
         for (at, (e, target)) in row.exports.iter().zip(targets).enumerate() {
-            let (at, Some((h, true))) = (at as u32, *target) else {
+            let (at, Some(h)) = (at as u32, *target) else {
                 continue;
             };
             if row.str(e.name) != "*" {
@@ -467,8 +459,8 @@ impl<'a> Data<'a> {
                         return Some(self.graph.symbol_node(g, k));
                     }
                 }
-                (Some(_), Some((h, exact))) => {
-                    if wanted == "*" || !exact {
+                (Some(_), Some(h)) => {
+                    if wanted == "*" {
                         return Some(self.graph.file_node(*h));
                     }
                     // Another name: a file seen while looking for this one may hold it.
@@ -496,7 +488,7 @@ impl<'a> Data<'a> {
                 j += 1;
                 offers.open[j - 1]
             };
-            if let Some((h, _)) = targets[at as usize]
+            if let Some(h) = targets[at as usize]
                 && let Some(found) = self.find(state, h, name, depth + 1)
             {
                 return Some(found);

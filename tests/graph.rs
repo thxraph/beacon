@@ -305,6 +305,17 @@ fn a_sub_path_of_a_workspace_package_reaches_the_file_it_names() {
             "packages/kit/src/index.ts",
             "export function helper() {}
 export function only() {}
+export { reexported } from './re';
+",
+        ),
+        (
+            "packages/kit/src/re.ts",
+            "export function reexported() {}
+",
+        ),
+        (
+            "packages/kit/src/sql.ts",
+            "export function sql() {}
 ",
         ),
         (
@@ -316,10 +327,12 @@ export function only() {}
         (
             "src/user.ts",
             "import { helper, only } from '@acme/kit/src/deep';
-import { helper as h2 } from '@acme/kit/src/gone';
+import { reexported } from '@acme/kit/gone';
+import { sql } from '@acme/kit/sql';
 export function u() { return helper(); }
 export function v() { return only(); }
-export function w() { return h2(); }
+export function w() { return reexported(); }
+export function s() { return sql(); }
 ",
         ),
     ];
@@ -329,8 +342,10 @@ export function w() { return h2(); }
     let u = |name: &str| uses(&sg, "src/user.ts", Some(name));
     assert_eq!(u("u"), ["packages/kit/src/deep.ts#helper"]);
     assert_eq!(u("v"), ["packages/kit/src/deep.ts#only"]);
-    // No such file: the package's entry file, its symbols not looked at.
-    assert_eq!(u("w"), ["packages/kit/src/index.ts"]);
+    // Under the package's `src/`.
+    assert_eq!(u("s"), ["packages/kit/src/sql.ts#sql"]);
+    // No such file: the name is looked up in the package's entry, through its re-exports.
+    assert_eq!(u("w"), ["packages/kit/src/re.ts#reexported"]);
 }
 
 #[test]

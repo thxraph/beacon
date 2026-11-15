@@ -41,13 +41,9 @@ pub struct Graph {
     /// Each path's specifiers that resolve, by the hash of the text as written (`spec_hash`),
     /// sorted per path, without repeats.
     spec_hashes: Vec<u64>,
-    /// Beside each, the path index it resolves to, `STANDS_IN` set when a workspace package's
-    /// entry stands in for a sub-path that names no file.
+    /// Beside each, the path index it resolves to.
     spec_targets: Vec<u32>,
 }
-
-/// In `spec_targets`: the target is a package entry standing in for the file named.
-const STANDS_IN: u32 = 1 << 31;
 
 /// A specifier's hash, the key of `Graph::resolved`. Two specifiers of one file that hash alike
 /// (64 bits) would share an answer.
@@ -100,10 +96,9 @@ impl Graph {
             let first = by_blob.partition_point(|(b, _)| *b < blob);
             for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
                 let path = files[from as usize].path.as_str();
-                if let Some((to, exact)) = resolve_file(path, &spec, &paths, &entries, &mut buf) {
+                if let Some(to) = resolve(path, &spec, &paths, &entries, &mut buf) {
                     let at = index[to];
-                    let flag = if exact { 0 } else { STANDS_IN };
-                    specs[from as usize].push((spec_hash(&spec), at | flag));
+                    specs[from as usize].push((spec_hash(&spec), at));
                     if to != path {
                         importers[at as usize].push(from);
                     }
@@ -154,15 +149,14 @@ impl Graph {
     }
 
     /// What a specifier written in the file at path index `from` resolved to when the graph was
-    /// built (`resolve_file`): a path index, and whether it is the file named. `None` for a
-    /// specifier that resolves to nothing or that the file's import edges do not hold.
-    pub fn resolved(&self, from: usize, spec: &str) -> Option<(usize, bool)> {
+    /// built (`resolve`), as a path index. `None` for a specifier that resolves to nothing or
+    /// that the file's import edges do not hold.
+    pub fn resolved(&self, from: usize, spec: &str) -> Option<usize> {
         let range = self.spec_at[from] as usize..self.spec_at[from + 1] as usize;
         let i = self.spec_hashes[range.clone()]
             .binary_search(&spec_hash(spec))
             .ok()?;
-        let t = self.spec_targets[range.start + i];
-        Some(((t & !STANDS_IN) as usize, t & STANDS_IN == 0))
+        Some(self.spec_targets[range.start + i] as usize)
     }
 
     /// Workspace package name to its entry file.
@@ -207,8 +201,9 @@ impl Graph {
 /// The file of the view a specifier written in `from` names: a relative path, tried as
 /// written, with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a
 /// folder's index; or a workspace package name for its entry file, or a sub-path of one for the
-/// file it names inside the package's folder, tried the same way, else for the entry file.
-/// Anything else is not resolved. `buf` is scratch space.
+/// file it names inside the package's folder, else inside its `src/` folder (an `exports` map
+/// pointing at built files), tried the same way, else for the entry file. Anything else is not
+/// resolved. `buf` is scratch space.
 pub fn resolve<'a>(
     from: &str,
     spec: &str,
@@ -216,24 +211,12 @@ pub fn resolve<'a>(
     entries: &'a HashMap<String, String>,
     buf: &mut String,
 ) -> Option<&'a str> {
-    resolve_file(from, spec, paths, entries, buf).map(|(file, _)| file)
-}
-
-/// `resolve`, and whether the file is the one the specifier names: false for a sub-path of a
-/// workspace package that names no file, which gives the package's entry file.
-pub fn resolve_file<'a>(
-    from: &str,
-    spec: &str,
-    paths: &HashSet<&'a str>,
-    entries: &'a HashMap<String, String>,
-    buf: &mut String,
-) -> Option<(&'a str, bool)> {
     if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
         let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
-        return file_at(dir, spec, paths, buf).map(|f| (f, true));
+        return file_at(dir, spec, paths, buf);
     }
     if let Some(entry) = entries.get(spec) {
-        return Some((entry, true));
+        return Some(entry);
     }
     let (at, entry) = spec
         .match_indices('/')
@@ -242,10 +225,10 @@ pub fn resolve_file<'a>(
         .iter()
         .find_map(|e| entry.strip_suffix(e))
         .map_or("", |d| d.trim_end_matches('/'));
-    Some(match file_at(dir, &spec[at + 1..], paths, buf) {
-        Some(file) => (file, true),
-        None => (entry.as_str(), false),
-    })
+    let rest = &spec[at + 1..];
+    file_at(dir, rest, paths, buf)
+        .or_else(|| file_at(dir, &format!("src/{rest}"), paths, buf))
+        .or(Some(entry))
 }
 
 /// A workspace package's entry file, the first of these its folder holds.

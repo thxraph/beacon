@@ -192,6 +192,8 @@ fn a_sub_path_of_a_workspace_package_resolves_inside_its_folder() {
         "packages/shared/src/index.ts",
         "packages/shared/src/deep.ts",
         "packages/shared/src/util/index.ts",
+        "packages/shared/both.ts",
+        "packages/shared/src/both.ts",
         "packages/flat/index.js",
         "packages/flat/lib/x.js",
     ]
@@ -220,6 +222,20 @@ fn a_sub_path_of_a_workspace_package_resolves_inside_its_folder() {
         Some("packages/shared/src/util/index.ts")
     );
     assert_eq!(r("flat/lib/x").as_deref(), Some("packages/flat/lib/x.js"));
+    // Not in the package's folder: under its `src/` (an `exports` map pointing at built files).
+    assert_eq!(
+        r("@acme/shared/deep").as_deref(),
+        Some("packages/shared/src/deep.ts")
+    );
+    assert_eq!(
+        r("@acme/shared/util").as_deref(),
+        Some("packages/shared/src/util/index.ts")
+    );
+    // The package's folder first.
+    assert_eq!(
+        r("@acme/shared/both").as_deref(),
+        Some("packages/shared/both.ts")
+    );
     // No such file: the package's entry, as before.
     assert_eq!(
         r("@acme/shared/src/gone").as_deref(),
