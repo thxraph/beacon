@@ -288,6 +288,56 @@ export function u() { return h(); }
 }
 
 #[test]
+fn a_binding_to_no_file_of_the_graph_falls_back_to_the_top_level_symbol() {
+    let files = [
+        (
+            "src/cjs.js",
+            "const path = require('path');
+const cfg = require('./data.json');
+function f() { return path.join(cfg.a); }
+",
+        ),
+        ("src/data.json", "{\"a\": 1}
+"),
+    ];
+    let (_dir, repo, home) = setup("no-file", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    assert_eq!(
+        uses(&sg, "src/cjs.js", Some("f")),
+        ["src/cjs.js#path", "src/cjs.js#cfg"]
+    );
+}
+
+#[test]
+fn a_file_seen_for_one_name_is_looked_at_again_for_another() {
+    let files = [
+        (
+            "src/barrel.ts",
+            "export * from './a';
+export * from './b';
+",
+        ),
+        ("src/a.ts", "export * from './c';
+"),
+        ("src/b.ts", "export { baz as bar } from './c';
+"),
+        ("src/c.ts", "export const baz = 1;
+"),
+        (
+            "src/user.ts",
+            "import { bar } from './barrel';
+export function u() { return bar; }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("per-name", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    assert_eq!(uses(&sg, "src/user.ts", Some("u")), ["src/c.ts#baz"]);
+}
+
+#[test]
 fn an_overloaded_function_is_not_used_by_its_own_file() {
     let files = [
         (

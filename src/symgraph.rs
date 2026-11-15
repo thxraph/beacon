@@ -264,8 +264,10 @@ impl SymbolGraph {
                         Some(m) => Some(data.find_top(&mut state, h, m).unwrap_or(g.file_node(h))),
                         None => Some(g.file_node(h)),
                     },
-                    Some(&(reached, _, _)) => reached,
-                    None => top(&data.tops[f], name).map(|k| g.symbol_node(f, k)),
+                    Some(&(Some(reached), _, _)) => Some(reached),
+                    // No binding, or one to no file of the graph (an external package, JSON):
+                    // the file's own top-level symbol of that name.
+                    _ => top(&data.tops[f], name).map(|k| g.symbol_node(f, k)),
                 };
                 if let Some(to) = to
                     && to != from
@@ -380,8 +382,8 @@ impl Data<'_> {
 
     /// The export `name` of file `g`: an exported top-level symbol of that name (for `default`,
     /// an anonymous default export), else an export row of that name, else each `export *`
-    /// (never for `default`). At most `MAX_HOPS` re-exports deep, and no file twice in one
-    /// lookup.
+    /// (never for `default`). At most `MAX_HOPS` re-exports deep, and no file twice while
+    /// looking for one name (a renaming re-export starts afresh for the name it stands for).
     fn find(&self, state: &mut State, g: usize, name: &str, depth: usize) -> Option<u32> {
         if depth > MAX_HOPS || state.visited[g] == state.lookup {
             return None;
@@ -408,6 +410,10 @@ impl Data<'_> {
                 (Some(_), Some(h)) => {
                     if e.target == "*" {
                         return Some(self.graph.file_node(*h));
+                    }
+                    // Another name: a file seen while looking for this one may hold it.
+                    if e.target != name {
+                        state.lookup += 1;
                     }
                     let found = self.find(state, *h, &e.target, depth + 1);
                     return Some(found.unwrap_or(self.graph.file_node(*h)));
