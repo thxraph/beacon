@@ -321,6 +321,7 @@ fn graph_modules_with_declared_and_undeclared_needs() {
         v,
         json!({
             "worktree": root,
+            "adapter": "manifest",
             "modules": [
                 {"name": "admin", "kind": "feature", "files": 2, "symbols": 1},
                 {"name": "core", "kind": "domain", "files": 3, "symbols": 1},
@@ -337,9 +338,9 @@ fn graph_modules_with_declared_and_undeclared_needs() {
     assert_eq!(
         beacon::graph::render("graph.modules", &v),
         "modules (3):
-  admin  (feature, 2 files, 1 symbol)
-  core  (domain, 3 files, 1 symbol)
-  shop  (feature, 3 files, 1 symbol)
+  admin  (feature, 2 code files, 1 symbol)
+  core  (domain, 3 code files, 1 symbol)
+  shop  (feature, 3 code files, 1 symbol)
 edges (3):
   admin -> core  (1 imports, 1 uses)  undeclared
   core -> shop  (0 imports, 0 uses)
@@ -390,6 +391,11 @@ unassigned: 1 code or test file in no module"
             "symbols": [{
                 "name": "price", "parent": null, "kind": "function", "start": 1, "end": 3,
                 "exported": true, "uses": 0, "used_by": 2,
+                "target": "src/core/price.ts:1-3#price",
+                "pointer": format!(
+                    "src/core/price.ts:1-3  function price(n: number): number  [{}]",
+                    &hash[..7]
+                ),
             }],
             "imports": [],
             "importers": [
@@ -432,6 +438,7 @@ unassigned: 1 code or test file in no module"
             "name": null, "parent": null, "kind": "file", "path": "src/shop/cart.test.ts",
             "start": null, "end": null, "signature": null, "module": "shop", "exported": false,
             "hash": git(&repo, &["hash-object", "src/shop/cart.test.ts"]),
+            "target": "src/shop/cart.test.ts", "pointer": "src/shop/cart.test.ts",
         }])
     );
 
@@ -439,7 +446,7 @@ unassigned: 1 code or test file in no module"
     assert_eq!(found["symbols"][0]["name"], json!("price"));
     assert_eq!(
         found["files"],
-        json!([{"path": "src/core/price.ts", "module": "core"}])
+        json!([{"path": "src/core/price.ts", "module": "core", "target": "src/core/price.ts"}])
     );
 }
 
@@ -512,7 +519,7 @@ fn graph_symbol_gives_the_chosen_symbols_pointer_line() {
     // The line `beacon graph symbol` prints first, and one `read` takes.
     let text = beacon::graph::render("graph.symbol", &s);
     assert_eq!(text.lines().next(), s["symbol"]["pointer"].as_str());
-    // A file's own node: its path. Neighbours and matches carry no pointer.
+    // A file's own node: its path. Neighbours and matches carry theirs too.
     let f = ask(
         &ops,
         &repo,
@@ -520,7 +527,13 @@ fn graph_symbol_gives_the_chosen_symbols_pointer_line() {
         json!({"target": "src/shop/cart.test.ts"}),
     );
     assert_eq!(f["symbol"]["pointer"], json!("src/shop/cart.test.ts"));
-    assert!(s["used_by"][0].get("pointer").is_none(), "{s}");
+    assert_eq!(
+        s["used_by"][0]["pointer"],
+        json!(format!(
+            "src/admin/report.ts:3-3  const report = () => price(1);  [{}]",
+            &git(&repo, &["hash-object", "src/admin/report.ts"])[..7]
+        ))
+    );
 }
 
 #[test]
@@ -635,7 +648,7 @@ used by (2):
     );
     let module = stdout(&beacon(&repo, &home, &["graph", "module", "core"]));
     assert!(
-        module.starts_with("module core (domain): 3 files, 1 symbol\n"),
+        module.starts_with("module core (domain): 3 code files, 1 symbol\n"),
         "{module}"
     );
     let found = stdout(&beacon(&repo, &home, &["graph", "find", "cart"]));
@@ -772,4 +785,582 @@ fn a_paused_repo_is_refused() {
         format!("{err:#}").contains("Beacon is paused for this repository"),
         "{err:#}"
     );
+}
+
+/// The generated repo of `symbol_graph_build_timing`: 10,000 files in 100 folders with a
+/// barrel each, every file using three symbols of other files, one through a barrel.
+fn timing_corpus(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, repo, home) = setup(name, &[("README.md", "x\n")]);
+    for d in 0..100 {
+        let mut barrel = String::new();
+        for k in 0..100 {
+            let i = d * 100 + k;
+            barrel.push_str(&format!("export * from './f{i}';\n"));
+            let (a, b, c) = (
+                (i * 7 + 131) % 10_000,
+                (i * 13 + 17) % 10_000,
+                (i * 31 + 3) % 10_000,
+            );
+            let text = format!(
+                "import {{ fn{a} }} from '../d{}/f{a}';
+import {{ fn{b} }} from '../d{}';
+import {{ Type{c} }} from '../d{}/f{c}.js';
+import {{ external }} from 'some-package';
+
+export interface Type{i} {{
+  id: string;
+  next?: Type{c};
+}}
+
+export function fn{i}(x: Type{i}): number {{
+  const local = fn{a}(x) + fn{b}(x);
+  return local + external(x);
+}}
+
+export class Service{i} {{
+  run(input: Type{i}): number {{
+    return fn{i}(input) + fn{b}(input);
+  }}
+}}
+",
+                a / 100,
+                b / 100,
+                c / 100,
+            );
+            write(&repo, &format!("src/d{d}/f{i}.ts"), &text);
+        }
+        write(&repo, &format!("src/d{d}/index.ts"), &barrel);
+    }
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n",
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    (dir, repo, home)
+}
+
+/// The median of `runs` calls of `f`, in milliseconds.
+fn median_ms(runs: usize, mut f: impl FnMut()) -> f64 {
+    let mut times: Vec<f64> = (0..runs)
+        .map(|_| {
+            let start = Instant::now();
+            f();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times[runs / 2]
+}
+
+/// Per call times of the graph methods and `impact` on the corpus of `timing_corpus`, through
+/// an in-process daemon handler that does not refresh between calls, and the import graph's
+/// rebuild. Run alone, with
+/// `cargo test --release --test graph graph_methods_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn graph_methods_timing() {
+    // SAFETY: an ignored test run on its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("BEACON_REFRESH_MS", "600000") };
+    let (_dir, repo, home) = timing_corpus("methods_timing");
+    let ops = Ops::open(&home).unwrap();
+    let start = Instant::now();
+    ask(&ops, &repo, "index", json!({}));
+    println!("index: {:.0} ms", start.elapsed().as_secs_f64() * 1000.0);
+    let start = Instant::now();
+    ask(&ops, &repo, "graph.symbol", json!({"target": "fn5000"}));
+    println!(
+        "first graph.symbol (both graphs built): {:.1} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    let runs = 21;
+    let ms = median_ms(runs, || {
+        ask(&ops, &repo, "graph.modules", json!({}));
+    });
+    println!("graph.modules: median {ms:.1} ms");
+    for q in ["f", "fn", "service", "fn500", "zzzz"] {
+        let ms = median_ms(runs, || {
+            ask(&ops, &repo, "graph.find", json!({ "query": q }));
+        });
+        println!("graph.find {q:?}: median {ms:.1} ms");
+    }
+    for t in ["fn5000", "Service42.run", "src/d50/f5000.ts"] {
+        let ms = median_ms(runs, || {
+            ask(&ops, &repo, "impact", json!({ "target": t }));
+        });
+        println!("impact {t:?}: median {ms:.1} ms");
+    }
+    let ms = median_ms(runs, || {
+        ask(&ops, &repo, "graph.symbol", json!({"target": "fn5000"}));
+    });
+    println!("graph.symbol \"fn5000\": median {ms:.1} ms");
+    let store = Store::open(&home.join("index.db")).unwrap();
+    let c = git::discover(&repo).unwrap();
+    let ms = median_ms(5, || {
+        Graph::build(&store, &c).unwrap();
+    });
+    println!("import graph rebuild: median {ms:.1} ms");
+}
+
+// --- The second audit: graphs follow the indexed state, and what is kept with them ---
+
+/// `src/a.ts` defines `alpha`; `src/b.ts` and `src/secret/c.ts` use it, and `c.ts` also
+/// defines `gammaOnly`.
+fn secret_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("src/a.ts", "export function alpha() {\n  return 1;\n}\n"),
+        (
+            "src/b.ts",
+            "import { alpha } from './a';\nexport function useB() {\n  return alpha();\n}\n",
+        ),
+        (
+            "src/secret/c.ts",
+            "import { alpha } from '../a';\nexport function useC() {\n  return alpha();\n}\nexport function gammaOnly() {\n  return 2;\n}\n",
+        ),
+    ]
+}
+
+const NEVER_SECRET: &str = "[exclude]\nnever_index = [\"src/secret/**\"]\n";
+
+/// `impact` of `target` through the in-process handler.
+fn impact_text(ops: &Ops, root: &Path, target: &str) -> String {
+    ask(ops, root, "impact", json!({ "target": target }))
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// G1: a `never_index` pattern added after the graphs were built takes the excluded file out
+/// of both graphs.
+#[test]
+fn graphs_follow_a_never_index_pattern_added() {
+    let (_dir, repo, home) = setup("never_added", &secret_project());
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    assert!(impact_text(&ops, &repo, "alpha").contains("2 uses in 2 files"));
+    assert_eq!(
+        ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}))["used_by_total"],
+        json!(2)
+    );
+    write(&home, "profiles/repo.toml", NEVER_SECRET);
+    ask(&ops, &repo, "index", json!({}));
+    let text = impact_text(&ops, &repo, "alpha");
+    assert!(text.contains("1 use in 1 file:"), "{text}");
+    assert!(!text.contains("src/secret/c.ts"), "{text}");
+    assert_eq!(
+        ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}))["used_by_total"],
+        json!(1)
+    );
+    let file = impact_text(&ops, &repo, "src/a.ts");
+    assert!(file.contains("imported by 1 file:"), "{file}");
+    let c = ask(
+        &ops,
+        &repo,
+        "graph.file",
+        json!({"path": "src/secret/c.ts"}),
+    );
+    assert_eq!(c["symbols_total"], json!(0), "{c}");
+}
+
+/// G1: a `never_index` pattern taken out brings the file back into both graphs.
+#[test]
+fn graphs_follow_a_never_index_pattern_removed() {
+    let (_dir, repo, home) = setup("never_removed", &secret_project());
+    write(&home, "profiles/repo.toml", NEVER_SECRET);
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    assert!(impact_text(&ops, &repo, "alpha").contains("1 use in 1 file:"));
+    assert!(impact_text(&ops, &repo, "src/a.ts").contains("imported by 1 file:"));
+    std::fs::remove_file(home.join("profiles/repo.toml")).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    let text = impact_text(&ops, &repo, "alpha");
+    assert!(text.contains("2 uses in 2 files"), "{text}");
+    assert!(text.contains("src/secret/c.ts:2-4  useC"), "{text}");
+    assert_eq!(
+        ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}))["used_by_total"],
+        json!(2)
+    );
+    let file = impact_text(&ops, &repo, "src/a.ts");
+    assert!(file.contains("imported by 2 files:"), "{file}");
+}
+
+/// G1: a file whose content could not be read is left pending; once it is indexed, the graphs
+/// built without it are not served again.
+#[test]
+fn graphs_follow_a_file_left_pending_and_indexed_later() {
+    let (_dir, repo, home) = setup("pending", &secret_project());
+    // The blob of `c.ts` goes missing from the object database, as in a partial clone.
+    let hash = git(&repo, &["hash-object", "src/secret/c.ts"]);
+    let object = repo.join(".git/objects").join(&hash[..2]).join(&hash[2..]);
+    std::fs::remove_file(&object).unwrap();
+    let ops = Ops::open(&home).unwrap();
+    let report = ask(&ops, &repo, "index", json!({}));
+    assert!(
+        report.as_str().unwrap().contains("1 left pending"),
+        "{report}"
+    );
+    assert!(impact_text(&ops, &repo, "alpha").contains("1 use in 1 file:"));
+    git(&repo, &["hash-object", "-w", "src/secret/c.ts"]);
+    let report = ask(&ops, &repo, "index", json!({}));
+    assert!(
+        report.as_str().unwrap().contains("0 left pending"),
+        "{report}"
+    );
+    let text = impact_text(&ops, &repo, "alpha");
+    assert!(text.contains("2 uses in 2 files"), "{text}");
+    assert_eq!(
+        ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}))["used_by_total"],
+        json!(2)
+    );
+}
+
+/// G2: `graph.find` while a file is excluded, then the pattern taken out: the file's symbols
+/// are found again by `graph.find` and `impact`.
+#[test]
+fn graph_find_on_an_excluded_file_leaves_no_trace() {
+    let (_dir, repo, home) = setup("find_excluded", &secret_project());
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}));
+    write(&home, "profiles/repo.toml", NEVER_SECRET);
+    ask(&ops, &repo, "index", json!({}));
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "gammaOnly"}));
+    assert_eq!(found["symbols"], json!([]), "{found}");
+    std::fs::remove_file(home.join("profiles/repo.toml")).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "gammaOnly"}));
+    assert_eq!(found["symbols"][0]["name"], json!("gammaOnly"), "{found}");
+    let text = impact_text(&ops, &repo, "gammaOnly");
+    assert!(text.contains("src/secret/c.ts:5-7"), "{text}");
+}
+
+/// G2: the store keeps no symbols in memory for a blob that is not indexed yet, so its
+/// symbols are found once it is.
+#[test]
+fn the_symbol_cache_keeps_nothing_for_a_blob_not_indexed() {
+    let (_dir, repo, home) = setup("symbol_cache", &secret_project());
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let c = git::discover(&repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    let id = store.worktree_id(&c.root).unwrap().unwrap();
+    let blobs: Vec<i64> = store::files(&store, id)
+        .unwrap()
+        .iter()
+        .map(|f| f.blob_id)
+        .collect();
+    assert!(
+        store::symbols_named_like_in(&store, &blobs, "alpha")
+            .unwrap()
+            .is_empty()
+    );
+    beacon::index::index_worktree(&mut store, &c).unwrap();
+    let found = store::symbols_named_like_in(&store, &blobs, "alpha").unwrap();
+    assert_eq!(found.len(), 1);
+}
+
+/// G18: `impact` and `graph.symbol` look a name up the same way, so they name the same
+/// symbols in the same order, also for methods and for several matches in one file.
+#[test]
+fn impact_and_graph_symbol_agree_on_what_a_name_names() {
+    let (_dir, repo, home) = setup(
+        "agree",
+        &[
+            ("src/a.ts", "function run() {}\n"),
+            ("src/b.ts", "export function run() {}\n"),
+            ("src/c.ts", "export class Job {\n  run() {}\n}\n"),
+            (
+                "src/d.ts",
+                "class One {\n  go() {}\n}\nexport class Two {\n  go() {}\n}\n",
+            ),
+            ("src/e.ts", "class Three {\n  go() {}\n}\n"),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    for name in ["run", "Job.run", "go", "Two.go"] {
+        let text = impact_text(&ops, &repo, name);
+        let heads: Vec<String> = text
+            .lines()
+            .filter(|l| !l.starts_with(' ') && l.ends_with(']'))
+            .map(|l| l.split("  ").next().unwrap().to_string())
+            .collect();
+        let v = ask(&ops, &repo, "graph.symbol", json!({ "target": name }));
+        let mut firsts: Vec<String> = Vec::new();
+        for m in v["matches"].as_array().unwrap() {
+            let path = m["path"].as_str().unwrap();
+            if !firsts.iter().any(|f| f.starts_with(&format!("{path}:"))) {
+                firsts.push(format!("{path}:{}-{}", m["start"], m["end"]));
+            }
+        }
+        assert_eq!(heads, firsts, "{name}: {text}\n{v}");
+        if firsts.len() == 1 {
+            let s = &v["symbol"];
+            assert_eq!(
+                format!(
+                    "{}:{}-{}",
+                    s["path"].as_str().unwrap(),
+                    s["start"],
+                    s["end"]
+                ),
+                firsts[0]
+            );
+        }
+    }
+}
+
+/// U1 (daemon side): every node of every `graph.*` answer carries a `target` that names that
+/// node alone, also when symbols share a line range or a name or path holds odd characters.
+#[test]
+fn every_node_has_a_target_that_names_it_alone() {
+    let (_dir, repo, home) = setup(
+        "targets",
+        &[
+            ("pkg/pair.ts", "export const aa = 1, bb = 2;\n"),
+            (
+                "pkg/oneline.ts",
+                "export class OneLine { m(): number { return 1; } }\n",
+            ),
+            ("pkg/two.ts", "class A { m() {} } class B { m() {} }\n"),
+            (
+                "odd dir/my#file é+%.ts",
+                "export function $weird_é() {\n  return 1;\n}\nexport class P {\n  #secret() {\n    return 1;\n  }\n  run() {\n    return this.#secret() + $weird_é();\n  }\n}\n",
+            ),
+            (
+                "pkg/use.ts",
+                "import { aa, bb } from './pair';\nimport { $weird_é } from '../odd dir/my#file é+%';\nexport function both() {\n  return aa + bb + $weird_é();\n}\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let mut nodes: Vec<Value> = Vec::new();
+    for path in [
+        "pkg/pair.ts",
+        "pkg/oneline.ts",
+        "pkg/two.ts",
+        "odd dir/my#file é+%.ts",
+        "pkg/use.ts",
+    ] {
+        let f = ask(&ops, &repo, "graph.file", json!({ "path": path }));
+        let symbols = f["symbols"].as_array().unwrap().clone();
+        assert!(!symbols.is_empty(), "{f}");
+        for mut s in symbols {
+            s["path"] = json!(path);
+            nodes.push(s);
+        }
+        // A file's own node: its path.
+        let own = ask(&ops, &repo, "graph.symbol", json!({ "target": path }));
+        assert_eq!(own["symbol"]["kind"], json!("file"), "{own}");
+        assert_eq!(own["symbol"]["target"], json!(path));
+    }
+    let both = ask(&ops, &repo, "graph.symbol", json!({"target": "both"}));
+    nodes.extend(both["uses"].as_array().unwrap().iter().cloned());
+    nodes.push(both["symbol"].clone());
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "m"}));
+    nodes.extend(found["symbols"].as_array().unwrap().iter().cloned());
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "odd"}));
+    assert_eq!(found["files"][0]["target"], json!("odd dir/my#file é+%.ts"));
+    let mut targets = std::collections::HashSet::new();
+    for n in &nodes {
+        let target = n["target"].as_str().unwrap_or_else(|| panic!("{n}"));
+        targets.insert(target.to_string());
+        let v = ask(&ops, &repo, "graph.symbol", json!({ "target": target }));
+        let s = &v["symbol"];
+        assert_eq!(
+            (
+                &s["path"],
+                &s["name"],
+                &s["parent"],
+                &s["start"],
+                &s["target"]
+            ),
+            (
+                &n["path"],
+                &n["name"],
+                &n["parent"],
+                &n["start"],
+                &json!(target)
+            ),
+            "{target}: {v}"
+        );
+        assert!(
+            s["pointer"].as_str().unwrap().contains("  ["),
+            "{target}: {v}"
+        );
+    }
+    // aa and bb, OneLine and OneLine.m, A.m and B.m each have their own target.
+    for t in [
+        "pkg/pair.ts:1-1#aa",
+        "pkg/pair.ts:1-1#bb",
+        "pkg/oneline.ts:1-1#OneLine",
+        "pkg/oneline.ts:1-1#OneLine.m",
+        "pkg/two.ts:1-1#A.m",
+        "pkg/two.ts:1-1#B.m",
+    ] {
+        assert!(targets.contains(t), "{t}: {targets:?}");
+    }
+}
+
+/// G8: several matches in one file are named; `matches` and `graph.find` give totals.
+#[test]
+fn graph_symbol_and_find_give_totals_and_name_other_matches() {
+    let mut files: Vec<(String, String)> = vec![(
+        "src/two.ts".into(),
+        "class One {\n  run() {}\n}\nclass Two {\n  run() {}\n}\n".into(),
+    )];
+    for i in 0..5 {
+        files.push((
+            format!("src/user{i}.ts"),
+            format!("export function user{i}() {{}}\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("totals", &refs);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.symbol", json!({"target": "run"}));
+    assert_eq!(v["symbol"]["parent"], json!("One"));
+    assert_eq!(v["matches_total"], json!(2));
+    let text = beacon::graph::render("graph.symbol", &v);
+    let two = v["matches"][1]["pointer"].as_str().unwrap();
+    assert!(two.contains("Two.run"), "{v}");
+    assert!(
+        text.ends_with(&format!("other matches in this file (1):\n  {two}")),
+        "{text}"
+    );
+    let found = ask(
+        &ops,
+        &repo,
+        "graph.find",
+        json!({"query": "user", "limit": 2}),
+    );
+    assert_eq!(found["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(found["symbols_total"], json!(5));
+    assert_eq!(found["files_total"], json!(5));
+    let text = beacon::graph::render("graph.find", &found);
+    assert!(text.starts_with("symbols (5):\n"), "{text}");
+    assert!(text.contains("\n  … 3 more\nfiles (5):\n"), "{text}");
+}
+
+/// G11: a pointer whose hash is not the file's is answered and said to be stale; `limit` is
+/// capped at 100.
+#[test]
+fn a_stale_pointer_is_answered_and_said_to_be_stale() {
+    let mut files: Vec<(String, String)> = vec![(
+        "src/a.ts".into(),
+        "export function alpha() {\n  return 1;\n}\n".into(),
+    )];
+    for i in 0..120 {
+        files.push((
+            format!("src/x{i:03}.ts"),
+            format!("export const x{i:03} = 1;\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("stale_pointer", &refs);
+    let ops = Ops::open(&home).unwrap();
+    let fresh = ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}));
+    let pointer = fresh["symbol"]["pointer"].as_str().unwrap().to_string();
+    let v = ask(&ops, &repo, "graph.symbol", json!({ "target": pointer }));
+    assert_eq!(v["stale"], json!(false));
+    let old = format!("{}[0000000]", &pointer[..pointer.len() - 9]);
+    let v = ask(&ops, &repo, "graph.symbol", json!({ "target": old }));
+    assert_eq!(v["symbol"]["name"], json!("alpha"));
+    assert_eq!(v["stale"], json!(true));
+    let text = beacon::graph::render("graph.symbol", &v);
+    assert_eq!(
+        text.lines().next(),
+        Some(
+            "stale pointer: src/a.ts changed since it was made; answered for the lines it names now"
+        )
+    );
+    let all = ask(
+        &ops,
+        &repo,
+        "graph.find",
+        json!({"query": "x", "limit": u64::MAX}),
+    );
+    assert_eq!(all["symbols"].as_array().unwrap().len(), 100);
+    assert_eq!(all["files"].as_array().unwrap().len(), 100);
+}
+
+/// G9: with no modules the text says whether there is no adapter or which one found none.
+/// G10: the text counts code files (tests included), not every file as `pack` does.
+#[test]
+fn the_module_text_names_the_adapter_and_counts_code_files() {
+    let (_dir, repo, home) = setup(
+        "no_modules_adapter",
+        &[
+            ("src/a.ts", "export const a = 1;\n"),
+            ("src/a.test.ts", "test('a', () => {});\n"),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(v["adapter"], Value::Null);
+    assert_eq!(
+        beacon::graph::render("graph.modules", &v),
+        "no modules (no profile with a module adapter); 2 code and test files"
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n",
+    );
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(v["adapter"], json!("directory"));
+    assert_eq!(
+        beacon::graph::render("graph.modules", &v),
+        "no modules (the directory adapter found none); 2 code and test files"
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src\"]\n",
+    );
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    let text = beacon::graph::render("graph.modules", &v);
+    assert!(text.contains("  src  (2 code files, 1 symbol)"), "{text}");
+    let m = ask(&ops, &repo, "graph.module", json!({"module": "src"}));
+    let text = beacon::graph::render("graph.module", &m);
+    assert!(
+        text.starts_with("module src: 2 code files, 1 symbol"),
+        "{text}"
+    );
+}
+
+/// G14: the module graph's answer is kept with the graphs and dies with them: a profile that
+/// gives other modules, and an edit, are in the next answer.
+#[test]
+fn the_kept_module_graph_follows_the_profile_and_the_view() {
+    let (_dir, repo, home) = setup("modules_kept", &modules_project());
+    write(&home, "profiles/repo.toml", MANIFEST_PROFILE);
+    let ops = Ops::open(&home).unwrap();
+    let names = |v: &Value| -> Vec<String> {
+        v["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let first = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(first, ask(&ops, &repo, "graph.modules", json!({})));
+    assert_eq!(names(&first), ["admin", "core", "shop"]);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/core\", \"src/shop\"]\n",
+    );
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(names(&v), ["core", "shop"]);
+    assert_eq!(v["adapter"], json!("directory"));
+    write(&repo, "src/core/extra.ts", "export const extra = 1;\n");
+    ask(&ops, &repo, "index", json!({}));
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(v["modules"][0]["files"], json!(4), "{v}");
 }

@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default for `BEACON_REFRESH_MS`.
@@ -50,11 +50,11 @@ pub(crate) struct Inner {
     pruned: Option<Instant>,
     /// Per worktree root: its parsed schema source.
     schemas: crate::schema::Cache,
-    /// Per worktree root: its import graph and the view hash it was built from.
-    graphs: HashMap<String, (u64, Arc<crate::impact::Graph>)>,
-    /// The symbol graphs of the last few worktrees asked about, with the view hash each was
-    /// built from.
-    symbol_graphs: crate::symgraph::Cache<crate::symgraph::SymbolGraph>,
+    /// The graphs of the last few worktrees asked about, each with the key of the `Cached`
+    /// entry it was built under.
+    graphs: crate::symgraph::Cache<Graphs>,
+    /// The key the next `Cached` entry gets.
+    next_key: u64,
     /// Per worktree root: the store generation right after an indexing run that left nothing
     /// pending, under the profile still loaded. While the generation is the same, indexing
     /// again would find nothing to do.
@@ -67,9 +67,45 @@ struct Cached {
     stamp: Stamp,
     /// The store generation the modules were last checked at.
     generation: u64,
-    /// A hash of the effective view the modules were computed from.
+    /// A hash of the effective view the modules were computed from: each path, its content and
+    /// whether that content is indexed.
     view: u64,
+    /// Given to this entry only. What is kept for the graphs was built for this profile and
+    /// view, so a new entry (a profile reloaded, a view or indexed state changed, a root
+    /// forgotten) makes it stale.
+    key: u64,
     repo: Arc<Repo>,
+}
+
+/// What is kept for one worktree under one `Cached` key: its import graph, its symbol graph
+/// once asked for, and the module graph's answer once asked for (it depends on the modules,
+/// which the key covers).
+pub(crate) struct Graphs {
+    pub(crate) import: crate::impact::Graph,
+    symbols: OnceLock<Arc<crate::symgraph::SymbolGraph>>,
+    /// `graph.modules`'s answer.
+    pub(crate) modules: OnceLock<Value>,
+}
+
+impl Graphs {
+    /// The symbol graph, built on first need.
+    pub(crate) fn symbols(
+        &self,
+        store: &Store,
+        checkout: &Checkout,
+    ) -> Result<Arc<crate::symgraph::SymbolGraph>> {
+        if let Some(g) = self.symbols.get() {
+            return Ok(g.clone());
+        }
+        let mut lap = crate::trace::Lap::start();
+        let g = Arc::new(crate::symgraph::SymbolGraph::build(
+            store,
+            checkout,
+            &self.import,
+        )?);
+        lap.lap("symbol_graph");
+        Ok(self.symbols.get_or_init(|| g).clone())
+    }
 }
 
 impl Ops {
@@ -117,6 +153,23 @@ impl Ops {
     /// Makes the next `list` read the file again; called after the daemon wrote it.
     pub(crate) fn list_changed(&self) {
         *self.list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The one line a repo that is not served (paused, or ignored as unlisted) gets instead of
+    /// an answer; `None` when it is served.
+    pub(crate) fn refusal(
+        &self,
+        list: &crate::registry::List,
+        checkout: &Checkout,
+    ) -> Option<String> {
+        if list.serves(&checkout.common_dir) {
+            return None;
+        }
+        crate::registry::refusal(
+            list,
+            &checkout.common_dir,
+            &crate::repo::name(&self.home, checkout),
+        )
     }
 
     /// Runs `f` on the store and the in-memory caches, opening `index.db` if needed.
@@ -234,26 +287,19 @@ impl Ops {
         )
     }
 
-    /// Runs `f` on the worktree's store, profile and modules, import graph and symbol graph,
-    /// after refreshing it as the tools do.
+    /// Runs `f` on the worktree's store, profile and modules, what is kept for its graphs and
+    /// its symbol graph, after refreshing it as the tools do.
     pub(crate) fn with_graphs<T>(
         &self,
         checkout: &Checkout,
-        f: impl FnOnce(&Store, &Repo, &crate::impact::Graph, &crate::symgraph::SymbolGraph) -> Result<T>,
+        f: impl FnOnce(&Store, &Repo, &Graphs, &crate::symgraph::SymbolGraph) -> Result<T>,
     ) -> Result<T> {
         self.with_inner(|inner| {
             let (repo, _) = inner.setup(&self.home, checkout, Some(self.window))?;
             inner.prune_if_due()?;
-            let graph = inner.import_graph(checkout)?;
-            let view = inner.repos.get(&checkout.root).map_or(0, |c| c.view);
-            let symbols = symbol_graph(
-                &inner.store,
-                &mut inner.symbol_graphs,
-                checkout,
-                view,
-                &graph,
-            )?;
-            f(&inner.store, &repo, &graph, &symbols)
+            let graphs = inner.graphs(checkout)?;
+            let symbols = graphs.symbols(&inner.store, checkout)?;
+            f(&inner.store, &repo, &graphs, &symbols)
         })
     }
 
@@ -283,12 +329,7 @@ impl Ops {
         lap.lap("discover");
         let list = self.list()?;
         if method != "status"
-            && !list.serves(&checkout.common_dir)
-            && let Some(line) = crate::registry::refusal(
-                &list,
-                &checkout.common_dir,
-                &crate::repo::name(&self.home, &checkout),
-            )
+            && let Some(line) = self.refusal(&list, &checkout)
         {
             return Ok(Value::String(line));
         }
@@ -348,16 +389,15 @@ impl Ops {
             "impact" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
-                let graph = inner.import_graph(&checkout)?;
+                let graphs = inner.graphs(&checkout)?;
                 let t = serde_json::from_value(params)?;
-                let view = inner.repos.get(&checkout.root).map_or(0, |c| c.view);
-                let (store, cache) = (&inner.store, &mut inner.symbol_graphs);
+                let store = &inner.store;
                 crate::impact::impact_with(
                     store,
                     &checkout,
                     &repo,
-                    &graph,
-                    &mut || symbol_graph(store, cache, &checkout, view, &graph),
+                    &graphs.import,
+                    &mut || graphs.symbols(store, &checkout),
                     &t,
                 )?
             }
@@ -375,23 +415,24 @@ impl Inner {
             repos: HashMap::new(),
             pruned: None,
             schemas: Default::default(),
-            graphs: HashMap::new(),
-            symbol_graphs: Default::default(),
+            graphs: Default::default(),
+            next_key: 1,
             indexed_at: HashMap::new(),
         })
     }
 
-    /// The worktree's import graph, built again when its view changed since.
-    fn import_graph(&mut self, checkout: &Checkout) -> Result<Arc<crate::impact::Graph>> {
-        let view = self.repos.get(&checkout.root).map_or(0, |c| c.view);
-        if let Some((v, g)) = self.graphs.get(&checkout.root)
-            && *v == view
-        {
-            return Ok(g.clone());
-        }
-        let g = Arc::new(crate::impact::Graph::build(&self.store, checkout)?);
-        self.graphs.insert(checkout.root.clone(), (view, g.clone()));
-        Ok(g)
+    /// What is kept for the worktree's graphs under its current `Cached` key, with the import
+    /// graph built now when there is none. Call after `setup`.
+    fn graphs(&mut self, checkout: &Checkout) -> Result<Arc<Graphs>> {
+        let key = self.repos.get(&checkout.root).map_or(0, |c| c.key);
+        let store = &self.store;
+        self.graphs.get(&checkout.root, key, || {
+            Ok(Graphs {
+                import: crate::impact::Graph::build(store, checkout)?,
+                symbols: OnceLock::new(),
+                modules: OnceLock::new(),
+            })
+        })
     }
 
     /// `beacon index`: refreshes the worktree now, then prunes the store.
@@ -410,8 +451,7 @@ impl Inner {
         self.refreshed.remove(root);
         self.repos.remove(root);
         self.schemas.forget(root);
-        self.graphs.remove(root);
-        self.symbol_graphs.forget(root);
+        self.graphs.forget(root);
         self.indexed_at.remove(root);
     }
 
@@ -477,7 +517,7 @@ impl Inner {
         };
         let mut hasher = DefaultHasher::new();
         for f in files.iter() {
-            (&f.path, f.hash).hash(&mut hasher);
+            (&f.path, f.hash, f.indexed).hash(&mut hasher);
         }
         let view = hasher.finish();
         if !reloaded
@@ -490,12 +530,14 @@ impl Inner {
         }
         let modules = crate::modules::compute(loaded.as_ref(), checkout, &files)?;
         let repo = Arc::new(Repo::new(loaded, modules, &files));
+        self.next_key += 1;
         self.repos.insert(
             root.clone(),
             Cached {
                 stamp,
                 generation,
                 view,
+                key: self.next_key,
                 repo: repo.clone(),
             },
         );
@@ -508,6 +550,17 @@ impl Inner {
         let p = store::prune(&mut self.store)?;
         lap.lap("prune");
         self.pruned = Some(Instant::now());
+        if p.worktrees > 0 {
+            // Nothing kept for a worktree whose folder is gone is asked for again.
+            let mut roots: Vec<String> = self.repos.keys().cloned().collect();
+            roots.extend(self.refreshed.keys().cloned());
+            roots.extend(self.graphs.roots().into_iter().map(String::from));
+            for root in roots {
+                if self.store.worktree_id(&root)?.is_none() {
+                    self.forget_root(&root);
+                }
+            }
+        }
         Ok(p)
     }
 
@@ -626,26 +679,77 @@ impl Inner {
     }
 }
 
-/// The worktree's symbol graph from `cache`, built from the store when it holds none for `view`.
-fn symbol_graph(
-    store: &Store,
-    cache: &mut crate::symgraph::Cache<crate::symgraph::SymbolGraph>,
-    checkout: &Checkout,
-    view: u64,
-    graph: &crate::impact::Graph,
-) -> Result<Arc<crate::symgraph::SymbolGraph>> {
-    cache.get(&checkout.root, view, || {
-        let mut lap = crate::trace::Lap::start();
-        let g = crate::symgraph::SymbolGraph::build(store, checkout, graph);
-        lap.lap("symbol_graph");
-        g
-    })
-}
-
 /// How `beacon index` and `beacon status` name an untracked folder the sync left out.
 fn left_out_line(folder: &str) -> String {
     format!(
         "left out {folder}/: more than {} untracked files",
         git::UNTRACKED_FOLDER_LIMIT
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Import graphs share the bound of the symbol graphs, and a prune that removes a worktree
+    /// drops what was kept for it (second audit G12).
+    #[test]
+    fn import_graphs_are_bounded_and_dropped_by_prune() {
+        let dir = std::env::temp_dir().join(format!("beacon-ops-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-q"]);
+        for (k, v) in [
+            ("core.autocrlf", "false"),
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+        ] {
+            git(&repo, &["config", k, v]);
+        }
+        std::fs::write(repo.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        let mut roots = vec![repo.clone()];
+        for i in 0..crate::symgraph::KEEP {
+            let wt = dir.join(format!("wt{i}"));
+            git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+            roots.push(wt);
+        }
+        let ops = Ops::open(&dir.join("home")).unwrap();
+        let mut found = Vec::new();
+        for root in &roots {
+            let cwd = root.to_string_lossy();
+            ops.handle(
+                "impact",
+                serde_json::json!({"cwd": cwd, "target": "src/a.ts"}),
+            )
+            .unwrap();
+            found.push(git::discover(root).unwrap().root);
+        }
+        let kept = |ops: &Ops| -> Vec<String> {
+            ops.with_inner(|inner| Ok(inner.graphs.roots().into_iter().map(String::from).collect()))
+                .unwrap()
+        };
+        assert_eq!(kept(&ops), found[1..]);
+        // The last worktree's folder goes; `index` from the main checkout prunes it.
+        std::fs::remove_dir_all(roots.last().unwrap()).unwrap();
+        ops.handle("index", serde_json::json!({"cwd": repo.to_string_lossy()}))
+            .unwrap();
+        let after = kept(&ops);
+        assert!(!after.contains(found.last().unwrap()), "{after:?}");
+        assert_eq!(after.len(), crate::symgraph::KEEP - 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

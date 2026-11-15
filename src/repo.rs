@@ -142,7 +142,7 @@ struct Synced {
     root: String,
 }
 
-fn str_param<'v>(params: &'v Value, key: &str) -> Result<&'v str> {
+pub(crate) fn str_param<'v>(params: &'v Value, key: &str) -> Result<&'v str> {
     params[key]
         .as_str()
         .filter(|s| !s.is_empty())
