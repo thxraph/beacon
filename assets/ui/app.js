@@ -71,6 +71,11 @@
     return el('section', { class: 'panel' },
       el('div', { class: 'panel-head' }, el('h2', { text: title }), extra), ...body);
   }
+  // Every route() starts a new generation. A view takes `current()` when it starts and checks
+  // it after every answer, so a late answer never draws into, or changes the address of, a
+  // tab that was left.
+  let generation = 0;
+  const current = () => { const g = generation; return () => g === generation; };
   // Runs an action, showing its error in `box` and leaving the page usable.
   async function attempt(box, action) {
     box.textContent = '';
@@ -207,12 +212,14 @@
 
   // ---- views ----
   async function viewRepos() {
+    const mine = current();
     const box = errorBox();
     const body = el('div', { class: 'scroll' });
     const add = el('button', { type: 'button', class: 'primary', text: 'Add folder', onclick: addFolder });
     app.replaceChildren(panel('Repos', el('div', { class: 'end' }, add), box, body));
     await attempt(box, async () => {
       const list = await api('repo.list');
+      if (!mine()) return;
       if (!list.repos.length) {
         body.append(el('p', { class: 'panel-foot', text: 'No repos yet. Add a folder, or call Beacon from a session in a repo.' }));
         return;
@@ -247,12 +254,16 @@
   }
 
   async function viewRepo(dir) {
+    const mine = current();
     const box = errorBox();
     app.replaceChildren(el('p', {}, el('a', { href: '#repos', text: 'Repos' })), box);
     await attempt(box, async () => {
       const [list, ex] = await Promise.all([api('repo.list'), api('repo.exclude', { repo: dir })]);
+      if (!mine()) return;
       const r = list.repos.find((x) => x.repo === dir);
       if (!r) throw new Error('Beacon does not know ' + dir + ' any more.');
+      const worktrees = await worktreesPanel(r, ex), folders = await foldersPanel(r, ex);
+      if (!mine()) return;
       app.append(
         panel(r.name, el('span', { class: 'path', text: r.repo }),
           el('div', { class: 'panel-body' },
@@ -264,7 +275,7 @@
               el('div', {}, el('dt', { class: 'label', text: 'Last call' }), el('dd', { class: 'small', text: when(r.last_call) }))),
             el('p', { class: 'secondary' }, 'Profile: ', el('span', { class: 'path', text: ex.profile || 'none' })),
             ex.text ? el('pre', { class: 'text', text: ex.text }) : null)),
-        await worktreesPanel(r, ex), await foldersPanel(r, ex), patternsPanel(r, ex));
+        worktrees, folders, patternsPanel(r, ex));
     });
   }
 
@@ -373,10 +384,12 @@
   }
 
   async function viewSettings() {
+    const mine = current();
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
       const u = await api('repo.unlisted');
+      if (!mine()) return;
       const choice = (value, title, text) => el('div', { class: 'choice' },
         el('input', { type: 'radio', name: 'unlisted', id: 'unlisted-' + value, value: value, checked: u.policy === value,
           onchange: () => attempt(box, async () => { await api('repo.unlisted', { policy: value }); route(); }) }),
@@ -451,10 +464,12 @@
   // ---- overview ----
   const PART_COLORS = ['#5b9cf0', '#2fbe8f', '#8fd4b8', '#f0a93a', '#3f78c4', '#6b747a', '#3a4146'];
   async function viewOverview() {
+    const mine = current();
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
       const o = await api('stats.overview');
+      if (!mine()) return;
       const d = o.daemon, t = o.totals, s = t.repos_by_state;
       const parts = o.index.parts;
       const total = parts.reduce((a, p) => a + p.bytes, 0);
@@ -533,9 +548,10 @@
       tools.map((t) => el('span', {}, swatch(toolColor(t)), el('span', { text: t }))));
   }
   async function viewActivity() {
+    const mine = current();
     const box = errorBox();
     const periods = [[1, 'Today'], [7, '7 days'], [30, '30 days'], [0, 'All']];
-    const rerender = (id) => { refocus = id; viewActivity(); };
+    const rerender = (id) => { refocus = id; route(); };
     const periodSwitch = el('div', { class: 'seg', role: 'group', 'aria-label': 'Period' },
       periods.map(([d, label]) => el('button', { type: 'button', id: 'period-' + d, 'aria-pressed': String(act.days === d), text: label,
         onclick: () => { act.days = d; rerender('period-' + d); } })));
@@ -544,6 +560,7 @@
     app.replaceChildren(el('div', { class: 'controls' }, periodSwitch, repoSelect), box);
     await attempt(box, async () => {
       const [list, a] = await Promise.all([api('repo.list'), api('stats.activity', { days: act.days, repo: act.repo || null })]);
+      if (!mine()) return;
       for (const r of list.repos) repoSelect.append(el('option', { value: r.repo, text: r.name, selected: r.repo === act.repo }));
       const period = act.days === 0 ? 'all recorded days' : act.days === 1 ? 'today' : 'the last ' + act.days + ' days';
       const zone = 'Days end at midnight ' + (a.zone === 'local' ? 'local time' : 'UTC') + '.';
@@ -576,7 +593,7 @@
           a.sessions.recent.map((r) => [el('span', { class: 'mono small', text: r.session }), when(r.first), when(r.last), num(r.calls), num(r.tokens)])) : null);
       app.append(chartPanel, toolPanel, readPanel, sessionPanel, hooksPanel(a.hooks, period));
     });
-    if (refocus) {
+    if (refocus && mine()) {
       const node = document.getElementById(refocus);
       if (node) node.focus();
       refocus = null;
@@ -609,10 +626,12 @@
   // ---- token use ----
   const CATEGORY = { Read: 'Reading files', Search: 'Searching', Test: 'Test runs', Mcp: 'MCP tools', Subagent: 'Subagent reports', Other: 'Other commands' };
   async function viewTokens() {
+    const mine = current();
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
       const b = await api('stats.baseline');
+      if (!mine()) return;
       if (!b.report) {
         app.append(panel('Token use', cmd('beacon baseline'), sentence(b.markdown
           ? 'The newest baseline, ' + b.markdown.file + ' (' + b.markdown.date + '), has no figures file beside it. Run beacon baseline again to see it here.'
@@ -644,10 +663,12 @@
 
   // ---- benchmark ----
   async function viewBenchmark() {
+    const mine = current();
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
       const v = await api('stats.bench');
+      if (!mine()) return;
       if (!v.suites.length) {
         app.append(panel('Benchmark', cmd('beacon bench'), sentence('No benchmark results yet.')));
         return;
@@ -670,11 +691,12 @@
   }
 
   // ---- graph: assets/ui/graph.js, given the helpers it shares ----
-  const viewGraph = window.beaconGraph({ app, api, el, sv, svTitle, swatch, num, errorBox, panel, attempt, sentence, PALETTE, GREY });
+  const viewGraph = window.beaconGraph({ app, api, el, sv, svTitle, swatch, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY });
 
   // ---- routing ----
   const TABS = ['overview', 'repos', 'graph', 'activity', 'tokens', 'benchmark', 'settings'];
   function route() {
+    generation++;
     let hash = location.hash || '#overview';
     // A repo's address; a malformed one (`#repo/%`) shows the default tab.
     let dir = null;

@@ -3,12 +3,11 @@
 // inline SVG beside the same content as lists. app.js calls beaconGraph once with its helpers
 // and gets the view. Every value goes into the page as text. See docs/ui.md.
 window.beaconGraph = function (h) {
-  const { app, api, el, sv, svTitle, swatch, num, errorBox, panel, attempt, sentence, PALETTE, GREY } = h;
+  const { app, api, el, sv, svTitle, swatch, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY } = h;
   const KEY = 'beacon-graph-repo';
   const LEVELS = ['modules', 'module', 'file', 'symbol'];
   let remembered = null;
   try { remembered = sessionStorage.getItem(KEY); } catch (e) { /* kept in the variable only */ }
-  let renders = 0;
 
   // ---- the address: #graph?repo=<repo>&level=<level>&target=<target> ----
   function address(repo, level, target) {
@@ -476,7 +475,7 @@ window.beaconGraph = function (h) {
 
   // ---- the view ----
   async function view(params) {
-    const my = ++renders;
+    const mine = current();
     const box = errorBox();
     const picker = el('select', { id: 'graph-repo', 'aria-label': 'Repo' });
     const crumbs = el('nav', { class: 'gcrumbs', 'aria-label': 'Where you are' });
@@ -485,7 +484,7 @@ window.beaconGraph = function (h) {
     app.replaceChildren(el('div', { class: 'gtop' }, picker, finder, crumbs), box, body);
     await attempt(box, async () => {
       const list = await api('repo.list');
-      if (my !== renders) return;
+      if (!mine()) return;
       const active = list.repos.filter((r) => r.state === 'active');
       let repo = params.get('repo');
       if (!repo) repo = active.some((r) => r.repo === remembered) ? remembered : active.length ? active[0].repo : null;
@@ -515,7 +514,7 @@ window.beaconGraph = function (h) {
             el('a', { href: address(repo, p.level, p.target), text: p.text, 'aria-current': i === all.length - 1 ? 'page' : null })]));
         },
         go(lvl, t) { location.hash = address(repo, lvl, t); },
-        mine: () => my === renders,
+        mine: mine,
       };
       if (level === 'modules') await showModules(ctx, target);
       else if (level === 'module') await showModule(ctx, target);
