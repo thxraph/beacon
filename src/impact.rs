@@ -353,11 +353,21 @@ pub fn impact_with(
                     })
                     .map(|k| sg.symbol_node(i, k))
             });
+            // A method refers to its own class often; it is no user of itself.
+            let own = sg.file_of(&f.path).and_then(|i| {
+                let k = sg.files()[i].symbols().position(|x| {
+                    x.name == s.name && x.parent == s.parent && x.start == s.start
+                })?;
+                Some(sg.node(sg.symbol_node(i, k)))
+            });
             let mut users: Vec<symgraph::Node> = node
                 .map(|n| sg.used_by(n).iter().map(|&u| sg.node(u)).collect())
                 .unwrap_or_default();
             if s.parent.is_some() {
                 users.retain(|u| {
+                    if Some(*u) == own {
+                        return false;
+                    }
                     let gf = &sg.files()[u.file];
                     let text = texts.entry(gf.path.clone()).or_insert_with(|| {
                         by_path
@@ -373,9 +383,9 @@ pub fn impact_with(
                                 .skip(x.start.saturating_sub(1))
                                 .take(x.end + 1 - x.start)
                                 .collect();
-                            lines.iter().any(|l| l.contains(name))
+                            lines.iter().any(|l| mentions(l, name))
                         }
-                        None => text.contains(name),
+                        None => mentions(text, name),
                     }
                 });
             }
@@ -474,6 +484,14 @@ pub fn impact_with(
         out.push(last);
     }
     Ok(out.join("\n"))
+}
+
+/// Whether `text` holds `name` with no identifier character touching it.
+fn mentions(text: &str, name: &str) -> bool {
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    text.match_indices(name).any(|(i, _)| {
+        !ident(text[..i].chars().next_back()) && !ident(text[i + name.len()..].chars().next())
+    })
 }
 
 /// Test files beside `path` whose name starts with its name minus the last extension and a

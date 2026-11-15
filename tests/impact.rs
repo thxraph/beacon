@@ -704,3 +704,36 @@ run: vitest run src/core/user.service.spec.ts"
         "{user}"
     );
 }
+
+/// G5 (second audit): `impact Class.method` leaves out the method itself and matches the name
+/// on identifier boundaries, so `prune` is no user of `run`.
+#[test]
+fn a_method_is_not_its_own_user_and_names_match_whole() {
+    let (_dir, root, home) = setup(
+        "method_users",
+        &[
+            (
+                "src/svc.ts",
+                "export class Svc {\n  static make() {\n    return new Svc();\n  }\n  run() {\n    return Svc.make();\n  }\n  other() {\n    return 1;\n  }\n}\n",
+            ),
+            (
+                "src/use.ts",
+                "import { Svc } from './svc';\nexport function go() {\n  return new Svc().run();\n}\nexport function prune() {\n  return Svc.make();\n}\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    let run = ask(&store, &c, &repo, &graph, "Svc.run");
+    assert!(
+        run.contains("\n1 use in 1 file:\n  src/use.ts:2-4  go"),
+        "{run}"
+    );
+    let make = ask(&store, &c, &repo, &graph, "Svc.make");
+    assert!(
+        make.contains(
+            "\n2 uses in 2 files:\n  src/svc.ts:5-7  Svc.run\n  src/use.ts:5-7  prune"
+        ),
+        "{make}"
+    );
+}
