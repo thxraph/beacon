@@ -1145,7 +1145,7 @@ fn results_do_not_depend_on_thread_count() {
             (
                 format!("src/f{i}.ts"),
                 format!(
-                    "import x from './f{i}';\nexport function f{i}() {{}}\nconst c{i} = {i};\n"
+                    "import x from './f{i}';\nexport function f{i}() {{ return x; }}\nconst c{i} = {i};\n"
                 )
                 .into_bytes(),
             )
@@ -1169,7 +1169,8 @@ fn results_do_not_depend_on_thread_count() {
         let rows: Vec<String> = db
             .prepare(
                 "SELECT s.id || s.blob_id || s.name || s.start_line FROM symbol s
-                 UNION ALL SELECT blob_id || target FROM import_edge",
+                 UNION ALL SELECT blob_id || target FROM import_edge
+                 UNION ALL SELECT blob_id || hex(data) FROM uses",
             )
             .unwrap()
             .query_map([], |r| r.get(0))
@@ -1179,7 +1180,7 @@ fn results_do_not_depend_on_thread_count() {
         rows
     };
     let one = dump(1);
-    assert_eq!(one.len(), 120);
+    assert_eq!(one.len(), 160);
     assert_eq!(one, dump(4));
 }
 
