@@ -124,6 +124,20 @@ Added on 2026-11-15 on the user's request ("is beacon fully audited? if not, aud
 
 The worst of what was found: a 24 KB file with a destructuring pattern nested 6,000 deep killed the daemon on every call in that worktree; both graphs stayed stale after a `never_index` edit, and a `graph.find` on the stale graph hid a file's symbols until the daemon restarted; a dynamic import inside one function captured that name for the whole file; the page opened the wrong symbol when two shared a line range, and a late answer could rewrite the address of a tab that had been left.
 
+## Wave 10: five additions
+
+Added on 2026-11-15. The user asked what would have a great impact; five additions were proposed from the baseline report and the tracked repos, and the user said "ok, do 1 to 5".
+
+| Wave | Builds | Why | Status |
+| --- | --- | --- | --- |
+| 10.1 Path aliases | `tsconfig.json` `paths` and `baseUrl` followed when an import specifier is resolved, in the import graph and the symbol graph | dashboard has 433 imports written `@/…` or `~/…` that `impact` and the graph could not follow | In progress |
+| 10.2 Misses report | `beacon misses`: from Claude Code's session logs and the index, the searches for a name Beacon knows, the whole-file reads of indexed code, and the Beacon answers that were not followed; a report under `reports/`, shown in the page | With no on/off comparison, the only way to see whether Beacon is used where it would help | In progress |
+| 10.3 Hints on searches and reads | `beacon hook pre-tool` (a `PreToolUse` hook on `Bash`, `Grep`, `Read`): a short note with Beacon's pointers beside a search for a known name or a whole read of a large indexed file | In the baseline `sed`, `grep` and `cat` returned about 60 MB against 32 MB from Read; the routing rule only asks | In progress |
+| 10.4 Subagent briefs | the same hook on the `Agent` tool: Beacon's pointers for what the subagent's prompt names, appended to that prompt; `beacon brief <text>` prints the same block | 426 of 432 measured runs were subagents, each starting with no knowledge of the repo | In progress |
+| 10.5 Impact of the uncommitted change | `impact --changed`: the symbols the working tree changed against `HEAD`, their users and the tests to run | One call before finishing a task, in place of a hunt for callers and a whole test run | In progress |
+
+Three builders: 10.1 and 10.5 (`wave/10a-aliases-changed`), 10.3 and 10.4 (`wave/10b-pre-tool-hook`), 10.2 (`wave/10c-misses`).
+
 ## What was learned about monorepo
 
 The spec's draft profile was checked against the repo on 2026-11-13.
