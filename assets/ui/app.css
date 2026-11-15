@@ -10,6 +10,7 @@
   --link: #5b9cf0;
   --good: #2fbe8f;
   --accent: #f0a93a;
+  --edge: #5c6469;
   --sans: ui-sans-serif, system-ui, sans-serif;
   --mono: ui-monospace, monospace;
   color-scheme: dark;
@@ -152,7 +153,6 @@ ul.glist li:last-child { border-bottom: none; }
 .panel-body ul.glist li { padding-left: 0; padding-right: 0; }
 ul.glist button.link { font-family: var(--mono); font-size: 12px; font-weight: 400; word-break: break-all; }
 ul.glist li.ghead { padding-top: 10px; padding-bottom: 2px; border-bottom: none; }
-ul.glist li.ghead + li, ul.glist li + li.ghead { border-top: none; }
 .gmeta { color: var(--muted); font-size: 11px; }
 .gpointer { flex-wrap: nowrap; align-items: flex-start; }
 .gpointer code { flex: 1 1 auto; color: var(--secondary); }
@@ -170,7 +170,11 @@ ul.glist li.ghead + li, ul.glist li + li.ghead { border-top: none; }
 .gsvg text.title { fill: var(--text); font-size: 13px; font-weight: 600; }
 .gsvg text.label { fill: var(--muted); font-size: 9px; letter-spacing: 0.08em; }
 .gsvg .halo { paint-order: stroke; stroke: var(--page); stroke-width: 3px; stroke-linejoin: round; }
-.edge { fill: none; stroke: #5c6469; marker-end: url(#g-arrow); }
+.edge { fill: none; stroke: var(--edge); marker-end: url(#g-arrow); }
+.gsvg .mk { fill: var(--edge); }
+.gsvg .mk-accent { fill: var(--accent); }
+.gsvg .mk-muted { fill: var(--muted); }
+.gsvg .mk-on { fill: var(--link); }
 .gsvg .edge { opacity: 0.6; }
 .gsvg .edge.thin { stroke-width: 1; }
 .edge.undeclared { stroke: var(--accent); stroke-dasharray: 6 4; marker-end: url(#g-arrow-accent); }
@@ -190,7 +194,7 @@ ul.glist li.ghead + li, ul.glist li + li.ghead { border-top: none; }
 .gsvg.hl .glabel.on { opacity: 1; }
 .gsvg .glabel.cur, .gsvg .glabel.chosen { fill: var(--text); }
 .gsvg .lbl-x { display: none; }
-.gsvg .lbl-x.cur, .gsvg .lbl-x.chosen { display: inline; }
+.gsvg .lbl-x.cur { display: inline; }
 .gsvg .mbox .shape, .gsvg .fbox .shape { fill: var(--raised); stroke: var(--border); stroke-width: 1; }
 .gsvg .mbox.plain { cursor: default; }
 .gsvg .card { fill: var(--card); stroke: var(--border); }

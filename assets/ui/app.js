@@ -544,9 +544,9 @@
     });
     return s;
   }
+  const legendKey = (color, text) => el('span', {}, swatch(color), el('span', { text: text }));
   function legend(tools) {
-    return el('div', { class: 'legend', 'aria-hidden': 'true' },
-      tools.map((t) => el('span', {}, swatch(toolColor(t)), el('span', { text: t }))));
+    return el('div', { class: 'legend', 'aria-hidden': 'true' }, tools.map((t) => legendKey(toolColor(t), t)));
   }
   async function viewActivity() {
     const mine = current();
@@ -692,7 +692,7 @@
   }
 
   // ---- graph: assets/ui/graph.js, given the helpers it shares ----
-  const viewGraph = window.beaconGraph({ app, api, el, sv, svTitle, swatch, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY });
+  const viewGraph = window.beaconGraph({ app, api, el, sv, svTitle, legendKey, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY });
 
   // ---- routing ----
   const TABS = ['overview', 'repos', 'graph', 'activity', 'tokens', 'benchmark', 'settings'];

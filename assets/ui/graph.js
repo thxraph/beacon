@@ -3,7 +3,7 @@
 // inline SVG beside the same content as lists. app.js calls beaconGraph once with its helpers
 // and gets the view. Every value goes into the page as text. See docs/ui.md.
 window.beaconGraph = function (h) {
-  const { app, api, el, sv, svTitle, swatch, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY } = h;
+  const { app, api, el, sv, svTitle, legendKey, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY } = h;
   const KEY = 'beacon-graph-repo';
   const LEVELS = ['modules', 'module', 'file', 'symbol'];
   let remembered = null;
@@ -22,7 +22,7 @@ window.beaconGraph = function (h) {
   const range = (n) => Array.from({ length: n }, (_, i) => i);
   const mean = (xs) => xs.reduce((a, x) => a + x, 0) / xs.length;
   const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
-  const textW = (s, px) => s.length * (px || 11) * 0.62;
+  const textW = (s) => s.length * 11 * 0.62;
   const base = (p) => p.slice(p.lastIndexOf('/') + 1);
   const dir = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
   const plural = (n, w) => num(n) + ' ' + w + (n === 1 ? '' : 's');
@@ -30,19 +30,21 @@ window.beaconGraph = function (h) {
   const symTarget = (s) => (s.name === null ? s.path : s.path + ':' + s.start + '-' + s.end);
   const lines = (s) => (s.start === s.end ? 'line ' + s.start : 'lines ' + s.start + '-' + s.end);
   const meta = (text) => el('span', { class: 'gmeta', text: text });
-  const EDGE = '#5c6469';
+  // A module's figures from the graph answers; `files` counts code and test files only.
+  const figures = (m) => (m.kind ? 'kind ' + m.kind : 'no kind') + ' · ' + plural(m.files, 'code file') + ' · ' + plural(m.symbols, 'symbol');
   // Kinds are free text from the profile; the accent is kept for undeclared edges.
   const KIND_COLORS = [PALETTE[0], PALETTE[1], PALETTE[3], '#8fd4b8', PALETTE[4]];
   const FILE_COLORS = { code: PALETTE[0], test: PALETTE[1] };
 
   // ---- a pannable, zoomable drawing ----
   function canvas(label) {
-    const marker = (id, color) => sv('marker', { id: id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 8, markerHeight: 8,
-      markerUnits: 'userSpaceOnUse', orient: 'auto' }, sv('path', { d: 'M0,1 L10,5 L0,9 z', fill: color }));
+    // Arrowheads are coloured in app.css, beside the edges they end.
+    const marker = (id, cls) => sv('marker', { id: id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 8, markerHeight: 8,
+      markerUnits: 'userSpaceOnUse', orient: 'auto' }, sv('path', { d: 'M0,1 L10,5 L0,9 z', class: 'mk ' + cls }));
     const layer = sv('g', {});
     const svg = sv('svg', { class: 'gsvg', role: 'group', 'aria-label': label, tabindex: -1 },
-      sv('defs', {}, marker('g-arrow', EDGE), marker('g-arrow-accent', '#f0a93a'), marker('g-arrow-muted', GREY),
-        marker('g-arrow-on', PALETTE[0])), layer);
+      sv('defs', {}, marker('g-arrow', ''), marker('g-arrow-accent', 'mk-accent'), marker('g-arrow-muted', 'mk-muted'),
+        marker('g-arrow-on', 'mk-on')), layer);
     let k = 1, tx = 0, ty = 0, bounds = { x: 0, y: 0, w: 1, h: 1 };
     const apply = () => layer.setAttribute('transform', 'translate(' + tx.toFixed(1) + ',' + ty.toFixed(1) + ') scale(' + k.toFixed(4) + ')');
     const size = () => [svg.clientWidth || 800, svg.clientHeight || 500];
@@ -520,14 +522,15 @@ window.beaconGraph = function (h) {
   // A panel across both columns, for a level with nothing to draw.
   const wide = (node) => { node.classList.add('gwide'); return node; };
   const side = (...children) => el('aside', { class: 'gside', 'aria-label': 'Lists' }, ...children);
-  const section = (title, ...children) => el('section', { class: 'panel' },
-    el('div', { class: 'panel-head' }, el('h2', { text: title })), ...children);
   const glist = (items) => el('ul', { class: 'plain glist' }, items.map((it) => el('li', {}, it)));
   // The second click of a double click is ignored: it lands on the list the first one drew.
   const open = (text, onclick) => el('button', { type: 'button', class: 'link', text: text, onclick: (e) => { if (e.detail <= 1) onclick(); } });
   function more(shown, total, what) {
     return total > shown ? sentence(num(total - shown) + ' more ' + what + ' not listed (the daemon lists ' + num(shown) + ').') : null;
   }
+  // A list section: `title (total)`, the list or a sentence when it is empty, and the `N more` line.
+  const listPanel = (title, items, total, list, none, what) =>
+    panel(title + ' (' + num(total) + ')', null, items.length ? list(items) : sentence(none), more(items.length, total, what));
 
   // ---- the view ----
   // The top row (repo picker, search box, breadcrumb) stays while the tab does; only the
@@ -652,13 +655,13 @@ window.beaconGraph = function (h) {
         groups.push(el('p', { class: 'label', text: 'Symbols' }), el('ul', { class: 'plain' }, r.symbols.map((s) => el('li', {},
           el('button', { type: 'button', onclick: choose('symbol', symTarget(s)) },
             el('span', { class: 'mono', text: symName(s) }),
-            el('span', { class: 'gmeta', text: s.kind + (s.exported ? ', exported' : '') + ' · ' + s.path + ':' + s.start }))))));
+            meta(s.kind + (s.exported ? ', exported' : '') + ' · ' + s.path + ':' + s.start))))));
       }
       if (r.files.length) {
         groups.push(el('p', { class: 'label', text: 'Files' }), el('ul', { class: 'plain' }, r.files.map((f) => el('li', {},
           el('button', { type: 'button', onclick: choose('file', f.path) },
             el('span', { class: 'mono', text: f.path }),
-            el('span', { class: 'gmeta', text: f.module ? 'module ' + f.module : 'in no module' }))))));
+            meta(f.module ? 'module ' + f.module : 'in no module'))))));
       }
       results.replaceChildren(...(groups.length ? groups : [el('p', { class: 'muted small', text: 'Nothing matches ' + q + '.' })]));
       results.hidden = false;
@@ -691,7 +694,6 @@ window.beaconGraph = function (h) {
       el('div', { class: 'panel-head' }, el('div', { class: 'legend', 'aria-label': 'Legend' }, legendItems)),
       c.node, note ? el('p', { class: 'panel-foot small', text: note }) : null);
   }
-  const key = (color, text) => el('span', {}, swatch(color), el('span', { text: text }));
   function lineKey(cls, text) {
     return el('span', {}, sv('svg', { class: 'gkey', viewBox: '0 0 28 10', 'aria-hidden': 'true' },
       sv('path', { d: 'M1,5 H27', class: 'edge ' + cls })), el('span', { text: text }));
@@ -717,16 +719,16 @@ window.beaconGraph = function (h) {
     const size = (i) => ({ w: Math.max(2 * radius(ms[i]), textW(label(ms[i]))) + 8, h: 2 * radius(ms[i]) + 30 });
     const c = canvas('Module graph: ' + ms.length + ' modules, ' + v.edges.length + ' edges; the lists beside it have the same content');
     const detail = el('div', {});
-    const legend = kinds.slice(0, KIND_COLORS.length).map((k) => key(color(k), k));
-    if (kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(key(GREY, kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    const legend = kinds.slice(0, KIND_COLORS.length).map((k) => legendKey(color(k), k));
+    if (kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(legendKey(GREY, kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
     legend.push(lineKey('', 'imports; width by count'));
     if (needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     ctx.body.replaceChildren(
-      drawing(c, legend, 'Arrows point from the module that imports to the module it needs. Circle size grows with the file count. ' +
+      drawing(c, legend, 'Arrows point from the module that imports to the module it needs. Circle size grows with the code file count. ' +
         'A click or Space chooses a module, a double click or Enter opens it; drag to pan, the wheel zooms.'),
       side(detail,
-        section('Modules (' + ms.length + ')', glist(ms.map((m, i) => [open(m.name, () => choose(i)),
-          meta((m.kind || 'no kind') + ' · ' + plural(m.files, 'file') + ' · ' + plural(m.symbols, 'symbol'))])),
+        panel('Modules (' + ms.length + ')', null, glist(ms.map((m, i) => [open(m.name, () => choose(i)),
+          meta(figures(m))])),
         v.unassigned ? sentence(plural(v.unassigned, 'code or test file') + ' in no module.') : null)));
     const deps = (i) => edges.filter((x) => x.a === i);
     const users = (i) => edges.filter((x) => x.b === i);
@@ -788,10 +790,10 @@ window.beaconGraph = function (h) {
     const nodeEls = ms.map((m, i) => {
       const r = radius(m);
       const g = sv('g', { class: 'node', transform: 'translate(' + pos[i].x.toFixed(1) + ',' + pos[i].y.toFixed(1) + ')' },
-        svTitle(m.name + '\nkind: ' + (m.kind || 'none') + '\n' + plural(m.files, 'file') + ', ' + plural(m.symbols, 'symbol') +
+        svTitle(m.name + '\n' + figures(m) +
           '\ndepends on ' + plural(deps(i).length, 'module') + ', used by ' + plural(users(i).length, 'module')),
         sv('circle', { class: 'shape', r: r.toFixed(1), fill: color(m.kind) }));
-      c.interactive(g, 'module ' + m.name + ', ' + (m.kind || 'no kind') + ', ' + plural(m.files, 'file'),
+      c.interactive(g, 'module ' + m.name + ', ' + figures(m),
         () => choose(i), () => ctx.go('module', m.name));
       return g;
     });
@@ -815,9 +817,9 @@ window.beaconGraph = function (h) {
       const m = ms[i];
       history.replaceState(null, '', address(ctx.repo, 'modules', m.name));
       const d = deps(i), u = users(i);
-      detail.replaceChildren(section(m.name,
+      detail.replaceChildren(panel(m.name, null,
         el('div', { class: 'panel-body' },
-          el('p', { class: 'secondary', text: 'kind ' + (m.kind || 'none') + ' · ' + plural(m.files, 'file') + ' · ' + plural(m.symbols, 'symbol') }),
+          el('p', { class: 'secondary', text: figures(m) }),
           el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: 'Open module', onclick: () => ctx.go('module', m.name) })),
           el('h3', { text: 'Depends on (' + d.length + ')' }),
           d.length ? glist(d.map((x) => entry(x.e.to, x.e))) : el('p', { class: 'muted', text: 'nothing' }),
@@ -833,9 +835,9 @@ window.beaconGraph = function (h) {
     ctx.crumbs([{ text: name, level: 'module', target: name }]);
     const files = v.files, n = files.length;
     const m = v.module;
-    const head = sentence('kind ' + (m.kind || 'none') + ' · ' + plural(m.files, 'file') + ' · ' + plural(m.symbols, 'symbol') +
+    const head = sentence(figures(m) +
       ' · ' + num(n + v.more) + ' with imports');
-    const outsideList = section('Other modules (' + v.outside.length + ')', v.outside.length
+    const outsideList = panel('Other modules (' + v.outside.length + ')', null, v.outside.length
       ? glist(v.outside.map((o) => [o.module ? open(o.module, () => ctx.go('module', o.module)) : el('span', { class: 'mono', text: '(files in no module)' }),
         meta(num(o.in) + ' imports into ' + name + ', ' + num(o.out) + ' out of it')]))
       : sentence('No file of ' + name + ' imports or is imported by a file outside it.'));
@@ -846,12 +848,12 @@ window.beaconGraph = function (h) {
     const LABELLED = 12;
     const c = canvas('Files of module ' + name + ' and the modules around it; the lists beside it have the same content');
     ctx.body.replaceChildren(
-      drawing(c, [key(FILE_COLORS.code, 'code file'), key(FILE_COLORS.test, 'test file'), lineKey('', 'imports')],
+      drawing(c, [legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'), lineKey('', 'imports')],
         'Circle size grows with a file\'s imports in and out; names are shown for the ' + Math.min(LABELLED, n) +
         ' files with most imports among the drawn ones and for the one under the pointer. Groups of files that import each other are drawn apart. ' +
         'Boxes on the left import this module, boxes on the right are imported by it. A click or Enter opens a file or a module.'),
-      side(section(m.name, head, v.more ? sentence(num(v.more) + ' more files with imports are not drawn or listed (the daemon lists the ' + num(n) + ' most connected).') : null),
-        section('Files (' + num(n) + ')', glist(files.map((f) => [open(f.path, () => ctx.go('file', f.path)),
+      side(panel(m.name, null, head, v.more ? sentence(num(v.more) + ' more files with imports are not drawn or listed (the daemon lists the ' + num(n) + ' most connected).') : null),
+        panel('Files (' + num(n) + ')', null, glist(files.map((f) => [open(f.path, () => ctx.go('file', f.path)),
           meta(f.kind + ' · ' + plural(f.symbols, 'symbol') + ' · imported by ' + num(f.in) + ' · imports ' + num(f.out))]))),
         outsideList));
     // The groups' force layouts do not depend on the canvas, so they are made once.
@@ -939,12 +941,32 @@ window.beaconGraph = function (h) {
     });
   }
 
+  // ---- levels 3 and 4: a card in the middle, a column on each side ----
+  // `f` is {sw, cw, ch, anchor}: the column and card widths, the card's height and the height
+  // on it where links end. Each side is {list, total, empty, entries}: entries(list, x, join,
+  // isLeft) draws the side's entries at x, calls join(y, words) for each one's link to the
+  // card, and returns the height they take. Adds the parts to the drawing and sets its bounds.
+  const COL_GAP = 56;
+  function frame(c, parts, f, sides) {
+    const xc = f.sw + COL_GAP, xr = xc + f.cw + COL_GAP;
+    const heights = sides.map(({ list, total, empty, entries }, k) => {
+      const isLeft = k === 0, x = isLeft ? 0 : xr;
+      if (!list.length) parts.push(sv('text', { class: 'dim', x: isLeft ? f.sw : x, y: 22, 'text-anchor': isLeft ? 'end' : 'start' }, empty));
+      const join = (y, words) => parts.push(sv('path', { class: 'edge', d: isLeft ? link(x + f.sw, y, xc - 1, f.anchor) : link(xc + f.cw, f.anchor, x - 1, y) }, svTitle(words)));
+      const h = entries(list, x, join, isLeft);
+      if (total > list.length) parts.push(sv('text', { class: 'dim', x: x + 4, y: h + 12 }, num(total - list.length) + ' more, not drawn'));
+      return h + 20;
+    });
+    c.layer.append(...parts);
+    c.setBounds(0, 0, xr + f.sw, Math.max(f.ch, ...heights));
+  }
+
   // ---- level 3: one file ----
   function showFile(ctx, v) {
     ctx.crumbs((v.module ? [{ text: v.module, level: 'module', target: v.module }] : []).concat([{ text: base(v.path), level: 'file', target: v.path }]));
     const c = canvas('File ' + v.path + ' with its symbols, the files that import it and the files it imports; the lists beside it have the same content');
-    const SW = 200, CW = 360, GAP = 56, ROW = 22, HEAD = 58, BH = 36, BG = 10;
-    const xc = SW + GAP, xr = xc + CW + GAP;
+    const SW = 200, CW = 360, ROW = 22, HEAD = 58, BH = 36, BG = 10;
+    const xc = SW + COL_GAP;
     const parts = [];
     // The middle: the file and one row per symbol.
     const rows = v.symbols.length;
@@ -969,12 +991,10 @@ window.beaconGraph = function (h) {
       parts.push(g);
     });
     // The two sides: importers on the left, imports on the right.
-    const column = (list, total, x, isLeft, empty) => {
-      if (!list.length) parts.push(sv('text', { class: 'dim', x: x + (isLeft ? SW : 0), y: 22, 'text-anchor': isLeft ? 'end' : 'start' }, empty));
+    const boxes = (list, x, join, isLeft) => {
       list.forEach((f, i) => {
         const y = i * (BH + BG);
-        parts.push(sv('path', { class: 'edge', d: isLeft ? link(x + SW, y + BH / 2, xc - 1, HEAD / 2) : link(xc + CW, HEAD / 2, x - 1, y + BH / 2) },
-          svTitle(isLeft ? f.path + ' imports ' + v.path : v.path + ' imports ' + f.path)));
+        join(y + BH / 2, isLeft ? f.path + ' imports ' + v.path : v.path + ' imports ' + f.path);
         const g = sv('g', { class: 'node fbox', transform: 'translate(' + x + ',' + y + ')' }, svTitle(f.path + (f.module ? '\nmodule ' + f.module : '')),
           sv('rect', { class: 'shape', width: SW, height: BH }),
           sv('text', { x: 10, y: 15, class: 'strong' }, clip(base(f.path), 28)),
@@ -983,28 +1003,23 @@ window.beaconGraph = function (h) {
         c.interactive(g, 'file ' + f.path, go, go);
         parts.push(g);
       });
-      if (total > list.length) parts.push(sv('text', { class: 'dim', x: x + 4, y: list.length * (BH + BG) + 12 }, num(total - list.length) + ' more, not drawn'));
-      return list.length * (BH + BG) + 20;
+      return list.length * (BH + BG);
     };
-    const lh = column(v.importers, v.importers_total, 0, true, 'nothing imports it');
-    const rh = column(v.imports, v.imports_total, xr, false, 'imports no indexed file');
-    c.layer.append(...parts);
-    c.setBounds(0, 0, xr + SW, Math.max(ch, lh, rh));
+    frame(c, parts, { sw: SW, cw: CW, ch: ch, anchor: HEAD / 2 }, [
+      { list: v.importers, total: v.importers_total, empty: 'nothing imports it', entries: boxes },
+      { list: v.imports, total: v.imports_total, empty: 'imports no indexed file', entries: boxes }]);
     const fileEntry = (f) => [open(f.path, () => ctx.go('file', f.path)), meta(f.module ? 'module ' + f.module : 'in no module')];
     ctx.body.replaceChildren(
-      drawing(c, [key(PALETTE[1], 'exported (bar)'), lineKey('', 'imports'),
-        el('span', { class: 'gmeta', text: 'n / m on a symbol: it uses n, m use it' })],
+      drawing(c, [legendKey(PALETTE[1], 'exported (bar)'), lineKey('', 'imports'),
+        meta('n / m on a symbol: it uses n, m use it')],
         'Left: the files that import it. Right: the files it imports. A click or Enter opens a symbol, or recentres on a file.'),
-      side(section(base(v.path), el('div', { class: 'panel-body' },
+      side(panel(base(v.path), null, el('div', { class: 'panel-body' },
         el('p', { class: 'path', text: v.path }),
         el('p', { class: 'secondary', text: (v.module ? 'module ' + v.module : 'in no module') + ' · ' + v.kind + ' · ' + plural(v.lines, 'line') }))),
-      section('Symbols (' + num(v.symbols_total) + ')', rows ? glist(v.symbols.map((s) => [open(symName(s), () => ctx.go('symbol', v.path + ':' + s.start + '-' + s.end)),
-        meta(s.kind + (s.exported ? ', exported' : '') + ' · ' + lines(s) + ' · uses ' + num(s.uses) + ' · used by ' + num(s.used_by))])) : sentence('No symbols.'),
-      more(rows, v.symbols_total, 'symbols')),
-      section('Imported by (' + num(v.importers_total) + ')', v.importers.length ? glist(v.importers.map(fileEntry)) : sentence('No indexed file imports it.'),
-        more(v.importers.length, v.importers_total, 'files')),
-      section('Imports (' + num(v.imports_total) + ')', v.imports.length ? glist(v.imports.map(fileEntry)) : sentence('It imports no indexed file.'),
-        more(v.imports.length, v.imports_total, 'files'))));
+      listPanel('Symbols', v.symbols, v.symbols_total, (xs) => glist(xs.map((s) => [open(symName(s), () => ctx.go('symbol', v.path + ':' + s.start + '-' + s.end)),
+        meta(s.kind + (s.exported ? ', exported' : '') + ' · ' + lines(s) + ' · uses ' + num(s.uses) + ' · used by ' + num(s.used_by))])), 'No symbols.', 'symbols'),
+      listPanel('Imported by', v.importers, v.importers_total, (xs) => glist(xs.map(fileEntry)), 'No indexed file imports it.', 'files'),
+      listPanel('Imports', v.imports, v.imports_total, (xs) => glist(xs.map(fileEntry)), 'It imports no indexed file.', 'files')));
     c.fit(true);
   }
 
@@ -1023,8 +1038,8 @@ window.beaconGraph = function (h) {
     ctx.crumbs((s.module ? [{ text: s.module, level: 'module', target: s.module }] : [])
       .concat([{ text: base(s.path), level: 'file', target: s.path }], s.name === null ? [] : [{ text: symName(s), level: 'symbol', target: target }]));
     const c = canvas('Symbol ' + symName(s) + ' with what uses it and what it uses; the lists beside it have the same content');
-    const SW = 210, CW = 370, GAP = 56, GH = 24, ROW = 20, GG = 12;
-    const xc = SW + GAP, xr = xc + CW + GAP;
+    const SW = 210, CW = 370, GH = 24, ROW = 20, GG = 12;
+    const xc = SW + COL_GAP;
     const parts = [];
     // The middle card: name, place, signature and pointer, wrapped.
     // Lines of at most n characters, broken at spaces where there are any, at most 8.
@@ -1055,9 +1070,8 @@ window.beaconGraph = function (h) {
     for (const l of wrap(s.pointer, 50)) { y += 15; card.push(sv('text', { x: xc + 14, y: y }, l)); }
     const ch = y + 16;
     parts.push(sv('rect', { class: 'card', x: xc, y: 0, width: CW, height: ch }), ...card);
-    const anchor = 22;
-    const column = (list, total, x, isLeft, empty) => {
-      if (!list.length) parts.push(sv('text', { class: 'dim', x: x + (isLeft ? SW : 0), y: 22, 'text-anchor': isLeft ? 'end' : 'start' }, empty));
+    // The two sides: what uses it on the left, what it uses on the right, grouped by file.
+    const neighbours = (list, x, join, isLeft) => {
       const groups = [];
       for (const n of list) {
         if (!groups.length || groups[groups.length - 1].path !== n.path) groups.push({ path: n.path, module: n.module, nodes: [] });
@@ -1072,8 +1086,7 @@ window.beaconGraph = function (h) {
         g.nodes.forEach((n, i) => {
           const ry = gy + GH + i * ROW;
           const words = symName(n) + ' (' + n.kind + ') in ' + n.path + (n.name === null ? '' : ', ' + lines(n)) + (n.module ? ', module ' + n.module : '');
-          parts.push(sv('path', { class: 'edge', d: isLeft ? link(x + SW, ry + ROW / 2, xc - 1, anchor) : link(xc + CW, anchor, x - 1, ry + ROW / 2) },
-            svTitle(isLeft ? symName(n) + ' uses ' + symName(s) : symName(s) + ' uses ' + symName(n))));
+          join(ry + ROW / 2, isLeft ? symName(n) + ' uses ' + symName(s) : symName(s) + ' uses ' + symName(n));
           const node = sv('g', { class: 'node row', transform: 'translate(' + x + ',' + ry + ')' }, svTitle(words),
             sv('rect', { class: 'shape', x: 1, y: 0, width: SW - 2, height: ROW }),
             sv('text', { x: 18, y: 14 }, clip(symName(n), 21)),
@@ -1084,13 +1097,11 @@ window.beaconGraph = function (h) {
         });
         gy += hh + GG;
       }
-      if (total > list.length) parts.push(sv('text', { class: 'dim', x: x + 4, y: gy + 6 }, num(total - list.length) + ' more, not drawn'));
-      return gy + 10;
+      return Math.max(0, gy - GG);
     };
-    const lh = column(v.used_by, v.used_by_total, 0, true, 'nothing uses it');
-    const rh = column(v.uses, v.uses_total, xr, false, 'uses nothing Beacon resolves');
-    c.layer.append(...parts);
-    c.setBounds(0, 0, xr + SW, Math.max(ch, lh, rh));
+    frame(c, parts, { sw: SW, cw: CW, ch: ch, anchor: 22 }, [
+      { list: v.used_by, total: v.used_by_total, empty: 'nothing uses it', entries: neighbours },
+      { list: v.uses, total: v.uses_total, empty: 'uses nothing Beacon resolves', entries: neighbours }]);
     const box = errorBox();
     const copy = el('button', { type: 'button', text: 'Copy' });
     copy.addEventListener('click', () => attempt(box, async () => {
@@ -1110,15 +1121,13 @@ window.beaconGraph = function (h) {
     ctx.body.replaceChildren(
       drawing(c, [lineKey('', 'uses (arrow towards what is used)')],
         'Left: what uses it, grouped by file. Right: what it uses. A click or Enter recentres on a neighbour.'),
-      side(section(symName(s), el('div', { class: 'panel-body' },
+      side(panel(symName(s), null, el('div', { class: 'panel-body' },
         el('p', { class: 'secondary', text: s.kind + (s.exported ? ', exported' : '') + (s.module ? ' · module ' + s.module : '') }),
         s.signature ? el('pre', { class: 'text gsig', text: s.signature }) : null,
         el('div', { class: 'field' }, el('span', { class: 'label', text: 'Pointer' }),
           el('div', { class: 'row gpointer' }, el('code', { class: 'path', text: s.pointer }), copy)), box)),
-      section('Used by (' + num(v.used_by_total) + ')', v.used_by.length ? grouped(v.used_by) : sentence('Nothing Beacon resolves uses it.'),
-        more(v.used_by.length, v.used_by_total, 'users')),
-      section('Uses (' + num(v.uses_total) + ')', v.uses.length ? grouped(v.uses) : sentence('It uses nothing Beacon resolves.'),
-        more(v.uses.length, v.uses_total, 'symbols or files'))));
+      listPanel('Used by', v.used_by, v.used_by_total, grouped, 'Nothing Beacon resolves uses it.', 'users'),
+      listPanel('Uses', v.uses, v.uses_total, grouped, 'It uses nothing Beacon resolves.', 'symbols or files')));
     c.fit(true);
   }
 
