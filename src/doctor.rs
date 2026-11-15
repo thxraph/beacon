@@ -3,7 +3,7 @@
 //! (apart from starting the daemon). See docs/architecture.md#init-and-doctor.
 
 use crate::daemon::ExeStamp;
-use crate::settings::{self, Doc, POST_ARGS, SESSION_ARGS};
+use crate::settings::{self, Doc, POST_ARGS, PRE_ARGS, SESSION_ARGS};
 use anyhow::Result;
 use std::path::Path;
 
@@ -299,7 +299,21 @@ fn check_hooks(r: &mut Report, file: &Path) {
         ),
         Some(_) => r.ok("PostToolUse hook (in the background)"),
     }
-    for (event, args) in [("SessionStart", SESSION_ARGS), ("PostToolUse", POST_ARGS)] {
+    match settings::beacon_hooks(&doc, "PreToolUse", &PRE_ARGS).first() {
+        None => r.problem(format!("no PreToolUse hook in {}", file.display()), fix),
+        Some((_, h))
+            if !h["timeout"]
+                .as_u64()
+                .is_some_and(|t| t <= settings::PRE_TIMEOUT) =>
+        {
+            r.problem(
+                "the PreToolUse hook has no short timeout",
+                "run beacon init to set it",
+            )
+        }
+        Some(_) => r.ok("PreToolUse hook (short timeout)"),
+    }
+    for (event, args) in settings::HOOKS {
         for (_, h) in settings::beacon_hooks(&doc, event, &args) {
             let exe = settings::program(h).map(|(exe, _)| exe).unwrap_or_default();
             if !Path::new(&exe).is_file() {

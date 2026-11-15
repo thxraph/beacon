@@ -1,0 +1,637 @@
+//! What the `PreToolUse` hook gets from the daemon: a short note beside a search for a name
+//! Beacon knows or a whole read of a large indexed file (`hint`), and the block appended to a
+//! subagent's prompt (`brief`, also `beacon brief`). Notes are capped per session in the
+//! daemon's memory, and each one sent is logged in the `touch` table. See
+//! docs/decisions/0033-pre-tool-hook-hints-and-briefs.md.
+
+use crate::git::{self, Checkout};
+use crate::locate;
+use crate::ops::Ops;
+use crate::pointer;
+use crate::profile::Repo;
+use crate::store::{self, File, SharedFiles, Store, StoredSymbol};
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The first line of every brief; a prompt holding it already is left alone.
+pub const MARKER: &str = "[Beacon context]";
+/// Longest note beside a tool call, in bytes.
+pub const NOTE_MAX: usize = 600;
+/// Longest brief, in bytes.
+pub const BRIEF_MAX: usize = 1600;
+/// Most notes per session and agent.
+pub const NOTES_PER_AGENT: usize = 5;
+/// A whole read of a file larger than this, in bytes, gets a note.
+pub const LARGE: u64 = 16 * 1024;
+/// Pointer lines in a search note.
+const SEARCH_LINES: usize = 3;
+/// A name defined in more places than this is a common word (`note`, `release`): a search for
+/// it gets no note, and a brief leaves it out.
+pub const MAX_DEFINITIONS: usize = 5;
+/// Top-level symbols named in a read note.
+const READ_SYMBOLS: usize = 8;
+/// Names a brief looks up, and symbol lines it gives.
+const BRIEF_LOOKUPS: usize = 12;
+const BRIEF_SYMBOLS: usize = 8;
+/// Longest pointer body in a note or brief, in characters.
+const BODY_CHARS: usize = 100;
+/// A session not seen for this long is dropped the next time any note is counted.
+const IDLE: Duration = Duration::from_secs(24 * 3600);
+
+const METHODS: &[&str] = &["hint", "brief"];
+
+pub fn is_method(method: &str) -> bool {
+    METHODS.contains(&method)
+}
+
+/// What each agent of each session was sent: a subagent has its own context, so it has its
+/// own names and paths noted and its own count.
+#[derive(Default)]
+pub struct Hints {
+    sessions: Mutex<HashMap<String, Noted>>,
+}
+
+struct Noted {
+    seen: Instant,
+    /// Per agent id ("" for the main agent): the names and paths it was told about.
+    agents: HashMap<String, HashSet<String>>,
+}
+
+impl Hints {
+    /// Whether a note about `key` may still go to `agent` of `session`.
+    pub fn allowed(&self, session: &str, agent: &str, key: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = sessions.get(session).and_then(|s| s.agents.get(agent));
+        keys.is_none_or(|k| !k.contains(key) && k.len() < NOTES_PER_AGENT)
+    }
+
+    /// Counts a note about `key` to `agent` of `session` if it is still allowed; returns
+    /// whether it was. Drops sessions idle for 24 hours.
+    pub fn take(&self, session: &str, agent: &str, key: &str, now: Instant) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, s| now.saturating_duration_since(s.seen) < IDLE);
+        let s = sessions
+            .entry(session.to_string())
+            .or_insert_with(|| Noted {
+                seen: now,
+                agents: HashMap::new(),
+            });
+        s.seen = now;
+        let keys = s.agents.entry(agent.to_string()).or_default();
+        if keys.contains(key) || keys.len() >= NOTES_PER_AGENT {
+            return false;
+        }
+        keys.insert(key.to_string());
+        true
+    }
+}
+
+/// The daemon's `hint` and `brief`. From the hook (`session` given) the answer is the text to
+/// add, or null for nothing, and each text sent is logged; from the command line (`brief`
+/// without a session) it is always a line of text.
+pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
+    let Some(cwd) = params["cwd"].as_str() else {
+        bail!("the request has no cwd");
+    };
+    let checkout = git::discover_fast(Path::new(cwd))?;
+    let session = params["session"].as_str();
+    if let Some(line) = ops.refusal(&ops.list()?, &checkout) {
+        return Ok(match session {
+            None => Value::String(line),
+            Some(_) => Value::Null,
+        });
+    }
+    let agent = params["agent"].as_str().unwrap_or_default();
+    let tool = params["tool"].as_str().unwrap_or_default();
+    let text = params["text"].as_str();
+    let name = params["name"].as_str();
+    let path = params["path"].as_str();
+    // A hook answers from the index as it is: a refresh could take longer than the hook waits.
+    let found = ops.with_repo(&checkout, session.is_none(), |store, repo| {
+        Ok(match (method, text, name, path) {
+            ("brief", Some(text), _, _) => brief(store, &checkout, repo, text)?.map(|b| (b, None)),
+            ("hint", _, Some(name), _) => {
+                let key = format!("name:{name}");
+                match session.is_some_and(|s| ops.hints.allowed(s, agent, &key)) {
+                    true => search_note(store, &checkout, repo, name)?.map(|n| (n, Some(key))),
+                    false => None,
+                }
+            }
+            ("hint", _, _, Some(raw)) => {
+                let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
+                    return Ok(None);
+                };
+                let key = format!("path:{rel}");
+                match session.is_some_and(|s| ops.hints.allowed(s, agent, &key)) {
+                    true => read_note(store, &checkout, repo, &rel)?.map(|n| (n, Some(key))),
+                    false => None,
+                }
+            }
+            _ => bail!("{method} needs text, name or path"),
+        })
+    })?;
+    let Some(session) = session else {
+        return Ok(Value::String(found.map_or_else(
+            || "nothing in the text names a file or symbol Beacon knows here".to_string(),
+            |(b, _)| b,
+        )));
+    };
+    let Some((text, key)) = found else {
+        return Ok(Value::Null);
+    };
+    if let Some(key) = &key
+        && !ops.hints.take(session, agent, key, Instant::now())
+    {
+        return Ok(Value::Null);
+    }
+    let action = if method == "brief" { "brief" } else { "hint" };
+    let logged = key.as_deref().and_then(|k| k.strip_prefix("path:"));
+    let _ = ops.with_state(|state| {
+        crate::hook::record(
+            state,
+            session,
+            &checkout,
+            tool,
+            action,
+            logged,
+            Some(text.len()),
+        )
+    });
+    Ok(Value::String(text))
+}
+
+/// The code files `locate` may return (indexed, not hidden by the profile), by blob; built
+/// once per request.
+struct Code {
+    files: SharedFiles,
+    by_blob: HashMap<i64, Vec<usize>>,
+    blobs: Vec<i64>,
+}
+
+impl Code {
+    /// `None` when the worktree was never synced.
+    fn of(store: &Store, checkout: &Checkout, repo: &Repo) -> Result<Option<Code>> {
+        let Some(id) = store.worktree_id(&checkout.root)? else {
+            return Ok(None);
+        };
+        let files = store::files_shared(store, id)?;
+        let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (i, f) in files.iter().enumerate() {
+            if f.kind == "code" && f.indexed && !repo.hidden(&f.path) {
+                by_blob.entry(f.blob_id).or_default().push(i);
+            }
+        }
+        let blobs = by_blob.keys().copied().collect();
+        Ok(Some(Code {
+            files,
+            by_blob,
+            blobs,
+        }))
+    }
+}
+
+/// `locate`'s ranking of the code symbols named exactly `name` (with `parent`, only methods of
+/// it): the order its stage 1 gives them, best first.
+fn exact(
+    store: &Store,
+    repo: &Repo,
+    code: &Code,
+    name: &str,
+    parent: Option<&str>,
+) -> Result<Vec<(File, StoredSymbol)>> {
+    // The modules a query of this one word picks, as `locate::scope` works them out.
+    let terms = locate::terms_of(name);
+    let picked: Vec<&str> = repo
+        .modules
+        .iter()
+        .filter(|m| locate::picks(m, &terms))
+        .map(|m| m.name.as_str())
+        .collect();
+    let lower = name.to_lowercase();
+    let mut hits = Vec::new();
+    for s in store::symbols_named_like_in(store, &code.blobs, name)? {
+        if s.name != name || parent.is_some_and(|p| s.parent.as_deref() != Some(p)) {
+            continue;
+        }
+        for &i in &code.by_blob[&s.blob_id] {
+            let f = &code.files[i];
+            // As `locate` scores a name hit: the path naming the term, a picked module.
+            let mut score = 0;
+            if f.path.to_lowercase().contains(&lower) {
+                score += 8;
+            }
+            if repo
+                .module_of(&f.path)
+                .is_some_and(|m| picked.contains(&m.name.as_str()))
+            {
+                score += locate::PICKED_BONUS;
+            }
+            hits.push((score, f.clone(), s.clone()));
+        }
+    }
+    hits.sort_by(|(sa, fa, a), (sb, fb, b)| {
+        (Reverse(sa), Reverse(a.exported))
+            .cmp(&(Reverse(sb), Reverse(b.exported)))
+            .then(fa.path.len().cmp(&fb.path.len()))
+            .then(fa.path.cmp(&fb.path))
+            .then(a.start.cmp(&b.start))
+    });
+    let mut kept = HashSet::new();
+    hits.retain(|(_, f, s)| kept.insert((f.path.clone(), s.start)));
+    Ok(hits.into_iter().map(|(_, f, s)| (f, s)).collect())
+}
+
+/// A symbol's pointer line, its body without the doc and cut to `BODY_CHARS`.
+fn line(f: &File, s: &StoredSymbol) -> String {
+    let body = pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), None);
+    let body = match body.char_indices().nth(BODY_CHARS) {
+        Some((i, _)) => format!("{}…", &body[..i]),
+        None => body,
+    };
+    pointer::format(&f.path, s.start, s.end, &body, &f.hash)
+}
+
+/// `1 more definition`, `2 more definitions of <name>`.
+fn more_definitions(n: usize, of: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    match of {
+        "" => format!("{n} more definition{s}"),
+        _ => format!("{n} more definition{s} of {of}"),
+    }
+}
+
+/// `path:start-end`, as `read` takes it.
+fn range(f: &File, s: &StoredSymbol) -> String {
+    format!("{}:{}-{}", f.path, s.start, s.end)
+}
+
+/// The note beside a search for `name`, when it is the exact name of a symbol in the
+/// worktree's code defined in at most `MAX_DEFINITIONS` places: up to three pointer lines,
+/// best first, within `NOTE_MAX` bytes.
+pub(crate) fn search_note(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    name: &str,
+) -> Result<Option<String>> {
+    let Some(code) = Code::of(store, checkout, repo)? else {
+        return Ok(None);
+    };
+    let hits = exact(store, repo, &code, name, None)?;
+    if hits.len() > MAX_DEFINITIONS {
+        return Ok(None);
+    }
+    let Some((f, s)) = hits.first() else {
+        return Ok(None);
+    };
+    let tail = format!(
+        "Beacon's read tool with {} returns just those lines; its locate tool finds a name like this in one call.",
+        range(f, s)
+    );
+    let mut shown = hits.len().min(SEARCH_LINES);
+    loop {
+        let lines: Vec<String> = hits[..shown].iter().map(|(f, s)| line(f, s)).collect();
+        let more = match hits.len() - shown {
+            0 => String::new(),
+            n => format!("\n({})", more_definitions(n, "")),
+        };
+        let note = format!("Beacon knows {name}:\n{}{more}\n{tail}", lines.join("\n"));
+        if note.len() <= NOTE_MAX || shown == 1 {
+            return Ok((note.len() <= NOTE_MAX).then_some(note));
+        }
+        shown -= 1;
+    }
+}
+
+/// The note beside a whole read of `path`, when it is an indexed code or test file of the
+/// view larger than `LARGE`: its line count and up to eight top-level symbols with their
+/// lines, within `NOTE_MAX` bytes.
+pub(crate) fn read_note(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    path: &str,
+) -> Result<Option<String>> {
+    let Some(id) = store.worktree_id(&checkout.root)? else {
+        return Ok(None);
+    };
+    let files = store::files_shared(store, id)?;
+    let Some(f) = files.iter().find(|f| f.path == path) else {
+        return Ok(None);
+    };
+    if !f.indexed || !matches!(f.kind.as_str(), "code" | "test") || repo.never_indexed(path) {
+        return Ok(None);
+    }
+    let size: Option<i64> =
+        store
+            .conn
+            .query_row("SELECT size FROM blob WHERE id = ?1", [f.blob_id], |r| {
+                r.get(0)
+            })?;
+    if size.is_none_or(|b| b as u64 <= LARGE) {
+        return Ok(None);
+    }
+    let top: Vec<StoredSymbol> = store::symbols_of(store, f.blob_id)?
+        .into_iter()
+        .filter(|s| s.parent.is_none())
+        .collect();
+    let Some(first) = top.first() else {
+        return Ok(None);
+    };
+    let tail = format!(
+        "Beacon's read tool with {path}#{} returns one symbol.",
+        first.name
+    );
+    let mut shown = top.len().min(READ_SYMBOLS);
+    loop {
+        let names: Vec<String> = top[..shown]
+            .iter()
+            .map(|s| format!("{} {}-{}", s.name, s.start, s.end))
+            .collect();
+        let more = match top.len() - shown {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let note = format!(
+            "Beacon: {path} has {} lines. Top-level symbols: {}{more}. {tail}",
+            f.lines,
+            names.join(", ")
+        );
+        if note.len() <= NOTE_MAX || shown == 1 {
+            return Ok((note.len() <= NOTE_MAX).then_some(note));
+        }
+        shown -= 1;
+    }
+}
+
+/// The block for a subagent's prompt `text`: what Beacon knows about the files and symbols it
+/// names, starting with `MARKER`, within `BRIEF_MAX` bytes; `None` when it names nothing
+/// Beacon knows. Shared by the hook and `beacon brief`.
+pub fn brief(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    text: &str,
+) -> Result<Option<String>> {
+    let Some(code) = Code::of(store, checkout, repo)? else {
+        return Ok(None);
+    };
+    // The view is in path order (byte order, as SQLite sorts it).
+    let files = &code.files;
+    let named: Vec<&File> = paths_in(text, &checkout.root)
+        .iter()
+        .filter_map(|p| {
+            let i = files.binary_search_by(|f| f.path.as_str().cmp(p)).ok()?;
+            Some(&files[i])
+        })
+        .filter(|f| !repo.never_indexed(&f.path))
+        .collect();
+    let mut symbols = Vec::new();
+    for word in names_in(text).iter().take(BRIEF_LOOKUPS) {
+        let (parent, name) = match word.split_once('.') {
+            Some((p, n)) => (Some(p), n),
+            None => (None, word.as_str()),
+        };
+        let hits = exact(store, repo, &code, name, parent)?;
+        if hits.len() > MAX_DEFINITIONS {
+            continue;
+        }
+        if let Some((f, s)) = hits.first() {
+            symbols.push((f.clone(), s.clone(), word.clone(), hits.len() - 1));
+        }
+        if symbols.len() == BRIEF_SYMBOLS {
+            break;
+        }
+    }
+    if named.is_empty() && symbols.is_empty() {
+        return Ok(None);
+    }
+    // The named files first, so on a tie a named file's module wins over a symbol's, and among
+    // equals the first named.
+    let mut votes: Vec<(&str, usize)> = Vec::new();
+    let paths = named
+        .iter()
+        .map(|f| f.path.as_str())
+        .chain(symbols.iter().map(|(f, ..)| f.path.as_str()));
+    for p in paths {
+        if let Some(m) = repo.module_of(p) {
+            match votes.iter_mut().find(|(n, _)| *n == m.name) {
+                Some(v) => v.1 += 1,
+                None => votes.push((&m.name, 1)),
+            }
+        }
+    }
+    // Most votes; the first seen on a tie.
+    let module = votes
+        .iter()
+        .fold(None, |best: Option<(&str, usize)>, &(n, c)| match best {
+            Some((_, b)) if b >= c => best,
+            _ => Some((n, c)),
+        })
+        .map(|(n, _)| n);
+    let mut symbol_lines: Vec<String> = symbols
+        .iter()
+        .map(|(f, s, word, more)| match more {
+            0 => line(f, s),
+            n => format!("{}\n  ({})", line(f, s), more_definitions(*n, word)),
+        })
+        .collect();
+    let mut file_lines: Vec<String> = named
+        .iter()
+        .map(|f| match repo.module_of(&f.path) {
+            Some(m) => format!("{}: module {}, {} lines", f.path, m.name, f.lines),
+            None => format!("{}: {} lines", f.path, f.lines),
+        })
+        .collect();
+    let module_line = module.map(|m| {
+        let test = repo
+            .profile
+            .as_ref()
+            .and_then(|l| l.profile.tests.command.as_deref())
+            .map(|c| format!("; tests run with {c}"))
+            .unwrap_or_default();
+        format!("Most of it is in module {m}: its pack is `pack {m}`{test}.")
+    });
+    let close = "Beacon's tools locate, read and impact answer where things are, what the lines are and who uses them, in place of grep and cat.";
+    loop {
+        let mut out = vec![MARKER.to_string()];
+        if !symbol_lines.is_empty() {
+            out.push("Symbols this task names:".to_string());
+            out.extend(symbol_lines.iter().cloned());
+        }
+        if !file_lines.is_empty() {
+            out.push("Files this task names:".to_string());
+            out.extend(file_lines.iter().cloned());
+        }
+        out.extend(module_line.iter().cloned());
+        out.push(close.to_string());
+        let block = out.join("\n");
+        if block.len() <= BRIEF_MAX {
+            return Ok(Some(block));
+        }
+        // Cut from the end of the longer list until it fits.
+        if symbol_lines.len() >= file_lines.len() && !symbol_lines.is_empty() {
+            symbol_lines.pop();
+        } else if file_lines.pop().is_none() {
+            return Ok(None);
+        }
+        if symbol_lines.is_empty() && file_lines.is_empty() {
+            return Ok(None);
+        }
+    }
+}
+
+/// Characters stripped from both ends of a word of a prompt.
+const EDGES: &[char] = &[
+    '`', '\'', '"', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '.', '!', '?', '*',
+];
+
+/// The repo-relative paths a prompt names: words holding `/` or `\`, without surrounding
+/// punctuation, a leading `./`, a trailing `:line` or `:start-end`, or the worktree's root.
+pub(crate) fn paths_in(text: &str, root: &str) -> Vec<String> {
+    let root = format!("{}/", root.to_lowercase());
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let w = word.trim_start_matches(|c| c != '.' && EDGES.contains(&c));
+        let mut w = w.trim_end_matches(EDGES).replace('\\', "/");
+        if !w.contains('/') {
+            continue;
+        }
+        if let Some((p, tail)) = w.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
+        {
+            w = p.to_string();
+        }
+        if w.to_lowercase().starts_with(&root) {
+            w = w[root.len()..].to_string();
+        }
+        let w = w.strip_prefix("./").unwrap_or(&w).to_string();
+        if !w.is_empty() && !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// Whether `w` is a plain identifier: a letter or `_`, then letters, digits and `_`.
+pub fn is_identifier(w: &str) -> bool {
+    let mut chars = w.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// An identifier or `Class.method` of at least four characters.
+fn is_name(w: &str) -> bool {
+    w.len() >= 4
+        && match w.split_once('.') {
+            Some((a, b)) => is_identifier(a) && is_identifier(b),
+            None => is_identifier(w),
+        }
+}
+
+/// Whether a word of running text reads as a code name: camelCase or CamelCase (a lower-case
+/// letter or a digit followed by an upper-case one, and some lower-case letter), snake_case, or
+/// `Class.method` with a capital first.
+fn looks_like_code(w: &str) -> bool {
+    if let Some((a, _)) = w.split_once('.') {
+        return a.starts_with(|c: char| c.is_ascii_uppercase());
+    }
+    let b = w.as_bytes();
+    let camel = b
+        .windows(2)
+        .any(|p| (p[0].is_ascii_lowercase() || p[0].is_ascii_digit()) && p[1].is_ascii_uppercase())
+        && b.iter().any(u8::is_ascii_lowercase);
+    let snake = w.trim_matches('_').contains('_') && w.chars().any(|c| c.is_ascii_alphabetic());
+    camel || snake
+}
+
+/// The names a prompt may mean as symbols, in the order they are looked up: backticked
+/// names first (a trailing `()` dropped), then code-like words of the running text, each once.
+pub(crate) fn names_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |w: &str| {
+        if is_name(w) && !out.iter().any(|o| o == w) {
+            out.push(w.to_string());
+        }
+    };
+    for (i, quoted) in text.split('`').enumerate() {
+        if i % 2 == 1 {
+            push(quoted.trim().trim_end_matches("()"));
+        }
+    }
+    let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'));
+    for w in words {
+        let w = w.trim_matches('.');
+        if looks_like_code(w) {
+            push(w);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_are_capped_per_key_and_per_agent() {
+        let h = Hints::default();
+        let now = Instant::now();
+        assert!(h.take("s", "", "name:alpha", now));
+        assert!(!h.allowed("s", "", "name:alpha"));
+        assert!(!h.take("s", "", "name:alpha", now));
+        // A subagent has its own context: it is told too.
+        assert!(h.allowed("s", "agent-1", "name:alpha"));
+        for i in 0..4 {
+            assert!(h.take("s", "", &format!("k{i}"), now));
+        }
+        assert!(!h.take("s", "", "k9", now));
+        assert!(h.take("s", "agent-1", "k9", now));
+        assert!(h.take("t", "", "name:alpha", now));
+        // Idle sessions go.
+        assert!(h.take("u", "", "x", now + IDLE));
+        assert!(h.allowed("s", "", "name:alpha"));
+    }
+
+    #[test]
+    fn names_backticked_first_then_code_words() {
+        let text = "Fix `parse` and `formatRow()` in the UserService.findOne path; see \
+                    load_config and getUser, mod5Fn9, The Users table, A4 and B2B. Also `parse`                     again and `a.b`.";
+        assert_eq!(
+            names_in(text),
+            [
+                "parse",
+                "formatRow",
+                "UserService.findOne",
+                "load_config",
+                "getUser",
+                "mod5Fn9"
+            ]
+        );
+    }
+
+    #[test]
+    fn paths_are_made_repo_relative() {
+        let text = "Look at `src/a.ts`, src\\b\\c.ts:12-30 and ./d/e.ts. Also /r/root/f/g.ts and \
+                    (h/i.ts) and a/b/ again src/a.ts";
+        assert_eq!(
+            paths_in(text, "/r/Root"),
+            [
+                "src/a.ts",
+                "src/b/c.ts",
+                "d/e.ts",
+                "f/g.ts",
+                "h/i.ts",
+                "a/b/"
+            ]
+        );
+    }
+}

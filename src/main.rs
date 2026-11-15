@@ -87,6 +87,9 @@ fn main() {
             let params = json!({"name": name, "budget": budget});
             exit_on_error("schema", call("schema", params))
         }
+        Command::Brief { text } => {
+            exit_on_error("brief", call("brief", json!({ "text": text.join(" ") })))
+        }
         Command::Impact { target, budget } => {
             let params = json!({"target": target, "budget": budget});
             exit_on_error("impact", call("impact", params))
@@ -258,6 +261,11 @@ fn hook(event: HookEvent) {
             }
         }
         HookEvent::PostTool => beacon::hook::post_tool(&home, &input),
+        HookEvent::PreTool => {
+            if let Some(out) = beacon::hook::pre_tool(&home, &input) {
+                let _ = writeln!(std::io::stdout(), "{out}");
+            }
+        }
     }
 }
 

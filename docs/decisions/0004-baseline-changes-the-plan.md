@@ -29,3 +29,7 @@ Limits of the figures: bytes read through `sed` and `cat` are not broken down by
 - Beacon pays off mainly by removing turns spent finding and re-reading code (`pack`, `locate`), less through byte budgets on answers.
 - Getting agents to use Beacon at all is a bigger risk than the spec assumed. Adoption per session is tracked from M1.
 - Session dedup can only see reads that go through Beacon's own `read` tool, so its value depends on adoption too.
+
+## Changes
+
+- 2026-11-15: a `PreToolUse` hook does exist now, but not the search-exclusion hook dropped here: it reaches shell `grep`, `rg`, `git grep`, `ag` and `cat` as well as the built-in tools, and adds a short note or a subagent brief instead of excluding anything (decision [0033](0033-pre-tool-hook-hints-and-briefs.md)).

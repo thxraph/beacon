@@ -11,6 +11,7 @@ pub mod filekind;
 pub mod fulltext;
 pub mod git;
 pub mod graph;
+pub mod hint;
 pub mod home;
 pub mod hook;
 pub mod impact;

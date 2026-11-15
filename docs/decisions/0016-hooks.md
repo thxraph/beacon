@@ -23,3 +23,7 @@ Checked against the Claude Code hooks reference on 2026-11-14: a `SessionStart` 
 - The `Read` size relies on `tool_response.file.content`, which the reference does not describe; if Claude Code changes it, `bytes` becomes NULL for built-in reads and nothing else breaks.
 - A shell read or search is kept even when no argument names a file in the worktree (the path is NULL), so `cat` of a file outside the repo shows as a read with no path. Built-in tools pointing outside the worktree are not recorded at all.
 - Shell paths are matched against `cwd`; a command that changes folder first (`cd sub && cat x`) gets a NULL path unless the name also resolves from `cwd`.
+
+## Changes
+
+- 2026-11-15: a third hook, `beacon hook pre-tool` (decision [0033](0033-pre-tool-hook-hints-and-briefs.md)), relaxes "nothing is injected mid-session" for short notes beside searches and whole reads (at most 600 bytes, one per name or path and five in all per session and agent) and for a brief appended to a subagent's prompt. It asks a daemon only when one is already running, gives up after 150 ms, and the daemon writes its `touch` rows (`hint`, `brief`). The other rules here hold for it.

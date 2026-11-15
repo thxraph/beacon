@@ -65,6 +65,7 @@ beacon impact src/cart/total.ts
 | `beacon ui` | Opens a page in the browser that does what `beacon repo` does |
 | `beacon index`, `beacon status` | Refresh the index for the current worktree; show what it holds |
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
+| `beacon brief <text>` | What the pre-tool hook appends to a subagent's prompt that says this: the files and symbols it names that Beacon knows |
 | `beacon run -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail |
 | `beacon ledger` | Calls and tokens served, by tool and by session |
 | `beacon graph modules\|module\|file\|symbol\|find ... [--json]` | The current worktree's module, file and symbol graphs: which module imports and uses which, a file's symbols and importers, what a symbol uses and what uses it |
