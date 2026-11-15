@@ -638,7 +638,7 @@ fn size(v: &Value) -> String {
     }
 }
 
-fn arr(v: &Value) -> Vec<Value> {
+pub(crate) fn arr(v: &Value) -> Vec<Value> {
     v.as_array().cloned().unwrap_or_default()
 }
 

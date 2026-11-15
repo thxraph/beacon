@@ -101,11 +101,6 @@ impl Graph {
         })
     }
 
-    /// The view's paths, sorted.
-    pub fn paths(&self) -> &[String] {
-        &self.paths
-    }
-
     /// Workspace package name to its entry file.
     pub fn entries(&self) -> &HashMap<String, String> {
         &self.entries

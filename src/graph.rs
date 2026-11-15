@@ -9,9 +9,11 @@ use crate::impact::Graph;
 use crate::ops::Ops;
 use crate::pointer;
 use crate::profile::Repo;
+use crate::repo::str_param;
+use crate::stats::arr;
 use crate::store::{self, Store};
 use crate::symgraph::SymbolGraph;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -40,14 +42,7 @@ pub fn is_method(method: &str) -> bool {
 
 pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let checkout = target(ops, params)?;
-    let list = ops.list()?;
-    if !list.serves(&checkout.common_dir)
-        && let Some(line) = crate::registry::refusal(
-            &list,
-            &checkout.common_dir,
-            &crate::repo::name(ops.home(), &checkout),
-        )
-    {
+    if let Some(line) = ops.refusal(&ops.list()?, &checkout) {
         bail!(line);
     }
     ops.with_graphs(&checkout, |store, repo, graphs, sg| {
@@ -96,13 +91,6 @@ fn target(ops: &Ops, params: &Value) -> Result<Checkout> {
         bail!("the request has no cwd, repo or worktree");
     };
     git::discover_fast(Path::new(cwd))
-}
-
-fn str_param<'v>(params: &'v Value, key: &str) -> Result<&'v str> {
-    params[key]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .with_context(|| format!("the request has no {key}"))
 }
 
 struct Cx<'a> {
@@ -587,10 +575,6 @@ fn label(s: &store::StoredSymbol) -> String {
         Some(p) => format!("{p}.{}", s.name),
         None => s.name.clone(),
     }
-}
-
-fn arr(v: &Value) -> Vec<Value> {
-    v.as_array().cloned().unwrap_or_default()
 }
 
 fn plural(n: u64, word: &str) -> String {

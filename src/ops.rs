@@ -155,6 +155,23 @@ impl Ops {
         *self.list.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// The one line a repo that is not served (paused, or ignored as unlisted) gets instead of
+    /// an answer; `None` when it is served.
+    pub(crate) fn refusal(
+        &self,
+        list: &crate::registry::List,
+        checkout: &Checkout,
+    ) -> Option<String> {
+        if list.serves(&checkout.common_dir) {
+            return None;
+        }
+        crate::registry::refusal(
+            list,
+            &checkout.common_dir,
+            &crate::repo::name(&self.home, checkout),
+        )
+    }
+
     /// Runs `f` on the store and the in-memory caches, opening `index.db` if needed.
     pub(crate) fn with_inner<T>(&self, f: impl FnOnce(&mut Inner) -> Result<T>) -> Result<T> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -312,12 +329,7 @@ impl Ops {
         lap.lap("discover");
         let list = self.list()?;
         if method != "status"
-            && !list.serves(&checkout.common_dir)
-            && let Some(line) = crate::registry::refusal(
-                &list,
-                &checkout.common_dir,
-                &crate::repo::name(&self.home, &checkout),
-            )
+            && let Some(line) = self.refusal(&list, &checkout)
         {
             return Ok(Value::String(line));
         }
