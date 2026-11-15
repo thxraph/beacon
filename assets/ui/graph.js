@@ -27,7 +27,6 @@ window.beaconGraph = function (h) {
   const dir = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
   const plural = (n, w) => num(n) + ' ' + w + (n === 1 ? '' : 's');
   const symName = (s) => (s.name === null ? '(the file itself)' : s.parent ? s.parent + '.' + s.name : s.name);
-  const symTarget = (s) => (s.name === null ? s.path : s.path + ':' + s.start + '-' + s.end);
   const lines = (s) => (s.start === s.end ? 'line ' + s.start : 'lines ' + s.start + '-' + s.end);
   const meta = (text) => el('span', { class: 'gmeta', text: text });
   // A module's figures from the graph answers; `files` counts code and test files only.
@@ -653,7 +652,7 @@ window.beaconGraph = function (h) {
       const groups = [];
       if (r.symbols.length) {
         groups.push(el('p', { class: 'label', text: 'Symbols' }), el('ul', { class: 'plain' }, r.symbols.map((s) => el('li', {},
-          el('button', { type: 'button', onclick: choose('symbol', symTarget(s)) },
+          el('button', { type: 'button', onclick: choose('symbol', s.target) },
             el('span', { class: 'mono', text: symName(s) }),
             meta(s.kind + (s.exported ? ', exported' : '') + ' · ' + s.path + ':' + s.start))))));
       }
@@ -986,7 +985,7 @@ window.beaconGraph = function (h) {
         sv('text', { x: 166, y: 15, class: 'dim' }, clip(s.kind, 9)),
         sv('text', { x: 232, y: 15, class: 'dim' }, s.start + '-' + s.end),
         sv('text', { x: CW - 10, y: 15, class: 'dim', 'text-anchor': 'end' }, s.uses + ' / ' + s.used_by));
-      const go = () => ctx.go('symbol', v.path + ':' + s.start + '-' + s.end);
+      const go = () => ctx.go('symbol', s.target);
       c.interactive(g, 'symbol ' + words, go, go);
       parts.push(g);
     });
@@ -1016,7 +1015,7 @@ window.beaconGraph = function (h) {
       side(panel(base(v.path), null, el('div', { class: 'panel-body' },
         el('p', { class: 'path', text: v.path }),
         el('p', { class: 'secondary', text: (v.module ? 'module ' + v.module : 'in no module') + ' · ' + v.kind + ' · ' + plural(v.lines, 'line') }))),
-      listPanel('Symbols', v.symbols, v.symbols_total, (xs) => glist(xs.map((s) => [open(symName(s), () => ctx.go('symbol', v.path + ':' + s.start + '-' + s.end)),
+      listPanel('Symbols', v.symbols, v.symbols_total, (xs) => glist(xs.map((s) => [open(symName(s), () => ctx.go('symbol', s.target)),
         meta(s.kind + (s.exported ? ', exported' : '') + ' · ' + lines(s) + ' · uses ' + num(s.uses) + ' · used by ' + num(s.used_by))])), 'No symbols.', 'symbols'),
       listPanel('Imported by', v.importers, v.importers_total, (xs) => glist(xs.map(fileEntry)), 'No indexed file imports it.', 'files'),
       listPanel('Imports', v.imports, v.imports_total, (xs) => glist(xs.map(fileEntry)), 'It imports no indexed file.', 'files')));
@@ -1030,13 +1029,13 @@ window.beaconGraph = function (h) {
       ctx.crumbs([{ text: target, level: 'symbol', target: target }]);
       ctx.body.replaceChildren(wide(v.matches.length
         ? panel('Several files define ' + target, null, sentence('Choose one' + (v.matches.length >= 20 ? ' (the daemon lists the first 20):' : ':')),
-          el('div', { class: 'panel-body' }, glist(v.matches.map((m) => [open(m.path + ':' + m.start + '-' + m.end, () => ctx.go('symbol', symTarget(m))),
+          el('div', { class: 'panel-body' }, glist(v.matches.map((m) => [open(m.path + ':' + m.start + '-' + m.end, () => ctx.go('symbol', m.target)),
             meta(symName(m) + ' · ' + m.kind + (m.exported ? ', exported' : '') + (m.module ? ' · module ' + m.module : ''))]))))
         : panel(target, null, sentence('No symbol or file matches ' + target + '.'))));
       return;
     }
     ctx.crumbs((s.module ? [{ text: s.module, level: 'module', target: s.module }] : [])
-      .concat([{ text: base(s.path), level: 'file', target: s.path }], s.name === null ? [] : [{ text: symName(s), level: 'symbol', target: target }]));
+      .concat([{ text: base(s.path), level: 'file', target: s.path }], s.name === null ? [] : [{ text: symName(s), level: 'symbol', target: s.target }]));
     const c = canvas('Symbol ' + symName(s) + ' with what uses it and what it uses; the lists beside it have the same content');
     const SW = 210, CW = 370, GH = 24, ROW = 20, GG = 12;
     const xc = SW + COL_GAP;
@@ -1091,7 +1090,7 @@ window.beaconGraph = function (h) {
             sv('rect', { class: 'shape', x: 1, y: 0, width: SW - 2, height: ROW }),
             sv('text', { x: 18, y: 14 }, clip(symName(n), 21)),
             sv('text', { x: SW - 10, y: 14, class: 'dim', 'text-anchor': 'end' }, clip(n.kind, 10)));
-          const go = () => ctx.go('symbol', symTarget(n));
+          const go = () => ctx.go('symbol', n.target);
           c.interactive(node, words, go, go);
           parts.push(node);
         });
@@ -1114,7 +1113,7 @@ window.beaconGraph = function (h) {
       let last = null;
       for (const n of list) {
         if (n.path !== last) { out.push(el('li', { class: 'ghead' }, el('span', { class: 'path', text: n.path }), n.module ? meta('module ' + n.module) : null)); last = n.path; }
-        out.push(el('li', {}, open(symName(n), () => ctx.go('symbol', symTarget(n))), meta(n.kind + (n.name === null ? '' : ' · ' + lines(n)))));
+        out.push(el('li', {}, open(symName(n), () => ctx.go('symbol', n.target)), meta(n.kind + (n.name === null ? '' : ' · ' + lines(n)))));
       }
       return el('ul', { class: 'plain glist' }, out);
     };
