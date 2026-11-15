@@ -639,11 +639,13 @@ window.beaconGraph = function (h) {
         r = await api('graph.find', { repo: repo, query: q, limit: 10 });
       } catch (e) {
         if (mine !== asked) return;
+        results.classList.remove('stale');
         results.replaceChildren(el('p', { class: 'error', text: e.message }));
         results.hidden = false;
         return;
       }
       if (mine !== asked) return;
+      results.classList.remove('stale');
       const choose = (lvl, t) => () => { hide(); move(address(repo, lvl, t), 'search'); };
       const groups = [];
       if (r.symbols.length) {
@@ -661,11 +663,14 @@ window.beaconGraph = function (h) {
       results.replaceChildren(...(groups.length ? groups : [el('p', { class: 'muted small', text: 'Nothing matches ' + q + '.' })]));
       results.hidden = false;
     }
-    input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(find, 200); });
+    // Until the answer for the current text is in, the shown results are marked stale and the
+    // keys do not act on them.
+    input.addEventListener('input', () => { clearTimeout(timer); results.classList.add('stale'); timer = setTimeout(find, 200); });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') hide();
-      if (e.key === 'ArrowDown') { const b = results.querySelector('button'); if (b && !results.hidden) { e.preventDefault(); b.focus(); } }
-      if (e.key === 'Enter') { const b = results.querySelector('button'); if (b && !results.hidden) { e.preventDefault(); b.click(); } }
+      const b = results.hidden || results.classList.contains('stale') ? null : results.querySelector('button');
+      if (e.key === 'ArrowDown' && b) { e.preventDefault(); b.focus(); }
+      if (e.key === 'Enter' && b) { e.preventDefault(); b.click(); }
     });
     results.addEventListener('keydown', (e) => {
       const all = [...results.querySelectorAll('button')];
