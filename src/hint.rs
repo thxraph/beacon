@@ -221,6 +221,15 @@ fn line(f: &File, s: &StoredSymbol) -> String {
     pointer::format(&f.path, s.start, s.end, &body, &f.hash)
 }
 
+/// `1 more definition`, `2 more definitions of <name>`.
+fn more_definitions(n: usize, of: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    match of {
+        "" => format!("{n} more definition{s}"),
+        _ => format!("{n} more definition{s} of {of}"),
+    }
+}
+
 /// `path:start-end`, as `read` takes it.
 fn range(f: &File, s: &StoredSymbol) -> String {
     format!("{}:{}-{}", f.path, s.start, s.end)
@@ -247,7 +256,7 @@ pub(crate) fn search_note(
         let lines: Vec<String> = hits[..shown].iter().map(|(f, s)| line(f, s)).collect();
         let more = match hits.len() - shown {
             0 => String::new(),
-            n => format!("\n({n} more definitions)"),
+            n => format!("\n({})", more_definitions(n, "")),
         };
         let note = format!("Beacon knows {name}:\n{}{more}\n{tail}", lines.join("\n"));
         if note.len() <= NOTE_MAX || shown == 1 {
@@ -379,7 +388,7 @@ pub fn brief(
         .iter()
         .map(|(f, s, word, more)| match more {
             0 => line(f, s),
-            n => format!("{}\n  ({n} more definitions of {word})", line(f, s)),
+            n => format!("{}\n  ({})", line(f, s), more_definitions(*n, word)),
         })
         .collect();
     let mut file_lines: Vec<String> = named

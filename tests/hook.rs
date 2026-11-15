@@ -1,6 +1,8 @@
-//! `beacon hook session-start` and `beacon hook post-tool` fed synthetic hook inputs in the
+//! `beacon hook session-start`, `post-tool` and `pre-tool` fed synthetic hook inputs in the
 //! shapes of the Claude Code hooks reference, through the built binary with a temp Beacon home
-//! and a temp git repo; and the hook part of `beacon ledger`. No daemon is ever started.
+//! and a temp git repo; and the hook part of `beacon ledger`. The first two never start a
+//! daemon; the `pre-tool` tests start one with `beacon init --no-install`, or a stand-in, and
+//! `beacon brief`.
 
 mod common;
 
@@ -371,5 +373,490 @@ fn ledger_shows_what_the_hooks_saw() {
     ] {
         assert!(after.contains(&want), "missing {want:?} in {after}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- `beacon hook pre-tool`, with a real daemon on the temp home ---
+
+/// A 40-line top-level function named `name`, about 1.3 KB.
+fn long_function(name: &str) -> String {
+    let mut s = format!("export function {name}(input: number): number {{\n");
+    for i in 0..38 {
+        s.push_str(&format!(
+            "  const step{i} = input * {i} + 1234567; // keep it long\n"
+        ));
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// A repo with two modules (`packages/users`, `packages/other`), a vitest test command, a large
+/// code file, a large Markdown file, and `formatRow` defined twice (exported once). `init
+/// --no-install` writes its profile, lists it and starts the home's daemon.
+fn pre_setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, repo) = common::repo("hook", name);
+    let home = dir.join("home");
+    let mut big = String::new();
+    for n in [
+        "parseInput",
+        "renderPage",
+        "loadRows",
+        "saveRows",
+        "sortRows",
+    ] {
+        big.push_str(&long_function(n));
+    }
+    for i in 0..10 {
+        big.push_str(&long_function(&format!("helper{i}")));
+    }
+    assert!(big.len() > 16 * 1024);
+    let files = [
+        (
+            "package.json",
+            "{\"name\": \"shop\", \"devDependencies\": {\"vitest\": \"1.0.0\"}}\n".to_string(),
+        ),
+        (
+            "packages/users/src/service.ts",
+            "export class UserService {\n  findOne(id: string) {\n    return id;\n  }\n}\n\nexport function formatRow(row: string) {\n  return row;\n}\n".to_string(),
+        ),
+        ("packages/users/src/big.ts", big),
+        (
+            "packages/users/src/many.ts",
+            ["fnAlpha", "fnBravo", "fnCharlie", "fnDelta", "fnEcho", "fnFoxtrot", "fnGolf"]
+                .iter()
+                .map(|n| format!("export function {n}() {{}}\n"))
+                .collect(),
+        ),
+        (
+            "packages/other/src/fmt.ts",
+            "function formatRow(row: string) {\n  return row.trim();\n}\n".to_string(),
+        ),
+        ("packages/other/src/small.ts", "export const small = 1;\n".to_string()),
+        ("docs/big.md", "# Big\n\n".to_string() + &"Some words here.\n".repeat(2000)),
+    ];
+    for (path, content) in &files {
+        common::write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["init", "--no-install"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    (dir, repo, home)
+}
+
+/// Runs `beacon hook pre-tool`; asserts it exited 0 with nothing on stderr and at most one
+/// line on stdout, and returns that line parsed, or `None`.
+fn pre(home: &Path, stdin: &str) -> Option<Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["hook", "pre-tool"])
+        .env("BEACON_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    if text.is_empty() {
+        return None;
+    }
+    assert_eq!(text.trim_end().lines().count(), 1, "{text}");
+    Some(serde_json::from_str(&text).unwrap())
+}
+
+/// A `PreToolUse` input as the hooks reference shows it; `agent` makes it a subagent's.
+fn pre_input(session: &str, agent: Option<&str>, cwd: &Path, tool: &str, input: Value) -> String {
+    let mut v = json!({
+        "session_id": session,
+        "transcript_path": "/home/u/.claude/projects/p/sess.jsonl",
+        "cwd": s(cwd),
+        "permission_mode": "default",
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": input,
+        "tool_use_id": "toolu_01ABC123",
+    });
+    if let Some(a) = agent {
+        v["agent_id"] = json!(a);
+        v["agent_type"] = json!("Explore");
+    }
+    v.to_string()
+}
+
+/// The note the hook printed, after checking the JSON holds exactly the context field.
+fn note_of(printed: Option<Value>) -> Option<String> {
+    let v = printed?;
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        v,
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": context}})
+    );
+    assert!(context.len() <= 600, "{context}");
+    Some(context)
+}
+
+fn search(home: &Path, repo: &Path, session: &str, command: &str) -> Option<String> {
+    let input = json!({"command": command, "description": "Search"});
+    note_of(pre(home, &pre_input(session, None, repo, "Bash", input)))
+}
+
+fn hash7(repo: &Path, path: &str) -> String {
+    git(repo, &["hash-object", path])[..7].to_string()
+}
+
+fn beacon_in(repo: &Path, home: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(args)
+        .current_dir(repo)
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn pre_tool_notes_a_search_for_a_name_beacon_knows() {
+    let (dir, repo, home) = pre_setup("pre-search");
+    let _guard = common::Guard(home.clone());
+    let users = hash7(&repo, "packages/users/src/service.ts");
+    let other = hash7(&repo, "packages/other/src/fmt.ts");
+    let want = format!(
+        "Beacon knows formatRow:\n\
+         packages/users/src/service.ts:7-9  function formatRow(row: string)  [{users}]\n\
+         packages/other/src/fmt.ts:1-3  function formatRow(row: string)  [{other}]\n\
+         Beacon's read tool with packages/users/src/service.ts:7-9 returns just those lines; \
+         its locate tool finds a name like this in one call."
+    );
+    // The built-in Grep, and each shell search form.
+    let grep = json!({"pattern": "formatRow", "path": s(&repo), "output_mode": "content"});
+    let printed = pre(&home, &pre_input("s0", None, &repo, "Grep", grep));
+    assert_eq!(note_of(printed).as_deref(), Some(want.as_str()));
+    // The pointers are the ones `locate` ranks first.
+    let located = beacon_in(&repo, &home, &["locate", "formatRow"]);
+    let lines: Vec<&str> = want.lines().skip(1).take(2).collect();
+    assert_eq!(located.lines().take(2).collect::<Vec<_>>(), lines);
+    for (i, command) in [
+        "grep -rn formatRow packages | head -5",
+        "rg -w \"formatRow\" packages",
+        "git grep -n -e '\\bformatRow\\b'",
+        "ag formatRow",
+        "cd packages && grep -rn -A 3 formatRow .",
+        "grep -r --include '*.ts' formatRow .",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let note = search(&home, &repo, &format!("s{}", i + 1), command);
+        assert_eq!(note.as_deref(), Some(want.as_str()), "{command}");
+    }
+    // Not a search for one plain name Beacon knows: nothing.
+    for command in [
+        "grep -E 'format.*Row' -r .",
+        "grep -rn \"formatRow|parseInput\" .",
+        "grep -rn fmt .",
+        "echo x | grep formatRow",
+        "ls && grep formatRow -r .",
+        "grep -rn unknownName .",
+        "grep -rn formatrow .",
+        "find . -name formatRow",
+        "cargo build",
+    ] {
+        assert_eq!(search(&home, &repo, "s-none", command), None, "{command}");
+    }
+    for pattern in ["format.*", "Row\\(", "fmt", "\\bformatRow"] {
+        let grep = json!({"pattern": pattern});
+        assert_eq!(
+            pre(&home, &pre_input("s-none", None, &repo, "Grep", grep)),
+            None
+        );
+    }
+    // Each note was logged as a `hint`, without a path or the pattern.
+    let hints: Vec<Row> = rows(&home).into_iter().filter(|r| r.2 == "hint").collect();
+    assert_eq!(hints.len(), 7, "{hints:?}");
+    assert!(
+        hints
+            .iter()
+            .all(|r| r.3.is_none() && r.4 == Some(want.len() as i64))
+    );
+    assert_eq!(hints[0].1, "Grep");
+    assert_eq!(hints[1].1, "Bash");
+    assert!(!stored_text(&home).contains("formatRow"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_tool_notes_a_whole_read_of_a_large_code_file() {
+    let (dir, repo, home) = pre_setup("pre-read");
+    let _guard = common::Guard(home.clone());
+    let big = s(&repo.join("packages/users/src/big.ts"));
+    let want = "Beacon: packages/users/src/big.ts has 600 lines. Top-level symbols: parseInput 1-40, \
+                renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, helper0 201-240, \
+                helper1 241-280, helper2 281-320 and 7 more. Beacon's read tool with \
+                packages/users/src/big.ts#parseInput returns one symbol.";
+    let read = |session: &str, input: Value| {
+        note_of(pre(&home, &pre_input(session, None, &repo, "Read", input)))
+    };
+    assert_eq!(read("r1", json!({"file_path": big})).as_deref(), Some(want));
+    let cat = search(&home, &repo, "r2", "cat packages/users/src/big.ts");
+    assert_eq!(cat.as_deref(), Some(want));
+    let cat = search(&home, &repo, "r3", "cat 'packages/users/src/big.ts'");
+    assert_eq!(cat.as_deref(), Some(want));
+    // Ranged reads, narrow shell reads, small files and docs: nothing.
+    assert_eq!(read("r4", json!({"file_path": big, "offset": 100})), None);
+    assert_eq!(read("r4", json!({"file_path": big, "limit": 50})), None);
+    let small = s(&repo.join("packages/other/src/small.ts"));
+    assert_eq!(read("r4", json!({"file_path": small})), None);
+    let md = s(&repo.join("docs/big.md"));
+    assert_eq!(read("r4", json!({"file_path": md})), None);
+    for command in [
+        "cat packages/users/src/big.ts | head -50",
+        "cat packages/users/src/big.ts > /tmp/x",
+        "cat packages/users/src/big.ts packages/other/src/small.ts",
+        "sed -n 1,40p packages/users/src/big.ts",
+        "head -100 packages/users/src/big.ts",
+        "tail packages/users/src/big.ts",
+        "cat docs/big.md",
+    ] {
+        assert_eq!(search(&home, &repo, "r4", command), None, "{command}");
+    }
+    let hints: Vec<Row> = rows(&home).into_iter().filter(|r| r.2 == "hint").collect();
+    assert_eq!(hints.len(), 3, "{hints:?}");
+    for r in &hints {
+        assert_eq!(r.3.as_deref(), Some("packages/users/src/big.ts"));
+        assert_eq!(r.4, Some(want.len() as i64));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_tool_notes_are_capped_per_session_and_agent() {
+    let (dir, repo, home) = pre_setup("pre-limits");
+    let _guard = common::Guard(home.clone());
+    let grep = |agent: Option<&str>, name: &str| {
+        let input = json!({"pattern": name});
+        note_of(pre(&home, &pre_input("sess", agent, &repo, "Grep", input)))
+    };
+    // One note per name per session.
+    assert!(grep(None, "fnAlpha").is_some());
+    assert_eq!(grep(None, "fnAlpha"), None);
+    assert_eq!(grep(Some("agent-1"), "fnAlpha"), None);
+    // Five per agent: the main agent has four left, a subagent its own five.
+    for name in ["fnBravo", "fnCharlie", "fnDelta", "fnEcho"] {
+        assert!(grep(None, name).is_some(), "{name}");
+    }
+    assert_eq!(grep(None, "fnFoxtrot"), None);
+    assert!(grep(Some("agent-1"), "fnFoxtrot").is_some());
+    assert!(grep(Some("agent-2"), "fnGolf").is_some());
+    // The same file once per session too.
+    let big = json!({"file_path": s(&repo.join("packages/users/src/big.ts"))});
+    assert!(
+        note_of(pre(
+            &home,
+            &pre_input("other", None, &repo, "Read", big.clone())
+        ))
+        .is_some()
+    );
+    assert_eq!(
+        note_of(pre(
+            &home,
+            &pre_input("other", Some("a"), &repo, "Read", big)
+        )),
+        None
+    );
+    let hints = rows(&home).into_iter().filter(|r| r.2 == "hint").count();
+    assert_eq!(hints, 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_tool_does_nothing_in_a_paused_repo() {
+    let (dir, repo, home) = pre_setup("pre-paused");
+    let _guard = common::Guard(home.clone());
+    beacon_in(&repo, &home, &["repo", "pause", "."]);
+    assert_eq!(search(&home, &repo, "p1", "grep -rn formatRow ."), None);
+    let agent =
+        json!({"prompt": "Look at `formatRow`", "description": "d", "subagent_type": "Explore"});
+    assert_eq!(
+        pre(&home, &pre_input("p1", None, &repo, "Agent", agent)),
+        None
+    );
+    beacon_in(&repo, &home, &["repo", "resume", "."]);
+    assert!(search(&home, &repo, "p1", "grep -rn formatRow .").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_tool_without_a_daemon_or_with_bad_input_prints_nothing_and_starts_nothing() {
+    let (dir, repo, home) = setup("pre-none");
+    common::write(&repo, "src/rows.ts", "export function formatRow() {}\n");
+    let input = pre_input("n1", None, &repo, "Grep", json!({"pattern": "formatRow"}));
+    // The first start of a fresh build can be slow (a virus scan on Windows); time the second.
+    assert_eq!(pre(&home, &input), None);
+    let start = std::time::Instant::now();
+    assert_eq!(pre(&home, &input), None);
+    // A candidate with no daemon makes one failed connection; under parallel tests a process
+    // start alone has taken seconds, so the bound only tells it from waiting on something.
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    for bad in [
+        "garbage".to_string(),
+        "{}".to_string(),
+        json!({"tool_name": "Grep", "cwd": s(&repo)}).to_string(),
+        json!({"tool_name": "Bash", "tool_input": {"command": 5}, "cwd": s(&repo),
+            "session_id": "x"})
+        .to_string(),
+        json!({"tool_name": "Agent", "tool_input": {"description": "no prompt"},
+            "cwd": s(&repo), "session_id": "x"})
+        .to_string(),
+    ] {
+        assert_eq!(pre(&home, &bad), None, "{bad}");
+    }
+    assert!(
+        Client::connect_existing(&home).unwrap().is_none(),
+        "a daemon was started"
+    );
+    assert!(!home.join("state.db").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_tool_gives_up_on_a_daemon_that_does_not_answer() {
+    let (dir, repo, home) = setup("pre-slow");
+    std::fs::create_dir_all(&home).unwrap();
+    let h = home.clone();
+    let thread = std::thread::spawn(move || {
+        beacon::daemon::run(&h, Default::default(), |method, _| {
+            if method == "hint" {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+            }
+            Ok(json!("a late note"))
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while Client::connect_existing(&home).unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let start = std::time::Instant::now();
+    let input = pre_input("w1", None, &repo, "Grep", json!({"pattern": "formatRow"}));
+    assert_eq!(pre(&home, &input), None);
+    // It gives up after 150 ms; under parallel tests a process start alone has taken seconds,
+    // so the bound only tells it from waiting the daemon's 8 s.
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    c.call("shutdown", Value::Null).unwrap();
+    thread.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_tool_appends_a_brief_to_a_subagent_prompt() {
+    let (dir, repo, home) = pre_setup("pre-brief");
+    let _guard = common::Guard(home.clone());
+    let prompt = "Find why `UserService.findOne` returns stale rows. Start from \
+                  packages\\users\\src\\service.ts and check formatRow and parseInput; ignore \
+                  the Users table and someMissingThing.";
+    let input = json!({
+        "prompt": prompt,
+        "description": "Stale rows",
+        "subagent_type": "Explore",
+        "model": "sonnet",
+    });
+    let printed = pre(&home, &pre_input("b1", None, &repo, "Agent", input.clone())).unwrap();
+    let out = &printed["hookSpecificOutput"];
+    let new_prompt = out["updatedInput"]["prompt"].as_str().unwrap().to_string();
+    let block = new_prompt
+        .strip_prefix(&format!("{prompt}\n\n"))
+        .unwrap()
+        .to_string();
+    let mut updated = input.clone();
+    updated["prompt"] = json!(new_prompt);
+    assert_eq!(
+        printed,
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "permissionDecisionReason": "Beacon appended what it knows about the files and symbols the prompt names",
+            "updatedInput": updated,
+        }})
+    );
+    let users = hash7(&repo, "packages/users/src/service.ts");
+    let big = hash7(&repo, "packages/users/src/big.ts");
+    assert_eq!(
+        block,
+        format!(
+            "[Beacon context]\n\
+             Symbols this task names:\n\
+             packages/users/src/service.ts:2-4  UserService.findOne(id: string)  [{users}]\n\
+             packages/users/src/service.ts:7-9  function formatRow(row: string)  [{users}]\n  \
+             (1 more definition of formatRow)\n\
+             packages/users/src/big.ts:1-40  function parseInput(input: number): number  [{big}]\n\
+             Files this task names:\n\
+             packages/users/src/service.ts: module users, 9 lines\n\
+             Most of it is in module users: its pack is `pack users`; tests run with npx vitest run {{files}}.\n\
+             Beacon's tools locate, read and impact answer where things are, what the lines are \
+             and who uses them, in place of grep and cat."
+        )
+    );
+    assert!(block.len() <= 1600);
+    // The command line prints the same block.
+    assert_eq!(
+        beacon_in(&repo, &home, &["brief", prompt]).trim_end(),
+        block
+    );
+    // `Task`, the older name, gets it too.
+    let task = json!({"prompt": "Check `formatRow`", "description": "d", "subagent_type": "x"});
+    let printed = pre(&home, &pre_input("b1", None, &repo, "Task", task)).unwrap();
+    assert!(
+        printed["hookSpecificOutput"]["updatedInput"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("\n\n[Beacon context]\n")
+    );
+    // A prompt that already holds the marker, or names nothing Beacon knows: nothing.
+    let again = json!({"prompt": new_prompt, "description": "d", "subagent_type": "Explore"});
+    assert_eq!(
+        pre(&home, &pre_input("b1", None, &repo, "Agent", again)),
+        None
+    );
+    let none = json!({"prompt": "Summarise the README for me", "description": "d",
+        "subagent_type": "Explore"});
+    assert_eq!(
+        pre(&home, &pre_input("b1", None, &repo, "Agent", none)),
+        None
+    );
+    assert_eq!(
+        beacon_in(&repo, &home, &["brief", "Summarise", "the", "README"]).trim_end(),
+        "nothing in the text names a file or symbol Beacon knows here"
+    );
+    // Each brief was logged with its size.
+    let briefs: Vec<Row> = rows(&home).into_iter().filter(|r| r.2 == "brief").collect();
+    assert_eq!(briefs.len(), 2, "{briefs:?}");
+    assert_eq!(briefs[0].1, "Agent");
+    assert_eq!(briefs[0].4, Some(block.len() as i64));
+    assert_eq!(briefs[1].1, "Task");
+    assert!(!stored_text(&home).contains("stale"));
     let _ = std::fs::remove_dir_all(&dir);
 }
