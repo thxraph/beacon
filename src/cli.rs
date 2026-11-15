@@ -97,6 +97,12 @@ pub enum Command {
         #[arg(long)]
         budget: Option<u32>,
     },
+    /// Prints what Beacon knows about the files and symbols a text names: the block the
+    /// pre-tool hook appends to a subagent's prompt
+    Brief {
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
     /// Lists files that import it and the tests that cover it
     Impact {
         /// A path or a symbol
@@ -342,4 +348,6 @@ pub enum HookEvent {
     SessionStart,
     /// Logs the file a tool read, searched or edited (path and size only)
     PostTool,
+    /// Adds a note beside a search or a whole read, or a brief to a subagent's prompt
+    PreTool,
 }

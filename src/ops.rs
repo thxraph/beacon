@@ -31,6 +31,8 @@ pub struct Ops {
     trace: bool,
     /// What each session was served by `read`.
     pub(crate) served: crate::served::Served,
+    /// The notes the pre-tool hook sent each session.
+    pub(crate) hints: crate::hint::Hints,
     /// `<home>/repos.toml` as last read, with the stamp it was read at.
     list: Mutex<Option<(crate::registry::Stamp, crate::registry::List)>>,
     /// The page's address once `beacon ui` started the HTTP listener.
@@ -125,6 +127,7 @@ impl Ops {
             window: Duration::from_millis(ms),
             trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
             served: Default::default(),
+            hints: Default::default(),
             list: Mutex::new(None),
             ui: Mutex::new(None),
             started: Instant::now(),
@@ -217,6 +220,9 @@ impl Ops {
         if crate::graph::is_method(method) {
             return crate::graph::handle(self, method, &params);
         }
+        if crate::hint::is_method(method) {
+            return crate::hint::handle(self, method, &params);
+        }
         if !matches!(
             method,
             "locate" | "read" | "note" | "schema" | "impact" | "pack"
@@ -300,6 +306,21 @@ impl Ops {
             let graphs = inner.graphs(checkout)?;
             let symbols = graphs.symbols(&inner.store, checkout)?;
             f(&inner.store, &repo, &graphs, &symbols)
+        })
+    }
+
+    /// Runs `f` on the worktree's store and its profile and modules; with `refresh`, after
+    /// refreshing it as the tools do.
+    pub(crate) fn with_repo<T>(
+        &self,
+        checkout: &Checkout,
+        refresh: bool,
+        f: impl FnOnce(&Store, &Repo) -> Result<T>,
+    ) -> Result<T> {
+        self.with_inner(|inner| {
+            let window = refresh.then_some(self.window);
+            let (repo, _) = inner.setup(&self.home, checkout, window)?;
+            f(&inner.store, &repo)
         })
     }
 

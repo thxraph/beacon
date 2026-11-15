@@ -8,7 +8,7 @@ use beacon::git::{Checkout, discover};
 use beacon::init::profile_step;
 use beacon::note::{self, Kind};
 use beacon::profile;
-use beacon::settings::{mcp_entry, post_group, session_group};
+use beacon::settings::{mcp_entry, post_group, pre_group, session_group};
 use beacon::state::State;
 use common::{Guard, git, write};
 use serde_json::{Value, json};
@@ -431,7 +431,11 @@ fn install_update_and_uninstall() {
     );
     assert_eq!(
         read_json(&empty.join("settings.json")),
-        json!({"hooks": {"SessionStart": [session_group(&exe)], "PostToolUse": [post_group(&exe)]}})
+        json!({"hooks": {
+            "SessionStart": [session_group(&exe)],
+            "PostToolUse": [post_group(&exe)],
+            "PreToolUse": [pre_group(&exe)],
+        }})
     );
 
     // Into files that hold other entries.
@@ -452,7 +456,10 @@ fn install_update_and_uninstall() {
     assert_eq!(mcp["projects"], original["projects"]);
     let set = read_json(&claude.join("settings.json"));
     assert_eq!(keys(&set), ["model", "hooks", "permissions"]);
-    assert_eq!(keys(&set["hooks"]), ["SessionStart", "Stop", "PostToolUse"]);
+    assert_eq!(
+        keys(&set["hooks"]),
+        ["SessionStart", "Stop", "PostToolUse", "PreToolUse"]
+    );
     let original: Value = serde_json::from_str(OTHER_SETTINGS).unwrap();
     assert_eq!(
         set["hooks"]["SessionStart"],
@@ -460,6 +467,7 @@ fn install_update_and_uninstall() {
     );
     assert_eq!(set["hooks"]["Stop"], original["hooks"]["Stop"]);
     assert_eq!(set["hooks"]["PostToolUse"], json!([post_group(&exe)]));
+    assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
     // The indentation of each file is kept.
     let raw = std::fs::read_to_string(claude.join("settings.json")).unwrap();
     assert!(
@@ -507,6 +515,7 @@ fn install_update_and_uninstall() {
     );
     assert!(said.contains("update hooks.SessionStart"), "{said}");
     assert!(said.contains("update hooks.PostToolUse"), "{said}");
+    assert!(said.contains("update hooks.PreToolUse"), "{said}");
     assert_eq!(
         std::fs::read(claude.join(".claude.json")).unwrap(),
         before.0
@@ -534,6 +543,34 @@ fn install_update_and_uninstall() {
     );
     assert!(home.join("profiles/repo.toml").is_file());
     assert!(home.join("index.db").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_install_with_the_two_older_hooks_gets_the_pre_tool_hook() {
+    let dir = folder("third-hook");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let exe = written_exe(&claude);
+    // As an earlier `init` left it: only the two older hooks.
+    edit(&claude.join("settings.json"), |v| {
+        v["hooks"].as_object_mut().unwrap().remove("PreToolUse");
+    });
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(said.contains("add hooks.PreToolUse"), "{said}");
+    assert!(!said.contains("hooks.SessionStart"), "{said}");
+    assert!(!said.contains("hooks.PostToolUse"), "{said}");
+    let set = read_json(&claude.join("settings.json"));
+    assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
+    assert_eq!(
+        pre_group(&exe),
+        json!({"matcher": "Bash|Grep|Read|Agent|Task", "hooks": [
+            {"type": "command", "command": exe, "args": ["hook", "pre-tool"], "timeout": 5}
+        ]})
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -609,6 +646,7 @@ fn doctor_checks() {
         "ok  MCP server `beacon`",
         "ok  SessionStart hook (not on resume)",
         "ok  PostToolUse hook (in the background)",
+        "ok  PreToolUse hook (short timeout)",
         "runs this build",
         "0 contents not yet indexed",
     ] {
@@ -652,6 +690,22 @@ fn doctor_checks() {
             .remove("async");
     });
     problem(&c, &repo, "does not run in the background");
+    // Pre-tool hook missing, or without its timeout.
+    let c = dir.join("no-pre");
+    copy_claude(&claude, &c);
+    edit(&c.join("settings.json"), |v| {
+        v["hooks"].as_object_mut().unwrap().remove("PreToolUse");
+    });
+    problem(&c, &repo, "PROBLEM  no PreToolUse hook");
+    let c = dir.join("slow-pre");
+    copy_claude(&claude, &c);
+    edit(&c.join("settings.json"), |v| {
+        v["hooks"]["PreToolUse"][0]["hooks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("timeout");
+    });
+    problem(&c, &repo, "the PreToolUse hook has no short timeout");
     // The session-start hook also on resume.
     let c = dir.join("resume");
     copy_claude(&claude, &c);
@@ -702,7 +756,14 @@ fn run_handler(handler: &Value, home: &Path, stdin: &str) -> Output {
 fn the_installed_hooks_run() {
     let dir = folder("hooks-run");
     let home = dir.join("home");
-    let repo = repo_at(&dir, "a", &[("src/app.ts", "export const a = 1;\n")]);
+    let repo = repo_at(
+        &dir,
+        "a",
+        &[
+            ("src/app.ts", "export const a = 1;\n"),
+            ("src/rows.ts", "export function formatRow() {}\n"),
+        ],
+    );
     let _guard = Guard(home.clone());
     let claude = dir.join("claude");
     ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
@@ -751,6 +812,24 @@ fn the_installed_hooks_run() {
     let out = run_handler(post, &home, &input.to_string());
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stdout.is_empty());
+
+    // `init` left the daemon running, so the pre-tool hook gets an answer.
+    let pre = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
+    let input = json!({
+        "session_id": "sess-1",
+        "cwd": repo.to_string_lossy(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Grep",
+        "tool_input": {"pattern": "formatRow"},
+        "tool_use_id": "toolu_1",
+    });
+    let out = run_handler(pre, &home, &input.to_string());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let context = printed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.starts_with("Beacon knows formatRow:"), "{context}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
