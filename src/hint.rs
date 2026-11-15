@@ -49,7 +49,8 @@ pub fn is_method(method: &str) -> bool {
     METHODS.contains(&method)
 }
 
-/// What each session was sent: the names and paths noted, and the notes per agent.
+/// What each agent of each session was sent: a subagent has its own context, so it has its
+/// own names and paths noted and its own count.
 #[derive(Default)]
 pub struct Hints {
     sessions: Mutex<HashMap<String, Noted>>,
@@ -57,18 +58,16 @@ pub struct Hints {
 
 struct Noted {
     seen: Instant,
-    keys: HashSet<String>,
-    /// Per agent id ("" for the main agent): notes sent.
-    counts: HashMap<String, usize>,
+    /// Per agent id ("" for the main agent): the names and paths it was told about.
+    agents: HashMap<String, HashSet<String>>,
 }
 
 impl Hints {
     /// Whether a note about `key` may still go to `agent` of `session`.
     pub fn allowed(&self, session: &str, agent: &str, key: &str) -> bool {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.get(session).is_none_or(|s| {
-            !s.keys.contains(key) && s.counts.get(agent).copied().unwrap_or(0) < NOTES_PER_AGENT
-        })
+        let keys = sessions.get(session).and_then(|s| s.agents.get(agent));
+        keys.is_none_or(|k| !k.contains(key) && k.len() < NOTES_PER_AGENT)
     }
 
     /// Counts a note about `key` to `agent` of `session` if it is still allowed; returns
@@ -80,16 +79,14 @@ impl Hints {
             .entry(session.to_string())
             .or_insert_with(|| Noted {
                 seen: now,
-                keys: HashSet::new(),
-                counts: HashMap::new(),
+                agents: HashMap::new(),
             });
         s.seen = now;
-        let count = s.counts.entry(agent.to_string()).or_default();
-        if s.keys.contains(key) || *count >= NOTES_PER_AGENT {
+        let keys = s.agents.entry(agent.to_string()).or_default();
+        if keys.contains(key) || keys.len() >= NOTES_PER_AGENT {
             return false;
         }
-        *count += 1;
-        s.keys.insert(key.to_string());
+        keys.insert(key.to_string());
         true
     }
 }
@@ -414,11 +411,13 @@ pub fn brief(
     if named.is_empty() && symbols.is_empty() {
         return Ok(None);
     }
+    // The named files first, so on a tie a named file's module wins over a symbol's, and among
+    // equals the first named.
     let mut votes: Vec<(&str, usize)> = Vec::new();
-    let paths = symbols
+    let paths = named
         .iter()
-        .map(|(f, ..)| f.path.as_str())
-        .chain(named.iter().map(|f| f.path.as_str()));
+        .map(|f| f.path.as_str())
+        .chain(symbols.iter().map(|(f, ..)| f.path.as_str()));
     for p in paths {
         if let Some(m) = repo.module_of(p) {
             match votes.iter_mut().find(|(n, _)| *n == m.name) {
@@ -589,8 +588,8 @@ mod tests {
         assert!(h.take("s", "", "name:alpha", now));
         assert!(!h.allowed("s", "", "name:alpha"));
         assert!(!h.take("s", "", "name:alpha", now));
-        // The key is per session: a subagent of it is not told again.
-        assert!(!h.allowed("s", "agent-1", "name:alpha"));
+        // A subagent has its own context: it is told too.
+        assert!(h.allowed("s", "agent-1", "name:alpha"));
         for i in 0..4 {
             assert!(h.take("s", "", &format!("k{i}"), now));
         }

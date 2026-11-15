@@ -26,4 +26,4 @@ Checked against the Claude Code hooks reference on 2026-11-14: a `SessionStart` 
 
 ## Changes
 
-- 2026-11-15: a third hook, `beacon hook pre-tool` (decision [0033](0033-pre-tool-hook-hints-and-briefs.md)), relaxes "nothing is injected mid-session" for short notes beside searches and whole reads (at most 600 bytes, one per name or path per session, five per session and agent) and for a brief appended to a subagent's prompt. It asks a daemon only when one is already running, gives up after 150 ms, and the daemon writes its `touch` rows (`hint`, `brief`). The other rules here hold for it.
+- 2026-11-15: a third hook, `beacon hook pre-tool` (decision [0033](0033-pre-tool-hook-hints-and-briefs.md)), relaxes "nothing is injected mid-session" for short notes beside searches and whole reads (at most 600 bytes, one per name or path and five in all per session and agent) and for a brief appended to a subagent's prompt. It asks a daemon only when one is already running, gives up after 150 ms, and the daemon writes its `touch` rows (`hint`, `brief`). The other rules here hold for it.

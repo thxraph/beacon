@@ -674,9 +674,10 @@ fn pre_tool_notes_are_capped_per_session_and_agent() {
         let input = json!({"pattern": name});
         note_of(pre(&home, &pre_input("sess", agent, &repo, "Grep", input)))
     };
-    // One note per name per session.
+    // One note per name per agent: a subagent never saw its parent's notes.
     assert!(grep(None, "fnAlpha").is_some());
     assert_eq!(grep(None, "fnAlpha"), None);
+    assert!(grep(Some("agent-1"), "fnAlpha").is_some());
     assert_eq!(grep(Some("agent-1"), "fnAlpha"), None);
     // Five per agent: the main agent has four left, a subagent its own five.
     for name in ["fnBravo", "fnCharlie", "fnDelta", "fnEcho"] {
@@ -685,24 +686,20 @@ fn pre_tool_notes_are_capped_per_session_and_agent() {
     assert_eq!(grep(None, "fnFoxtrot"), None);
     assert!(grep(Some("agent-1"), "fnFoxtrot").is_some());
     assert!(grep(Some("agent-2"), "fnGolf").is_some());
-    // The same file once per session too.
+    // The same file once per agent too.
     let big = json!({"file_path": s(&repo.join("packages/users/src/big.ts"))});
-    assert!(
+    let read = |agent: Option<&str>| {
         note_of(pre(
             &home,
-            &pre_input("other", None, &repo, "Read", big.clone())
+            &pre_input("other", agent, &repo, "Read", big.clone()),
         ))
-        .is_some()
-    );
-    assert_eq!(
-        note_of(pre(
-            &home,
-            &pre_input("other", Some("a"), &repo, "Read", big)
-        )),
-        None
-    );
+    };
+    assert!(read(None).is_some());
+    assert_eq!(read(None), None);
+    assert!(read(Some("a")).is_some());
+    assert_eq!(read(Some("a")), None);
     let hints = rows(&home).into_iter().filter(|r| r.2 == "hint").count();
-    assert_eq!(hints, 8);
+    assert_eq!(hints, 10);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -849,6 +846,16 @@ fn pre_tool_appends_a_brief_to_a_subagent_prompt() {
         beacon_in(&repo, &home, &["brief", prompt]).trim_end(),
         block
     );
+    // One symbol in `users` against one named file in `other`: the file's module wins.
+    let tie = beacon_in(
+        &repo,
+        &home,
+        &[
+            "brief",
+            "Move `UserService` next to packages/other/src/small.ts",
+        ],
+    );
+    assert!(tie.contains("Most of it is in module other:"), "{tie}");
     // `Task`, the older name, gets it too.
     let task = json!({"prompt": "Check `formatRow`", "description": "d", "subagent_type": "x"});
     let printed = pre(&home, &pre_input("b1", None, &repo, "Task", task)).unwrap();
