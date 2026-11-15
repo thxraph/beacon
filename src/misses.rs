@@ -25,6 +25,9 @@ use std::path::{Path, PathBuf};
 pub const MIN_NAME_CHARS: usize = 4;
 /// A whole read counts when it returned more than this many bytes (rule 2).
 pub const LARGE_READ_BYTES: u64 = 16 * 1024;
+/// A search counts only for a name with at most this many definitions in the repo's index;
+/// a name defined in more places is a common word, for which a text search is reasonable.
+pub const MAX_DEFINITIONS: usize = 5;
 /// The file-touching calls after a `locate` that may follow its answer (rule 4).
 pub const FOLLOW_WINDOW: usize = 5;
 /// Entries in each top list.
@@ -223,8 +226,9 @@ struct Tracked {
     locate_root: Option<String>,
     /// Whether the index holds a worktree of the repo.
     indexed: bool,
-    /// Every symbol name in the repo's views.
-    symbols: HashSet<String>,
+    /// Every symbol name in the repo's views, with its definitions: the distinct files and
+    /// parents it is defined in.
+    symbols: HashMap<String, usize>,
     /// The repo's indexed code and test files, `norm` form to the path as stored.
     files: HashMap<String, String>,
 }
@@ -288,16 +292,17 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
             .find(|r| main.as_deref().is_some_and(|m| same_dir(m) == same_dir(r)) && on_disk(r))
             .or_else(|| mine.iter().map(|w| &w.1).find(|r| on_disk(r)))
             .cloned();
-        let mut symbols = HashSet::new();
+        let mut definitions: HashSet<(String, String, Option<String>)> = HashSet::new();
         let mut files = HashMap::new();
         if let Some(s) = store {
             for (id, _, _) in &mine {
                 let mut stmt = s.conn.prepare_cached(
-                    "SELECT DISTINCT s.name FROM symbol s JOIN blob b ON b.id = s.blob_id
-                     WHERE b.hash IN (SELECT hash FROM view WHERE worktree_id = ?1 AND hash IS NOT NULL)",
+                    "SELECT DISTINCT s.name, v.path, s.parent FROM view v
+                     JOIN blob b ON b.hash = v.hash JOIN symbol s ON s.blob_id = b.id
+                     WHERE v.worktree_id = ?1",
                 )?;
-                for name in stmt.query_map([id], |r| r.get::<_, String>(0))? {
-                    symbols.insert(name?);
+                for row in stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                    definitions.insert(row?);
                 }
                 let mut stmt = s.conn.prepare_cached(
                     "SELECT DISTINCT v.path FROM view v JOIN blob b ON b.hash = v.hash
@@ -312,6 +317,10 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
                     }
                 }
             }
+        }
+        let mut symbols: HashMap<String, usize> = HashMap::new();
+        for (name, _, _) in definitions {
+            *symbols.entry(name).or_default() += 1;
         }
         out.push(Tracked {
             name,
@@ -373,6 +382,8 @@ fn repo_of(repos: &[Tracked], cwd: &str) -> Option<usize> {
 #[derive(Default, Clone)]
 struct Figures {
     searches: Count,
+    /// Searches for a name with more than `MAX_DEFINITIONS` definitions: not counted as misses.
+    common_names: Count,
     whole_reads: Count,
     repeat_reads: Count,
     locate_calls: u64,
@@ -397,6 +408,7 @@ fn add_count(a: &mut Count, b: &Count) {
 impl Figures {
     fn add(&mut self, o: &Figures) {
         add_count(&mut self.searches, &o.searches);
+        add_count(&mut self.common_names, &o.common_names);
         add_count(&mut self.whole_reads, &o.whole_reads);
         add_count(&mut self.repeat_reads, &o.repeat_reads);
         self.locate_calls += o.locate_calls;
@@ -432,6 +444,8 @@ struct Run {
 struct Mark {
     repo: usize,
     search: Option<String>,
+    /// A search for a name with more than `MAX_DEFINITIONS` definitions.
+    common: bool,
     /// The indexed file it reads whole, counted if the result is large.
     whole: Option<String>,
     repeat: bool,
@@ -577,6 +591,9 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 };
                 let bytes = transcript::result_bytes(&res["content"]);
                 let f = &mut run.repos[m.repo];
+                if m.common {
+                    f.common_names.bytes += bytes;
+                }
                 if let Some(name) = &m.search {
                     f.searches.bytes += bytes;
                     f.names.entry(name.clone()).or_default().bytes += bytes;
@@ -615,6 +632,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             let mut mark = Mark {
                 repo: r,
                 search: None,
+                common: false,
                 whole: None,
                 repeat: false,
                 locate: None,
@@ -632,12 +650,19 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     mark.locate = Some(pending.len() - 1);
                 }
             }
-            if let Some(name) =
-                searched_name(&call.name, input).filter(|n| repo.symbols.contains(*n))
-            {
-                f.searches.calls += 1;
-                f.names.entry(name.to_string()).or_default().calls += 1;
-                mark.search = Some(name.to_string());
+            if let Some(name) = searched_name(&call.name, input) {
+                match repo.symbols.get(name) {
+                    Some(&d) if d <= MAX_DEFINITIONS => {
+                        f.searches.calls += 1;
+                        f.names.entry(name.to_string()).or_default().calls += 1;
+                        mark.search = Some(name.to_string());
+                    }
+                    Some(_) => {
+                        f.common_names.calls += 1;
+                        mark.common = true;
+                    }
+                    None => {}
+                }
             }
             if let Some(target) = whole_read_target(&call.name, input) {
                 mark.whole = repo
@@ -771,6 +796,7 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
         "top_names": names.iter().zip(answers).map(|((i, name, c), answer)| json!({
             "repo": repos[*i].name,
             "name": name,
+            "definitions": repos[*i].symbols.get(name.as_str()).copied().unwrap_or(0),
             "searches": c.calls,
             "bytes": c.bytes,
             "locate_bytes": answer,
@@ -870,6 +896,7 @@ fn count_json(c: &Count) -> Value {
 fn figures_json(f: &Figures) -> Value {
     json!({
         "searches": count_json(&f.searches),
+        "common_names": count_json(&f.common_names),
         "whole_reads": count_json(&f.whole_reads),
         "repeat_reads": count_json(&f.repeat_reads),
         "locate": {
@@ -987,6 +1014,22 @@ fn per_repo(d: &Value, cells: impl Fn(&Value) -> Vec<String>) -> Vec<Vec<String>
     out
 }
 
+/// The longest folder path all `paths` start with, by whole folder names, with `/`.
+fn common_parent(paths: &[&str]) -> String {
+    let split = |p: &str| -> Vec<String> { p.split(['/', '\\']).map(str::to_string).collect() };
+    let mut common = split(paths[0]);
+    for p in &paths[1..] {
+        let parts = split(p);
+        let same = common
+            .iter()
+            .zip(&parts)
+            .take_while(|(a, b)| a == b)
+            .count();
+        common.truncate(same);
+    }
+    common.join("/")
+}
+
 /// The Markdown report, rendered from the figures `run` worked out.
 pub fn render(d: &Value) -> String {
     let mut o = String::new();
@@ -1005,7 +1048,17 @@ pub fn render(d: &Value) -> String {
         s(&d["now"]),
         u(&d["days"])
     );
-    let _ = writeln!(o, "- Logs folders: {}", list(&d["logs"]));
+    let logs: Vec<&str> = rows(&d["logs"]).iter().map(s).collect();
+    if logs.len() > 3 {
+        let _ = writeln!(
+            o,
+            "- Logs folders: {} under `{}`",
+            n(logs.len() as u64),
+            common_parent(&logs)
+        );
+    } else {
+        let _ = writeln!(o, "- Logs folders: {}", list(&d["logs"]));
+    }
     let names: Vec<&str> = rows(&d["repos"]).iter().map(|r| s(&r["name"])).collect();
     let _ = writeln!(
         o,
@@ -1052,9 +1105,18 @@ pub fn render(d: &Value) -> String {
     let _ = writeln!(o, "## 1. Searches for a name Beacon knows\n");
     let _ = writeln!(
         o,
-        "A shell `grep`, `rg`, `git grep` or `ag`, or the built-in Grep, whose pattern is one plain identifier of {MIN_NAME_CHARS} or more characters that is the name of a symbol in the repo's index.\n"
+        "A shell `grep`, `rg`, `git grep` or `ag`, or the built-in Grep, whose pattern is one plain identifier of {MIN_NAME_CHARS} or more characters that is the name of a symbol defined in at most {MAX_DEFINITIONS} places in the repo's index.\n"
     );
     bytes_table(&mut o, "searches", "Searches");
+    let common = &d["total"]["common_names"];
+    if u(&common["count"]) > 0 {
+        let _ = writeln!(
+            o,
+            "{} searches for names defined in more than {MAX_DEFINITIONS} places returned {}; not counted.\n",
+            n(u(&common["count"])),
+            size(u(&common["bytes"]))
+        );
+    }
     let _ = writeln!(o, "## 2. Whole reads of large indexed files\n");
     let _ = writeln!(
         o,
@@ -1152,6 +1214,7 @@ pub fn render(d: &Value) -> String {
             &[
                 "Name",
                 "Repo",
+                "Definitions",
                 "Searches",
                 "Bytes returned",
                 "Bytes of Beacon's locate answer",
@@ -1162,6 +1225,7 @@ pub fn render(d: &Value) -> String {
                     vec![
                         format!("`{}`", s(&t["name"])),
                         s(&t["repo"]).to_string(),
+                        n(u(&t["definitions"])),
                         n(u(&t["searches"])),
                         n(u(&t["bytes"])),
                         t["locate_bytes"].as_u64().map_or("-".to_string(), n),
@@ -1256,6 +1320,15 @@ mod tests {
         assert_eq!(bash("cat a.ts b.ts"), None);
         assert_eq!(bash("cat a.ts > b.ts"), None);
         assert_eq!(bash("head a.ts"), None);
+    }
+
+    #[test]
+    fn common_parents() {
+        assert_eq!(
+            common_parent(&[r"C:\u\.claude\projects\a", "C:/u/.claude/projects/ab"]),
+            "C:/u/.claude/projects"
+        );
+        assert_eq!(common_parent(&["/x/a", "/y/b"]), "");
     }
 
     #[test]

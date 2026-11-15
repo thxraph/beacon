@@ -685,7 +685,11 @@
       panel(title, cmd('beacon misses'),
         sentence('Report of ' + m.date + ', covering ' + range + ', from ' + num(r.files_parsed) + ' session log files.'),
         el('div', { class: 'panel-body' }, el('ul', { class: 'plain' }, r.summary.map((s) => el('li', { text: s })))),
-        h3('Searches for a name Beacon knows'), bytesGrid('searches', 'Searches'),
+        h3('Searches for a name Beacon knows (defined in at most 5 places)'), bytesGrid('searches', 'Searches'),
+        t.common_names && t.common_names.count
+          ? sentence(num(t.common_names.count) + ' searches for names defined in more than 5 places returned ' +
+            bytes(t.common_names.bytes) + '; not counted.')
+          : null,
         h3('Whole reads of indexed code and test files over 16 KB'), bytesGrid('whole_reads', 'Reads'),
         h3('Repeat whole reads in one session'), bytesGrid('repeat_reads', 'Reads'),
         h3('locate answers not followed within the next 5 file-touching calls'),
@@ -702,8 +706,9 @@
           : null),
       panel('Names searched for', top('top 20 by bytes returned'),
         r.top_names.length
-          ? grid([['Name'], ['Repo'], ['Searches', 1], ['Bytes returned', 1], ['Beacon locate answer, bytes', 1]],
-            r.top_names.map((x) => [el('span', { class: 'mono small', text: x.name }), x.repo, num(x.searches), num(x.bytes), num(x.locate_bytes)]))
+          ? grid([['Name'], ['Repo'], ['Definitions', 1], ['Searches', 1], ['Bytes returned', 1], ['Beacon locate answer, bytes', 1]],
+            r.top_names.map((x) => [el('span', { class: 'mono small', text: x.name }), x.repo, num(x.definitions), num(x.searches),
+              num(x.bytes), num(x.locate_bytes)]))
           : sentence('No search for a name Beacon knows.')),
       panel('Files read whole', top('top 20 by bytes returned'),
         r.top_files.length

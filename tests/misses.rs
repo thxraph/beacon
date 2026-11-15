@@ -399,6 +399,7 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
     assert_eq!(top["name"], json!("cartTotal"));
     assert_eq!(top["repo"], json!("shop"));
     assert_eq!(top["searches"], json!(3));
+    assert_eq!(top["definitions"], json!(1));
     assert_eq!(top["bytes"], json!(1000));
     let answer = top["locate_bytes"].as_u64().unwrap();
     assert!(answer > 0 && answer < 1000, "{top}");
@@ -448,7 +449,10 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
         "{text}"
     );
     assert!(
-        text.contains(&format!("| `cartTotal` | shop | 3 | 1,000 | {} |", answer)),
+        text.contains(&format!(
+            "| `cartTotal` | shop | 1 | 3 | 1,000 | {} |",
+            answer
+        )),
         "{text}"
     );
 }
@@ -537,4 +541,83 @@ fn a_repo_not_in_the_index_is_named_and_counts_runs_only() {
         text.contains("raw is not in the index, so its searches and reads cannot be checked"),
         "{text}"
     );
+}
+
+#[test]
+fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
+    let (dir, home) = folder("common");
+    // `noteText` is defined in 5 files, `helpText` in 6.
+    let mut files: Vec<(String, String)> = (1..=5)
+        .map(|i| {
+            (
+                format!("src/n{i}.ts"),
+                "export function noteText() {\n  return 1;\n}\n".to_string(),
+            )
+        })
+        .collect();
+    files.extend((1..=6).map(|i| {
+        (
+            format!("src/h{i}.ts"),
+            "export function helpText() {\n  return 2;\n}\n".to_string(),
+        )
+    }));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let shop = repo(&dir, &home, "shop", &files, false);
+    // Four logs folders: the header gives their count and common parent.
+    let logs = dir.join("logs");
+    Log::new(&shop, 1)
+        .bash("rg noteText src", &"x".repeat(250))
+        .bash("rg helpText src", &"x".repeat(600))
+        .call("Grep", json!({"pattern": "helpText"}), &"x".repeat(400))
+        .write(&logs.join("a/s.jsonl"));
+    for f in ["b", "c", "d"] {
+        std::fs::create_dir_all(logs.join(f)).unwrap();
+    }
+    let args: Vec<String> = ["a", "b", "c", "d"]
+        .iter()
+        .flat_map(|f| {
+            [
+                "--logs".to_string(),
+                logs.join(f).to_string_lossy().into_owned(),
+            ]
+        })
+        .collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (text, v) = report(&home, &args);
+
+    assert_eq!(
+        v["total"]["searches"],
+        json!({"count": 1, "bytes": 250}),
+        "{v:#}"
+    );
+    assert_eq!(
+        v["total"]["common_names"],
+        json!({"count": 2, "bytes": 1000})
+    );
+    assert_eq!(
+        v["top_names"],
+        json!([{"repo": "shop", "name": "noteText", "definitions": 5, "searches": 1,
+                "bytes": 250, "locate_bytes": v["top_names"][0]["locate_bytes"]}])
+    );
+    assert_eq!(
+        v["summary"][0],
+        json!("1 searches for a name Beacon knows returned 250 bytes (about 62 tokens).")
+    );
+    assert!(
+        text.contains(
+            "2 searches for names defined in more than 5 places returned 1000 bytes; not counted."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "- Logs folders: 4 under `{}`",
+            logs.to_string_lossy().replace('\\', "/")
+        )),
+        "{text}"
+    );
+    assert_eq!(v["logs"].as_array().unwrap().len(), 4);
 }
