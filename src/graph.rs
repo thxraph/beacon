@@ -304,10 +304,7 @@ impl Cx<'_> {
     }
 
     fn file(&self, raw: &str) -> Result<Value> {
-        let path = match pointer::parse(raw) {
-            Ok(p) => p.path,
-            Err(_) => pointer::normalize(raw),
-        };
+        let path = crate::impact::target_path(raw);
         let id = crate::locate::worktree(self.store, self.checkout)?;
         let files = store::files_shared(self.store, id)?;
         let Some(f) = files.iter().find(|f| f.path == path) else {
@@ -376,45 +373,19 @@ impl Cx<'_> {
         if let Some(i) = sg.file_of(&path) {
             return Ok(vec![sg.file_node(i)]);
         }
-        let (parent, name) = match raw.rsplit_once('.') {
-            Some((p, n)) => (Some(p), n),
-            None => (None, raw),
-        };
-        let mut found: Vec<u32> = Vec::new();
-        for (i, f) in sg.files().iter().enumerate() {
-            for (k, s) in f.symbols().enumerate() {
-                if s.name == name && (parent.is_none() || s.parent.as_deref() == parent) {
-                    found.push(sg.symbol_node(i, k));
-                }
-            }
-        }
-        if parent.is_none() && found.iter().any(|&n| self.symbol_of(n).parent.is_none()) {
-            found.retain(|&n| self.symbol_of(n).parent.is_none());
-        }
-        Ok(found)
-    }
-
-    fn symbol_of(&self, id: u32) -> &store::StoredSymbol {
-        let n = self.sg.node(id);
-        self.sg.files()[n.file].symbol(n.symbol.expect("a symbol node"))
+        Ok(crate::impact::named(sg, raw).0)
     }
 
     fn symbol(&self, raw: &str) -> Result<Value> {
         let raw = raw.trim();
-        let mut found = self.matches(raw)?;
-        let exported = |id: u32| {
-            let n = self.sg.node(id);
-            n.symbol
-                .is_some_and(|k| self.sg.files()[n.file].symbol(k).exported)
-        };
-        found.sort_by(|&a, &b| {
-            (!exported(a), self.line_key(a)).cmp(&(!exported(b), self.line_key(b)))
-        });
+        // Exported first, then by path and line, as `impact` orders its defining files.
+        let found = self.matches(raw)?;
         let files: std::collections::HashSet<usize> =
             found.iter().map(|&id| self.sg.node(id).file).collect();
-        // One file: its first match by line; several: none, the caller picks.
+        // One file: its first match, the one `impact` answers for; several: none, the caller
+        // picks.
         let chosen = match files.len() {
-            1 => found.iter().copied().min_by_key(|&id| self.line_key(id)),
+            1 => found.first().copied(),
             _ => None,
         };
         let (uses, used_by) = match chosen {

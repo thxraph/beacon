@@ -731,9 +731,7 @@ fn a_method_is_not_its_own_user_and_names_match_whole() {
     );
     let make = ask(&store, &c, &repo, &graph, "Svc.make");
     assert!(
-        make.contains(
-            "\n2 uses in 2 files:\n  src/svc.ts:5-7  Svc.run\n  src/use.ts:5-7  prune"
-        ),
+        make.contains("\n2 uses in 2 files:\n  src/svc.ts:5-7  Svc.run\n  src/use.ts:5-7  prune"),
         "{make}"
     );
 }

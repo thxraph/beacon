@@ -1045,3 +1045,52 @@ fn the_symbol_cache_keeps_nothing_for_a_blob_not_indexed() {
     let found = store::symbols_named_like_in(&store, &blobs, "alpha").unwrap();
     assert_eq!(found.len(), 1);
 }
+
+/// G18: `impact` and `graph.symbol` look a name up the same way, so they name the same
+/// symbols in the same order, also for methods and for several matches in one file.
+#[test]
+fn impact_and_graph_symbol_agree_on_what_a_name_names() {
+    let (_dir, repo, home) = setup(
+        "agree",
+        &[
+            ("src/a.ts", "function run() {}\n"),
+            ("src/b.ts", "export function run() {}\n"),
+            ("src/c.ts", "export class Job {\n  run() {}\n}\n"),
+            (
+                "src/d.ts",
+                "class One {\n  go() {}\n}\nexport class Two {\n  go() {}\n}\n",
+            ),
+            ("src/e.ts", "class Three {\n  go() {}\n}\n"),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    for name in ["run", "Job.run", "go", "Two.go"] {
+        let text = impact_text(&ops, &repo, name);
+        let heads: Vec<String> = text
+            .lines()
+            .filter(|l| !l.starts_with(' ') && l.ends_with(']'))
+            .map(|l| l.split("  ").next().unwrap().to_string())
+            .collect();
+        let v = ask(&ops, &repo, "graph.symbol", json!({ "target": name }));
+        let mut firsts: Vec<String> = Vec::new();
+        for m in v["matches"].as_array().unwrap() {
+            let path = m["path"].as_str().unwrap();
+            if !firsts.iter().any(|f| f.starts_with(&format!("{path}:"))) {
+                firsts.push(format!("{path}:{}-{}", m["start"], m["end"]));
+            }
+        }
+        assert_eq!(heads, firsts, "{name}: {text}\n{v}");
+        if firsts.len() == 1 {
+            let s = &v["symbol"];
+            assert_eq!(
+                format!(
+                    "{}:{}-{}",
+                    s["path"].as_str().unwrap(),
+                    s["start"],
+                    s["end"]
+                ),
+                firsts[0]
+            );
+        }
+    }
+}

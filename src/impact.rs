@@ -6,7 +6,7 @@ use crate::locate::{file_text, worktree};
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
-use crate::symgraph::{self, SymbolGraph};
+use crate::symgraph::SymbolGraph;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -259,6 +259,41 @@ pub fn impact(
     )
 }
 
+/// The path a target names: a pointer's path, or the target made repo-relative with `/`.
+pub fn target_path(raw: &str) -> String {
+    match pointer::parse(raw) {
+        Ok(p) => p.path,
+        Err(_) => pointer::normalize(raw),
+    }
+}
+
+/// The symbol nodes `raw` names (`name` or `Class.method`), found exactly (case included): for a
+/// plain name the top-level symbols when there are any, else methods. Exported first, then by
+/// path and line. Also whether they are top-level symbols, so their users are resolved ones.
+/// `impact` and `graph.symbol` both look names up here.
+pub fn named(sg: &SymbolGraph, raw: &str) -> (Vec<u32>, bool) {
+    let (parent, name) = match raw.rsplit_once('.') {
+        Some((p, n)) => (Some(p), n),
+        None => (None, raw),
+    };
+    // (not top-level, not exported, path, start, node)
+    let mut found: Vec<(bool, bool, &str, usize, u32)> = Vec::new();
+    for (i, f) in sg.files().iter().enumerate() {
+        for (k, s) in f.symbols().enumerate() {
+            if s.name == name && (parent.is_none() || s.parent.as_deref() == parent) {
+                let id = sg.symbol_node(i, k);
+                found.push((s.parent.is_some(), !s.exported, &f.path, s.start, id));
+            }
+        }
+    }
+    let resolved = parent.is_none() && found.iter().any(|f| !f.0);
+    if resolved {
+        found.retain(|f| !f.0);
+    }
+    found.sort_unstable_by_key(|f| (f.1, f.2, f.3, f.4));
+    (found.into_iter().map(|f| f.4).collect(), resolved)
+}
+
 /// `impact`, with the symbol graph from `symbols`, asked for only when the target is a symbol.
 pub fn impact_with(
     store: &Store,
@@ -269,60 +304,39 @@ pub fn impact_with(
     t: &Target,
 ) -> Result<String> {
     let budget = t.budget.unwrap_or(repo.budget());
-    let files = store::files(store, worktree(store, checkout)?)?;
-    let by_path: HashMap<&str, &File> = files.iter().map(|f| (f.path.as_str(), f)).collect();
-    let is_test = |p: &str| by_path.get(p).is_some_and(|f| f.kind == "test");
-    let raw = t.target.trim();
-    let path = match pointer::parse(raw) {
-        Ok(p) => p.path,
-        Err(_) => pointer::normalize(raw),
+    let files = store::files_shared(store, worktree(store, checkout)?)?;
+    // The view is in path order.
+    let file = |p: &str| {
+        files
+            .binary_search_by(|f| f.path.as_str().cmp(p))
+            .ok()
+            .map(|i| &files[i])
     };
+    let is_test = |p: &str| file(p).is_some_and(|f| f.kind == "test");
+    let raw = t.target.trim();
+    let path = target_path(raw);
 
     let mut first = String::new();
     let mut sections = Vec::new();
-    if by_path.contains_key(path.as_str()) {
+    if file(&path).is_some() {
         let head = match repo.module_of(&path) {
             Some(m) => format!("{path}  (module {})", m.name),
             None => path.clone(),
         };
-        sections.push(section(head, &path, &files, graph, &is_test, &mut |_| true));
+        sections.push(section(head, &path, &files, graph, &is_test));
     } else {
-        let (parent, name) = match raw.rsplit_once('.') {
-            Some((p, n)) => (Some(p), n),
-            None => (None, raw),
-        };
-        let mut by_blob: HashMap<i64, Vec<&File>> = HashMap::new();
-        for f in &files {
-            by_blob.entry(f.blob_id).or_default().push(f);
-        }
-        // Only indexed blobs: the symbol cache holds nothing else (decision 0024).
-        let mut blobs: Vec<i64> = files
-            .iter()
-            .filter(|f| f.indexed)
-            .map(|f| f.blob_id)
-            .collect();
-        blobs.sort_unstable();
-        blobs.dedup();
-        let mut definers: Vec<(bool, &File, store::StoredSymbol)> = Vec::new();
-        for s in store::symbols_named_like_in(store, &blobs, name)? {
-            if s.name != name || parent.is_some_and(|p| s.parent.as_deref() != Some(p)) {
-                continue;
-            }
-            for &f in by_blob.get(&s.blob_id).into_iter().flatten() {
-                definers.push((s.exported, f, s.clone()));
-            }
-        }
-        // A plain name answers for top-level symbols when there are any, else for methods.
-        let resolved = parent.is_none() && definers.iter().any(|d| d.2.parent.is_none());
-        if resolved {
-            definers.retain(|d| d.2.parent.is_none());
-        }
-        definers.sort_by(|a, b| (!a.0, &a.1.path, a.2.start).cmp(&(!b.0, &b.1.path, b.2.start)));
+        let sg = symbols()?;
+        let (found, resolved) = named(&sg, raw);
+        // One section per defining file, for its first symbol of the name.
         let mut seen = HashSet::new();
-        definers.retain(|d| seen.insert(d.1.path.clone()));
+        let definers: Vec<u32> = found
+            .into_iter()
+            .filter(|&id| seen.insert(sg.node(id).file))
+            .collect();
         if definers.is_empty() {
             return Ok(format!("no file or symbol matches {raw}"));
         }
+        let name = raw.rsplit_once('.').map_or(raw, |(_, n)| n);
         first = if resolved {
             RESOLVED.to_string()
         } else {
@@ -334,62 +348,56 @@ pub fn impact_with(
                 definers.len() - MAX_DEFINERS
             ));
         }
-        let sg = symbols()?;
-        let reader = SharedReader::open(checkout)?.reader();
-        let mut texts: HashMap<String, Option<String>> = HashMap::new();
-        for (_, f, s) in definers.iter().take(MAX_DEFINERS) {
+        // Read only for a method's users, and opened once.
+        let mut reader = None;
+        let mut texts: HashMap<usize, Option<String>> = HashMap::new();
+        for &id in definers.iter().take(MAX_DEFINERS) {
+            let n = sg.node(id);
+            let gf = &sg.files()[n.file];
+            let s = gf.symbol(n.symbol.expect("a symbol node"));
             let body =
                 pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());
-            let head = pointer::format(&f.path, s.start, s.end, &body, &f.hash);
+            let head = pointer::format(&gf.path, s.start, s.end, &body, &gf.hash);
             // The node whose users count: the symbol, or for a method its class.
-            let class = s.parent.as_deref().unwrap_or(&s.name);
-            let node = sg.file_of(&f.path).and_then(|i| {
-                let file = &sg.files()[i];
-                file.symbols()
-                    .position(|x| {
-                        x.parent.is_none()
-                            && x.name == class
-                            && (s.parent.is_some() || x.start == s.start)
-                    })
-                    .map(|k| sg.symbol_node(i, k))
-            });
-            // A method refers to its own class often; it is no user of itself.
-            let own = sg.file_of(&f.path).and_then(|i| {
-                let k = sg.files()[i].symbols().position(|x| {
-                    x.name == s.name && x.parent == s.parent && x.start == s.start
-                })?;
-                Some(sg.node(sg.symbol_node(i, k)))
-            });
-            let mut users: Vec<symgraph::Node> = node
-                .map(|n| sg.used_by(n).iter().map(|&u| sg.node(u)).collect())
-                .unwrap_or_default();
+            let node = match &s.parent {
+                None => Some(id),
+                Some(class) => gf
+                    .symbols()
+                    .position(|x| x.parent.is_none() && &x.name == class)
+                    .map(|k| sg.symbol_node(n.file, k)),
+            };
+            let mut users: Vec<u32> = node.map(|c| sg.used_by(c).to_vec()).unwrap_or_default();
             if s.parent.is_some() {
-                users.retain(|u| {
-                    if Some(*u) == own {
+                if reader.is_none() {
+                    reader = Some(SharedReader::open(checkout)?.reader());
+                }
+                let reader = reader.as_ref().expect("opened above");
+                // A method refers to its own class often; it is no user of itself.
+                users.retain(|&u| {
+                    if u == id {
                         return false;
                     }
-                    let gf = &sg.files()[u.file];
-                    let text = texts.entry(gf.path.clone()).or_insert_with(|| {
-                        by_path
-                            .get(gf.path.as_str())
-                            .and_then(|f| file_text(&reader, f).ok().flatten())
+                    let un = sg.node(u);
+                    let uf = &sg.files()[un.file];
+                    let text = texts.entry(un.file).or_insert_with(|| {
+                        file(&uf.path).and_then(|f| file_text(reader, f).ok().flatten())
                     });
                     let Some(text) = text else { return false };
-                    match u.symbol {
+                    match un.symbol {
                         Some(k) => {
-                            let x = gf.symbol(k);
-                            let lines: Vec<&str> = text
-                                .lines()
+                            let x = uf.symbol(k);
+                            text.lines()
                                 .skip(x.start.saturating_sub(1))
                                 .take(x.end + 1 - x.start)
-                                .collect();
-                            lines.iter().any(|l| mentions(l, name))
+                                .any(|l| mentions(l, name))
                         }
                         None => mentions(text, name),
                     }
                 });
             }
-            sections.push(symbol_section(head, &f.path, &files, graph, &sg, users));
+            sections.push(symbol_section(
+                head, &gf.path, &files, graph, &sg, &is_test, users,
+            ));
         }
     }
 
@@ -510,21 +518,17 @@ fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
         .collect()
 }
 
-/// The importers and tests of one file, counting only importers `keep` accepts. Tests: test
-/// files beside it whose name starts with its name minus the last extension and a `.`, test
-/// files importing it, test files importing one of
-/// its (kept) importers; in that order, each group by path, without repeats.
-fn section(
-    head: String,
+/// The tests of the file `path`, given `direct`, the files that import or use it: test files
+/// beside it by name (`same name`), the test files among `direct` (`why.0`), test files
+/// importing one of `direct` (`why.1`); in that order, each group by path, without repeats.
+fn tests_of(
     path: &str,
+    direct: &[&str],
     files: &[File],
     graph: &Graph,
     is_test: &dyn Fn(&str) -> bool,
-    keep: &mut dyn FnMut(&str) -> bool,
-) -> Section {
-    let mut direct = graph.importers(path);
-    direct.retain(|p| keep(p));
-    let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| is_test(p));
+    why: (&'static str, &'static str),
+) -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::from([path]);
     for p in same_name_tests(path, files) {
@@ -532,9 +536,11 @@ fn section(
             out.push((p.to_string(), "same name"));
         }
     }
-    for &p in &tests {
+    let mut first: Vec<&str> = direct.iter().copied().filter(|p| is_test(p)).collect();
+    first.sort_unstable();
+    for p in first {
         if seen.insert(p) {
-            out.push((p.to_string(), "imports it"));
+            out.push((p.to_string(), why.0));
         }
     }
     let second: BTreeSet<&str> = direct
@@ -544,9 +550,30 @@ fn section(
         .collect();
     for p in second {
         if seen.insert(p) {
-            out.push((p.to_string(), "imports an importer"));
+            out.push((p.to_string(), why.1));
         }
     }
+    out
+}
+
+/// The importers and tests of one file.
+fn section(
+    head: String,
+    path: &str,
+    files: &[File],
+    graph: &Graph,
+    is_test: &dyn Fn(&str) -> bool,
+) -> Section {
+    let direct = graph.importers(path);
+    let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| is_test(p));
+    let out = tests_of(
+        path,
+        &direct,
+        files,
+        graph,
+        is_test,
+        ("imports it", "imports an importer"),
+    );
     let nothing = direct.is_empty() && out.is_empty();
     let count = match direct.len() {
         _ if nothing => format!("nothing imports {path} and no test covers it"),
@@ -571,19 +598,20 @@ fn section(
 }
 
 /// The users and tests of one symbol defined in `path`. Users: non-test ones first, then tests,
-/// each by path then line, a file-level use as the path alone. Tests: test files beside it by
-/// name, test files that use it, test files importing a file that uses it.
+/// each by path then line, a file-level use as the path alone.
 fn symbol_section(
     head: String,
     path: &str,
     files: &[File],
     graph: &Graph,
     sg: &SymbolGraph,
-    users: Vec<symgraph::Node>,
+    is_test: &dyn Fn(&str) -> bool,
+    users: Vec<u32>,
 ) -> Section {
     let mut users: Vec<(bool, &str, usize, String)> = users
         .into_iter()
         .map(|u| {
+            let u = sg.node(u);
             let f = &sg.files()[u.file];
             match u.symbol {
                 Some(k) => {
@@ -600,38 +628,22 @@ fn symbol_section(
         })
         .collect();
     users.sort();
-    let user_files: BTreeSet<(bool, &str)> = users.iter().map(|u| (u.0, u.1)).collect();
-    let test_files: Vec<&str> = user_files
+    let mut user_files: Vec<&str> = users.iter().map(|u| u.1).collect();
+    user_files.dedup();
+    let test_files = users
         .iter()
-        .filter(|(t, _)| *t)
-        .map(|(_, p)| *p)
-        .collect();
-    let mut out: Vec<(String, &'static str)> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::from([path]);
-    for p in same_name_tests(path, files) {
-        if seen.insert(p) {
-            out.push((p.to_string(), "same name"));
-        }
-    }
-    for &p in &test_files {
-        if seen.insert(p) {
-            out.push((p.to_string(), "uses it"));
-        }
-    }
-    let kinds: HashMap<&str, &str> = files
-        .iter()
-        .map(|f| (f.path.as_str(), f.kind.as_str()))
-        .collect();
-    let second: BTreeSet<&str> = user_files
-        .iter()
-        .flat_map(|(_, p)| graph.importers(p))
-        .filter(|p| kinds.get(p) == Some(&"test"))
-        .collect();
-    for p in second {
-        if seen.insert(p) {
-            out.push((p.to_string(), "imports a user"));
-        }
-    }
+        .filter(|u| u.0)
+        .map(|u| u.1)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let out = tests_of(
+        path,
+        &user_files,
+        files,
+        graph,
+        is_test,
+        ("uses it", "imports a user"),
+    );
     let nothing = users.is_empty() && out.is_empty();
     let count = match users.len() {
         _ if nothing => "nothing uses it and no test covers it".to_string(),
@@ -643,8 +655,8 @@ fn symbol_section(
                 if n == 1 { "" } else { "s" },
                 if f == 1 { "" } else { "s" }
             );
-            if !test_files.is_empty() {
-                line.push_str(&format!(", {} of them tests", test_files.len()));
+            if test_files > 0 {
+                line.push_str(&format!(", {test_files} of them tests"));
             }
             line + ":"
         }
