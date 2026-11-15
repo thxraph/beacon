@@ -77,11 +77,14 @@ struct Cached {
     repo: Arc<Repo>,
 }
 
-/// What is kept for one worktree under one `Cached` key: its import graph and its symbol graph
-/// once asked for.
+/// What is kept for one worktree under one `Cached` key: its import graph, its symbol graph
+/// once asked for, and the module graph's answer once asked for (it depends on the modules,
+/// which the key covers).
 pub(crate) struct Graphs {
     pub(crate) import: crate::impact::Graph,
     symbols: OnceLock<Arc<crate::symgraph::SymbolGraph>>,
+    /// `graph.modules`'s answer.
+    pub(crate) modules: OnceLock<Value>,
 }
 
 impl Graphs {
@@ -415,6 +418,7 @@ impl Inner {
             Ok(Graphs {
                 import: crate::impact::Graph::build(store, checkout)?,
                 symbols: OnceLock::new(),
+                modules: OnceLock::new(),
             })
         })
     }

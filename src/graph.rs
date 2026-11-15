@@ -13,7 +13,7 @@ use crate::store::{self, Store};
 use crate::symgraph::SymbolGraph;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 const METHODS: &[&str] = &[
@@ -59,7 +59,14 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             sg,
         };
         match method {
-            "graph.modules" => cx.modules(),
+            // Nothing it is made from changes while the graphs are kept.
+            "graph.modules" => match graphs.modules.get() {
+                Some(v) => Ok(v.clone()),
+                None => {
+                    let v = cx.modules()?;
+                    Ok(graphs.modules.get_or_init(|| v).clone())
+                }
+            },
             "graph.module" => cx.module(str_param(params, "module")?),
             "graph.file" => cx.file(str_param(params, "path")?),
             "graph.symbol" => cx.symbol(str_param(params, "target")?),
@@ -116,14 +123,10 @@ fn module_name(repo: &Repo, path: &str) -> Option<String> {
 }
 
 impl Cx<'_> {
-    /// The worktree's code and test files.
-    fn code_files(&self) -> Result<Vec<store::File>> {
+    /// The worktree's current view, shared with the store's memory.
+    fn view(&self) -> Result<store::SharedFiles> {
         let id = crate::locate::worktree(self.store, self.checkout)?;
-        Ok(store::files_shared(self.store, id)?
-            .iter()
-            .filter(|f| f.kind == "code" || f.kind == "test")
-            .cloned()
-            .collect())
+        store::files_shared(self.store, id)
     }
 
     /// A symbol graph node as JSON; a file's own node has no name and no lines.
@@ -250,7 +253,7 @@ impl Cx<'_> {
         let of = |path: &str| self.repo.module_of(path).map(|m| at[m.name.as_str()]);
         let mut files = vec![0usize; modules.len()];
         let mut unassigned = 0;
-        for f in self.code_files()? {
+        for f in self.view()?.iter().filter(|f| is_code(f)) {
             match of(&f.path) {
                 Some(i) => files[i] += 1,
                 None => unassigned += 1,
@@ -316,10 +319,10 @@ impl Cx<'_> {
             bail!("no module named {name}; modules: {}", names.join(", "));
         };
         let inside = |path: &str| self.repo.module_of(path).is_some_and(|o| o.name == m.name);
-        let own: Vec<store::File> = self
-            .code_files()?
-            .into_iter()
-            .filter(|f| inside(&f.path))
+        let view = self.view()?;
+        let own: Vec<&store::File> = view
+            .iter()
+            .filter(|f| is_code(f) && inside(&f.path))
             .collect();
         let symbol_count = |path: &str| {
             self.sg
@@ -328,7 +331,7 @@ impl Cx<'_> {
         };
         // Per other module (None: no module): edges into this one, edges out of it.
         let mut outside: BTreeMap<Option<String>, (usize, usize)> = BTreeMap::new();
-        let mut rows: Vec<(usize, &str, usize, usize)> = Vec::new();
+        let mut rows: Vec<(usize, &str, &str, usize, usize)> = Vec::new();
         for f in &own {
             let importers = self.graph.importers(&f.path);
             let imports = self.graph.imports(&f.path);
@@ -344,7 +347,7 @@ impl Cx<'_> {
             }
             let (i, o) = (importers.len(), imports.len());
             if i + o > 0 {
-                rows.push((i + o, &f.path, i, o));
+                rows.push((i + o, &f.path, &f.kind, i, o));
             }
         }
         rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
@@ -371,8 +374,8 @@ impl Cx<'_> {
                 "name": m.name, "kind": m.kind, "files": own.len(),
                 "symbols": own.iter().map(|f| symbol_count(&f.path)).sum::<usize>(),
             },
-            "files": rows.iter().map(|&(_, path, i, o)| json!({
-                "path": path, "kind": store::kind_name(path), "symbols": symbol_count(path),
+            "files": rows.iter().map(|&(_, path, kind, i, o)| json!({
+                "path": path, "kind": kind, "symbols": symbol_count(path),
                 "in": i, "out": o,
             })).collect::<Vec<_>>(),
             "edges": edges,
@@ -476,8 +479,7 @@ impl Cx<'_> {
     fn symbol(&self, raw: &str) -> Result<Value> {
         // Exported first, then by path and line, as `impact` orders its defining files.
         let (found, stale) = self.matches(raw);
-        let files: std::collections::HashSet<usize> =
-            found.iter().map(|&id| self.sg.node(id).file).collect();
+        let files: HashSet<usize> = found.iter().map(|&id| self.sg.node(id).file).collect();
         // One file: its first match, the one `impact` answers for; several: none, the caller
         // picks.
         let chosen = match files.len() {
@@ -506,48 +508,48 @@ impl Cx<'_> {
             return Ok(json!({"symbols": [], "symbols_total": 0, "files": [], "files_total": 0}));
         }
         let sg = self.sg;
-        let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
-        for (i, f) in sg.files().iter().enumerate() {
-            by_blob.entry(f.blob).or_default().push(i);
-        }
-        let mut blobs: Vec<i64> = by_blob.keys().copied().collect();
-        blobs.sort_unstable();
-        let lower = query.to_ascii_lowercase();
+        let q = query.as_bytes();
+        // Contents indexed in the current view only, whatever the graph was built from.
+        let indexed: HashSet<i64> = self
+            .view()?
+            .iter()
+            .filter(|f| f.indexed)
+            .map(|f| f.blob_id)
+            .collect();
         // (rank, not exported, name, path, start, node)
-        let mut hits: Vec<(u8, bool, String, &str, usize, u32)> = Vec::new();
-        for s in store::symbols_named_like_in(self.store, &blobs, query)? {
-            let name = s.name.to_ascii_lowercase();
-            let rank = if name == lower {
-                0
-            } else if name.starts_with(&lower) {
-                1
-            } else {
-                2
-            };
-            for &i in by_blob.get(&s.blob_id).into_iter().flatten() {
-                let f = &sg.files()[i];
-                let Some(k) = f
-                    .symbols()
-                    .position(|x| x.start == s.start && x.name == s.name && x.parent == s.parent)
-                else {
+        let mut hits: Vec<(u8, bool, &str, &str, usize, u32)> = Vec::new();
+        for (i, f) in sg.files().iter().enumerate() {
+            if !indexed.contains(&f.blob) {
+                continue;
+            }
+            for (k, s) in f.symbols().enumerate() {
+                let name = s.name.as_bytes();
+                if !contains_ignoring_case(name, q) {
                     continue;
+                }
+                let rank = if name.len() == q.len() {
+                    0
+                } else if name[..q.len()].eq_ignore_ascii_case(q) {
+                    1
+                } else {
+                    2
                 };
                 hits.push((
                     rank,
                     !s.exported,
-                    s.name.clone(),
-                    f.path.as_str(),
+                    &s.name,
+                    &f.path,
                     s.start,
                     sg.symbol_node(i, k),
                 ));
             }
         }
-        hits.sort();
+        hits.sort_unstable();
         let symbols: Vec<Value> = hits.iter().take(limit).map(|h| self.node(h.5)).collect();
         let paths: Vec<&str> = sg
             .files()
             .iter()
-            .filter(|f| f.path.to_ascii_lowercase().contains(&lower))
+            .filter(|f| contains_ignoring_case(f.path.as_bytes(), q))
             .map(|f| f.path.as_str())
             .collect();
         let files: Vec<Value> = paths
@@ -564,6 +566,19 @@ impl Cx<'_> {
             "files": files, "files_total": paths.len(),
         }))
     }
+}
+
+/// Whether `text` holds `part`, ignoring ASCII case (what `name LIKE '%part%'` matches).
+fn contains_ignoring_case(text: &[u8], part: &[u8]) -> bool {
+    text.len() >= part.len()
+        && text
+            .windows(part.len())
+            .any(|w| w.eq_ignore_ascii_case(part))
+}
+
+/// Whether the file is code or a test, the kinds the graphs hold.
+fn is_code(f: &store::File) -> bool {
+    f.kind == "code" || f.kind == "test"
 }
 
 /// A symbol's name, or a method's `Class.name`.

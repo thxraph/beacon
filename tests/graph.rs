@@ -1332,3 +1332,35 @@ fn the_module_text_names_the_adapter_and_counts_code_files() {
         "{text}"
     );
 }
+
+/// G14: the module graph's answer is kept with the graphs and dies with them: a profile that
+/// gives other modules, and an edit, are in the next answer.
+#[test]
+fn the_kept_module_graph_follows_the_profile_and_the_view() {
+    let (_dir, repo, home) = setup("modules_kept", &modules_project());
+    write(&home, "profiles/repo.toml", MANIFEST_PROFILE);
+    let ops = Ops::open(&home).unwrap();
+    let names = |v: &Value| -> Vec<String> {
+        v["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let first = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(first, ask(&ops, &repo, "graph.modules", json!({})));
+    assert_eq!(names(&first), ["admin", "core", "shop"]);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/core\", \"src/shop\"]\n",
+    );
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(names(&v), ["core", "shop"]);
+    assert_eq!(v["adapter"], json!("directory"));
+    write(&repo, "src/core/extra.ts", "export const extra = 1;\n");
+    ask(&ops, &repo, "index", json!({}));
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(v["modules"][0]["files"], json!(4), "{v}");
+}
