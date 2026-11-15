@@ -111,6 +111,25 @@ pub fn tracked(c: &Checkout) -> Result<Vec<(String, Hash)>> {
     Ok(out)
 }
 
+/// The regular files of `HEAD`'s tree with their blob hashes, in path order; none when `HEAD`
+/// has no commit yet.
+pub fn head_files(c: &Checkout) -> Result<Vec<(String, Hash)>> {
+    let repo = open(c)?;
+    if repo.head()?.is_unborn() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for e in repo.head_tree()?.traverse().breadthfirst.files()? {
+        if e.mode.is_blob()
+            && let Ok(path) = e.filepath.to_str()
+        {
+            out.push((path.to_string(), hash_of(&e.oid)?));
+        }
+    }
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 /// An untracked folder holding more untracked files than this is left out of the overlay.
 pub const UNTRACKED_FOLDER_LIMIT: usize = 500;
 

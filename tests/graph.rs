@@ -1183,6 +1183,52 @@ fn graph_methods_timing() {
     println!("import graph rebuild: median {ms:.1} ms");
 }
 
+/// `impact --changed` on the corpus of `timing_corpus` after changing five files: two
+/// functions edited (one staged), a function added, a file deleted, an untracked file. Run
+/// alone, with
+/// `cargo test --release --test graph impact_changed_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn impact_changed_timing() {
+    // SAFETY: an ignored test run on its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("BEACON_REFRESH_MS", "600000") };
+    let (_dir, repo, home) = timing_corpus("changed_timing");
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    let edit = |path: &str, from: &str, to: &str| {
+        let full = repo.join(path);
+        let text = std::fs::read_to_string(&full).unwrap();
+        std::fs::write(&full, text.replacen(from, to, 1)).unwrap();
+    };
+    edit("src/d50/f5000.ts", "return local +", "return 1 + local +");
+    edit("src/d12/f1234.ts", "return local +", "return 2 + local +");
+    git(&repo, &["add", "src/d12/f1234.ts"]);
+    edit(
+        "src/d70/f7000.ts",
+        "export class Service7000",
+        "export function extra7000() {\n  return 0;\n}\n\nexport class Service7000",
+    );
+    std::fs::remove_file(repo.join("src/d99/f9999.ts")).unwrap();
+    write(
+        &repo,
+        "src/d1/fresh.ts",
+        "import { fn100 } from './f100';\nexport function fresh() {\n  return fn100({ id: 'x' });\n}\n",
+    );
+    ask(&ops, &repo, "index", json!({}));
+    let call = || ask(&ops, &repo, "impact", json!({"target": "--changed"}));
+    let start = Instant::now();
+    let out = call();
+    println!(
+        "first impact --changed (both graphs built): {:.1} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    println!("{}", out.as_str().unwrap().lines().next().unwrap());
+    let ms = median_ms(21, || {
+        call();
+    });
+    println!("impact --changed: median {ms:.1} ms");
+}
+
 // --- The second audit: graphs follow the indexed state, and what is kept with them ---
 
 /// `src/a.ts` defines `alpha`; `src/b.ts` and `src/secret/c.ts` use it, and `c.ts` also

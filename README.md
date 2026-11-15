@@ -22,7 +22,7 @@ Six MCP tools. Each has the same command on the command line, so you can see exa
 | `read` | The source of symbols, from several pointers in one call, or a path and a name |
 | `pack` | A module's context: its files, public surface, what it needs, its tests, recorded decisions. `--card` gives just the public surface |
 | `schema` | A table's columns, keys, indexes and references, from the repo's schema dump |
-| `impact` | The files that import a file, or the symbols and files that use a symbol, and the tests to run for it |
+| `impact` | The files that import a file, or the symbols and files that use a symbol, and the tests to run for it; with `--changed`, the same for every symbol the uncommitted change touched |
 | `note` | Records a decision, a dead end, or a handoff for the next session on the branch |
 
 A pointer is one line, built for the calling worktree:
@@ -54,6 +54,7 @@ beacon pack                    # lists the repo's modules
 beacon pack invitations
 beacon schema orders
 beacon impact src/cart/total.ts
+beacon impact --changed        # what your uncommitted change touched, and the tests to run
 ```
 
 ## Commands

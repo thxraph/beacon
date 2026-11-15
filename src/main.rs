@@ -87,7 +87,16 @@ fn main() {
             let params = json!({"name": name, "budget": budget});
             exit_on_error("schema", call("schema", params))
         }
-        Command::Impact { target, budget } => {
+        Command::Impact {
+            target,
+            changed,
+            budget,
+        } => {
+            let target = if changed {
+                beacon::impact::CHANGED.to_string()
+            } else {
+                target.unwrap_or_default()
+            };
             let params = json!({"target": target, "budget": budget});
             exit_on_error("impact", call("impact", params))
         }

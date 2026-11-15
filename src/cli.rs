@@ -100,7 +100,11 @@ pub enum Command {
     /// Lists files that import it and the tests that cover it
     Impact {
         /// A path or a symbol
-        target: String,
+        #[arg(required_unless_present = "changed", conflicts_with = "changed")]
+        target: Option<String>,
+        /// The symbols the uncommitted change touched against HEAD, their users and tests
+        #[arg(long)]
+        changed: bool,
         #[arg(long)]
         budget: Option<u32>,
     },

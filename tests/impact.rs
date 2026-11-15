@@ -6,9 +6,11 @@ mod common;
 
 use beacon::git::{self, Checkout};
 use beacon::impact::{Graph, Target, impact, resolve};
+use beacon::ops::Ops;
 use beacon::profile::Repo;
 use beacon::store::{self, Store};
 use common::{Guard, git, stdout, write};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -939,4 +941,220 @@ fn a_method_is_not_its_own_user_and_names_match_whole() {
         make.contains("\n2 uses in 2 files:\n  src/svc.ts:5-7  Svc.run\n  src/use.ts:5-7  prune"),
         "{make}"
     );
+}
+
+// --- The uncommitted change (`impact --changed`) ---
+
+/// `impact --changed` through the in-process daemon handler.
+fn changed(ops: &Ops, root: &Path, budget: Option<usize>) -> String {
+    let params = json!({"cwd": root.to_string_lossy(), "target": "--changed", "budget": budget});
+    ops.handle("impact", params)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_changed_function_with_users_and_tests_an_added_and_a_removed_symbol() {
+    let (_dir, repo, home) = setup("changed_symbols", &symbols_project());
+    write(&home, "profiles/repo.toml", PROFILE);
+    // `format` changed, `parse` removed, `round` added; `Wallet` moved but is the same.
+    write(
+        &repo,
+        "src/money.ts",
+        "/** Formats an amount. */
+export function format(x: number): string {
+  return String(x) + '!';
+}
+
+export function round(x: number): number {
+  return Math.round(x);
+}
+
+export class Wallet {
+  total(): number {
+    return 0;
+  }
+}
+",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let h = &git(&repo, &["hash-object", "src/money.ts"])[..7];
+    assert_eq!(
+        changed(&ops, &repo, None),
+        format!(
+            "1 file changed against HEAD: 1 symbol changed, 1 added, 1 removed
+src/money.ts:2-4  function format(x: number): string  # Formats an amount.  [{h}]
+changed, 1 use in 1 file:
+  src/cart.ts:2-2  show
+src/money.ts:6-8  function round(x: number): number  [{h}]
+added, nothing uses it
+removed: parse (src/money.ts)
+tests to run (2):
+  src/money.test.ts  same name
+  src/cart.test.ts  imports a user
+run: pnpm exec vitest run src/money.test.ts src/cart.test.ts"
+        )
+    );
+}
+
+#[test]
+fn changed_files_of_every_kind() {
+    let mut files = symbols_project();
+    files.push(("README.md", "# Shop\n"));
+    let (_dir, repo, home) = setup("changed_kinds", &files);
+    // Staged: a symbol changed in the index.
+    write(
+        &repo,
+        "src/dates.ts",
+        "function format(d: Date): string {\n  return d.toUTCString();\n}\n",
+    );
+    git(&repo, &["add", "src/dates.ts"]);
+    // A change outside every symbol: the import line.
+    write(
+        &repo,
+        "src/cart.ts",
+        "import { format } from './money.js';\nexport const show = () => format(1);\n",
+    );
+    // An untracked new file, a deleted one, a changed test file, a changed Markdown file.
+    write(
+        &repo,
+        "src/fresh.ts",
+        "import { show } from './cart';\n\nexport function fresh() {\n  return show();\n}\n",
+    );
+    std::fs::remove_file(repo.join("src/other.ts")).unwrap();
+    write(
+        &repo,
+        "src/money.test.ts",
+        "import { parse } from './money';\ntest('p', () => parse('3'));\n",
+    );
+    write(&repo, "README.md", "# Shop\n\nMore.\n");
+    let ops = Ops::open(&home).unwrap();
+    let dates = &git(&repo, &["hash-object", "src/dates.ts"])[..7];
+    let fresh = &git(&repo, &["hash-object", "src/fresh.ts"])[..7];
+    assert_eq!(
+        changed(&ops, &repo, None),
+        format!(
+            "6 files changed against HEAD: 1 symbol changed, 1 added, 1 removed
+src/dates.ts:1-3  function format(d: Date): string  [{dates}]
+changed, nothing uses it and no test covers it
+src/fresh.ts:3-5  function fresh()  [{fresh}]
+added, nothing uses it and no test covers it
+src/cart.ts
+imported by 2 files, 1 of them tests:
+  src/fresh.ts
+  src/cart.test.ts
+removed: p (src/other.ts)
+not TS/JS code: README.md
+tests to run (2):
+  src/money.test.ts  changed
+  src/cart.test.ts  same name"
+        )
+    );
+}
+
+#[test]
+fn a_clean_tree_has_nothing_changed() {
+    let (_dir, repo, home) = setup("changed_clean", &symbols_project());
+    let ops = Ops::open(&home).unwrap();
+    assert_eq!(changed(&ops, &repo, None), "nothing changed against HEAD");
+}
+
+#[test]
+fn the_changed_answer_is_cut_to_the_budget() {
+    // Thirty functions, each used by its own file with its own test; then all thirty changed.
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut core = String::new();
+    for i in 0..30 {
+        core.push_str(&format!(
+            "export function fn{i:02}() {{\n  return {i};\n}}\n"
+        ));
+        files.push((
+            format!("src/users/a_rather_long_user_file_name_{i:02}.ts"),
+            format!("import {{ fn{i:02} }} from '../core';\nexport const u{i:02} = fn{i:02}();\n"),
+        ));
+        files.push((
+            format!("tests/u{i:02}.test.ts"),
+            format!("import {{ u{i:02} }} from '../src/users/a_rather_long_user_file_name_{i:02}';\ntest('u', () => u{i:02});\n"),
+        ));
+    }
+    files.push(("src/core.ts".into(), core.clone()));
+    files.push((
+        "src/core.test.ts".into(),
+        "import { fn00 } from './core';\ntest('c', () => fn00());\n".into(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("changed_budget", &refs);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest {files}\"\n",
+    );
+    let removed: Vec<String> = (0..10)
+        .map(|i| format!("export const gone{i:02} = {i};\n"))
+        .collect();
+    write(
+        &repo,
+        "src/core.ts",
+        &(core.replace("return", "return 1 +") + &removed.concat()),
+    );
+    git(&repo, &["add", "src/core.ts"]);
+    git(&repo, &["commit", "-q", "-m", "gone"]);
+    write(&repo, "src/core.ts", &core);
+    for i in 0..6 {
+        write(&repo, &format!("docs/page_{i}.md"), "# changed\n");
+    }
+    let ops = Ops::open(&home).unwrap();
+    let out = changed(&ops, &repo, Some(450));
+    assert!(beacon::budget::tokens(&out) <= 450, "{out}");
+    assert!(
+        out.starts_with("7 files changed against HEAD: 30 symbols changed, 0 added, 10 removed\nsrc/core.ts:1-3  function fn00()"),
+        "{out}"
+    );
+    assert!(out.contains("more changed symbols and files\n"), "{out}");
+    assert!(out.contains("\nremoved: "), "{out}");
+    assert!(out.contains("\nnot TS/JS code: "), "{out}");
+    assert!(
+        out.contains(" more\ntests to run (31):\n  src/core.test.ts  same name\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n  … 11 more\nrun: vitest src/core.test.ts "),
+        "{out}"
+    );
+}
+
+#[test]
+fn impact_changed_through_the_cli() {
+    let (_dir, repo, home) = setup("changed_cli", &symbols_project());
+    let _guard = Guard(home.clone());
+    let out = stdout(&beacon(&repo, &home, &["impact", "--changed"]));
+    assert_eq!(out, "nothing changed against HEAD\n");
+    write(
+        &repo,
+        "src/other.ts",
+        "import { parse } from './money';\nexport const p = parse('2');\n",
+    );
+    let out = stdout(&beacon(
+        &repo,
+        &home,
+        &["impact", "--changed", "--budget", "400"],
+    ));
+    assert!(
+        out.starts_with("1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed\nsrc/other.ts:2-2  const p"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("tests to run (1):\n  src/other.test.ts  same name\n"),
+        "{out}"
+    );
+    let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
+    assert!(ledger.contains("| impact | 2 | 0 |"), "{ledger}");
+    // A target and `--changed` together are refused.
+    let both = beacon(&repo, &home, &["impact", "src/money.ts", "--changed"]);
+    assert!(!both.status.success());
 }
