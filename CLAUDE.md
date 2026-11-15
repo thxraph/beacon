@@ -137,8 +137,9 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows.
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
-- `src/hook.rs`: `beacon hook session-start` and `post-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes.
-- `tests/hook.rs`: the hook commands fed synthetic hook inputs, and the hook part of `beacon ledger`.
+- `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief.
+- `src/hint.rs`: the daemon's `hint` and `brief`: notes beside searches and whole reads with their per-session caps, and the subagent brief behind the hook and `beacon brief`.
+- `tests/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon), `beacon brief`, and the hook part of `beacon ledger`.
 - `src/init.rs`: `beacon init`: proposes and writes a profile, indexes, installs the MCP server and hooks after asking.
 - `src/settings.rs`: Beacon's entries in Claude Code's user settings (`.claude.json`, `settings.json`): paths, install, uninstall, recognition.
 - `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing.
