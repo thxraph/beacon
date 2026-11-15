@@ -677,6 +677,40 @@ fn dynamic_imports_and_require_give_bindings() {
 }
 
 #[test]
+fn names_a_dynamic_import_gives_no_binding_are_locals() {
+    // A nested pattern and a rest element declare names that hide the static import.
+    let src = "import { rest, deep } from './x';
+export async function f() {
+  const { a, n: { deep }, ...rest } = await import('./y');
+  return [rest, deep, a];
+}
+";
+    let u = Extractor::default().extract("f.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind("rest", "rest", "./x"),
+            bind("deep", "deep", "./x"),
+            bind("a", "a", "./y")
+        ]
+    );
+    assert_eq!(u.uses, [used(Some(0), "a", None)]);
+}
+
+#[test]
+fn an_import_not_awaited_gives_no_binding() {
+    let src = "const p = import('./lazy');
+export function g() {
+  return p.then();
+}
+";
+    let got = Extractor::default().extract("g.ts", src.as_bytes());
+    assert_eq!(got.imports, ["./lazy"]);
+    assert_eq!(got.uses.bindings, []);
+    assert_eq!(got.uses.uses, [used(Some(1), "p", None)]);
+}
+
+#[test]
 fn uses_of_a_file_with_a_syntax_error() {
     let src = "import { a } from './a';\nexport function ok() {\n  return a;\n}\n\nfunction broken( {\n  return a;\n\nexport const after = a;\n";
     let got = Extractor::default().extract("a.ts", src.as_bytes());
