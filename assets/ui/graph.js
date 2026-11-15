@@ -40,7 +40,7 @@ window.beaconGraph = function (h) {
     const marker = (id, color) => sv('marker', { id: id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 8, markerHeight: 8,
       markerUnits: 'userSpaceOnUse', orient: 'auto' }, sv('path', { d: 'M0,1 L10,5 L0,9 z', fill: color }));
     const layer = sv('g', {});
-    const svg = sv('svg', { class: 'gsvg', role: 'group', 'aria-label': label },
+    const svg = sv('svg', { class: 'gsvg', role: 'group', 'aria-label': label, tabindex: -1 },
       sv('defs', {}, marker('g-arrow', EDGE), marker('g-arrow-accent', '#f0a93a'), marker('g-arrow-muted', GREY),
         marker('g-arrow-on', PALETTE[0])), layer);
     let k = 1, tx = 0, ty = 0, bounds = { x: 0, y: 0, w: 1, h: 1 };
@@ -55,10 +55,12 @@ window.beaconGraph = function (h) {
     }
     // `top`: fit the width only (at most 1:1) and show the top, for the tall three-column levels;
     // else the whole drawing, centred, its larger side `fill` of the canvas.
-    let fill = 0.9;
+    // The Fit button repeats the opening fit of the level.
+    let fill = 0.9, topMode = false;
     function fit(top, share) {
       const [W, H] = size();
       if (share) fill = share;
+      topMode = top;
       if (top) {
         k = Math.min(1, (W - 32) / bounds.w);
         tx = (W - bounds.w * k) / 2 - bounds.x * k;
@@ -83,6 +85,8 @@ window.beaconGraph = function (h) {
     });
     svg.addEventListener('pointermove', (e) => {
       if (!drag) return;
+      // A press released outside the canvas sends no pointerup here.
+      if (!(e.buttons & 1)) { end(); return; }
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (!moved) {
         if (Math.hypot(dx, dy) < 4) return;
@@ -103,8 +107,58 @@ window.beaconGraph = function (h) {
     const tools = el('div', { class: 'gtools seg', role: 'group', 'aria-label': 'Zoom' },
       el('button', { type: 'button', text: '+', 'aria-label': 'Zoom in', title: 'Zoom in', onclick: () => center(1.25) }),
       el('button', { type: 'button', text: '−', 'aria-label': 'Zoom out', title: 'Zoom out', onclick: () => center(0.8) }),
-      el('button', { type: 'button', text: 'Fit', title: 'Fit the drawing', onclick: () => fit(false) }));
+      el('button', { type: 'button', text: 'Fit', title: 'Back to the opening view', onclick: () => fit(topMode) }));
+    // The drawing is one tab stop: the current node has tabindex 0, the others -1. Arrow keys
+    // move to the nearest node in that direction, Shift with an arrow key pans. A node that
+    // takes the focus from the keyboard is brought inside the canvas.
+    let items = [], cur = 0;
+    const centre = (n) => { const r = n.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+    const STEP = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    svg.addEventListener('keydown', (e) => {
+      const d = STEP[e.key], i = items.indexOf(e.target);
+      if (!d || i < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
+      e.preventDefault();
+      if (e.shiftKey) { tx -= d[0] * 80; ty -= d[1] * 80; apply(); return; }
+      const [x, y] = centre(items[i]);
+      let best = null, score = Infinity;
+      for (const n of items) {
+        const [nx, ny] = centre(n);
+        const along = (nx - x) * d[0] + (ny - y) * d[1], across = Math.abs((nx - x) * d[1] + (ny - y) * d[0]);
+        if (along > 1 && along + 2 * across < score) { score = along + 2 * across; best = n; }
+      }
+      if (best) best.focus();
+    });
+    svg.addEventListener('focusin', (e) => {
+      const i = items.indexOf(e.target);
+      if (i < 0) return;
+      if (items[cur]) items[cur].setAttribute('tabindex', '-1');
+      e.target.setAttribute('tabindex', '0');
+      cur = i;
+      if (!e.target.matches(':focus-visible')) return;
+      const s = svg.getBoundingClientRect(), r = e.target.getBoundingClientRect(), M = 24;
+      const dx = r.left < s.left + M ? s.left + M - r.left : r.right > s.right - M ? Math.max(s.left + M - r.left, s.right - M - r.right) : 0;
+      const dy = r.top < s.top + M ? s.top + M - r.top : r.bottom > s.bottom - M ? Math.max(s.top + M - r.top, s.bottom - M - r.bottom) : 0;
+      if (dx || dy) { tx += dx; ty += dy; apply(); }
+    });
+    // A drawn node: one stop of the drawing, Enter opens, a click or Space chooses; a double
+    // click opens where choosing and opening differ. The second click of a double click is
+    // ignored, as it may land on a node the first click's move has just drawn.
+    function interactive(g, label, choose, open) {
+      // A move started here keeps the focus in the drawing (see `after`).
+      const run = (f) => () => { from = 'drawing'; try { f(); } finally { from = null; } };
+      g.setAttribute('tabindex', items.length === cur ? '0' : '-1');
+      g.setAttribute('role', 'button');
+      g.setAttribute('aria-label', label);
+      items.push(g);
+      g.addEventListener('click', (e) => { if (e.detail <= 1) run(choose)(); });
+      if (open !== choose) g.addEventListener('dblclick', run(open));
+      g.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); run(open)(); }
+        else if (e.key === ' ') { e.preventDefault(); run(choose)(); }
+      });
+    }
     return {
+      interactive: interactive,
       node: el('div', { class: 'gcanvas' }, svg, tools),
       svg: svg,
       layer: layer,
@@ -121,27 +175,15 @@ window.beaconGraph = function (h) {
           const now = size();
           if (Math.abs(now[0] - done[0]) < 3 && Math.abs(now[1] - done[1]) < 3) return;
           done = now;
+          const focused = items.includes(document.activeElement);
+          items = [];
           layer.replaceChildren();
           draw();
+          if (focused && items[cur]) items[cur].focus({ preventScroll: true });
         });
         watch.observe(svg);
       },
     };
-  }
-
-  // A drawn node: focusable, Enter opens, a click or Space chooses.
-  function interactive(g, label, choose, open) {
-    // A move started here keeps the focus in the drawing (see `after`).
-    const run = (f) => () => { from = 'drawing'; try { f(); } finally { from = null; } };
-    g.setAttribute('tabindex', '0');
-    g.setAttribute('role', 'button');
-    g.setAttribute('aria-label', label);
-    g.addEventListener('click', run(choose));
-    g.addEventListener('dblclick', run(open));
-    g.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); run(open)(); }
-      else if (e.key === ' ') { e.preventDefault(); run(choose)(); }
-    });
   }
 
   // Hovering or focusing node i lights it, its edges and its neighbours and dims the rest; the
@@ -162,7 +204,7 @@ window.beaconGraph = function (h) {
     nodes.forEach((g, i) => {
       g.addEventListener('mouseenter', () => show(i, true));
       g.addEventListener('mouseleave', () => show(chosen, false));
-      g.addEventListener('focus', () => show(i, true));
+      g.addEventListener('focus', () => { if (g.matches(':focus-visible')) show(i, true); });
       g.addEventListener('blur', () => show(chosen, false));
     });
     return (i) => {
@@ -470,7 +512,8 @@ window.beaconGraph = function (h) {
   const section = (title, ...children) => el('section', { class: 'panel' },
     el('div', { class: 'panel-head' }, el('h2', { text: title })), ...children);
   const glist = (items) => el('ul', { class: 'plain glist' }, items.map((it) => el('li', {}, it)));
-  const open = (text, onclick) => el('button', { type: 'button', class: 'link', text: text, onclick: onclick });
+  // The second click of a double click is ignored: it lands on the list the first one drew.
+  const open = (text, onclick) => el('button', { type: 'button', class: 'link', text: text, onclick: (e) => { if (e.detail <= 1) onclick(); } });
   function more(shown, total, what) {
     return total > shown ? sentence(num(total - shown) + ' more ' + what + ' not listed (the daemon lists ' + num(shown) + ').') : null;
   }
@@ -701,7 +744,7 @@ window.beaconGraph = function (h) {
         svTitle(m.name + '\nkind: ' + (m.kind || 'none') + '\n' + plural(m.files, 'file') + ', ' + plural(m.symbols, 'symbol') +
           '\ndepends on ' + plural(deps(i).length, 'module') + ', used by ' + plural(users(i).length, 'module')),
         sv('circle', { class: 'shape', r: r.toFixed(1), fill: color(m.kind) }));
-      interactive(g, 'module ' + m.name + ', ' + (m.kind || 'no kind') + ', ' + plural(m.files, 'file'),
+      c.interactive(g, 'module ' + m.name + ', ' + (m.kind || 'no kind') + ', ' + plural(m.files, 'file'),
         () => choose(i), () => ctx.go('module', m.name));
       return g;
     });
@@ -786,7 +829,7 @@ window.beaconGraph = function (h) {
         svTitle(f.path + '\n' + f.kind + ', ' + plural(f.symbols, 'symbol') + '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file')),
         sv('circle', { class: 'shape', r: radius[i].toFixed(1), fill: FILE_COLORS[f.kind] || GREY }));
       const go = () => ctx.go('file', f.path);
-      interactive(g, 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, go, go);
+      c.interactive(g, 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, go, go);
       return g;
     });
     // Names for the files with most imports among the drawn ones, placed clear of each other.
@@ -823,7 +866,7 @@ window.beaconGraph = function (h) {
           svTitle(words), sv('rect', { class: 'shape', width: BW, height: BH }),
           sv('text', { x: 10, y: 15, class: 'name' }, clip(o.module || '(no module)', 21)),
           sv('text', { x: 10, y: 29, class: 'dim' }, 'in ' + num(o.in) + ' · out ' + num(o.out)));
-        if (o.module) { const go = () => ctx.go('module', o.module); interactive(g, 'module ' + o.module + ', ' + words, go, go); }
+        if (o.module) { const go = () => ctx.go('module', o.module); c.interactive(g, 'module ' + o.module + ', ' + words, go, go); }
         boxes.push(g);
       });
       if (rest) {
@@ -867,7 +910,7 @@ window.beaconGraph = function (h) {
         sv('text', { x: 232, y: 15, class: 'dim' }, s.start + '-' + s.end),
         sv('text', { x: CW - 10, y: 15, class: 'dim', 'text-anchor': 'end' }, s.uses + ' / ' + s.used_by));
       const go = () => ctx.go('symbol', v.path + ':' + s.start + '-' + s.end);
-      interactive(g, 'symbol ' + words, go, go);
+      c.interactive(g, 'symbol ' + words, go, go);
       parts.push(g);
     });
     // The two sides: importers on the left, imports on the right.
@@ -882,7 +925,7 @@ window.beaconGraph = function (h) {
           sv('text', { x: 10, y: 15, class: 'strong' }, clip(base(f.path), 28)),
           sv('text', { x: 10, y: 29, class: 'dim' }, clip((f.module ? f.module + ' · ' : '') + dir(f.path), 30)));
         const go = () => ctx.go('file', f.path);
-        interactive(g, 'file ' + f.path, go, go);
+        c.interactive(g, 'file ' + f.path, go, go);
         parts.push(g);
       });
       if (total > list.length) parts.push(sv('text', { class: 'dim', x: x + 4, y: list.length * (BH + BG) + 12 }, num(total - list.length) + ' more, not drawn'));
@@ -981,7 +1024,7 @@ window.beaconGraph = function (h) {
             sv('text', { x: 18, y: 14 }, clip(symName(n), 21)),
             sv('text', { x: SW - 10, y: 14, class: 'dim', 'text-anchor': 'end' }, clip(n.kind, 10)));
           const go = () => ctx.go('symbol', symTarget(n));
-          interactive(node, words, go, go);
+          c.interactive(node, words, go, go);
           parts.push(node);
         });
         gy += hh + GG;
