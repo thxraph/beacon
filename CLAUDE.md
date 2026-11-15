@@ -168,7 +168,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters.
 - `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), the importers and tests of a file, and the users and tests of a symbol.
 - `src/index/uses.rs`: a TS/JS blob's import bindings, exports and what each symbol uses, and their one-row encoding.
-- `src/symgraph.rs`: the symbol graph of a worktree's view, resolved through bindings and re-exports, and the cache of four.
+- `src/symgraph.rs`: the symbol graph of a worktree's view, resolved through bindings and re-exports, and the cache that keeps the graphs of four worktrees.
 - `src/graph.rs`: the `graph.*` daemon methods behind `beacon graph` and the page's graph, and their text.
 - `tests/graph.rs`: resolution, the graph following edits and worktrees, the cache, each `graph.*` method, the CLI, and the build timing (ignored).
 - `tests/impact.rs`: specifier resolution, impact for files and symbols, the budget cut, and the CLI.

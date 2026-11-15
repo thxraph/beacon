@@ -112,6 +112,18 @@ Added on 2026-11-14 on the user's request, after everything above was built: aud
 
 The worst of what was found: a malformed string in one file made every `locate` and `read` in that worktree fail; one unreadable file did the same; `read` could serve a file's old text within two seconds of an edit; a hook could wait on a stopping daemon for as long as another session's request ran (41 s measured); `beacon run` printed nothing and kept no log when it was killed; `beacon repo pause <name>` could pause a different repo; `beacon init` could write back a stale copy of Claude Code's settings.
 
+## The second audit
+
+Added on 2026-11-15 on the user's request ("is beacon fully audited? if not, audit, then use opus agents to debug, dedup, optimise"). It covers wave 7.3, which was built after the first audit.
+
+| Step | What | Result | Status |
+| --- | --- | --- | --- |
+| 9.1 Review | Three reviewers, one per area, each in its own worktree and reproducing what it could: the function index (extraction, the `uses` row); the symbol graph, its caches, `impact <symbol>` and the `graph.*` methods; the Graph tab (headless Edge over the DevTools protocol on synthetic repos) | 56 findings: P1 to P15, G1 to G23, U1 to U18. Found sound: the row decoding under 400,000 corrupt inputs, malformed source, the `graph.*` parameters, determinism, the page's CSP rules and its handling of names as text | Done |
+| 9.2 Fixes | Three Opus builders: `fix/audit2-index` (extraction and edge resolution), `fix/audit2-graph` (caches and answers, the daemon side of the page's symbol addresses), `fix/audit2-page` (the Graph tab). Each bug got a test that failed first; the page fixes were checked by probes | 55 fixed; P14 (a redundant test) left. Index version 6 to 7. Duplication removed: one name lookup for `impact` and `graph.symbol`, shared test selection, shared helpers, one list of derived-row deletes, the page's repeated builders. Measured on the 10,000-file corpus: graph rebuild 149 to 163 ms down to 95 to 108 ms; `graph.modules` 36 to 9 ms; `graph.find` 10 to 24 down to 5 to 9 ms; `impact <symbol>` 19 to 7 ms; extraction of the uses 1.4 to 1.5 down to 0.8 to 0.9 ms per file; a 1 MB file of 32,000 `require` lines 2,515 to 931 ms; a resize of a 200-file module drawing 1,654 to 231 ms of script | Done |
+| 9.3 Check | The three checks on both systems on the merged result; 1,185 answers on monorepo compared between the builds before and after, in scratch homes | All pass (378 tests on Windows, 377 on Linux). All 361 `impact` and all `locate` answers identical; graph answers differ by the new fields and by package sub-path imports now reaching the real file. The first comparison caught a regression in the sub-path rule, which was corrected and compared again. Cold index of monorepo unchanged (about 21 s), index file 52 MB as before | Done |
+
+The worst of what was found: a 24 KB file with a destructuring pattern nested 6,000 deep killed the daemon on every call in that worktree; both graphs stayed stale after a `never_index` edit, and a `graph.find` on the stale graph hid a file's symbols until the daemon restarted; a dynamic import inside one function captured that name for the whole file; the page opened the wrong symbol when two shared a line range, and a late answer could rewrite the address of a tab that had been left.
+
 ## What was learned about monorepo
 
 The spec's draft profile was checked against the repo on 2026-11-13.
