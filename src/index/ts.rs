@@ -69,7 +69,7 @@ fn default_export(value: Node, outer: Node, src: &[u8], out: &mut Out) {
             .map_or("default".to_string(), |n| node_text(src, n))
     };
     match value.kind() {
-        "function_expression" | "function" | "generator_function" => {
+        "function_expression" | "generator_function" => {
             out.push(
                 value,
                 with_body("function", name(), value, outer, true, src),
@@ -125,10 +125,7 @@ fn declaration(decl: Node, outer: Node, exported: bool, src: &[u8], out: &mut Ou
                 let is_function = d.child_by_field_name("value").is_some_and(|v| {
                     matches!(
                         v.kind(),
-                        "arrow_function"
-                            | "function_expression"
-                            | "function"
-                            | "generator_function"
+                        "arrow_function" | "function_expression" | "generator_function"
                     )
                 });
                 let kind = if is_function { "function" } else { "const" };
