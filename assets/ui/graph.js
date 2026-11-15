@@ -497,16 +497,18 @@ window.beaconGraph = function (h) {
   }
 
   // A curve from a node at (x1, y1) with radius r1 to one at (x2, y2): out of the side that
-  // faces the target; within one column, an arc out to the right.
-  function curve(x1, y1, r1, x2, y2, r2) {
+  // faces the target; within one column, an arc out to the right. `side` (1 or -1, for the two
+  // edges of a mutual dependency) bends the pair apart: one above and one below, or within a
+  // column one arc out to each side.
+  function curve(x1, y1, r1, x2, y2, r2, side) {
     if (Math.abs(x2 - x1) < 1) {
-      const bend = Math.min(56, 24 + Math.abs(y2 - y1) * 0.15);
-      return 'M' + (x1 + r1) + ',' + y1 + ' C' + (x1 + bend) + ',' + y1 + ' ' + (x2 + bend) + ',' + y2 + ' ' + (x2 + r2 + 1) + ',' + y2;
+      const s = side < 0 ? -1 : 1, bend = s * Math.min(56, 24 + Math.abs(y2 - y1) * 0.15);
+      return 'M' + (x1 + s * r1) + ',' + y1 + ' C' + (x1 + bend) + ',' + y1 + ' ' + (x2 + bend) + ',' + y2 + ' ' + (x2 + s * (r2 + 1)) + ',' + y2;
     }
-    const s = x2 > x1 ? 1 : -1;
+    const s = x2 > x1 ? 1 : -1, o = 14 * (side || 0);
     const sx = x1 + s * r1, ex = x2 - s * (r2 + 1);
     const d = Math.max(30, Math.abs(ex - sx) / 2);
-    return 'M' + sx + ',' + y1 + ' C' + (sx + s * d) + ',' + y1 + ' ' + (ex - s * d) + ',' + y2 + ' ' + ex + ',' + y2;
+    return 'M' + sx + ',' + (y1 + o * 0.3) + ' C' + (sx + s * d) + ',' + (y1 + o) + ' ' + (ex - s * d) + ',' + (y2 + o) + ' ' + ex + ',' + (y2 + o * 0.3);
   }
   // A link between two points, leaving and arriving horizontally.
   const link = (x1, y1, x2, y2) => {
@@ -724,27 +726,58 @@ window.beaconGraph = function (h) {
     const deps = (i) => edges.filter((x) => x.a === i);
     const users = (i) => edges.filter((x) => x.b === i);
     let light = () => {}, chosen = -1;
+    // Modules with a drawn edge are laid out in layers, the others in a grid beside or under them.
+    const linked = range(ms.length).filter((i) => edges.some((x) => x.a === i || x.b === i));
+    const lone = range(ms.length).filter((i) => !linked.includes(i));
+    const loneText = 'no import to or from another module (' + lone.length + ')';
+    const both = new Set(edges.map((x) => x.a + ' ' + x.b));
     // As many columns as suit the canvas's shape, then the columns spread out, or the rows, so
     // the drawing has the canvas's shape (each at most 2.5 times).
     c.paint(() => {
       const [W, H] = c.size(), aspect = W / H;
       const sizes = range(ms.length).map(size);
-      const cols = Math.max(2, Math.round(Math.sqrt(ms.length * aspect * mean(sizes.map((z) => z.h)) / (mean(sizes.map((z) => z.w)) + 70))));
-      const pos = layered(ms.length, edges.filter((x) => x.e.imports > 0), size, 70, cols);
-      const extent = () => [Math.min(...pos.map((p, i) => p.x - sizes[i].w / 2)), Math.min(...pos.map((p, i) => p.y - radius(ms[i]))),
-        Math.max(...pos.map((p, i) => p.x + sizes[i].w / 2)) + 40, Math.max(...pos.map((p, i) => p.y + radius(ms[i]) + 18))];
-      for (let pass = 0; pass < 2; pass++) {
-        const [x0, y0, x1, y1] = extent();
-        const widen = (x1 - x0) / (y1 - y0) < aspect;
-        const f = Math.min(2.5, widen ? aspect * (y1 - y0) / (x1 - x0) : (x1 - x0) / (aspect * (y1 - y0)));
-        const mid = widen ? (x0 + x1) / 2 : (y0 + y1) / 2;
-        for (const p of pos) { if (widen) p.x = mid + (p.x - mid) * f; else p.y = mid + (p.y - mid) * f; }
+      const extent = (ids) => [Math.min(...ids.map((i) => pos[i].x - sizes[i].w / 2)), Math.min(...ids.map((i) => pos[i].y - radius(ms[i]))),
+        Math.max(...ids.map((i) => pos[i].x + sizes[i].w / 2)) + 40, Math.max(...ids.map((i) => pos[i].y + radius(ms[i]) + 18))];
+      const pos = [];
+      if (linked.length) {
+        const k = new Map(linked.map((v, j) => [v, j]));
+        const cols = Math.max(2, Math.round(Math.sqrt(linked.length * aspect * mean(linked.map((i) => sizes[i].h)) / (mean(linked.map((i) => sizes[i].w)) + 70))));
+        layered(linked.length, edges.filter((x) => x.e.imports > 0).map((x) => ({ a: k.get(x.a), b: k.get(x.b) })), (j) => sizes[linked[j]], 70, cols)
+          .forEach((p, j) => { pos[linked[j]] = p; });
+        for (let pass = 0; pass < 2; pass++) {
+          const [x0, y0, x1, y1] = extent(linked);
+          const widen = (x1 - x0) / (y1 - y0) < aspect;
+          const f = Math.min(2.5, widen ? aspect * (y1 - y0) / (x1 - x0) : (x1 - x0) / (aspect * (y1 - y0)));
+          const mid = widen ? (x0 + x1) / 2 : (y0 + y1) / 2;
+          for (const i of linked) { const p = pos[i]; if (widen) p.x = mid + (p.x - mid) * f; else p.y = mid + (p.y - mid) * f; }
+        }
+      }
+      // The grid's columns, and whether it goes under the layers or beside them, are the ones
+      // that give the whole drawing the shape closest to the canvas's.
+      let grid = null;
+      if (lone.length) {
+        const cw = Math.max(...lone.map((i) => sizes[i].w)) + 16, ch = Math.max(...lone.map((i) => sizes[i].h)), HEAD = 22, GAP = 40;
+        const [x0, y0, x1, y1] = linked.length ? extent(linked) : [0, 0, 0, 0];
+        const gap = linked.length ? GAP : 0;
+        for (let n = 1; n <= lone.length; n++) {
+          const m = Math.ceil(lone.length / n);
+          for (const o of [{ under: true, cols: n, w: Math.max(x1 - x0, n * cw), h: y1 - y0 + gap + HEAD + m * ch },
+            { under: false, cols: m, w: x1 - x0 + gap + m * cw, h: Math.max(y1 - y0, HEAD + n * ch) }]) {
+            o.err = Math.abs(Math.log(o.w / o.h / aspect));
+            if (!grid || o.err < grid.err - 1e-9) grid = o;
+          }
+        }
+        const rows = Math.ceil(lone.length / grid.cols);
+        grid.x = grid.under ? (x0 + x1) / 2 - Math.min(lone.length, grid.cols) * cw / 2 : x1 + gap;
+        grid.y = grid.under ? y1 + gap : (y0 + y1) / 2 - (HEAD + rows * ch) / 2;
+        lone.forEach((i, j) => { pos[i] = { x: grid.x + (j % grid.cols) * cw + cw / 2, y: grid.y + HEAD + Math.floor(j / grid.cols) * ch + radius(ms[i]) + 4 }; });
       }
       const edgeEls = edges.map(({ a, b, e }) => {
         const w = e.imports > 0 ? Math.min(6, 1 + 0.8 * Math.log2(e.imports)) : 1;
         const words = e.from + ' → ' + e.to + ': ' + plural(e.imports, 'import') + ', ' + plural(e.uses, 'use') +
           (needs ? (e.declared ? (e.imports ? '; declared in the profile' : '; declared in the profile, no import') : '; not declared in the profile') : '');
-        return sv('path', { class: 'edge ' + style(e), d: curve(pos[a].x, pos[a].y, radius(ms[a]), pos[b].x, pos[b].y, radius(ms[b])),
+        const side = both.has(b + ' ' + a) ? (a < b ? 1 : -1) : 0;
+        return sv('path', { class: 'edge ' + style(e), d: curve(pos[a].x, pos[a].y, radius(ms[a]), pos[b].x, pos[b].y, radius(ms[b]), side),
           'stroke-width': w.toFixed(2) }, svTitle(words));
     });
     const nodeEls = ms.map((m, i) => {
@@ -759,8 +792,10 @@ window.beaconGraph = function (h) {
     });
     const labelEls = ms.map((m, i) => sv('text', { class: 'glabel halo', x: pos[i].x.toFixed(1), y: (pos[i].y + radius(m) + 13).toFixed(1),
       'text-anchor': 'middle' }, label(m)));
-    c.layer.append(sv('g', {}, edgeEls), sv('g', {}, nodeEls), sv('g', { 'aria-hidden': 'true' }, labelEls));
-    c.setBounds(...extent());
+    const gridLabel = grid ? sv('text', { class: 'dim', x: grid.x.toFixed(1), y: (grid.y + 12).toFixed(1) }, loneText) : null;
+    c.layer.append(sv('g', {}, edgeEls), sv('g', {}, nodeEls), sv('g', { 'aria-hidden': 'true' }, labelEls, gridLabel));
+    const [x0, y0, x1, y1] = extent(range(ms.length));
+    c.setBounds(Math.min(x0, grid ? grid.x : x0), Math.min(y0, grid ? grid.y : y0), Math.max(x1, grid ? grid.x + textW(loneText) : x1), y1);
     light = highlighter(c.svg, nodeEls, edgeEls, adjacency(ms.length, edges.map((x) => [x.a, x.b])), labelEls);
     c.fit(false, 0.9);
     if (chosen >= 0) light(chosen);
@@ -824,7 +859,10 @@ window.beaconGraph = function (h) {
     c.paint(() => {
       const [W, H] = c.size();
       const BW = 172, BH = 36, BG = 8, M = 12, TOOLS = 40;
-      const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
+      // On a canvas too narrow for the files between them, the module boxes are left out; the list has them.
+      let sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
+      const narrow = W - 2 * M - sides.filter((l) => l.length).length * (BW + 60) < 240;
+      if (narrow) sides = [[], []];
       const rowsFit = Math.max(2, Math.floor((H - 2 * M - TOOLS + BG) / (BH + BG)));
       const fx0 = sides[0].length ? M + BW + 60 : M + 8, fx1 = sides[1].length ? W - M - BW - 60 : W - M - 8;
       const lay = fileLayout(groups, radius, fx1 - fx0, H - 2 * M - TOOLS);
@@ -887,6 +925,7 @@ window.beaconGraph = function (h) {
           sv('text', { x: 10, y: 22, class: 'dim' }, num(rest) + ' more, in the list')));
       }
     });
+    if (narrow && v.outside.length) boxes.push(sv('text', { class: 'dim', x: M, y: M + 10 }, 'the modules around it are in the list'));
     c.layer.prepend(sv('g', {}, boxes));
     // A group too large for the canvas is pushed apart past its top or bottom: the opening
     // view then zooms out far enough to take it in.
