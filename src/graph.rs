@@ -4,7 +4,7 @@
 //! worktree's import graph and symbol graph; `render` turns it into the command's text. See
 //! docs/architecture.md#the-graph-methods.
 
-use crate::git::{self, Checkout, Hash};
+use crate::git::{self, Checkout};
 use crate::impact::Graph;
 use crate::ops::Ops;
 use crate::pointer;
@@ -65,7 +65,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             "graph.symbol" => cx.symbol(str_param(params, "target")?),
             "graph.find" => cx.find(
                 params["query"].as_str().unwrap_or_default(),
-                params["limit"].as_u64().map_or(FIND_LIMIT, |n| n as usize),
+                params["limit"]
+                    .as_u64()
+                    .map_or(FIND_LIMIT, |n| n.min(MAX_LIST as u64) as usize),
             ),
             _ => bail!("unknown method {method}"),
         }
@@ -137,14 +139,91 @@ impl Cx<'_> {
                     "name": s.name, "parent": s.parent, "kind": s.kind, "path": f.path,
                     "start": s.start, "end": s.end, "signature": s.signature,
                     "module": module, "exported": s.exported, "hash": hash,
+                    "target": self.target(id), "pointer": self.pointer(id),
                 })
             }
             None => json!({
                 "name": null, "parent": null, "kind": "file", "path": f.path,
                 "start": null, "end": null, "signature": null,
                 "module": module, "exported": false, "hash": hash,
+                "target": f.path, "pointer": f.path,
             }),
         }
+    }
+
+    /// A node's pointer line; a file's own node: its path.
+    fn pointer(&self, id: u32) -> String {
+        let n = self.sg.node(id);
+        let f = &self.sg.files()[n.file];
+        match n.symbol {
+            Some(k) => {
+                let s = f.symbol(k);
+                let body = pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), None);
+                pointer::format(&f.path, s.start, s.end, &body, &f.hash)
+            }
+            None => f.path.clone(),
+        }
+    }
+
+    /// The target that names node `id` alone. A file's own node: its path. A symbol:
+    /// `path:start-end#label`, `label` being its name or `Class.name`, then `#n` when it is the
+    /// n-th symbol of the file with those lines and that label (n > 1).
+    fn target(&self, id: u32) -> String {
+        let n = self.sg.node(id);
+        let f = &self.sg.files()[n.file];
+        let Some(k) = n.symbol else {
+            return f.path.clone();
+        };
+        let s = f.symbol(k);
+        let l = label(s);
+        let mut target = format!("{}:{}-{}#{l}", f.path, s.start, s.end);
+        let before = f
+            .symbols()
+            .take(k)
+            .filter(|x| x.start == s.start && x.end == s.end && label(x) == l)
+            .count();
+        if before > 0 {
+            target.push_str(&format!("#{}", before + 1));
+        }
+        target
+    }
+
+    /// The symbol node a target from `target` names, if `raw` is one.
+    fn by_target(&self, raw: &str) -> Option<u32> {
+        let sg = self.sg;
+        // The path may hold `#` and `:`, the label `#`: try each `#` after `:start-end`.
+        for (at, _) in raw.match_indices('#') {
+            let Some((path, range)) = raw[..at].rsplit_once(':') else {
+                continue;
+            };
+            let Some((Ok(start), Ok(end))) = range
+                .split_once('-')
+                .map(|(a, b)| (a.parse::<usize>(), b.parse::<usize>()))
+            else {
+                continue;
+            };
+            let Some(i) = sg.file_of(path) else {
+                continue;
+            };
+            let rest = &raw[at + 1..];
+            let wanted: Vec<(&str, usize)> = match rest.rsplit_once('#') {
+                Some((l, n)) if n.parse::<usize>().is_ok_and(|n| n > 1) => {
+                    vec![(rest, 1), (l, n.parse().unwrap_or(1))]
+                }
+                _ => vec![(rest, 1)],
+            };
+            for (l, nth) in wanted {
+                let hit = sg.files()[i]
+                    .symbols()
+                    .enumerate()
+                    .filter(|(_, x)| x.start == start && x.end == end && label(x) == l)
+                    .nth(nth - 1);
+                if let Some((k, _)) = hit {
+                    return Some(sg.symbol_node(i, k));
+                }
+            }
+        }
+        None
     }
 
     /// Nodes sorted by path then line (a file's own node first), the first `MAX_LIST` as JSON.
@@ -318,6 +397,7 @@ impl Cx<'_> {
                     "name": s.name, "parent": s.parent, "kind": s.kind,
                     "start": s.start, "end": s.end, "exported": s.exported,
                     "uses": self.sg.uses(n).len(), "used_by": self.sg.used_by(n).len(),
+                    "target": self.target(n), "pointer": self.pointer(n),
                 }));
             }
         }
@@ -345,10 +425,12 @@ impl Cx<'_> {
         }))
     }
 
-    /// The nodes a target names: a pointer or `path:start-end` (the innermost symbol holding the
-    /// range), `path:line` (the innermost symbol holding the line), a path (the file's own
-    /// node), `Class.method`, or a name (top-level symbols, else methods).
-    fn matches(&self, raw: &str) -> Result<Vec<u32>> {
+    /// The nodes a target names, and whether it is a pointer whose hash is not the file's: a
+    /// node's `target` (a path, the file's own node, or `path:start-end#label`), a pointer or
+    /// `path:start-end` (the innermost symbol holding the range), `path:line` (the innermost
+    /// symbol holding the line), a path, `Class.method`, or a name (top-level symbols, else
+    /// methods).
+    fn matches(&self, raw: &str) -> (Vec<u32>, bool) {
         let sg = self.sg;
         let innermost = |path: &str, start: usize, end: usize| -> Option<u32> {
             let i = sg.file_of(path)?;
@@ -360,26 +442,39 @@ impl Cx<'_> {
                 .map(|(k, _)| sg.symbol_node(i, k));
             Some(best.unwrap_or(sg.file_node(i)))
         };
+        if let Some(i) = sg.file_of(raw) {
+            return (vec![sg.file_node(i)], false);
+        }
+        if let Some(id) = self.by_target(raw) {
+            return (vec![id], false);
+        }
+        let raw = raw.trim();
         if let Ok(p) = pointer::parse(raw) {
-            return Ok(innermost(&p.path, p.start, p.end).into_iter().collect());
+            let stale = p.hash.as_ref().is_some_and(|h| {
+                sg.file_of(&p.path)
+                    .is_some_and(|i| !pointer::hex(&sg.files()[i].hash).starts_with(h.as_str()))
+            });
+            return (
+                innermost(&p.path, p.start, p.end).into_iter().collect(),
+                stale,
+            );
         }
         let path = pointer::normalize(raw);
         if let Some((p, line)) = path.rsplit_once(':')
             && let Ok(line) = line.parse::<usize>()
             && sg.file_of(p).is_some()
         {
-            return Ok(innermost(p, line, line).into_iter().collect());
+            return (innermost(p, line, line).into_iter().collect(), false);
         }
         if let Some(i) = sg.file_of(&path) {
-            return Ok(vec![sg.file_node(i)]);
+            return (vec![sg.file_node(i)], false);
         }
-        Ok(crate::impact::named(sg, raw).0)
+        (crate::impact::named(sg, raw).0, false)
     }
 
     fn symbol(&self, raw: &str) -> Result<Value> {
-        let raw = raw.trim();
         // Exported first, then by path and line, as `impact` orders its defining files.
-        let found = self.matches(raw)?;
+        let (found, stale) = self.matches(raw);
         let files: std::collections::HashSet<usize> =
             found.iter().map(|&id| self.sg.node(id).file).collect();
         // One file: its first match, the one `impact` answers for; several: none, the caller
@@ -394,11 +489,9 @@ impl Cx<'_> {
         };
         Ok(json!({
             "matches": found.iter().take(MAX_MATCHES).map(|&id| self.node(id)).collect::<Vec<_>>(),
-            "symbol": chosen.map(|id| {
-                let mut v = self.node(id);
-                v["pointer"] = json!(node_line(&v));
-                v
-            }),
+            "matches_total": found.len(),
+            "symbol": chosen.map(|id| self.node(id)),
+            "stale": stale,
             "uses": self.nodes(uses),
             "used_by": self.nodes(used_by),
             "uses_total": uses.len(),
@@ -409,7 +502,7 @@ impl Cx<'_> {
     fn find(&self, query: &str, limit: usize) -> Result<Value> {
         let query = query.trim();
         if query.is_empty() {
-            return Ok(json!({"symbols": [], "files": []}));
+            return Ok(json!({"symbols": [], "symbols_total": 0, "files": [], "files_total": 0}));
         }
         let sg = self.sg;
         let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
@@ -450,37 +543,34 @@ impl Cx<'_> {
         }
         hits.sort();
         let symbols: Vec<Value> = hits.iter().take(limit).map(|h| self.node(h.5)).collect();
-        let files: Vec<Value> = sg
+        let paths: Vec<&str> = sg
             .files()
             .iter()
             .filter(|f| f.path.to_ascii_lowercase().contains(&lower))
-            .take(limit)
-            .map(|f| path_entry(self.repo, &f.path))
+            .map(|f| f.path.as_str())
             .collect();
-        Ok(json!({"symbols": symbols, "files": files}))
+        let files: Vec<Value> = paths
+            .iter()
+            .take(limit)
+            .map(|p| {
+                let mut v = path_entry(self.repo, p);
+                v["target"] = json!(p);
+                v
+            })
+            .collect();
+        Ok(json!({
+            "symbols": symbols, "symbols_total": hits.len(),
+            "files": files, "files_total": paths.len(),
+        }))
     }
 }
 
-/// A node's pointer line, or a file's own node as its path.
-fn node_line(v: &Value) -> String {
-    let s = |k: &str| v[k].as_str().unwrap_or_default();
-    let n = |k: &str| v[k].as_u64().unwrap_or(0) as usize;
-    if v["name"].is_null() {
-        return s("path").to_string();
+/// A symbol's name, or a method's `Class.name`.
+fn label(s: &store::StoredSymbol) -> String {
+    match &s.parent {
+        Some(p) => format!("{p}.{}", s.name),
+        None => s.name.clone(),
     }
-    let body = pointer::symbol_body(s("signature"), s("name"), v["parent"].as_str(), None);
-    pointer::format(s("path"), n("start"), n("end"), &body, &hash_of(s("hash")))
-}
-
-fn hash_of(hex: &str) -> Hash {
-    let mut h = [0u8; 20];
-    for (i, b) in h.iter_mut().enumerate() {
-        *b = hex
-            .get(i * 2..i * 2 + 2)
-            .and_then(|p| u8::from_str_radix(p, 16).ok())
-            .unwrap_or(0);
-    }
-    h
 }
 
 fn arr(v: &Value) -> Vec<Value> {
@@ -608,13 +698,9 @@ pub fn render(method: &str, v: &Value) -> String {
             let symbols = arr(&v["symbols"]);
             out.push(format!("symbols ({}):", n(v, "symbols_total")));
             for s in &symbols {
-                let mut node = s.clone();
-                node["path"] = v["path"].clone();
-                node["hash"] = v["hash"].clone();
-                node["signature"] = s["name"].clone();
                 out.push(format!(
                     "  {}  uses {}, used by {}",
-                    node_line(&node),
+                    s["pointer"].as_str().unwrap_or_default(),
                     n(s, "uses"),
                     n(s, "used_by")
                 ));
@@ -639,6 +725,7 @@ pub fn render(method: &str, v: &Value) -> String {
             }
         }
         "graph.symbol" => {
+            let pointer = |v: &Value| v["pointer"].as_str().unwrap_or_default().to_string();
             let matches = arr(&v["matches"]);
             if v["symbol"].is_null() {
                 if matches.is_empty() {
@@ -646,12 +733,19 @@ pub fn render(method: &str, v: &Value) -> String {
                 } else {
                     out.push("several files define it; ask for one by its pointer:".to_string());
                     for m in &matches {
-                        out.push(format!("  {}", node_line(m)));
+                        out.push(format!("  {}", pointer(m)));
                     }
+                    more_line(&mut out, matches.len(), n(v, "matches_total"));
                 }
                 return out.join("\n");
             }
-            out.push(node_line(&v["symbol"]));
+            if v["stale"] == json!(true) {
+                out.push(format!(
+                    "stale pointer: {} changed since it was made; answered for the lines it names now",
+                    v["symbol"]["path"].as_str().unwrap_or_default()
+                ));
+            }
+            out.push(pointer(&v["symbol"]));
             for (key, total, title) in [
                 ("uses", "uses_total", "uses"),
                 ("used_by", "used_by_total", "used by"),
@@ -659,19 +753,32 @@ pub fn render(method: &str, v: &Value) -> String {
                 let list = arr(&v[key]);
                 out.push(format!("{title} ({}):", n(v, total)));
                 for node in &list {
-                    out.push(format!("  {}", node_line(node)));
+                    out.push(format!("  {}", pointer(node)));
                 }
                 more_line(&mut out, list.len(), n(v, total));
+            }
+            // The other symbols of the same file the target matched.
+            let total = n(v, "matches_total");
+            if total > 1 {
+                let chosen = &v["symbol"]["target"];
+                out.push(format!("other matches in this file ({}):", total - 1));
+                let others: Vec<&Value> =
+                    matches.iter().filter(|m| &m["target"] != chosen).collect();
+                for m in &others {
+                    out.push(format!("  {}", pointer(m)));
+                }
+                more_line(&mut out, others.len(), total - 1);
             }
         }
         "graph.find" => {
             let symbols = arr(&v["symbols"]);
-            out.push(format!("symbols ({}):", symbols.len()));
+            out.push(format!("symbols ({}):", n(v, "symbols_total")));
             for s in &symbols {
-                out.push(format!("  {}", node_line(s)));
+                out.push(format!("  {}", s["pointer"].as_str().unwrap_or_default()));
             }
+            more_line(&mut out, symbols.len(), n(v, "symbols_total"));
             let files = arr(&v["files"]);
-            out.push(format!("files ({}):", files.len()));
+            out.push(format!("files ({}):", n(v, "files_total")));
             for f in &files {
                 let module = f["module"]
                     .as_str()
@@ -681,6 +788,7 @@ pub fn render(method: &str, v: &Value) -> String {
                     f["path"].as_str().unwrap_or_default()
                 ));
             }
+            more_line(&mut out, files.len(), n(v, "files_total"));
         }
         _ => out.push(v.to_string()),
     }

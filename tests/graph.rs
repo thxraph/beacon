@@ -390,6 +390,11 @@ unassigned: 1 code or test file in no module"
             "symbols": [{
                 "name": "price", "parent": null, "kind": "function", "start": 1, "end": 3,
                 "exported": true, "uses": 0, "used_by": 2,
+                "target": "src/core/price.ts:1-3#price",
+                "pointer": format!(
+                    "src/core/price.ts:1-3  function price(n: number): number  [{}]",
+                    &hash[..7]
+                ),
             }],
             "imports": [],
             "importers": [
@@ -432,6 +437,7 @@ unassigned: 1 code or test file in no module"
             "name": null, "parent": null, "kind": "file", "path": "src/shop/cart.test.ts",
             "start": null, "end": null, "signature": null, "module": "shop", "exported": false,
             "hash": git(&repo, &["hash-object", "src/shop/cart.test.ts"]),
+            "target": "src/shop/cart.test.ts", "pointer": "src/shop/cart.test.ts",
         }])
     );
 
@@ -439,7 +445,7 @@ unassigned: 1 code or test file in no module"
     assert_eq!(found["symbols"][0]["name"], json!("price"));
     assert_eq!(
         found["files"],
-        json!([{"path": "src/core/price.ts", "module": "core"}])
+        json!([{"path": "src/core/price.ts", "module": "core", "target": "src/core/price.ts"}])
     );
 }
 
@@ -512,7 +518,7 @@ fn graph_symbol_gives_the_chosen_symbols_pointer_line() {
     // The line `beacon graph symbol` prints first, and one `read` takes.
     let text = beacon::graph::render("graph.symbol", &s);
     assert_eq!(text.lines().next(), s["symbol"]["pointer"].as_str());
-    // A file's own node: its path. Neighbours and matches carry no pointer.
+    // A file's own node: its path. Neighbours and matches carry theirs too.
     let f = ask(
         &ops,
         &repo,
@@ -520,7 +526,13 @@ fn graph_symbol_gives_the_chosen_symbols_pointer_line() {
         json!({"target": "src/shop/cart.test.ts"}),
     );
     assert_eq!(f["symbol"]["pointer"], json!("src/shop/cart.test.ts"));
-    assert!(s["used_by"][0].get("pointer").is_none(), "{s}");
+    assert_eq!(
+        s["used_by"][0]["pointer"],
+        json!(format!(
+            "src/admin/report.ts:3-3  const report = () => price(1);  [{}]",
+            &git(&repo, &["hash-object", "src/admin/report.ts"])[..7]
+        ))
+    );
 }
 
 #[test]
@@ -1093,4 +1105,184 @@ fn impact_and_graph_symbol_agree_on_what_a_name_names() {
             );
         }
     }
+}
+
+/// U1 (daemon side): every node of every `graph.*` answer carries a `target` that names that
+/// node alone, also when symbols share a line range or a name or path holds odd characters.
+#[test]
+fn every_node_has_a_target_that_names_it_alone() {
+    let (_dir, repo, home) = setup(
+        "targets",
+        &[
+            ("pkg/pair.ts", "export const aa = 1, bb = 2;\n"),
+            (
+                "pkg/oneline.ts",
+                "export class OneLine { m(): number { return 1; } }\n",
+            ),
+            ("pkg/two.ts", "class A { m() {} } class B { m() {} }\n"),
+            (
+                "odd dir/my#file é+%.ts",
+                "export function $weird_é() {\n  return 1;\n}\nexport class P {\n  #secret() {\n    return 1;\n  }\n  run() {\n    return this.#secret() + $weird_é();\n  }\n}\n",
+            ),
+            (
+                "pkg/use.ts",
+                "import { aa, bb } from './pair';\nimport { $weird_é } from '../odd dir/my#file é+%';\nexport function both() {\n  return aa + bb + $weird_é();\n}\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let mut nodes: Vec<Value> = Vec::new();
+    for path in [
+        "pkg/pair.ts",
+        "pkg/oneline.ts",
+        "pkg/two.ts",
+        "odd dir/my#file é+%.ts",
+        "pkg/use.ts",
+    ] {
+        let f = ask(&ops, &repo, "graph.file", json!({ "path": path }));
+        let symbols = f["symbols"].as_array().unwrap().clone();
+        assert!(!symbols.is_empty(), "{f}");
+        for mut s in symbols {
+            s["path"] = json!(path);
+            nodes.push(s);
+        }
+        // A file's own node: its path.
+        let own = ask(&ops, &repo, "graph.symbol", json!({ "target": path }));
+        assert_eq!(own["symbol"]["kind"], json!("file"), "{own}");
+        assert_eq!(own["symbol"]["target"], json!(path));
+    }
+    let both = ask(&ops, &repo, "graph.symbol", json!({"target": "both"}));
+    nodes.extend(both["uses"].as_array().unwrap().iter().cloned());
+    nodes.push(both["symbol"].clone());
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "m"}));
+    nodes.extend(found["symbols"].as_array().unwrap().iter().cloned());
+    let found = ask(&ops, &repo, "graph.find", json!({"query": "odd"}));
+    assert_eq!(found["files"][0]["target"], json!("odd dir/my#file é+%.ts"));
+    let mut targets = std::collections::HashSet::new();
+    for n in &nodes {
+        let target = n["target"].as_str().unwrap_or_else(|| panic!("{n}"));
+        targets.insert(target.to_string());
+        let v = ask(&ops, &repo, "graph.symbol", json!({ "target": target }));
+        let s = &v["symbol"];
+        assert_eq!(
+            (
+                &s["path"],
+                &s["name"],
+                &s["parent"],
+                &s["start"],
+                &s["target"]
+            ),
+            (
+                &n["path"],
+                &n["name"],
+                &n["parent"],
+                &n["start"],
+                &json!(target)
+            ),
+            "{target}: {v}"
+        );
+        assert!(
+            s["pointer"].as_str().unwrap().contains("  ["),
+            "{target}: {v}"
+        );
+    }
+    // aa and bb, OneLine and OneLine.m, A.m and B.m each have their own target.
+    for t in [
+        "pkg/pair.ts:1-1#aa",
+        "pkg/pair.ts:1-1#bb",
+        "pkg/oneline.ts:1-1#OneLine",
+        "pkg/oneline.ts:1-1#OneLine.m",
+        "pkg/two.ts:1-1#A.m",
+        "pkg/two.ts:1-1#B.m",
+    ] {
+        assert!(targets.contains(t), "{t}: {targets:?}");
+    }
+}
+
+/// G8: several matches in one file are named; `matches` and `graph.find` give totals.
+#[test]
+fn graph_symbol_and_find_give_totals_and_name_other_matches() {
+    let mut files: Vec<(String, String)> = vec![(
+        "src/two.ts".into(),
+        "class One {\n  run() {}\n}\nclass Two {\n  run() {}\n}\n".into(),
+    )];
+    for i in 0..5 {
+        files.push((
+            format!("src/user{i}.ts"),
+            format!("export function user{i}() {{}}\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("totals", &refs);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.symbol", json!({"target": "run"}));
+    assert_eq!(v["symbol"]["parent"], json!("One"));
+    assert_eq!(v["matches_total"], json!(2));
+    let text = beacon::graph::render("graph.symbol", &v);
+    let two = v["matches"][1]["pointer"].as_str().unwrap();
+    assert!(two.contains("Two.run"), "{v}");
+    assert!(
+        text.ends_with(&format!("other matches in this file (1):\n  {two}")),
+        "{text}"
+    );
+    let found = ask(
+        &ops,
+        &repo,
+        "graph.find",
+        json!({"query": "user", "limit": 2}),
+    );
+    assert_eq!(found["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(found["symbols_total"], json!(5));
+    assert_eq!(found["files_total"], json!(5));
+    let text = beacon::graph::render("graph.find", &found);
+    assert!(text.starts_with("symbols (5):\n"), "{text}");
+    assert!(text.contains("\n  … 3 more\nfiles (5):\n"), "{text}");
+}
+
+/// G11: a pointer whose hash is not the file's is answered and said to be stale; `limit` is
+/// capped at 100.
+#[test]
+fn a_stale_pointer_is_answered_and_said_to_be_stale() {
+    let mut files: Vec<(String, String)> = vec![(
+        "src/a.ts".into(),
+        "export function alpha() {\n  return 1;\n}\n".into(),
+    )];
+    for i in 0..120 {
+        files.push((
+            format!("src/x{i:03}.ts"),
+            format!("export const x{i:03} = 1;\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("stale_pointer", &refs);
+    let ops = Ops::open(&home).unwrap();
+    let fresh = ask(&ops, &repo, "graph.symbol", json!({"target": "alpha"}));
+    let pointer = fresh["symbol"]["pointer"].as_str().unwrap().to_string();
+    let v = ask(&ops, &repo, "graph.symbol", json!({ "target": pointer }));
+    assert_eq!(v["stale"], json!(false));
+    let old = format!("{}[0000000]", &pointer[..pointer.len() - 9]);
+    let v = ask(&ops, &repo, "graph.symbol", json!({ "target": old }));
+    assert_eq!(v["symbol"]["name"], json!("alpha"));
+    assert_eq!(v["stale"], json!(true));
+    let text = beacon::graph::render("graph.symbol", &v);
+    assert_eq!(
+        text.lines().next(),
+        Some(
+            "stale pointer: src/a.ts changed since it was made; answered for the lines it names now"
+        )
+    );
+    let all = ask(
+        &ops,
+        &repo,
+        "graph.find",
+        json!({"query": "x", "limit": u64::MAX}),
+    );
+    assert_eq!(all["symbols"].as_array().unwrap().len(), 100);
+    assert_eq!(all["files"].as_array().unwrap().len(), 100);
 }
