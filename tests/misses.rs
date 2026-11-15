@@ -429,7 +429,7 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
         "4 whole reads of indexed code or test files over 16 KB returned 78.1 KB (about 20,000 tokens)."
     );
     assert!(
-        text.contains("- 2 of 5 sessions and subagent runs in tracked repos called Beacon; 1 of 3 `locate` answers with pointers were not followed."),
+        text.contains("- 2 of 5 sessions and subagent runs in tracked repos called Beacon; 1 of 3 locate answers with pointers were not followed."),
         "{text}"
     );
     assert!(text.contains("| shop | 5 | 1,070 | 267 |"), "{text}");

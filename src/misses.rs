@@ -944,7 +944,7 @@ fn summary(t: &Figures) -> Vec<String> {
     if t.locate_with_pointers > 0 {
         let _ = write!(
             last,
-            "; {} of {} `locate` answers with pointers were not followed",
+            "; {} of {} locate answers with pointers were not followed",
             n(t.locate_not_followed),
             n(t.locate_with_pointers)
         );
