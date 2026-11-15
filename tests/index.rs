@@ -770,9 +770,12 @@ export class Repo<Entity> {
     let u = Extractor::default().extract("d.ts", src.as_bytes()).uses;
     assert_eq!(u.uses, []);
     let u = Extractor::default()
-        .extract("e.ts", b"function foo() {}
+        .extract(
+            "e.ts",
+            b"function foo() {}
 export = foo;
-")
+",
+        )
         .uses;
     assert_eq!(u.uses, []);
     // A lowercase JSX tag is an HTML element, not the top-level `label`; `<Card/>` is a use.
