@@ -230,15 +230,21 @@ impl SymbolGraph {
             type Bound = (Option<u32>, Option<usize>, bool);
             let mut bound: HashMap<(Option<u32>, &str), Bound> = HashMap::new();
             for b in &u.bindings {
-                let file = data.resolve(&mut state, f, &b.spec);
-                let reached = file.map(|h| {
-                    if b.imported == "*" {
-                        g.file_node(h)
-                    } else {
-                        data.find_top(&mut state, h, &b.imported)
-                            .unwrap_or(g.file_node(h))
+                let (file, reached) = match data.resolve(&mut state, f, &b.spec) {
+                    Some((h, true)) => {
+                        let reached = if b.imported == "*" {
+                            g.file_node(h)
+                        } else {
+                            data.find_top(&mut state, h, &b.imported)
+                                .unwrap_or(g.file_node(h))
+                        };
+                        (Some(h), Some(reached))
                     }
-                });
+                    // A sub-path of a workspace package that names no file: the package's
+                    // entry file, its exports not looked at.
+                    Some((h, false)) => (None, Some(g.file_node(h))),
+                    None => (None, None),
+                };
                 bound.entry((b.owner, b.local.as_str())).or_insert((
                     reached,
                     file,
@@ -338,19 +344,22 @@ struct Data<'a> {
 struct State {
     buf: String,
     memo: Vec<HashMap<String, Option<u32>>>,
-    /// Per file, the file each of its export rows' specifiers names, resolved on first need.
-    targets: Vec<Option<Rc<Vec<Option<usize>>>>>,
+    /// Per file, the file each of its export rows' specifiers names (`Data::resolve`), resolved
+    /// on first need.
+    targets: Vec<Option<Rc<Vec<Option<(usize, bool)>>>>>,
     /// Per file, the lookup that last visited it.
     visited: Vec<u32>,
     lookup: u32,
 }
 
 impl Data<'_> {
-    /// The graph file a specifier written in `from` names, through `impact::resolve`.
-    fn resolve(&self, state: &mut State, from: usize, spec: &str) -> Option<usize> {
+    /// The graph file a specifier written in `from` names, through `impact::resolve_file`, and
+    /// whether it is the file named (not a workspace package's entry standing in for it).
+    fn resolve(&self, state: &mut State, from: usize, spec: &str) -> Option<(usize, bool)> {
         let path = &self.graph.files[from].path;
-        let to = impact::resolve(path, spec, &self.paths, self.entries, &mut state.buf)?;
-        self.index.get(to).copied()
+        let (to, exact) =
+            impact::resolve_file(path, spec, &self.paths, self.entries, &mut state.buf)?;
+        self.index.get(to).map(|&h| (h, exact))
     }
 
     /// The node the export `name` of file `g` stands for, remembered per file and name.
@@ -365,11 +374,11 @@ impl Data<'_> {
     }
 
     /// The files the export rows of `g` name, in row order.
-    fn targets(&self, state: &mut State, g: usize) -> Rc<Vec<Option<usize>>> {
+    fn targets(&self, state: &mut State, g: usize) -> Rc<Vec<Option<(usize, bool)>>> {
         if let Some(t) = &state.targets[g] {
             return t.clone();
         }
-        let t: Rc<Vec<Option<usize>>> = Rc::new(
+        let t: Rc<Vec<Option<(usize, bool)>>> = Rc::new(
             self.uses[g]
                 .exports
                 .iter()
@@ -407,8 +416,8 @@ impl Data<'_> {
                         return Some(self.graph.symbol_node(g, k));
                     }
                 }
-                (Some(_), Some(h)) => {
-                    if e.target == "*" {
+                (Some(_), Some((h, exact))) => {
+                    if e.target == "*" || !exact {
                         return Some(self.graph.file_node(*h));
                     }
                     // Another name: a file seen while looking for this one may hold it.
@@ -424,7 +433,7 @@ impl Data<'_> {
         if name != "default" {
             for (e, target) in rows.iter().zip(targets.iter()) {
                 if e.name == "*"
-                    && let Some(h) = target
+                    && let Some((h, true)) = target
                     && let Some(found) = self.find(state, *h, name, depth + 1)
                 {
                     return Some(found);

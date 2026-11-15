@@ -288,6 +288,52 @@ export function u() { return h(); }
 }
 
 #[test]
+fn a_sub_path_of_a_workspace_package_reaches_the_file_it_names() {
+    let files = [
+        (
+            "pnpm-workspace.yaml",
+            "packages:
+  - 'packages/*'
+",
+        ),
+        (
+            "packages/kit/package.json",
+            "{\"name\": \"@acme/kit\"}
+",
+        ),
+        (
+            "packages/kit/src/index.ts",
+            "export function helper() {}
+export function only() {}
+",
+        ),
+        (
+            "packages/kit/src/deep.ts",
+            "export function helper() {}
+export function only() {}
+",
+        ),
+        (
+            "src/user.ts",
+            "import { helper, only } from '@acme/kit/src/deep';
+import { helper as h2 } from '@acme/kit/src/gone';
+export function u() { return helper(); }
+export function v() { return only(); }
+export function w() { return h2(); }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("sub-path", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let u = |name: &str| uses(&sg, "src/user.ts", Some(name));
+    assert_eq!(u("u"), ["packages/kit/src/deep.ts#helper"]);
+    assert_eq!(u("v"), ["packages/kit/src/deep.ts#only"]);
+    // No such file: the package's entry file, its symbols not looked at.
+    assert_eq!(u("w"), ["packages/kit/src/index.ts"]);
+}
+
+#[test]
 fn a_binding_to_no_file_of_the_graph_falls_back_to_the_top_level_symbol() {
     let files = [
         (
@@ -297,8 +343,11 @@ const cfg = require('./data.json');
 function f() { return path.join(cfg.a); }
 ",
         ),
-        ("src/data.json", "{\"a\": 1}
-"),
+        (
+            "src/data.json",
+            "{\"a\": 1}
+",
+        ),
     ];
     let (_dir, repo, home) = setup("no-file", &files);
     let mut store = Store::open(&home.join("index.db")).unwrap();
@@ -318,12 +367,21 @@ fn a_file_seen_for_one_name_is_looked_at_again_for_another() {
 export * from './b';
 ",
         ),
-        ("src/a.ts", "export * from './c';
-"),
-        ("src/b.ts", "export { baz as bar } from './c';
-"),
-        ("src/c.ts", "export const baz = 1;
-"),
+        (
+            "src/a.ts",
+            "export * from './c';
+",
+        ),
+        (
+            "src/b.ts",
+            "export { baz as bar } from './c';
+",
+        ),
+        (
+            "src/c.ts",
+            "export const baz = 1;
+",
+        ),
         (
             "src/user.ts",
             "import { bar } from './barrel';

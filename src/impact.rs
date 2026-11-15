@@ -59,7 +59,7 @@ impl Graph {
             crate::modules::workspace_packages(checkout, &files)?
                 .into_iter()
                 .filter_map(|(name, dir)| {
-                    ["src/index.ts", "src/index.tsx", "index.ts", "index.js"]
+                    ENTRY_FILES
                         .iter()
                         .map(|e| format!("{dir}/{e}"))
                         .find(|p| paths.contains(p.as_str()))
@@ -147,7 +147,8 @@ impl Graph {
 
 /// The file of the view a specifier written in `from` names: a relative path, tried as
 /// written, with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a
-/// folder's index; or a workspace package name, or a sub-path of one, for its entry file.
+/// folder's index; or a workspace package name for its entry file, or a sub-path of one for the
+/// file it names inside the package's folder, tried the same way, else for the entry file.
 /// Anything else is not resolved. `buf` is scratch space.
 pub fn resolve<'a>(
     from: &str,
@@ -156,70 +157,104 @@ pub fn resolve<'a>(
     entries: &'a HashMap<String, String>,
     buf: &mut String,
 ) -> Option<&'a str> {
+    resolve_file(from, spec, paths, entries, buf).map(|(file, _)| file)
+}
+
+/// `resolve`, and whether the file is the one the specifier names: false for a sub-path of a
+/// workspace package that names no file, which gives the package's entry file.
+pub fn resolve_file<'a>(
+    from: &str,
+    spec: &str,
+    paths: &HashSet<&'a str>,
+    entries: &'a HashMap<String, String>,
+    buf: &mut String,
+) -> Option<(&'a str, bool)> {
     if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
         let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
-        let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-        for seg in spec.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop()?;
-                }
-                s => parts.push(s),
-            }
-        }
-        buf.clear();
-        for (i, p) in parts.iter().enumerate() {
-            if i > 0 {
-                buf.push('/');
-            }
-            buf.push_str(p);
-        }
-        let base = buf.len();
-        let try_with = |buf: &mut String, keep: usize, end: &str| -> Option<&'a str> {
-            buf.truncate(keep);
-            buf.push_str(end);
-            paths.get(buf.as_str()).copied()
-        };
-        if let Some(hit) = try_with(buf, base, "") {
-            return Some(hit);
-        }
-        for js in [".js", ".jsx"] {
-            if buf.ends_with(js) {
-                let stem = base - js.len();
-                for ts in [".ts", ".tsx"] {
-                    if let Some(hit) = try_with(buf, stem, ts) {
-                        return Some(hit);
-                    }
-                }
-                // Back to the path as written.
-                buf.truncate(stem);
-                buf.push_str(js);
-            }
-        }
-        for ext in [".ts", ".tsx", ".js", ".jsx", ".mjs"] {
-            if let Some(hit) = try_with(buf, base, ext) {
-                return Some(hit);
-            }
-        }
-        buf.truncate(base);
-        if base > 0 {
-            buf.push('/');
-        }
-        let folder = buf.len();
-        for index in ["index.ts", "index.tsx", "index.js"] {
-            if let Some(hit) = try_with(buf, folder, index) {
-                return Some(hit);
-            }
-        }
-        return None;
+        return file_at(dir, spec, paths, buf).map(|f| (f, true));
     }
     if let Some(entry) = entries.get(spec) {
-        return Some(entry);
+        return Some((entry, true));
     }
-    spec.match_indices('/')
-        .find_map(|(i, _)| entries.get(&spec[..i]))
-        .map(String::as_str)
+    let (at, entry) = spec
+        .match_indices('/')
+        .find_map(|(i, _)| entries.get(&spec[..i]).map(|e| (i, e)))?;
+    let dir = ENTRY_FILES
+        .iter()
+        .find_map(|e| entry.strip_suffix(e))
+        .map_or("", |d| d.trim_end_matches('/'));
+    Some(match file_at(dir, &spec[at + 1..], paths, buf) {
+        Some(file) => (file, true),
+        None => (entry.as_str(), false),
+    })
+}
+
+/// A workspace package's entry file, the first of these its folder holds.
+const ENTRY_FILES: [&str; 4] = ["src/index.ts", "src/index.tsx", "index.ts", "index.js"];
+
+/// The file of `paths` the relative path `rel` names from the folder `dir`, tried as written,
+/// with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a folder's index.
+fn file_at<'a>(
+    dir: &str,
+    rel: &str,
+    paths: &HashSet<&'a str>,
+    buf: &mut String,
+) -> Option<&'a str> {
+    let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    buf.clear();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            buf.push('/');
+        }
+        buf.push_str(p);
+    }
+    let base = buf.len();
+    let try_with = |buf: &mut String, keep: usize, end: &str| -> Option<&'a str> {
+        buf.truncate(keep);
+        buf.push_str(end);
+        paths.get(buf.as_str()).copied()
+    };
+    if let Some(hit) = try_with(buf, base, "") {
+        return Some(hit);
+    }
+    for js in [".js", ".jsx"] {
+        if buf.ends_with(js) {
+            let stem = base - js.len();
+            for ts in [".ts", ".tsx"] {
+                if let Some(hit) = try_with(buf, stem, ts) {
+                    return Some(hit);
+                }
+            }
+            // Back to the path as written.
+            buf.truncate(stem);
+            buf.push_str(js);
+        }
+    }
+    for ext in [".ts", ".tsx", ".js", ".jsx", ".mjs"] {
+        if let Some(hit) = try_with(buf, base, ext) {
+            return Some(hit);
+        }
+    }
+    buf.truncate(base);
+    if base > 0 {
+        buf.push('/');
+    }
+    let folder = buf.len();
+    for index in ["index.ts", "index.tsx", "index.js"] {
+        if let Some(hit) = try_with(buf, folder, index) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 /// What one file or symbol contributes to the answer.
