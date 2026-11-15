@@ -48,3 +48,7 @@ The constraints: decision 0007's rule that a blob's rows are derived from the bl
 - The graph is rebuilt whole after any change of the view; an edit in a large repo costs one build on the next `impact <symbol>` or `graph.*` call.
 - Four graphs of 10,000 files fit easily in the memory target; a repo many times larger would make the cap the knob (`symgraph::KEEP`).
 - `symbol.exported` is false for a symbol exported only through `export { a }`; the resolution handles it through the export row, but the flag itself still says what it said before.
+
+## Changes
+
+- 2026-11-15 (second audit P1, P11): the names a binding pattern declares are collected with a stack of their own, not by recursion, and the program's top-level statements (those inside error nodes too) by a cursor walk, built once for the symbols and the uses. A parameter pattern nested 6,000 levels deep (`{a:{a:…}}`, a 24 KB file) had overflowed the daemon's stack, which no `catch_unwind` catches, so the daemon died on every call in that worktree, and requests of other repos with it.

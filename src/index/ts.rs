@@ -6,12 +6,12 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
+    let statements = statements(tree.root_node());
     let mut out = Out::default();
-    top_level(tree.root_node(), src, &mut out);
+    top_level(&statements, src, &mut out);
     let mut imports_found = Vec::new();
     imports(tree.root_node(), src, &mut imports_found);
     let mut uses = Uses::default();
-    let statements = statements(tree.root_node());
     for st in &statements {
         if st.kind() == "import_statement" {
             bindings(*st, src, &mut uses.bindings);
@@ -46,13 +46,10 @@ impl Out {
     }
 }
 
-/// Statements of the program; statements inside a top-level error node are still looked at.
-fn top_level(node: Node, src: &[u8], out: &mut Out) {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.is_error() {
-            top_level(child, src, out);
-        } else if child.kind() == "export_statement" {
+/// The symbols of the program's statements.
+fn top_level(statements: &[Node], src: &[u8], out: &mut Out) {
+    for &child in statements {
+        if child.kind() == "export_statement" {
             if let Some(decl) = child.child_by_field_name("declaration") {
                 declaration(decl, child, true, src, out);
             } else if let Some(value) = child.child_by_field_name("value") {
@@ -333,18 +330,29 @@ fn string_value(node: Node, src: &[u8]) -> Option<String> {
     None
 }
 
-/// The program's statements, those inside a top-level error node included.
+/// The program's statements in source order, those inside a top-level error node (at any
+/// depth) included. A cursor walk: error nodes can nest deeper than a thread's stack.
 fn statements(root: Node) -> Vec<Node> {
     let mut out = Vec::new();
     let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        if child.is_error() {
-            out.extend(statements(child));
-        } else {
-            out.push(child);
+    if !cursor.goto_first_child() {
+        return out;
+    }
+    loop {
+        let node = cursor.node();
+        if node.is_error() {
+            if cursor.goto_first_child() {
+                continue;
+            }
+        } else if node.is_named() {
+            out.push(node);
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return out;
+            }
         }
     }
-    out
 }
 
 /// An import or export name: an identifier, or a string literal's text.
@@ -722,29 +730,28 @@ fn declares<'t>(
     }
 }
 
-/// The identifiers a binding pattern declares; default values are not part of it.
+/// The identifiers a binding pattern declares; default values are not part of it. Walked with
+/// a stack of its own: a pattern can be nested deeper than a thread's stack.
 fn pattern_names<'t>(node: Node<'t>, out: &mut Vec<Node<'t>>) {
-    match node.kind() {
-        "identifier" | "type_identifier" | "shorthand_property_identifier_pattern" => {
-            out.push(node)
-        }
-        "object_pattern" | "array_pattern" | "rest_pattern" => {
-            let mut cursor = node.walk();
-            for c in node.named_children(&mut cursor) {
-                pattern_names(c, out);
+    let mut todo = vec![node];
+    while let Some(node) = todo.pop() {
+        match node.kind() {
+            "identifier" | "type_identifier" | "shorthand_property_identifier_pattern" => {
+                out.push(node)
             }
-        }
-        "pair_pattern" => {
-            if let Some(v) = node.child_by_field_name("value") {
-                pattern_names(v, out);
+            "object_pattern" | "array_pattern" | "rest_pattern" => {
+                let mut cursor = node.walk();
+                let at = todo.len();
+                todo.extend(node.named_children(&mut cursor));
+                // Popped in source order.
+                todo[at..].reverse();
             }
-        }
-        "assignment_pattern" | "object_assignment_pattern" => {
-            if let Some(l) = node.child_by_field_name("left") {
-                pattern_names(l, out);
+            "pair_pattern" => todo.extend(node.child_by_field_name("value")),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                todo.extend(node.child_by_field_name("left"))
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 

@@ -689,6 +689,27 @@ fn uses_of_a_file_with_a_syntax_error() {
     );
 }
 
+#[test]
+fn a_pattern_nested_deeper_than_the_stack_does_not_overflow_it() {
+    let depth = 30_000;
+    let object = format!(
+        "export function f({}a{}) {{}}\nexport function after() {{}}\n",
+        "{a:".repeat(depth),
+        "}".repeat(depth)
+    );
+    let array = format!(
+        "const {}a{} = x;\nconst {}b{} = require('./b');\nexport function after() {{}}\n",
+        "[".repeat(depth),
+        "]".repeat(depth),
+        "[".repeat(depth),
+        "]".repeat(depth)
+    );
+    for src in [object, array] {
+        let got = Extractor::default().extract("deep.ts", src.as_bytes());
+        assert!(got.symbols.iter().any(|s| s.name == "after"));
+    }
+}
+
 // --- Indexing throwaway repositories ---
 
 fn hash_object(dir: &Path, file: &str) -> Hash {
