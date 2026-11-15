@@ -1,6 +1,7 @@
 //! The daemon methods behind `beacon stats` and the page's statistics tabs: what Beacon holds
 //! (`stats.overview`), how it was used (`stats.activity`), the newest baseline
-//! (`stats.baseline`) and the newest benchmark results (`stats.bench`). Each answers JSON from
+//! (`stats.baseline`), the newest benchmark results (`stats.bench`) and the misses reports
+//! (`stats.misses`). Each answers JSON from
 //! data Beacon already records; `render` turns it into the command's text. See docs/ui.md.
 
 use crate::ops::Ops;
@@ -19,6 +20,7 @@ const METHODS: &[&str] = &[
     "stats.activity",
     "stats.baseline",
     "stats.bench",
+    "stats.misses",
 ];
 
 /// Whether `method` is one of this module's.
@@ -32,6 +34,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         "stats.activity" => activity(ops, params),
         "stats.baseline" => baseline(ops.home()),
         "stats.bench" => bench(ops.home()),
+        "stats.misses" => misses(ops.home()),
         _ => bail!("unknown method {method}"),
     }
 }
@@ -484,20 +487,26 @@ fn no_hooks(ever: bool) -> Value {
     json!({"recorded": false, "reason": reason})
 }
 
-/// The newest file in `dir` named `baseline-<date><ext>`.
-fn newest_report(dir: &Path, ext: &str) -> Option<(PathBuf, String)> {
-    std::fs::read_dir(dir)
-        .ok()?
+/// The files in `dir` named `<prefix><date><ext>` with their dates, newest first.
+fn reports(dir: &Path, prefix: &str, ext: &str) -> Vec<(PathBuf, String)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(PathBuf, String)> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let date = name
-                .strip_prefix("baseline-")?
-                .strip_suffix(ext)?
-                .to_string();
+            let date = name.strip_prefix(prefix)?.strip_suffix(ext)?.to_string();
             Some((e.path(), date))
         })
-        .max_by(|a, b| a.1.cmp(&b.1))
+        .collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found
+}
+
+/// The newest file in `dir` named `baseline-<date><ext>`.
+fn newest_report(dir: &Path, ext: &str) -> Option<(PathBuf, String)> {
+    reports(dir, "baseline-", ext).into_iter().next()
 }
 
 fn baseline(home: &Path) -> Result<Value> {
@@ -521,6 +530,26 @@ fn baseline(home: &Path) -> Result<Value> {
         "markdown": markdown.map(|(f, d)| json!({"file": f.to_string_lossy(), "date": d})),
         "message": message,
     }))
+}
+
+/// Every `misses-<date>.json` that `beacon misses` wrote, newest first, and the newest one's
+/// figures.
+fn misses(home: &Path) -> Result<Value> {
+    let list = reports(&home.join("reports"), "misses-", ".json");
+    let names: Vec<Value> = list
+        .iter()
+        .map(|(f, d)| json!({"file": f.to_string_lossy(), "date": d}))
+        .collect();
+    let Some((file, date)) = list.first() else {
+        return Ok(json!({
+            "file": null,
+            "reports": names,
+            "message": "no misses report yet; run `beacon misses`",
+        }));
+    };
+    let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
+    let report: Value = serde_json::from_str(&text).with_context(|| file.display().to_string())?;
+    Ok(json!({"file": file.to_string_lossy(), "date": date, "report": report, "reports": names}))
 }
 
 /// One benchmark run as `stats.bench` shows it.
@@ -907,6 +936,19 @@ pub fn render(method: &str, v: &Value) -> String {
                     })
                     .collect(),
             );
+        }
+        "stats.misses" => {
+            let Some(r) = v["report"].as_object() else {
+                return v["message"].as_str().unwrap_or_default().to_string();
+            };
+            o.push_str(&format!(
+                "misses report of {} ({})
+
+",
+                v["date"].as_str().unwrap_or_default(),
+                v["file"].as_str().unwrap_or_default()
+            ));
+            o.push_str(&crate::misses::render(&Value::Object(r.clone())));
         }
         "stats.bench" => {
             let suites = arr(&v["suites"]);

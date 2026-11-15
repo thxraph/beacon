@@ -119,6 +119,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/filekind.rs`: classifies a path as code, test, docs, config, migration, generated or other.
 - `src/transcript.rs`: summarises one Claude Code session transcript into token, tool and read figures.
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
+- `src/misses.rs`: `beacon misses`: from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON.
 - `src/report.rs`: Markdown table, number formatting and percentile helpers shared by the reports.
 - `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
 - `src/home.rs`: Beacon's state folder: `BEACON_HOME` or `~/.beacon`.
@@ -194,6 +195,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/cli.rs`: tests that run the built binary.
 - `src/lib.rs`: the library crate's module list; `src/main.rs` and the tests use Beacon through it.
 - `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
+- `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, `--repo`, `--days`, the report and JSON.
 - `tests/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
 - `tests/store.rs`: sync tests against throwaway git repos.
 - `tests/speed.rs`: ignored timing tests that print the daemon's trace on two generated repos.

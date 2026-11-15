@@ -167,6 +167,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Command::Misses { logs, repo, days } => exit_on_error("misses", misses(logs, repo, days)),
         Command::Doctor { claude_dir } => match beacon::doctor::run(claude_dir.as_deref()) {
             Ok(true) => (),
             Ok(false) => std::process::exit(1),
@@ -351,6 +352,7 @@ fn stats(which: Stats, days: u32, repo: Option<String>, json: bool) -> anyhow::R
         Stats::Activity => "stats.activity",
         Stats::Baseline => "stats.baseline",
         Stats::Bench => "stats.bench",
+        Stats::Misses => "stats.misses",
     };
     let params = json!({
         "days": days,
@@ -441,6 +443,40 @@ fn baseline(
     })?;
     println!("{}", path.display());
     println!("{summary}");
+    Ok(())
+}
+
+/// Reads the session logs, the repo list and the index directly, without the daemon, and
+/// prints the report and its path.
+fn misses(logs: Vec<PathBuf>, repo: Option<String>, days: u32) -> anyhow::Result<()> {
+    let home = beacon::home::dir()?;
+    let logs = if logs.is_empty() {
+        beacon::misses::default_logs()?
+    } else {
+        logs
+    };
+    let now = OffsetDateTime::now_utc();
+    let since = now.saturating_sub(Duration::days(days.into()));
+    let (path, text) = beacon::misses::run(
+        &home,
+        &beacon::misses::Options {
+            logs,
+            repo,
+            days,
+            since: iso(since),
+            since_unix: since.unix_timestamp(),
+            now: iso(now),
+            out: home
+                .join("reports")
+                .join(format!("misses-{}.md", &iso(now)[..10])),
+        },
+    )?;
+    print!("{text}");
+    println!(
+        "
+{}",
+        path.display()
+    );
     Ok(())
 }
 

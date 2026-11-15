@@ -434,6 +434,7 @@ fn the_stats_methods_answer_through_the_api_and_other_daemon_methods_do_not() {
     assert_eq!(activity["hooks"]["recorded"], json!(false));
     assert!(page.api("stats.baseline", json!({}))["message"].is_string());
     assert_eq!(page.api("stats.bench", json!({})), json!({"suites": []}));
+    assert_eq!(page.api("stats.misses", json!({}))["reports"], json!([]));
 
     // Without the token a stats method is refused like the others.
     let r = send(

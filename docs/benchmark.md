@@ -19,6 +19,37 @@ One object: `since`, `now` (the window), `logs`, `repos` (the filters), `files_p
 
 The report gives totals (turns, input tokens split by cache use, output tokens), tool output by category and by tool, shell commands by leading command, what the Read tool returned by file type, repeat reads, per-day and per-run figures. How the figures are worked out is in [architecture.md](architecture.md). What the first one showed is in [decision 0004](decisions/0004-baseline-changes-the-plan.md).
 
+## Misses
+
+```
+beacon misses [--days 7] [--repo <name>] [--logs <claude logs folder>]...
+```
+
+What sessions in tracked repos did around Beacon, read from the same session logs as the baseline (the same discovery: `*.jsonl` in each logs folder are sessions, `*/subagents/*.jsonl` subagent runs; streamed line by line, files in parallel). Without `--logs` it reads every folder under `~/.claude/projects/`. Why these rules, and what they cannot say, is in [decision 0034](decisions/0034-misses-report.md).
+
+- **Which sessions.** A record counts when its timestamp is within the last `--days` days (rolling, N × 24 hours, as `beacon baseline --days`) and its `cwd` is inside a repo listed and active in `<home>/repos.toml`: under the repo's main folder, under a worktree root the index has synced, or under a linked worktree git records in `<common dir>/worktrees/*/gitdir`, whether or not the folder still exists. Paused and unlisted repos are left out. `--repo` keeps one tracked repo, by name, common dir or main folder; a name that is not an active listed repo is an error.
+- **Changes nothing.** It reads the logs, the repo list, `index.db` (read-only, beside a running daemon; an index of another format is an error until a Beacon call rebuilds it) and `state.db` (read-only). It writes no ledger rows and does not start the daemon. It prints the report, then its path.
+- **The report** names the logs folders in its header, or with more than 3 their count and common parent folder (the JSON keeps the full list). It goes to `<home>/reports/misses-<date>.md` (UTC date; a second run that day replaces it), with the same figures as JSON in `misses-<date>.json`; the Markdown is rendered from that JSON. `beacon stats misses` and the page's Token use tab read the newest.
+
+What it counts, per repo and in total:
+
+| Figure | Counted when |
+| --- | --- |
+| Searches for a name Beacon knows | A shell `grep`, `rg`, `ag` or `git grep` as the first command of the command line (after `cd`-like segments and `NAME=value`), or the built-in Grep, whose pattern (the `-e` value, else the first word that is not an option or an option's value) is one plain identifier `[A-Za-z_][A-Za-z0-9_]*` of 4 or more characters, possibly in quotes or between `\b` and `\b`, and is exactly the name of a symbol in one of the repo's indexed views, defined in at most 5 places (`MAX_DEFINITIONS`: distinct file and parent pairs over the repo's views). Count and the bytes the results returned. Searches for a name defined in more places are left out of the counts, the totals, the summary and the top list, and given one line under the table (`N searches for names defined in more than 5 places returned X; not counted`) |
+| Whole reads of large indexed files | The built-in Read with neither `offset` nor `limit`, or `cat` of exactly one file as the first command, of a path that is an indexed code or test file of the repo (the path made relative to the longest root above that holds it), whose result was more than 16,384 bytes |
+| Repeat whole reads | The built-in Read of a whole file the same transcript already read whole since its last edit of it: the baseline's "same range" repeat, with the whole file as the range |
+| `locate` answers not followed | A `mcp__beacon__locate` call whose answer holds pointer lines, where none of the next 5 calls that touch a file (Read, a shell read or search as the baseline classifies them, Edit, `mcp__beacon__read`) touches a file the answer named. A call touches a named file when its path or command line contains the file's repo-relative path, or (Beacon's `read`) a target contains it or is a name in the answer's pointer lines. The share is of the answers with pointer lines |
+| Use | Sessions and subagent runs with a record in the repo in the window, how many of them called a Beacon tool there, and the Beacon calls by tool |
+| Hook notes | Rows of the touch log in `state.db` in the window, in the counted repos, whose action is not one the hooks wrote before wave 10 (`start`, `read`, `search`, `edit`), counted per action. Nothing when the file, the table or such rows are absent |
+
+The report opens with a summary: the three byte figures in plain words, largest first, and one line on use. Then one table per figure, then the 20 names searched for that returned the most bytes (with their definitions and the bytes of Beacon's own `locate` answer for each name, computed in the command from the index and the repo's main worktree, or another synced worktree still on disk; `-` when there is none) and the 20 files read whole that returned the most bytes. A tracked repo the index holds no worktree of is named once: its sessions are counted, its searches and reads cannot be checked.
+
+### Misses JSON
+
+One object: `since`, `now`, `days`, `logs`, `repo_filter` (the `--repo` value or null), `files_parsed`, `lines_skipped`; `summary` (the summary lines); `repos`, one per counted repo with `name`, `repo` (common dir), `indexed`, `symbols` and the figures; `total`, the figures over all repos (a run in two repos counts once in its runs); `top_names` (`repo`, `name`, `definitions`, `searches`, `bytes`, `locate_bytes` or null); `top_files` (`repo`, `path`, `reads`, `bytes`); `note_actions` (`action`, `count`). The figures are `searches`, `common_names` (the searches for names defined in more than 5 places, not counted as misses), `whole_reads`, `repeat_reads` (each `count`, `bytes`), `locate` (`calls`, `with_pointers`, `not_followed`), `runs` (`main`, `main_with_beacon`, `subagent`, `subagent_with_beacon`) and `beacon_calls` (tool name without `mcp__beacon__` to calls).
+
+On 2.0 GB of synthetic logs (250 files, 450,000 tool calls) it took 1.0 to 1.2 s on the development machine (24 threads, release build, files in the OS cache).
+
 ## Benchmark
 
 ```

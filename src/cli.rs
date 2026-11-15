@@ -164,6 +164,18 @@ pub enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Reports what sessions in tracked repos did around Beacon, from Claude Code's session logs
+    Misses {
+        /// A Claude Code logs folder, such as ~/.claude/projects/<project>; defaults to every
+        /// folder under ~/.claude/projects
+        #[arg(long)]
+        logs: Vec<PathBuf>,
+        /// Only this tracked repo: its name or folder
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
     /// Checks the Beacon home, the daemon, the grammars, the repo's profile and index, and the
     /// MCP server and hooks in Claude Code's user settings; changes nothing
     Doctor {
@@ -305,6 +317,8 @@ pub enum Stats {
     Baseline,
     /// The newest results of each benchmark suite
     Bench,
+    /// The newest `beacon misses` report's figures
+    Misses,
 }
 
 #[derive(Clone, ValueEnum)]

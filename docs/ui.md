@@ -82,14 +82,14 @@ The page can remove index data and edit profiles, so only this machine, and only
 
 ### API
 
-`POST /api/<method>` with a JSON object, answered `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`. The methods are the `repo.*` methods above (`repo.list`, `repo.add`, `repo.remove`, `repo.pause`, `repo.resume`, `repo.worktrees`, `repo.forget`, `repo.sync`, `repo.exclude`, `repo.folders`, `repo.unlisted`), the `stats.*` methods below (`stats.overview`, `stats.activity`, `stats.baseline`, `stats.bench`), the `graph.*` methods (`graph.modules`, `graph.module`, `graph.file`, `graph.symbol`, `graph.find`; see [architecture.md](architecture.md#the-graph-methods)), plus:
+`POST /api/<method>` with a JSON object, answered `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`. The methods are the `repo.*` methods above (`repo.list`, `repo.add`, `repo.remove`, `repo.pause`, `repo.resume`, `repo.worktrees`, `repo.forget`, `repo.sync`, `repo.exclude`, `repo.folders`, `repo.unlisted`), the `stats.*` methods below (`stats.overview`, `stats.activity`, `stats.baseline`, `stats.bench`, `stats.misses`), the `graph.*` methods (`graph.modules`, `graph.module`, `graph.file`, `graph.symbol`, `graph.find`; see [architecture.md](architecture.md#the-graph-methods)), plus:
 
 - `daemon`: version, pid, uptime, home folder, list file, index file size.
 - `fs.list {path}`: the folders directly under an absolute `path` (names only, never files or contents), each marked when it holds `.git`, and the parent. Without `path`: the home folder, then the drives on Windows or the root folder elsewhere.
 
 ## Statistics
 
-Four tabs show what Beacon already records; nothing new is measured for them. Each is one daemon method, and `beacon stats <overview|activity|baseline|bench>` prints the same figures as text (`--json` for the method's answer; `--days N` and `--repo <repo>` for `activity`). How the methods work is in [architecture.md](architecture.md#statistics).
+Four tabs show what Beacon already records; nothing new is measured for them. Each is one daemon method (Token use two), and `beacon stats <overview|activity|baseline|bench|misses>` prints the same figures as text (`--json` for the method's answer; `--days N` and `--repo <repo>` for `activity`). How the methods work is in [architecture.md](architecture.md#statistics).
 
 Charts are inline SVG drawn by the page. Each tool has one colour in every chart and legend; every bar has a tooltip with its exact value, and a table with the same numbers sits under each chart. An empty period or a missing file gives a sentence, not empty axes.
 
@@ -118,9 +118,11 @@ A period switch (today, 7 days, 30 days, all) and a repo filter. A period of N d
 | Sessions | Sessions with a ledger row in the period (command-line calls, session `cli`, not counted), and the 20 most recent with first and last call, calls and tokens (`cli` included, as in `beacon ledger`) |
 | What still goes around Beacon | Only when the hooks recorded rows in the period, else one sentence why (not installed, or nothing in this period). Sessions the hooks saw and how many of them called a Beacon tool (matched on the session id; after a `/clear` the hooks record a new id that the ledger never has, since the MCP process keeps its old one, so this count is low for sessions that were cleared); bytes of files opened through Beacon's `read` (bytes served) against the built-in Read and shell reads (`cat`, `sed`, `head`, ... as the hook classifies them); the hook's rows per action; the ten files read most often through the built-in Read and the shell, with reads and the largest size one read returned (the log does not record whether a read took the whole file) |
 
-### Token use (`stats.baseline`)
+### Token use (`stats.baseline`, `stats.misses`)
 
 The newest `baseline-<date>.json` that `beacon baseline` writes beside its report: where tool output went by category (bytes, est. tokens = bytes / 4, share), input tokens (uncached, written to cache, total), the share re-read from cache (cache read / total input), input tokens per turn, output tokens, subagent runs by agent type with median turns and input tokens, the window the report covers and its date. With no JSON the tab names the command to run; a Markdown report from an older build needs `beacon baseline` again.
+
+Below it, **What went around Beacon**: the newest `misses-<date>.json` that `beacon misses` writes ([benchmark.md](benchmark.md#misses)). The report's date and window, its summary lines, and one table per repo (with a total row when there are several) for searches for a name Beacon knows (with a sentence for the searches for names defined in more than 5 places, which are not counted), whole reads of indexed code and test files over 16 KB, repeat whole reads, `locate` answers not followed (calls, with pointers, not followed, share; a sentence when there was no `locate` call) and use (sessions and subagent runs, how many called Beacon, Beacon calls by tool); a sentence with the hooks' note actions when there are any; the 20 names searched for with their definitions, the bytes returned and the bytes of Beacon's `locate` answer; the 20 files read whole; and every misses report, newest first. With no report the panel names the command to run. The figures are counts by the rules of [decision 0034](decisions/0034-misses-report.md), not measured savings.
 
 ### Benchmark (`stats.bench`)
 

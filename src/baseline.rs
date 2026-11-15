@@ -80,7 +80,7 @@ pub fn run(opts: &Options) -> anyhow::Result<(PathBuf, String)> {
 }
 
 /// Top-level `*.jsonl` are main runs; `*/subagents/*.jsonl` are subagent runs.
-fn find_transcripts(dir: &Path, out: &mut Vec<(PathBuf, bool)>) -> anyhow::Result<()> {
+pub(crate) fn find_transcripts(dir: &Path, out: &mut Vec<(PathBuf, bool)>) -> anyhow::Result<()> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| anyhow::anyhow!("cannot read logs folder {}: {e}", dir.display()))?;
     for entry in entries {

@@ -409,6 +409,59 @@ fn baseline_writes_json_beside_the_report_and_stats_returns_the_newest() {
     );
 }
 
+#[test]
+fn misses_lists_the_reports_newest_first_with_the_newest_figures() {
+    let (dir, home) = folder("misses");
+    let v = stats(&home, "stats.misses", json!({}));
+    assert_eq!(v["file"], Value::Null);
+    assert_eq!(v["reports"], json!([]));
+    assert!(v["message"].as_str().unwrap().contains("beacon misses"));
+
+    // A report `beacon misses` wrote (no repo tracked, no logs), and an older one.
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let out = Command::new(exe())
+        .arg("misses")
+        .arg("--logs")
+        .arg(&logs)
+        .env("BEACON_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let reports = home.join("reports");
+    std::fs::write(
+        reports.join("misses-2026-01-01.json"),
+        json!({"summary": ["old"]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(reports.join("baseline-2099-01-01.json"), "{}").unwrap();
+
+    let v = stats(&home, "stats.misses", json!({}));
+    let dates: Vec<&str> = v["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["date"].as_str().unwrap())
+        .collect();
+    assert_eq!(dates.len(), 2, "{v}");
+    assert!(
+        dates[0] > "2026-01-01" && dates[1] == "2026-01-01",
+        "{dates:?}"
+    );
+    assert_eq!(v["date"], json!(dates[0]));
+    assert_eq!(
+        v["report"]["summary"],
+        json!(["No session or subagent run in a tracked repo in this period."])
+    );
+    assert_eq!(
+        v["report"]["total"]["searches"],
+        json!({"count": 0, "bytes": 0})
+    );
+    let text = beacon::stats::render("stats.misses", &v);
+    assert!(text.starts_with("misses report of "), "{text}");
+    assert!(text.contains("# Beacon misses"), "{text}");
+}
+
 fn run_line(
     task: &str,
     arm: &str,
@@ -515,6 +568,10 @@ fn stats_command_prints_text_and_json() {
     assert!(text.ends_with("nothing needs attention\n"), "{text}");
     assert_eq!(run(&["stats", "bench"]), "no benchmark results yet\n");
     assert!(run(&["stats", "baseline"]).starts_with("no baseline yet"));
+    assert_eq!(
+        run(&["stats", "misses"]),
+        "no misses report yet; run `beacon misses`\n"
+    );
 }
 
 #[test]

@@ -68,7 +68,8 @@ beacon impact src/cart/total.ts
 | `beacon run -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail |
 | `beacon ledger` | Calls and tokens served, by tool and by session |
 | `beacon graph modules\|module\|file\|symbol\|find ... [--json]` | The current worktree's module, file and symbol graphs: which module imports and uses which, a file's symbols and importers, what a symbol uses and what uses it |
-| `beacon stats overview\|activity\|baseline\|bench [--days N] [--repo R] [--json]` | The figures behind the page's statistics tabs: what Beacon holds, how it was used, the newest baseline and benchmark results |
+| `beacon stats overview\|activity\|baseline\|bench\|misses [--days N] [--repo R] [--json]` | The figures behind the page's statistics tabs: what Beacon holds, how it was used, the newest baseline, benchmark and misses reports |
+| `beacon misses [--days N] [--repo R] [--logs <dir>]` | From the session logs: searches for names Beacon knows, whole reads of large indexed files, repeat reads, `locate` answers not followed, and how much sessions in tracked repos used Beacon |
 | `beacon baseline`, `beacon bench` | Measure where tokens go in existing session logs; run a task set with the tool off and on |
 | `beacon serve --mcp`, `beacon hook ...` | What Claude Code starts; not for use by hand |
 

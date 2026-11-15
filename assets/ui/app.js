@@ -631,12 +631,13 @@
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
-      const b = await api('stats.baseline');
+      const [b, m] = await Promise.all([api('stats.baseline'), api('stats.misses')]);
       if (!mine()) return;
       if (!b.report) {
         app.append(panel('Token use', cmd('beacon baseline'), sentence(b.markdown
           ? 'The newest baseline, ' + b.markdown.file + ' (' + b.markdown.date + '), has no figures file beside it. Run beacon baseline again to see it here.'
-          : 'No baseline yet. Run beacon baseline --logs <Claude Code project folder> to measure where tokens go.')));
+          : 'No baseline yet. Run beacon baseline --logs <Claude Code project folder> to measure where tokens go.')),
+        ...missesPanels(m));
         return;
       }
       const r = b.report, t = r.totals;
@@ -658,8 +659,66 @@
           r.agent_types.length ? grid([['Agent type'], ['Runs', 1], ['Median turns', 1], ['Median input tokens', 1]],
             r.agent_types.map((a) => [a.agent_type, num(a.runs), num(a.median_turns), num(a.median_input_total)]))
             : sentence('The report has no subagent runs.'),
-          el('p', { class: 'panel-foot path', text: b.file })));
+          el('p', { class: 'panel-foot path', text: b.file })),
+        ...missesPanels(m));
     });
+  }
+
+  // ---- what went around Beacon: the newest misses report ----
+  function missesPanels(m) {
+    const title = 'What went around Beacon';
+    if (!m.report) {
+      return [panel(title, cmd('beacon misses'), sentence('No misses report yet. Run beacon misses to count, from the session logs, ' +
+        'the searches, whole reads and locate answers that went around Beacon in tracked repos.'))];
+    }
+    const r = m.report, t = r.total;
+    const range = r.since.slice(0, 10) + ' to ' + r.now.slice(0, 10);
+    // One row per repo, then the total when there are several.
+    const rows = (cells) => r.repos.map((x) => [x.name, ...cells(x)])
+      .concat(r.repos.length > 1 ? [['Total', ...cells(t)]] : []);
+    const bytesGrid = (key, what) => grid([['Repo'], [what, 1], ['Bytes returned', 1], ['Est. tokens', 1]],
+      rows((x) => [num(x[key].count), num(x[key].bytes), num(Math.floor(x[key].bytes / 4))]));
+    const calls = (x) => Object.entries(x.beacon_calls).map(([k, v]) => k + ' ' + num(v)).join(', ') || '-';
+    const h3 = (text) => el('div', { class: 'panel-body' }, el('h3', { text: text }));
+    const top = (text) => el('span', { class: 'muted small', text: text });
+    return [
+      panel(title, cmd('beacon misses'),
+        sentence('Report of ' + m.date + ', covering ' + range + ', from ' + num(r.files_parsed) + ' session log files.'),
+        el('div', { class: 'panel-body' }, el('ul', { class: 'plain' }, r.summary.map((s) => el('li', { text: s })))),
+        h3('Searches for a name Beacon knows (defined in at most 5 places)'), bytesGrid('searches', 'Searches'),
+        t.common_names && t.common_names.count
+          ? sentence(num(t.common_names.count) + ' searches for names defined in more than 5 places returned ' +
+            bytes(t.common_names.bytes) + '; not counted.')
+          : null,
+        h3('Whole reads of indexed code and test files over 16 KB'), bytesGrid('whole_reads', 'Reads'),
+        h3('Repeat whole reads in one session'), bytesGrid('repeat_reads', 'Reads'),
+        h3('locate answers not followed within the next 5 file-touching calls'),
+        t.locate.calls
+          ? grid([['Repo'], ['locate calls', 1], ['With pointers', 1], ['Not followed', 1], ['Share', 1]],
+            rows((x) => [num(x.locate.calls), num(x.locate.with_pointers), num(x.locate.not_followed),
+              share(x.locate.not_followed, x.locate.with_pointers)]))
+          : sentence('No locate call in the period.'),
+        h3('Use'),
+        grid([['Repo'], ['Sessions', 1], ['With a Beacon call', 1], ['Subagent runs', 1], ['With a Beacon call', 1], ['Beacon calls by tool']],
+          rows((x) => [num(x.runs.main), num(x.runs.main_with_beacon), num(x.runs.subagent), num(x.runs.subagent_with_beacon), calls(x)])),
+        r.note_actions.length
+          ? sentence('Notes the hooks gave, by action: ' + r.note_actions.map((a) => a.action + ' ' + num(a.count)).join(', ') + '.')
+          : null),
+      panel('Names searched for', top('top 20 by bytes returned'),
+        r.top_names.length
+          ? grid([['Name'], ['Repo'], ['Definitions', 1], ['Searches', 1], ['Bytes returned', 1], ['Beacon locate answer, bytes', 1]],
+            r.top_names.map((x) => [el('span', { class: 'mono small', text: x.name }), x.repo, num(x.definitions), num(x.searches),
+              num(x.bytes), num(x.locate_bytes)]))
+          : sentence('No search for a name Beacon knows.')),
+      panel('Files read whole', top('top 20 by bytes returned'),
+        r.top_files.length
+          ? grid([['File'], ['Repo'], ['Reads', 1], ['Bytes returned', 1]],
+            r.top_files.map((x) => [el('span', { class: 'mono small', text: x.path }), x.repo, num(x.reads), num(x.bytes)]))
+          : sentence('No whole read of an indexed code or test file over 16 KB.')),
+      panel('Misses reports', top('newest first'),
+        grid([['Date'], ['File']], m.reports.map((x) => [x.date, el('span', { class: 'path', text: x.file })])),
+        sentence('A search for a name can be the right tool (to find every use of it), and "not followed" is a rule of thumb.')),
+    ];
   }
 
   // ---- benchmark ----
