@@ -3,12 +3,12 @@
 //! the re-exports of the files they name, and kept in the daemon's memory. See decision 0031.
 
 use crate::git::{Checkout, Hash};
-use crate::impact::{self, Graph};
+use crate::impact::Graph;
 use crate::index::uses::Row;
 use crate::locate::worktree;
 use crate::store::{self, NamedSymbol, Store, StoredSymbol};
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -145,11 +145,10 @@ impl SymbolGraph {
     }
 
     /// Builds the graph of the worktree's view from its stored symbols and uses; `graph` is the
-    /// import graph of the same view, whose workspace package entries resolve specifiers.
+    /// import graph of the same view, whose resolved specifiers it reads.
     pub fn build(store: &Store, checkout: &Checkout, graph: &Graph) -> Result<SymbolGraph> {
         let id = worktree(store, checkout)?;
         let all = store::files_shared(store, id)?;
-        let paths: HashSet<&str> = all.iter().map(|f| f.path.as_str()).collect();
         let chosen: Vec<&store::File> = all
             .iter()
             .filter(|f| f.indexed && (f.kind == "code" || f.kind == "test"))
@@ -196,6 +195,12 @@ impl SymbolGraph {
             ..SymbolGraph::default()
         };
         let no_uses = Row::default();
+        let mut file_at = vec![NO_FILE; graph.path_count()];
+        for (i, f) in g.files.iter().enumerate() {
+            if let Some(at) = graph.path_index(&f.path) {
+                file_at[at] = i as u32;
+            }
+        }
         let data = Data {
             graph: &g,
             uses: g
@@ -205,17 +210,11 @@ impl SymbolGraph {
                 .collect(),
             tops: g.files.iter().map(|f| names(f, false)).collect(),
             exported: g.files.iter().map(|f| names(f, true)).collect(),
-            index: g
-                .files
-                .iter()
-                .enumerate()
-                .map(|(i, f)| (f.path.as_str(), i))
-                .collect(),
-            paths,
-            entries: graph.entries(),
+            imports: graph,
+            at: g.files.iter().map(|f| graph.path_index(&f.path)).collect(),
+            file_at,
         };
         let mut state = State {
-            buf: String::new(),
             memo: vec![HashMap::new(); g.files.len()],
             targets: vec![None; g.files.len()],
             offers: vec![None; g.files.len()],
@@ -232,7 +231,7 @@ impl SymbolGraph {
             let mut bound: HashMap<(Option<u32>, u32), Bound> = HashMap::new();
             for b in &u.bindings {
                 let imported = u.str(b.imported);
-                let (file, reached) = match data.resolve(&mut state, f, u.str(b.spec)) {
+                let (file, reached) = match data.resolve(f, u.str(b.spec)) {
                     Some((h, true)) => {
                         let reached = if imported == "*" {
                             g.file_node(h)
@@ -337,10 +336,16 @@ struct Data<'a> {
     uses: Vec<&'a Row>,
     tops: Vec<Vec<(&'a str, usize)>>,
     exported: Vec<Vec<(&'a str, usize)>>,
-    index: HashMap<&'a str, usize>,
-    paths: HashSet<&'a str>,
-    entries: &'a HashMap<String, String>,
+    /// The import graph, its paths and resolved specifiers.
+    imports: &'a Graph,
+    /// Per file, its index among the import graph's paths.
+    at: Vec<Option<usize>>,
+    /// Per path of the import graph, its file, or `NO_FILE`.
+    file_at: Vec<u32>,
 }
+
+/// In `Data::file_at`: a path that is no file of the graph.
+const NO_FILE: u32 = u32::MAX;
 
 /// The file an export row's specifier names (`Data::resolve`).
 type Target = Option<(usize, bool)>;
@@ -356,7 +361,6 @@ struct Offers<'a> {
 
 /// What resolution writes: scratch space, and per file the node each exported name reached.
 struct State<'a> {
-    buf: String,
     memo: Vec<HashMap<&'a str, Option<u32>>>,
     /// Per file, the file each of its export rows' specifiers names, resolved on first need.
     targets: Vec<Option<Rc<Vec<Target>>>>,
@@ -368,13 +372,12 @@ struct State<'a> {
 }
 
 impl<'a> Data<'a> {
-    /// The graph file a specifier written in `from` names, through `impact::resolve_file`, and
-    /// whether it is the file named (not a workspace package's entry standing in for it).
-    fn resolve(&self, state: &mut State<'a>, from: usize, spec: &str) -> Option<(usize, bool)> {
-        let path = &self.graph.files[from].path;
-        let (to, exact) =
-            impact::resolve_file(path, spec, &self.paths, self.entries, &mut state.buf)?;
-        self.index.get(to).map(|&h| (h, exact))
+    /// The graph file a specifier written in `from` names, as the import graph resolved it,
+    /// and whether it is the file named (not a workspace package's entry standing in for it).
+    fn resolve(&self, from: usize, spec: &str) -> Option<(usize, bool)> {
+        let (to, exact) = self.imports.resolved(self.at[from]?, spec)?;
+        let h = self.file_at[to];
+        (h != NO_FILE).then_some((h as usize, exact))
     }
 
     /// The node the export `name` of file `g` stands for, remembered per file and name.
@@ -397,7 +400,7 @@ impl<'a> Data<'a> {
         let t: Rc<Vec<Target>> = Rc::new(
             row.exports
                 .iter()
-                .map(|e| e.spec.and_then(|s| self.resolve(state, g, row.str(s))))
+                .map(|e| e.spec.and_then(|s| self.resolve(g, row.str(s))))
                 .collect(),
         );
         state.targets[g] = Some(t.clone());

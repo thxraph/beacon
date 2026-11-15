@@ -35,6 +35,27 @@ pub struct Graph {
     imports: Vec<Vec<u32>>,
     /// Workspace package name to its entry file.
     entries: HashMap<String, String>,
+    /// For each path, where its specifiers start in `spec_hashes` and `spec_targets`; one more
+    /// at the end.
+    spec_at: Vec<u32>,
+    /// Each path's specifiers that resolve, by the hash of the text as written (`spec_hash`),
+    /// sorted per path, without repeats.
+    spec_hashes: Vec<u64>,
+    /// Beside each, the path index it resolves to, `STANDS_IN` set when a workspace package's
+    /// entry stands in for a sub-path that names no file.
+    spec_targets: Vec<u32>,
+}
+
+/// In `spec_targets`: the target is a package entry standing in for the file named.
+const STANDS_IN: u32 = 1 << 31;
+
+/// A specifier's hash, the key of `Graph::resolved`. Two specifiers of one file that hash alike
+/// (64 bits) would share an answer.
+fn spec_hash(spec: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(spec.as_bytes());
+    h.finish()
 }
 
 impl Graph {
@@ -72,19 +93,37 @@ impl Graph {
         )?;
         let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut importers: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
+        let mut specs: Vec<Vec<(u64, u32)>> = vec![Vec::new(); files.len()];
         let mut buf = String::new();
         for row in rows {
             let (blob, spec) = row?;
             let first = by_blob.partition_point(|(b, _)| *b < blob);
             for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
                 let path = files[from as usize].path.as_str();
-                if let Some(to) = resolve(path, &spec, &paths, &entries, &mut buf)
-                    && to != path
-                {
-                    importers[index[to] as usize].push(from);
+                if let Some((to, exact)) = resolve_file(path, &spec, &paths, &entries, &mut buf) {
+                    let at = index[to];
+                    let flag = if exact { 0 } else { STANDS_IN };
+                    specs[from as usize].push((spec_hash(&spec), at | flag));
+                    if to != path {
+                        importers[at as usize].push(from);
+                    }
                 }
             }
         }
+        let mut spec_at = Vec::with_capacity(files.len() + 1);
+        let (mut spec_hashes, mut spec_targets) = (Vec::new(), Vec::new());
+        for mut list in specs {
+            spec_at.push(spec_hashes.len() as u32);
+            list.sort_unstable();
+            list.dedup_by_key(|(h, _)| *h);
+            for (h, t) in list {
+                spec_hashes.push(h);
+                spec_targets.push(t);
+            }
+        }
+        spec_at.push(spec_hashes.len() as u32);
+        spec_hashes.shrink_to_fit();
+        spec_targets.shrink_to_fit();
         let mut imports: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
         for (to, list) in importers.iter_mut().enumerate() {
             list.sort_unstable();
@@ -98,7 +137,32 @@ impl Graph {
             importers,
             imports,
             entries,
+            spec_at,
+            spec_hashes,
+            spec_targets,
         })
+    }
+
+    /// The index of `path` among the view's paths.
+    pub fn path_index(&self, path: &str) -> Option<usize> {
+        self.paths.binary_search_by(|p| p.as_str().cmp(path)).ok()
+    }
+
+    /// How many paths the view has.
+    pub fn path_count(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// What a specifier written in the file at path index `from` resolved to when the graph was
+    /// built (`resolve_file`): a path index, and whether it is the file named. `None` for a
+    /// specifier that resolves to nothing or that the file's import edges do not hold.
+    pub fn resolved(&self, from: usize, spec: &str) -> Option<(usize, bool)> {
+        let range = self.spec_at[from] as usize..self.spec_at[from + 1] as usize;
+        let i = self.spec_hashes[range.clone()]
+            .binary_search(&spec_hash(spec))
+            .ok()?;
+        let t = self.spec_targets[range.start + i];
+        Some(((t & !STANDS_IN) as usize, t & STANDS_IN == 0))
     }
 
     /// The view's paths, sorted.
