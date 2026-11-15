@@ -650,19 +650,20 @@ window.beaconGraph = function (h) {
       results.classList.remove('stale');
       const choose = (lvl, t) => () => { hide(); move(address(repo, lvl, t), 'search'); };
       const groups = [];
+      const rest = (shown, total, what) => (total > shown ? el('p', { class: 'muted small', text: num(total - shown) + ' more ' + what + ' match' }) : null);
       if (r.symbols.length) {
         groups.push(el('p', { class: 'label', text: 'Symbols' }), el('ul', { class: 'plain' }, r.symbols.map((s) => el('li', {},
           el('button', { type: 'button', onclick: choose('symbol', s.target) },
             el('span', { class: 'mono', text: symName(s) }),
-            meta(s.kind + (s.exported ? ', exported' : '') + ' · ' + s.path + ':' + s.start))))));
+            meta(s.kind + (s.exported ? ', exported' : '') + ' · ' + s.path + ':' + s.start))))), rest(r.symbols.length, r.symbols_total, 'symbols'));
       }
       if (r.files.length) {
         groups.push(el('p', { class: 'label', text: 'Files' }), el('ul', { class: 'plain' }, r.files.map((f) => el('li', {},
           el('button', { type: 'button', onclick: choose('file', f.path) },
             el('span', { class: 'mono', text: f.path }),
-            meta(f.module ? 'module ' + f.module : 'in no module'))))));
+            meta(f.module ? 'module ' + f.module : 'in no module'))))), rest(r.files.length, r.files_total, 'files'));
       }
-      results.replaceChildren(...(groups.length ? groups : [el('p', { class: 'muted small', text: 'Nothing matches ' + q + '.' })]));
+      results.replaceChildren(...(groups.filter((g) => g).length ? groups : [el('p', { class: 'muted small', text: 'Nothing matches ' + q + '.' })]));
       results.hidden = false;
     }
     // Until the answer for the current text is in, the shown results are marked stale and the
@@ -703,7 +704,7 @@ window.beaconGraph = function (h) {
     ctx.crumbs([]);
     const ms = v.modules;
     if (!ms.length) {
-      ctx.body.replaceChildren(wide(panel('Modules', null, sentence('This repo has no profile with modules, so there is no module graph. ' +
+      ctx.body.replaceChildren(wide(panel('Modules', null, sentence((v.adapter ? 'The ' + v.adapter + ' adapter of the profile found no modules' : 'This repo has no profile with modules') + ', so there is no module graph. ' +
         'Search above still reaches its ' + plural(v.unassigned, 'code and test file') + ' and their symbols.'))));
       return;
     }
@@ -1028,7 +1029,7 @@ window.beaconGraph = function (h) {
     if (!s) {
       ctx.crumbs([{ text: target, level: 'symbol', target: target }]);
       ctx.body.replaceChildren(wide(v.matches.length
-        ? panel('Several files define ' + target, null, sentence('Choose one' + (v.matches.length >= 20 ? ' (the daemon lists the first 20):' : ':')),
+        ? panel('Several files define ' + target, null, sentence('Choose one' + (v.matches_total > v.matches.length ? ' (the daemon lists ' + num(v.matches.length) + ' of ' + num(v.matches_total) + '):' : ':')),
           el('div', { class: 'panel-body' }, glist(v.matches.map((m) => [open(m.path + ':' + m.start + '-' + m.end, () => ctx.go('symbol', m.target)),
             meta(symName(m) + ' · ' + m.kind + (m.exported ? ', exported' : '') + (m.module ? ' · module ' + m.module : ''))]))))
         : panel(target, null, sentence('No symbol or file matches ' + target + '.'))));
@@ -1122,6 +1123,7 @@ window.beaconGraph = function (h) {
         'Left: what uses it, grouped by file. Right: what it uses. A click or Enter recentres on a neighbour.'),
       side(panel(symName(s), null, el('div', { class: 'panel-body' },
         el('p', { class: 'secondary', text: s.kind + (s.exported ? ', exported' : '') + (s.module ? ' · module ' + s.module : '') }),
+        v.stale ? el('p', { class: 'notice', text: 'The pointer in the address was made from an older content of the file; this is what its lines hold now.' }) : null,
         s.signature ? el('pre', { class: 'text gsig', text: s.signature }) : null,
         el('div', { class: 'field' }, el('span', { class: 'label', text: 'Pointer' }),
           el('div', { class: 'row gpointer' }, el('code', { class: 'path', text: s.pointer }), copy)), box)),
