@@ -225,8 +225,10 @@ impl SymbolGraph {
         for f in 0..g.files.len() {
             let u = data.uses[f];
             let count = g.files[f].symbols.len();
-            // Per binding: the node a bare use reaches, and the file it names.
-            let mut bound: HashMap<&str, (Option<u32>, Option<usize>, bool)> = HashMap::new();
+            // Per binding, by the symbol it applies to (none: the whole file) and local name: the
+            // node a bare use reaches, and the file it names.
+            type Bound = (Option<u32>, Option<usize>, bool);
+            let mut bound: HashMap<(Option<u32>, &str), Bound> = HashMap::new();
             for b in &u.bindings {
                 let file = data.resolve(&mut state, f, &b.spec);
                 let reached = file.map(|h| {
@@ -238,7 +240,7 @@ impl SymbolGraph {
                     }
                 });
                 bound
-                    .entry(b.local.as_str())
+                    .entry((b.owner, b.local.as_str()))
                     .or_insert((reached, file, b.imported == "*"));
             }
             for us in &u.uses {
@@ -247,15 +249,21 @@ impl SymbolGraph {
                     Some(k) if (k as usize) < count => g.symbol_node(f, k as usize),
                     Some(_) => continue,
                 };
-                // A binding first: a static import cannot share a top-level symbol's name, and
-                // `const m = await import(…)` binds the name its own declarator declares.
-                let to = match bound.get(us.name.as_str()) {
+                // A binding first, one declared inside the symbol before one of the file: a static
+                // import cannot share a top-level symbol's name, and `const m = await import(…)`
+                // binds the name its own declarator declares.
+                let name = us.name.as_str();
+                let binding = us
+                    .owner
+                    .and_then(|k| bound.get(&(Some(k), name)))
+                    .or_else(|| bound.get(&(None, name)));
+                let to = match binding {
                     Some(&(_, Some(h), true)) => match &us.member {
                         Some(m) => Some(data.find_top(&mut state, h, m).unwrap_or(g.file_node(h))),
                         None => Some(g.file_node(h)),
                     },
                     Some(&(reached, _, _)) => reached,
-                    None => top(&data.tops[f], &us.name).map(|k| g.symbol_node(f, k)),
+                    None => top(&data.tops[f], name).map(|k| g.symbol_node(f, k)),
                 };
                 if let Some(to) = to
                     && to != from

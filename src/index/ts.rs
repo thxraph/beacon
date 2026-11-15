@@ -11,7 +11,13 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
     top_level(&statements, src, &mut out);
     let mut imports_found = Vec::new();
     let mut declarators = Vec::new();
-    imports(tree.root_node(), src, &mut imports_found, &mut declarators);
+    imports(
+        tree.root_node(),
+        src,
+        &out.owners,
+        &mut imports_found,
+        &mut declarators,
+    );
     let mut uses = Uses::default();
     for st in &statements {
         if st.kind() == "import_statement" {
@@ -19,11 +25,12 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         }
     }
     let dynamic = dynamic_bindings(&declarators, src, &mut uses.bindings);
-    // The first binding of each local name.
+    // The first binding of each local name that applies to the whole file.
     let by_local: HashMap<&str, &Binding> = uses
         .bindings
         .iter()
         .rev()
+        .filter(|b| b.owner.is_none())
         .map(|b| (b.local.as_str(), b))
         .collect();
     for st in &statements {
@@ -276,16 +283,24 @@ fn is_trailing(comment: Node) -> bool {
 
 /// Every module specifier written as a string literal in an import, re-export, dynamic
 /// `import()` or `require()`; and each variable declarator whose value is a dynamic import or
-/// `require` of a string (`dynamic_spec`), with its specifier.
+/// `require` of a string (`dynamic_spec`), with its specifier and the innermost symbol of
+/// `owners` holding it (not counting the declarator's own symbol).
 fn imports<'t>(
     root: Node<'t>,
     src: &[u8],
+    owners: &HashMap<usize, u32>,
     out: &mut Vec<String>,
-    declarators: &mut Vec<(Node<'t>, String)>,
+    declarators: &mut Vec<Declarator<'t>>,
 ) {
+    // (depth, owner) of the symbols the walk is inside.
+    let mut stack: Vec<(usize, u32)> = Vec::new();
+    let mut depth = 0usize;
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
+        while stack.last().is_some_and(|(d, _)| *d >= depth) {
+            stack.pop();
+        }
         match node.kind() {
             "import_statement" | "export_statement" => {
                 if let Some(s) = node.child_by_field_name("source") {
@@ -302,21 +317,30 @@ fn imports<'t>(
                     .child_by_field_name("value")
                     .and_then(|v| dynamic_spec(v, src))
                 {
-                    declarators.push((node, spec));
+                    declarators.push((node, spec, stack.last().map(|(_, o)| *o)));
                 }
             }
             _ => {}
         }
+        if let Some(&o) = owners.get(&node.id()) {
+            stack.push((depth, o));
+        }
         if cursor.goto_first_child() {
+            depth += 1;
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
                 return;
             }
+            depth -= 1;
         }
     }
 }
+
+/// A variable declarator whose value is a dynamic import or `require`, its specifier, and the
+/// symbol it is declared in.
+type Declarator<'t> = (Node<'t>, String, Option<u32>);
 
 fn push_string(node: Node, src: &[u8], out: &mut Vec<String>) {
     if let Some(s) = string_value(node, src) {
@@ -386,6 +410,7 @@ fn bindings(st: Node, src: &[u8], out: &mut Vec<Binding>) {
             local,
             imported: imported.to_string(),
             spec: spec.clone(),
+            owner: None,
         })
     };
     let mut cursor = st.walk();
@@ -538,17 +563,22 @@ fn references(
     bindings: &[Binding],
     dynamic: &Dynamic,
 ) -> Vec<Use> {
-    // Name to whether it is a namespace binding.
+    // Name to whether it is a namespace binding: for the whole file, and per symbol for the
+    // bindings declared inside it, which win there.
     let mut wanted: HashMap<String, bool> = out
         .symbols
         .iter()
         .filter(|s| s.parent.is_none())
         .map(|s| (s.name.clone(), false))
         .collect();
+    let mut owned: HashMap<(u32, &str), bool> = HashMap::new();
     for b in bindings {
-        wanted.insert(b.local.clone(), b.imported == "*");
+        match b.owner {
+            None => wanted.insert(b.local.clone(), b.imported == "*"),
+            Some(o) => owned.insert((o, b.local.as_str()), b.imported == "*"),
+        };
     }
-    if wanted.is_empty() {
+    if wanted.is_empty() && owned.is_empty() {
         return Vec::new();
     }
     let mut found: Vec<Use> = Vec::new();
@@ -591,7 +621,10 @@ fn references(
             "identifier" | "type_identifier" | "shorthand_property_identifier" => {
                 if !skip.contains(&node.id()) {
                     let name = node_text(src, node);
-                    if let Some(&namespace) = wanted.get(&name) {
+                    let hit = owner
+                        .and_then(|o| owned.get(&(o, name.as_str())))
+                        .or_else(|| wanted.get(&name));
+                    if let Some(&namespace) = hit {
                         let member = if namespace {
                             member_of(node, src)
                         } else {
@@ -806,12 +839,15 @@ struct Dynamic {
 }
 
 /// The bindings of the declarators `imports` found: a name is a namespace binding, an object
-/// pattern one binding per property (a nested pattern or a rest element gives none). A local
-/// name already bound (by a static import, or an earlier dynamic one) keeps its first binding.
-fn dynamic_bindings(declarators: &[(Node, String)], src: &[u8], out: &mut Vec<Binding>) -> Dynamic {
+/// pattern one binding per property (a nested pattern or a rest element gives none). A binding
+/// declared inside a symbol applies to that symbol's uses only; one declared outside every
+/// symbol (a test callback included) to the whole file. A local name already bound in the same
+/// place (by a static import, or an earlier dynamic one) keeps its first binding.
+fn dynamic_bindings(declarators: &[Declarator], src: &[u8], out: &mut Vec<Binding>) -> Dynamic {
     let mut dynamic = Dynamic::default();
-    let mut seen: HashSet<String> = out.iter().map(|b| b.local.clone()).collect();
-    for (node, spec) in declarators {
+    let mut seen: HashSet<(Option<u32>, String)> =
+        out.iter().map(|b| (b.owner, b.local.clone())).collect();
+    for (node, spec, owner) in declarators {
         dynamic.declarators.insert(node.id());
         let Some(name) = node.child_by_field_name("name") else {
             continue;
@@ -856,11 +892,12 @@ fn dynamic_bindings(declarators: &[(Node, String)], src: &[u8], out: &mut Vec<Bi
         for (local, imported) in found {
             dynamic.bound.insert(local.id());
             let local = node_text(src, local);
-            if seen.insert(local.clone()) {
+            if seen.insert((*owner, local.clone())) {
                 out.push(Binding {
                     local,
                     imported,
                     spec: spec.clone(),
+                    owner: *owner,
                 });
             }
         }

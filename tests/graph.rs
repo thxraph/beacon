@@ -245,6 +245,49 @@ fn each_use_resolves_through_bindings_and_re_exports() {
 }
 
 #[test]
+fn a_dynamic_import_inside_a_symbol_binds_the_name_there_only() {
+    let files = [
+        (
+            "src/reg.ts",
+            "export function load() { return 1; }
+export function local() { return load(); }
+export async function lazy() {
+  const { load } = await import('./plugin');
+  return load();
+}
+export function handler() {}
+export { handler as h };
+export async function other() {
+  const { handler } = await import('./plugin');
+  return handler();
+}
+",
+        ),
+        (
+            "src/plugin.ts",
+            "export function load() { return 2; }
+export function handler() {}
+",
+        ),
+        (
+            "src/user.ts",
+            "import { h } from './reg';
+export function u() { return h(); }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("dyn-owner", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let u = |name: &str| uses(&sg, "src/reg.ts", Some(name));
+    assert_eq!(u("local"), ["src/reg.ts#load"]);
+    assert_eq!(u("lazy"), ["src/plugin.ts#load"]);
+    assert_eq!(u("other"), ["src/plugin.ts#handler"]);
+    // The export of a local name never goes through a binding declared inside a symbol.
+    assert_eq!(uses(&sg, "src/user.ts", Some("u")), ["src/reg.ts#handler"]);
+}
+
+#[test]
 fn at_most_four_symbol_graphs_are_kept() {
     let mut cache: Cache<u32> = Cache::default();
     for (i, root) in ["a", "b", "c", "d"].iter().enumerate() {

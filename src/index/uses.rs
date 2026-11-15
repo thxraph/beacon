@@ -11,6 +11,9 @@ pub struct Binding {
     pub local: String,
     pub imported: String,
     pub spec: String,
+    /// The symbol (by its position in the blob's symbols) whose uses alone the binding applies
+    /// to: a dynamic import declared inside it. `None`: the whole file.
+    pub owner: Option<u32>,
 }
 
 /// An export that is not a declaration: the exported name, the name it stands for, and the
@@ -39,7 +42,7 @@ pub struct Uses {
 }
 
 /// The first byte of an encoded row.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 impl Uses {
     pub fn is_empty(&self) -> bool {
@@ -69,6 +72,7 @@ impl Uses {
             for s in [&b.local, &b.imported, &b.spec] {
                 varint(&mut out, at(s));
             }
+            varint(&mut out, b.owner.map_or(0, |o| u64::from(o) + 1));
         }
         varint(&mut out, self.exports.len() as u64);
         for e in &self.exports {
@@ -133,12 +137,14 @@ impl Uses {
         let opt = |i: u64| -> Result<Option<String>> {
             if i == 0 { Ok(None) } else { s(i - 1).map(Some) }
         };
+        let owner = |o: u64| (o > 0).then(|| (o - 1) as u32);
         let mut out = Uses::default();
         for _ in 0..r.count()? {
             out.bindings.push(Binding {
                 local: s(r.num()?)?,
                 imported: s(r.num()?)?,
                 spec: s(r.num()?)?,
+                owner: owner(r.num()?),
             });
         }
         for _ in 0..r.count()? {
@@ -149,12 +155,8 @@ impl Uses {
             });
         }
         for _ in 0..r.count()? {
-            let owner = match r.num()? {
-                0 => None,
-                o => Some((o - 1) as u32),
-            };
             out.uses.push(Use {
-                owner,
+                owner: owner(r.num()?),
                 name: s(r.num()?)?,
                 member: opt(r.num()?)?,
             });
@@ -222,6 +224,7 @@ mod tests {
                 local: "c".into(),
                 imported: "b".into(),
                 spec: "./s".into(),
+                owner: Some(2),
             }],
             exports: vec![
                 Export {

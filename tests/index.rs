@@ -511,6 +511,15 @@ fn bind(local: &str, imported: &str, spec: &str) -> Binding {
         local: local.into(),
         imported: imported.into(),
         spec: spec.into(),
+        owner: None,
+    }
+}
+
+/// A binding declared inside the symbol at `owner`.
+fn bind_in(owner: u32, local: &str, imported: &str, spec: &str) -> Binding {
+    Binding {
+        owner: Some(owner),
+        ..bind(local, imported, spec)
     }
 }
 
@@ -653,8 +662,10 @@ fn dynamic_imports_and_require_give_bindings() {
             // `require` the same way.
             bind("cjs", "*", "./cjs"),
             bind("fromCjs", "fromCjs", "./cjs"),
-            // Inside a stored function and inside a callback; `import().then()` gives none.
-            bind("inner", "inner", "./inner"),
+            // Inside a stored function: for that function only.
+            bind_in(3, "inner", "inner", "./inner"),
+            // Inside a test callback, outside every symbol: for the file; `import().then()`
+            // gives none.
             // A static import of `kept` wins, and the first `runThing` wins over the second.
             bind("again", "again", "./later"),
         ]
@@ -677,6 +688,37 @@ fn dynamic_imports_and_require_give_bindings() {
 }
 
 #[test]
+fn a_dynamic_binding_inside_a_symbol_applies_to_it_alone() {
+    let src = "function handler() {}
+export { handler };
+export async function f() {
+  const { handler, config } = await import('./other');
+  return handler(config);
+}
+export function g() {
+  return handler();
+}
+";
+    let u = Extractor::default().extract("h.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind_in(1, "handler", "handler", "./other"),
+            bind_in(1, "config", "config", "./other")
+        ]
+    );
+    assert_eq!(u.exports, [export("handler", "handler", None)]);
+    assert_eq!(
+        u.uses,
+        [
+            used(Some(1), "config", None),
+            used(Some(1), "handler", None),
+            used(Some(2), "handler", None)
+        ]
+    );
+}
+
+#[test]
 fn names_a_dynamic_import_gives_no_binding_are_locals() {
     // A nested pattern and a rest element declare names that hide the static import.
     let src = "import { rest, deep } from './x';
@@ -691,7 +733,7 @@ export async function f() {
         [
             bind("rest", "rest", "./x"),
             bind("deep", "deep", "./x"),
-            bind("a", "a", "./y")
+            bind_in(0, "a", "a", "./y")
         ]
     );
     assert_eq!(u.uses, [used(Some(0), "a", None)]);
