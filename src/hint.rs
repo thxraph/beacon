@@ -30,6 +30,9 @@ pub const NOTES_PER_AGENT: usize = 5;
 pub const LARGE: u64 = 16 * 1024;
 /// Pointer lines in a search note.
 const SEARCH_LINES: usize = 3;
+/// A name defined in more places than this is a common word (`note`, `release`): a search for
+/// it gets no note, and a brief leaves it out.
+pub const MAX_DEFINITIONS: usize = 5;
 /// Top-level symbols named in a read note.
 const READ_SYMBOLS: usize = 8;
 /// Names a brief looks up, and symbol lines it gives.
@@ -271,7 +274,8 @@ fn range(f: &File, s: &StoredSymbol) -> String {
 }
 
 /// The note beside a search for `name`, when it is the exact name of a symbol in the
-/// worktree's code: up to three pointer lines, best first, within `NOTE_MAX` bytes.
+/// worktree's code defined in at most `MAX_DEFINITIONS` places: up to three pointer lines,
+/// best first, within `NOTE_MAX` bytes.
 pub(crate) fn search_note(
     store: &Store,
     checkout: &Checkout,
@@ -282,6 +286,9 @@ pub(crate) fn search_note(
         return Ok(None);
     };
     let hits = exact(store, repo, &code, name, None)?;
+    if hits.len() > MAX_DEFINITIONS {
+        return Ok(None);
+    }
     let Some((f, s)) = hits.first() else {
         return Ok(None);
     };
@@ -394,6 +401,9 @@ pub fn brief(
             None => (None, word.as_str()),
         };
         let hits = exact(store, repo, &code, name, parent)?;
+        if hits.len() > MAX_DEFINITIONS {
+            continue;
+        }
         if let Some((f, s)) = hits.first() {
             symbols.push((f.clone(), s.clone(), word.clone(), hits.len() - 1));
         }

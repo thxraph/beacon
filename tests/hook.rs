@@ -437,6 +437,26 @@ fn pre_setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     for (path, content) in &files {
         common::write(&repo, path, content);
     }
+    // `release` is defined in six places, one more than a note or a brief takes; `noteFive` in
+    // five.
+    for i in 0..6 {
+        let path = format!("packages/other/src/rel{i}.ts");
+        common::write(
+            &repo,
+            &path,
+            "export function release() {}
+",
+        );
+        if i < 5 {
+            let path = format!("packages/other/src/five{i}.ts");
+            common::write(
+                &repo,
+                &path,
+                "export function noteFive() {}
+",
+            );
+        }
+    }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
@@ -758,6 +778,9 @@ fn pre_tool_gives_up_on_a_daemon_that_does_not_answer() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    // The first start of a fresh build can be slow (a virus scan on Windows): warm it with a
+    // call that is not a candidate.
+    assert_eq!(pre(&home, "{}"), None);
     let start = std::time::Instant::now();
     let input = pre_input("w1", None, &repo, "Grep", json!({"pattern": "formatRow"}));
     assert_eq!(pre(&home, &input), None);
@@ -858,5 +881,55 @@ fn pre_tool_appends_a_brief_to_a_subagent_prompt() {
     assert_eq!(briefs[0].4, Some(block.len() as i64));
     assert_eq!(briefs[1].1, "Task");
     assert!(!stored_text(&home).contains("stale"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_tool_leaves_out_names_with_more_than_five_definitions() {
+    let (dir, repo, home) = pre_setup("pre-common");
+    let _guard = common::Guard(home.clone());
+    let grep = |name: &str| {
+        let input = json!({"pattern": name});
+        note_of(pre(&home, &pre_input("m", None, &repo, "Grep", input)))
+    };
+    // Six definitions: no note, and nothing counted against the session.
+    assert_eq!(grep("release"), None);
+    assert_eq!(search(&home, &repo, "m", "grep -rn release ."), None);
+    // Five: a note with three of them and the count of the rest.
+    let five = grep("noteFive").unwrap();
+    assert_eq!(five.lines().count(), 6, "{five}");
+    assert!(
+        five.contains(
+            "
+(2 more definitions)
+"
+        ),
+        "{five}"
+    );
+    // The session still has its four other notes.
+    for name in ["fnAlpha", "fnBravo", "fnCharlie", "fnDelta"] {
+        assert!(grep(name).is_some(), "{name}");
+    }
+    assert_eq!(grep("fnEcho"), None);
+    assert_eq!(rows(&home).iter().filter(|r| r.2 == "hint").count(), 5);
+    // A brief leaves `release` out and keeps `noteFive`.
+    let block = beacon_in(&repo, &home, &["brief", "Check `release` and `noteFive`"]);
+    assert!(
+        block.starts_with(
+            "[Beacon context]
+"
+        ),
+        "{block}"
+    );
+    assert!(block.contains("noteFive()"), "{block}");
+    assert!(
+        block.contains("(4 more definitions of noteFive)"),
+        "{block}"
+    );
+    assert!(!block.contains("release"), "{block}");
+    assert_eq!(
+        beacon_in(&repo, &home, &["brief", "Check `release`"]).trim_end(),
+        "nothing in the text names a file or symbol Beacon knows here"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
