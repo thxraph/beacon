@@ -66,7 +66,7 @@ Rules that matter:
 
 ## State on disk
 
-Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME`. Tests set `BEACON_HOME` per spawned process.
+Beacon's own state lives in `~/.beacon/`, or in the folder named by `BEACON_HOME`, which must be an absolute path: any other value (`state`, or `D:state` on Windows) makes every command that needs the home fail with `BEACON_HOME must be an absolute path: <value>` and create nothing (the hook commands still exit 0 and print nothing), since a relative home would land inside the folder Beacon runs in, a repo included, and the daemon, which runs in its home, would resolve it again elsewhere. Tests set `BEACON_HOME` per spawned process.
 
 | Path | Holds |
 | --- | --- |
