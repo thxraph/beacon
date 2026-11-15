@@ -131,14 +131,16 @@ window.beaconGraph = function (h) {
 
   // A drawn node: focusable, Enter opens, a click or Space chooses.
   function interactive(g, label, choose, open) {
+    // A move started here keeps the focus in the drawing (see `after`).
+    const run = (f) => () => { from = 'drawing'; try { f(); } finally { from = null; } };
     g.setAttribute('tabindex', '0');
     g.setAttribute('role', 'button');
     g.setAttribute('aria-label', label);
-    g.addEventListener('click', choose);
-    g.addEventListener('dblclick', open);
+    g.addEventListener('click', run(choose));
+    g.addEventListener('dblclick', run(open));
     g.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); open(); }
-      else if (e.key === ' ') { e.preventDefault(); choose(); }
+      if (e.key === 'Enter') { e.preventDefault(); run(open)(); }
+      else if (e.key === ' ') { e.preventDefault(); run(choose)(); }
     });
   }
 
@@ -474,37 +476,73 @@ window.beaconGraph = function (h) {
   }
 
   // ---- the view ----
+  // The top row (repo picker, search box, breadcrumb) stays while the tab does; only the
+  // breadcrumb and the body are drawn again. `after` says where the focus goes once a move
+  // inside the tab is drawn: 'picker', 'search', 'drawing', else the lists' first heading.
+  let top = null, after = null, from = null;
+  function move(hash, how) {
+    if (location.hash === hash) return;
+    after = how;
+    location.hash = hash;
+  }
+  const ASK = {
+    modules: (repo) => api('graph.modules', { repo: repo }),
+    module: (repo, t) => api('graph.module', { repo: repo, module: t }),
+    file: (repo, t) => api('graph.file', { repo: repo, path: t }),
+    symbol: (repo, t) => api('graph.symbol', { repo: repo, target: t }),
+  };
+  const settled = (p) => p.then((v) => ({ v: v }), (e) => ({ e: e }));
+  // Repo paths compared as the daemon compares them: `/` or `\`, a trailing `/` and case do not matter.
+  const norm = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
   async function view(params) {
     const mine = current();
+    const kept = top !== null && top.node.parentNode === app;
+    const focus = kept ? after || 'lists' : null;
+    after = null;
+    if (!kept) {
+      const picker = el('select', { id: 'graph-repo', 'aria-label': 'Repo' });
+      picker.addEventListener('change', () => move(address(picker.value), 'picker'));
+      top = { picker: picker, finder: el('div', { class: 'gsearch' }), crumbs: el('nav', { class: 'gcrumbs', 'aria-label': 'Where you are' }), repo: null };
+      top.node = el('div', { class: 'gtop' }, top.picker, top.finder, top.crumbs);
+    }
+    const { picker, finder, crumbs } = top;
     const box = errorBox();
-    const picker = el('select', { id: 'graph-repo', 'aria-label': 'Repo' });
-    const crumbs = el('nav', { class: 'gcrumbs', 'aria-label': 'Where you are' });
-    const finder = el('div', { class: 'gsearch' });
     const body = el('div', { class: 'gbody' });
-    app.replaceChildren(el('div', { class: 'gtop' }, picker, finder, crumbs), box, body);
+    crumbs.replaceChildren();
+    if (kept) { while (top.node.nextSibling) top.node.nextSibling.remove(); app.append(box, body); }
+    else app.replaceChildren(top.node, box, body);
+    let level = params.get('level') || 'modules';
+    const target = params.get('target') || '';
+    if (!LEVELS.includes(level) || (level !== 'modules' && !target)) level = 'modules';
     await attempt(box, async () => {
-      const list = await api('repo.list');
+      // The level's answer is asked together with the repo list when the address names the repo.
+      const given = params.get('repo');
+      const [list, early] = await Promise.all([api('repo.list'), given ? settled(ASK[level](given, target)) : null]);
       if (!mine()) return;
       const active = list.repos.filter((r) => r.state === 'active');
-      let repo = params.get('repo');
-      if (!repo) repo = active.some((r) => r.repo === remembered) ? remembered : active.length ? active[0].repo : null;
+      const known = given ? list.repos.find((r) => norm(r.repo) === norm(given)) : null;
+      const repo = known ? known.repo : given || (active.some((r) => r.repo === remembered) ? remembered : active.length ? active[0].repo : null);
       if (!repo) {
         picker.disabled = true;
+        picker.replaceChildren();
+        finder.replaceChildren();
+        top.repo = null;
         body.append(wide(panel('Graph', null, sentence('No active repo. Track one in Repos to see its graph.'))));
         return;
       }
-      if (!params.get('repo')) history.replaceState(null, '', address(repo));
+      picker.disabled = false;
+      if (repo !== given) history.replaceState(null, '', address(repo, level, target));
       remembered = repo;
       try { sessionStorage.setItem(KEY, repo); } catch (e) { /* storage blocked */ }
       const shown = active.slice();
-      if (!active.some((r) => r.repo === repo)) shown.push(list.repos.find((x) => x.repo === repo) || { repo: repo, name: repo });
-      for (const r of shown) picker.append(el('option', { value: r.repo, text: r.name, selected: r.repo === repo }));
-      picker.addEventListener('change', () => { location.hash = address(picker.value); });
+      if (!active.some((r) => r.repo === repo)) shown.push(known || { repo: repo, name: repo });
+      picker.replaceChildren(...shown.map((r) => el('option', { value: r.repo, text: r.name, selected: r.repo === repo })));
       const name = shown.find((r) => r.repo === repo).name;
-      let level = params.get('level') || 'modules';
-      const target = params.get('target') || '';
-      if (!LEVELS.includes(level) || (level !== 'modules' && !target)) level = 'modules';
-      finder.append(...searchBox(repo));
+      if (top.repo !== repo) { finder.replaceChildren(...searchBox(repo)); top.repo = repo; }
+      const answer = early || await settled(ASK[level](repo, target));
+      if (!mine()) return;
+      if (answer.e) throw answer.e;
       const ctx = {
         repo: repo,
         body: body,
@@ -513,14 +551,22 @@ window.beaconGraph = function (h) {
           crumbs.replaceChildren(...all.flatMap((p, i) => [i ? el('span', { class: 'sep', 'aria-hidden': 'true', text: '›' }) : '',
             el('a', { href: address(repo, p.level, p.target), text: p.text, 'aria-current': i === all.length - 1 ? 'page' : null })]));
         },
-        go(lvl, t) { location.hash = address(repo, lvl, t); },
-        mine: mine,
+        // A move from a drawn node keeps the focus in the drawing, any other in the lists.
+        go(lvl, t) { move(address(repo, lvl, t), from || 'lists'); },
       };
-      if (level === 'modules') await showModules(ctx, target);
-      else if (level === 'module') await showModule(ctx, target);
-      else if (level === 'file') await showFile(ctx, target);
-      else await showSymbol(ctx, target);
+      if (level === 'modules') showModules(ctx, answer.v, target);
+      else if (level === 'module') showModule(ctx, answer.v, target);
+      else if (level === 'file') showFile(ctx, answer.v);
+      else showSymbol(ctx, answer.v, target);
     });
+    if (!focus || !mine()) return;
+    let node = focus === 'picker' ? picker : focus === 'search' ? finder.querySelector('input') : null;
+    if (focus === 'drawing') node = body.querySelector('.gsvg [tabindex="0"]');
+    if (!node) {
+      node = body.querySelector('.gside h2') || body.querySelector('h2');
+      if (node) node.tabIndex = -1;
+    }
+    (node || picker).focus({ preventScroll: true });
   }
 
   // The search box: graph.find as the user types, after a short pause; choosing a result opens it.
@@ -544,7 +590,7 @@ window.beaconGraph = function (h) {
         return;
       }
       if (mine !== asked) return;
-      const choose = (lvl, t) => () => { hide(); location.hash = address(repo, lvl, t); };
+      const choose = (lvl, t) => () => { hide(); move(address(repo, lvl, t), 'search'); };
       const groups = [];
       if (r.symbols.length) {
         groups.push(el('p', { class: 'label', text: 'Symbols' }), el('ul', { class: 'plain' }, r.symbols.map((s) => el('li', {},
@@ -593,9 +639,7 @@ window.beaconGraph = function (h) {
   }
 
   // ---- level 1: the modules ----
-  async function showModules(ctx, chosenName) {
-    const v = await api('graph.modules', { repo: ctx.repo });
-    if (!ctx.mine()) return;
+  function showModules(ctx, v, chosenName) {
     ctx.crumbs([]);
     const ms = v.modules;
     if (!ms.length) {
@@ -693,9 +737,7 @@ window.beaconGraph = function (h) {
   }
 
   // ---- level 2: one module's files ----
-  async function showModule(ctx, name) {
-    const v = await api('graph.module', { repo: ctx.repo, module: name });
-    if (!ctx.mine()) return;
+  function showModule(ctx, v, name) {
     ctx.crumbs([{ text: name, level: 'module', target: name }]);
     const files = v.files, n = files.length;
     const m = v.module;
@@ -800,9 +842,7 @@ window.beaconGraph = function (h) {
   }
 
   // ---- level 3: one file ----
-  async function showFile(ctx, path) {
-    const v = await api('graph.file', { repo: ctx.repo, path: path });
-    if (!ctx.mine()) return;
+  function showFile(ctx, v) {
     ctx.crumbs((v.module ? [{ text: v.module, level: 'module', target: v.module }] : []).concat([{ text: base(v.path), level: 'file', target: v.path }]));
     const c = canvas('File ' + v.path + ' with its symbols, the files that import it and the files it imports; the lists beside it have the same content');
     const SW = 200, CW = 360, GAP = 56, ROW = 22, HEAD = 58, BH = 36, BG = 10;
@@ -871,9 +911,7 @@ window.beaconGraph = function (h) {
   }
 
   // ---- level 4: one symbol ----
-  async function showSymbol(ctx, target) {
-    const v = await api('graph.symbol', { repo: ctx.repo, target: target });
-    if (!ctx.mine()) return;
+  function showSymbol(ctx, v, target) {
     const s = v.symbol;
     if (!s) {
       ctx.crumbs([{ text: target, level: 'symbol', target: target }]);

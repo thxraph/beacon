@@ -59,7 +59,8 @@
     return node;
   }
 
-  const num = (n) => (typeof n === 'number' ? n.toLocaleString('en-US') : '-');
+  const NUMBER = new Intl.NumberFormat('en-US');
+  const num = (n) => (typeof n === 'number' ? NUMBER.format(n) : '-');
   const when = (t) => (t ? new Date(t * 1000).toLocaleString() : 'never');
   function uptime(s) {
     const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
