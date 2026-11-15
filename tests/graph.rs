@@ -245,6 +245,233 @@ fn each_use_resolves_through_bindings_and_re_exports() {
 }
 
 #[test]
+fn a_dynamic_import_inside_a_symbol_binds_the_name_there_only() {
+    let files = [
+        (
+            "src/reg.ts",
+            "export function load() { return 1; }
+export function local() { return load(); }
+export async function lazy() {
+  const { load } = await import('./plugin');
+  return load();
+}
+export function handler() {}
+export { handler as h };
+export async function other() {
+  const { handler } = await import('./plugin');
+  return handler();
+}
+",
+        ),
+        (
+            "src/plugin.ts",
+            "export function load() { return 2; }
+export function handler() {}
+",
+        ),
+        (
+            "src/user.ts",
+            "import { h } from './reg';
+export function u() { return h(); }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("dyn-owner", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let u = |name: &str| uses(&sg, "src/reg.ts", Some(name));
+    assert_eq!(u("local"), ["src/reg.ts#load"]);
+    assert_eq!(u("lazy"), ["src/plugin.ts#load"]);
+    assert_eq!(u("other"), ["src/plugin.ts#handler"]);
+    // The export of a local name never goes through a binding declared inside a symbol.
+    assert_eq!(uses(&sg, "src/user.ts", Some("u")), ["src/reg.ts#handler"]);
+}
+
+#[test]
+fn a_sub_path_of_a_workspace_package_reaches_the_file_it_names() {
+    let files = [
+        (
+            "pnpm-workspace.yaml",
+            "packages:
+  - 'packages/*'
+",
+        ),
+        (
+            "packages/kit/package.json",
+            "{\"name\": \"@acme/kit\"}
+",
+        ),
+        (
+            "packages/kit/src/index.ts",
+            "export function helper() {}
+export function only() {}
+",
+        ),
+        (
+            "packages/kit/src/deep.ts",
+            "export function helper() {}
+export function only() {}
+",
+        ),
+        (
+            "src/user.ts",
+            "import { helper, only } from '@acme/kit/src/deep';
+import { helper as h2 } from '@acme/kit/src/gone';
+export function u() { return helper(); }
+export function v() { return only(); }
+export function w() { return h2(); }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("sub-path", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let u = |name: &str| uses(&sg, "src/user.ts", Some(name));
+    assert_eq!(u("u"), ["packages/kit/src/deep.ts#helper"]);
+    assert_eq!(u("v"), ["packages/kit/src/deep.ts#only"]);
+    // No such file: the package's entry file, its symbols not looked at.
+    assert_eq!(u("w"), ["packages/kit/src/index.ts"]);
+}
+
+#[test]
+fn a_binding_to_no_file_of_the_graph_falls_back_to_the_top_level_symbol() {
+    let files = [
+        (
+            "src/cjs.js",
+            "const path = require('path');
+const cfg = require('./data.json');
+function f() { return path.join(cfg.a); }
+",
+        ),
+        (
+            "src/data.json",
+            "{\"a\": 1}
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("no-file", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    assert_eq!(
+        uses(&sg, "src/cjs.js", Some("f")),
+        ["src/cjs.js#path", "src/cjs.js#cfg"]
+    );
+}
+
+#[test]
+fn a_file_seen_for_one_name_is_looked_at_again_for_another() {
+    let files = [
+        (
+            "src/barrel.ts",
+            "export * from './a';
+export * from './b';
+",
+        ),
+        (
+            "src/a.ts",
+            "export * from './c';
+",
+        ),
+        (
+            "src/b.ts",
+            "export { baz as bar } from './c';
+",
+        ),
+        (
+            "src/c.ts",
+            "export const baz = 1;
+",
+        ),
+        (
+            "src/user.ts",
+            "import { bar } from './barrel';
+export function u() { return bar; }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("per-name", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    assert_eq!(uses(&sg, "src/user.ts", Some("u")), ["src/c.ts#baz"]);
+}
+
+#[test]
+fn the_first_export_star_offering_a_name_wins() {
+    let files = [
+        (
+            "src/barrel.ts",
+            "export * from './plain';
+export * from './inner';
+export * from './y';
+",
+        ),
+        (
+            "src/plain.ts",
+            "export const other = 1;
+",
+        ),
+        (
+            "src/inner.ts",
+            "export * from './x';
+",
+        ),
+        (
+            "src/x.ts",
+            "export const v = 1;
+",
+        ),
+        (
+            "src/y.ts",
+            "export const v = 2;
+export const w = 3;
+",
+        ),
+        (
+            "src/user.ts",
+            "import { v, w } from './barrel';
+export function u() { return v; }
+export function t() { return w; }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("first-star", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    assert_eq!(uses(&sg, "src/user.ts", Some("u")), ["src/x.ts#v"]);
+    assert_eq!(uses(&sg, "src/user.ts", Some("t")), ["src/y.ts#w"]);
+}
+
+#[test]
+fn an_overloaded_function_is_not_used_by_its_own_file() {
+    let files = [
+        (
+            "src/over.ts",
+            "export function over(a: string): string;
+export function over(a: number): number;
+export function over(a: any) { return a; }
+",
+        ),
+        (
+            "src/overuser.ts",
+            "import { over } from './over';
+export function ou() { return over(1); }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("overload", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let f = sg.file_of("src/over.ts").unwrap();
+    let users: Vec<String> = sg
+        .used_by(sg.symbol_node(f, 0))
+        .iter()
+        .map(|&t| label(&sg, t))
+        .collect();
+    assert_eq!(users, ["src/overuser.ts#ou"]);
+    assert!(uses(&sg, "src/over.ts", None).is_empty());
+}
+
+#[test]
 fn at_most_four_symbol_graphs_are_kept() {
     let mut cache: Cache<u32> = Cache::default();
     for (i, root) in ["a", "b", "c", "d"].iter().enumerate() {

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
 /// differs from this, every table is dropped and recreated.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE repo(
@@ -96,6 +96,16 @@ CREATE VIRTUAL TABLE text_fts USING fts5(
     tokenize = 'trigram'
 );
 ";
+
+/// The statements that delete the rows derived from one blob, its id as `?1` (the full-text
+/// rowid is the blob id, see `index::write`); prune and the `never_index` path run them all.
+pub(crate) const DERIVED_DELETES: [&str; 5] = [
+    "DELETE FROM symbol WHERE blob_id = ?1",
+    "DELETE FROM import_edge WHERE blob_id = ?1",
+    "DELETE FROM uses WHERE blob_id = ?1",
+    "DELETE FROM doc_section WHERE blob_id = ?1",
+    "DELETE FROM text_fts WHERE rowid = ?1",
+];
 
 /// `view.source` for a git index entry.
 const INDEX: i64 = 0;

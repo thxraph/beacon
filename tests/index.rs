@@ -511,6 +511,15 @@ fn bind(local: &str, imported: &str, spec: &str) -> Binding {
         local: local.into(),
         imported: imported.into(),
         spec: spec.into(),
+        owner: None,
+    }
+}
+
+/// A binding declared inside the symbol at `owner`.
+fn bind_in(owner: u32, local: &str, imported: &str, spec: &str) -> Binding {
+    Binding {
+        owner: Some(owner),
+        ..bind(local, imported, spec)
     }
 }
 
@@ -653,8 +662,10 @@ fn dynamic_imports_and_require_give_bindings() {
             // `require` the same way.
             bind("cjs", "*", "./cjs"),
             bind("fromCjs", "fromCjs", "./cjs"),
-            // Inside a stored function and inside a callback; `import().then()` gives none.
-            bind("inner", "inner", "./inner"),
+            // Inside a stored function: for that function only.
+            bind_in(3, "inner", "inner", "./inner"),
+            // Inside a test callback, outside every symbol: for the file; `import().then()`
+            // gives none.
             // A static import of `kept` wins, and the first `runThing` wins over the second.
             bind("again", "again", "./later"),
         ]
@@ -677,6 +688,142 @@ fn dynamic_imports_and_require_give_bindings() {
 }
 
 #[test]
+fn a_dynamic_binding_inside_a_symbol_applies_to_it_alone() {
+    let src = "function handler() {}
+export { handler };
+export async function f() {
+  const { handler, config } = await import('./other');
+  return handler(config);
+}
+export function g() {
+  return handler();
+}
+";
+    let u = Extractor::default().extract("h.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind_in(1, "handler", "handler", "./other"),
+            bind_in(1, "config", "config", "./other")
+        ]
+    );
+    assert_eq!(u.exports, [export("handler", "handler", None)]);
+    assert_eq!(
+        u.uses,
+        [
+            used(Some(1), "config", None),
+            used(Some(1), "handler", None),
+            used(Some(2), "handler", None)
+        ]
+    );
+}
+
+#[test]
+fn names_a_dynamic_import_gives_no_binding_are_locals() {
+    // A nested pattern and a rest element declare names that hide the static import.
+    let src = "import { rest, deep } from './x';
+export async function f() {
+  const { a, n: { deep }, ...rest } = await import('./y');
+  return [rest, deep, a];
+}
+";
+    let u = Extractor::default().extract("f.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind("rest", "rest", "./x"),
+            bind("deep", "deep", "./x"),
+            bind_in(0, "a", "a", "./y")
+        ]
+    );
+    assert_eq!(u.uses, [used(Some(0), "a", None)]);
+}
+
+#[test]
+fn an_import_not_awaited_gives_no_binding() {
+    let src = "const p = import('./lazy');
+export function g() {
+  return p.then();
+}
+";
+    let got = Extractor::default().extract("g.ts", src.as_bytes());
+    assert_eq!(got.imports, ["./lazy"]);
+    assert_eq!(got.uses.bindings, []);
+    assert_eq!(got.uses.uses, [used(Some(1), "p", None)]);
+}
+
+#[test]
+fn declaration_names_and_html_tags_are_not_uses() {
+    let src = "import { Entity, key, K, U } from './t';
+export function pick(a: string): string;
+export function pick(a: any) { return a; }
+declare function ambient(): void;
+export function foo() {}
+namespace foo { export const a = 1; }
+export interface Dict { [key: string]: number }
+export type Mapped = { [K in Keys]: K };
+export type Unwrap<T> = T extends Array<infer U> ? U : never;
+export class Repo<Entity> {
+  find(): Entity { return null as any; }
+}
+";
+    let u = Extractor::default().extract("d.ts", src.as_bytes()).uses;
+    assert_eq!(u.uses, []);
+    let u = Extractor::default()
+        .extract(
+            "e.ts",
+            b"function foo() {}
+export = foo;
+",
+        )
+        .uses;
+    assert_eq!(u.uses, []);
+    // A lowercase JSX tag is an HTML element, not the top-level `label`; `<Card/>` is a use.
+    let src = "const label = 1;
+const title = 2;
+export function Card() {}
+export function View() {
+  return <form><label>x</label><title/><Card/></form>;
+}
+";
+    let u = Extractor::default().extract("v.tsx", src.as_bytes()).uses;
+    assert_eq!(u.uses, [used(Some(3), "Card", None)]);
+}
+
+#[test]
+fn the_decorators_of_an_exported_class_are_the_class_s_uses() {
+    let src = "import { Dep } from './dep';
+@Component({ imports: [Dep] })
+export class Svc {}
+@Component({ imports: [Dep] })
+class Inner {}
+";
+    let u = Extractor::default().extract("svc.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.uses,
+        [used(Some(0), "Dep", None), used(Some(1), "Dep", None)]
+    );
+}
+
+#[test]
+fn a_symbol_using_another_of_the_same_name_is_not_using_itself() {
+    let src = "import { z } from 'zod';
+export const User = z.object({});
+export type User = z.infer<typeof User>;
+export function f() { return f(); }
+";
+    let u = Extractor::default().extract("u.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.uses,
+        [
+            used(Some(0), "z", None),
+            used(Some(1), "User", None),
+            used(Some(1), "z", None)
+        ]
+    );
+}
+
+#[test]
 fn uses_of_a_file_with_a_syntax_error() {
     let src = "import { a } from './a';\nexport function ok() {\n  return a;\n}\n\nfunction broken( {\n  return a;\n\nexport const after = a;\n";
     let got = Extractor::default().extract("a.ts", src.as_bytes());
@@ -687,6 +834,27 @@ fn uses_of_a_file_with_a_syntax_error() {
         "{:?}",
         got.uses.uses
     );
+}
+
+#[test]
+fn a_pattern_nested_deeper_than_the_stack_does_not_overflow_it() {
+    let depth = 30_000;
+    let object = format!(
+        "export function f({}a{}) {{}}\nexport function after() {{}}\n",
+        "{a:".repeat(depth),
+        "}".repeat(depth)
+    );
+    let array = format!(
+        "const {}a{} = x;\nconst {}b{} = require('./b');\nexport function after() {{}}\n",
+        "[".repeat(depth),
+        "]".repeat(depth),
+        "[".repeat(depth),
+        "]".repeat(depth)
+    );
+    for src in [object, array] {
+        let got = Extractor::default().extract("deep.ts", src.as_bytes());
+        assert!(got.symbols.iter().any(|s| s.name == "after"));
+    }
 }
 
 // --- Indexing throwaway repositories ---
@@ -977,7 +1145,7 @@ fn results_do_not_depend_on_thread_count() {
             (
                 format!("src/f{i}.ts"),
                 format!(
-                    "import x from './f{i}';\nexport function f{i}() {{}}\nconst c{i} = {i};\n"
+                    "import x from './f{i}';\nexport function f{i}() {{ return x; }}\nconst c{i} = {i};\n"
                 )
                 .into_bytes(),
             )
@@ -1001,7 +1169,8 @@ fn results_do_not_depend_on_thread_count() {
         let rows: Vec<String> = db
             .prepare(
                 "SELECT s.id || s.blob_id || s.name || s.start_line FROM symbol s
-                 UNION ALL SELECT blob_id || target FROM import_edge",
+                 UNION ALL SELECT blob_id || target FROM import_edge
+                 UNION ALL SELECT blob_id || hex(data) FROM uses",
             )
             .unwrap()
             .query_map([], |r| r.get(0))
@@ -1011,7 +1180,7 @@ fn results_do_not_depend_on_thread_count() {
         rows
     };
     let one = dump(1);
-    assert_eq!(one.len(), 120);
+    assert_eq!(one.len(), 160);
     assert_eq!(one, dump(4));
 }
 

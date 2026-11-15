@@ -187,6 +187,47 @@ fn resolution_of_each_specifier_form() {
 }
 
 #[test]
+fn a_sub_path_of_a_workspace_package_resolves_inside_its_folder() {
+    let paths: HashSet<&str> = [
+        "packages/shared/src/index.ts",
+        "packages/shared/src/deep.ts",
+        "packages/shared/src/util/index.ts",
+        "packages/flat/index.js",
+        "packages/flat/lib/x.js",
+    ]
+    .into_iter()
+    .collect();
+    let entries: HashMap<String, String> = [
+        ("@acme/shared", "packages/shared/src/index.ts"),
+        ("flat", "packages/flat/index.js"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    let r = |spec: &str| {
+        resolve("apps/w.ts", spec, &paths, &entries, &mut String::new()).map(str::to_string)
+    };
+    assert_eq!(
+        r("@acme/shared/src/deep").as_deref(),
+        Some("packages/shared/src/deep.ts")
+    );
+    assert_eq!(
+        r("@acme/shared/src/deep.js").as_deref(),
+        Some("packages/shared/src/deep.ts")
+    );
+    assert_eq!(
+        r("@acme/shared/src/util").as_deref(),
+        Some("packages/shared/src/util/index.ts")
+    );
+    assert_eq!(r("flat/lib/x").as_deref(), Some("packages/flat/lib/x.js"));
+    // No such file: the package's entry, as before.
+    assert_eq!(
+        r("@acme/shared/src/gone").as_deref(),
+        Some("packages/shared/src/index.ts")
+    );
+}
+
+#[test]
 fn the_graph_from_a_repo() {
     let (_dir, repo, home) = setup("graph", &project());
     let mut store = open(&home);

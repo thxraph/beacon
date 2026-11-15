@@ -7,7 +7,7 @@ mod ts;
 pub mod uses;
 
 use crate::git::{Checkout, Hash, SharedReader};
-use crate::store::{EXCLUDED, INDEXED, NOT_INDEXED, SKIPPED, Store, kind_name};
+use crate::store::{DERIVED_DELETES, EXCLUDED, INDEXED, NOT_INDEXED, SKIPPED, Store, kind_name};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 use rusqlite::params;
@@ -300,15 +300,7 @@ fn exclude(store: &mut Store, wt: i64, never: &dyn Fn(&str) -> bool, blobs: &[i6
         for id in blobs {
             mark.execute(params![id, EXCLUDED])?;
         }
-        // The full-text rowid is the blob id.
-        let statements = [
-            "DELETE FROM symbol WHERE blob_id = ?1",
-            "DELETE FROM import_edge WHERE blob_id = ?1",
-            "DELETE FROM uses WHERE blob_id = ?1",
-            "DELETE FROM doc_section WHERE blob_id = ?1",
-            "DELETE FROM text_fts WHERE rowid = ?1",
-        ];
-        let mut derived = statements
+        let mut derived = DERIVED_DELETES
             .iter()
             .map(|sql| tx.prepare(sql))
             .collect::<rusqlite::Result<Vec<_>>>()?;

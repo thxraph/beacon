@@ -1,4 +1,4 @@
-use super::Store;
+use super::{DERIVED_DELETES, Store};
 use anyhow::Result;
 use std::path::Path;
 
@@ -43,17 +43,9 @@ pub fn prune(store: &mut Store) -> Result<PruneStats> {
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     {
-        // The full-text rowid is the blob id (see `index::write`).
-        let statements = [
-            "DELETE FROM symbol WHERE blob_id = ?1",
-            "DELETE FROM import_edge WHERE blob_id = ?1",
-            "DELETE FROM uses WHERE blob_id = ?1",
-            "DELETE FROM doc_section WHERE blob_id = ?1",
-            "DELETE FROM text_fts WHERE rowid = ?1",
-            "DELETE FROM blob WHERE id = ?1",
-        ];
-        let mut prepared = statements
+        let mut prepared = DERIVED_DELETES
             .iter()
+            .chain(&["DELETE FROM blob WHERE id = ?1"])
             .map(|sql| tx.prepare(sql))
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in &dead {
