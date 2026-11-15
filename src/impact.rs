@@ -1,7 +1,9 @@
 //! `impact`: the files that import a file or a symbol and the tests that cover it, from the
 //! import graph of one worktree's view. See docs/architecture.md#impact.
 
-use crate::git::{Checkout, SharedReader};
+mod changed;
+
+use crate::git::{Checkout, Reader, SharedReader};
 use crate::locate::{file_text, worktree};
 use crate::pointer;
 use crate::profile::Repo;
@@ -12,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+/// The target that asks for the uncommitted change against `HEAD` (`beacon impact --changed`):
+/// no path or symbol name starts with `--`.
+pub const CHANGED: &str = "--changed";
 /// Most tests listed and put in the `run:` command.
 const MAX_TESTS: usize = 20;
 /// Most defining files shown for a symbol.
@@ -83,6 +88,14 @@ impl Graph {
                         .map(|p| (name, p))
                 })
                 .collect();
+        // Per file, the tsconfig or jsconfig that applies to it, when any sets `paths` or
+        // `baseUrl`.
+        let aliases = crate::tsconfig::Aliases::read(checkout, &files)?;
+        let configs: Vec<Option<&crate::tsconfig::Config>> = if aliases.is_empty() {
+            Vec::new()
+        } else {
+            files.iter().map(|f| aliases.nearest(&f.path)).collect()
+        };
         let mut stmt = store.conn.prepare(
             "SELECT blob_id, target FROM import_edge WHERE blob_id IN
                  (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
@@ -96,7 +109,14 @@ impl Graph {
             let first = by_blob.partition_point(|(b, _)| *b < blob);
             for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
                 let path = files[from as usize].path.as_str();
-                if let Some(to) = resolve(path, &spec, &paths, &entries, &mut buf) {
+                let aliased = configs
+                    .get(from as usize)
+                    .copied()
+                    .flatten()
+                    .and_then(|c| c.resolve(&spec, &paths, &mut buf));
+                if let Some(to) =
+                    aliased.or_else(|| resolve(path, &spec, &paths, &entries, &mut buf))
+                {
                     let at = index[to];
                     specs[from as usize].push((spec_hash(&spec), at));
                     if to != path {
@@ -236,7 +256,7 @@ const ENTRY_FILES: [&str; 4] = ["src/index.ts", "src/index.tsx", "index.ts", "in
 
 /// The file of `paths` the relative path `rel` names from the folder `dir`, tried as written,
 /// with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a folder's index.
-fn file_at<'a>(
+pub(crate) fn file_at<'a>(
     dir: &str,
     rel: &str,
     paths: &HashSet<&'a str>,
@@ -317,7 +337,7 @@ struct Section {
 }
 
 /// What a symbol answer is based on and what it cannot see.
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, path aliases, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
 
 pub fn impact(
     store: &Store,
@@ -381,6 +401,9 @@ pub fn impact_with(
     t: &Target,
 ) -> Result<String> {
     let budget = t.budget.unwrap_or(repo.budget());
+    if t.target.trim() == CHANGED {
+        return changed::changed(store, checkout, repo, graph, symbols, budget);
+    }
     let files = store::files_shared(store, worktree(store, checkout)?)?;
     // The view is in path order.
     let file = |p: &str| {
@@ -425,56 +448,11 @@ pub fn impact_with(
                 definers.len() - MAX_DEFINERS
             ));
         }
-        // Read only for a method's users, and opened once.
-        let mut reader = None;
-        let mut texts: HashMap<usize, Option<String>> = HashMap::new();
+        let mut texts = Texts::default();
         for &id in definers.iter().take(MAX_DEFINERS) {
-            let n = sg.node(id);
-            let gf = &sg.files()[n.file];
-            let s = gf.symbol(n.symbol.expect("a symbol node"));
-            let body =
-                pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());
-            let head = pointer::format(&gf.path, s.start, s.end, &body, &gf.hash);
-            // The node whose users count: the symbol, or for a method its class.
-            let node = match &s.parent {
-                None => Some(id),
-                Some(class) => gf
-                    .symbols()
-                    .position(|x| x.parent.is_none() && &x.name == class)
-                    .map(|k| sg.symbol_node(n.file, k)),
-            };
-            let mut users: Vec<u32> = node.map(|c| sg.used_by(c).to_vec()).unwrap_or_default();
-            if s.parent.is_some() {
-                if reader.is_none() {
-                    reader = Some(SharedReader::open(checkout)?.reader());
-                }
-                let reader = reader.as_ref().expect("opened above");
-                // A method refers to its own class often; it is no user of itself.
-                users.retain(|&u| {
-                    if u == id {
-                        return false;
-                    }
-                    let un = sg.node(u);
-                    let uf = &sg.files()[un.file];
-                    let text = texts.entry(un.file).or_insert_with(|| {
-                        file(&uf.path).and_then(|f| file_text(reader, f).ok().flatten())
-                    });
-                    let Some(text) = text else { return false };
-                    match un.symbol {
-                        Some(k) => {
-                            let x = uf.symbol(k);
-                            text.lines()
-                                .skip(x.start.saturating_sub(1))
-                                .take(x.end + 1 - x.start)
-                                .any(|l| mentions(l, name))
-                        }
-                        None => mentions(text, name),
-                    }
-                });
-            }
-            sections.push(symbol_section(
-                head, &gf.path, &files, graph, &sg, &is_test, users,
-            ));
+            sections.push(node_section(
+                checkout, &files, graph, &sg, &is_test, id, &mut texts,
+            )?);
         }
     }
 
@@ -672,6 +650,78 @@ fn section(
         verb: "imports",
         tests: out,
     }
+}
+
+/// File texts read to check a method's users: the reader opened on first need, each file of
+/// the symbol graph read once.
+#[derive(Default)]
+struct Texts {
+    reader: Option<Reader>,
+    by_file: HashMap<usize, Option<String>>,
+}
+
+/// The section of the symbol node `id`: its pointer line, its users from the symbol graph (for
+/// a method, the users of its class, other than the method itself, whose own lines mention its
+/// name) and its tests.
+fn node_section(
+    checkout: &Checkout,
+    files: &[File],
+    graph: &Graph,
+    sg: &SymbolGraph,
+    is_test: &dyn Fn(&str) -> bool,
+    id: u32,
+    texts: &mut Texts,
+) -> Result<Section> {
+    let n = sg.node(id);
+    let gf = &sg.files()[n.file];
+    let s = gf.symbol(n.symbol.expect("a symbol node"));
+    let name = s.name.as_str();
+    let body = pointer::symbol_body(&s.signature, name, s.parent.as_deref(), s.doc.as_deref());
+    let head = pointer::format(&gf.path, s.start, s.end, &body, &gf.hash);
+    // The node whose users count: the symbol, or for a method its class.
+    let node = match &s.parent {
+        None => Some(id),
+        Some(class) => gf
+            .symbols()
+            .position(|x| x.parent.is_none() && &x.name == class)
+            .map(|k| sg.symbol_node(n.file, k)),
+    };
+    let mut users: Vec<u32> = node.map(|c| sg.used_by(c).to_vec()).unwrap_or_default();
+    if s.parent.is_some() {
+        if texts.reader.is_none() {
+            texts.reader = Some(SharedReader::open(checkout)?.reader());
+        }
+        let reader = texts.reader.as_ref().expect("opened above");
+        let by_file = &mut texts.by_file;
+        // A method refers to its own class often; it is no user of itself.
+        users.retain(|&u| {
+            if u == id {
+                return false;
+            }
+            let un = sg.node(u);
+            let uf = &sg.files()[un.file];
+            let text = by_file.entry(un.file).or_insert_with(|| {
+                files
+                    .binary_search_by(|f| f.path.as_str().cmp(&uf.path))
+                    .ok()
+                    .and_then(|i| file_text(reader, &files[i]).ok().flatten())
+            });
+            let Some(text) = text else { return false };
+            match un.symbol {
+                Some(k) => {
+                    let x = uf.symbol(k);
+                    text.lines()
+                        .skip(x.start.saturating_sub(1))
+                        .take(x.end + 1 - x.start)
+                        .any(|l| mentions(l, name))
+                }
+                None => mentions(text, name),
+            }
+        });
+    }
+    Ok(symbol_section(
+        head, &gf.path, files, graph, sg, is_test, users,
+    ))
 }
 
 /// The users and tests of one symbol defined in `path`. Users: non-test ones first, then tests,

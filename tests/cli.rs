@@ -186,3 +186,75 @@ total  ",
     assert!(!String::from_utf8_lossy(&beacon(&["status", "--help"]).stdout).contains("sizes"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The entries of `dir` other than `.git`, sorted.
+fn entries_besides_git(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != ".git")
+        .collect();
+    out.sort();
+    out
+}
+
+/// A `BEACON_HOME` that is not absolute would put Beacon's state inside the folder it runs in
+/// (a repo it indexes): every command refuses it, and nothing is created.
+#[test]
+fn a_relative_beacon_home_is_refused() {
+    let (_dir, repo) = common::repo("cli", "relative_home");
+    let mut values = vec!["rel-home".to_string()];
+    if cfg!(windows) {
+        // Drive-relative: the current folder of that drive, here the repo.
+        values.push(format!("{}rel-home", &repo.to_string_lossy()[..2]));
+    }
+    for value in &values {
+        for args in [
+            &["index"][..],
+            &["status"],
+            &["locate", "x"],
+            &["impact", "--changed"],
+            &["daemon", "--stop"],
+            &["daemon"],
+            &["serve", "--mcp"],
+        ] {
+            let out = beacon_in(&repo, Path::new(value), args);
+            assert_eq!(out.status.code(), Some(1), "{args:?} {value}: {out:?}");
+            assert!(
+                stderr(&out).contains(&format!("BEACON_HOME must be an absolute path: {value}")),
+                "{args:?} {value}: {out:?}"
+            );
+        }
+        // The hook commands keep their rule: exit 0, print nothing.
+        let input = format!(
+            "{{\"session_id\": \"s\", \"cwd\": {:?}, \"tool_name\": \"Read\", \"tool_input\": {{\"file_path\": \"a.ts\"}}}}",
+            repo.to_string_lossy()
+        );
+        for event in ["session-start", "post-tool"] {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
+                .args(["hook", event])
+                .current_dir(&repo)
+                .env("BEACON_HOME", value)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{event} {value}: {out:?}");
+            assert!(out.stdout.is_empty(), "{event} {value}: {out:?}");
+        }
+    }
+    assert!(
+        entries_besides_git(&repo).is_empty(),
+        "{:?}",
+        entries_besides_git(&repo)
+    );
+}

@@ -6,9 +6,11 @@ mod common;
 
 use beacon::git::{self, Checkout};
 use beacon::impact::{Graph, Target, impact, resolve};
+use beacon::ops::Ops;
 use beacon::profile::Repo;
 use beacon::store::{self, Store};
 use common::{Guard, git, stdout, write};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -268,6 +270,154 @@ fn the_graph_from_a_repo() {
     assert_eq!(graph.importers("src/deep/d.ts"), ["src/e.ts"]);
 }
 
+// --- tsconfig path aliases ---
+
+/// A root `tsconfig.json` with comments and trailing commas, a nested app with its own, one
+/// that extends the root's, a `jsconfig.json` with `baseUrl` alone, a broken one, and a
+/// workspace package whose name an alias shadows.
+fn alias_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "tsconfig.json",
+            "// The root config.
+{
+  \"compilerOptions\": {
+    /* aliases */
+    \"paths\": {
+      \"@/*\": [\"./src/*\"],
+      \"~/*\": [\"./lib/*\",],
+      \"config\": [\"./src/config/main.ts\"],
+      \"#gen/*\": [\"./generated/*\", \"./src/gen/*\"],
+      \"outside/*\": [\"../outside/*\"],
+      \"@acme/ui/*\": [\"./src/ui/*\"],
+    },
+  },
+}
+",
+        ),
+        (
+            "src/app.ts",
+            "import { Button } from '@/components/button';
+import { util } from '~/util';
+import { config } from 'config';
+import { types } from '#gen/types';
+import { thing } from 'outside/thing';
+import { widget } from '@acme/ui/widget';
+import { ui } from '@acme/ui';
+import { page } from '@/page';
+export function main() {
+  return [Button(), util, config, types, thing, widget, ui, page];
+}
+",
+        ),
+        (
+            "src/components/button.ts",
+            "export function Button() {\n  return 1;\n}\n",
+        ),
+        ("src/page.ts", "export const page = 'root';\n"),
+        ("lib/util.ts", "export const util = 1;\n"),
+        ("src/config/main.ts", "export const config = 1;\n"),
+        ("src/gen/types.ts", "export const types = 1;\n"),
+        ("src/ui/widget.ts", "export const widget = 1;\n"),
+        // Inside the repo, but `../outside/*` from the root names a folder above it.
+        ("outside/thing.ts", "export const thing = 1;\n"),
+        ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+        ("packages/ui/package.json", "{\"name\": \"@acme/ui\"}\n"),
+        ("packages/ui/src/index.ts", "export const ui = 1;\n"),
+        ("packages/ui/src/widget.ts", "export const widget = 2;\n"),
+        // A nested app with its own config: its `@/` is its own `src/`.
+        (
+            "apps/web/tsconfig.json",
+            "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"./src/*\"]}}}\n",
+        ),
+        ("apps/web/src/page.ts", "export const page = 'web';\n"),
+        (
+            "apps/web/src/main.ts",
+            "import { page } from '@/page';\nexport const m = page;\n",
+        ),
+        // Extends the root config: its `paths`, relative to the root's folder.
+        (
+            "apps/admin/tsconfig.json",
+            "{\"extends\": \"../../tsconfig\"}\n",
+        ),
+        (
+            "apps/admin/main.ts",
+            "import { Button } from '@/components/button';\nexport const a = Button;\n",
+        ),
+        // `baseUrl` alone, in a `jsconfig.json`.
+        (
+            "tools/jsconfig.json",
+            "{\"compilerOptions\": {\"baseUrl\": \"./src\"}}\n",
+        ),
+        ("tools/src/helpers/fmt.js", "export const fmt = 1;\n"),
+        (
+            "tools/src/run.js",
+            "import { fmt } from 'helpers/fmt';\nexport const r = fmt;\n",
+        ),
+        // A config that does not parse is absent: the root's applies.
+        (
+            "broken/tsconfig.json",
+            "{ \"compilerOptions\": { \"paths\": \n",
+        ),
+        (
+            "broken/x.ts",
+            "import { Button } from '@/components/button';\nexport const x = Button;\n",
+        ),
+    ]
+}
+
+#[test]
+fn tsconfig_path_aliases_resolve() {
+    let (_dir, repo, home) = setup("aliases", &alias_project());
+    let mut store = open(&home);
+    let (_, _, graph) = refresh(&mut store, &home, &repo);
+    // `@/*`, `~/*`, an exact pattern, a second target when the first has no file, an alias
+    // before a workspace package of the same name, and the package itself; not `../outside`.
+    assert_eq!(
+        graph.imports("src/app.ts"),
+        [
+            "lib/util.ts",
+            "packages/ui/src/index.ts",
+            "src/components/button.ts",
+            "src/config/main.ts",
+            "src/gen/types.ts",
+            "src/page.ts",
+            "src/ui/widget.ts",
+        ]
+    );
+    assert!(graph.importers("outside/thing.ts").is_empty());
+    assert!(graph.importers("packages/ui/src/widget.ts").is_empty());
+    // The nested app's own config, not the root's.
+    assert_eq!(
+        graph.imports("apps/web/src/main.ts"),
+        ["apps/web/src/page.ts"]
+    );
+    assert_eq!(graph.importers("src/page.ts"), ["src/app.ts"]);
+    // `extends`, `baseUrl` alone, and a broken config treated as absent.
+    assert_eq!(
+        graph.importers("src/components/button.ts"),
+        ["apps/admin/main.ts", "broken/x.ts", "src/app.ts"]
+    );
+    assert_eq!(
+        graph.imports("tools/src/run.js"),
+        ["tools/src/helpers/fmt.js"]
+    );
+}
+
+#[test]
+fn a_symbol_imported_through_an_alias_has_its_user() {
+    let (_dir, repo, home) = setup("alias_symbol", &alias_project());
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let out = ask(&store, &c, &r, &graph, "Button");
+    assert!(
+        out.contains(
+            "3 uses in 3 files:\n  apps/admin/main.ts:2-2  a\n  broken/x.ts:2-2  x\n  src/app.ts:9-11  main"
+        ),
+        "{out}"
+    );
+}
+
 // --- A file ---
 
 #[test]
@@ -495,7 +645,7 @@ fn symbols_project() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, path aliases, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
 
 #[test]
 fn a_symbol_defined_in_two_files() {
@@ -791,4 +941,280 @@ fn a_method_is_not_its_own_user_and_names_match_whole() {
         make.contains("\n2 uses in 2 files:\n  src/svc.ts:5-7  Svc.run\n  src/use.ts:5-7  prune"),
         "{make}"
     );
+}
+
+// --- The uncommitted change (`impact --changed`) ---
+
+/// `impact --changed` through the in-process daemon handler.
+fn changed(ops: &Ops, root: &Path, budget: Option<usize>) -> String {
+    let params = json!({"cwd": root.to_string_lossy(), "target": "--changed", "budget": budget});
+    ops.handle("impact", params)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_changed_function_with_users_and_tests_an_added_and_a_removed_symbol() {
+    let (_dir, repo, home) = setup("changed_symbols", &symbols_project());
+    write(&home, "profiles/repo.toml", PROFILE);
+    // `format` changed, `parse` removed, `round` added; `Wallet` moved but is the same.
+    write(
+        &repo,
+        "src/money.ts",
+        "/** Formats an amount. */
+export function format(x: number): string {
+  return String(x) + '!';
+}
+
+export function round(x: number): number {
+  return Math.round(x);
+}
+
+export class Wallet {
+  total(): number {
+    return 0;
+  }
+}
+",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let h = &git(&repo, &["hash-object", "src/money.ts"])[..7];
+    assert_eq!(
+        changed(&ops, &repo, None),
+        format!(
+            "1 file changed against HEAD: 1 symbol changed, 1 added, 1 removed
+src/money.ts:2-4  function format(x: number): string  # Formats an amount.  [{h}]
+changed, 1 use in 1 file:
+  src/cart.ts:2-2  show
+src/money.ts:6-8  function round(x: number): number  [{h}]
+added, nothing uses it
+removed: parse (src/money.ts)
+tests to run (2):
+  src/money.test.ts  same name
+  src/cart.test.ts  imports a user
+run: pnpm exec vitest run src/money.test.ts src/cart.test.ts"
+        )
+    );
+}
+
+#[test]
+fn changed_files_of_every_kind() {
+    let mut files = symbols_project();
+    files.push(("README.md", "# Shop\n"));
+    let (_dir, repo, home) = setup("changed_kinds", &files);
+    // Staged: a symbol changed in the index.
+    write(
+        &repo,
+        "src/dates.ts",
+        "function format(d: Date): string {\n  return d.toUTCString();\n}\n",
+    );
+    git(&repo, &["add", "src/dates.ts"]);
+    // A change outside every symbol: the import line.
+    write(
+        &repo,
+        "src/cart.ts",
+        "import { format } from './money.js';\nexport const show = () => format(1);\n",
+    );
+    // An untracked new file, a deleted one, a changed test file, a changed Markdown file.
+    write(
+        &repo,
+        "src/fresh.ts",
+        "import { show } from './cart';\n\nexport function fresh() {\n  return show();\n}\n",
+    );
+    std::fs::remove_file(repo.join("src/other.ts")).unwrap();
+    write(
+        &repo,
+        "src/money.test.ts",
+        "import { parse } from './money';\ntest('p', () => parse('3'));\n",
+    );
+    write(&repo, "README.md", "# Shop\n\nMore.\n");
+    let ops = Ops::open(&home).unwrap();
+    let dates = &git(&repo, &["hash-object", "src/dates.ts"])[..7];
+    let fresh = &git(&repo, &["hash-object", "src/fresh.ts"])[..7];
+    assert_eq!(
+        changed(&ops, &repo, None),
+        format!(
+            "6 files changed against HEAD: 1 symbol changed, 1 added, 1 removed
+src/dates.ts:1-3  function format(d: Date): string  [{dates}]
+changed, nothing uses it and no test covers it
+src/fresh.ts:3-5  function fresh()  [{fresh}]
+added, nothing uses it and no test covers it
+src/cart.ts
+imported by 2 files, 1 of them tests:
+  src/fresh.ts
+  src/cart.test.ts
+removed: p (src/other.ts)
+not TS/JS code: README.md
+tests to run (2):
+  src/money.test.ts  changed
+  src/cart.test.ts  same name"
+        )
+    );
+}
+
+#[test]
+fn a_clean_tree_has_nothing_changed() {
+    let (_dir, repo, home) = setup("changed_clean", &symbols_project());
+    let ops = Ops::open(&home).unwrap();
+    assert_eq!(changed(&ops, &repo, None), "nothing changed against HEAD");
+}
+
+#[test]
+fn the_changed_answer_is_cut_to_the_budget() {
+    // Thirty functions, each used by its own file with its own test; then all thirty changed.
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut core = String::new();
+    for i in 0..30 {
+        core.push_str(&format!(
+            "export function fn{i:02}() {{\n  return {i};\n}}\n"
+        ));
+        files.push((
+            format!("src/users/a_rather_long_user_file_name_{i:02}.ts"),
+            format!("import {{ fn{i:02} }} from '../core';\nexport const u{i:02} = fn{i:02}();\n"),
+        ));
+        files.push((
+            format!("tests/u{i:02}.test.ts"),
+            format!("import {{ u{i:02} }} from '../src/users/a_rather_long_user_file_name_{i:02}';\ntest('u', () => u{i:02});\n"),
+        ));
+    }
+    files.push(("src/core.ts".into(), core.clone()));
+    files.push((
+        "src/core.test.ts".into(),
+        "import { fn00 } from './core';\ntest('c', () => fn00());\n".into(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("changed_budget", &refs);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest {files}\"\n",
+    );
+    let removed: Vec<String> = (0..10)
+        .map(|i| format!("export const gone{i:02} = {i};\n"))
+        .collect();
+    write(
+        &repo,
+        "src/core.ts",
+        &(core.replace("return", "return 1 +") + &removed.concat()),
+    );
+    git(&repo, &["add", "src/core.ts"]);
+    git(&repo, &["commit", "-q", "-m", "gone"]);
+    write(&repo, "src/core.ts", &core);
+    for i in 0..6 {
+        write(&repo, &format!("docs/page_{i}.md"), "# changed\n");
+    }
+    let ops = Ops::open(&home).unwrap();
+    let out = changed(&ops, &repo, Some(450));
+    assert!(beacon::budget::tokens(&out) <= 450, "{out}");
+    assert!(
+        out.starts_with("7 files changed against HEAD: 30 symbols changed, 0 added, 10 removed\nsrc/core.ts:1-3  function fn00()"),
+        "{out}"
+    );
+    assert!(out.contains("more changed symbols and files\n"), "{out}");
+    assert!(out.contains("\nremoved: "), "{out}");
+    assert!(out.contains("\nnot TS/JS code: "), "{out}");
+    assert!(
+        out.contains(" more\ntests to run (31):\n  src/core.test.ts  same name\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n  … 11 more\nrun: vitest src/core.test.ts "),
+        "{out}"
+    );
+}
+
+#[test]
+fn impact_changed_through_the_cli() {
+    let (_dir, repo, home) = setup("changed_cli", &symbols_project());
+    let _guard = Guard(home.clone());
+    let out = stdout(&beacon(&repo, &home, &["impact", "--changed"]));
+    assert_eq!(out, "nothing changed against HEAD\n");
+    write(
+        &repo,
+        "src/other.ts",
+        "import { parse } from './money';\nexport const p = parse('2');\n",
+    );
+    let out = stdout(&beacon(
+        &repo,
+        &home,
+        &["impact", "--changed", "--budget", "400"],
+    ));
+    assert!(
+        out.starts_with("1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed\nsrc/other.ts:2-2  const p"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("tests to run (1):\n  src/other.test.ts  same name\n"),
+        "{out}"
+    );
+    let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
+    assert!(ledger.contains("| impact | 2 | 0 |"), "{ledger}");
+    // A target and `--changed` together are refused.
+    let both = beacon(&repo, &home, &["impact", "src/money.ts", "--changed"]);
+    assert!(!both.status.success());
+}
+
+/// A class is changed only when its own lines outside its methods changed: a change inside a
+/// method, or a method added, reports the method alone; a new field reports the class.
+#[test]
+fn a_class_is_changed_only_by_its_own_lines() {
+    let svc = "export class Svc {\n  run() {\n    return 1;\n  }\n}\n";
+    let (_dir, repo, home) = setup(
+        "changed_class",
+        &[
+            ("src/svc.ts", svc),
+            (
+                "src/use.ts",
+                "import { Svc } from './svc';\nexport function go() {\n  return new Svc().run();\n}\n",
+            ),
+            (
+                "src/other.ts",
+                "import { Svc } from './svc';\nexport const make = () => new Svc();\n",
+            ),
+        ],
+    );
+    write(
+        &repo,
+        "src/svc.ts",
+        "export class Svc {\n  run() {\n    return 2;\n  }\n\n  stop() {\n    return 0;\n  }\n}\n",
+    );
+    let out = changed(&Ops::open(&home).unwrap(), &repo, None);
+    assert!(
+        out.starts_with(
+            "1 file changed against HEAD: 1 symbol changed, 1 added, 0 removed\nsrc/svc.ts:2-4  Svc.run()"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("\nchanged, 1 use in 1 file:\n  src/use.ts:2-4  go\n"),
+        "{out}"
+    );
+    assert!(out.contains("\nsrc/svc.ts:6-8  Svc.stop()"), "{out}");
+    assert!(!out.contains("class Svc"), "{out}");
+
+    // A new field is the class's own text.
+    write(
+        &repo,
+        "src/svc.ts",
+        "export class Svc {\n  count = 0;\n  run() {\n    return 1;\n  }\n}\n",
+    );
+    let out = changed(&Ops::open(&home).unwrap(), &repo, None);
+    assert!(
+        out.starts_with(
+            "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed\nsrc/svc.ts:1-6  class Svc"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "\nchanged, 2 uses in 2 files:\n  src/other.ts:2-2  make\n  src/use.ts:2-4  go\n"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("Svc.run"), "{out}");
 }

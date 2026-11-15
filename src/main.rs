@@ -90,7 +90,16 @@ fn main() {
         Command::Brief { text } => {
             exit_on_error("brief", call("brief", json!({ "text": text.join(" ") })))
         }
-        Command::Impact { target, budget } => {
+        Command::Impact {
+            target,
+            changed,
+            budget,
+        } => {
+            let target = if changed {
+                beacon::impact::CHANGED.to_string()
+            } else {
+                target.unwrap_or_default()
+            };
             let params = json!({"target": target, "budget": budget});
             exit_on_error("impact", call("impact", params))
         }

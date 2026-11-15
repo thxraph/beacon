@@ -51,5 +51,8 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0029](decisions/0029-multi-word-ranking.md) | With two or more words, question words are dropped, a short symbol's own lines count toward the words it covers, and docs sections whose headings cover more words rank first |
 | [0030](decisions/0030-stats-read-state-on-the-side.md) | The statistics read `state.db` through their own read-only connection per request; days are cut in local time where the offset can be had, else UTC |
 | [0031](decisions/0031-function-index-and-symbol-graph.md) | The indexer records, per file content, its import bindings, re-exports and what each symbol uses; the daemon resolves them into a symbol graph per worktree, which `impact <symbol>` and the `graph.*` methods answer from |
+| [0032](decisions/0032-impact-of-the-uncommitted-change.md) | `impact --changed` compares the working tree with `HEAD` symbol by symbol and answers with the users of what changed and the tests to run |
+| [0033](decisions/0033-pre-tool-hook-hints-and-briefs.md) | A `PreToolUse` hook adds a short note with Beacon's pointers beside a search for a known name or a whole read of a large file, and appends a brief to a subagent's prompt, under hard caps |
+| [0034](decisions/0034-misses-report.md) | `beacon misses` counts, from Claude Code's session logs and the index, the searches and whole reads that went around Beacon and the Beacon answers that were not followed |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
