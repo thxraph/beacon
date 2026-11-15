@@ -19,6 +19,7 @@ pub mod init;
 pub mod ipc;
 pub mod locate;
 pub mod mcp;
+pub mod misses;
 pub mod modules;
 pub mod note;
 pub mod ops;

@@ -203,6 +203,31 @@ impl Store {
         })
     }
 
+    /// Opens an existing index read-only, beside a running daemon; `None` when there is none.
+    /// Fails when the file is from a build with another format, which only a writer rebuilds.
+    pub fn open_read_only(path: &Path) -> Result<Option<Store>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| path.display().to_string())?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            anyhow::bail!(
+                "{} has index format {version}, this build reads {SCHEMA_VERSION}; any Beacon call that indexes rebuilds it",
+                path.display()
+            );
+        }
+        Ok(Some(Store {
+            conn,
+            generation: 0,
+            files: Default::default(),
+            symbols: Default::default(),
+            proofs: HashMap::new(),
+        }))
+    }
+
     /// Notes a write that changed blobs; with `removed`, that blobs may have been deleted.
     pub(crate) fn changed(&mut self, removed: bool) {
         self.generation += 1;

@@ -117,11 +117,11 @@ pub struct RunStats {
     pub images: u64,
 }
 
-struct Call {
-    name: String,
+pub(crate) struct Call {
+    pub(crate) name: String,
     category: Category,
     /// For Read: normalised path, same-file repeat, same-range repeat.
-    read: Option<(String, bool, bool)>,
+    pub(crate) read: Option<(String, bool, bool)>,
     /// For Bash/PowerShell: the leading-command label.
     command: Option<String>,
 }
@@ -278,7 +278,10 @@ pub fn summarize(path: &Path, filter: &Filter) -> anyhow::Result<RunStats> {
     Ok(s)
 }
 
-fn record_call(block: &Value, history: &mut HashMap<String, Vec<(Value, Value)>>) -> Call {
+pub(crate) fn record_call(
+    block: &Value,
+    history: &mut HashMap<String, Vec<(Value, Value)>>,
+) -> Call {
     let name = block["name"].as_str().unwrap_or("").to_string();
     let input = &block["input"];
     let mut read = None;
@@ -383,7 +386,7 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// First word without its directory prefix, lower-cased.
-fn leading(stage: &[&str]) -> String {
+pub(crate) fn leading(stage: &[&str]) -> String {
     stage
         .first()
         .and_then(|w| w.rsplit(['/', '\\']).next())
@@ -392,11 +395,11 @@ fn leading(stage: &[&str]) -> String {
 }
 
 /// Iterates the blocks of a content field that may be a string or a list.
-fn blocks(content: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn blocks(content: &Value) -> impl Iterator<Item = &Value> {
     content.as_array().into_iter().flatten()
 }
 
-fn result_bytes(content: &Value) -> u64 {
+pub(crate) fn result_bytes(content: &Value) -> u64 {
     match content {
         Value::String(s) => s.len() as u64,
         _ => blocks(content)
@@ -414,7 +417,7 @@ pub fn norm(path: &str) -> String {
         .to_string()
 }
 
-fn inside(cwd: &str, prefix: &str) -> bool {
+pub(crate) fn inside(cwd: &str, prefix: &str) -> bool {
     cwd.strip_prefix(prefix)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }

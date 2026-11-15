@@ -1,0 +1,540 @@
+//! `beacon misses` through the built binary, on synthetic session logs and synthetic repos
+//! indexed in a temp home.
+
+mod common;
+
+use beacon::store::{self, Store};
+use common::{exe, git, write};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A fresh folder for one test, and the Beacon home inside it.
+fn folder(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-misses-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = PathBuf::from(beacon::git::identity(&dir).unwrap());
+    let home = dir.join("home");
+    (dir, home)
+}
+
+/// A committed repo at `dir/name`, indexed in `home` and listed in its repo list (`paused` or
+/// active). Returns its folder as Beacon writes folders.
+fn repo(dir: &Path, home: &Path, name: &str, files: &[(&str, &str)], paused: bool) -> String {
+    let root = dir.join(name);
+    for (path, text) in files {
+        write(&root, path, text);
+    }
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
+    git(&root, &["config", "user.name", "t"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "one"]);
+    let c = beacon::git::discover(&root).unwrap();
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    beacon::index::index_worktree(&mut store, &c).unwrap();
+    beacon::registry::set(home, &c.common_dir, paused).unwrap();
+    c.root
+}
+
+/// ISO-8601 UTC `hours` ago, as the logs write timestamps.
+fn ago(hours: i64) -> String {
+    let t = time::OffsetDateTime::now_utc() - time::Duration::hours(hours);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+/// One synthetic transcript: tool calls and their results, all in one folder at one time.
+struct Log {
+    cwd: String,
+    ts: String,
+    lines: Vec<String>,
+}
+
+impl Log {
+    fn new(cwd: &str, hours_ago: i64) -> Log {
+        Log {
+            cwd: cwd.to_string(),
+            ts: ago(hours_ago),
+            lines: Vec::new(),
+        }
+    }
+
+    /// A call of `tool` with `input`, answered with `result`.
+    fn call(&mut self, tool: &str, input: Value, result: &str) -> &mut Log {
+        let id = format!("toolu_{}", self.lines.len());
+        self.lines.push(
+            json!({
+                "type": "assistant", "timestamp": self.ts, "cwd": self.cwd,
+                "message": {"id": format!("msg_{}", self.lines.len()),
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                    "content": [{"type": "tool_use", "id": id, "name": tool, "input": input}]},
+            })
+            .to_string(),
+        );
+        self.lines.push(
+            json!({
+                "type": "user", "timestamp": self.ts, "cwd": self.cwd,
+                "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": result}]},
+            })
+            .to_string(),
+        );
+        self
+    }
+
+    fn bash(&mut self, command: &str, result: &str) -> &mut Log {
+        self.call("Bash", json!({ "command": command }), result)
+    }
+
+    fn write(&self, path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, self.lines.join("\n") + "\n").unwrap();
+    }
+}
+
+fn misses(home: &Path, args: &[&str]) -> Output {
+    Command::new(exe())
+        .arg("misses")
+        .args(args)
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap()
+}
+
+/// Runs `beacon misses`, asserts it succeeded, and returns its stdout and the JSON it wrote.
+fn report(home: &Path, args: &[&str]) -> (String, Value) {
+    let out = misses(home, args);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let md = PathBuf::from(stdout.trim_end().lines().last().unwrap());
+    assert!(md.starts_with(home.join("reports")), "{}", md.display());
+    let name = md.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("misses-") && name.ends_with(".md"),
+        "{name}"
+    );
+    // It prints the report it wrote, then the path.
+    assert!(stdout.starts_with(&std::fs::read_to_string(&md).unwrap()));
+    let v =
+        serde_json::from_str(&std::fs::read_to_string(md.with_extension("json")).unwrap()).unwrap();
+    (stdout, v)
+}
+
+fn repo_figures<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == name)
+        .unwrap_or_else(|| panic!("no repo {name} in {v}"))
+}
+
+fn big_file() -> String {
+    (0..400)
+        .map(|i| format!("export function bigThing{i}(value: number) {{ return value + {i}; }}\n"))
+        .collect()
+}
+
+const BIG: usize = 20_000;
+
+/// The temp home with three repos (shop and lib active, blog paused) and a logs folder with
+/// every case of the brief.
+fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, home) = folder(name);
+    let big = big_file();
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            (
+                "src/cart.ts",
+                "export function cartTotal(items: number[]) {\n  return items.length;\n}\nexport const tax = 1;\n",
+            ),
+            ("src/big.ts", &big),
+            (
+                "src/small.ts",
+                "export function smallHelper() {\n  return 1;\n}\n",
+            ),
+            (
+                "src/cart.test.ts",
+                "import { cartTotal } from './cart';\ntest('total', () => cartTotal([]));\n",
+            ),
+            ("README.md", "# Shop\n"),
+        ],
+        false,
+    );
+    let lib = repo(
+        &dir,
+        &home,
+        "lib",
+        &[(
+            "src/lib.ts",
+            "export function libThing() {\n  return 2;\n}\n",
+        )],
+        false,
+    );
+    let blog = repo(
+        &dir,
+        &home,
+        "blog",
+        &[(
+            "src/post.ts",
+            "export function postTitle() {\n  return 'p';\n}\n",
+        )],
+        true,
+    );
+    // A linked worktree of shop, never synced, whose folder is gone; git still records it.
+    let wt = format!("{}/shop-wt", dir.to_string_lossy());
+    git(
+        Path::new(&shop),
+        &["worktree", "add", "-q", &wt, "-b", "wt"],
+    );
+    std::fs::remove_dir_all(&wt).unwrap();
+
+    let logs = dir.join("logs");
+    let x = |n: usize| "x".repeat(n);
+    let big_result = x(BIG);
+    let file = |root: &str, path: &str| format!("{root}/{path}");
+
+    let mut s1 = Log::new(&shop, 1);
+    s1.bash("rg -n cartTotal src", &x(500)) // counted
+        .bash("grep -rn \"cart.*Total\" src", &x(400)) // a regex
+        .call("Grep", json!({"pattern": "\\bcartTotal\\b"}), &x(300)) // counted
+        .bash("rg -w tax src", &x(50)) // three letters
+        .bash("git grep -n notASymbol", &x(70)) // not a symbol
+        .bash("cd src && grep -rn \"smallHelper\" .", &x(30)) // counted, after cd
+        .bash("ls src | grep cartTotal", &x(10)) // grep is not the first command
+        .call(
+            "Read",
+            json!({"file_path": file(&shop, "src/big.ts")}),
+            &big_result,
+        ) // counted
+        .call(
+            "Read",
+            json!({"file_path": file(&shop, "src/big.ts"), "offset": 1, "limit": 50}),
+            &x(2000),
+        ) // ranged
+        .call(
+            "Read",
+            json!({"file_path": file(&shop, "src/small.ts")}),
+            &x(100),
+        ) // small
+        .bash("cat src/big.ts", &big_result) // counted
+        .call(
+            "Read",
+            json!({"file_path": file(&shop, "src/big.ts")}),
+            &big_result,
+        ) // counted, and a repeat
+        .call(
+            "Read",
+            json!({"file_path": file(&shop, "README.md")}),
+            &big_result,
+        ) // not code
+        // Followed: the next file-touching call reads the file named.
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "cart total"}),
+            "src/cart.ts:1-3  function cartTotal(items: number[])  [abc1234]",
+        )
+        .call(
+            "Read",
+            json!({"file_path": file(&shop, "src/cart.ts"), "offset": 1, "limit": 3}),
+            &x(60),
+        )
+        // Not followed: five other files touched, the named one only sixth.
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "big thing"}),
+            "src/big.ts:1-1  function bigThing0(value: number)  [abc1234]",
+        );
+    for _ in 0..5 {
+        s1.call(
+            "Read",
+            json!({"file_path": file(&shop, "src/small.ts"), "offset": 1, "limit": 2}),
+            &x(20),
+        );
+    }
+    s1.call(
+        "Read",
+        json!({"file_path": file(&shop, "src/big.ts"), "offset": 1, "limit": 5}),
+        &x(200),
+    )
+    // No pointer lines.
+    .call(
+        "mcp__beacon__locate",
+        json!({"query": "zzz"}),
+        "no match for zzz",
+    )
+    // Followed through Beacon's read of a name in the answer.
+    .call(
+        "mcp__beacon__locate",
+        json!({"query": "small helper"}),
+        "src/small.ts:1-3  function smallHelper()  [abc1234]",
+    )
+    .call(
+        "mcp__beacon__read",
+        json!({"target": "smallHelper"}),
+        &x(40),
+    );
+    s1.write(&logs.join("s1.jsonl"));
+
+    // A subagent of s1 in the deleted worktree.
+    Log::new(&wt, 1)
+        .bash("rg cartTotal", &x(200))
+        .call(
+            "Read",
+            json!({"file_path": file(&wt, "src/big.ts")}),
+            &big_result,
+        )
+        .write(&logs.join("s1/subagents/agent-a1.jsonl"));
+    // Outside any tracked repo, reading shop's files.
+    Log::new(&dir.join("elsewhere").to_string_lossy(), 1)
+        .bash("rg cartTotal", &x(999))
+        .call(
+            "Read",
+            json!({"file_path": file(&shop, "src/big.ts")}),
+            &big_result,
+        )
+        .write(&logs.join("s2.jsonl"));
+    // In the paused repo.
+    Log::new(&blog, 1)
+        .bash("rg postTitle", &x(77))
+        .write(&logs.join("s3.jsonl"));
+    // In a folder under shop's root that does not exist.
+    Log::new(&format!("{shop}/.claude/worktrees/gone/src"), 1)
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "x"}),
+            "nothing found",
+        )
+        .write(&logs.join("s4.jsonl"));
+    // Three days ago in shop.
+    Log::new(&shop, 72)
+        .bash("rg smallHelper", &x(40))
+        .write(&logs.join("s5.jsonl"));
+    // In lib.
+    Log::new(&lib, 1)
+        .bash("rg libThing", &x(123))
+        .write(&logs.join("s6.jsonl"));
+
+    // The hooks' log: two note rows in shop, a known action, a paused repo's note, an old note.
+    let state = home.join("state.db");
+    drop(beacon::state::State::open(&state).unwrap());
+    let conn = Connection::open(&state).unwrap();
+    let now = beacon::note::now();
+    let common = |root: &str| format!("{root}/.git");
+    for (time, repo, action) in [
+        (now, common(&shop), "hint-search"),
+        (now, common(&shop), "hint-search"),
+        (now, common(&shop), "read"),
+        (now, common(&blog), "hint-read"),
+        (now - 30 * 86_400, common(&shop), "hint-old"),
+    ] {
+        conn.execute(
+            "INSERT INTO touch(time, session, repo, worktree, tool, action, path, bytes)
+             VALUES (?1, 's', ?2, ?2, 'Grep', ?3, NULL, NULL)",
+            params![time, repo, action],
+        )
+        .unwrap();
+    }
+    (dir, home, logs)
+}
+
+#[test]
+fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
+    let (_dir, home, logs) = fixture("main");
+    let logs = logs.to_string_lossy().into_owned();
+    let (text, v) = report(&home, &["--logs", &logs]);
+
+    let shop = repo_figures(&v, "shop");
+    assert_eq!(shop["indexed"], json!(true));
+    // Rule 1: s1's three, the subagent's one, s5's one.
+    assert_eq!(
+        shop["searches"],
+        json!({"count": 5, "bytes": 1070}),
+        "{v:#}"
+    );
+    // Rule 2: s1's two Reads and one cat, the subagent's Read in the deleted worktree.
+    assert_eq!(
+        shop["whole_reads"],
+        json!({"count": 4, "bytes": 4 * BIG}),
+        "{v:#}"
+    );
+    // Rule 3: s1 read big.ts whole twice.
+    assert_eq!(shop["repeat_reads"], json!({"count": 1, "bytes": BIG}));
+    // Rule 4.
+    assert_eq!(
+        shop["locate"],
+        json!({"calls": 5, "with_pointers": 3, "not_followed": 1}),
+        "{v:#}"
+    );
+    // Rule 5: s1, s4 and s5; the subagent.
+    assert_eq!(
+        shop["runs"],
+        json!({"main": 3, "main_with_beacon": 2, "subagent": 1, "subagent_with_beacon": 0})
+    );
+    assert_eq!(shop["beacon_calls"], json!({"locate": 5, "read": 1}));
+
+    let lib = repo_figures(&v, "lib");
+    assert_eq!(lib["searches"], json!({"count": 1, "bytes": 123}));
+    assert_eq!(v["repos"].as_array().unwrap().len(), 2, "blog is paused");
+    assert_eq!(v["total"]["searches"], json!({"count": 6, "bytes": 1193}));
+    assert_eq!(v["total"]["runs"]["main"], json!(4));
+    assert_eq!(v["files_parsed"], json!(7));
+
+    // The top lists, with Beacon's own answer for each name.
+    let top = &v["top_names"][0];
+    assert_eq!(top["name"], json!("cartTotal"));
+    assert_eq!(top["repo"], json!("shop"));
+    assert_eq!(top["searches"], json!(3));
+    assert_eq!(top["bytes"], json!(1000));
+    let answer = top["locate_bytes"].as_u64().unwrap();
+    assert!(answer > 0 && answer < 1000, "{top}");
+    assert_eq!(v["top_names"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        v["top_files"],
+        json!([{"repo": "shop", "path": "src/big.ts", "reads": 4, "bytes": 4 * BIG}])
+    );
+
+    // Rule 6: only shop's unknown actions in the period.
+    assert_eq!(
+        v["note_actions"],
+        json!([{"action": "hint-search", "count": 2}])
+    );
+
+    // The text: summary first, the largest figure first.
+    assert!(text.starts_with("# Beacon misses\n"), "{text}");
+    let summary = text.find("## Summary").unwrap();
+    assert!(summary < text.find("## 1.").unwrap());
+    assert!(
+        text.contains(
+            "- 4 whole reads of indexed code or test files over 16 KB returned 78.1 KB (about 20,000 tokens)."
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        v["summary"][0].as_str().unwrap(),
+        "4 whole reads of indexed code or test files over 16 KB returned 78.1 KB (about 20,000 tokens)."
+    );
+    assert!(
+        text.contains("- 2 of 5 sessions and subagent runs in tracked repos called Beacon; 1 of 3 `locate` answers with pointers were not followed."),
+        "{text}"
+    );
+    assert!(text.contains("| shop | 5 | 1,070 | 267 |"), "{text}");
+    assert!(text.contains("| Total | 6 | 1,193 | 298 |"), "{text}");
+    assert!(text.contains("| shop | 5 | 3 | 1 | 33.3% |"), "{text}");
+    assert!(
+        text.contains("| shop | 3 | 2 | 1 | 0 | locate 5, read 1 |"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Notes the hooks gave in the period, by action: hint-search 2."),
+        "{text}"
+    );
+    assert!(
+        text.contains("| `src/big.ts` | shop | 4 | 80,000 |"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("| `cartTotal` | shop | 3 | 1,000 | {} |", answer)),
+        "{text}"
+    );
+}
+
+#[test]
+fn repo_and_days_narrow_the_report() {
+    let (_dir, home, logs) = fixture("narrow");
+    let logs = logs.to_string_lossy().into_owned();
+
+    let (_, v) = report(&home, &["--logs", &logs, "--repo", "shop"]);
+    assert_eq!(v["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(v["repo_filter"], json!("shop"));
+    assert_eq!(v["total"]["searches"]["count"], json!(5));
+
+    let (_, v) = report(&home, &["--logs", &logs, "--days", "2"]);
+    assert_eq!(v["days"], json!(2));
+    // s5, three days old, is out.
+    assert_eq!(repo_figures(&v, "shop")["searches"]["count"], json!(4));
+    assert_eq!(repo_figures(&v, "shop")["runs"]["main"], json!(2));
+
+    for name in ["nosuch", "blog"] {
+        let out = misses(&home, &["--logs", &logs, "--repo", name]);
+        assert!(!out.status.success(), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!(
+                "no active repo in the repo list is named {name}; active: shop, lib"
+            )),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_period_and_a_missing_logs_folder() {
+    let (dir, home) = folder("empty");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[("src/cart.ts", "export function cartTotal() {}\n")],
+        false,
+    );
+    let logs = dir.join("logs");
+    Log::new(&shop, 24 * 30)
+        .bash("rg cartTotal", "abc")
+        .write(&logs.join("old.jsonl"));
+    let (text, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(v["total"]["searches"], json!({"count": 0, "bytes": 0}));
+    assert_eq!(v["total"]["runs"]["main"], json!(0));
+    assert_eq!(
+        v["summary"],
+        json!(["No session or subagent run in a tracked repo in this period."])
+    );
+    assert_eq!(v["top_names"], json!([]));
+    assert_eq!(v["note_actions"], json!([]));
+    assert!(text.contains("No `locate` call in the period."), "{text}");
+    assert!(!text.contains("## Names searched for"), "{text}");
+
+    let out = misses(&home, &["--logs", &dir.join("nope").to_string_lossy()]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot read logs folder"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_repo_not_in_the_index_is_named_and_counts_runs_only() {
+    let (dir, home) = folder("unindexed");
+    let root = dir.join("raw");
+    write(&root, "a.ts", "export function rawThing() {}\n");
+    git(&root, &["init", "-q"]);
+    let c = beacon::git::discover(&root).unwrap();
+    beacon::registry::set(&home, &c.common_dir, false).unwrap();
+    let logs = dir.join("logs");
+    Log::new(&c.root, 1)
+        .bash("rg rawThing", "abc")
+        .write(&logs.join("s.jsonl"));
+    let (text, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    let raw = repo_figures(&v, "raw");
+    assert_eq!(raw["indexed"], json!(false));
+    assert_eq!(raw["searches"]["count"], json!(0));
+    assert_eq!(raw["runs"]["main"], json!(1));
+    assert!(
+        text.contains("raw is not in the index, so its searches and reads cannot be checked"),
+        "{text}"
+    );
+}
