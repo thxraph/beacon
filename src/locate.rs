@@ -206,7 +206,7 @@ fn bare(word: &str) -> &str {
 /// A query's terms: whitespace-separated words with their ends cleaned (`bare`), at least 2
 /// characters, lower case, without the stop words (and, in a question, `is` and `in`) unless
 /// only such words are left.
-fn terms_of(text: &str) -> Vec<String> {
+pub(crate) fn terms_of(text: &str) -> Vec<String> {
     let all: Vec<String> = text
         .split_whitespace()
         .map(|w| bare(w).to_lowercase())
@@ -228,7 +228,7 @@ fn terms_of(text: &str) -> Vec<String> {
 /// Whether the query picks the module: its name, lower case without `_`, `-` and spaces,
 /// equals one term or several consecutive terms joined; or every term is in its name or
 /// summary.
-fn picks(m: &Module, terms: &[String]) -> bool {
+pub(crate) fn picks(m: &Module, terms: &[String]) -> bool {
     if terms.is_empty() {
         return false;
     }

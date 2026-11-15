@@ -5,11 +5,11 @@
 //! docs/decisions/0033-pre-tool-hook-hints-and-briefs.md.
 
 use crate::git::{self, Checkout};
-use crate::locate::{self, Query};
+use crate::locate;
 use crate::ops::Ops;
 use crate::pointer;
 use crate::profile::Repo;
-use crate::store::{self, File, Store, StoredSymbol};
+use crate::store::{self, File, SharedFiles, Store, StoredSymbol};
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -165,35 +165,70 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     Ok(Value::String(text))
 }
 
-/// The code files `locate` may return, and its ranking of the symbols named exactly `name`
-/// (with `parent`, only methods of it): the order its stage 1 gives them, best first.
+/// The code files `locate` may return (indexed, not hidden by the profile), by blob; built
+/// once per request.
+struct Code {
+    files: SharedFiles,
+    by_blob: HashMap<i64, Vec<usize>>,
+    blobs: Vec<i64>,
+}
+
+impl Code {
+    /// `None` when the worktree was never synced.
+    fn of(store: &Store, checkout: &Checkout, repo: &Repo) -> Result<Option<Code>> {
+        let Some(id) = store.worktree_id(&checkout.root)? else {
+            return Ok(None);
+        };
+        let files = store::files_shared(store, id)?;
+        let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (i, f) in files.iter().enumerate() {
+            if f.kind == "code" && f.indexed && !repo.hidden(&f.path) {
+                by_blob.entry(f.blob_id).or_default().push(i);
+            }
+        }
+        let blobs = by_blob.keys().copied().collect();
+        Ok(Some(Code {
+            files,
+            by_blob,
+            blobs,
+        }))
+    }
+}
+
+/// `locate`'s ranking of the code symbols named exactly `name` (with `parent`, only methods of
+/// it): the order its stage 1 gives them, best first.
 fn exact(
     store: &Store,
-    checkout: &Checkout,
     repo: &Repo,
+    code: &Code,
     name: &str,
     parent: Option<&str>,
 ) -> Result<Vec<(File, StoredSymbol)>> {
-    let q = Query {
-        text: name.to_string(),
-        ..Query::default()
-    };
-    let scope = locate::scope(store, checkout, repo, &q, "code")?;
-    let blobs: Vec<i64> = scope.by_blob.keys().copied().collect();
+    // The modules a query of this one word picks, as `locate::scope` works them out.
+    let terms = locate::terms_of(name);
+    let picked: Vec<&str> = repo
+        .modules
+        .iter()
+        .filter(|m| locate::picks(m, &terms))
+        .map(|m| m.name.as_str())
+        .collect();
     let lower = name.to_lowercase();
     let mut hits = Vec::new();
-    for s in store::symbols_named_like_in(store, &blobs, name)? {
+    for s in store::symbols_named_like_in(store, &code.blobs, name)? {
         if s.name != name || parent.is_some_and(|p| s.parent.as_deref() != Some(p)) {
             continue;
         }
-        for &i in &scope.by_blob[&s.blob_id] {
-            let f = &scope.files[i];
+        for &i in &code.by_blob[&s.blob_id] {
+            let f = &code.files[i];
             // As `locate` scores a name hit: the path naming the term, a picked module.
             let mut score = 0;
             if f.path.to_lowercase().contains(&lower) {
                 score += 8;
             }
-            if scope.picked[i] {
+            if repo
+                .module_of(&f.path)
+                .is_some_and(|m| picked.contains(&m.name.as_str()))
+            {
                 score += locate::PICKED_BONUS;
             }
             hits.push((score, f.clone(), s.clone()));
@@ -243,7 +278,10 @@ pub(crate) fn search_note(
     repo: &Repo,
     name: &str,
 ) -> Result<Option<String>> {
-    let hits = exact(store, checkout, repo, name, None)?;
+    let Some(code) = Code::of(store, checkout, repo)? else {
+        return Ok(None);
+    };
+    let hits = exact(store, repo, &code, name, None)?;
     let Some((f, s)) = hits.first() else {
         return Ok(None);
     };
@@ -336,14 +374,17 @@ pub fn brief(
     repo: &Repo,
     text: &str,
 ) -> Result<Option<String>> {
-    let Some(id) = store.worktree_id(&checkout.root)? else {
+    let Some(code) = Code::of(store, checkout, repo)? else {
         return Ok(None);
     };
-    let files = store::files_shared(store, id)?;
-    let by_path: HashMap<&str, &File> = files.iter().map(|f| (f.path.as_str(), f)).collect();
+    // The view is in path order (byte order, as SQLite sorts it).
+    let files = &code.files;
     let named: Vec<&File> = paths_in(text, &checkout.root)
         .iter()
-        .filter_map(|p| by_path.get(p.as_str()).copied())
+        .filter_map(|p| {
+            let i = files.binary_search_by(|f| f.path.as_str().cmp(p)).ok()?;
+            Some(&files[i])
+        })
         .filter(|f| !repo.never_indexed(&f.path))
         .collect();
     let mut symbols = Vec::new();
@@ -352,7 +393,7 @@ pub fn brief(
             Some((p, n)) => (Some(p), n),
             None => (None, word.as_str()),
         };
-        let hits = exact(store, checkout, repo, name, parent)?;
+        let hits = exact(store, repo, &code, name, parent)?;
         if let Some((f, s)) = hits.first() {
             symbols.push((f.clone(), s.clone(), word.clone(), hits.len() - 1));
         }
@@ -488,7 +529,8 @@ fn is_name(w: &str) -> bool {
 }
 
 /// Whether a word of running text reads as a code name: camelCase or CamelCase (a lower-case
-/// letter followed by an upper-case one), snake_case, or `Class.method` with a capital first.
+/// letter or a digit followed by an upper-case one, and some lower-case letter), snake_case, or
+/// `Class.method` with a capital first.
 fn looks_like_code(w: &str) -> bool {
     if let Some((a, _)) = w.split_once('.') {
         return a.starts_with(|c: char| c.is_ascii_uppercase());
@@ -496,7 +538,8 @@ fn looks_like_code(w: &str) -> bool {
     let b = w.as_bytes();
     let camel = b
         .windows(2)
-        .any(|p| p[0].is_ascii_lowercase() && p[1].is_ascii_uppercase());
+        .any(|p| (p[0].is_ascii_lowercase() || p[0].is_ascii_digit()) && p[1].is_ascii_uppercase())
+        && b.iter().any(u8::is_ascii_lowercase);
     let snake = w.trim_matches('_').contains('_') && w.chars().any(|c| c.is_ascii_alphabetic());
     camel || snake
 }
@@ -552,7 +595,7 @@ mod tests {
     #[test]
     fn names_backticked_first_then_code_words() {
         let text = "Fix `parse` and `formatRow()` in the UserService.findOne path; see \
-                    load_config and getUser, The Users table. Also `parse` again and `a.b`.";
+                    load_config and getUser, mod5Fn9, The Users table, A4 and B2B. Also `parse`                     again and `a.b`.";
         assert_eq!(
             names_in(text),
             [
@@ -560,7 +603,8 @@ mod tests {
                 "formatRow",
                 "UserService.findOne",
                 "load_config",
-                "getUser"
+                "getUser",
+                "mod5Fn9"
             ]
         );
     }
