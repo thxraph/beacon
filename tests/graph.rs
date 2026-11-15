@@ -321,6 +321,7 @@ fn graph_modules_with_declared_and_undeclared_needs() {
         v,
         json!({
             "worktree": root,
+            "adapter": "manifest",
             "modules": [
                 {"name": "admin", "kind": "feature", "files": 2, "symbols": 1},
                 {"name": "core", "kind": "domain", "files": 3, "symbols": 1},
@@ -337,9 +338,9 @@ fn graph_modules_with_declared_and_undeclared_needs() {
     assert_eq!(
         beacon::graph::render("graph.modules", &v),
         "modules (3):
-  admin  (feature, 2 files, 1 symbol)
-  core  (domain, 3 files, 1 symbol)
-  shop  (feature, 3 files, 1 symbol)
+  admin  (feature, 2 code files, 1 symbol)
+  core  (domain, 3 code files, 1 symbol)
+  shop  (feature, 3 code files, 1 symbol)
 edges (3):
   admin -> core  (1 imports, 1 uses)  undeclared
   core -> shop  (0 imports, 0 uses)
@@ -647,7 +648,7 @@ used by (2):
     );
     let module = stdout(&beacon(&repo, &home, &["graph", "module", "core"]));
     assert!(
-        module.starts_with("module core (domain): 3 files, 1 symbol\n"),
+        module.starts_with("module core (domain): 3 code files, 1 symbol\n"),
         "{module}"
     );
     let found = stdout(&beacon(&repo, &home, &["graph", "find", "cart"]));
@@ -1285,4 +1286,49 @@ fn a_stale_pointer_is_answered_and_said_to_be_stale() {
     );
     assert_eq!(all["symbols"].as_array().unwrap().len(), 100);
     assert_eq!(all["files"].as_array().unwrap().len(), 100);
+}
+
+/// G9: with no modules the text says whether there is no adapter or which one found none.
+/// G10: the text counts code files (tests included), not every file as `pack` does.
+#[test]
+fn the_module_text_names_the_adapter_and_counts_code_files() {
+    let (_dir, repo, home) = setup(
+        "no_modules_adapter",
+        &[
+            ("src/a.ts", "export const a = 1;\n"),
+            ("src/a.test.ts", "test('a', () => {});\n"),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(v["adapter"], Value::Null);
+    assert_eq!(
+        beacon::graph::render("graph.modules", &v),
+        "no modules (no profile with a module adapter); 2 code and test files"
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n",
+    );
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    assert_eq!(v["adapter"], json!("directory"));
+    assert_eq!(
+        beacon::graph::render("graph.modules", &v),
+        "no modules (the directory adapter found none); 2 code and test files"
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src\"]\n",
+    );
+    let v = ask(&ops, &repo, "graph.modules", json!({}));
+    let text = beacon::graph::render("graph.modules", &v);
+    assert!(text.contains("  src  (2 code files, 1 symbol)"), "{text}");
+    let m = ask(&ops, &repo, "graph.module", json!({"module": "src"}));
+    let text = beacon::graph::render("graph.module", &m);
+    assert!(
+        text.starts_with("module src: 2 code files, 1 symbol"),
+        "{text}"
+    );
 }

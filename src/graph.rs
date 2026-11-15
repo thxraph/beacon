@@ -294,6 +294,7 @@ impl Cx<'_> {
         }
         Ok(json!({
             "worktree": self.checkout.root,
+            "adapter": self.repo.adapter().map(|a| a.name()),
             "modules": modules.iter().enumerate().map(|(i, m)| json!({
                 "name": m.name, "kind": m.kind, "files": files[i], "symbols": symbols[i],
             })).collect::<Vec<_>>(),
@@ -589,8 +590,12 @@ pub fn render(method: &str, v: &Value) -> String {
         "graph.modules" => {
             let modules = arr(&v["modules"]);
             if modules.is_empty() {
+                let why = match v["adapter"].as_str() {
+                    Some(a) => format!("the {a} adapter found none"),
+                    None => "no profile with a module adapter".to_string(),
+                };
                 out.push(format!(
-                    "no modules (no profile with a module adapter); {} code and test files",
+                    "no modules ({why}); {} code and test files",
                     n(v, "unassigned")
                 ));
                 return out.join("\n");
@@ -603,7 +608,7 @@ pub fn render(method: &str, v: &Value) -> String {
                 out.push(format!(
                     "  {}  ({kind}{}, {})",
                     m["name"].as_str().unwrap_or_default(),
-                    plural(n(m, "files"), "file"),
+                    plural(n(m, "files"), "code file"),
                     plural(n(m, "symbols"), "symbol")
                 ));
             }
@@ -637,7 +642,7 @@ pub fn render(method: &str, v: &Value) -> String {
             out.push(format!(
                 "module {}{kind}: {}, {}",
                 m["name"].as_str().unwrap_or_default(),
-                plural(n(m, "files"), "file"),
+                plural(n(m, "files"), "code file"),
                 plural(n(m, "symbols"), "symbol")
             ));
             let files = arr(&v["files"]);
