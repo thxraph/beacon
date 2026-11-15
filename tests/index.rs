@@ -753,6 +753,74 @@ export function g() {
 }
 
 #[test]
+fn declaration_names_and_html_tags_are_not_uses() {
+    let src = "import { Entity, key, K, U } from './t';
+export function pick(a: string): string;
+export function pick(a: any) { return a; }
+declare function ambient(): void;
+export function foo() {}
+namespace foo { export const a = 1; }
+export interface Dict { [key: string]: number }
+export type Mapped = { [K in Keys]: K };
+export type Unwrap<T> = T extends Array<infer U> ? U : never;
+export class Repo<Entity> {
+  find(): Entity { return null as any; }
+}
+";
+    let u = Extractor::default().extract("d.ts", src.as_bytes()).uses;
+    assert_eq!(u.uses, []);
+    let u = Extractor::default()
+        .extract("e.ts", b"function foo() {}
+export = foo;
+")
+        .uses;
+    assert_eq!(u.uses, []);
+    // A lowercase JSX tag is an HTML element, not the top-level `label`; `<Card/>` is a use.
+    let src = "const label = 1;
+const title = 2;
+export function Card() {}
+export function View() {
+  return <form><label>x</label><title/><Card/></form>;
+}
+";
+    let u = Extractor::default().extract("v.tsx", src.as_bytes()).uses;
+    assert_eq!(u.uses, [used(Some(3), "Card", None)]);
+}
+
+#[test]
+fn the_decorators_of_an_exported_class_are_the_class_s_uses() {
+    let src = "import { Dep } from './dep';
+@Component({ imports: [Dep] })
+export class Svc {}
+@Component({ imports: [Dep] })
+class Inner {}
+";
+    let u = Extractor::default().extract("svc.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.uses,
+        [used(Some(0), "Dep", None), used(Some(1), "Dep", None)]
+    );
+}
+
+#[test]
+fn a_symbol_using_another_of_the_same_name_is_not_using_itself() {
+    let src = "import { z } from 'zod';
+export const User = z.object({});
+export type User = z.infer<typeof User>;
+export function f() { return f(); }
+";
+    let u = Extractor::default().extract("u.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.uses,
+        [
+            used(Some(0), "z", None),
+            used(Some(1), "User", None),
+            used(Some(1), "z", None)
+        ]
+    );
+}
+
+#[test]
 fn uses_of_a_file_with_a_syntax_error() {
     let src = "import { a } from './a';\nexport function ok() {\n  return a;\n}\n\nfunction broken( {\n  return a;\n\nexport const after = a;\n";
     let got = Extractor::default().extract("a.ts", src.as_bytes());

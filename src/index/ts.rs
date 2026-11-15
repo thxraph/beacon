@@ -66,7 +66,16 @@ fn top_level(statements: &[Node], src: &[u8], out: &mut Out) {
     for &child in statements {
         if child.kind() == "export_statement" {
             if let Some(decl) = child.child_by_field_name("declaration") {
+                let first = out.symbols.len();
                 declaration(decl, child, true, src, out);
+                // `@D export class C`: the decorators sit in the export statement but are the
+                // class's, as its lines are.
+                if out.symbols.len() > first {
+                    let mut cursor = child.walk();
+                    for d in child.children_by_field_name("decorator", &mut cursor) {
+                        out.owners.insert(d.id(), first as u32);
+                    }
+                }
             } else if let Some(value) = child.child_by_field_name("value") {
                 default_export(value, child, src, out);
             }
@@ -571,6 +580,18 @@ fn references(
         .filter(|s| s.parent.is_none())
         .map(|s| (s.name.clone(), false))
         .collect();
+    // The first top-level symbol of each name, which a name that is no binding stands for.
+    let mut first: HashMap<&str, u32> = HashMap::new();
+    for (k, sym) in out.symbols.iter().enumerate() {
+        if sym.parent.is_none() {
+            first.entry(sym.name.as_str()).or_insert(k as u32);
+        }
+    }
+    let file_bound: HashSet<&str> = bindings
+        .iter()
+        .filter(|b| b.owner.is_none())
+        .map(|b| b.local.as_str())
+        .collect();
     let mut owned: HashMap<(u32, &str), bool> = HashMap::new();
     for b in bindings {
         match b.owner {
@@ -605,12 +626,23 @@ fn references(
         let mut descend = true;
         match node.kind() {
             "import_statement" | "export_clause" | "comment" | "string" => descend = false,
+            // `export default name` and `export = name`.
             "export_statement" => {
-                if let Some(v) = node
-                    .child_by_field_name("value")
-                    .filter(|v| v.kind() == "identifier")
+                let mut cursor = node.walk();
+                for c in node.named_children(&mut cursor) {
+                    if c.kind() == "identifier" {
+                        skip.insert(c.id());
+                    }
+                }
+            }
+            // A lowercase tag is an HTML element.
+            "jsx_opening_element" | "jsx_closing_element" | "jsx_self_closing_element" => {
+                if let Some(n) = node
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")
+                    && src[n.start_byte()].is_ascii_lowercase()
                 {
-                    skip.insert(v.id());
+                    skip.insert(n.id());
                 }
             }
             "nested_type_identifier" => {
@@ -645,6 +677,28 @@ fn references(
                     let set = declared.entry(owner).or_default();
                     set.extend(names.into_iter().map(|n| node_text(src, n)));
                 }
+                // A class's type parameters are declared in its methods too, each its own owner.
+                if is_owner
+                    && let Some(o) = owner
+                    && matches!(
+                        node.kind(),
+                        "class_declaration" | "abstract_class_declaration" | "class"
+                    )
+                    && let Some(params) = node.child_by_field_name("type_parameters")
+                {
+                    let mut cursor = params.walk();
+                    let names: Vec<String> = params
+                        .named_children(&mut cursor)
+                        .filter_map(|p| p.child_by_field_name("name"))
+                        .map(|n| node_text(src, n))
+                        .collect();
+                    let mut m = o as usize + 1;
+                    while out.symbols.get(m).is_some_and(|s| s.kind == "method") {
+                        let set = declared.entry(Some(m as u32)).or_default();
+                        set.extend(names.iter().cloned());
+                        m += 1;
+                    }
+                }
             }
         }
         if descend && cursor.goto_first_child() {
@@ -658,9 +712,11 @@ fn references(
             if !cursor.goto_parent() {
                 found.retain(|u| {
                     let hidden = declared.get(&u.owner).is_some_and(|d| d.contains(&u.name));
+                    // A name that stands for the very symbol using it.
                     let itself = u.owner.is_some_and(|o| {
-                        let s = &out.symbols[o as usize];
-                        s.parent.is_none() && s.name == u.name
+                        first.get(u.name.as_str()) == Some(&o)
+                            && !owned.contains_key(&(o, u.name.as_str()))
+                            && !file_bound.contains(u.name.as_str())
                     });
                     !hidden && !itself
                 });
@@ -770,10 +826,25 @@ fn declares<'t>(
                 add(n, names);
             }
         }
-        "type_parameter" => {
-            if let Some(n) = node.child_by_field_name("name") {
+        // Type parameters, an index signature's key, a mapped type's key, `infer U`.
+        "type_parameter" | "index_signature" | "mapped_type_clause" | "infer_type" => {
+            let n = match node.kind() {
+                "infer_type" => node.named_child(0),
+                _ => node.child_by_field_name("name"),
+            };
+            if let Some(n) = n {
                 skip.insert(n.id());
                 names.push(n);
+            }
+        }
+        // An overload or `declare function` signature, and a namespace: a name, not a use.
+        "function_signature" | "internal_module" | "module" => {
+            let mut n = node.child_by_field_name("name");
+            while let Some(m) = n.filter(|m| m.kind() == "nested_identifier") {
+                n = m.child_by_field_name("object");
+            }
+            if let Some(n) = n {
+                skip.insert(n.id());
             }
         }
         _ => {}

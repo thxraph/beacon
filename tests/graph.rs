@@ -288,6 +288,36 @@ export function u() { return h(); }
 }
 
 #[test]
+fn an_overloaded_function_is_not_used_by_its_own_file() {
+    let files = [
+        (
+            "src/over.ts",
+            "export function over(a: string): string;
+export function over(a: number): number;
+export function over(a: any) { return a; }
+",
+        ),
+        (
+            "src/overuser.ts",
+            "import { over } from './over';
+export function ou() { return over(1); }
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("overload", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let f = sg.file_of("src/over.ts").unwrap();
+    let users: Vec<String> = sg
+        .used_by(sg.symbol_node(f, 0))
+        .iter()
+        .map(|&t| label(&sg, t))
+        .collect();
+    assert_eq!(users, ["src/overuser.ts#ou"]);
+    assert!(uses(&sg, "src/over.ts", None).is_empty());
+}
+
+#[test]
 fn at_most_four_symbol_graphs_are_kept() {
     let mut cache: Cache<u32> = Cache::default();
     for (i, root) in ["a", "b", "c", "d"].iter().enumerate() {
