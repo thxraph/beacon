@@ -10,6 +10,14 @@ cargo build --release
 
 The binary is `target/release/beacon` (`beacon.exe` on Windows). `init` writes the absolute path of the binary you run it from into Claude Code's settings, so run it from where the binary will stay; after moving or rebuilding it elsewhere, run `beacon init` again and it updates the path.
 
+The commands below write `beacon`; that only works when the binary is on your `PATH` (`beacon: command not found` otherwise). Either call it by its full path, or install a copy into Cargo's bin folder, which `rustup` has already put on the `PATH`:
+
+```
+cargo install --path .    # in the Beacon checkout; copies the binary to ~/.cargo/bin
+```
+
+A copy outside the build folder is the better choice once Claude Code uses Beacon: sessions then run the installed copy, so a later `cargo build --release` in the checkout is not blocked by them (Windows cannot replace a running program). To update the copy, close the Claude Code sessions that use it, run `beacon daemon --stop`, then `cargo install --path .` again; a daemon started from an older build is replaced on the next call.
+
 ## 2. Try it against a throwaway folder first
 
 `--claude-dir <dir>` makes `init` and `doctor` treat `<dir>` as Claude Code's configuration folder, with both files inside it (`<dir>/settings.json` and `<dir>/.claude.json`). `BEACON_HOME` moves Beacon's own state. Together they let you see everything `init` does without touching your real settings:
