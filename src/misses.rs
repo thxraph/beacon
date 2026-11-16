@@ -14,6 +14,9 @@ use crate::transcript::{self, Category, Count, inside, norm};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rusqlite::params;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
@@ -560,13 +563,141 @@ fn answer_of(text: &str) -> (Vec<String>, HashSet<String>) {
     (paths, names)
 }
 
-/// The text of a tool result whose content is a string or a list of blocks.
-fn result_text(content: &Value) -> String {
+// ---- one line, read without copying what the report does not keep ----
+//
+// A tool result can be hundreds of MB on one line. The fields are taken as raw JSON slices of
+// the line, which serde_json checks without copying, and only the small ones are decoded; a
+// result's size is counted on its raw text.
+
+/// The fields of a log record the report reads.
+#[derive(Deserialize)]
+struct Line<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    timestamp: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cwd: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Message<'a> {
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+}
+
+/// A content block: a `tool_use`, a `tool_result` or a `text` block.
+#[derive(Deserialize)]
+struct Block<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    name: Option<&'a RawValue>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_use_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
+}
+
+impl Block<'_> {
+    fn is(&self, kind: &str) -> bool {
+        string(self.kind).is_some_and(|k| k == kind)
+    }
+}
+
+/// A raw value as a string; `None` when it is absent or not a string.
+fn string(raw: Option<&RawValue>) -> Option<String> {
+    serde_json::from_str(raw?.get()).ok()
+}
+
+/// The blocks of a content field that is a list; none for a string or anything else. An
+/// element that is not an object is left out.
+fn blocks(content: Option<&RawValue>) -> Vec<Block<'_>> {
+    let Some(raw) = content.filter(|c| c.get().starts_with('[')) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<&RawValue>>(raw.get())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|b| serde_json::from_str(b.get()).ok())
+        .collect()
+}
+
+/// The blocks of a record's `message.content`.
+fn message_blocks(message: Option<&RawValue>) -> Vec<Block<'_>> {
+    let content = message.and_then(|m| serde_json::from_str::<Message>(m.get()).ok());
+    blocks(content.and_then(|m| m.content))
+}
+
+/// The bytes of the text a JSON string literal holds (`"a\nb"` holds 3), counted on the
+/// literal, which serde_json has already checked.
+fn string_bytes(literal: &str) -> u64 {
+    let s = &literal.as_bytes()[1..literal.len() - 1];
+    let hex = |i: usize| {
+        std::str::from_utf8(s.get(i..i + 4).unwrap_or_default())
+            .ok()
+            .and_then(|h| u16::from_str_radix(h, 16).ok())
+            .unwrap_or(0)
+    };
+    let (mut n, mut i) = (0, 0);
+    while i < s.len() {
+        if s[i] != b'\\' {
+            n += 1;
+            i += 1;
+        } else if s.get(i + 1) != Some(&b'u') {
+            n += 1;
+            i += 2;
+        } else {
+            let unit = hex(i + 2);
+            let low = (s.get(i + 6..i + 8) == Some(b"\\u")).then(|| hex(i + 8));
+            if (0xd800..0xdc00).contains(&unit)
+                && low.is_some_and(|l| (0xdc00..0xe000).contains(&l))
+            {
+                n += 4;
+                i += 12;
+            } else {
+                n += match unit {
+                    0..0x80 => 1,
+                    0x80..0x800 => 2,
+                    _ => 3,
+                };
+                i += 6;
+            }
+        }
+    }
+    n
+}
+
+/// The bytes a tool result returned: its content's text when that is a string, else the text
+/// of its `text` blocks, as `transcript::result_bytes` counts them.
+fn result_bytes(content: Option<&RawValue>) -> u64 {
     match content {
-        Value::String(s) => s.clone(),
-        _ => transcript::blocks(content)
-            .filter(|b| b["type"] == "text")
-            .filter_map(|b| b["text"].as_str())
+        Some(c) if c.get().starts_with('"') => string_bytes(c.get()),
+        _ => blocks(content)
+            .iter()
+            .filter(|b| b.is("text"))
+            .filter_map(|b| b.text.filter(|t| t.get().starts_with('"')))
+            .map(|t| string_bytes(t.get()))
+            .sum(),
+    }
+}
+
+/// The text of a tool result whose content is a string or a list of blocks.
+fn result_text(content: Option<&RawValue>) -> String {
+    match string(content) {
+        Some(s) => s,
+        None => blocks(content)
+            .iter()
+            .filter(|b| b.is("text"))
+            .filter_map(|b| string(b.text))
             .collect::<Vec<_>>()
             .join("\n"),
     }
@@ -598,29 +729,32 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         if buf.trim_ascii().is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
-            run.skipped += 1;
+        let Ok(v) = serde_json::from_slice::<Line>(&buf) else {
+            // Valid JSON that is not an object is no record, as before; only broken lines count.
+            if serde_json::from_slice::<IgnoredAny>(&buf).is_err() {
+                run.skipped += 1;
+            }
             continue;
         };
-        let kind = v["type"].as_str().unwrap_or("");
-        if !matches!(kind, "assistant" | "user") {
+        let kind = string(v.kind).unwrap_or_default();
+        if !matches!(kind.as_str(), "assistant" | "user") {
             continue;
         }
-        let cwd = norm(v["cwd"].as_str().unwrap_or(""));
+        let cwd = norm(&string(v.cwd).unwrap_or_default());
         let repo = *places
             .entry(cwd.clone())
             .or_insert_with(|| repo_of(repos, &cwd));
-        let here = repo.filter(|_| v["timestamp"].as_str().unwrap_or("") >= since);
+        let here = repo.filter(|_| string(v.timestamp).unwrap_or_default().as_str() >= since);
         if let Some(r) = here {
             seen[r] = true;
         }
-        let content = &v["message"]["content"];
+        let content = message_blocks(v.message);
         if kind == "user" {
-            for res in transcript::blocks(content).filter(|b| b["type"] == "tool_result") {
-                let Some(m) = res["tool_use_id"].as_str().and_then(|id| marks.remove(id)) else {
+            for res in content.iter().filter(|b| b.is("tool_result")) {
+                let Some(m) = string(res.tool_use_id).and_then(|id| marks.remove(&id)) else {
                     continue;
                 };
-                let bytes = transcript::result_bytes(&res["content"]);
+                let bytes = result_bytes(res.content);
                 let f = &mut run.repos[m.repo];
                 if m.common {
                     f.common_names.bytes += bytes;
@@ -642,14 +776,19 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     f.repeat_reads.bytes += bytes;
                 }
                 if let Some(i) = m.locate {
-                    pending[i].answer = Some(answer_of(&result_text(&res["content"])));
+                    pending[i].answer = Some(answer_of(&result_text(res.content)));
                 }
             }
             continue;
         }
-        for block in transcript::blocks(content).filter(|b| b["type"] == "tool_use") {
-            let call = transcript::record_call(block, &mut history);
-            let input = &block["input"];
+        for block in content.iter().filter(|b| b.is("tool_use")) {
+            let input: Value = block
+                .input
+                .and_then(|i| serde_json::from_str(i.get()).ok())
+                .unwrap_or(Value::Null);
+            let use_ = json!({"name": string(block.name), "input": input});
+            let call = transcript::record_call(&use_, &mut history);
+            let input = &use_["input"];
             if let Some(t) = touch_of(&call.name, input) {
                 for p in pending
                     .iter_mut()
@@ -706,8 +845,8 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 f.repeat_reads.calls += 1;
                 mark.repeat = true;
             }
-            if let Some(id) = block["id"].as_str() {
-                marks.insert(id.to_string(), mark);
+            if let Some(id) = string(block.id) {
+                marks.insert(id, mark);
             }
         }
     }
@@ -1399,6 +1538,56 @@ mod tests {
         assert_eq!(absolute("d:/r", r"D:\R\x.ts"), "d:/r/x.ts");
         assert_eq!(absolute("d:/r", "/d/r/x.ts"), "d:/r/x.ts");
         assert_eq!(absolute("/home/u/r", "/d/r/x.ts"), "/d/r/x.ts");
+    }
+
+    #[test]
+    fn result_sizes_are_counted_on_the_raw_text() {
+        for text in [
+            "",
+            "plain",
+            "a\nb\t\"q\" \\ /",
+            "\u{e9}\u{4e2d}\u{1f600} \u{7f}\u{80}\u{7ff}\u{800}\u{ffff}",
+        ] {
+            // Escaped (`é`, `😀`) and as raw UTF-8.
+            let escaped: String = text.encode_utf16().map(|u| format!("\\u{u:04x}")).collect();
+            for literal in [json!(text).to_string(), format!("\"{escaped}\"")] {
+                assert_eq!(string_bytes(&literal), text.len() as u64, "{literal}");
+            }
+        }
+        fn raw(s: &str) -> &RawValue {
+            serde_json::from_str(s).unwrap()
+        }
+        assert_eq!(result_bytes(Some(raw(r#""a\nb""#))), 3);
+        assert_eq!(
+            result_bytes(Some(raw(
+                r#"[{"type":"text","text":"abc"},{"type":"image"},5,{"type":"text","text":"de"}]"#
+            ))),
+            5
+        );
+        assert_eq!(result_bytes(Some(raw("7"))), 0);
+        assert_eq!(result_bytes(None), 0);
+        assert_eq!(
+            result_text(Some(raw(
+                r#"[{"type":"text","text":"a"},{"type":"text","text":"b"}]"#
+            ))),
+            "a\nb"
+        );
+    }
+
+    #[test]
+    fn a_line_is_read_without_copying_the_result() {
+        let big = "x\\n".repeat(100_000);
+        let line = format!(
+            r#"{{"type":"user","cwd":"/r","toolUseResult":{{"stdout":"{big}"}},"message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":"{big}"}}]}}}}"#
+        );
+        let buf = line.as_bytes();
+        let v: Line = serde_json::from_slice(buf).unwrap();
+        let blocks = message_blocks(v.message);
+        let content = blocks[0].content.unwrap();
+        // The result is a slice of the line, not a copy of its text.
+        assert!(buf.as_ptr_range().contains(&content.get().as_ptr()));
+        assert_eq!(result_bytes(Some(content)), 200_000);
+        assert_eq!(string(blocks[0].tool_use_id).as_deref(), Some("t1"));
     }
 
     #[test]
