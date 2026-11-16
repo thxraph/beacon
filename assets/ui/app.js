@@ -79,25 +79,29 @@
   const current = () => { const g = generation; return () => g === generation; };
   // Runs an action, showing its error in `box` and leaving the page usable. While the action
   // waits, the box says so after 300 ms and again after 3 s, as a status rather than an alert.
+  // Several actions can share a box: the one started last owns it, so an earlier one's timers
+  // and success leave it alone; an error, from any of them, is shown as an alert and takes the
+  // box from all of them, so no other action's wait or success erases it.
   async function attempt(box, action) {
-    box.textContent = '';
-    let waiting = false;
-    const wait = (text) => () => {
-      waiting = true;
-      box.className = 'loading';
-      box.setAttribute('role', 'status');
+    const turn = box.turn = (box.turn || 0) + 1;
+    const show = (kind, role, text) => {
+      box.className = kind;
+      box.setAttribute('role', role);
       box.textContent = text;
     };
+    box.textContent = '';
+    const wait = (text) => () => { if (box.turn === turn) show('loading', 'status', text); };
     const timers = [setTimeout(wait('Loading…'), 300),
       setTimeout(wait('Still waiting for the daemon. It may be indexing a repo.'), 3000)];
-    const done = () => {
+    try {
+      await action();
       timers.forEach(clearTimeout);
-      if (!waiting) return;
-      box.className = 'error';
-      box.setAttribute('role', 'alert');
-      box.textContent = '';
-    };
-    try { await action(); done(); } catch (e) { done(); box.textContent = e.message; }
+      if (box.turn === turn) show('error', 'alert', '');
+    } catch (e) {
+      timers.forEach(clearTimeout);
+      box.turn += 1;
+      show('error', 'alert', e.message);
+    }
   }
   // Changes the repo's exclusions, then reloads the view.
   const editExclude = (box, r, params) => attempt(box, async () => {
