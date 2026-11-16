@@ -120,7 +120,7 @@ td.bar svg { width: 100%; height: 10px; display: block; }
 .legend .swatch { margin-right: 0; }
 .seg { display: inline-flex; }
 .seg button + button { border-left: none; }
-.seg button[aria-pressed="true"] { border-color: var(--accent); background: #2c2213; }
+.seg button[aria-pressed="true"], .gbar > button[aria-pressed="true"] { border-color: var(--accent); background: #2c2213; }
 .table-scroll { max-height: 280px; overflow: auto; }
 ul.attention li { padding: 6px 0; border-bottom: 1px solid var(--row); }
 ul.attention li:last-child { border-bottom: none; }
