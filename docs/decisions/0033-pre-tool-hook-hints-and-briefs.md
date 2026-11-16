@@ -39,3 +39,7 @@ Checked against the Claude Code hooks reference (code.claude.com/docs/en/hooks) 
 - A subagent searching a name its parent was already told about gets the note again, in its own context; a session with many subagents can get more than 5 notes in all, at most 5 in each context.
 - The routing rule still says "To find an exact identifier you already know, grep for it directly"; the search note does not contradict it, it answers the grep in place with pointers.
 - None of this has run inside a real Claude Code session: the input shape, the `updatedInput` behaviour and the permission effect are as the reference describes them, exercised only with synthetic inputs.
+
+## 2026-11-16: changes from the third audit
+
+- **One set of rules with the misses report** (H10, H12, H15). What a search for one plain name and a whole read are now lives in `src/rules.rs`, used by the hook, `hint` and `beacon misses`. For the hook this adds: the options of the report's list (`-G`, `--file-search-regex`, `--max-columns`, `--ignore`) and those it took for the pattern before (`grep -d`, `rg --sort`, `rg -r`, `rg -E`, `--color` and others), per command where one letter means two things (`grep -r` recurses, `rg -r` replaces); `--regexp=NAME`; no note when two `-e` patterns are given; `cat -n file` is a whole read; a Git Bash path `/c/...` is read as `c:/...` when `cwd` has a drive letter; the `PowerShell` tool is a shell like `Bash`.

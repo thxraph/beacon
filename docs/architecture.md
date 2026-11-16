@@ -41,6 +41,7 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/taskpack.rs` | Task packs: stored in `state.db`, resolved in the caller's worktree, saved and removed, and proposed from the hooks' touch log (see Packs and cards). |
 | `src/hook.rs` | `beacon hook session-start`, `post-tool` and `pre-tool`, the commands Claude Code hooks run, and the hook part of `beacon ledger`. |
 | `src/hint.rs` | The daemon's `hint` and `brief`: the pre-tool hook's notes beside searches and whole reads with their per-session caps, and the subagent brief behind the hook and `beacon brief` (see Hooks). |
+| `src/rules.rs` | The rules the pre-tool hook and the misses report share: the one plain name a search call looks for, the one file a call reads whole, the options that take a value, and the three numbers (4 characters, 16 KB, 5 definitions). |
 | `src/init.rs` | `beacon init`: the proposed profile, the index step and the install step (see Init and doctor). |
 | `src/settings.rs` | Beacon's entries in Claude Code's user settings: where the files are, install, uninstall, and recognising Beacon's entries. |
 | `src/doctor.rs` | `beacon doctor`: the checks (see Init and doctor). |
@@ -512,7 +513,7 @@ Never stored: file content, command text, search patterns, `old_string`/`new_str
 | Call | Candidate when |
 | --- | --- |
 | `Grep` | `pattern` is one plain identifier of at least 4 characters (`[A-Za-z_][A-Za-z0-9_]*`), perhaps between `\b`; any other regex character means no |
-| `Bash` | the leading command (`transcript::first_stage`: the first segment that is not `cd`-like, its first pipeline stage) is `grep`, `rg`, `ag` or `git grep`, and its pattern (the first non-option word, skipping the values of options such as `-A`, `--include`, `-g`; or the word after `-e`, `--regexp`, `--`) is such an identifier, quoted or not. Or the command is `cat <one file>` with no `\|`, `>` or `<` anywhere: a whole read |
+| `Bash`, `PowerShell` | by the rules shared with the misses report (`src/rules.rs`): the leading command (`transcript::first_stage`: the first segment that is not `cd`-like, its first pipeline stage; a folder or `.exe` in front is fine) is `grep`, `rg`, `ag` or `git grep`, and its one pattern (the value of `-e`, `--regexp` or `--regexp=`, else the first word that is not an option or the value of an option that takes one in that command, such as `-A`, `--include`, `--exclude-dir`, `rg -r`, `grep -d`; two patterns give none) is such an identifier, quoted or not. Or the whole command line is `cat` of one file (options such as `-n` are fine) and nothing else: no other command, no `\|`, `>` or `<`: a whole read. A path such as `/c/x` (Git Bash) is read as `c:/x` when `cwd` has a drive letter |
 | `Read` | no `offset` and no `limit`, the file's name is a code or test file's (`filekind`) and it is larger than 16 KB on disk: a whole read |
 | `Agent`, `Task` | `prompt` does not already hold `[Beacon context]`: a brief |
 

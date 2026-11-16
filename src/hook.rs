@@ -9,6 +9,7 @@ use crate::filekind::FileKind;
 use crate::git::{self, Checkout};
 use crate::note;
 use crate::report::{n, pct, table};
+use crate::rules;
 use crate::state::State;
 use crate::transcript::{self, Category};
 use anyhow::Result;
@@ -19,34 +20,6 @@ use std::time::Duration;
 
 /// How long `pre_tool` waits for the daemon's answer before giving up.
 const PRE_TOOL_WAIT: Duration = Duration::from_millis(150);
-
-/// Options of `grep`, `rg`, `git grep` and `ag` whose value is the next word.
-const VALUE_OPTIONS: &[&str] = &[
-    "-A",
-    "-B",
-    "-C",
-    "-m",
-    "-f",
-    "-g",
-    "-t",
-    "-T",
-    "-j",
-    "-M",
-    "--glob",
-    "--iglob",
-    "--type",
-    "--type-not",
-    "--include",
-    "--exclude",
-    "--exclude-dir",
-    "--max-count",
-    "--context",
-    "--after-context",
-    "--before-context",
-    "--max-depth",
-    "--file",
-    "--threads",
-];
 
 /// For a `SessionStart` hook input: records the start and returns the JSON that adds the
 /// branch's resume block to the session, or `None` when there is none or anything fails. The
@@ -156,11 +129,6 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     let ti = &v["tool_input"];
     let cwd = v["cwd"].as_str()?;
     let mut params = match tool {
-        "Grep" => json!({ "name": plain_name(ti["pattern"].as_str()?)? }),
-        "Read" if ti["offset"].is_null() && ti["limit"].is_null() => {
-            whole_read(cwd, ti["file_path"].as_str()?)?
-        }
-        "Bash" => shell(cwd, ti["command"].as_str()?)?,
         "Agent" | "Task" => {
             let prompt = ti["prompt"].as_str()?;
             if prompt.contains(crate::hint::MARKER) {
@@ -168,7 +136,10 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             }
             json!({ "text": prompt })
         }
-        _ => return None,
+        _ => match rules::search(tool, ti) {
+            Some(search) => json!({ "name": search.name }),
+            None => whole_read(cwd, rules::whole_read(tool, ti)?)?,
+        },
     };
     params["cwd"] = json!(cwd);
     params["session"] = json!(v["session_id"].as_str()?);
@@ -212,68 +183,18 @@ fn ask_daemon(home: &Path, method: &'static str, params: Value) -> Option<Value>
 }
 
 /// The request for a whole read of `raw` (relative to `cwd`): only a file larger than
-/// `hint::LARGE` whose name is a code or test file's.
+/// `rules::LARGE_READ_BYTES` whose name is a code or test file's.
 fn whole_read(cwd: &str, raw: &str) -> Option<Value> {
-    let path = Path::new(cwd).join(raw);
-    let name = path.file_name()?.to_str()?;
+    let path = rules::absolute(cwd, raw);
+    let name = path.rsplit('/').next()?;
     let kind = crate::filekind::classify(name);
     if !matches!(kind, FileKind::Code | FileKind::Test) {
         return None;
     }
-    if std::fs::metadata(&path).ok()?.len() <= crate::hint::LARGE {
+    if std::fs::metadata(&path).ok()?.len() <= rules::LARGE_READ_BYTES {
         return None;
     }
-    Some(json!({ "path": path.to_string_lossy() }))
-}
-
-/// The request for a shell command: a search (`grep`, `rg`, `git grep`, `ag` leading the
-/// command line, as the transcript rules find it) for one plain name, or `cat` of one file
-/// with no pipe or redirection.
-fn shell(cwd: &str, command: &str) -> Option<Value> {
-    let words = transcript::first_stage(command);
-    let lead = words.first()?.rsplit(['/', '\\']).next()?.to_lowercase();
-    let lead = lead.strip_suffix(".exe").unwrap_or(&lead);
-    let args = match lead {
-        "grep" | "rg" | "ag" => &words[1..],
-        "git" if words.get(1) == Some(&"grep") => &words[2..],
-        "cat" if words.len() == 2 && !command.contains(['|', '>', '<']) => {
-            return whole_read(cwd, unquote(words[1])?);
-        }
-        _ => return None,
-    };
-    let mut i = 0;
-    while let Some(&w) = args.get(i) {
-        match w {
-            "-e" | "--regexp" | "--" => {
-                return Some(json!({ "name": plain_name(args.get(i + 1)?)? }));
-            }
-            _ if VALUE_OPTIONS.contains(&w) => i += 2,
-            _ if w.starts_with('-') => i += 1,
-            _ => return Some(json!({ "name": plain_name(w)? })),
-        }
-    }
-    None
-}
-
-/// A shell word without the quotes around it; `None` when a quote is not closed at its end
-/// (the word was split inside quotes).
-fn unquote(w: &str) -> Option<&str> {
-    match w.chars().next() {
-        Some(q @ ('"' | '\'')) => w.strip_prefix(q)?.strip_suffix(q),
-        _ if w.contains(['"', '\'']) => None,
-        _ => Some(w),
-    }
-}
-
-/// The identifier a search pattern is, if it is one plain identifier of at least four
-/// characters, perhaps quoted and between `\b` word boundaries.
-fn plain_name(pattern: &str) -> Option<String> {
-    let p = unquote(pattern)?;
-    let p = match p.strip_prefix("\\b") {
-        Some(inner) => inner.strip_suffix("\\b")?,
-        None => p,
-    };
-    (p.len() >= 4 && crate::hint::is_identifier(p)).then(|| p.to_string())
+    Some(json!({ "path": path }))
 }
 
 fn len(v: &Value) -> Option<usize> {

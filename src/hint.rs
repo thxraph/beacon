@@ -9,6 +9,7 @@ use crate::locate;
 use crate::ops::Ops;
 use crate::pointer;
 use crate::profile::Repo;
+use crate::rules::{LARGE_READ_BYTES, MAX_DEFINITIONS, is_identifier};
 use crate::store::{self, File, SharedFiles, Store, StoredSymbol};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -26,13 +27,8 @@ pub const NOTE_MAX: usize = 600;
 pub const BRIEF_MAX: usize = 1600;
 /// Most notes per session and agent.
 pub const NOTES_PER_AGENT: usize = 5;
-/// A whole read of a file larger than this, in bytes, gets a note.
-pub const LARGE: u64 = 16 * 1024;
 /// Pointer lines in a search note.
 const SEARCH_LINES: usize = 3;
-/// A name defined in more places than this is a common word (`note`, `release`): a search for
-/// it gets no note, and a brief leaves it out.
-pub const MAX_DEFINITIONS: usize = 5;
 /// Top-level symbols named in a read note.
 const READ_SYMBOLS: usize = 8;
 /// Names a brief looks up, and symbol lines it gives.
@@ -309,7 +305,7 @@ pub(crate) fn search_note(
 }
 
 /// The note beside a whole read of `path`, when it is an indexed code or test file of the
-/// view larger than `LARGE`: its line count and up to eight top-level symbols with their
+/// view larger than `LARGE_READ_BYTES`: its line count and up to eight top-level symbols with their
 /// lines, within `NOTE_MAX` bytes.
 pub(crate) fn read_note(
     store: &Store,
@@ -333,7 +329,7 @@ pub(crate) fn read_note(
             .query_row("SELECT size FROM blob WHERE id = ?1", [f.blob_id], |r| {
                 r.get(0)
             })?;
-    if size.is_none_or(|b| b as u64 <= LARGE) {
+    if size.is_none_or(|b| b as u64 <= LARGE_READ_BYTES) {
         return Ok(None);
     }
     let top: Vec<StoredSymbol> = store::symbols_of(store, f.blob_id)?
@@ -517,15 +513,6 @@ pub(crate) fn paths_in(text: &str, root: &str) -> Vec<String> {
         }
     }
     out
-}
-
-/// Whether `w` is a plain identifier: a letter or `_`, then letters, digits and `_`.
-pub fn is_identifier(w: &str) -> bool {
-    let mut chars = w.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// An identifier or `Class.method` of at least four characters.
