@@ -275,7 +275,7 @@ fn an_empty_home_gives_empty_answers() {
     assert_eq!(o["attention"], json!([]));
     assert_eq!(o["index"]["parts"].as_array().unwrap().len(), 7);
     let languages = o["languages"].as_array().unwrap();
-    assert_eq!(languages.len(), 5);
+    assert_eq!(languages.len(), 6);
     assert!(languages.iter().all(|l| l["contents"] == json!(0)), "{o}");
     assert_eq!(o["text_only"], json!([]));
 
@@ -359,6 +359,8 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
         ("src/view.tsx", "export const View = () => <p />;\n"),
         ("src/app.js", "export function app() {}\n"),
         ("db/schema.sql", "CREATE TABLE cart (id int);\n"),
+        ("tools/build.sh", "build() {\n  make\n}\n"),
+        ("tools/env.bash", "load_env() {\n  . ./.env\n}\n"),
         ("docs/guide.md", "# Guide\n"),
         ("src/one.rs", "fn one() {}\n"),
         ("src/two.rs", "fn two() {}\n"),
@@ -378,13 +380,14 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
     ops.handle("index", json!({"cwd": repo.to_string_lossy()}))
         .unwrap();
     let v = ops.handle("stats.overview", json!({})).unwrap();
-    assert_eq!(v["totals"]["indexed"], json!(11), "{v}");
+    assert_eq!(v["totals"]["indexed"], json!(13), "{v}");
     assert_eq!(
         v["languages"],
         json!([
             {"name": "TypeScript", "extensions": ["ts", "mts", "cts"], "reads": "symbols, imports, uses", "contents": 2},
             {"name": "TSX", "extensions": ["tsx"], "reads": "symbols, imports, uses", "contents": 1},
             {"name": "JavaScript", "extensions": ["js", "jsx", "mjs", "cjs"], "reads": "symbols, imports, uses", "contents": 1},
+            {"name": "Shell", "extensions": ["sh", "bash"], "reads": "functions", "contents": 2},
             {"name": "SQL", "extensions": ["sql"], "reads": "CREATE statements", "contents": 1},
             {"name": "Markdown", "extensions": ["md", "mdx", "markdown"], "reads": "sections by heading", "contents": 1},
         ]),
@@ -408,6 +411,7 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
     for line in [
         "| language | extensions | Beacon reads | contents |",
         "| TypeScript | ts mts cts | symbols, imports, uses | 2 |",
+        "| Shell | sh bash | functions | 2 |",
         "| Markdown | md mdx markdown | sections by heading | 1 |",
         "text only (lines found by locate, no symbols): rs 3 · py 1\n",
     ] {

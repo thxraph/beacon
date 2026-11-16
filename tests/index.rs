@@ -458,6 +458,52 @@ fn postgres_symbols() {
 }
 
 #[test]
+fn shell_symbols() {
+    let f = |name: &str, signature: &str, lines, doc| {
+        row("function", name, None, signature, lines, true, doc)
+    };
+    let want = vec![
+        f("setup_paths", "setup_paths()", (2, 4), None),
+        f(
+            "build_archive",
+            "build_archive()",
+            (8, 10),
+            Some("Builds the release archive."),
+        ),
+        f("publish", "function publish", (12, 14), None),
+        f(
+            "show_help",
+            "function show_help()",
+            (18, 24),
+            Some("Prints the usage text."),
+        ),
+        f("check_env", "check_env()", (27, 33), None),
+        f("ci_cache", "ci_cache()", (37, 39), Some("Only on CI.")),
+        f("outer", "outer()", (42, 47), None),
+        f("quick", "quick()", (50, 50), None),
+        f("after_blank", "after_blank()", (55, 55), None),
+    ];
+    assert_eq!(symbols("scripts/release.sh", &fixture("sample.sh")), want);
+}
+
+#[test]
+fn bash_symbols() {
+    let src = b"# Greets.\nfunction greet() {\n  echo hi\n}\n";
+    assert_eq!(
+        symbols("tools/greet.BASH", src),
+        vec![row(
+            "function",
+            "greet",
+            None,
+            "function greet()",
+            (2, 4),
+            true,
+            Some("Greets.")
+        )]
+    );
+}
+
+#[test]
 fn syntax_error_keeps_symbols_around_it() {
     let src = "export function before() {\n  return 1;\n}\n\nfunction broken( {\n  return 2;\n\nexport const after = 3;\n\nclass Later {\n  run() {}\n}\n";
     let names: Vec<(&str, String)> = symbols("a.ts", src.as_bytes())

@@ -327,6 +327,25 @@ fn untracked_and_modified_files_use_working_tree_lines() {
 }
 
 #[test]
+fn a_shell_function_is_located_and_read() {
+    let script = "#!/bin/sh\nset -e\n\n# Uploads the build.\nupload_build() {\n  scp out.tgz host:\n}\n\nmain() {\n  upload_build\n}\n";
+    let (dir, repo) = setup("shell", &[("scripts/deploy.sh", script)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h = hash7(&repo, "scripts/deploy.sh");
+    let out = find(&store, &c, "upload_build");
+    assert_eq!(
+        first_line(&out),
+        format!("scripts/deploy.sh:5-7  upload_build()  # Uploads the build.  [{h}]"),
+        "{out}"
+    );
+    assert_eq!(
+        read_target(&store, &c, "scripts/deploy.sh#upload_build").unwrap(),
+        format!("scripts/deploy.sh:5-7  [{h}]\nupload_build() {{\n  scp out.tgz host:\n}}")
+    );
+}
+
+#[test]
 fn read_by_pointer_range_symbol_and_over_budget() {
     let (dir, repo) = setup("read", &[("src/cart.ts", CART)]);
     let mut store = open_store(&dir);

@@ -2,6 +2,7 @@
 //! worktree that the store has not indexed yet.
 
 pub mod md;
+mod shell;
 mod sql;
 mod ts;
 pub mod uses;
@@ -70,6 +71,7 @@ impl Default for Extractor {
 enum Grammar {
     TypeScript,
     Tsx,
+    Shell,
     Sql,
     /// Sections by heading (`md::sections`), no tree-sitter grammar.
     Markdown,
@@ -119,6 +121,13 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("javascript"),
         reads: "symbols, imports, uses",
         grammar: Grammar::Tsx,
+    },
+    Language {
+        name: "Shell",
+        extensions: &["sh", "bash"],
+        stored: Some("shell"),
+        reads: "functions",
+        grammar: Grammar::Shell,
     },
     Language {
         name: "SQL",
@@ -177,6 +186,7 @@ impl Extractor {
         let language: tree_sitter::Language = match g {
             Grammar::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Grammar::Shell => tree_sitter_bash::LANGUAGE.into(),
             Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Grammar::Markdown => return Extracted::default(),
         };
@@ -187,6 +197,10 @@ impl Extractor {
             return Extracted::default();
         };
         match g {
+            Grammar::Shell => Extracted {
+                symbols: shell::symbols(&tree, src),
+                ..Extracted::default()
+            },
             Grammar::Sql => Extracted {
                 symbols: sql::symbols(&tree, src),
                 ..Extracted::default()
@@ -614,6 +628,12 @@ mod tests {
             ("Makefile", ""),
         ] {
             assert_eq!(lang(path), stored, "{path}");
+        }
+        // Shell, whose contents were stored as `sh` before its row.
+        for path in ["a.sh", "b/a.bash"] {
+            assert_eq!(lang(path), "shell", "{path}");
+            assert_eq!(grammar(path), Some(Grammar::Shell), "{path}");
+            assert!(!is_ts_js(path), "{path}");
         }
     }
 }
