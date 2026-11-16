@@ -299,23 +299,38 @@ fn check_hooks(r: &mut Report, file: &Path) {
         ),
         Some(_) => r.ok("PostToolUse hook (in the background)"),
     }
-    match settings::beacon_hooks(&doc, "PreToolUse", &PRE_ARGS).first() {
-        None => r.problem(format!("no PreToolUse hook in {}", file.display()), fix),
-        Some((_, h))
-            if !h["timeout"]
-                .as_u64()
-                .is_some_and(|t| t <= settings::PRE_TIMEOUT) =>
-        {
-            r.problem(
-                "the PreToolUse hook has no short timeout",
-                "run beacon init to set it",
-            )
-        }
-        Some(_) => r.ok("PreToolUse hook (short timeout)"),
+    // As `init` sees it: one group exactly as it writes it, else it rewrites it.
+    match settings::beacon_hooks(&doc, "PreToolUse", &PRE_ARGS).as_slice() {
+        [] => r.problem(format!("no PreToolUse hook in {}", file.display()), fix),
+        [_, _, ..] => r.problem(
+            "the PreToolUse hook is installed more than once, so each call runs it twice",
+            "run beacon init to keep one",
+        ),
+        [(_, h)] if h["async"] == serde_json::Value::Bool(true) => r.problem(
+            "the PreToolUse hook runs in the background, so its answer is never used",
+            "run beacon init to set it",
+        ),
+        [(_, h)] if h["timeout"].as_u64() != Some(settings::PRE_TIMEOUT) => r.problem(
+            "the PreToolUse hook has no short timeout",
+            "run beacon init to set it",
+        ),
+        [(group, _)] if group["matcher"].as_str() != Some(settings::PRE_MATCHER) => r.problem(
+            format!(
+                "the PreToolUse hook's matcher is {}, not {}",
+                group["matcher"],
+                settings::PRE_MATCHER
+            ),
+            "run beacon init to set it",
+        ),
+        [(group, h)] if **group != settings::pre_group(&exe_of(h)) => r.problem(
+            "the PreToolUse hook's group is not the one beacon init writes",
+            "run beacon init to rewrite it",
+        ),
+        [_] => r.ok("PreToolUse hook (short timeout)"),
     }
     for (event, args) in settings::HOOKS {
         for (_, h) in settings::beacon_hooks(&doc, event, &args) {
-            let exe = settings::program(h).map(|(exe, _)| exe).unwrap_or_default();
+            let exe = exe_of(h);
             if !Path::new(&exe).is_file() {
                 r.problem(
                     format!("the {event} hook runs {exe:?}, which does not exist"),
@@ -324,6 +339,13 @@ fn check_hooks(r: &mut Report, file: &Path) {
             }
         }
     }
+}
+
+/// The executable a hook handler runs.
+fn exe_of(handler: &serde_json::Value) -> String {
+    settings::program(handler)
+        .map(|(exe, _)| exe)
+        .unwrap_or_default()
 }
 
 /// Whether a `SessionStart` matcher lets `resume` through: empty or `*` matches everything,

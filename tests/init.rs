@@ -567,7 +567,7 @@ fn an_install_with_the_two_older_hooks_gets_the_pre_tool_hook() {
     assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
     assert_eq!(
         pre_group(&exe),
-        json!({"matcher": "Bash|Grep|Read|Agent|Task", "hooks": [
+        json!({"matcher": "Bash|PowerShell|Grep|Read|Agent|Task", "hooks": [
             {"type": "command", "command": exe, "args": ["hook", "pre-tool"], "timeout": 5}
         ]})
     );
@@ -1020,5 +1020,137 @@ fn a_temp_file_beside_a_profile_is_not_read_as_one() {
     assert!(said.contains("proposed and wrote"), "{said}");
     let found = profile::find(&home, &c).unwrap().unwrap();
     assert_eq!(found.file, home.join("profiles/repo.toml"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `hooks.PreToolUse` entry that is not an object is reported and left alone, and a user's
+/// group without handlers stays as it was through an install and an uninstall (third audit
+/// H13).
+#[test]
+fn odd_pre_tool_entries_are_left_alone() {
+    let dir = folder("odd-groups");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    for (name, settings) in [
+        ("string", r#"{"hooks": {"PreToolUse": ["oops"]}}"#),
+        ("number", r#"{"hooks": {"PreToolUse": [5, null]}}"#),
+    ] {
+        let claude = dir.join(name);
+        write(&claude, "settings.json", settings);
+        for args in [&["init", "--yes"][..], &["init", "--uninstall", "--yes"]] {
+            let out = beacon(&repo, &home, &claude, args);
+            let said = text(&out);
+            assert_ne!(out.status.code(), Some(101), "{said}");
+            assert!(said.contains("PROBLEM"), "{said}");
+            assert!(said.contains("not an object; left alone"), "{said}");
+            assert_eq!(
+                std::fs::read_to_string(claude.join("settings.json")).unwrap(),
+                settings
+            );
+        }
+    }
+    let claude = dir.join("no-handlers");
+    write(
+        &claude,
+        "settings.json",
+        r#"{"hooks": {"PreToolUse": [{"matcher": "Bash"}]}}"#,
+    );
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let exe = written_exe(&claude);
+    let set = read_json(&claude.join("settings.json"));
+    assert_eq!(
+        set["hooks"]["PreToolUse"],
+        json!([{"matcher": "Bash"}, pre_group(&exe)])
+    );
+    ok(beacon(
+        &repo,
+        &home,
+        &claude,
+        &["init", "--uninstall", "--yes"],
+    ));
+    let set = read_json(&claude.join("settings.json"));
+    assert_eq!(set["hooks"]["PreToolUse"], json!([{"matcher": "Bash"}]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `doctor` finds a problem in every `PreToolUse` hook `init` would rewrite: in the background,
+/// a matcher of every tool, of the shell only, or of the matcher before `PowerShell`, and two
+/// handlers; `init` then rewrites each (third audit H14, H15).
+#[test]
+fn doctor_checks_the_pre_tool_hook_as_init_writes_it() {
+    let dir = folder("doctor-pre");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &modular());
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    type Change = fn(&mut Value);
+    let cases: [(&str, &str, Change); 5] = [
+        ("async", "runs in the background", |v| {
+            v["hooks"]["PreToolUse"][0]["hooks"][0]["async"] = json!(true);
+        }),
+        ("star", "matcher is \"*\"", |v| {
+            v["hooks"]["PreToolUse"][0]["matcher"] = json!("*");
+        }),
+        ("bash", "matcher is \"Bash\"", |v| {
+            v["hooks"]["PreToolUse"][0]["matcher"] = json!("Bash");
+        }),
+        ("older", "matcher is \"Bash|Grep|Read|Agent|Task\"", |v| {
+            v["hooks"]["PreToolUse"][0]["matcher"] = json!("Bash|Grep|Read|Agent|Task");
+        }),
+        ("twice", "installed more than once", |v| {
+            let group = v["hooks"]["PreToolUse"][0].clone();
+            v["hooks"]["PreToolUse"].as_array_mut().unwrap().push(group);
+        }),
+    ];
+    for (name, expect, change) in cases {
+        let c = dir.join(name);
+        copy_claude(&claude, &c);
+        edit(&c.join("settings.json"), change);
+        let (passed, said) = doctor(&repo, &home, &c);
+        assert!(!passed, "{name}: {said}");
+        assert!(said.contains(expect), "{name}: no {expect:?} in {said}");
+        let said = ok(beacon(&repo, &home, &c, &["init", "--yes"]));
+        assert!(said.contains("update hooks.PreToolUse"), "{name}: {said}");
+        let (passed, said) = doctor(&repo, &home, &c);
+        assert!(passed, "{name}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An install into a folder with no settings, then an uninstall, leaves no empty containers,
+/// and the backups hold no Beacon entries (third audit H17).
+#[test]
+fn install_then_uninstall_in_an_empty_folder_leaves_nothing() {
+    let dir = folder("empty-round");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    ok(beacon(
+        &repo,
+        &home,
+        &claude,
+        &["init", "--uninstall", "--yes"],
+    ));
+    for file in ["settings.json", ".claude.json"] {
+        assert_eq!(read_json(&claude.join(file)), json!({}), "{file}");
+        let backup = claude.join(format!("{file}.beacon-backup"));
+        assert_eq!(read_json(&backup), json!({}), "{file}");
+    }
+    // Again: still nothing left.
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    ok(beacon(
+        &repo,
+        &home,
+        &claude,
+        &["init", "--uninstall", "--yes"],
+    ));
+    for file in ["settings.json", ".claude.json"] {
+        assert_eq!(read_json(&claude.join(file)), json!({}), "{file}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
