@@ -171,4 +171,20 @@ module.exports = [
       ok(before === after && /hooks1/.test(after) && (await x.inspect('s.lit')) === lit1, 'reloaded: ' + after.slice(0, 90) + ', lit ' + await x.inspect('s.lit'));
     },
   },
+  {
+    // The calls of a route that was left are aborted: fast switches leave nothing queued.
+    name: 'route switches',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R);
+      await x.settle();
+      await p.eval(`(async () => { for (let i = 0; i < 40; i++) { location.hash = '#repos'; await new Promise((r) => setTimeout(r, 10)); location.hash = '#graph?repo=${R}&i=' + i; await new Promise((r) => setTimeout(r, 10)); } location.hash = '#repos'; })()`);
+      await sleep(300);
+      const left = await p.eval(`__inflight['graph.map'] || 0`);
+      ok(left === 0, 'graph.map calls still in flight 300 ms after 40 switches ending on Repos: ' + left);
+      const t = Date.now();
+      await x.to('#graph?repo=' + R + '&again=1');
+      ok(Date.now() - t < 8000, 'the map shows ' + (Date.now() - t) + ' ms after going back');
+    },
+  },
 ];

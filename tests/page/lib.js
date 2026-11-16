@@ -162,7 +162,7 @@ const SHIFT = 8;
 // document's listeners, timers and frames independently of the page.
 const INSTRUMENT = `(() => {
   const real = window.fetch.bind(window);
-  window.__hold = {}; window.__stub = {}; window.__calls = [];
+  window.__hold = {}; window.__stub = {}; window.__calls = []; window.__inflight = {};
   window.fetch = async (url, opts) => {
     const at = String(url).indexOf('/api/');
     if (at < 0) return real(url, opts);
@@ -173,7 +173,8 @@ const INSTRUMENT = `(() => {
       const body = window.__stub[method](JSON.parse(opts.body));
       return new Response(JSON.stringify({ ok: true, result: body }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
-    return real(url, opts);
+    window.__inflight[method] = (window.__inflight[method] || 0) + 1;
+    try { return await real(url, opts); } finally { window.__inflight[method]--; }
   };
   window.__release = (method) => { const h = window.__hold[method] || []; window.__hold[method] = null; h.forEach((r) => r()); };
   const C = window.__count = { frames: 0, script: 0 };
