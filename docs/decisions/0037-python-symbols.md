@@ -1,0 +1,27 @@
+# 0037: Python files get symbols only: functions, classes and methods
+
+- **Date:** 2026-11-16
+- **Status:** accepted
+
+## Context
+
+Until now a `.py` file was indexed as code with its full-text row and no symbols (stored with `blob.lang` = `py`), so `locate` found its lines but no definitions, `read path#name` could not name a function, and the pre-tool hook and `beacon misses` never knew a Python name. The language table of `src/index/mod.rs` makes a new language one row, a `Grammar` and an extractor. Imports, uses, `impact` and the graph need a resolver per language (module paths, packages, relative imports), which is a separate piece of work.
+
+## Decision
+
+- **A row `Python`**: extensions `py` and `pyi`, stored as `python`, reads `symbols`, grammar `tree-sitter-python` 0.25.0 (works with `tree-sitter` 0.27). `src/index/python.rs` extracts symbols; no import edges, no `uses` row.
+- **Kinds.** `def` and `async def` at module level: `function`. `class`: `class`. A `def` in a class body: `method`, `parent` the class's name. A class in a class body: `class` with `parent` the outer class, and its methods have the inner class as parent (one level of name, as for TypeScript members).
+- **Where.** Module level and class bodies, also inside `if`, `elif`, `else`, `try`, `except`, `finally` and `with` blocks there (`if TYPE_CHECKING:`, `try: … except ImportError: def f(): …`). Function bodies are not walked: no nested functions, lambdas or locals. Module-level assignments are not symbols.
+- **Lines.** A decorated definition starts at its first decorator, as a decorated TypeScript class does; it ends where the definition ends.
+- **Signature.** From `def`, `async def` or `class` to the `:` before the body, whitespace collapsed, cut at 200 characters as TypeScript's are. Decorators are not in it (TypeScript's signature of a decorated class does include them).
+- **Doc.** The first non-empty line of the docstring (a string that is the body's first statement), tidied, as the first text line of a JSDoc block is.
+- **Exported.** A name not starting with `_`. A method is exported when its class is and its name does not start with `_`; `__init__` is exported with its class, since TypeScript's `constructor` is exported with its class. Other dunder methods (`__len__`, `__eq__`) are not.
+- **`SCHEMA_VERSION` goes from 7 to 8**, so every index rebuilds itself once and existing `.py` contents are stored as `python` with symbols; nobody has to run anything.
+
+## Consequences
+
+- `locate` ranks Python definitions like any other symbol, pointer lines read `def Class.method(self, x)`, and `read path#name` and `read path#Class.method` work. A card lists a Python surface file's exported functions and classes only when `[modules] surface` names one (the default is `index.ts`); its re-export scan, written for TypeScript, finds nothing in Python text.
+- Python names now count as names Beacon knows: the pre-tool hook adds its note beside a search for one, and `beacon misses` counts such a search as a miss. This is intended.
+- No Python file has import edges or uses, so `impact` of a Python file lists no importers and of a Python symbol says nothing uses it, and the graph shows Python symbols with no edges, as for SQL. `impact --changed` names a changed Python file under `not TS/JS code`.
+- Not extracted: module-level variables and constants, `type X = …` aliases, nested functions, and anything inside `for`, `while` or `match` blocks.
+- The one-time rebuild costs a cold index of every repo at the first call after the upgrade.

@@ -2,6 +2,7 @@
 //! worktree that the store has not indexed yet.
 
 pub mod md;
+mod python;
 mod sql;
 mod ts;
 pub mod uses;
@@ -70,6 +71,7 @@ impl Default for Extractor {
 enum Grammar {
     TypeScript,
     Tsx,
+    Python,
     Sql,
     /// Sections by heading (`md::sections`), no tree-sitter grammar.
     Markdown,
@@ -119,6 +121,13 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("javascript"),
         reads: "symbols, imports, uses",
         grammar: Grammar::Tsx,
+    },
+    Language {
+        name: "Python",
+        extensions: &["py", "pyi"],
+        stored: Some("python"),
+        reads: "symbols",
+        grammar: Grammar::Python,
     },
     Language {
         name: "SQL",
@@ -177,6 +186,7 @@ impl Extractor {
         let language: tree_sitter::Language = match g {
             Grammar::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Grammar::Python => tree_sitter_python::LANGUAGE.into(),
             Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Grammar::Markdown => return Extracted::default(),
         };
@@ -187,6 +197,10 @@ impl Extractor {
             return Extracted::default();
         };
         match g {
+            Grammar::Python => Extracted {
+                symbols: python::symbols(&tree, src),
+                ..Extracted::default()
+            },
             Grammar::Sql => Extracted {
                 symbols: sql::symbols(&tree, src),
                 ..Extracted::default()
@@ -608,6 +622,8 @@ mod tests {
             ("a.jsx", "javascript"),
             ("a.cjs", "javascript"),
             ("a.sql", "sql"),
+            ("a.py", "python"),
+            ("a.PYI", "python"),
             ("a.md", "md"),
             ("a.markdown", "markdown"),
             ("a.rs", "rs"),
