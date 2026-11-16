@@ -482,6 +482,18 @@ fn the_graph_methods_answer_through_the_api_with_the_token() {
     assert_eq!(file["symbols"][0]["name"], json!("cartTotal"), "{file}");
     let symbol = page.api("graph.symbol", json!({"repo": path, "target": "cartTotal"}));
     assert_eq!(symbol["symbol"]["path"], json!("src/cart.ts"), "{symbol}");
+    let map = page.api("graph.map", json!({ "repo": path }));
+    assert_eq!(map["unassigned"], modules["unassigned"], "{map}");
+    assert!(
+        map["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == json!("src/cart.ts")),
+        "{map}"
+    );
+    let changed = page.api("graph.changed", json!({ "worktree": root }));
+    assert_eq!(changed["files"], json!([]), "{changed}");
 
     // Without the token a graph method is refused like the others.
     let r = send(

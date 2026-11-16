@@ -82,7 +82,7 @@ The page can remove index data and edit profiles, so only this machine, and only
 
 ### API
 
-`POST /api/<method>` with a JSON object, answered `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`. The methods are the `repo.*` methods above (`repo.list`, `repo.add`, `repo.remove`, `repo.pause`, `repo.resume`, `repo.worktrees`, `repo.forget`, `repo.sync`, `repo.exclude`, `repo.folders`, `repo.unlisted`), the `stats.*` methods below (`stats.overview`, `stats.activity`, `stats.baseline`, `stats.bench`, `stats.misses`), the `graph.*` methods (`graph.modules`, `graph.module`, `graph.file`, `graph.symbol`, `graph.find`; see [architecture.md](architecture.md#the-graph-methods)), plus:
+`POST /api/<method>` with a JSON object, answered `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`. The methods are the `repo.*` methods above (`repo.list`, `repo.add`, `repo.remove`, `repo.pause`, `repo.resume`, `repo.worktrees`, `repo.forget`, `repo.sync`, `repo.exclude`, `repo.folders`, `repo.unlisted`), the `stats.*` methods below (`stats.overview`, `stats.activity`, `stats.baseline`, `stats.bench`, `stats.misses`), the `graph.*` methods (`graph.modules`, `graph.module`, `graph.file`, `graph.symbol`, `graph.find`, `graph.map`, `graph.changed`; see [architecture.md](architecture.md#the-graph-methods)), plus:
 
 - `daemon`: version, pid, uptime, home folder, list file, index file size.
 - `fs.list {path}`: the folders directly under an absolute `path` (names only, never files or contents), each marked when it holds `.git`, and the parent. Without `path`: the home folder, then the drives on Windows or the root folder elsewhere.

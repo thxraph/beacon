@@ -1,8 +1,9 @@
 //! The daemon methods behind `beacon graph` and the page's graph: the module graph
 //! (`graph.modules`), one module's files (`graph.module`), one file (`graph.file`), one symbol's
-//! uses and users (`graph.symbol`), and a search (`graph.find`). Each answers JSON from the
-//! worktree's import graph and symbol graph; `render` turns it into the command's text. See
-//! docs/architecture.md#the-graph-methods.
+//! uses and users (`graph.symbol`), a search (`graph.find`), the whole view's files and imports
+//! (`graph.map`), and the files the working tree changed (`graph.changed`). Each answers JSON
+//! from the worktree's import graph and symbol graph (`graph.changed` from its view and `HEAD`);
+//! `render` turns it into the command's text. See docs/architecture.md#the-graph-methods.
 
 use crate::git::{self, Checkout};
 use crate::impact::Graph;
@@ -24,6 +25,8 @@ const METHODS: &[&str] = &[
     "graph.file",
     "graph.symbol",
     "graph.find",
+    "graph.map",
+    "graph.changed",
 ];
 
 /// Most files `graph.module` lists.
@@ -34,6 +37,10 @@ const MAX_LIST: usize = 100;
 const MAX_MATCHES: usize = 20;
 /// `graph.find`'s limit when the request gives none.
 const FIND_LIMIT: usize = 20;
+/// Most files `graph.map` lists (and its `limit` when the request gives none).
+const MAX_MAP_FILES: usize = 20_000;
+/// Files the text of `beacon graph map` lists.
+const MAP_TEXT_FILES: usize = 20;
 
 /// Whether `method` is one of this module's.
 pub fn is_method(method: &str) -> bool {
@@ -45,6 +52,10 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     if let Some(line) = ops.refusal(&ops.list()?, &checkout) {
         bail!(line);
     }
+    if method == "graph.changed" {
+        // The view and `HEAD` alone: no graph to build.
+        return ops.with_repo(&checkout, true, |store, _| changed(store, &checkout));
+    }
     ops.with_graphs(&checkout, |store, repo, graphs, sg| {
         let cx = Cx {
             store,
@@ -53,15 +64,24 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             graph: &graphs.import,
             sg,
         };
-        match method {
-            // Nothing it is made from changes while the graphs are kept.
-            "graph.modules" => match graphs.modules.get() {
-                Some(v) => Ok(v.clone()),
+        // Nothing it is made from changes while the graphs are kept.
+        let modules = || -> Result<&Value> {
+            match graphs.modules.get() {
+                Some(v) => Ok(v),
                 None => {
                     let v = cx.modules()?;
-                    Ok(graphs.modules.get_or_init(|| v).clone())
+                    Ok(graphs.modules.get_or_init(|| v))
                 }
-            },
+            }
+        };
+        match method {
+            "graph.modules" => Ok(modules()?.clone()),
+            "graph.map" => cx.map(
+                modules()?,
+                params["limit"]
+                    .as_u64()
+                    .map_or(MAX_MAP_FILES, |n| n.min(MAX_MAP_FILES as u64) as usize),
+            ),
             "graph.module" => cx.module(str_param(params, "module")?),
             "graph.file" => cx.file(str_param(params, "path")?),
             "graph.symbol" => cx.symbol(str_param(params, "target")?),
@@ -554,6 +574,91 @@ impl Cx<'_> {
             "files": files, "files_total": paths.len(),
         }))
     }
+
+    /// The whole view: `graph.modules`' answer (`modules`) without its adapter, then every code
+    /// and test file, most connected first, at most `cap`, and the imports among those listed
+    /// as flat index pairs.
+    fn map(&self, modules: &Value, cap: usize) -> Result<Value> {
+        let at: HashMap<&str, usize> = self
+            .repo
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.name.as_str(), i))
+            .collect();
+        let g = self.graph;
+        let view = self.view()?;
+        // (in + out, path, kind, in, out, path index in the import graph)
+        let mut rows: Vec<(usize, &str, &str, usize, usize, usize)> = view
+            .iter()
+            .filter(|f| is_code(f))
+            .filter_map(|f| {
+                let k = g.path_index(&f.path)?;
+                let (i, o) = (g.importers_at(k).len(), g.imports_at(k).len());
+                Some((i + o, f.path.as_str(), f.kind.as_str(), i, o, k))
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        let more = rows.len().saturating_sub(cap);
+        rows.truncate(cap);
+        // Per path index of the import graph: its index in `rows`, if listed.
+        let mut listed = vec![None; g.path_count()];
+        for (i, r) in rows.iter().enumerate() {
+            listed[r.5] = Some(i);
+        }
+        let mut links = Vec::new();
+        let mut targets = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            targets.clear();
+            targets.extend(g.imports_at(r.5).iter().filter_map(|&k| listed[k as usize]));
+            targets.sort_unstable();
+            for &j in &targets {
+                links.push(i);
+                links.push(j);
+            }
+        }
+        let files: Vec<Value> = rows
+            .iter()
+            .map(|&(_, path, kind, i, o, _)| {
+                json!({
+                    "path": path,
+                    "module": self.repo.module_of(path).map(|m| at[m.name.as_str()]),
+                    "kind": kind,
+                    "symbols": self.sg.file_of(path).map_or(0, |k| self.sg.files()[k].symbols().count()),
+                    "in": i, "out": o,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "worktree": modules["worktree"],
+            "modules": modules["modules"],
+            "edges": modules["edges"],
+            "unassigned": modules["unassigned"],
+            "files": files,
+            "links": links,
+            "more": more,
+        }))
+    }
+}
+
+/// `graph.changed`: every path the working tree changed against `HEAD`, as `impact --changed`
+/// finds them (`impact::against_head`), with its kind, in path order.
+fn changed(store: &Store, checkout: &Checkout) -> Result<Value> {
+    let files = store::files_shared(store, crate::locate::worktree(store, checkout)?)?;
+    let head = git::head_files(checkout)?;
+    let list: Vec<Value> = crate::impact::against_head(&head, &files)
+        .into_iter()
+        .map(|(path, before, now)| {
+            let change = match (before, now) {
+                (None, _) => "added",
+                (_, None) => "deleted",
+                _ => "modified",
+            };
+            let kind = now.map_or_else(|| store::kind_name(path), |f| f.kind.clone());
+            json!({"path": path, "change": change, "kind": kind})
+        })
+        .collect();
+    Ok(json!({"worktree": checkout.root, "files": list}))
 }
 
 /// Whether `text` holds `part`, ignoring ASCII case (what `name LIKE '%part%'` matches).
@@ -793,6 +898,50 @@ pub fn render(method: &str, v: &Value) -> String {
                 ));
             }
             more_line(&mut out, files.len(), n(v, "files_total"));
+        }
+        "graph.map" => {
+            // The lists can be long: read them in place.
+            let list = |k: &str| v[k].as_array().map_or(&[][..], Vec::as_slice);
+            let (files, modules) = (list("files"), list("modules"));
+            out.push(format!(
+                "{}, {}, {}, {} left out",
+                plural(modules.len() as u64, "module"),
+                plural(files.len() as u64, "code or test file"),
+                plural(list("links").len() as u64 / 2, "link"),
+                n(v, "more")
+            ));
+            if !files.is_empty() {
+                let shown = files.len().min(MAP_TEXT_FILES);
+                out.push(format!("most connected ({shown}):"));
+                for f in files.iter().take(MAP_TEXT_FILES) {
+                    let module = f["module"]
+                        .as_u64()
+                        .and_then(|i| modules.get(i as usize))
+                        .map_or(String::new(), |m| {
+                            format!("module {}, ", m["name"].as_str().unwrap_or_default())
+                        });
+                    out.push(format!(
+                        "  {}  ({module}{}, in {}, out {})",
+                        f["path"].as_str().unwrap_or_default(),
+                        f["kind"].as_str().unwrap_or_default(),
+                        n(f, "in"),
+                        n(f, "out")
+                    ));
+                }
+            }
+        }
+        "graph.changed" => {
+            let files = arr(&v["files"]);
+            if files.is_empty() {
+                out.push("nothing changed against HEAD".to_string());
+            }
+            for f in &files {
+                out.push(format!(
+                    "{}  {}",
+                    f["change"].as_str().unwrap_or_default(),
+                    f["path"].as_str().unwrap_or_default()
+                ));
+            }
         }
         _ => out.push(v.to_string()),
     }
