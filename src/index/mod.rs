@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use rusqlite::params;
 
 /// Files larger than this are skipped.
-const MAX_SIZE: usize = 1024 * 1024;
+pub(crate) const MAX_SIZE: usize = 1024 * 1024;
 /// A NUL byte in this many leading bytes marks a file as binary.
 const BINARY_PROBE: usize = 8000;
 /// Blobs read and parsed in parallel, then written in one transaction.

@@ -382,6 +382,19 @@ impl Ops {
         })
     }
 
+    /// Runs `f` on the worktree's store and its profile and modules after refreshing it now,
+    /// whatever the refresh window.
+    pub(crate) fn with_fresh_repo<T>(
+        &self,
+        checkout: &Checkout,
+        f: impl FnOnce(&Store, &Repo) -> Result<T>,
+    ) -> Result<T> {
+        self.with_inner(|inner| {
+            let (repo, _) = inner.setup(&self.home, checkout, Some(Duration::ZERO))?;
+            f(&inner.store, &repo)
+        })
+    }
+
     /// Runs `f` on `<home>/state.db`, opening it if needed.
     pub(crate) fn with_state<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -466,10 +479,16 @@ impl Ops {
                 crate::schema::schema(&inner.store, &mut inner.schemas, &checkout, &repo, &q)?
             }
             "impact" => {
-                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                let t: crate::impact::Target = serde_json::from_value(params)?;
+                // The uncommitted change is asked about right after an edit: no window.
+                let window = if t.target.trim() == crate::impact::CHANGED {
+                    Duration::ZERO
+                } else {
+                    self.window
+                };
+                let (repo, _) = inner.setup(home, &checkout, Some(window))?;
                 inner.prune_if_due()?;
                 let graphs = inner.graphs(&checkout)?;
-                let t = serde_json::from_value(params)?;
                 let store = &inner.store;
                 crate::impact::impact_with(
                     store,

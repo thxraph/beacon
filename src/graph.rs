@@ -53,8 +53,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         bail!(line);
     }
     if method == "graph.changed" {
-        // The view and `HEAD` alone: no graph to build.
-        return ops.with_repo(&checkout, true, |store, _| changed(store, &checkout));
+        // The view and `HEAD` alone: no graph to build. Asked about right after an edit, so
+        // refreshed whatever the refresh window.
+        return ops.with_fresh_repo(&checkout, |store, _| changed(store, &checkout));
     }
     ops.with_graphs(&checkout, |store, repo, graphs, sg| {
         let cx = Cx {

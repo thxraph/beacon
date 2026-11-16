@@ -1960,3 +1960,79 @@ fn graph_changed_through_the_cli() {
         ])
     );
 }
+
+// --- The third audit: the uncommitted change is seen at once ---
+
+const WINDOW_A: &str =
+    "export function alpha() {\n  return 1;\n}\nexport function beta() {\n  return 1;\n}\n";
+
+/// R2: inside the default refresh window (2 s) of any earlier call, `impact --changed` and
+/// `graph.changed` still see an edit made just before them.
+#[test]
+fn changed_sees_an_edit_made_inside_the_refresh_window() {
+    let (_dir, repo, home) = setup(
+        "changed_window",
+        &[
+            ("src/a.ts", WINDOW_A),
+            (
+                "src/b.ts",
+                "import { alpha } from './a';\nexport const b = alpha();\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    // Any call refreshes the worktree: here a `locate`, as an agent makes before editing.
+    ask(&ops, &repo, "locate", json!({"text": "alpha"}));
+    write(
+        &repo,
+        "src/a.ts",
+        &WINDOW_A.replacen("return 1", "return 2", 1),
+    );
+    let out = ask(&ops, &repo, "impact", json!({"target": "--changed"}));
+    let out = out.as_str().unwrap();
+    assert!(
+        out.starts_with("1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed\nsrc/a.ts:1-3  function alpha()"),
+        "{out}"
+    );
+    let v = ask(&ops, &repo, "graph.changed", json!({}));
+    assert_eq!(
+        v["files"],
+        json!([{"path": "src/a.ts", "change": "modified", "kind": "code"}])
+    );
+}
+
+/// R2: two edits in a row on the same daemon, each answered for itself: the second's pointer
+/// carries the file's new hash and its added symbol.
+#[test]
+fn changed_follows_two_edits_in_a_row() {
+    let (_dir, repo, home) = setup("changed_twice", &[("src/a.ts", WINDOW_A)]);
+    let ops = Ops::open(&home).unwrap();
+    write(
+        &repo,
+        "src/a.ts",
+        &WINDOW_A.replacen("return 1", "return 2", 1),
+    );
+    let first = ask(&ops, &repo, "impact", json!({"target": "--changed"}));
+    assert!(
+        first.as_str().unwrap().starts_with("1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed\nsrc/a.ts:1-3  function alpha()"),
+        "{first}"
+    );
+    let second_text = format!(
+        "{}export function gamma() {{\n  return 1;\n}}\n",
+        WINDOW_A.replace("return 1", "return 5")
+    );
+    write(&repo, "src/a.ts", &second_text);
+    let h = &git(&repo, &["hash-object", "src/a.ts"])[..7];
+    let second = ask(&ops, &repo, "impact", json!({"target": "--changed"}));
+    let second = second.as_str().unwrap();
+    assert!(
+        second.starts_with("1 file changed against HEAD: 2 symbols changed, 1 added, 0 removed\n"),
+        "{second}"
+    );
+    assert!(
+        second.contains(&format!("src/a.ts:7-9  function gamma()  [{h}]\nadded, ")),
+        "{second}"
+    );
+    let v = ask(&ops, &repo, "graph.changed", json!({}));
+    assert_eq!(v["files"][0]["path"], "src/a.ts", "{v}");
+}

@@ -1,9 +1,9 @@
 //! `impact --changed`: the symbols the working tree changed against `HEAD`, who uses them, and
 //! the tests to run. See docs/decisions/0032-impact-of-the-uncommitted-change.md.
 
-use super::{Graph, MAX_TESTS, Section, Texts, node_section, section};
+use super::{Graph, MAX_TESTS, Section, Texts, importers_of_gone, node_section, section};
 use crate::git::{self, Checkout, Hash, SharedReader};
-use crate::index::Extractor;
+use crate::index::{Extractor, MAX_SIZE};
 use crate::locate::{file_text, worktree};
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
@@ -141,6 +141,7 @@ pub(super) fn changed(
     let mut outside: Vec<&str> = Vec::new();
     let mut other: Vec<String> = Vec::new();
     let mut changed_tests: Vec<&str> = Vec::new();
+    let mut deleted: Vec<&str> = Vec::new();
     for &(path, before, now) in &changes {
         let kind = now.map_or_else(|| store::kind_name(path), |f| f.kind.clone());
         if now.is_some() && kind == "test" {
@@ -148,6 +149,22 @@ pub(super) fn changed(
         }
         if !(is_ts_js(path) && (kind == "code" || kind == "test")) {
             other.push(path.to_string());
+            continue;
+        }
+        // A deleted file gets what imported it and its tests, below.
+        if now.is_none() && kind != "test" {
+            deleted.push(path);
+        }
+        // No symbols compared when nothing of its content may be read (`never_index`), when it
+        // is not indexed now (too large, or still pending), or when its `HEAD` content is over
+        // the indexer's limit: it is answered as a file.
+        let unread = repo.never_indexed(path)
+            || now.is_some_and(|f| !f.indexed)
+            || before.is_some_and(|h| reader.blob_size(h).is_ok_and(|n| n > MAX_SIZE as u64));
+        if unread {
+            if now.is_some() && kind != "test" {
+                outside.push(path);
+            }
             continue;
         }
         // The symbols at `HEAD`, extracted now, with that text.
@@ -161,13 +178,6 @@ pub(super) fn changed(
         // The symbols stored for the view's content, with its text.
         let mut current: Option<(usize, Option<String>)> = None;
         if let Some(f) = now {
-            // Not indexed (too large, or still pending): no symbols to compare.
-            if !f.indexed {
-                if kind != "test" {
-                    outside.push(path);
-                }
-                continue;
-            }
             if sg.is_none() {
                 sg = Some(symbols()?);
             }
@@ -237,13 +247,13 @@ pub(super) fn changed(
         }
         let mut gone: Vec<usize> = by_key.into_values().flatten().collect();
         gone.sort_unstable();
-        for k in gone {
+        for &k in &gone {
             let s = &old[k];
             removed.push(format!("{} ({path})", label(&s.name, s.parent.as_deref())));
-            any = true;
         }
-        // A changed test file is in the tests already.
-        if !any && now.is_some() && kind != "test" {
+        // A file none of whose symbols changed, or that lost one (what used it still imports
+        // the file), is answered as a file too. A changed test file is in the tests already.
+        if (!any || !gone.is_empty()) && now.is_some() && kind != "test" {
             outside.push(path);
         }
     }
@@ -267,16 +277,22 @@ pub(super) fn changed(
         }
     }
     symbol_sections.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
+    let head = |p: &str| match repo.module_of(p) {
+        Some(m) => format!("{p}  (module {})", m.name),
+        None => p.to_string(),
+    };
     let mut file_sections: Vec<Section> = outside
         .iter()
-        .map(|&p| {
-            let head = match repo.module_of(p) {
-                Some(m) => format!("{p}  (module {})", m.name),
-                None => p.to_string(),
-            };
-            section(head, p, &files, graph, &is_test)
-        })
+        .map(|&p| section(head(p), p, graph.importers(p), &files, graph, &is_test))
         .collect();
+    // A deleted file: the files whose imports named it, which will now break, and its tests.
+    let mut gone = importers_of_gone(store, checkout, &files, &deleted)?;
+    for &p in &deleted {
+        let direct = gone.remove(p).unwrap_or_default();
+        let mut s = section(head(p), p, direct, &files, graph, &is_test);
+        s.count = format!("deleted, {}", s.count);
+        file_sections.push(s);
+    }
     file_sections.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
     let sections: Vec<Section> = symbol_sections.into_iter().chain(file_sections).collect();
 

@@ -237,6 +237,36 @@ fn each_resolved(
     Ok(())
 }
 
+/// For each of `gone` (paths `HEAD` has and the view does not), the files of the view (`files`,
+/// in path order) whose import specifiers resolve to it when it is counted among the view's
+/// paths: what imported it before it was deleted or moved. Each list in path order.
+fn importers_of_gone<'f>(
+    store: &Store,
+    checkout: &Checkout,
+    files: &'f [File],
+    gone: &[&str],
+) -> Result<HashMap<String, Vec<&'f str>>> {
+    let mut out: HashMap<String, Vec<&str>> = HashMap::new();
+    if gone.is_empty() {
+        return Ok(out);
+    }
+    let mut paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    paths.extend(gone.iter().copied());
+    let id = worktree(store, checkout)?;
+    each_resolved(store, checkout, id, files, &paths, |from, _, to| {
+        if gone.contains(&to) {
+            out.entry(to.to_string())
+                .or_default()
+                .push(files[from as usize].path.as_str());
+        }
+    })?;
+    for list in out.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+    Ok(out)
+}
+
 /// The folder of a repo-relative path: `""` at the root.
 pub(crate) fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
@@ -454,7 +484,8 @@ pub fn impact_with(
             Some(m) => format!("{path}  (module {})", m.name),
             None => path.clone(),
         };
-        sections.push(section(head, &path, &files, graph, &is_test));
+        let direct = graph.importers(&path);
+        sections.push(section(head, &path, direct, &files, graph, &is_test));
     } else {
         let sg = symbols()?;
         let (found, resolved) = named(&sg, raw);
@@ -642,15 +673,15 @@ fn tests_of(
     out
 }
 
-/// The importers and tests of one file.
+/// The importers and tests of one file, given `direct`, the files that import it.
 fn section(
     head: String,
     path: &str,
+    direct: Vec<&str>,
     files: &[File],
     graph: &Graph,
     is_test: &dyn Fn(&str) -> bool,
 ) -> Section {
-    let direct = graph.importers(path);
     let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| is_test(p));
     let out = tests_of(
         path,
