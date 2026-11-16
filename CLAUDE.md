@@ -73,6 +73,7 @@ A change is done when the format check, the lint and the tests pass on Windows a
 - No real session-log content and no code from indexed repos goes into this repo; test fixtures are synthetic.
 - Add a dependency in the change that first uses it.
 - Every other repo on this machine (monorepo and the rest) is read-only: never create, install, check out or run anything inside one (docs/decisions/0003).
+- Standing rule (the user, 2026-11-16): nothing moves into a repo Beacon tracks. No file is written, generated, copied or moved into one, by Beacon, by a session or by a builder: no checks, probes, fixtures, reports or tooling. The one exception is this repo, the project's own, which is tracked too and receives its code, tests and docs as usual.
 
 ## Documentation
 
