@@ -364,7 +364,9 @@ window.beaconGraph3d = (function () {
     live.setAttribute('aria-live', 'polite');
     const wrap = document.createElement('div');
     wrap.className = 'g3d-wrap';
-    canvas.setAttribute('role', 'img');
+    // A control that takes keys, not an image.
+    canvas.setAttribute('role', 'application');
+    canvas.setAttribute('aria-roledescription', '3D graph');
     canvas.setAttribute('aria-label', opts.label);
     wrap.append(canvas, text, live);
     const ctx = text.getContext('2d');
@@ -573,7 +575,7 @@ window.beaconGraph3d = (function () {
         start: performance.now(), ms: ms };
       wake();
     }
-    const fit = (ms) => flyTo(fitView(cam.yaw, cam.pitch), ms === undefined ? 450 : ms);
+    const fit = (ms) => { fitted = true; flyTo(fitView(cam.yaw, cam.pitch), ms === undefined ? 450 : ms); };
     function eye() {
       const cp = Math.cos(cam.pitch);
       return [cam.t[0] + cam.d * cp * Math.sin(cam.yaw), cam.t[1] + cam.d * Math.sin(cam.pitch), cam.t[2] + cam.d * cp * Math.cos(cam.yaw)];
@@ -598,6 +600,7 @@ window.beaconGraph3d = (function () {
     // The opening flight, once the canvas has its size: from the last scene's angle, close in,
     // out to the whole scene; the first scene of the page comes in from afar.
     function opening() {
+      fitted = true;
       const want = opts.angle || (LAST ? [LAST.yaw, clamp(LAST.pitch, 0.12, 0.42)] : [0.5, 0.26]);
       const yaw = want[0], pitch = want[1], v = fitView(yaw, pitch);
       if (still()) { Object.assign(cam, { t: v.t, d: v.d, yaw: yaw, pitch: pitch }); return; }
@@ -613,13 +616,23 @@ window.beaconGraph3d = (function () {
     // The box's size as the ResizeObserver last gave it, so a frame after a change to the page
     // (the lists) does not force a layout; read from the box only before the first report.
     let box0 = null;
+    // Returns whether the box changed size.
     function size() {
       const w = Math.max(1, box0 ? box0[0] : wrap.clientWidth), h = Math.max(1, box0 ? box0[1] : wrap.clientHeight);
       dpr = Math.min(2, window.devicePixelRatio || 1);
-      if (w === W && h === H && canvas.width === Math.round(w * dpr)) return;
+      if (w === W && h === H && canvas.width === Math.round(w * dpr)) return false;
+      const boxed = w !== W || h !== H;
       W = w; H = h;
       canvas.width = text.width = Math.round(w * dpr);
       canvas.height = text.height = Math.round(h * dpr);
+      return boxed;
+    }
+    // While the camera is where the last fit put it (or on its way there), a box that changes
+    // size is fitted again; any input on the canvas or a choice that moves the camera ends that.
+    let fitted = false;
+    function refit() {
+      const v = fitView(flight ? flight.to.yaw : cam.yaw, flight ? flight.to.pitch : cam.pitch);
+      if (flight) { flight.to.t = v.t; flight.to.d = v.d; } else { cam.t = v.t; cam.d = v.d; }
     }
     // When the loop runs frame after frame and they keep coming more than 100 ms apart for two
     // seconds (a software renderer, a weak GPU), the scene goes still: no turn, no pulses, no
@@ -645,7 +658,7 @@ window.beaconGraph3d = (function () {
       slowFrames(now, now - last);
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
-      size();
+      if (size() && started && fitted) refit();
       if (!started) { started = true; opening(); }
       let moving = false;
       if (flight) {
@@ -936,7 +949,7 @@ window.beaconGraph3d = (function () {
     // ---- input ----
     const touches = new Map();
     let drag = null, moved = false;
-    const touched = () => { input = performance.now(); if (turnTimer) { clearTimeout(turnTimer); turnTimer = 0; } };
+    const touched = () => { input = performance.now(); fitted = false; if (turnTimer) { clearTimeout(turnTimer); turnTimer = 0; } };
     const local = (e) => { const b = canvas.getBoundingClientRect(); return { x: e.clientX - b.left, y: e.clientY - b.top }; };
     function pan(dx, dy) {
       const s = 2 * cam.d * TAN / H, cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
@@ -969,6 +982,8 @@ window.beaconGraph3d = (function () {
     on(canvas, 'pointermove', (e) => {
       const at = local(e);
       if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
+        // Three fingers or more do nothing.
+        if (touches.size > 2) { touches.set(e.pointerId, at); return; }
         if (touches.size === 2) {
           const [a, b] = [...touches.values()];
           const other = [...touches.entries()].find(([k]) => k !== e.pointerId)[1];
@@ -993,6 +1008,9 @@ window.beaconGraph3d = (function () {
         return;
       }
       if (!(e.buttons & 3) && e.pointerType !== 'touch') { drag = null; return; }
+      // The drag follows the pointer that started it; another finger's moves are not measured
+      // from its place.
+      if (e.pointerId !== drag.id) return;
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (!moved) {
         if (Math.hypot(dx, dy) < 4) return;
@@ -1049,11 +1067,14 @@ window.beaconGraph3d = (function () {
     const steps = byRank.filter((i) => nodes[i].choose || nodes[i].open);
     on(canvas, 'keydown', (e) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
-      const k = e.key;
+      const k = e.key, was = { input: input, fitted: fitted };
       let done = true;
       touched();
       if (k.startsWith('Arrow')) { flight = null; vel = { yaw: 0, pitch: 0 }; }
-      if (k === 'ArrowLeft') cam.yaw += 0.12;
+      // Shift with an arrow key pans by 80 px, as in 2D.
+      const step = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[k];
+      if (step && e.shiftKey) pan(step[0] * 80, step[1] * 80);
+      else if (k === 'ArrowLeft') cam.yaw += 0.12;
       else if (k === 'ArrowRight') cam.yaw -= 0.12;
       else if (k === 'ArrowUp') cam.pitch = clamp(cam.pitch + 0.1, -1.45, 1.45);
       else if (k === 'ArrowDown') cam.pitch = clamp(cam.pitch - 0.1, -1.45, 1.45);
@@ -1067,16 +1088,21 @@ window.beaconGraph3d = (function () {
         keyTip = true;
         setChosen(i, true);
         if (opts.stepChooses && nodes[i].choose) nodes[i].choose();
-        live.textContent = nodes[i].aria || nodes[i].label || '';
       } else if (k === 'Enter' && chosen >= 0 && nodes[chosen].open) openNode(chosen);
       else if (k === ' ' && chosen >= 0 && nodes[chosen].choose) nodes[chosen].choose();
       else if (k === 'Escape' && chosen >= 0) { setChosen(-1); if (opts.onClear) opts.onClear(); }
       else done = false;
-      if (done) { e.preventDefault(); wake(); }
+      // A key the canvas does not handle leaves the slow turn's clock and the fit alone.
+      if (done) e.preventDefault();
+      else { input = was.input; fitted = was.fitted; }
+      wake();
     });
     on(canvas, 'blur', () => { keyTip = false; wake(); });
     on(document, 'visibilitychange', () => { if (!document.hidden) wake(); });
     if (MOTION) on(MOTION, 'change', () => wake());
+    // The backing store follows the device pixel ratio while the loop sleeps too.
+    const ratio = () => { if (window.matchMedia) on(window.matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)'), 'change', () => { wake(); ratio(); }, { once: true }); };
+    ratio();
     const seen = new IntersectionObserver((list) => { visible = list[list.length - 1].isIntersecting; if (visible) wake(); });
     seen.observe(wrap);
     const resized = new ResizeObserver((list) => {
@@ -1093,6 +1119,8 @@ window.beaconGraph3d = (function () {
     function setChosen(i, follow, near) {
       if (opts.onChoice && i !== chosen) opts.onChoice(i);
       chosen = i;
+      live.textContent = i >= 0 ? nodes[i].aria || nodes[i].label || '' : 'Nothing chosen';
+      if (i >= 0 && follow) fitted = false;
       relight();
       if (i >= 0 && follow) flyTo({ t: [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]], d: near ? Math.min(cam.d, near) : undefined }, near ? 650 : 420);
       wake();

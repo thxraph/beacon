@@ -298,4 +298,178 @@ module.exports = [
       ok(s.is3d && s.map && s.crumbs === 'map', 'the map lost for 2.6 s and restored before its stand-in answer: ' + JSON.stringify(s));
     },
   },
+{
+    // W13: a file found on the map with ArrowDown and Enter keeps the focus in the search box.
+    // W14: Escape clears the choice for good: a 2D/3D switch does not bring it back.
+    // W15: on the map drawn in 2D a choice keeps the map's address, so 3D returns to the map.
+    name: 'focus and choices',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R);
+      await x.settle();
+      await p.eval(`(() => { const i = document.getElementById('graph-find'); i.focus(); i.value = 'src/modules/auth/'; i.dispatchEvent(new Event('input')); })()`);
+      await p.waitFor(`!document.getElementById('graph-results').hidden && !document.getElementById('graph-results').classList.contains('stale') && document.querySelectorAll('#graph-results button').length > 0`);
+      await p.key('ArrowDown');
+      await sleep(100);
+      await p.key('Enter');
+      await sleep(800);
+      const f = await p.eval(`document.activeElement.tagName + '#' + document.activeElement.id`);
+      ok(f === 'INPUT#graph-find' && await x.inspect('s.chosen') >= 0, 'a file found on the map: chosen ' + await x.inspect('s.chosen') + ', focus on ' + f);
+      await x.to('#graph?repo=' + R + '&level=modules');
+      await x.settle();
+      await x.focusCanvas();
+      await p.key(']');
+      await sleep(600);
+      await p.key('Escape');
+      await sleep(200);
+      await x.click('.gbar button', '2D');
+      await sleep(300);
+      await x.click('.gbar button', '3D');
+      await x.settle();
+      ok(await x.inspect('s.chosen') === -1 && !/target=/.test(await x.hash()), 'after ], Escape, 2D and 3D nothing is chosen: ' + await x.inspect('s.chosen'));
+      await x.to('#graph?repo=' + R);
+      await x.settle();
+      await x.click('.gbar button', '2D');
+      await sleep(1500);
+      await x.click('.gside ul.glist button.link', 'auth');
+      await sleep(300);
+      const h1 = await x.hash();
+      await x.click('.gbar button', '3D');
+      await sleep(1000);
+      await x.settle();
+      ok(!/level=/.test(h1) && /target=auth/.test(h1) && !!(await x.inspect('s.stats')) && await p.eval(`document.querySelector('.gcrumbs').textContent`) === 'map',
+        'a module chosen on the map in 2D: â€¦' + h1.slice(-30) + ', then 3D shows the map');
+    },
+  },
+  {
+    // W16: a key the canvas does not handle does not stop the slow turn.
+    name: 'turn after an unhandled key',
+    async run(p, x, h) {
+      await x.open('#graph?repo=' + h.repo('big') + '&level=modules');
+      await x.settle();
+      await x.click('.gbar button', 'Lines');
+      await x.click('.gbar button', 'Fit');
+      await sleep(1500);
+      await x.focusCanvas();
+      await p.key('x');
+      await sleep(5500);
+      const f0 = await p.eval('__count.frames');
+      await sleep(1000);
+      const n = await p.eval('__count.frames') - f0;
+      ok(n > 20, 'the turn runs 7 s after Fit and the key x: ' + n + ' frames in a second');
+      await x.click('.gbar button', 'Lines');
+    },
+  },
+  {
+    // W17: three fingers do nothing.
+    name: 'three fingers',
+    opts: { width: 900, height: 900 },
+    async run(p, x, h) {
+      await p.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+      await x.open('#graph?repo=' + h.repo('big') + '&level=modules');
+      await x.settle();
+      await x.click('.gbar button', 'Pause');
+      const touch = (type, pts) => p.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([px, py], i) => ({ x: px, y: py, id: i })) });
+      const b = await p.eval(`(() => { const r = document.querySelector('canvas.g3d').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      const y0 = await x.inspect('s.yaw');
+      await touch('touchStart', [[b.x - 40, b.y], [b.x + 40, b.y], [b.x, b.y + 60]]);
+      for (let i = 1; i <= 8; i++) { await touch('touchMove', [[b.x - 40 - i * 8, b.y], [b.x + 40 + i * 8, b.y], [b.x, b.y + 60 + i * 5]]); await sleep(16); }
+      await touch('touchEnd', []);
+      await sleep(600);
+      const y1 = await x.inspect('s.yaw');
+      ok(Math.abs(y1 - y0) < 0.5, 'three fingers moved 64 px: yaw ' + y0.toFixed(2) + ' -> ' + y1.toFixed(2));
+      await x.click('.gbar button', 'Turn');
+    },
+  },
+  {
+    // W18: the view fits again when its box changes before the camera was moved, and follows the
+    // device pixel ratio while the loop sleeps.
+    name: 'box and pixel ratio',
+    // Headless Edge fires no media query change when the emulated pixel ratio changes, so the
+    // check sends the change event to the query the page listens to.
+    opts: { init: `(() => { const real = window.matchMedia.bind(window); window.matchMedia = (q) => { const m = real(q); if (q.startsWith('(resolution')) window.__ratio = m; return m; }; })();` },
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const inside = () => p.eval(`(() => { const s = beaconGraph3d.inspect(), b = document.querySelector('canvas.g3d').getBoundingClientRect(); const vis = s.nodes.filter((n) => n.x !== null);
+        return { inside: vis.filter((n) => n.x >= b.left && n.x <= b.right && n.y >= b.top && n.y <= b.bottom).length, of: vis.length, backing: document.querySelector('canvas.g3d').width }; })()`);
+      await x.open('#graph?repo=' + R + '&level=modules');
+      await x.settle();
+      await p.eval(`location.hash = '#graph?repo=${R}&level=modules&q=1'`);
+      await p.waitFor(`(() => { const s = beaconGraph3d.inspect(); return s && s.flying; })()`);
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 760, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await sleep(2500);
+      const a = await inside();
+      ok(a.inside === a.of, 'narrowed to 760 px during the opening flight: ' + a.inside + ' of ' + a.of + ' modules inside the canvas');
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await p.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      await x.to('#graph?repo=' + R + '&level=modules&q=2');
+      await sleep(1500);
+      const b1 = (await inside()).backing;
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 2, mobile: false });
+      await p.eval(`__ratio.dispatchEvent(new Event('change'))`);
+      await sleep(1500);
+      const b2 = (await inside()).backing;
+      ok(b2 === 2 * b1, 'reduced motion (loop asleep), pixel ratio 1 -> 2: backing store ' + b1 + ' -> ' + b2);
+    },
+  },
+  {
+    // W19: the overlays' results are announced, Escape is announced, Shift with an arrow key
+    // pans, and the canvas is not an image.
+    name: 'announcements and keys',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R);
+      await x.settle();
+      ok(await p.eval(`document.querySelector('canvas.g3d').getAttribute('role')`) !== 'img', 'the canvas role: ' + await p.eval(`document.querySelector('canvas.g3d').getAttribute('role')`));
+      await x.click('.gside ul.glist button.link', 'core');
+      await sleep(300);
+      await x.click('.goverlay button', 'Impact');
+      await sleep(300);
+      const st = await p.eval(`[...document.querySelectorAll('#app [role=status]')].map((n) => n.textContent).join(' | ')`);
+      ok(/Impact: [0-9,]+ files depend on module core/.test(st), 'after Impact a status line says: ' + st);
+      await x.click('.goverlay button', 'Impact');
+      await x.focusCanvas();
+      await p.key('Escape');
+      await sleep(200);
+      ok(await p.eval(`document.querySelector('.g3d-live').textContent`) === 'Nothing chosen', 'after Escape the live region says: ' + await p.eval(`document.querySelector('.g3d-live').textContent`));
+      await x.click('.gbar button', 'Pause');
+      const n0 = await p.eval(`beaconGraph3d.inspect().groups[0].x`), yaw0 = await x.inspect('s.yaw');
+      await p.key('ArrowLeft', 8);
+      await sleep(300);
+      const n1 = await p.eval(`beaconGraph3d.inspect().groups[0].x`);
+      ok(n1 - n0 > 30 && n1 - n0 < 130 && await x.inspect('s.yaw') === yaw0, 'Shift with ArrowLeft pans the scene right (80 px at the depth of the camera target): ' + n0.toFixed(0) + ' -> ' + n1.toFixed(0));
+      await x.click('.gbar button', 'Turn');
+    },
+  },
+  {
+    // W20: the impact sentences; W21: the map's legend and long names.
+    name: 'sentences and names',
+    async run(p, x, h) {
+      const R = h.repo('small');
+      const map = (mods, files, edges) => `({ worktree: 'w', modules: ${JSON.stringify(mods)}.map((m) => Object.assign({ kind: null, files: 1, symbols: 3 }, m)), edges: ${JSON.stringify(edges || [])}, unassigned: 0,
+        files: ${JSON.stringify(files)}.map((f) => Object.assign({ module: null, kind: 'code', symbols: 2, in: 0, out: 0 }, f)), links: [], more: 0 })`;
+      const impactText = () => p.eval(`(() => { const hh = [...document.querySelectorAll('.gside h2')].find((q) => q.textContent.startsWith('Impact')); return hh ? hh.closest('section').textContent : ''; })()`);
+      await x.open('#overview');
+      await sleep(500);
+      await p.eval(`window.__stub['graph.map'] = () => ${map([{ name: 'm0', files: 0 }, { name: 'm1' }], [{ path: 'm1/a.ts', module: 1 }, { path: 'loose.ts' }])}`);
+      await x.to('#graph?repo=' + R + '&target=m0&impact=users');
+      await sleep(500);
+      let t = await impactText();
+      ok(/module m0 has no file here/.test(t), 'a module with no file on the map: ' + t);
+      await x.to('#graph?repo=' + R + '&target=' + encodeURIComponent('no module') + '&impact=users');
+      await sleep(500);
+      t = await impactText();
+      ok(/the files in no module/.test(t) && !/module no module/.test(t), 'the files in no module: ' + t);
+      const long = 'x'.repeat(300);
+      const kinds = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'k' + long];
+      await p.eval(`window.__stub['graph.map'] = () => ${map(kinds.map((k, i) => ({ name: i ? 'm' + i : long, kind: k })), kinds.map((k, i) => ({ path: 'm' + i + '/a.ts', module: i })))}`);
+      await x.to('#graph?repo=' + R + '&q=evil');
+      await sleep(800);
+      const st = await p.eval(`(() => ({ keys: [...document.querySelectorAll('.gdraw .legend > span:not([hidden])')].filter((s) => s.querySelector('.swatch')).map((s) => s.textContent).filter((t) => !/file|hop|chosen/.test(t)),
+        wide: document.documentElement.scrollWidth > document.documentElement.clientWidth, label: Math.max(...beaconGraph3d.inspect().groups.map((g) => (g.label || '').length)) }))()`);
+      ok(st.keys.length === 6 && st.keys[5] === 'other kinds, no kind', 'seven kinds give six legend entries: ' + st.keys.map((k) => k.slice(0, 12)).join(', '));
+      ok(!st.wide, 'a 300-character kind does not widen the page');
+      ok(st.label <= 26, 'a 300-character module name is clipped on its shell: ' + st.label + ' characters');
+    },
+  },
 ];

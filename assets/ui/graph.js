@@ -612,7 +612,6 @@ window.beaconGraph = function (h) {
       const shown = active.slice();
       if (!active.some((r) => r.repo === repo)) shown.push(known || { repo: repo, name: repo });
       picker.replaceChildren(...shown.map((r) => el('option', { value: r.repo, text: r.name, selected: r.repo === repo })));
-      const name = shown.find((r) => r.repo === repo).name;
       if (top.repo !== repo) { finder.replaceChildren(...searchBox(repo)); top.repo = repo; }
       const answer = early || await settled(ASK[level](repo, target));
       if (!mine()) return;
@@ -672,7 +671,7 @@ window.beaconGraph = function (h) {
       if (mine !== asked) return;
       results.classList.remove('stale');
       // On the map a file is found in place: the camera flies to it.
-      const choose = (lvl, t) => () => { hide(); if (mapFind && mapFind(lvl, t)) return; move(address(repo, lvl, t), 'search'); };
+      const choose = (lvl, t) => () => { hide(); if (mapFind && mapFind(lvl, t)) { input.focus(); return; } move(address(repo, lvl, t), 'search'); };
       const groups = [];
       const rest = (shown, total, what) => (total > shown ? el('p', { class: 'muted small', text: num(total - shown) + ' more ' + what + ' match' }) : null);
       if (r.symbols.length) {
@@ -804,7 +803,6 @@ window.beaconGraph = function (h) {
       return [sign * d * Math.cos(a), d * Math.sin(a) * Math.cos(b), d * Math.sin(a) * Math.sin(b)];
     });
   }
-  const extent = (p, r) => Math.max(0, ...p.map((q, i) => Math.hypot(q[0], q[1], q[2]) + r[i]));
   // Heights by dependency for n nodes and edges a -> b (a needs b): what is needed sits low,
   // what needs it above. Cycles are broken by the 2D layers' greedy order (sinks last, sources
   // first, else the node with most more out than in edges); an edge going back in that order is
@@ -834,6 +832,13 @@ window.beaconGraph = function (h) {
     const top = Math.max(1, ...h);
     return h.map((x) => (x / top - 0.5) * span);
   }
+  // The legend's kind entries, the same on every level: the first five kinds by name in their
+  // colours, then one grey entry for the other kinds and the modules with no kind.
+  function kindKeys(kinds, color, noKind) {
+    const keys = kinds.slice(0, KIND_COLORS.length).map((k) => legendKey(color(k), k));
+    if (kinds.length > KIND_COLORS.length || noKind) keys.push(legendKey(GREY, kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    return keys;
+  }
   // A 3D legend entry for a line the 2D legend does not have.
   const textKey = (text) => el('span', { class: 'gmeta', text: text });
 
@@ -857,8 +862,7 @@ window.beaconGraph = function (h) {
     const size = (i) => ({ w: Math.max(2 * radius(ms[i]), textW(label(ms[i]))) + 8, h: 2 * radius(ms[i]) + 30 });
     const c = canvas('Module graph: ' + ms.length + ' modules, ' + v.edges.length + ' edges; the lists beside it have the same content');
     const detail = el('div', {});
-    const legend = kinds.slice(0, KIND_COLORS.length).map((k) => legendKey(color(k), k));
-    if (kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(legendKey(GREY, kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    const legend = kindKeys(kinds, color, ms.some((m) => !m.kind));
     legend.push(lineKey('', 'imports; width by count'));
     if (needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     ctx.body.replaceChildren(
@@ -956,7 +960,8 @@ window.beaconGraph = function (h) {
       light(i);
       m3.choose(i);
       const m = ms[i];
-      history.replaceState(null, '', address(ctx.repo, 'modules', m.name));
+      // With the 2D drawing standing in for the map, the address stays the map's.
+      history.replaceState(null, '', address(ctx.repo, flat ? 'map' : 'modules', m.name));
       const d = deps(i), u = users(i);
       detail.replaceChildren(panel(m.name, null,
         el('div', { class: 'panel-body' },
@@ -972,7 +977,8 @@ window.beaconGraph = function (h) {
     function unchoose() {
       chosen = -1;
       light(-1);
-      history.replaceState(null, '', address(ctx.repo, 'modules'));
+      m3.choose(-1);
+      history.replaceState(null, '', address(ctx.repo, flat ? 'map' : 'modules'));
       detail.replaceChildren(sentence(hint));
     }
     if (at.has(chosenName)) choose(at.get(chosenName));
@@ -1412,10 +1418,19 @@ window.beaconGraph = function (h) {
     }
     // The Impact panel follows every choice; the Changed panel only what changed (the answer,
     // its error, or the button), so a choice does not rebuild a list of every changed file.
-    const impactBox = el('div'), changedBox = el('div');
-    k.box.replaceChildren(impactBox, changedBox);
+    // A status line (not shown) announces what the overlays found.
+    const status = el('p', { class: 'gstatus', role: 'status' }), impactBox = el('div'), changedBox = el('div');
+    k.box.replaceChildren(status, impactBox, changedBox);
     let changedFrom;
     function panels() {
+      const { reach, starts } = last, say = [];
+      if (impact) {
+        let n = 0;
+        if (reach) for (const i of reach.order) if (reach.dist[i] > 0) n++;
+        say.push(!starts.length ? 'Impact: nothing to start from' : 'Impact: ' + plural(n, 'file') + (dir === 'users' ? ' depend on ' : ' needed by ') + (k.from() || plural(starts.length, 'changed file')));
+      }
+      if (changedOn) say.push(changedError ? 'What changed: ' + changedError : !changed ? 'Asking what changed…' : plural(changed.length, 'changed file'));
+      if (status.textContent !== say.join('; ')) status.textContent = say.join('; ');
       impactBox.replaceChildren(...impactPanel());
       const from = changedOn ? changedError || changed || 'asking' : null;
       if (from !== changedFrom) { changedFrom = from; changedBox.replaceChildren(...changedPanel()); }
@@ -1423,7 +1438,7 @@ window.beaconGraph = function (h) {
     function impactPanel() {
       const { reach, starts } = last, out = [];
       if (impact) {
-        if (!starts.length) out.push(panel('Impact', null, sentence(k.none)));
+        if (!starts.length) out.push(panel('Impact', null, sentence(k.from() ? k.from() + ' has no file here, so the impact has nothing to start from.' : k.none)));
         else {
           const count = [0, 0, 0, 0];
           for (const i of reach.order) count[Math.min(reach.dist[i], 3)]++;
@@ -1523,7 +1538,7 @@ window.beaconGraph = function (h) {
       : panel('Modules', null, sentence('This repo has no modules (no profile with a module adapter), so the map is one cloud of files.'));
     ctx.body.replaceChildren(drawing(c, [], null), side(totals, detail, box, moduleList));
     let chosen = null, kit = null;
-    const built = mapScene(v, { color, needs, members, groupOf, choose: (g) => chooseModule(g), chooseFile: (i) => chooseFile(i), go: ctx.go, unchoose: () => unchoose() });
+    const built = mapScene(v, { color, kinds, needs, members, groupOf, choose: (g) => chooseModule(g), chooseFile: (i) => chooseFile(i), go: ctx.go, unchoose: () => unchoose() });
     const m3 = mount(c, () => built, { flip: redraw });
     const syncAddress = () => history.replaceState(null, '', address(ctx.repo, 'map', chosen ? (chosen.kind === 'module' ? mname(chosen.i) : files[chosen.i].path) : '', kit ? kit.state() : {}));
     kit = overlayKit(ctx, {
@@ -1531,7 +1546,7 @@ window.beaconGraph = function (h) {
       rows: rows, colors: built.colors, linkEdge: built.linkEdge, view: m3.view, canvas: c.node, box: box, keys: () => built.keys, stats: built.scene.stats, sizes: () => built.sizes,
       impact: params.get('impact'), changed: params.get('changed') === '1', onChange: () => syncAddress(),
       starts: (here) => (chosen ? (chosen.kind === 'module' ? members[chosen.i] : [chosen.i]) : here),
-      from: () => (chosen ? (chosen.kind === 'module' ? 'module ' + mname(chosen.i) : base(files[chosen.i].path)) : null),
+      from: () => (chosen ? (chosen.kind === 'file' ? base(files[chosen.i].path) : chosen.i < ms.length ? 'module ' + mname(chosen.i) : 'the files in no module') : null),
       none: 'Choose a file or a module on the map, or turn on Changed, to see what it touches.',
       cut: v.more ? 'and only among the ' + num(F) + ' files on the map.' : null,
     });
@@ -1638,7 +1653,7 @@ window.beaconGraph = function (h) {
         title: m ? m.name + '\n' + figures(m) + '\n' + plural(list.length, 'file') + ' on the map' : 'no module\n' + plural(list.length, 'file') + ' in no module on the map',
         aria: m ? 'module ' + m.name + ', ' + figures(m) : 'files in no module', dive: R[g] * 0.9,
         choose: () => o.choose(g), open: m ? () => o.go('module', m.name) : () => o.choose(g) });
-      return { x: c[0], y: c[1], z: c[2], r: R[g], color: m ? o.color(m.kind) : GREY, label: m ? m.name : 'no module', hub: F + g, members: list };
+      return { x: c[0], y: c[1], z: c[2], r: R[g], color: m ? o.color(m.kind) : GREY, label: m ? clip(m.name, 26) : 'no module', hub: F + g, members: list };
     });
     const style = (e) => (!o.needs ? 'solid' : !e.declared ? 'dashed' : e.imports === 0 ? 'dotted' : 'solid');
     const edges = medges.map((x) => ({ a: F + x.a, b: F + x.b, ra: R[x.a], rb: R[x.b] + 1, always: true, kind: style(x.e),
@@ -1647,7 +1662,7 @@ window.beaconGraph = function (h) {
     for (let q = 0; q < links.length; q += 2) edges.push({ a: links[q], b: links[q + 1], w: 1 });
     const loneMods = lone.filter((g) => g < ms.length);
     const marks = loneMods.length ? [{ x: 0, y: ground - Math.max(...loneMods.map((g) => R[g])) - 14, z: ringR, text: 'no import to or from another module (' + loneMods.length + ')' }] : [];
-    const legend = ms.length ? [...new Set(ms.map((m) => m.kind))].map((kd) => legendKey(o.color(kd), kd || 'no kind')) : [];
+    const legend = ms.length ? kindKeys(o.kinds, o.color, ms.some((m) => !m.kind)) : [];
     legend.push(legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'),
       lineKey('', 'module imports; width by count, pulses run to the module needed'));
     if (o.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
@@ -1663,7 +1678,7 @@ window.beaconGraph = function (h) {
       note: 'Each module is a shell holding its files as points; size grows with a file\'s imports in and out. Modules others need sit low. ' +
         'A click on a shell or its name chooses the module, a double click or Enter opens it; a click on a point chooses the file, a double click or Enter opens it. ' +
         'Impact lights what depends on the chosen thing, Changed what the working tree changed. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
-      keys: { ramp: ramp, changed: changedKey }, colors: colors, radius: R, linkEdge: linkEdge, layoutMs: layoutMs, sizes: nodes.slice(0, F).map((d) => d.r),
+      keys: { ramp: ramp, changed: changedKey }, colors: colors, radius: R, linkEdge: linkEdge, sizes: nodes.slice(0, F).map((d) => d.r),
     };
   }
 
@@ -1722,8 +1737,7 @@ window.beaconGraph = function (h) {
     const lines = edges.map(({ a, b, e }) => ({ a: a, b: b, w: e.imports > 0 ? Math.min(6, 1 + 0.8 * Math.log2(e.imports)) : 1,
       kind: o.style(e) === 'undeclared' ? 'dashed' : o.style(e) === 'unused' ? 'dotted' : 'solid' }));
     const loneText = 'no import to or from another module (' + lone.length + ')';
-    const legend = o.kinds.slice(0, KIND_COLORS.length).map((k) => legendKey(o.color(k), k));
-    if (o.kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(legendKey(GREY, o.kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    const legend = kindKeys(o.kinds, o.color, ms.some((m) => !m.kind));
     legend.push(lineKey('', 'imports; width by count, pulses run to the module needed'));
     if (o.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     if (lone.length) legend.push(textKey('outer ring: ' + loneText));
@@ -1915,7 +1929,7 @@ window.beaconGraph = function (h) {
         const grp = byFile[g], many = grp.nodes.length > 1;
         const gr = size[g];
         const spots = many ? G3.sphere(grp.nodes.length, gr, p) : [p];
-        if (many) groups.push({ x: p[0], y: p[1], z: p[2], r: gr + 10, color: STEEL, label: base(grp.path) });
+        if (many) groups.push({ x: p[0], y: p[1], z: p[2], r: gr + 10, color: STEEL, label: clip(base(grp.path), 28) });
         grp.nodes.forEach((x, j) => {
           const i = nodes.length, go = () => ctx.go('symbol', x.target);
           const words = symName(x) + ' (' + x.kind + ') in ' + x.path + (x.name === null ? '' : ', ' + lines(x)) + (x.module ? ', module ' + x.module : '');
