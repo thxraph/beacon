@@ -249,4 +249,21 @@ module.exports = [
       ok(await p.eval(`document.querySelector('.g3d-note').textContent`) === '', 'Turn starts it again and clears the note');
     },
   },
+{
+    // W11: behind the 3D view the 2D drawing is not built; it is drawn when first shown.
+    name: 'lazy 2D',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      for (const rest of ['&level=module&target=core', '&level=file&target=' + encodeURIComponent('src/modules/core/model/model21.ts'), '&level=symbol&target=core_model21']) {
+        await x.open('#graph?repo=' + R + rest);
+        await x.settle();
+        const hidden = await p.eval(`document.querySelectorAll('.gsvg .node').length`);
+        await x.click('.gbar button', '2D');
+        await p.waitFor(`document.querySelectorAll('.gsvg .node').length > 0`, 5000).catch(() => {});
+        const shown = await p.eval(`document.querySelectorAll('.gsvg .node').length`);
+        ok(hidden === 0 && shown > 0, rest.split('&')[1] + ': drawn 2D nodes behind 3D ' + hidden + ', after 2D ' + shown);
+        await x.click('.gbar button', '3D');
+      }
+    },
+  },
 ];

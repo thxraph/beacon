@@ -171,12 +171,13 @@ window.beaconGraph = function (h) {
       refit: () => fit(topMode),
       size: size,
       // Draws with `draw` now, and again whenever the canvas changes size, for drawings laid
-      // out in the canvas's own shape.
-      paint(draw) {
+      // out in the canvas's own shape; with `once`, only the first time, for drawings that do
+      // not depend on it.
+      paint(draw, once) {
         // Observer calls are gathered into one relayout per frame. Behind the 3D view the
         // drawing waits until it is shown.
         let done = svg.clientWidth ? size() : null, frame = 0;
-        if (done) draw();
+        if (done) { draw(); if (once) return; }
         const watch = new ResizeObserver(() => {
           if (frame) return;
           frame = requestAnimationFrame(() => {
@@ -189,6 +190,7 @@ window.beaconGraph = function (h) {
             items = [];
             layer.replaceChildren();
             draw();
+            if (once) watch.disconnect();
             if (focused && items[cur]) items[cur].focus({ preventScroll: true });
           });
         });
@@ -1019,14 +1021,18 @@ window.beaconGraph = function (h) {
       cut: 'only among the ' + num(n) + ' files of this module drawn here.',
     });
     reapply(m3.view());
-    // The groups' force layouts do not depend on the canvas, so they are made once.
+    // The groups' force layouts do not depend on the canvas, so they are made once, when the 2D
+    // drawing is first shown.
     const pairs = v.edges.map(([a, b]) => ({ a: a, b: b }));
     const radius = files.map((f) => Math.min(13, 3 + 1.6 * Math.log2(1 + f.in + f.out)));
-    const groups = fileGroups(n, pairs, radius);
-    for (const i of groups.lone) radius[i] = Math.min(radius[i], 8);
+    let groups = null;
     // Laid out in the canvas's own pixels, shown at 1:1: a column of module boxes at each edge
     // (as tall as the canvas allows, the rest as "N more"), the files between them.
     c.paint(() => {
+      if (!groups) {
+        groups = fileGroups(n, pairs, radius);
+        for (const i of groups.lone) radius[i] = Math.min(radius[i], 8);
+      }
       const [W, H] = c.size();
       const BW = 172, BH = 36, BG = 8, M = 12, TOOLS = 40;
       // On a canvas too narrow for the files between them, the module boxes are left out; the list has them.
@@ -1130,47 +1136,51 @@ window.beaconGraph = function (h) {
     const c = canvas('File ' + v.path + ' with its symbols, the files that import it and the files it imports; the lists beside it have the same content');
     const SW = 200, CW = 360, ROW = 22, HEAD = 58, BH = 36, BG = 10;
     const xc = SW + COL_GAP;
-    const parts = [];
-    // The middle: the file and one row per symbol.
-    const rows = v.symbols.length;
-    const ch = HEAD + Math.max(1, rows) * ROW + 10;
-    parts.push(sv('rect', { class: 'card', x: xc, y: 0, width: CW, height: ch }, svTitle(v.path)),
-      sv('text', { class: 'title', x: xc + 12, y: 22 }, clip(base(v.path), 40)),
-      sv('text', { class: 'dim', x: xc + 12, y: 40 }, clip((v.module ? 'module ' + v.module + ' · ' : '') + v.kind + ' · ' + plural(v.lines, 'line') +
-        ' · ' + plural(v.symbols_total, 'symbol'), 52)));
-    if (!rows) parts.push(sv('text', { class: 'dim', x: xc + 12, y: HEAD + 15 }, 'no symbols'));
-    v.symbols.forEach((s, i) => {
-      const y = HEAD + i * ROW;
-      const words = symName(s) + ': ' + s.kind + ', ' + lines(s) + (s.exported ? ', exported' : '') + '; uses ' + num(s.uses) + ', used by ' + num(s.used_by);
-      const g = sv('g', { class: 'node row', transform: 'translate(' + xc + ',' + y + ')' }, svTitle(words),
-        sv('rect', { class: 'shape', x: 1, y: 0, width: CW - 2, height: ROW }),
-        s.exported ? sv('rect', { class: 'exp', x: 1, y: 3, width: 3, height: ROW - 6 }) : null,
-        sv('text', { x: 12, y: 15, class: s.exported ? 'strong' : null }, clip(symName(s), 22)),
-        sv('text', { x: 166, y: 15, class: 'dim' }, clip(s.kind, 9)),
-        sv('text', { x: 232, y: 15, class: 'dim' }, s.start + '-' + s.end),
-        sv('text', { x: CW - 10, y: 15, class: 'dim', 'text-anchor': 'end' }, s.uses + ' / ' + s.used_by));
-      const go = () => ctx.go('symbol', s.target);
-      c.interactive(g, 'symbol ' + words, go, go);
-      parts.push(g);
-    });
-    // The two sides: importers on the left, imports on the right.
-    const boxes = (list, x, join, isLeft) => {
-      list.forEach((f, i) => {
-        const y = i * (BH + BG);
-        join(y + BH / 2, isLeft ? f.path + ' imports ' + v.path : v.path + ' imports ' + f.path);
-        const g = sv('g', { class: 'node fbox', transform: 'translate(' + x + ',' + y + ')' }, svTitle(f.path + (f.module ? '\nmodule ' + f.module : '')),
-          sv('rect', { class: 'shape', width: SW, height: BH }),
-          sv('text', { x: 10, y: 15, class: 'strong' }, clip(base(f.path), 28)),
-          sv('text', { x: 10, y: 29, class: 'dim' }, clip((f.module ? f.module + ' · ' : '') + dir(f.path), 30)));
-        const go = () => ctx.go('file', f.path);
-        c.interactive(g, 'file ' + f.path, go, go);
+    // Drawn when the 2D drawing is first shown.
+    const draw = () => {
+      const parts = [];
+      // The middle: the file and one row per symbol.
+      const rows = v.symbols.length;
+      const ch = HEAD + Math.max(1, rows) * ROW + 10;
+      parts.push(sv('rect', { class: 'card', x: xc, y: 0, width: CW, height: ch }, svTitle(v.path)),
+        sv('text', { class: 'title', x: xc + 12, y: 22 }, clip(base(v.path), 40)),
+        sv('text', { class: 'dim', x: xc + 12, y: 40 }, clip((v.module ? 'module ' + v.module + ' · ' : '') + v.kind + ' · ' + plural(v.lines, 'line') +
+          ' · ' + plural(v.symbols_total, 'symbol'), 52)));
+      if (!rows) parts.push(sv('text', { class: 'dim', x: xc + 12, y: HEAD + 15 }, 'no symbols'));
+      v.symbols.forEach((s, i) => {
+        const y = HEAD + i * ROW;
+        const words = symName(s) + ': ' + s.kind + ', ' + lines(s) + (s.exported ? ', exported' : '') + '; uses ' + num(s.uses) + ', used by ' + num(s.used_by);
+        const g = sv('g', { class: 'node row', transform: 'translate(' + xc + ',' + y + ')' }, svTitle(words),
+          sv('rect', { class: 'shape', x: 1, y: 0, width: CW - 2, height: ROW }),
+          s.exported ? sv('rect', { class: 'exp', x: 1, y: 3, width: 3, height: ROW - 6 }) : null,
+          sv('text', { x: 12, y: 15, class: s.exported ? 'strong' : null }, clip(symName(s), 22)),
+          sv('text', { x: 166, y: 15, class: 'dim' }, clip(s.kind, 9)),
+          sv('text', { x: 232, y: 15, class: 'dim' }, s.start + '-' + s.end),
+          sv('text', { x: CW - 10, y: 15, class: 'dim', 'text-anchor': 'end' }, s.uses + ' / ' + s.used_by));
+        const go = () => ctx.go('symbol', s.target);
+        c.interactive(g, 'symbol ' + words, go, go);
         parts.push(g);
       });
-      return list.length * (BH + BG);
+      // The two sides: importers on the left, imports on the right.
+      const boxes = (list, x, join, isLeft) => {
+        list.forEach((f, i) => {
+          const y = i * (BH + BG);
+          join(y + BH / 2, isLeft ? f.path + ' imports ' + v.path : v.path + ' imports ' + f.path);
+          const g = sv('g', { class: 'node fbox', transform: 'translate(' + x + ',' + y + ')' }, svTitle(f.path + (f.module ? '\nmodule ' + f.module : '')),
+            sv('rect', { class: 'shape', width: SW, height: BH }),
+            sv('text', { x: 10, y: 15, class: 'strong' }, clip(base(f.path), 28)),
+            sv('text', { x: 10, y: 29, class: 'dim' }, clip((f.module ? f.module + ' · ' : '') + dir(f.path), 30)));
+          const go = () => ctx.go('file', f.path);
+          c.interactive(g, 'file ' + f.path, go, go);
+          parts.push(g);
+        });
+        return list.length * (BH + BG);
     };
     frame(c, parts, { sw: SW, cw: CW, ch: ch, anchor: HEAD / 2 }, [
       { list: v.importers, total: v.importers_total, empty: 'nothing imports it', entries: boxes },
       { list: v.imports, total: v.imports_total, empty: 'imports no indexed file', entries: boxes }]);
+    c.fit(true);
+    };
     const fileEntry = (f) => [open(f.path, () => ctx.go('file', f.path)), meta(f.module ? 'module ' + f.module : 'in no module')];
     ctx.body.replaceChildren(
       drawing(c, [legendKey(PALETTE[1], 'exported (bar)'), lineKey('', 'imports'),
@@ -1184,7 +1194,7 @@ window.beaconGraph = function (h) {
       listPanel('Imported by', v.importers, v.importers_total, (xs) => glist(xs.map(fileEntry)), 'No indexed file imports it.', 'files'),
       listPanel('Imports', v.imports, v.imports_total, (xs) => glist(xs.map(fileEntry)), 'It imports no indexed file.', 'files')));
     mount(c, () => file3d(v, ctx));
-    c.fit(true);
+    c.paint(draw, true);
   }
 
   // ---- level 4: one symbol ----
@@ -1204,18 +1214,20 @@ window.beaconGraph = function (h) {
     const c = canvas('Symbol ' + symName(s) + ' with what uses it and what it uses; the lists beside it have the same content');
     const SW = 210, CW = 370, GH = 24, ROW = 20, GG = 12;
     const xc = SW + COL_GAP;
-    const parts = [];
-    // The middle card: name, place, signature and pointer, wrapped.
-    // Lines of at most n characters, broken at spaces where there are any, at most 8.
-    const wrap = (text, n) => {
-      const out = [];
-      let line = '';
-      for (let word of text.split(' ')) {
-        while (word.length > n) { if (line) { out.push(line); line = ''; } out.push(word.slice(0, n)); word = word.slice(n); }
-        if (line && line.length + 1 + word.length > n) { out.push(line); line = word; } else line = line ? line + ' ' + word : word;
-      }
-      if (line) out.push(line);
-      return out.length > 8 ? out.slice(0, 7).concat([clip(out.slice(7).join(' '), n)]) : out;
+    // Drawn when the 2D drawing is first shown.
+    const draw = () => {
+      const parts = [];
+      // The middle card: name, place, signature and pointer, wrapped.
+      // Lines of at most n characters, broken at spaces where there are any, at most 8.
+      const wrap = (text, n) => {
+        const out = [];
+        let line = '';
+        for (let word of text.split(' ')) {
+          while (word.length > n) { if (line) { out.push(line); line = ''; } out.push(word.slice(0, n)); word = word.slice(n); }
+          if (line && line.length + 1 + word.length > n) { out.push(line); line = word; } else line = line ? line + ' ' + word : word;
+        }
+        if (line) out.push(line);
+        return out.length > 8 ? out.slice(0, 7).concat([clip(out.slice(7).join(' '), n)]) : out;
     };
     const card = [];
     let y = 26;
@@ -1266,6 +1278,8 @@ window.beaconGraph = function (h) {
     frame(c, parts, { sw: SW, cw: CW, ch: ch, anchor: 22 }, [
       { list: v.used_by, total: v.used_by_total, empty: 'nothing uses it', entries: neighbours },
       { list: v.uses, total: v.uses_total, empty: 'uses nothing Beacon resolves', entries: neighbours }]);
+    c.fit(true);
+    };
     const box = errorBox();
     const copy = el('button', { type: 'button', text: 'Copy' });
     copy.addEventListener('click', () => attempt(box, async () => {
@@ -1294,7 +1308,7 @@ window.beaconGraph = function (h) {
       listPanel('Used by', v.used_by, v.used_by_total, grouped, 'Nothing Beacon resolves uses it.', 'users'),
       listPanel('Uses', v.uses, v.uses_total, grouped, 'It uses nothing Beacon resolves.', 'symbols or files')));
     mount(c, () => symbol3d(v, ctx));
-    c.fit(true);
+    c.paint(draw, true);
   }
 
   // ---- the map: every module a shell of its files (3D only) ----
