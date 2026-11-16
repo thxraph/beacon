@@ -534,7 +534,17 @@ window.beaconGraph3d = (function () {
     }
     const cam = { t: mid.slice(), d: 100, yaw: 0.5, pitch: 0.32 };
     function flyTo(to, ms) {
-      if (reduced() || !ms) { Object.assign(cam, to); flight = null; wake(); return; }
+      // Without a flight the camera ends where the flight would: the target moves, the distance
+      // and the angles change only when given.
+      if (reduced() || !ms) {
+        cam.t = (to.t || cam.t).slice();
+        cam.d = to.d || cam.d;
+        if (to.yaw !== undefined) cam.yaw = to.yaw;
+        if (to.pitch !== undefined) cam.pitch = to.pitch;
+        flight = null;
+        wake();
+        return;
+      }
       const from = { t: cam.t.slice(), d: cam.d, yaw: cam.yaw, pitch: cam.pitch };
       let dy = (to.yaw === undefined ? cam.yaw : to.yaw) - cam.yaw;
       dy = Math.atan2(Math.sin(dy), Math.cos(dy));

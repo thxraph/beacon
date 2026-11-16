@@ -1,0 +1,217 @@
+'use strict';
+// The page checks' driver: a scratch Beacon home with synthetic repos, and headless Edge over the
+// DevTools protocol (Node 22 has WebSocket and fetch built in; no package). See docs/development.md.
+const { spawn, execFileSync } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const gen = require('./gen.js');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const EDGE = process.env.BEACON_EDGE || (process.platform === 'win32'
+  ? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' : 'microsoft-edge');
+// The repos a check can ask for: name -> how to make it.
+const REPOS = {
+  big: (out) => gen.modules(out, 40, 3000),
+  small: (out) => gen.modules(out, 6, 50),
+  huge: (out) => gen.modules(out, 60, 20000),
+  shapes: (out) => gen.shapes(out),
+};
+
+// Command line: <beacon binary> [--assets <dir>] [--sw] [--home <dir>] [names...]. `--assets`
+// serves the page's files from that folder instead of the binary (no rebuild while iterating);
+// `--sw` uses software GL instead of the GPU; `--home` keeps the scratch home in that folder and
+// reuses it next time (for the speed scripts and their 20,000-file repo).
+function args(argv) {
+  const a = { beacon: null, assets: null, sw: false, home: null, rest: [] };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--assets') a.assets = path.resolve(argv[++i]);
+    else if (argv[i] === '--sw') a.sw = true;
+    else if (argv[i] === '--home') a.home = path.resolve(argv[++i]);
+    else if (!a.beacon) a.beacon = path.resolve(argv[i]);
+    else a.rest.push(argv[i]);
+  }
+  if (!a.beacon || !fs.existsSync(a.beacon)) {
+    console.error('usage: node ' + path.basename(process.argv[1]) + ' <path to the beacon binary> [--assets assets/ui] [--sw] [--home <dir>]');
+    process.exit(2);
+  }
+  return a;
+}
+
+// A scratch home under the system temp folder (or `a.home`) with the repos `names`, each tracked
+// and indexed, and the page's address. `stop()` stops the daemon and removes what it made.
+function prepare(a, names) {
+  const keep = !!a.home;
+  const root = keep ? a.home : fs.mkdtempSync(path.join(os.tmpdir(), 'beacon-page-'));
+  const home = path.join(root, 'home');
+  const env = Object.assign({}, process.env, { BEACON_HOME: home });
+  const beacon = (...argv) => execFileSync(a.beacon, argv, { env, cwd: root, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 }).toString();
+  fs.mkdirSync(path.join(home, 'profiles'), { recursive: true });
+  const repoDir = (name) => path.join(root, 'repos', name);
+  for (const name of names) {
+    if (fs.existsSync(path.join(repoDir(name), '.git'))) continue;
+    const t = Date.now();
+    const files = REPOS[name](repoDir(name));
+    fs.writeFileSync(path.join(home, 'profiles', name + '.toml'), '[modules]\nadapter = "manifest"\nroots = ["src/modules/*"]\n');
+    beacon('repo', 'add', repoDir(name));
+    console.log('# repo ' + name + ': ' + files + ' files, made and indexed in ' + ((Date.now() - t) / 1000).toFixed(1) + ' s');
+  }
+  const out = beacon('ui', '--no-open');
+  const m = /http:\/\/127\.0\.0\.1:\d+\/\?t=[0-9a-f]+/.exec(out);
+  if (!m) throw new Error('no address in: ' + out);
+  return {
+    root, home, url: m[0], beacon,
+    // The repo's address in the page: its common git dir with `/`.
+    repo: (name) => encodeURIComponent(repoDir(name).split(path.sep).join('/') + '/.git'),
+    dir: repoDir,
+    stop() {
+      try { beacon('daemon', '--stop'); } catch (e) { /* not running */ }
+      if (!keep) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+    },
+  };
+}
+
+// Headless Edge on about:blank with a fresh profile folder, removed by close().
+async function launch(a, o) {
+  o = Object.assign({ width: 1600, height: 1000 }, o || {});
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beacon-edge-'));
+  const flags = ['--headless=new', '--disable-extensions', '--user-data-dir=' + dir, '--remote-debugging-port=0', '--no-first-run',
+    '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync',
+    '--window-size=' + o.width + ',' + o.height, '--hide-scrollbars'];
+  if (a.sw || o.sw) flags.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
+  else if (process.platform === 'win32') flags.push('--use-angle=d3d11', '--enable-gpu', '--ignore-gpu-blocklist');
+  flags.push('about:blank');
+  const proc = spawn(EDGE, flags, { stdio: 'ignore' });
+  let port = null;
+  for (let i = 0; i < 150 && !port; i++) {
+    await sleep(100);
+    try { port = fs.readFileSync(path.join(dir, 'DevToolsActivePort'), 'utf8').split('\n')[0]; } catch (e) { /* not yet */ }
+  }
+  if (!port) throw new Error('Edge did not start: ' + EDGE);
+  const list = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+  const ws = new WebSocket(list.find((t) => t.type === 'page').webSocketDebuggerUrl);
+  await new Promise((res) => ws.addEventListener('open', res));
+  let id = 0;
+  const waiting = new Map(), handlers = [], logs = [];
+  ws.addEventListener('message', (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && waiting.has(msg.id)) {
+      const { res, rej } = waiting.get(msg.id);
+      waiting.delete(msg.id);
+      if (msg.error) rej(new Error(JSON.stringify(msg.error))); else res(msg.result);
+      return;
+    }
+    for (const h of handlers) h(msg);
+  });
+  const send = (method, params) => new Promise((res, rej) => { const i = ++id; waiting.set(i, { res, rej }); ws.send(JSON.stringify({ id: i, method, params: params || {} })); });
+  handlers.push((msg) => {
+    if (msg.method === 'Runtime.exceptionThrown') logs.push('exception: ' + (msg.params.exceptionDetails.exception ? msg.params.exceptionDetails.exception.description : msg.params.exceptionDetails.text));
+    if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'warning')) logs.push(msg.params.type + ': ' + msg.params.args.map((x) => x.value !== undefined ? x.value : x.description).join(' '));
+  });
+  await send('Runtime.enable');
+  await send('Page.enable');
+  await send('Emulation.setDeviceMetricsOverride', { width: o.width, height: o.height, deviceScaleFactor: o.dpr || 1, mobile: false });
+  if (o.reduced) await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  for (const s of [INSTRUMENT].concat(o.init || [])) await send('Page.addScriptToEvaluateOnNewDocument', { source: s });
+  if (a.assets) {
+    await send('Fetch.enable', { patterns: ['graph3d.js', 'graph.js', 'app.css', 'app.js'].map((f) => ({ urlPattern: '*/' + f })) });
+    handlers.push(async (msg) => {
+      if (msg.method !== 'Fetch.requestPaused') return;
+      const file = path.join(a.assets, new URL(msg.params.request.url).pathname.slice(1));
+      await send('Fetch.fulfillRequest', { requestId: msg.params.requestId, responseCode: 200, body: fs.readFileSync(file).toString('base64'),
+        responseHeaders: [{ name: 'Content-Type', value: file.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8' },
+          { name: 'Content-Security-Policy', value: "default-src 'self'; frame-ancestors 'none'" }, { name: 'Cache-Control', value: 'no-store' }] });
+    });
+  }
+  const p = {
+    send, logs,
+    async go(url) { await send('Page.navigate', { url }); await sleep(300); },
+    async eval(expr) {
+      const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error('eval: ' + (r.exceptionDetails.exception ? r.exceptionDetails.exception.description : r.exceptionDetails.text) + ' in ' + expr.slice(0, 120));
+      return r.result.value;
+    },
+    async waitFor(expr, ms) {
+      const end = Date.now() + (ms || 30000);
+      while (Date.now() < end) { if (await p.eval(expr)) return true; await sleep(100); }
+      throw new Error('timeout waiting for ' + expr.slice(0, 160));
+    },
+    async shot(file) { const r = await send('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(file, Buffer.from(r.data, 'base64')); return file; },
+    async mouse(type, x, y, extra) { await send('Input.dispatchMouseEvent', Object.assign({ type, x, y, button: 'none', clickCount: 0 }, extra || {})); },
+    async key(key, mods) {
+      const k = { key, code: CODE[key] || (key.length === 1 ? 'Key' + key.toUpperCase() : key), windowsVirtualKeyCode: VK[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0), modifiers: mods || 0 };
+      const text = key === 'Enter' ? '\r' : key.length === 1 ? key : undefined;
+      await send('Input.dispatchKeyEvent', Object.assign({ type: text ? 'keyDown' : 'rawKeyDown' }, k, text ? { text } : {}));
+      await send('Input.dispatchKeyEvent', Object.assign({ type: 'keyUp' }, k));
+    },
+    async close() {
+      try { await send('Browser.close'); } catch (e) { /* gone */ }
+      ws.close();
+      await sleep(400);
+      try { proc.kill(); } catch (e) { /* gone */ }
+      for (let i = 0; i < 10; i++) { try { fs.rmSync(dir, { recursive: true, force: true }); break; } catch (e) { await sleep(300); } }
+    },
+  };
+  return p;
+}
+const VK = { Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Tab: 9, Shift: 16, ' ': 32, ']': 221, '[': 219, '0': 48, '+': 187, '-': 189 };
+const CODE = { ' ': 'Space', ']': 'BracketRight', '[': 'BracketLeft', '0': 'Digit0', '+': 'Equal', '-': 'Minus', Shift: 'ShiftLeft' };
+const SHIFT = 8;
+
+// Injected before the page's scripts: lets a check hold or replace an API answer, and counts the
+// document's listeners, timers and frames independently of the page.
+const INSTRUMENT = `(() => {
+  const real = window.fetch.bind(window);
+  window.__hold = {}; window.__stub = {}; window.__calls = [];
+  window.fetch = async (url, opts) => {
+    const at = String(url).indexOf('/api/');
+    if (at < 0) return real(url, opts);
+    const method = String(url).slice(at + 5);
+    window.__calls.push(method);
+    if (window.__hold[method]) await new Promise((r) => { window.__hold[method].push(r); });
+    if (window.__stub[method]) {
+      const body = window.__stub[method](JSON.parse(opts.body));
+      return new Response(JSON.stringify({ ok: true, result: body }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return real(url, opts);
+  };
+  window.__release = (method) => { const h = window.__hold[method] || []; window.__hold[method] = null; h.forEach((r) => r()); };
+  const C = window.__count = { frames: 0, script: 0 };
+  const raf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (f) => raf((t) => { const a = performance.now(); f(t); C.script += performance.now() - a; C.frames++; });
+  const add = document.addEventListener.bind(document), rem = document.removeEventListener.bind(document), dl = new Map();
+  document.addEventListener = (t, f, o) => { if (o && o.signal) o.signal.addEventListener('abort', () => { const s = dl.get(t); if (s) s.delete(f); }); if (!dl.has(t)) dl.set(t, new Set()); dl.get(t).add(f); return add(t, f, o); };
+  document.removeEventListener = (t, f, o) => { const s = dl.get(t); if (s) s.delete(f); return rem(t, f, o); };
+  window.__listeners = (t) => (dl.get(t) ? dl.get(t).size : 0);
+})();`;
+
+// Page helpers every check uses, bound to one page and one prepared home.
+function helpers(p, h) {
+  return {
+    open: (rest) => p.go(h.url + rest),
+    hash: () => p.eval('decodeURIComponent(location.hash)'),
+    // Sets the address and waits until a new 3D scene is up.
+    async to(hash) {
+      const before = await p.eval('(beaconGraph3d.inspect() || { scene: 0 }).scene');
+      await p.eval('location.hash = ' + JSON.stringify(hash));
+      await p.waitFor('(() => { const s = beaconGraph3d.inspect(); return s && s.scene > ' + before + '; })()', 120000);
+    },
+    // Waits until the 3D view has finished its opening flight and fade.
+    async settle(ms) { await p.waitFor('(() => { const s = window.beaconGraph3d && beaconGraph3d.inspect(); return s && !s.flying && s.fade >= 1; })()', ms || 120000); await sleep(300); },
+    click: (sel, text) => p.eval(`(() => { const b = [...document.querySelectorAll(${JSON.stringify(sel)})].find((b) => b.textContent === ${JSON.stringify(text)}); if (!b) throw new Error('no ' + ${JSON.stringify(sel + ' ' + text)}); b.click(); })()`),
+    pressed: (sel, text) => p.eval(`(() => { const b = [...document.querySelectorAll(${JSON.stringify(sel)})].find((b) => b.textContent === ${JSON.stringify(text)}); return b ? b.getAttribute('aria-pressed') : null; })()`),
+    inspect: (expr) => p.eval('(() => { const s = beaconGraph3d.inspect(); return ' + expr + '; })()'),
+    focusCanvas: () => p.eval(`document.querySelector('canvas.g3d').focus()`),
+  };
+}
+
+// Results: each `ok` prints one line; the process exits non-zero when any failed.
+let failed = 0, passed = 0;
+function ok(cond, what) {
+  console.log((cond ? 'ok   ' : 'FAIL ') + what);
+  if (cond) passed++; else failed++;
+  return cond;
+}
+const tally = () => ({ passed, failed });
+
+module.exports = { args, prepare, launch, helpers, ok, tally, sleep, SHIFT };

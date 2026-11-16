@@ -1,0 +1,174 @@
+'use strict';
+// The checks the runner runs, in order. Each: {name, repos, opts (for launch), run(p, x, h)},
+// `p` the page, `x` its helpers, `h` the prepared home. Every assertion is an `ok` that can fail.
+const fs = require('fs');
+const path = require('path');
+const { ok, sleep } = require('./lib.js');
+
+// The nodes with a label that have a finite place on the canvas, and the camera distance.
+const placed = `(() => { const s = beaconGraph3d.inspect(), lab = s.nodes.filter((n) => n.label);
+  return { placed: lab.filter((n) => n.x !== null && isFinite(n.x) && isFinite(n.y)).length, of: lab.length, d: s.distance }; })()`;
+const allPlaced = (s) => s.of > 0 && s.placed === s.of && Number.isFinite(s.d);
+
+module.exports = [
+  {
+    // W1: with reduced motion, choosing a node keeps the camera's distance and the scene drawn.
+    name: 'reduced-motion choice',
+    opts: { reduced: true },
+    async run(p, x, h) {
+      await x.open('#graph?repo=' + h.repo('big') + '&level=modules');
+      await p.waitFor('!!(window.beaconGraph3d && beaconGraph3d.inspect())');
+      await sleep(1500);
+      ok(allPlaced(await p.eval(placed)), 'modules level opens with every module placed');
+      await p.eval(`document.querySelector('.gside ul.glist button.link').click()`);
+      await sleep(400);
+      let s = await p.eval(placed);
+      ok(allPlaced(s), 'a module chosen in the list: ' + s.placed + ' of ' + s.of + ' placed, distance ' + s.d);
+      await x.focusCanvas();
+      await p.key(']');
+      await sleep(400);
+      s = await p.eval(placed);
+      ok(allPlaced(s), '] on the modules level: ' + s.placed + ' of ' + s.of + ' placed, distance ' + s.d);
+      await x.to('#graph?repo=' + h.repo('big'));
+      await sleep(800);
+      // On the map a choice flies close, so some nodes are behind the camera: the distance must stay.
+      const d0 = (await p.eval(placed)).d;
+      await x.focusCanvas();
+      await p.key(']');
+      await sleep(400);
+      s = await p.eval(placed);
+      ok(s.placed > 0 && s.d === d0, '] on the map keeps the distance: ' + d0 + ' -> ' + s.d + ', ' + s.placed + ' placed');
+      await x.click('.gside button.link', 'core');
+      await sleep(400);
+      s = await p.eval(placed);
+      ok(s.placed > 0 && Number.isFinite(s.d), 'a module chosen in the map list: distance ' + s.d + ', ' + s.placed + ' placed');
+    },
+  },
+  {
+    // W2: leaving a level frees it: no document listener of a left view is kept.
+    name: 'leaks',
+    async run(p, x, h) {
+      const R = h.repo('big'), file = '&level=file&target=' + encodeURIComponent('src/modules/core/index.ts');
+      const heap = async () => { await p.send('HeapProfiler.collectGarbage'); await sleep(200); await p.send('HeapProfiler.collectGarbage'); return (await p.send('Runtime.getHeapUsage')).usedSize / 1e6; };
+      await x.open('#graph?repo=' + R + file);
+      await x.settle();
+      const l0 = await p.eval(`__listeners('visibilitychange')`);
+      let h1 = 0;
+      for (let i = 1; i <= 8; i++) {
+        await x.to('#graph?repo=' + R + '&v=' + i);
+        await x.to('#graph?repo=' + R + '&level=module&target=core&v=' + i);
+        await x.to('#graph?repo=' + R + file + '&v=' + i);
+        if (i === 2) h1 = await heap();
+      }
+      const l1 = await p.eval(`__listeners('visibilitychange')`), h2 = await heap();
+      ok(l1 === l0, 'visibilitychange listeners after 8 visits of the map and a module level: ' + l0 + ' -> ' + l1);
+      ok(h2 - h1 < 6, 'heap from visit 2 to visit 8: ' + h1.toFixed(1) + ' -> ' + h2.toFixed(1) + ' MB');
+    },
+  },
+  {
+    // W3: a graph.changed answer that arrives after the view was left changes nothing.
+    name: 'late changed answer',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R);
+      await x.settle();
+      await p.eval(`window.__hold['graph.changed'] = []`);
+      await x.click('.goverlay button', 'Changed');
+      await sleep(200);
+      await p.eval(`location.hash = '#repos'`);
+      await sleep(800);
+      let before = await x.hash();
+      await p.eval(`__release('graph.changed')`);
+      await sleep(800);
+      let after = await x.hash();
+      ok(before === after, 'to Repos: the address stays ' + before + (before === after ? '' : ', not ' + after));
+      await x.to('#graph?repo=' + R);
+      await x.settle();
+      await p.eval(`window.__hold['graph.changed'] = []`);
+      await x.click('.goverlay button', 'Changed');
+      await sleep(200);
+      await x.to('#graph?repo=' + R + '&level=file&target=' + encodeURIComponent('src/modules/core/index.ts'));
+      await x.settle();
+      before = await x.hash();
+      await p.eval(`__release('graph.changed')`);
+      await sleep(800);
+      after = await x.hash();
+      ok(before === after, 'to a file level: the address stays …' + before.slice(-50) + (before === after ? '' : ', not …' + after.slice(-50)));
+    },
+  },
+  {
+    // W4: the module level opens with its lines, and an overlay update keeps the Lines choice.
+    name: 'module lines',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=modules');
+      await x.settle();
+      ok(await x.pressed('.gbar button', 'Lines') === 'true', 'modules level: Lines pressed');
+      await x.to('#graph?repo=' + R + '&level=module&target=core');
+      await x.settle();
+      ok(await x.pressed('.gbar button', 'Lines') === 'true', 'module level on opening: Lines pressed');
+      ok(await x.inspect('s.edges.shown') > 0, 'module level on opening: lines drawn (' + await x.inspect('s.edges.shown') + ')');
+      await x.focusCanvas();
+      await p.key(']');
+      await sleep(500);
+      ok(await x.pressed('.gbar button', 'Lines') === 'true', 'after ] (an overlay update): Lines still pressed');
+      await x.click('.gbar button', 'Lines');
+      await p.key(']');
+      await sleep(500);
+      ok(await x.pressed('.gbar button', 'Lines') === 'false', 'Lines turned off stays off after ]');
+      await x.click('.gbar button', 'Lines');
+      await x.to('#graph?repo=' + R);
+      await x.settle();
+      await x.click('.gbar button', 'Lines');
+      await x.click('.gside button.link', 'core');
+      await sleep(300);
+      ok(await x.pressed('.gbar button', 'Lines') === 'true', 'map: Lines pressed stays pressed after a choice');
+    },
+  },
+  {
+    // W5: the overlays come back after a 2D/3D switch on the module level, and the impact's start
+    // file is in the address.
+    name: 'module overlays after a switch',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const f = path.join(h.dir('big'), 'src/modules/core/hooks/hooks1.ts'), orig = fs.readFileSync(f);
+      fs.appendFileSync(f, '\nexport const touched = 1;\n');
+      try {
+        await x.open('#graph?repo=' + R + '&level=module&target=core&changed=1');
+        await p.waitFor(`[...document.querySelectorAll('.gside h2')].some((h) => /^Changed \\(\\d+\\)/.test(h.textContent))`);
+        await x.settle();
+        const r1 = await x.inspect('s.ring');
+        await x.click('.gbar button', '2D');
+        await sleep(300);
+        await x.click('.gbar button', '3D');
+        await x.settle();
+        const r2 = await x.inspect('s.ring');
+        ok(r1 > 0 && r1 === r2, 'Changed: rings before and after 2D then 3D: ' + r1 + ', ' + r2);
+      } finally { fs.writeFileSync(f, orig); }
+      await x.to('#graph?repo=' + R + '&level=module&target=core');
+      await x.settle();
+      await x.focusCanvas();
+      await p.key(']');
+      await sleep(400);
+      await x.click('.goverlay button', 'Impact');
+      await sleep(300);
+      const lit1 = await x.inspect('s.lit'), chosen1 = await x.inspect('s.chosen');
+      await x.click('.gbar button', '2D');
+      await sleep(300);
+      await x.click('.gbar button', '3D');
+      await x.settle();
+      const lit2 = await x.inspect('s.lit'), chosen2 = await x.inspect('s.chosen');
+      ok(lit1 > 0 && lit1 === lit2 && chosen1 === chosen2, 'Impact from a picked file after 2D then 3D: lit ' + lit1 + ' -> ' + lit2 + ', chosen ' + chosen1 + ' -> ' + chosen2);
+      const hash = await x.hash();
+      ok(/[?&]impact=users/.test(hash) && /[?&]file=/.test(hash), 'the address holds the impact and its start file: …' + hash.slice(-80));
+      // The address alone gives the same view.
+      const panel = () => p.eval(`(([...document.querySelectorAll('.gside h2')].find((h) => h.textContent.startsWith('Impact')) || {}).textContent || '') + ' ' + ((document.querySelector('.gside h2 + .panel-body p') || {}).textContent || '')`);
+      const before = await panel();
+      await p.eval('location.reload()');
+      await sleep(500);
+      await x.settle();
+      const after = await panel();
+      ok(before === after && (await x.inspect('s.lit')) === lit1, 'reloaded: ' + after.slice(0, 80) + ', lit ' + await x.inspect('s.lit'));
+    },
+  },
+];

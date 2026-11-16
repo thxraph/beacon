@@ -52,7 +52,7 @@ Use `--release`: a debug build's times say little about the daemon users run.
 
 ## The page in headless Edge
 
-The page (`beacon ui`) is checked by script in headless Edge over the DevTools protocol, against a scratch `BEACON_HOME` (an absolute path) with synthetic repos, never the real home and never another repo on the machine.
+The page (`beacon ui`) is checked by script in headless Edge over the DevTools protocol (the checks kept in the repo: [below](#the-page-checks-testspage)), against a scratch `BEACON_HOME` (an absolute path) with synthetic repos, never the real home and never another repo on the machine.
 
 - **Always** pass `--disable-extensions` and a fresh `--user-data-dir`; without them the installed extensions open their welcome pages.
 - `--headless=new --remote-debugging-port=0`: Edge writes the port it picked to `DevToolsActivePort` in the user-data folder; `http://127.0.0.1:<port>/json/list` gives the page's WebSocket address. Node 22 and later have `WebSocket` and `fetch` built in, so a driver needs no package.
@@ -61,3 +61,17 @@ The page (`beacon ui`) is checked by script in headless Edge over the DevTools p
 - To check the 2D fallback, refuse WebGL2 in the run, not in the page: `Page.addScriptToEvaluateOnNewDocument` with a script that makes `HTMLCanvasElement.prototype.getContext('webgl2')` return null. Context loss: `canvas.getContext('webgl2').getExtension('WEBGL_lose_context')`, then `loseContext()` and `restoreContext()`.
 - The 3D view answers scripted checks: `beaconGraph3d.inspect()` gives the current scene's number, the hovered and chosen nodes, the camera, whether it is flying or running, and each node's place on the screen; `beaconGraph3d.objects()` counts the GL buffers, arrays and programs alive (for leak checks across level changes).
 - The page's files are embedded at build time; while iterating, `Fetch.enable` on `*/graph3d.js` and the other assets with `Fetch.fulfillRequest` serves them from the working tree without a rebuild (keep the CSP header on the reply).
+
+### The page checks (`tests/page/`)
+
+The Graph tab's script has no Rust test that can see it, so its checks are Node scripts over the DevTools protocol in `tests/page/`, run by hand and by the main session, not by `cargo test`. They need Node 22 or later (built-in `WebSocket` and `fetch`; no npm package) and Microsoft Edge (on Windows its usual install path; elsewhere `microsoft-edge` on the `PATH`, or set `BEACON_EDGE` to the browser to use).
+
+```
+cargo build --release
+node tests/page/run.js target/release/beacon.exe
+```
+
+- The runner builds nothing: it takes the binary to test. It makes a scratch `BEACON_HOME` and synthetic repos (`tests/page/gen.js`: `big`, 40 modules and 3,000 files, about 30 s to make and index) under the system temp folder, runs each check of `tests/page/checks.js` in a fresh headless Edge with its own profile folder, deletes all of it afterwards, stops the daemon it started, and exits non-zero when any assertion failed. Every check also fails on an exception or console error in the page.
+- Names after the binary run only the checks whose name starts with one of them (`node tests/page/run.js <beacon> leaks`).
+- `--assets assets/ui` serves the page's files from the working tree instead of the binary, so a change to the page needs no rebuild while iterating; `--home <dir>` keeps the scratch home and repos in that folder and reuses them next time; `--sw` uses software GL (SwiftShader) instead of the GPU (the default on Windows: `--use-angle=d3d11`).
+- `tests/page/speed/` holds the scripts that measure rather than check (frame times, handler times, profiles, CPU): each prints figures and asserts nothing. They take the same arguments; use `--home` there, since the `huge` repo (60 modules, 20,000 files) takes a few minutes to make and index.
