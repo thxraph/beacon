@@ -1504,7 +1504,7 @@ window.beaconGraph = function (h) {
     function chooseFile(i, fly) {
       chosen = { kind: 'file', i: i };
       const f = files[i];
-      m3.choose(i, fly ? Math.max(160, built.radius[groupOf(i)] * 3) : undefined);
+      m3.choose(i, fly ? Math.max(250, built.radius[groupOf(i)] * 4.5) : undefined);
       detail.replaceChildren(panel(base(f.path), null, el('div', { class: 'panel-body' },
         el('p', { class: 'path', text: f.path }),
         el('p', { class: 'secondary', text: (f.module === null ? 'in no module' : 'module ' + ms[f.module].name) + ' · ' + fileWords(f) }),
