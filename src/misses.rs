@@ -75,13 +75,11 @@ struct Tracked {
     /// The main folder, the index's worktree roots and the linked worktrees git records, in
     /// `norm` form. A session in any of them, existing or not, is in the repo.
     roots: Vec<String>,
-    /// A worktree the index synced that is still on disk, to answer `locate` from.
-    locate_root: Option<String>,
+    /// The worktrees the index synced that are still on disk, the main one first: where a
+    /// name's definitions are counted and (the first) where `locate` answers from.
+    synced: Vec<(i64, String)>,
     /// Whether the index holds a worktree of the repo.
     indexed: bool,
-    /// Every symbol name in the repo's views, with its definitions: the distinct files and
-    /// parents it is defined in.
-    symbols: HashMap<String, usize>,
     /// The repo's indexed code and test files, `norm` form to the path as stored.
     files: HashMap<String, String>,
 }
@@ -138,25 +136,16 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
         roots.extend(git_worktrees(&common_dir).iter().map(|r| norm(r)));
         roots.sort();
         roots.dedup();
-        let on_disk = |root: &str| Path::new(root).is_dir();
-        let locate_root = mine
+        let is_main = |r: &str| main.as_deref().is_some_and(|m| same_dir(m) == same_dir(r));
+        let mut synced: Vec<(i64, String)> = mine
             .iter()
-            .map(|w| &w.1)
-            .find(|r| main.as_deref().is_some_and(|m| same_dir(m) == same_dir(r)) && on_disk(r))
-            .or_else(|| mine.iter().map(|w| &w.1).find(|r| on_disk(r)))
-            .cloned();
-        let mut definitions: HashSet<(String, String, Option<String>)> = HashSet::new();
+            .filter(|w| Path::new(&w.1).is_dir())
+            .map(|w| (w.0, w.1.clone()))
+            .collect();
+        synced.sort_by_key(|w| !is_main(&w.1));
         let mut files = HashMap::new();
         if let Some(s) = store {
             for (id, _, _) in &mine {
-                let mut stmt = s.conn.prepare_cached(
-                    "SELECT DISTINCT s.name, v.path, s.parent FROM view v
-                     JOIN blob b ON b.hash = v.hash JOIN symbol s ON s.blob_id = b.id
-                     WHERE v.worktree_id = ?1",
-                )?;
-                for row in stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
-                    definitions.insert(row?);
-                }
                 let mut stmt = s.conn.prepare_cached(
                     "SELECT DISTINCT v.path FROM view v JOIN blob b ON b.hash = v.hash
                      WHERE v.worktree_id = ?1 AND b.state = ?2",
@@ -171,17 +160,12 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
                 }
             }
         }
-        let mut symbols: HashMap<String, usize> = HashMap::new();
-        for (name, _, _) in definitions {
-            *symbols.entry(name).or_default() += 1;
-        }
         out.push(Tracked {
             name,
             common_dir,
             roots,
-            locate_root,
+            synced,
             indexed: !mine.is_empty(),
-            symbols,
             files,
         });
     }
@@ -247,7 +231,8 @@ struct Figures {
     subagent: u64,
     subagent_with_beacon: u64,
     beacon_calls: BTreeMap<String, u64>,
-    /// Per name searched for: searches and bytes returned.
+    /// Per name a search looked for: searches and bytes returned. After `resolve`, only the
+    /// names Beacon knows, defined in at most `MAX_DEFINITIONS` places.
     names: HashMap<String, Count>,
     /// Per indexed file read whole over the size: reads and bytes.
     files: HashMap<String, Count>,
@@ -297,8 +282,6 @@ struct Run {
 struct Mark {
     repo: usize,
     search: Option<String>,
-    /// A search for a name with more than `MAX_DEFINITIONS` definitions.
-    common: bool,
     /// The indexed file it reads whole, counted if the result is large.
     whole: Option<String>,
     repeat: bool,
@@ -606,11 +589,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 };
                 let bytes = result_bytes(res.content);
                 let f = &mut run.repos[m.repo];
-                if m.common {
-                    f.common_names.bytes += bytes;
-                }
                 if let Some(name) = &m.search {
-                    f.searches.bytes += bytes;
                     f.names.entry(name.clone()).or_default().bytes += bytes;
                 }
                 if let Some(file) = m.whole
@@ -652,7 +631,6 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             let mut mark = Mark {
                 repo: r,
                 search: None,
-                common: false,
                 whole: None,
                 repeat: false,
                 locate: None,
@@ -672,20 +650,11 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             }
             if let Some(search) = crate::rules::search(&call.name, input) {
                 let name = search.name;
-                // The result holds the output of the whole command line: its bytes are the
-                // search's only when nothing follows it.
-                match repo.symbols.get(name) {
-                    Some(&d) if d <= MAX_DEFINITIONS => {
-                        f.searches.calls += 1;
-                        f.names.entry(name.to_string()).or_default().calls += 1;
-                        mark.search = search.alone.then(|| name.to_string());
-                    }
-                    Some(_) => {
-                        f.common_names.calls += 1;
-                        mark.common = search.alone;
-                    }
-                    None => {}
-                }
+                // Every name is kept; `run` asks the index about each one once, after all the
+                // logs are read. The result holds the output of the whole command line: its
+                // bytes are the search's only when nothing follows it.
+                f.names.entry(name.to_string()).or_default().calls += 1;
+                mark.search = search.alone.then(|| name.to_string());
             }
             if let Some(target) = crate::rules::whole_read(&call.name, input) {
                 mark.whole = repo
@@ -783,6 +752,20 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
             per_repo[i].add(f);
         }
     }
+    // Only now is the index asked about the names the logs searched for, once each.
+    let views: Vec<Vec<View>> = repos
+        .iter()
+        .zip(&per_repo)
+        .map(|(t, f)| match &store {
+            Some(s) if !f.names.is_empty() => views(home, s, t),
+            _ => Vec::new(),
+        })
+        .collect();
+    let definitions: Vec<HashMap<String, usize>> = per_repo
+        .iter_mut()
+        .zip(&views)
+        .map(|(f, v)| resolve(f, store.as_ref(), v))
+        .collect();
     let mut total = Figures::default();
     for f in &per_repo {
         total.add(f);
@@ -809,7 +792,7 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
             .then(a.1.cmp(b.1))
     });
     names.truncate(TOP);
-    let answers = locate_bytes(home, store.as_ref(), &repos, &names);
+    let answers = locate_bytes(store.as_ref(), &views, &names);
     let mut top_files: Vec<(usize, &String, &Count)> = per_repo
         .iter()
         .enumerate()
@@ -843,14 +826,13 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
             o.insert("name".into(), json!(r.name));
             o.insert("repo".into(), json!(r.common_dir));
             o.insert("indexed".into(), json!(r.indexed));
-            o.insert("symbols".into(), json!(r.symbols.len()));
             v
         }).collect::<Vec<_>>(),
         "total": figures_json(&total),
         "top_names": names.iter().zip(answers).map(|((i, name, c), answer)| json!({
             "repo": repos[*i].name,
             "name": name,
-            "definitions": repos[*i].symbols.get(name.as_str()).copied().unwrap_or(0),
+            "definitions": definitions[*i].get(name.as_str()).copied().unwrap_or(0),
             "searches": c.calls,
             "bytes": c.bytes,
             "locate_bytes": answer,
@@ -873,33 +855,106 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
     Ok((opts.out.clone(), text))
 }
 
-/// The bytes of Beacon's `locate` answer for each name, from the index opened read-only and
-/// the repo's worktree that is still on disk; `None` where there is none or `locate` fails.
+/// A synced worktree still on disk: its checkout, its profile setup, and the code files
+/// `locate` may return (the working tree's state, the profile's hidden paths left out), by
+/// blob.
+struct View {
+    checkout: crate::git::Checkout,
+    repo: Repo,
+    code: HashMap<i64, Vec<String>>,
+}
+
+/// The views of a tracked repo's synced worktrees still on disk, the main one first; a
+/// worktree whose setup fails is left out.
+fn views(home: &Path, store: &Store, t: &Tracked) -> Vec<View> {
+    t.synced
+        .iter()
+        .filter_map(|(id, root)| {
+            let checkout = crate::git::discover(Path::new(root)).ok()?;
+            let repo = Repo::load(home, store, &checkout).ok()?;
+            let mut code: HashMap<i64, Vec<String>> = HashMap::new();
+            for f in crate::store::files_shared(store, *id).ok()?.iter() {
+                if crate::locate::visible(f, &repo, "code") {
+                    code.entry(f.blob_id).or_default().push(f.path.clone());
+                }
+            }
+            Some(View {
+                checkout,
+                repo,
+                code,
+            })
+        })
+        .collect()
+}
+
+/// The definitions of each of `names` in a repo, counted as the pre-tool hook counts them: one
+/// per file and line among the views' code files. One pass over those files' symbols, which
+/// the store keeps in memory for `locate` too, so the cost does not grow with the names.
+fn definitions(store: &Store, views: &[View], names: &HashSet<&str>) -> HashMap<String, usize> {
+    let blobs: HashSet<i64> = views.iter().flat_map(|v| v.code.keys().copied()).collect();
+    let blobs: Vec<i64> = blobs.into_iter().collect();
+    let symbols = crate::store::symbols_by_blob(store, &blobs).unwrap_or_default();
+    let mut at: HashMap<&str, HashSet<(&str, usize)>> = HashMap::new();
+    for v in views {
+        for (blob, paths) in &v.code {
+            for (_, _, s) in symbols.get(blob).into_iter().flat_map(|x| x.iter()) {
+                let Some(&name) = names.get(s.name.as_str()) else {
+                    continue;
+                };
+                let places = at.entry(name).or_default();
+                places.extend(paths.iter().map(|p| (p.as_str(), s.start)));
+            }
+        }
+    }
+    at.into_iter()
+        .map(|(n, p)| (n.to_string(), p.len()))
+        .collect()
+}
+
+/// Sorts the names one repo's sessions searched for: a name with no definition is dropped, one
+/// with more than `MAX_DEFINITIONS` goes to the common names, the rest to the searches and stay
+/// in `names`. Returns the definitions of the names that stay.
+fn resolve(f: &mut Figures, store: Option<&Store>, views: &[View]) -> HashMap<String, usize> {
+    let names = std::mem::take(&mut f.names);
+    let wanted: HashSet<&str> = names.keys().map(String::as_str).collect();
+    let mut found = store
+        .map(|s| definitions(s, views, &wanted))
+        .unwrap_or_default();
+    for (name, c) in names {
+        match found.get(&name).copied() {
+            None => {}
+            Some(d) if d > MAX_DEFINITIONS => {
+                add_count(&mut f.common_names, &c);
+                found.remove(&name);
+            }
+            Some(_) => {
+                add_count(&mut f.searches, &c);
+                f.names.insert(name, c);
+            }
+        }
+    }
+    found
+}
+
+/// The bytes of Beacon's `locate` answer for each name, from the index opened read-only and the
+/// repo's first view; `None` where there is none, `locate` fails, or the answer holds no
+/// pointer line (`nothing found for ...`).
 fn locate_bytes(
-    home: &Path,
     store: Option<&Store>,
-    repos: &[Tracked],
+    views: &[Vec<View>],
     names: &[(usize, &String, &Count)],
 ) -> Vec<Option<usize>> {
-    let Some(store) = store else {
-        return vec![None; names.len()];
-    };
-    let mut setups: HashMap<usize, Option<(crate::git::Checkout, Repo)>> = HashMap::new();
     names
         .iter()
         .map(|(i, name, _)| {
-            let setup = setups.entry(*i).or_insert_with(|| {
-                let root = repos[*i].locate_root.as_ref()?;
-                let c = crate::git::discover(Path::new(root)).ok()?;
-                let repo = Repo::load(home, store, &c).ok()?;
-                Some((c, repo))
-            });
-            let (c, repo) = setup.as_ref()?;
+            let (store, v) = (store?, views[*i].first()?);
             let q = Query {
                 text: name.to_string(),
                 ..Query::default()
             };
-            locate(store, c, repo, &q).ok().map(|a| a.len())
+            let answer = locate(store, &v.checkout, &v.repo, &q).ok()?;
+            let pointers = answer.lines().any(|l| crate::pointer::parse(l).is_ok());
+            pointers.then_some(answer.len())
         })
         .collect()
 }

@@ -338,7 +338,7 @@ fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 
 #[test]
 fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
-    let (_dir, home, logs) = fixture("main");
+    let (dir, home, logs) = fixture("main");
     let logs = logs.to_string_lossy().into_owned();
     let (text, v) = report(&home, &["--logs", &logs]);
 
@@ -394,8 +394,23 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
     assert_eq!(top["searches"], json!(3));
     assert_eq!(top["definitions"], json!(1));
     assert_eq!(top["bytes"], json!(1000));
+    // The size of Beacon's own answer, which holds the pointer to the definition.
+    let store = Store::open_read_only(&home.join("index.db"))
+        .unwrap()
+        .unwrap();
+    let c = beacon::git::discover(&dir.join("shop")).unwrap();
+    let repo = beacon::profile::Repo::load(&home, &store, &c).unwrap();
+    let q = beacon::locate::Query {
+        text: "cartTotal".into(),
+        ..Default::default()
+    };
+    let beacon_answer = beacon::locate::locate(&store, &c, &repo, &q).unwrap();
+    assert!(
+        beacon_answer.contains("src/cart.ts:1-3  function cartTotal"),
+        "{beacon_answer}"
+    );
     let answer = top["locate_bytes"].as_u64().unwrap();
-    assert!(answer > 0 && answer < 1000, "{top}");
+    assert_eq!(answer, beacon_answer.len() as u64, "{top}");
     assert_eq!(v["top_names"].as_array().unwrap().len(), 3);
     assert_eq!(
         v["top_files"],
@@ -868,4 +883,71 @@ fn searches_with_value_options_and_exe_names_count() {
         json!({"count": 7, "bytes": 700}),
         "{v:#}"
     );
+}
+
+/// A name counts as one Beacon knows only when `locate` could return it: a definition in a
+/// code file of a worktree's current state that the profile does not hide, counted per file
+/// and line (third audit M3). `locate_bytes` is null when Beacon's answer holds no pointer.
+#[test]
+fn only_names_locate_could_return_are_known() {
+    let (dir, home) = folder("known");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            ("src/cart.ts", "export function cartTotal() {}\n"),
+            ("src/other.ts", "export function otherThing() {}\n"),
+            ("vendor/v.ts", "export function vendorThing() {}\n"),
+            (".beacon.toml", "[exclude]\nsearch = [\"vendor/**\"]\n"),
+        ],
+        false,
+    );
+    // Deleted in both working trees, then synced: its committed symbols are no definition.
+    std::fs::remove_file(Path::new(&shop).join("src/other.ts")).unwrap();
+    // A linked worktree whose branch adds a name the main worktree does not have.
+    let wt = format!("{}/shop-wt", dir.to_string_lossy());
+    git(
+        Path::new(&shop),
+        &["worktree", "add", "-q", &wt, "-b", "wt"],
+    );
+    write(
+        Path::new(&wt),
+        "src/wt.ts",
+        "export function wtThing() {}\n",
+    );
+    git(Path::new(&wt), &["add", "."]);
+    git(Path::new(&wt), &["commit", "-q", "-m", "wt"]);
+    std::fs::remove_file(Path::new(&wt).join("src/other.ts")).unwrap();
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    for root in [&shop, &wt] {
+        let c = beacon::git::discover(Path::new(root)).unwrap();
+        store::sync(&mut store, &c).unwrap();
+        beacon::index::index_worktree(&mut store, &c).unwrap();
+    }
+    drop(store);
+    let logs = dir.join("logs");
+    Log::new(&shop, 1)
+        .bash("rg cartTotal", &"x".repeat(100))
+        .bash("rg vendorThing", &"x".repeat(100))
+        .bash("rg otherThing", &"x".repeat(100))
+        .write(&logs.join("a.jsonl"));
+    Log::new(&wt, 1)
+        .bash("rg wtThing", &"x".repeat(10))
+        .write(&logs.join("b.jsonl"));
+    let (_, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        v["total"]["searches"],
+        json!({"count": 2, "bytes": 110}),
+        "{:#}",
+        v["top_names"]
+    );
+    assert_eq!(v["total"]["common_names"]["count"], json!(0));
+    let top = v["top_names"].as_array().unwrap();
+    let names: Vec<&str> = top.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["cartTotal", "wtThing"]);
+    // Beacon answers from the main worktree, where `wtThing` is not: no pointer, no figure.
+    assert!(top[0]["locate_bytes"].as_u64().is_some(), "{top:?}");
+    assert_eq!(top[1]["locate_bytes"], Value::Null, "{top:?}");
+    assert_eq!(top[1]["definitions"], json!(1));
 }
