@@ -487,4 +487,41 @@ module.exports = [
       ok(/, declared/.test(onMap) && onMap.replace(/ [^ ]+ [0-9,]+ files? on the map/, '') === onModules, 'the map panel of core is the module graph one: ' + onMap.slice(0, 120) + (onMap.replace(/ [^ ]+ [0-9,]+ files? on the map/, '') === onModules ? '' : ' / ' + onModules.slice(0, 120)));
     },
   },
+  {
+    // A group's shell is drawn where its centre and radius project, as picking and the names take
+    // it: on the row through its centre the outline is at x - r and x + r. (The shader once drew
+    // the shell nearer the camera, so larger and pushed away from the middle of the view.)
+    name: 'shell outline',
+    async run(p, x, h) {
+      await x.open('#overview');
+      await sleep(500);
+      await p.eval(`window.__stub['graph.map'] = () => ({ worktree: 'w', modules: [{ name: 'm0', kind: null, files: 1, symbols: 3 }], edges: [], unassigned: 0,
+        files: [{ path: 'm0/a.ts', module: 0, kind: 'code', symbols: 2, in: 0, out: 0 }], links: [], more: 0 })`);
+      await x.to('#graph?repo=' + h.repo('small'));
+      await x.settle();
+      await x.click('.gbar button', 'Pause');
+      // Away from the middle of the view, where a shell drawn at another depth is also displaced.
+      await x.focusCanvas();
+      for (let i = 0; i < 2; i++) await p.key('ArrowLeft', 8);
+      await sleep(300);
+      const s = (await x.inspect('s.groups'))[0];
+      const png = (await p.send('Page.captureScreenshot', { format: 'png' })).data;
+      // The first and last pixel of the row lit above the page beside the shell; the median of
+      // five rows, so a star on one of them does not count.
+      const [left, right] = await p.eval(`(async () => {
+        const bmp = await createImageBitmap(new Blob([Uint8Array.from(atob('${png}'), (c) => c.charCodeAt(0))], { type: 'image/png' }));
+        const g = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d');
+        g.drawImage(bmp, 0, 0);
+        const x0 = ${Math.round(s.x - 1.2 * s.r)}, w = ${Math.round(2.4 * s.r)}, ends = [[], []];
+        for (let dy = -4; dy <= 4; dy += 2) {
+          const d = g.getImageData(x0, ${Math.round(s.y)} + dy, w, 1).data, lum = (i) => d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2];
+          const lit = [...Array(w).keys()].filter((i) => lum(i) > lum(0) + 45);
+          ends[0].push(x0 + lit[0]); ends[1].push(x0 + lit[lit.length - 1]);
+        }
+        return ends.map((e) => e.sort((a, b) => a - b)[2]);
+      })()`);
+      ok(Math.abs(left - (s.x - s.r)) <= 3 && Math.abs(right - (s.x + s.r)) <= 3,
+        'a shell is drawn around its centre: outline at ' + left + ' and ' + right + ' px, centre ' + s.x.toFixed(0) + ', radius ' + s.r.toFixed(0));
+    },
+  },
 ];

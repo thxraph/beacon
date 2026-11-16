@@ -125,11 +125,14 @@ window.beaconGraph3d = (function () {
       'void main() { vec4 c = uView * vec4(aP.xyz, 1.0); vA = aP.w; vZ = -c.z; gl_Position = uProj * c; }',
     gridF: HEAD + FOG + 'in float vA; in float vZ; uniform float uFade; uniform vec3 uCol; out vec4 o;' +
       'void main() { float a = vA * (1.0 - fogAt(vZ) * 0.9) * uFade; o = vec4(uCol * a, a); }',
-    // Groups: a translucent shell, brightest at its outline, drawn in front of what it holds.
+    // Groups: a translucent shell, brightest at its outline, drawn in front of what it holds:
+    // placed and sized at its centre's depth (as picking and the names take it), with only its
+    // depth value that of its near side.
     shellV: HEAD + 'layout(location=0) in vec2 aQ; layout(location=1) in vec4 aPos; layout(location=2) in vec3 aCol; layout(location=3) in float aState;' +
       'uniform mat4 uView, uProj; out vec2 vQ; out vec3 vCol; out float vZ; out float vS;' +
       'void main() { vec4 c = uView * vec4(aPos.xyz, 1.0); vQ = aQ; vCol = aCol; vZ = -c.z; vS = aState;' +
-      ' gl_Position = uProj * vec4(c.xy + aQ * aPos.w, min(c.z + aPos.w * 0.98, -1e-3), 1.0); }',
+      ' vec4 p = uProj * vec4(c.xy + aQ * aPos.w, c.z, 1.0); vec4 f = uProj * vec4(0.0, 0.0, min(c.z + aPos.w * 0.98, -1e-3), 1.0);' +
+      ' p.z = f.z / f.w * p.w; gl_Position = p; }',
     shellF: HEAD + FOG + 'in vec2 vQ; in vec3 vCol; in float vZ; in float vS; uniform float uFade, uMix; out vec4 o;' +
       'void main() { float d2 = dot(vQ, vQ); if (d2 > 1.0) discard; float nz = sqrt(1.0 - d2);' +
       ' float lit = vS > 1.5 ? 2.2 : vS > 0.5 ? 1.5 : 1.0 - uMix * 0.6;' +
