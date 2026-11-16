@@ -238,7 +238,7 @@ module.exports = [
     opts: { init: `(() => { const raf = window.requestAnimationFrame.bind(window); window.requestAnimationFrame = (f) => raf((t0) => setTimeout(() => raf(f), 150)); })();` },
     async run(p, x, h) {
       await x.open('#graph?repo=' + h.repo('big') + '&level=modules');
-      await p.waitFor(`(document.querySelector('.g3d-note') || {}).textContent.includes('2D')`, 15000);
+      await p.waitFor(`((document.querySelector('.g3d-note') || {}).textContent || '').includes('2D')`, 15000);
       ok(true, 'the note says so: ' + await p.eval(`document.querySelector('.g3d-note').textContent`));
       ok(await x.pressed('.gbar button', 'Turn') === 'true', 'the turn is stopped');
       await sleep(500);
@@ -338,7 +338,7 @@ module.exports = [
       await sleep(1000);
       await x.settle();
       ok(!/level=/.test(h1) && /target=auth/.test(h1) && !!(await x.inspect('s.stats')) && await p.eval(`document.querySelector('.gcrumbs').textContent`) === 'map',
-        'a module chosen on the map in 2D: â€¦' + h1.slice(-30) + ', then 3D shows the map');
+        'a module chosen on the map in 2D: ...' + h1.slice(-30) + ', then 3D shows the map');
     },
   },
   {
@@ -470,6 +470,21 @@ module.exports = [
       ok(st.keys.length === 6 && st.keys[5] === 'other kinds, no kind', 'seven kinds give six legend entries: ' + st.keys.map((k) => k.slice(0, 12)).join(', '));
       ok(!st.wide, 'a 300-character kind does not widen the page');
       ok(st.label <= 26, 'a 300-character module name is clipped on its shell: ' + st.label + ' characters');
+    },
+  },
+{
+    // W22f: the map's chosen module panel is the module graph's, with the declared words.
+    name: 'map module panel',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const panelText = () => p.eval(`[...document.querySelectorAll('.gside h2')].find((q) => q.textContent === 'core').closest('section').textContent`);
+      await x.open('#graph?repo=' + R + '&level=modules&target=core');
+      await x.settle();
+      const onModules = await panelText();
+      await x.to('#graph?repo=' + R + '&target=core');
+      await x.settle();
+      const onMap = await panelText();
+      ok(/, declared/.test(onMap) && onMap.replace(/ [^ ]+ [0-9,]+ files? on the map/, '') === onModules, 'the map panel of core is the module graph one: ' + onMap.slice(0, 120) + (onMap.replace(/ [^ ]+ [0-9,]+ files? on the map/, '') === onModules ? '' : ' / ' + onModules.slice(0, 120)));
     },
   },
 ];

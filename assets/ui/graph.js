@@ -851,6 +851,33 @@ window.beaconGraph = function (h) {
     const top = Math.max(1, ...h);
     return h.map((x) => (x / top - 0.5) * span);
   }
+  // What the module graph and the map share about modules and their edges: the kinds by name and
+  // their colours (more than five kinds, or none: grey), whether the profile declares needs, an
+  // edge's style ('undeclared' accent and dashed, 'unused' dotted grey, else ''), its 3D line kind,
+  // and the words for a need in the lists.
+  function moduleLook(ms, edges) {
+    const kinds = [...new Set(ms.map((m) => m.kind).filter((k) => k))].sort();
+    const needs = edges.some((e) => e.declared);
+    const style = (e) => (!needs ? '' : !e.declared ? 'undeclared' : e.imports === 0 ? 'unused' : '');
+    return {
+      kinds: kinds, needs: needs, style: style,
+      color: (k) => (k && kinds.indexOf(k) < KIND_COLORS.length ? KIND_COLORS[kinds.indexOf(k)] : GREY),
+      line: (e) => ({ undeclared: 'dashed', unused: 'dotted' })[style(e)] || 'solid',
+      words: (e) => (needs ? (!e.declared ? ', not declared in the profile' : e.imports === 0 ? ', declared but never imported' : ', declared') : ''),
+    };
+  }
+  // The chosen module's panel on the module graph and the map: `sub` (its figures), Open module,
+  // and what it depends on and what depends on it, each with imports, uses and the need's words;
+  // `pick(name)` chooses a module named there.
+  function modulePanel(ctx, m, sub, deps, users, look, pick) {
+    const entry = (name, e) => [open(name, () => pick(name)), meta(plural(e.imports, 'import') + ', ' + plural(e.uses, 'use') + look.words(e))];
+    const list = (title, xs, name) => [el('h3', { text: title + ' (' + xs.length + ')' }),
+      xs.length ? glist(xs.map((e) => entry(name(e), e))) : el('p', { class: 'muted', text: 'nothing' })];
+    return panel(m.name, null, el('div', { class: 'panel-body' },
+      el('p', { class: 'secondary', text: sub }),
+      el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: 'Open module', onclick: () => ctx.go('module', m.name) })),
+      ...list('Depends on', deps, (e) => e.to), ...list('Used by', users, (e) => e.from)));
+  }
   // The legend's kind entries, the same on every level: the first five kinds by name in their
   // colours, then one grey entry for the other kinds and the modules with no kind.
   function kindKeys(kinds, color, noKind) {
@@ -870,11 +897,8 @@ window.beaconGraph = function (h) {
         'Search above still reaches its ' + plural(v.unassigned, 'code and test file') + ' and their symbols.'))));
       return;
     }
-    const kinds = [...new Set(ms.map((m) => m.kind).filter((k) => k))].sort();
-    const color = (k) => (k && kinds.indexOf(k) < KIND_COLORS.length ? KIND_COLORS[kinds.indexOf(k)] : GREY);
+    const look = moduleLook(ms, v.edges), { kinds, color, needs, style } = look;
     const at = new Map(ms.map((m, i) => [m.name, i]));
-    const needs = v.edges.some((e) => e.declared);
-    const style = (e) => (!needs ? '' : !e.declared ? 'undeclared' : e.imports === 0 ? 'unused' : '');
     const edges = v.edges.map((e) => ({ a: at.get(e.from), b: at.get(e.to), e: e }));
     const radius = (m) => 4 + 2.6 * Math.log2(1 + m.files);
     const label = (m) => clip(m.name, 26);
@@ -894,7 +918,7 @@ window.beaconGraph = function (h) {
     const deps = (i) => edges.filter((x) => x.a === i);
     const users = (i) => edges.filter((x) => x.b === i);
     let light = () => {}, chosen = -1;
-    const m3 = mount(c, () => modules3d(ms, edges, { color, kinds, style, needs, deps, users, choose, unchoose, go: (name) => ctx.go('module', name) }),
+    const m3 = mount(c, () => modules3d(ms, edges, { look, deps, users, choose, unchoose, go: (name) => ctx.go('module', name) }),
       flat ? { flip: redraw, note: 'The map needs 3D.' } : null);
     // Modules with a drawn edge are laid out in layers, the others in a grid beside or under them.
     const { linked, lone } = linkedModules(ms.length, edges);
@@ -970,9 +994,6 @@ window.beaconGraph = function (h) {
     if (chosen >= 0) light(chosen);
     });
 
-    const needWords = (e) => (needs ? (!e.declared ? ', not declared in the profile' : e.imports === 0 ? ', declared but never imported' : ', declared') : '');
-    const entry = (name, e) => [open(name, () => choose(at.get(name))),
-      meta(plural(e.imports, 'import') + ', ' + plural(e.uses, 'use') + needWords(e))];
     function choose(i) {
       chosen = i;
       light(i);
@@ -980,15 +1001,7 @@ window.beaconGraph = function (h) {
       const m = ms[i];
       // With the 2D drawing standing in for the map, the address stays the map's.
       history.replaceState(null, '', address(ctx.repo, flat ? 'map' : 'modules', m.name));
-      const d = deps(i), u = users(i);
-      detail.replaceChildren(panel(m.name, null,
-        el('div', { class: 'panel-body' },
-          el('p', { class: 'secondary', text: figures(m) }),
-          el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: 'Open module', onclick: () => ctx.go('module', m.name) })),
-          el('h3', { text: 'Depends on (' + d.length + ')' }),
-          d.length ? glist(d.map((x) => entry(x.e.to, x.e))) : el('p', { class: 'muted', text: 'nothing' }),
-          el('h3', { text: 'Used by (' + u.length + ')' }),
-          u.length ? glist(u.map((x) => entry(x.e.from, x.e))) : el('p', { class: 'muted', text: 'nothing' }))));
+      detail.replaceChildren(modulePanel(ctx, m, figures(m), deps(i).map((x) => x.e), users(i).map((x) => x.e), look, (name) => choose(at.get(name))));
     }
     const hint = 'Choose a module in the drawing or the list to see what it depends on and what depends on it.';
     // Escape in the 3D view clears the choice.
@@ -1530,9 +1543,7 @@ window.beaconGraph = function (h) {
   function showMap(ctx, v, params) {
     ctx.crumbs([], true);
     const ms = v.modules, files = v.files, F = files.length, L = v.links.length / 2;
-    const kinds = [...new Set(ms.map((m) => m.kind).filter((x) => x))].sort();
-    const color = (x) => (x && kinds.indexOf(x) < KIND_COLORS.length ? KIND_COLORS[kinds.indexOf(x)] : GREY);
-    const needs = v.edges.some((e) => e.declared);
+    const look = moduleLook(ms, v.edges);
     const at = new Map(ms.map((m, i) => [m.name, i]));
     const byPath = new Map(files.map((f, i) => [f.path, i]));
     const rows = linkRows(F, v.links);
@@ -1550,7 +1561,7 @@ window.beaconGraph = function (h) {
       : panel('Modules', null, sentence('This repo has no modules (no profile with a module adapter), so the map is one cloud of files.'));
     ctx.body.replaceChildren(drawing(c, [], null), side(totals, detail, box, moduleList));
     let chosen = null, kit = null;
-    const built = mapScene(v, { color, kinds, needs, members, groupOf, choose: (g) => chooseModule(g), chooseFile: (i) => chooseFile(i), go: ctx.go, unchoose: () => unchoose() });
+    const built = mapScene(v, { look, members, groupOf, choose: (g) => chooseModule(g), chooseFile: (i) => chooseFile(i), go: ctx.go, unchoose: () => unchoose() });
     const m3 = mount(c, () => built, { flip: redraw });
     const syncAddress = () => history.replaceState(null, '', address(ctx.repo, 'map', chosen ? (chosen.kind === 'module' ? mname(chosen.i) : files[chosen.i].path) : '', kit ? kit.state() : {}));
     kit = overlayKit(ctx, {
@@ -1568,13 +1579,10 @@ window.beaconGraph = function (h) {
       chosen = { kind: 'module', i: g };
       m3.choose(F + g, fly ? built.radius[g] * 3.2 : undefined);
       const m = g < ms.length ? ms[g] : null;
-      const deps = m ? v.edges.filter((e) => e.from === m.name) : [], users = m ? v.edges.filter((e) => e.to === m.name) : [];
-      const entry = (name, e) => [open(name, () => chooseModule(at.get(name), true)), meta(plural(e.imports, 'import') + ', ' + plural(e.uses, 'use'))];
-      const list = (title, xs, name) => [el('h3', { text: title + ' (' + xs.length + ')' }), xs.length ? glist(xs.map((e) => entry(name(e), e))) : el('p', { class: 'muted', text: 'nothing' })];
-      detail.replaceChildren(panel(mname(g), null, el('div', { class: 'panel-body' },
-        el('p', { class: 'secondary', text: m ? figures(m) + ' · ' + plural(members[g].length, 'file') + ' on the map' : plural(members[g].length, 'file') + ' in no module on the map' }),
-        m ? el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: 'Open module', onclick: () => ctx.go('module', m.name) })) : null,
-        m ? list('Depends on', deps, (e) => e.to) : null, m ? list('Used by', users, (e) => e.from) : null)));
+      detail.replaceChildren(m
+        ? modulePanel(ctx, m, figures(m) + ' · ' + plural(members[g].length, 'file') + ' on the map', v.edges.filter((e) => e.from === m.name), v.edges.filter((e) => e.to === m.name), look,
+          (name) => chooseModule(at.get(name), true))
+        : panel(mname(g), null, el('div', { class: 'panel-body' }, el('p', { class: 'secondary', text: plural(members[g].length, 'file') + ' in no module on the map' }))));
       kit.apply();
     }
     function chooseFile(i, fly) {
@@ -1664,19 +1672,18 @@ window.beaconGraph = function (h) {
         title: m ? m.name + '\n' + figures(m) + '\n' + plural(list.length, 'file') + ' on the map' : 'no module\n' + plural(list.length, 'file') + ' in no module on the map',
         aria: m ? 'module ' + m.name + ', ' + figures(m) : 'files in no module', dive: R[g] * 0.9,
         choose: () => o.choose(g), open: m ? () => o.go('module', m.name) : () => o.choose(g) });
-      return { x: c[0], y: c[1], z: c[2], r: R[g], color: m ? o.color(m.kind) : GREY, label: m ? clip(m.name, 26) : 'no module', hub: F + g, members: list };
+      return { x: c[0], y: c[1], z: c[2], r: R[g], color: m ? o.look.color(m.kind) : GREY, label: m ? clip(m.name, 26) : 'no module', hub: F + g, members: list };
     });
-    const style = (e) => (!o.needs ? 'solid' : !e.declared ? 'dashed' : e.imports === 0 ? 'dotted' : 'solid');
-    const edges = medges.map((x) => ({ a: F + x.a, b: F + x.b, ra: R[x.a], rb: R[x.b] + 1, always: true, kind: style(x.e),
+    const edges = medges.map((x) => ({ a: F + x.a, b: F + x.b, ra: R[x.a], rb: R[x.b] + 1, always: true, kind: o.look.line(x.e),
       w: x.imports > 0 ? Math.min(2.6, 1 + 0.35 * Math.log2(x.imports)) : 1 }));
     const linkEdge = edges.length;
     for (let q = 0; q < links.length; q += 2) edges.push({ a: links[q], b: links[q + 1], w: 1 });
     const loneMods = lone.filter((g) => g < ms.length);
     const marks = loneMods.length ? [{ x: 0, y: ground - Math.max(...loneMods.map((g) => R[g])) - 14, z: ringR, text: 'no import to or from another module (' + loneMods.length + ')' }] : [];
-    const legend = ms.length ? kindKeys(o.kinds, o.color, ms.some((m) => !m.kind)) : [];
+    const legend = ms.length ? kindKeys(o.look.kinds, o.look.color, ms.some((m) => !m.kind)) : [];
     legend.push(legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'),
       lineKey('', 'module imports; width by count, pulses run to the module needed'));
-    if (o.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
+    if (o.look.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     legend.push(textKey('file links: those of the file under the pointer or chosen'));
     const keys = overlayKeys();
     return {
@@ -1738,16 +1745,16 @@ window.beaconGraph = function (h) {
     const { pos, lone, ringR, ground } = placeModules(ms.length, edges.map((x) => ({ a: x.a, b: x.b, imports: x.e.imports })), r, 120, 24);
     const deg = ms.map((m, i) => o.deps(i).length + o.users(i).length);
     const nodes = ms.map((m, i) => ({
-      x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: o.color(m.kind), label: clip(m.name, 26), rank: -(deg[i] * 1000 + m.files),
+      x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: o.look.color(m.kind), label: clip(m.name, 26), rank: -(deg[i] * 1000 + m.files),
       title: m.name + '\n' + figures(m) + '\ndepends on ' + plural(o.deps(i).length, 'module') + ', used by ' + plural(o.users(i).length, 'module'),
       aria: 'module ' + m.name + ', ' + figures(m), choose: () => o.choose(i), open: () => o.go(m.name),
     }));
     const lines = edges.map(({ a, b, e }) => ({ a: a, b: b, w: e.imports > 0 ? Math.min(6, 1 + 0.8 * Math.log2(e.imports)) : 1,
-      kind: o.style(e) === 'undeclared' ? 'dashed' : o.style(e) === 'unused' ? 'dotted' : 'solid' }));
+      kind: o.look.line(e) }));
     const loneText = 'no import to or from another module (' + lone.length + ')';
-    const legend = kindKeys(o.kinds, o.color, ms.some((m) => !m.kind));
+    const legend = kindKeys(o.look.kinds, o.look.color, ms.some((m) => !m.kind));
     legend.push(lineKey('', 'imports; width by count, pulses run to the module needed'));
-    if (o.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
+    if (o.look.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     if (lone.length) legend.push(textKey('outer ring: ' + loneText));
     return {
       scene: {
