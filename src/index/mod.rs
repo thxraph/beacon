@@ -2,6 +2,7 @@
 //! worktree that the store has not indexed yet.
 
 pub mod md;
+mod python;
 mod rust;
 mod shell;
 mod sql;
@@ -74,6 +75,7 @@ enum Grammar {
     Tsx,
     Rust,
     Shell,
+    Python,
     Sql,
     /// Sections by heading (`md::sections`), no tree-sitter grammar.
     Markdown,
@@ -130,6 +132,13 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("rust"),
         reads: "symbols",
         grammar: Grammar::Rust,
+    },
+    Language {
+        name: "Python",
+        extensions: &["py", "pyi"],
+        stored: Some("python"),
+        reads: "symbols",
+        grammar: Grammar::Python,
     },
     Language {
         name: "Shell",
@@ -197,6 +206,7 @@ impl Extractor {
             Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Grammar::Rust => tree_sitter_rust::LANGUAGE.into(),
             Grammar::Shell => tree_sitter_bash::LANGUAGE.into(),
+            Grammar::Python => tree_sitter_python::LANGUAGE.into(),
             Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Grammar::Markdown => return Extracted::default(),
         };
@@ -213,6 +223,10 @@ impl Extractor {
             },
             Grammar::Shell => Extracted {
                 symbols: shell::symbols(&tree, src),
+                ..Extracted::default()
+            },
+            Grammar::Python => Extracted {
+                symbols: python::symbols(&tree, src),
                 ..Extracted::default()
             },
             Grammar::Sql => Extracted {
@@ -636,6 +650,8 @@ mod tests {
             ("a.jsx", "javascript"),
             ("a.cjs", "javascript"),
             ("a.sql", "sql"),
+            ("a.py", "python"),
+            ("a.PYI", "python"),
             ("a.md", "md"),
             ("a.markdown", "markdown"),
             // `rs` until Rust was parsed.

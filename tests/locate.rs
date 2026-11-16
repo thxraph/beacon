@@ -1372,3 +1372,61 @@ fn a_file_has_the_kind_of_its_path_in_the_view() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_python_function_and_method_are_located_and_read() {
+    let tools = "\"\"\"Command line tools.\"\"\"\n\n\ndef parse_args(argv: list) -> dict:\n    \"\"\"Reads the command line.\"\"\"\n    return {}\n\n\nclass Runner:\n    def start(self, job):\n        return job\n";
+    let (dir, repo) = setup(
+        "python",
+        &[
+            ("tools/cli.py", tools),
+            ("stubs/net.pyi", "def connect(host: str) -> None: ...\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h = hash7(&repo, "tools/cli.py");
+    assert_eq!(
+        first_line(&find(&store, &c, "parse_args")),
+        format!(
+            "tools/cli.py:4-6  def parse_args(argv: list) -> dict  # Reads the command line.  [{h}]"
+        )
+    );
+    assert_eq!(
+        first_line(&find(&store, &c, "start")),
+        format!("tools/cli.py:10-11  def Runner.start(self, job)  [{h}]")
+    );
+    let s = hash7(&repo, "stubs/net.pyi");
+    assert_eq!(
+        first_line(&find(&store, &c, "connect")),
+        format!("stubs/net.pyi:1-1  def connect(host: str) -> None  [{s}]")
+    );
+    let by_symbol = |name: &str| {
+        read(
+            &store,
+            &c,
+            &Repo::default(),
+            &Target {
+                target: "tools/cli.py".into(),
+                symbol: Some(name.into()),
+                budget: None,
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        by_symbol("parse_args"),
+        format!(
+            "tools/cli.py:4-6  [{h}]\ndef parse_args(argv: list) -> dict:\n    \"\"\"Reads the command line.\"\"\"\n    return {{}}"
+        )
+    );
+    assert_eq!(
+        by_symbol("Runner.start"),
+        format!("tools/cli.py:10-11  [{h}]\n    def start(self, job):\n        return job")
+    );
+    assert_eq!(
+        read_target(&store, &c, "tools/cli.py#parse_args").unwrap(),
+        by_symbol("parse_args")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

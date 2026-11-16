@@ -388,13 +388,14 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
             {"name": "TSX", "extensions": ["tsx"], "reads": "symbols, imports, uses", "contents": 1},
             {"name": "JavaScript", "extensions": ["js", "jsx", "mjs", "cjs"], "reads": "symbols, imports, uses", "contents": 1},
             {"name": "Rust", "extensions": ["rs"], "reads": "symbols", "contents": 3},
+            {"name": "Python", "extensions": ["py", "pyi"], "reads": "symbols", "contents": 1},
             {"name": "Shell", "extensions": ["sh", "bash"], "reads": "functions", "contents": 2},
             {"name": "SQL", "extensions": ["sql"], "reads": "CREATE statements", "contents": 1},
             {"name": "Markdown", "extensions": ["md", "mdx", "markdown"], "reads": "sections by heading", "contents": 1},
         ]),
         "{v}"
     );
-    assert_eq!(v["text_only"], json!([{"ext": "py", "contents": 1}]));
+    assert_eq!(v["text_only"], json!([]));
     assert_eq!(v["text_only_more"], json!(0));
     drop(ops);
 
@@ -412,10 +413,11 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
         "| Rust | rs | symbols | 3 |",
         "| Shell | sh bash | functions | 2 |",
         "| Markdown | md mdx markdown | sections by heading | 1 |",
-        "text only (lines found by locate, no symbols): py 1\n",
+        "| Python | py pyi | symbols | 1 |",
     ] {
         assert!(text.contains(line), "{line}: {text}");
     }
+    assert!(!text.contains("text only"), "{text}");
 }
 
 #[test]

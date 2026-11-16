@@ -458,6 +458,186 @@ fn postgres_symbols() {
 }
 
 #[test]
+fn python_symbols() {
+    let r = Some("Repository");
+    let want = vec![
+        row(
+            "function",
+            "load_settings",
+            None,
+            "def load_settings(path: str) -> dict",
+            (7, 9),
+            true,
+            Some("Loads the settings file."),
+        ),
+        // The nested `helper` is not a symbol.
+        row(
+            "function",
+            "fetch_all",
+            None,
+            "async def fetch_all(urls: list[str], retries: int = 3) -> list[bytes]",
+            (12, 23),
+            true,
+            Some("Fetches every url."),
+        ),
+        row(
+            "function",
+            "_private_helper",
+            None,
+            "def _private_helper()",
+            (26, 27),
+            false,
+            None,
+        ),
+        row(
+            "class",
+            "Repository",
+            None,
+            "class Repository(Base, metaclass=Meta)",
+            (30, 52),
+            true,
+            Some("Keeps items in memory."),
+        ),
+        row(
+            "method",
+            "__init__",
+            r,
+            "def __init__(self, name)",
+            (33, 34),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "add",
+            r,
+            "def add(self, item)",
+            (36, 38),
+            true,
+            Some("Appends one item."),
+        ),
+        row(
+            "method",
+            "_check",
+            r,
+            "def _check(self)",
+            (40, 41),
+            false,
+            None,
+        ),
+        row(
+            "method",
+            "__len__",
+            r,
+            "def __len__(self)",
+            (43, 44),
+            false,
+            None,
+        ),
+        row("class", "Entry", r, "class Entry", (46, 48), true, None),
+        row(
+            "method",
+            "key",
+            Some("Entry"),
+            "def key(self)",
+            (47, 48),
+            true,
+            None,
+        ),
+        // A decorated definition's lines start at its first decorator.
+        row(
+            "method",
+            "size",
+            r,
+            "def size(self) -> int",
+            (50, 52),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "cached",
+            None,
+            "def cached(n)",
+            (55, 57),
+            true,
+            None,
+        ),
+        row("class", "Point", None, "class Point", (60, 62), true, None),
+        row(
+            "class",
+            "_Hidden",
+            None,
+            "class _Hidden",
+            (65, 67),
+            false,
+            None,
+        ),
+        row(
+            "method",
+            "visible",
+            Some("_Hidden"),
+            "def visible(self)",
+            (66, 67),
+            false,
+            None,
+        ),
+        row(
+            "function",
+            "typed_only",
+            None,
+            "def typed_only() -> None",
+            (71, 71),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "fast",
+            None,
+            "def fast()",
+            (76, 77),
+            true,
+            Some("Falls back to pure Python."),
+        ),
+    ];
+    assert_eq!(symbols("tools/sample.py", &fixture("sample.py")), want);
+}
+
+#[test]
+fn python_stub_symbols() {
+    let long = format!("def {}(a: int) -> int", "n".repeat(300));
+    let src = format!(
+        "from typing import overload\n\nclass Client:\n    @overload\n    def get(self, key: int) -> int: ...\n    async def close(self) -> None: ...\n\nVERSION: str\n{long}: ...\n"
+    );
+    let cut: String = long.chars().take(200).collect();
+    let c = Some("Client");
+    let want = vec![
+        row("class", "Client", None, "class Client", (3, 6), true, None),
+        row(
+            "method",
+            "get",
+            c,
+            "def get(self, key: int) -> int",
+            (4, 5),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "close",
+            c,
+            "async def close(self) -> None",
+            (6, 6),
+            true,
+            None,
+        ),
+        row("function", &"n".repeat(300), None, &cut, (9, 9), true, None),
+    ];
+    assert_eq!(symbols("stubs/client.PYI", src.as_bytes()), want);
+}
+
+#[test]
 fn rust_symbols() {
     let (jar, st, tests) = (Some("Jar"), Some("Storable"), Some("tests"));
     let want = vec![

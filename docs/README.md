@@ -56,5 +56,6 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0034](decisions/0034-misses-report.md) | `beacon misses` counts, from Claude Code's session logs and the index, the searches and whole reads that went around Beacon and the Beacon answers that were not followed |
 | [0035](decisions/0035-graph-in-3d.md) | The Graph tab is drawn in 3D with hand-written WebGL2 (no library), the 2D drawing kept as fallback and choice, the lists unchanged, the renderer knowing nothing of the levels |
 | [0036](decisions/0036-rust-symbols.md) | Rust files get symbols (items, `impl` and `trait` items, parents, `pub` as exported) but no imports or uses yet; the index format goes to 8 so every index rebuilds once |
+| [0037](decisions/0037-python-symbols.md) | Python files get symbols only (functions, classes, methods), no imports or uses; the index format goes to 8 so every index rebuilds once |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
