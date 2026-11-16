@@ -113,6 +113,11 @@ window.beaconGraph3d = (function () {
       ' if (uPulse > 0.5 && vKind < 1.5 && vHead < 0.5) { float ph = fract((vS - uTime * uUnit * 7.0) / (uUnit * 18.0) + vPhase);' +
       '  float g = exp(-pow((ph - 0.5) * 18.0 / 1.4, 2.0)); col = mix(col, vec3(1.0), g * 0.55); a = min(1.0, a + g * (lit ? 0.4 : 0.55)); }' +
       ' if (!lit) a *= 1.0 - uMix * 0.8; a *= (1.0 - vFog * 0.75) * uFade; o = vec4(col * a, a); }',
+    // The chart under the scene: rings and spokes on a plane, faint, fading with distance.
+    gridV: HEAD + 'layout(location=0) in vec4 aP; uniform mat4 uView, uProj; out float vA; out float vZ;' +
+      'void main() { vec4 c = uView * vec4(aP.xyz, 1.0); vA = aP.w; vZ = -c.z; gl_Position = uProj * c; }',
+    gridF: HEAD + FOG + 'in float vA; in float vZ; uniform float uFade; uniform vec3 uCol; out vec4 o;' +
+      'void main() { float a = vA * (1.0 - fogAt(vZ) * 0.9) * uFade; o = vec4(uCol * a, a); }',
     // Groups: a translucent shell, brightest at its outline, drawn in front of what it holds.
     shellV: HEAD + 'layout(location=0) in vec2 aQ; layout(location=1) in vec4 aPos; layout(location=2) in vec3 aCol;' +
       'uniform mat4 uView, uProj; out vec2 vQ; out vec3 vCol; out float vZ;' +
@@ -161,6 +166,7 @@ window.beaconGraph3d = (function () {
     r.prog = {
       bg: compile(gl, SRC.bgV, SRC.bgF), star: compile(gl, SRC.starV, SRC.starF), node: compile(gl, SRC.nodeV, SRC.nodeF),
       halo: compile(gl, SRC.nodeV, SRC.haloF), edge: compile(gl, SRC.edgeV, SRC.edgeF), shell: compile(gl, SRC.shellV, SRC.shellF),
+      grid: compile(gl, SRC.gridV, SRC.gridF),
     };
     const data = (arr) => { const b = make(gl, 'buffer'); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW); return b; };
     r.tri = data(new Float32Array([-1, -1, 3, -1, -1, 3]));
@@ -233,6 +239,8 @@ window.beaconGraph3d = (function () {
     const deg = new Array(n).fill(0);
     for (const e of edges) { deg[e.a]++; deg[e.b]++; }
     const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => deg[b] - deg[a] || a - b);
+    // Well connected nodes push harder, so the hubs in the middle do not sit on each other.
+    const mass = deg.map((d) => 1 + Math.sqrt(d) * (o.hubs || 0));
     const dirs = sphere(n, 1);
     const S = K * Math.cbrt(n) * 0.9;
     const x = new Float64Array(n), y = new Float64Array(n), z = new Float64Array(n);
@@ -247,7 +255,7 @@ window.beaconGraph3d = (function () {
       for (let i = 0; i < n; i++) {
         for (let j = i + 1; j < n; j++) {
           const ex = x[i] - x[j], ey = y[i] - y[j], ez = z[i] - z[j];
-          const d2 = Math.max(1, ex * ex + ey * ey + ez * ez), f = K * K / d2;
+          const d2 = Math.max(1, ex * ex + ey * ey + ez * ez), f = K * K * mass[i] * mass[j] / d2;
           dx[i] += ex * f; dy[i] += ey * f; dz[i] += ez * f;
           dx[j] -= ex * f; dy[j] -= ey * f; dz[j] -= ez * f;
         }
@@ -296,10 +304,13 @@ window.beaconGraph3d = (function () {
   }
 
   // ---- a view: one scene on the shared canvas ----
-  // opts: {label, nodes, edges, groups, marks, labels, angle, edgeMode, stepChooses, onClear, onLost}
+  // opts: {label, nodes, edges, groups, marks, loops, chart, labels, angle, edgeMode, stepChooses,
+  // onClear, onLost}. `loops` are closed lines through [x, y, z] points (orbits); `chart: false`
+  // leaves out the rings drawn under the scene.
   // `angle` [yaw, pitch] is where the opening flight ends, for scenes with a left and a right;
   // without it the flight keeps the angle of the scene before.
-  // node: {x, y, z, r, color, bright, label, sub, title, aria, rank, choose, open}
+  // node: {x, y, z, r, color, bright, label, sub, title, aria, rank, pin, choose, open}; `pin`
+  // labels it whenever its label fits, outside the `labels` count.
   // edge: {a, b, w, kind: 'solid' | 'dashed' | 'dotted', color}
   // group: {x, y, z, r, color, label};  mark: {x, y, z, text}
   function view(opts) {
@@ -318,7 +329,7 @@ window.beaconGraph3d = (function () {
     let raf = 0, visible = true, destroyed = false, started = false, lostTimer = 0, turnTimer = 0, pointer = null, pick = false;
     let flight = null, vel = { yaw: 0, pitch: 0 }, last = performance.now(), input = performance.now(), fade = 1, paused = PAUSED;
     let W = 1, H = 1, dpr = 1, V = null, P = null, VP = null;
-    let hovered = -1, chosen = -1, edgeMode = opts.edgeMode || 'all', subset = null, mix = 0, keyTip = false, tipAt = null;
+    let hovered = -1, chosen = -1, edgeMode = LINES || opts.edgeMode || 'all', subset = null, mix = 0, keyTip = false, tipAt = null;
 
     // DOM: the GL canvas, a text canvas over it, a live region for the keyboard.
     const text = document.createElement('canvas');
@@ -384,6 +395,22 @@ window.beaconGraph3d = (function () {
       });
       return out;
     }
+    // The chart: four rings and twelve spokes on a plane under the scene; then the scene's loops.
+    const chartY = box[1] - rad * 0.06, chartR = rad * 0.72;
+    function gridData() {
+      const out = [], y = chartY, R = chartR;
+      const at = (r, a) => [mid[0] + r * Math.cos(a), y, mid[2] + r * Math.sin(a)];
+      for (let k = 1; k <= 4; k++) {
+        const r = R * k / 4, alpha = k === 4 ? 0.16 : 0.09;
+        for (let j = 0; j < 128; j++) out.push(...at(r, j / 128 * 2 * Math.PI), alpha, ...at(r, (j + 1) / 128 * 2 * Math.PI), alpha);
+      }
+      for (let j = 0; j < 12; j++) out.push(...at(R / 4, j / 12 * 2 * Math.PI), 0.07, ...at(R, j / 12 * 2 * Math.PI), 0.05);
+      if (opts.chart === false) out.length = 0;
+      for (const loop of opts.loops || []) {
+        for (let j = 0; j < loop.length; j++) out.push(...loop[j], 0.2, ...loop[(j + 1) % loop.length], 0.2);
+      }
+      return new Float32Array(out);
+    }
     const estate = new Float32Array(m);
     let B = null;
     function upload() {
@@ -392,7 +419,10 @@ window.beaconGraph3d = (function () {
         gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.enableVertexAttribArray(loc);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, off); gl.vertexAttribDivisor(loc, div);
       };
-      B = { pos: buf(pos, gl.STATIC_DRAW), style: buf(style, gl.DYNAMIC_DRAW), state: buf(state, gl.DYNAMIC_DRAW) };
+      const grid = gridData();
+      B = { pos: buf(pos, gl.STATIC_DRAW), style: buf(style, gl.DYNAMIC_DRAW), state: buf(state, gl.DYNAMIC_DRAW), grid: buf(grid, gl.STATIC_DRAW), gridCount: grid.length / 4 };
+      B.vgrid = make(gl, 'vao'); gl.bindVertexArray(B.vgrid);
+      attr(0, B.grid, 4, 0, 0, 0);
       B.vnode = make(gl, 'vao'); gl.bindVertexArray(B.vnode);
       attr(0, r.quad, 2, 0, 0, 0); attr(1, B.pos, 3, 0, 0, 1); attr(2, B.style, 4, 20, 0, 1); attr(3, B.style, 1, 20, 16, 1); attr(4, B.state, 1, 0, 0, 1);
       if (m) {
@@ -412,7 +442,7 @@ window.beaconGraph3d = (function () {
     }
     function release() {
       if (!B) return;
-      if (!r.lost) free(gl, [B.pos, B.style, B.state, B.vnode, B.edge, B.estate, B.vedge, B.group, B.vgroup]);
+      if (!r.lost) free(gl, [B.grid, B.vgrid, B.pos, B.style, B.state, B.vnode, B.edge, B.estate, B.vedge, B.group, B.vgroup]);
       B = null;
     }
     upload();
@@ -440,6 +470,7 @@ window.beaconGraph3d = (function () {
     // ---- camera ----
     // The distance at which the whole scene fits the canvas, seen from the angle (yaw, pitch).
     const extents = nodes.map((d) => [d.x, d.y, d.z, d.r]).concat(groups.map((g) => [g.x, g.y, g.z, g.r]), marks.map((k) => [k.x, k.y, k.z, 24]));
+    if (opts.chart !== false) for (let j = 0; j < 8; j++) extents.push([mid[0] + chartR * Math.cos(j * Math.PI / 4), chartY, mid[2] + chartR * Math.sin(j * Math.PI / 4), 0]);
     function fitDist(yaw, pitch) {
       const cy = Math.cos(yaw), sy = Math.sin(yaw), sp = Math.sin(pitch), cp = Math.cos(pitch), tx = TAN * W / H;
       let d = 10;
@@ -448,7 +479,7 @@ window.beaconGraph3d = (function () {
         const px = cy * qx - sy * qz, py = -sp * sy * qx + cp * qy - sp * cy * qz, pz = cp * sy * qx + sp * qy + cp * cy * qz;
         d = Math.max(d, (Math.abs(px) + s * 1.6) / tx + pz + s, (Math.abs(py) + s * 1.6) / TAN + pz + s);
       }
-      return d * 1.08;
+      return d * 1.04;
     }
     const cam = { t: mid.slice(), d: 100, yaw: 0.5, pitch: 0.32 };
     function flyTo(to, ms) {
@@ -584,6 +615,14 @@ window.beaconGraph3d = (function () {
       }
       gl.enable(gl.BLEND);
       gl.depthMask(false);
+      if (B.gridCount) {
+        gl.enable(gl.DEPTH_TEST);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        u = use(r.prog.grid); common(u);
+        gl.uniform3fv(u.uCol, rgb('#7d93ab'));
+        gl.bindVertexArray(B.vgrid);
+        gl.drawArrays(gl.LINES, 0, B.gridCount);
+      }
       if (m) {
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         u = use(r.prog.edge); common(u);
@@ -637,8 +676,9 @@ window.beaconGraph3d = (function () {
     }
 
     // ---- labels, the tooltip, the marks ----
-    const order = Array.from({ length: n }, (_, i) => i).filter((i) => nodes[i].label)
-      .sort((a, b) => (nodes[a].rank === undefined ? 1e9 : nodes[a].rank) - (nodes[b].rank === undefined ? 1e9 : nodes[b].rank) || a - b);
+    const rank = (i) => (nodes[i].rank === undefined ? 1e9 : nodes[i].rank);
+    const byRank = Array.from({ length: n }, (_, i) => i).sort((a, b) => rank(a) - rank(b) || a - b);
+    const order = byRank.filter((i) => nodes[i].label).sort((a, b) => (nodes[b].pin ? 1 : 0) - (nodes[a].pin ? 1 : 0));
     const limit = opts.labels === undefined ? Infinity : opts.labels;
     function labels() {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -685,8 +725,10 @@ window.beaconGraph3d = (function () {
         if (!always && size < 9.5 && fog > 0.7) return;
         const strong = state[i] > 1.5;
         ctx.font = (strong ? '600 ' : '') + size.toFixed(1) + 'px ' + C.mono;
-        const w = ctx.measureText(d.label).width, pr = s * pxPerUnit(p[2]);
         const sub = d.sub && (strong || always || size >= 11) ? d.sub : null;
+        let w = ctx.measureText(d.label).width;
+        const pr = s * pxPerUnit(p[2]);
+        if (sub) { const f = ctx.font; ctx.font = (size * 0.82).toFixed(1) + 'px ' + C.mono; w = Math.max(w, ctx.measureText(sub).width); ctx.font = f; }
         const h = sub ? size * 2.2 : size;
         const spots = [[p[0] + pr + 5, p[1] + size * 0.35], [p[0] - pr - 5 - w, p[1] + size * 0.35], [p[0] - w / 2, p[1] - pr - 5], [p[0] - w / 2, p[1] + pr + size + 3]];
         let at = null;
@@ -714,10 +756,11 @@ window.beaconGraph3d = (function () {
       if (chosen >= 0 && chosen !== hovered) one(chosen, true);
       let count = 0;
       for (const i of order) {
-        if (i === hovered || i === chosen || (count >= limit && !lit(i))) continue;
+        const pin = nodes[i].pin;
+        if (i === hovered || i === chosen || (count >= limit && !lit(i) && !pin)) continue;
         const before = placed.length;
         one(i, false);
-        if (placed.length > before && !lit(i)) count++;
+        if (placed.length > before && !lit(i) && !pin) count++;
       }
       tip();
       ctx.globalAlpha = 1;
@@ -865,7 +908,7 @@ window.beaconGraph3d = (function () {
     });
     // The keyboard: arrows turn, + and - zoom, 0 fits, ] and [ step through the nodes in order
     // of importance, Enter opens, Space chooses, Escape clears.
-    const steps = order.filter((i) => nodes[i].choose || nodes[i].open);
+    const steps = byRank.filter((i) => nodes[i].choose || nodes[i].open);
     on(canvas, 'keydown', (e) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
       const k = e.key;
@@ -926,11 +969,19 @@ window.beaconGraph3d = (function () {
     pauseBtn.addEventListener('click', () => { paused = PAUSED = !paused; showPause(); touched(); wake(); });
     showPause();
     if (reduced()) pauseBtn.disabled = true;
+    // Every line, or only those of the node under the pointer or chosen; kept for the page.
+    const linesBtn = document.createElement('button');
+    linesBtn.type = 'button';
+    linesBtn.textContent = 'Lines';
+    linesBtn.title = 'Show every line, or only the lines of the node under the pointer or chosen';
+    const showLines = () => linesBtn.setAttribute('aria-pressed', String(edgeMode === 'all'));
+    linesBtn.addEventListener('click', () => { edgeMode = LINES = edgeMode === 'all' ? 'focus' : 'all'; showLines(); relight(); });
+    showLines();
     const tools = document.createElement('div');
     tools.className = 'seg';
     tools.setAttribute('role', 'group');
     tools.setAttribute('aria-label', '3D view');
-    tools.append(fitBtn, pauseBtn);
+    tools.append(fitBtn, linesBtn, pauseBtn);
 
     function lost() {
       if (raf) { cancelAnimationFrame(raf); raf = 0; }
@@ -982,13 +1033,13 @@ window.beaconGraph3d = (function () {
         wake();
       },
       // 'all' draws every edge; 'focus' only those of the hovered or chosen node, and `subset`.
-      edges(mode, list) { edgeMode = mode; subset = list || null; relight(); },
+      edges(mode, list) { edgeMode = mode; subset = list || null; showLines(); relight(); },
       // What a script checking the page needs: each node's place on the canvas in CSS pixels
       // (null when hidden or behind the camera), the hovered and chosen nodes, whether it runs.
       inspect() {
         if (!VP) matrices();
         const b = canvas.getBoundingClientRect();
-        return { scene: scene, hovered: hovered, chosen: chosen, running: !!raf, flying: !!flight, mix: mix, fade: fade,
+        return { scene: scene, hovered: hovered, chosen: chosen, running: !!raf, flying: !!flight, mix: mix, fade: fade, yaw: cam.yaw, pitch: cam.pitch, distance: cam.d,
           nodes: nodes.map((d, i) => {
             const p = style[i * 5 + 3] > 0 ? project(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]) : null;
             return { label: d.label || null, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null, r: p ? style[i * 5 + 3] * pxPerUnit(p[2]) : 0 };
@@ -999,7 +1050,7 @@ window.beaconGraph3d = (function () {
     wake();
     return api;
   }
-  let LAST = null, PAUSED = false, SCENES = 0;
+  let LAST = null, PAUSED = false, LINES = null, SCENES = 0;
 
   return {
     supported: () => !!renderer(),

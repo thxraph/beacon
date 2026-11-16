@@ -1224,7 +1224,7 @@ window.beaconGraph = function (h) {
 
   // ---- the levels in 3D: scenes for graph3d.js from the same answers ----
   // Sizes and colours mean what they mean in 2D; the titles are the 2D <title> texts.
-  const STEEL = '#9aabbe';
+  const STEEL = '#9aabbe', LINK = '#5d7088';
 
   // Level 1: a force layout over the module edges, the modules with no edge on a ring around it.
   function modules3d(ms, edges, o) {
@@ -1233,10 +1233,10 @@ window.beaconGraph = function (h) {
     const lone = range(ms.length).filter((i) => !linked.includes(i));
     const at = new Map(linked.map((v, j) => [v, j]));
     const pos = [];
-    G3.force(linked.length, edges.map((x) => ({ a: at.get(x.a), b: at.get(x.b), w: x.e.imports > 0 ? 1 : 0.4 })), linked.map((i) => r[i]), { k: 120, pull: 0.03, gap: 24 })
+    G3.force(linked.length, edges.map((x) => ({ a: at.get(x.a), b: at.get(x.b), w: x.e.imports > 0 ? 1 : 0.4 })), linked.map((i) => r[i]), { k: 110, pull: 0.03, gap: 24, hubs: 0.35 })
       .forEach((p, j) => { pos[linked[j]] = p; });
     const inner = extent(linked.map((i) => pos[i]), linked.map((i) => r[i]));
-    const ringR = Math.max(inner * 1.25 + 50, lone.reduce((a, i) => a + 2 * r[i] + 16, 0) / (2 * Math.PI));
+    const ringR = Math.max(inner * 1.1 + 30, lone.reduce((a, i) => a + 2 * r[i] + 16, 0) / (2 * Math.PI));
     G3.ring(lone.length, ringR, 0).forEach((p, j) => { pos[lone[j]] = p; });
     const deg = ms.map((m, i) => o.deps(i).length + o.users(i).length);
     const nodes = ms.map((m, i) => ({
@@ -1270,19 +1270,19 @@ window.beaconGraph = function (h) {
   // on the right, joined to the near side of the files.
   function module3d(v, name, ctx) {
     const files = v.files, n = files.length;
-    const r = files.map((f) => Math.min(13, 3 + 1.6 * Math.log2(1 + f.in + f.out)));
+    const r = files.map((f) => Math.min(17, 4 + 2.1 * Math.log2(1 + f.in + f.out)));
     const deg = new Array(n).fill(0);
     for (const [a, b] of v.edges) { deg[a]++; deg[b]++; }
     const linked = range(n).filter((i) => deg[i]), lone = range(n).filter((i) => !deg[i]);
-    for (const i of lone) r[i] = Math.min(r[i], 8);
+    for (const i of lone) r[i] = Math.min(r[i], 10);
     const at = new Map(linked.map((x, j) => [x, j]));
     const pos = [];
-    G3.force(linked.length, v.edges.map(([a, b]) => ({ a: at.get(a), b: at.get(b) })), linked.map((i) => r[i]), { k: 44, pull: 0.05, gap: 8 })
+    G3.force(linked.length, v.edges.map(([a, b]) => ({ a: at.get(a), b: at.get(b) })), linked.map((i) => r[i]), { k: 50, pull: 0.05, gap: 10 })
       .forEach((p, j) => { pos[linked[j]] = p; });
     const inner = extent(linked.map((i) => pos[i]), linked.map((i) => r[i]));
     // The side's lines meet where most of the files are, not at the farthest one.
     const dists = linked.map((i) => Math.hypot(pos[i][0], pos[i][1], pos[i][2])).sort((a, b) => a - b);
-    const core = dists.length ? dists[Math.floor(dists.length * 0.6)] : 0;
+    const core = dists.length ? dists[Math.floor(dists.length * 0.35)] : 0;
     const shellR = lone.length ? Math.max(inner * 1.2 + 30, Math.sqrt(lone.length) * 22 / (2 * Math.sqrt(Math.PI)) * 2) : inner;
     G3.sphere(lone.length, shellR).forEach((p, j) => { pos[lone[j]] = p; });
     const nodes = files.map((f, i) => {
@@ -1294,7 +1294,7 @@ window.beaconGraph = function (h) {
     });
     const lines = v.edges.map(([a, b]) => ({ a: a, b: b, w: 1 }));
     const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
-    const reach = Math.max(inner, shellR) * 1.3 + 60;
+    const reach = Math.max(inner, shellR) * 1.08 + 50;
     const marks = [];
     sides.forEach((list, s) => {
       if (!list.length) return;
@@ -1302,16 +1302,18 @@ window.beaconGraph = function (h) {
       // A point at the files' near side where the side's lines meet.
       const hub = nodes.length;
       nodes.push({ x: sign * core, y: 0, z: 0, r: 0 });
-      cap(list.length, reach, sign, 1.3).forEach((p, k) => {
+      const spots = cap(list.length, reach, sign, 1.2);
+      spots.forEach((p, k) => {
         const o = list[k], j = nodes.length;
         const words = (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
         const go = o.module ? () => ctx.go('module', o.module) : null;
         nodes.push({ x: p[0], y: p[1], z: p[2], r: 10 + 1.5 * Math.log2(1 + o.in + o.out), color: STEEL, bright: 0.45,
-          label: clip(o.module || '(no module)', 24), sub: 'in ' + num(o.in) + ' · out ' + num(o.out), rank: 1e6 - o.in - o.out,
+          label: clip(o.module || '(no module)', 24), sub: 'in ' + num(o.in) + ' · out ' + num(o.out), rank: 1e6 - o.in - o.out, pin: true,
           title: words, aria: o.module ? 'module ' + o.module + ', ' + words : words, choose: go, open: go });
-        lines.push(s === 0 ? { a: j, b: hub, w: Math.min(5, 1 + 0.7 * Math.log2(1 + o.in)) } : { a: hub, b: j, w: Math.min(5, 1 + 0.7 * Math.log2(1 + o.out)) });
+        lines.push(s === 0 ? { a: j, b: hub, w: Math.min(5, 1 + 0.7 * Math.log2(1 + o.in)), color: LINK } : { a: hub, b: j, w: Math.min(5, 1 + 0.7 * Math.log2(1 + o.out)), color: LINK });
       });
-      marks.push({ x: sign * reach * 0.8, y: -reach * 0.8, z: 0, text: s === 0 ? 'modules importing it' : 'modules it imports' });
+      const top = Math.max(...spots.map((q) => q[1])) + 30;
+      marks.push({ x: sign * Math.max(...spots.map((q) => Math.abs(q[0]))), y: top, z: 0, text: s === 0 ? 'modules importing it' : 'modules it imports' });
     });
     if (lone.length) marks.push({ x: 0, y: -shellR - 16, z: 0, text: 'no imports among these files (' + lone.length + ')' });
     const legend = [legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'), legendKey(STEEL, 'other module'),
@@ -1319,7 +1321,7 @@ window.beaconGraph = function (h) {
     if (lone.length) legend.push(textKey('outer shell: no imports among these files'));
     return {
       scene: { label: 'Files of module ' + name + ' in 3D and the modules around it; the lists beside it have the same content',
-        nodes: nodes, edges: lines, marks: marks, labels: 12 + v.outside.length, angle: [0.18, 0.2] },
+        nodes: nodes, edges: lines, marks: marks, labels: 12, angle: [0.18, 0.2] },
       legend: legend,
       note: 'Sphere size grows with a file\'s imports in and out; names are shown for the 12 files with most imports and for the one under the pointer. ' +
         'The large dim spheres are the other modules: on the left those importing this one, on the right those it imports. ' +
@@ -1335,11 +1337,15 @@ window.beaconGraph = function (h) {
     const sr = v.symbols.map((s) => 3.5 + 1.5 * Math.log2(1 + s.uses + s.used_by));
     // Rings from the inside out, each holding as many symbols as its length allows.
     let k = 0, ringR = 64, outer = 30, turn = 0;
+    const loops = [];
     while (k < v.symbols.length) {
       const room = Math.max(6, Math.floor(2 * Math.PI * ringR / 30));
       const part = v.symbols.slice(k, k + room);
-      // A ring in the plane facing the opening view, each one turned a little from the last.
-      G3.ring(part.length, ringR, 0).map(([x, , z]) => [x * Math.cos(turn) - z * Math.sin(turn), z * Math.cos(turn) + x * Math.sin(turn) * 0.3, x * Math.sin(turn) * 0.2]).forEach((p, j) => {
+      // A ring in the plane facing the opening view, each one turned a little from the last,
+      // with its orbit drawn.
+      const t = turn, plane = ([x, , z]) => [x * Math.cos(t) - z * Math.sin(t), z * Math.cos(t) + x * Math.sin(t) * 0.3, x * Math.sin(t) * 0.2];
+      loops.push(G3.ring(96, ringR, 0).map(plane));
+      G3.ring(part.length, ringR, 0).map(plane).forEach((p, j) => {
         const s = part[j], i = k + j, go = () => ctx.go('symbol', s.target);
         const words = symName(s) + ': ' + s.kind + ', ' + lines(s) + (s.exported ? ', exported' : '') + '; uses ' + num(s.uses) + ', used by ' + num(s.used_by);
         nodes.push({ x: p[0], y: p[1], z: p[2], r: sr[i], color: s.exported ? PALETTE[1] : PALETTE[0], label: clip(symName(s), 22),
@@ -1364,7 +1370,7 @@ window.beaconGraph = function (h) {
     });
     return {
       scene: { label: 'File ' + v.path + ' in 3D with its symbols, the files that import it and the files it imports; the lists beside it have the same content',
-        nodes: nodes, edges: lines3, marks: marks, labels: 24, angle: [0.18, 0.2] },
+        nodes: nodes, edges: lines3, marks: marks, loops: loops, labels: 24, angle: [0.18, 0.2] },
       legend: [legendKey(PALETTE[2], 'the file'), legendKey(PALETTE[1], 'exported symbol'), legendKey(PALETTE[0], 'other symbol'), legendKey(STEEL, 'file'),
         lineKey('', 'imports'), textKey('symbol size: uses and users')],
       note: 'The file in the middle with its symbols on rings around it; on the left the files that import it, on the right the files it imports. ' +
