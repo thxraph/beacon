@@ -231,8 +231,9 @@ window.beaconGraph3d = (function () {
   }
   // A 3D force layout: a start on a Fibonacci sphere with the most connected nodes nearest the
   // middle, then `steps` rounds of repulsion between all nodes, springs along edges and a pull
-  // to the middle, and overlaps pushed apart at the end. All pairs each round: meant for up to
-  // about a thousand nodes. Returns [x, y, z] per node.
+  // to the middle, and overlaps pushed apart at the end. With `heights` (a number per node, or
+  // null), each node is also pulled towards that height, so a direction can read top to bottom.
+  // All pairs each round: meant for up to about a thousand nodes. Returns [x, y, z] per node.
   function force(n, edges, r, opts) {
     const o = opts || {};
     const K = o.k || 34, STEPS = o.steps || 300, PULL = o.pull || 0.05;
@@ -270,6 +271,7 @@ window.beaconGraph3d = (function () {
         dx[i] -= x[i] * PULL; dy[i] -= y[i] * PULL; dz[i] -= z[i] * PULL;
         const m = Math.hypot(dx[i], dy[i], dz[i]);
         if (m > 0) { const s = Math.min(m, t) / m; x[i] += dx[i] * s; y[i] += dy[i] * s; z[i] += dz[i] * s; }
+        if (o.heights && o.heights[i] !== null) y[i] += (o.heights[i] - y[i]) * (o.lift || 0.3);
       }
     }
     const p = Array.from({ length: n }, (_, i) => [x[i], y[i], z[i]]);
@@ -396,7 +398,9 @@ window.beaconGraph3d = (function () {
       return out;
     }
     // The chart: four rings and twelve spokes on a plane under the scene; then the scene's loops.
-    const chartY = box[1] - rad * 0.06, chartR = rad * 0.72;
+    // Sized to where most of the scene stands, not to its farthest node.
+    const spread = nodes.filter((d) => d.r > 0).map((d) => Math.hypot(d.x - mid[0], d.z - mid[2]) + d.r).sort((a, b) => a - b);
+    const chartY = box[1] - rad * 0.06, chartR = Math.max(rad * 0.3, Math.min(rad, (spread[Math.floor(spread.length * 0.8)] || rad) * 1.15));
     function gridData() {
       const out = [], y = chartY, R = chartR;
       const at = (r, a) => [mid[0] + r * Math.cos(a), y, mid[2] + r * Math.sin(a)];
@@ -516,7 +520,7 @@ window.beaconGraph3d = (function () {
     // The opening flight, once the canvas has its size: from the last scene's angle, close in,
     // out to the whole scene; the first scene of the page comes in from afar.
     function opening() {
-      const want = opts.angle || (LAST ? [LAST.yaw, clamp(LAST.pitch, 0.15, 0.5)] : [0.5, 0.32]);
+      const want = opts.angle || (LAST ? [LAST.yaw, clamp(LAST.pitch, 0.12, 0.42)] : [0.5, 0.26]);
       const yaw = want[0], pitch = want[1], d = fitDist(yaw, pitch);
       if (reduced()) { Object.assign(cam, { d: d, yaw: yaw, pitch: pitch }); return; }
       fade = 0;
@@ -692,11 +696,12 @@ window.beaconGraph3d = (function () {
         const p = project(k.x, k.y, k.z);
         if (!p) continue;
         ctx.font = '10px ' + C.mono;
-        const w = ctx.measureText(k.text).width, b = [p[0] - w / 2 - 3, p[1] - 11, p[0] + w / 2 + 3, p[1] + 4];
+        const text = k.text.toUpperCase(), w = ctx.measureText(text).width, x = clamp(p[0], w / 2 + 6, W - w / 2 - 6);
+        const b = [x - w / 2 - 3, p[1] - 11, x + w / 2 + 3, p[1] + 4];
         ctx.globalAlpha = fade * (1 - fogAt(p[2]) * 0.6) * (focusOn() ? 0.5 : 1);
         ctx.fillStyle = C.muted;
         ctx.textAlign = 'center';
-        ctx.fillText(k.text.toUpperCase(), p[0], p[1]);
+        ctx.fillText(text, x, p[1]);
         placed.push(b);
       }
       for (const g of groups) {

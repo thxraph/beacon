@@ -54,5 +54,6 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0032](decisions/0032-impact-of-the-uncommitted-change.md) | `impact --changed` compares the working tree with `HEAD` symbol by symbol and answers with the users of what changed and the tests to run |
 | [0033](decisions/0033-pre-tool-hook-hints-and-briefs.md) | A `PreToolUse` hook adds a short note with Beacon's pointers beside a search for a known name or a whole read of a large file, and appends a brief to a subagent's prompt, under hard caps |
 | [0034](decisions/0034-misses-report.md) | `beacon misses` counts, from Claude Code's session logs and the index, the searches and whole reads that went around Beacon and the Beacon answers that were not followed |
+| [0035](decisions/0035-graph-in-3d.md) | The Graph tab is drawn in 3D with hand-written WebGL2 (no library), the 2D drawing kept as fallback and choice, the lists unchanged, the renderer knowing nothing of the levels |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->

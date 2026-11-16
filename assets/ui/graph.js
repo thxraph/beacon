@@ -773,6 +773,35 @@ window.beaconGraph = function (h) {
     });
   }
   const extent = (p, r) => Math.max(0, ...p.map((q, i) => Math.hypot(q[0], q[1], q[2]) + r[i]));
+  // Heights by dependency for n nodes and edges a -> b (a needs b): what is needed sits low,
+  // what needs it above. Cycles are broken by the 2D layers' greedy order (sinks last, sources
+  // first, else the node with most more out than in edges); an edge going back in that order is
+  // left out, and a node's height is its longest chain of needs below it. Spread over `span`.
+  function heights(n, edges, span) {
+    const out = range(n).map(() => []), inn = range(n).map(() => []);
+    for (const e of edges) { out[e.a].push(e.b); inn[e.b].push(e.a); }
+    const left = new Set(range(n)), live = (list) => list.filter((j) => left.has(j)).length;
+    const first = [], last = [];
+    while (left.size) {
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const i of [...left]) if (left.has(i) && !live(out[i])) { left.delete(i); last.unshift(i); changed = true; }
+        for (const i of [...left]) if (left.has(i) && !live(inn[i])) { left.delete(i); first.push(i); changed = true; }
+      }
+      if (!left.size) break;
+      let best = -1, value = -Infinity;
+      for (const i of left) { const d = live(out[i]) - live(inn[i]); if (d > value) { value = d; best = i; } }
+      left.delete(best);
+      first.push(best);
+    }
+    const order = first.concat(last), at = [];
+    order.forEach((v, k) => { at[v] = k; });
+    const h = new Array(n).fill(0);
+    for (const v of order.slice().reverse()) for (const j of out[v]) if (at[j] > at[v]) h[v] = Math.max(h[v], h[j] + 1);
+    const top = Math.max(1, ...h);
+    return h.map((x) => (x / top - 0.5) * span);
+  }
   // A 3D legend entry for a line the 2D legend does not have.
   const textKey = (text) => el('span', { class: 'gmeta', text: text });
 
@@ -1226,18 +1255,25 @@ window.beaconGraph = function (h) {
   // Sizes and colours mean what they mean in 2D; the titles are the 2D <title> texts.
   const STEEL = '#9aabbe', LINK = '#5d7088';
 
-  // Level 1: a force layout over the module edges, the modules with no edge on a ring around it.
+  // Level 1: a force layout over the module edges, each module pulled to its height by
+  // dependency (what is needed low); the modules with no edge on a ring around it on the ground.
   function modules3d(ms, edges, o) {
     const r = ms.map((m) => 3 + 1.9 * Math.log2(1 + m.files));
     const linked = range(ms.length).filter((i) => edges.some((x) => x.a === i || x.b === i));
     const lone = range(ms.length).filter((i) => !linked.includes(i));
     const at = new Map(linked.map((v, j) => [v, j]));
     const pos = [];
-    G3.force(linked.length, edges.map((x) => ({ a: at.get(x.a), b: at.get(x.b), w: x.e.imports > 0 ? 1 : 0.4 })), linked.map((i) => r[i]), { k: 110, pull: 0.03, gap: 24, hubs: 0.35 })
+    const local = edges.map((x) => ({ a: at.get(x.a), b: at.get(x.b), w: x.e.imports > 0 ? 1 : 0.4 }));
+    const lift = heights(linked.length, local.filter((e, k) => edges[k].e.imports > 0), 85 * Math.sqrt(linked.length));
+    G3.force(linked.length, local, linked.map((i) => r[i]), { k: 120, pull: 0.022, gap: 24, hubs: 0.35, heights: lift, lift: 0.3 })
       .forEach((p, j) => { pos[linked[j]] = p; });
-    const inner = extent(linked.map((i) => pos[i]), linked.map((i) => r[i]));
-    const ringR = Math.max(inner * 1.1 + 30, lone.reduce((a, i) => a + 2 * r[i] + 16, 0) / (2 * Math.PI));
-    G3.ring(lone.length, ringR, 0).forEach((p, j) => { pos[lone[j]] = p; });
+    // Around where most of the modules stand, not around the farthest one.
+    const spread = linked.map((i) => Math.hypot(pos[i][0], pos[i][2]) + r[i]).sort((x, y) => x - y);
+    const inner = spread.length ? spread[Math.floor(spread.length * 0.8)] : 0;
+    const ringR = Math.max(inner * 1.2 + 40, lone.reduce((a, i) => a + 2 * r[i] + 16, 0) / (2 * Math.PI));
+    // On the ground: a module with no edge needs nothing and nothing needs it.
+    const ground = linked.length ? Math.min(...linked.map((i) => pos[i][1])) : 0;
+    G3.ring(lone.length, ringR, ground).forEach((p, j) => { pos[lone[j]] = p; });
     const deg = ms.map((m, i) => o.deps(i).length + o.users(i).length);
     const nodes = ms.map((m, i) => ({
       x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: o.color(m.kind), label: clip(m.name, 26), rank: -(deg[i] * 1000 + m.files),
@@ -1256,11 +1292,11 @@ window.beaconGraph = function (h) {
       scene: {
         label: 'Module graph in 3D: ' + ms.length + ' modules, ' + edges.length + ' edges; the lists beside it have the same content',
         nodes: nodes, edges: lines, stepChooses: true, onClear: o.unchoose,
-        marks: lone.length ? [{ x: 0, y: -Math.max(...lone.map((i) => r[i])) - 14, z: ringR, text: loneText }] : [],
+        marks: lone.length ? [{ x: 0, y: ground - Math.max(...lone.map((i) => r[i])) - 14, z: ringR, text: loneText }] : [],
       },
       legend: legend,
-      note: 'Arrows run from the module that imports to the module it needs, and pulses travel the same way. Sphere size grows with the code file count; ' +
-        'the most connected modules sit in the middle. A click or Space chooses a module, a double click or Enter opens it. ' +
+      note: 'Arrows run from the module that imports to the module it needs, and pulses travel the same way. Modules others need sit low, ' +
+        'the modules that need them above; sphere size grows with the code file count. A click or Space chooses a module, a double click or Enter opens it. ' +
         'Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through the modules, 0 fits.',
     };
   }

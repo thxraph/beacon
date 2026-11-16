@@ -49,3 +49,15 @@ Use `--release`: a debug build's times say little about the daemon users run.
 - Shell commands used in tests must exist on both systems.
 - To hold a request in a real daemon (a stopping daemon finishing a request, a page request during a shutdown), start it with `BEACON_TEST_SLEEP` set: its method `test.sleep` with `{"ms": N}` sleeps N milliseconds. Without the variable the method does not exist.
 - Windows quirk: removing a worktree whose folder is the current directory of a running shell fails with "Permission denied". Leave the folder before removing it.
+
+## The page in headless Edge
+
+The page (`beacon ui`) is checked by script in headless Edge over the DevTools protocol, against a scratch `BEACON_HOME` (an absolute path) with synthetic repos, never the real home and never another repo on the machine.
+
+- **Always** pass `--disable-extensions` and a fresh `--user-data-dir`; without them the installed extensions open their welcome pages.
+- `--headless=new --remote-debugging-port=0`: Edge writes the port it picked to `DevToolsActivePort` in the user-data folder; `http://127.0.0.1:<port>/json/list` gives the page's WebSocket address. Node 22 and later have `WebSocket` and `fetch` built in, so a driver needs no package.
+- **WebGL2 headless:** `--use-angle=swiftshader --enable-unsafe-swiftshader` gives a software context (renderer `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))`). It is slow: frame times measured with it are a floor, not the real figure. On Windows `--use-angle=d3d11 --enable-gpu --ignore-gpu-blocklist` reaches the machine's GPU from headless Edge.
+- `Emulation.setEmulatedMedia` with `prefers-reduced-motion: reduce` checks reduced motion; `Emulation.setTouchEmulationEnabled` with `Input.dispatchTouchEvent` checks touch.
+- To check the 2D fallback, refuse WebGL2 in the run, not in the page: `Page.addScriptToEvaluateOnNewDocument` with a script that makes `HTMLCanvasElement.prototype.getContext('webgl2')` return null. Context loss: `canvas.getContext('webgl2').getExtension('WEBGL_lose_context')`, then `loseContext()` and `restoreContext()`.
+- The 3D view answers scripted checks: `beaconGraph3d.inspect()` gives the current scene's number, the hovered and chosen nodes, the camera, whether it is flying or running, and each node's place on the screen; `beaconGraph3d.objects()` counts the GL buffers, arrays and programs alive (for leak checks across level changes).
+- The page's files are embedded at build time; while iterating, `Fetch.enable` on `*/graph3d.js` and the other assets with `Fetch.fulfillRequest` serves them from the working tree without a rebuild (keep the CSP header on the reply).
