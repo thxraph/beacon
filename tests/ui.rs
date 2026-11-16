@@ -585,6 +585,25 @@ roots = [\"src/*\"]
     );
     assert_eq!(js.header("cache-control"), Some("no-store"));
     assert!(js.body.contains("window.beaconGraph"), "{}", js.body);
+    // The 3D renderer is served the same way and loaded before graph.js, which uses it.
+    let three = html.find("<script src=\"/graph3d.js\"></script>");
+    let flat = html.find("<script src=\"/graph.js\"></script>");
+    assert!(
+        matches!((three, flat), (Some(a), Some(b)) if a < b),
+        "{html}"
+    );
+    let js3 = page.get("/graph3d.js");
+    assert_eq!(js3.status, 200);
+    assert_eq!(
+        js3.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        js3.header("content-security-policy"),
+        Some("default-src 'self'; frame-ancestors 'none'")
+    );
+    assert_eq!(js3.header("cache-control"), Some("no-store"));
+    assert!(js3.body.contains("window.beaconGraph3d"), "{}", js3.body);
 
     // The page tracks the repo, then names it by `repo.list`'s `repo` in every graph call.
     page.api("repo.add", json!({"path": repo.to_string_lossy()}));

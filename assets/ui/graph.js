@@ -160,25 +160,27 @@ window.beaconGraph = function (h) {
     }
     return {
       interactive: interactive,
-      node: el('div', { class: 'gcanvas' }, svg, tools),
+      node: el('div', { class: 'gcanvas' + (want3d() ? ' is3d' : '') }, svg, tools),
       svg: svg,
       layer: layer,
       setBounds(x0, y0, x1, y1) { bounds = { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) }; },
       fit: fit,
+      refit: () => fit(topMode),
       size: size,
       // Draws with `draw` now, and again whenever the canvas changes size, for drawings laid
       // out in the canvas's own shape.
       paint(draw) {
-        // Observer calls are gathered into one relayout per frame.
-        let done = size(), frame = 0;
-        draw();
+        // Observer calls are gathered into one relayout per frame. Behind the 3D view the
+        // drawing waits until it is shown.
+        let done = svg.clientWidth ? size() : null, frame = 0;
+        if (done) draw();
         const watch = new ResizeObserver(() => {
           if (frame) return;
           frame = requestAnimationFrame(() => {
             frame = 0;
             if (!svg.isConnected) { watch.disconnect(); return; }
             const now = size();
-            if (Math.abs(now[0] - done[0]) < 3 && Math.abs(now[1] - done[1]) < 3) return;
+            if (!svg.clientWidth || (done && Math.abs(now[0] - done[0]) < 3 && Math.abs(now[1] - done[1]) < 3)) return;
             done = now;
             const focused = items.includes(document.activeElement);
             items = [];
@@ -617,7 +619,7 @@ window.beaconGraph = function (h) {
     });
     if (!focus || !mine()) return;
     let node = focus === 'picker' ? picker : focus === 'search' ? finder.querySelector('input') : null;
-    if (focus === 'drawing') node = body.querySelector('.gsvg [tabindex="0"]');
+    if (focus === 'drawing') node = body.querySelector('.gcanvas.is3d canvas.g3d') || body.querySelector('.gsvg [tabindex="0"]');
     if (!node) {
       node = body.querySelector('.gside h2') || body.querySelector('h2');
       if (node) node.tabIndex = -1;
@@ -699,6 +701,110 @@ window.beaconGraph = function (h) {
       sv('path', { d: 'M1,5 H27', class: 'edge ' + cls })), el('span', { text: text }));
   }
 
+  // ---- 2D or 3D ----
+  // The drawing panel shows the level in 3D (graph3d.js) when WebGL2 works and 3D is chosen,
+  // the default; else the 2D drawing. The choice is kept in localStorage. `build()` makes
+  // {scene, legend, note} from the level's answer, once, the first time 3D is shown; the
+  // scene's nodes carry the same choose and open functions as the 2D drawing.
+  const G3 = window.beaconGraph3d;
+  const MODE = 'beacon-graph-mode';
+  let use3d = true;
+  try { use3d = localStorage.getItem(MODE) !== '2d'; } catch (e) { /* the default */ }
+  const want3d = () => use3d && !!G3 && G3.supported();
+  function mount(c, build) {
+    const box = c.node, section = box.closest('.gdraw'), legend = section.querySelector('.legend');
+    for (const k of legend.children) k.classList.add('only2d');
+    for (const k of section.querySelectorAll('.panel-foot')) k.classList.add('only2d');
+    const tools2d = box.querySelector('.gtools');
+    const note = el('p', { class: 'g3d-note small', role: 'status' });
+    const b2 = el('button', { type: 'button', text: '2D', title: 'The flat drawing' });
+    const b3 = el('button', { type: 'button', text: '3D', title: 'The drawing in 3D' });
+    const slot = el('div', { class: 'gslot' }, tools2d);
+    box.append(note, el('div', { class: 'gbar' }, slot, el('div', { class: 'seg', role: 'group', 'aria-label': 'Drawing' }, b2, b3)));
+    // A move started in the 3D view keeps the focus in the drawing, as one from a 2D node does.
+    const run = (f) => (f ? () => { from = 'drawing'; try { f(); } finally { from = null; } } : null);
+    let view = null, built = null, chosen = -1;
+    function show(three, why) {
+      if (view) { view.destroy(); view.node.remove(); view = null; }
+      if (three && !want3d()) { three = false; why = why || (use3d && G3 ? 'none' : null); }
+      if (three) {
+        if (!built) {
+          built = build();
+          legend.append(...built.legend.map((k) => { k.classList.add('only3d'); return k; }));
+          section.append(el('p', { class: 'panel-foot small only3d', text: built.note }));
+        }
+        const nodes = built.scene.nodes.map((d) => {
+          const choose = run(d.choose);
+          return Object.assign({}, d, { choose: choose, open: d.open === d.choose ? choose : run(d.open) });
+        });
+        view = G3.view(Object.assign({}, built.scene, { nodes: nodes, onLost: () => show(false, 'lost') }));
+        if (view) {
+          box.prepend(view.node);
+          slot.replaceChildren(view.tools);
+          if (chosen >= 0) view.choose(chosen);
+        } else { three = false; why = 'none'; }
+      }
+      if (!three) slot.replaceChildren(tools2d);
+      box.classList.toggle('is3d', three);
+      section.classList.toggle('is3d', three);
+      b2.setAttribute('aria-pressed', String(!three));
+      b3.setAttribute('aria-pressed', String(three));
+      b3.disabled = !!why;
+      note.textContent = why ? '3D is not available in this browser.' : '';
+      if (!three) c.refit();
+    }
+    const pick = (three) => {
+      use3d = three;
+      try { localStorage.setItem(MODE, three ? '3d' : '2d'); } catch (e) { /* kept for this page only */ }
+      show(three);
+    };
+    b2.addEventListener('click', () => pick(false));
+    b3.addEventListener('click', () => pick(true));
+    show(want3d(), use3d && G3 && !G3.supported() ? 'none' : null);
+    return { choose(i) { chosen = i; if (view) view.choose(i); } };
+  }
+  // Points on a cap of a sphere of radius d around the direction (sign, 0, 0): a sunflower,
+  // the first point in the middle.
+  function cap(n, d, sign, most) {
+    const spread = Math.min(most || 1.05, 0.22 + 0.13 * Math.sqrt(n));
+    return range(n).map((j) => {
+      const a = n === 1 ? 0 : spread * Math.sqrt((j + 0.5) / n), b = j * 2.399963;
+      return [sign * d * Math.cos(a), d * Math.sin(a) * Math.cos(b), d * Math.sin(a) * Math.sin(b)];
+    });
+  }
+  const extent = (p, r) => Math.max(0, ...p.map((q, i) => Math.hypot(q[0], q[1], q[2]) + r[i]));
+  // Heights by dependency for n nodes and edges a -> b (a needs b): what is needed sits low,
+  // what needs it above. Cycles are broken by the 2D layers' greedy order (sinks last, sources
+  // first, else the node with most more out than in edges); an edge going back in that order is
+  // left out, and a node's height is its longest chain of needs below it. Spread over `span`.
+  function heights(n, edges, span) {
+    const out = range(n).map(() => []), inn = range(n).map(() => []);
+    for (const e of edges) { out[e.a].push(e.b); inn[e.b].push(e.a); }
+    const left = new Set(range(n)), live = (list) => list.filter((j) => left.has(j)).length;
+    const first = [], last = [];
+    while (left.size) {
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const i of [...left]) if (left.has(i) && !live(out[i])) { left.delete(i); last.unshift(i); changed = true; }
+        for (const i of [...left]) if (left.has(i) && !live(inn[i])) { left.delete(i); first.push(i); changed = true; }
+      }
+      if (!left.size) break;
+      let best = -1, value = -Infinity;
+      for (const i of left) { const d = live(out[i]) - live(inn[i]); if (d > value) { value = d; best = i; } }
+      left.delete(best);
+      first.push(best);
+    }
+    const order = first.concat(last), at = [];
+    order.forEach((v, k) => { at[v] = k; });
+    const h = new Array(n).fill(0);
+    for (const v of order.slice().reverse()) for (const j of out[v]) if (at[j] > at[v]) h[v] = Math.max(h[v], h[j] + 1);
+    const top = Math.max(1, ...h);
+    return h.map((x) => (x / top - 0.5) * span);
+  }
+  // A 3D legend entry for a line the 2D legend does not have.
+  const textKey = (text) => el('span', { class: 'gmeta', text: text });
+
   // ---- level 1: the modules ----
   function showModules(ctx, v, chosenName) {
     ctx.crumbs([]);
@@ -733,6 +839,7 @@ window.beaconGraph = function (h) {
     const deps = (i) => edges.filter((x) => x.a === i);
     const users = (i) => edges.filter((x) => x.b === i);
     let light = () => {}, chosen = -1;
+    const m3 = mount(c, () => modules3d(ms, edges, { color, kinds, style, needs, deps, users, choose, unchoose, go: (name) => ctx.go('module', name) }));
     // Modules with a drawn edge are laid out in layers, the others in a grid beside or under them.
     const linked = range(ms.length).filter((i) => edges.some((x) => x.a === i || x.b === i));
     const lone = range(ms.length).filter((i) => !linked.includes(i));
@@ -814,6 +921,7 @@ window.beaconGraph = function (h) {
     function choose(i) {
       chosen = i;
       light(i);
+      m3.choose(i);
       const m = ms[i];
       history.replaceState(null, '', address(ctx.repo, 'modules', m.name));
       const d = deps(i), u = users(i);
@@ -826,8 +934,16 @@ window.beaconGraph = function (h) {
           el('h3', { text: 'Used by (' + u.length + ')' }),
           u.length ? glist(u.map((x) => entry(x.e.from, x.e))) : el('p', { class: 'muted', text: 'nothing' }))));
     }
+    const hint = 'Choose a module in the drawing or the list to see what it depends on and what depends on it.';
+    // Escape in the 3D view clears the choice.
+    function unchoose() {
+      chosen = -1;
+      light(-1);
+      history.replaceState(null, '', address(ctx.repo, 'modules'));
+      detail.replaceChildren(sentence(hint));
+    }
     if (at.has(chosenName)) choose(at.get(chosenName));
-    else detail.append(sentence('Choose a module in the drawing or the list to see what it depends on and what depends on it.'));
+    else detail.append(sentence(hint));
   }
 
   // ---- level 2: one module's files ----
@@ -856,6 +972,7 @@ window.beaconGraph = function (h) {
         panel('Files (' + num(n) + ')', null, glist(files.map((f) => [open(f.path, () => ctx.go('file', f.path)),
           meta(f.kind + ' · ' + plural(f.symbols, 'symbol') + ' · imported by ' + num(f.in) + ' · imports ' + num(f.out))]))),
         outsideList));
+    mount(c, () => module3d(v, name, ctx));
     // The groups' force layouts do not depend on the canvas, so they are made once.
     const pairs = v.edges.map(([a, b]) => ({ a: a, b: b }));
     const radius = files.map((f) => Math.min(13, 3 + 1.6 * Math.log2(1 + f.in + f.out)));
@@ -1020,6 +1137,7 @@ window.beaconGraph = function (h) {
         meta(s.kind + (s.exported ? ', exported' : '') + ' · ' + lines(s) + ' · uses ' + num(s.uses) + ' · used by ' + num(s.used_by))])), 'No symbols.', 'symbols'),
       listPanel('Imported by', v.importers, v.importers_total, (xs) => glist(xs.map(fileEntry)), 'No indexed file imports it.', 'files'),
       listPanel('Imports', v.imports, v.imports_total, (xs) => glist(xs.map(fileEntry)), 'It imports no indexed file.', 'files')));
+    mount(c, () => file3d(v, ctx));
     c.fit(true);
   }
 
@@ -1129,7 +1247,214 @@ window.beaconGraph = function (h) {
           el('div', { class: 'row gpointer' }, el('code', { class: 'path', text: s.pointer }), copy)), box)),
       listPanel('Used by', v.used_by, v.used_by_total, grouped, 'Nothing Beacon resolves uses it.', 'users'),
       listPanel('Uses', v.uses, v.uses_total, grouped, 'It uses nothing Beacon resolves.', 'symbols or files')));
+    mount(c, () => symbol3d(v, ctx));
     c.fit(true);
+  }
+
+  // ---- the levels in 3D: scenes for graph3d.js from the same answers ----
+  // Sizes and colours mean what they mean in 2D; the titles are the 2D <title> texts.
+  const STEEL = '#9aabbe', LINK = '#5d7088';
+
+  // Level 1: a force layout over the module edges, each module pulled to its height by
+  // dependency (what is needed low); the modules with no edge on a ring around it on the ground.
+  function modules3d(ms, edges, o) {
+    const r = ms.map((m) => 3 + 1.9 * Math.log2(1 + m.files));
+    const linked = range(ms.length).filter((i) => edges.some((x) => x.a === i || x.b === i));
+    const lone = range(ms.length).filter((i) => !linked.includes(i));
+    const at = new Map(linked.map((v, j) => [v, j]));
+    const pos = [];
+    const local = edges.map((x) => ({ a: at.get(x.a), b: at.get(x.b), w: x.e.imports > 0 ? 1 : 0.4 }));
+    const lift = heights(linked.length, local.filter((e, k) => edges[k].e.imports > 0), 85 * Math.sqrt(linked.length));
+    G3.force(linked.length, local, linked.map((i) => r[i]), { k: 120, pull: 0.022, gap: 24, hubs: 0.35, heights: lift, lift: 0.3 })
+      .forEach((p, j) => { pos[linked[j]] = p; });
+    // Around where most of the modules stand, not around the farthest one.
+    const spread = linked.map((i) => Math.hypot(pos[i][0], pos[i][2]) + r[i]).sort((x, y) => x - y);
+    const inner = spread.length ? spread[Math.floor(spread.length * 0.8)] : 0;
+    const ringR = Math.max(inner * 1.2 + 40, lone.reduce((a, i) => a + 2 * r[i] + 16, 0) / (2 * Math.PI));
+    // On the ground: a module with no edge needs nothing and nothing needs it.
+    const ground = linked.length ? Math.min(...linked.map((i) => pos[i][1])) : 0;
+    G3.ring(lone.length, ringR, ground).forEach((p, j) => { pos[lone[j]] = p; });
+    const deg = ms.map((m, i) => o.deps(i).length + o.users(i).length);
+    const nodes = ms.map((m, i) => ({
+      x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: o.color(m.kind), label: clip(m.name, 26), rank: -(deg[i] * 1000 + m.files),
+      title: m.name + '\n' + figures(m) + '\ndepends on ' + plural(o.deps(i).length, 'module') + ', used by ' + plural(o.users(i).length, 'module'),
+      aria: 'module ' + m.name + ', ' + figures(m), choose: () => o.choose(i), open: () => o.go(m.name),
+    }));
+    const lines = edges.map(({ a, b, e }) => ({ a: a, b: b, w: e.imports > 0 ? Math.min(6, 1 + 0.8 * Math.log2(e.imports)) : 1,
+      kind: o.style(e) === 'undeclared' ? 'dashed' : o.style(e) === 'unused' ? 'dotted' : 'solid' }));
+    const loneText = 'no import to or from another module (' + lone.length + ')';
+    const legend = o.kinds.slice(0, KIND_COLORS.length).map((k) => legendKey(o.color(k), k));
+    if (o.kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(legendKey(GREY, o.kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    legend.push(lineKey('', 'imports; width by count, pulses run to the module needed'));
+    if (o.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
+    if (lone.length) legend.push(textKey('outer ring: ' + loneText));
+    return {
+      scene: {
+        label: 'Module graph in 3D: ' + ms.length + ' modules, ' + edges.length + ' edges; the lists beside it have the same content',
+        nodes: nodes, edges: lines, stepChooses: true, onClear: o.unchoose,
+        marks: lone.length ? [{ x: 0, y: ground - Math.max(...lone.map((i) => r[i])) - 14, z: ringR, text: loneText }] : [],
+      },
+      legend: legend,
+      note: 'Arrows run from the module that imports to the module it needs, and pulses travel the same way. Modules others need sit low, ' +
+        'the modules that need them above; sphere size grows with the code file count. A click or Space chooses a module, a double click or Enter opens it. ' +
+        'Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through the modules, 0 fits.',
+    };
+  }
+
+  // Level 2: the module's files by forces, the files with no import among them on a shell, the
+  // other modules as large dim spheres: those importing this one on the left, those it imports
+  // on the right, joined to the near side of the files.
+  function module3d(v, name, ctx) {
+    const files = v.files, n = files.length;
+    const r = files.map((f) => Math.min(17, 4 + 2.1 * Math.log2(1 + f.in + f.out)));
+    const deg = new Array(n).fill(0);
+    for (const [a, b] of v.edges) { deg[a]++; deg[b]++; }
+    const linked = range(n).filter((i) => deg[i]), lone = range(n).filter((i) => !deg[i]);
+    for (const i of lone) r[i] = Math.min(r[i], 10);
+    const at = new Map(linked.map((x, j) => [x, j]));
+    const pos = [];
+    G3.force(linked.length, v.edges.map(([a, b]) => ({ a: at.get(a), b: at.get(b) })), linked.map((i) => r[i]), { k: 50, pull: 0.05, gap: 10 })
+      .forEach((p, j) => { pos[linked[j]] = p; });
+    const inner = extent(linked.map((i) => pos[i]), linked.map((i) => r[i]));
+    // The side's lines meet where most of the files are, not at the farthest one.
+    const dists = linked.map((i) => Math.hypot(pos[i][0], pos[i][1], pos[i][2])).sort((a, b) => a - b);
+    const core = dists.length ? dists[Math.floor(dists.length * 0.35)] : 0;
+    const shellR = lone.length ? Math.max(inner * 1.2 + 30, Math.sqrt(lone.length) * 22 / (2 * Math.sqrt(Math.PI)) * 2) : inner;
+    G3.sphere(lone.length, shellR).forEach((p, j) => { pos[lone[j]] = p; });
+    const nodes = files.map((f, i) => {
+      const go = () => ctx.go('file', f.path);
+      return { x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: FILE_COLORS[f.kind] || GREY, label: clip(base(f.path), 28),
+        rank: deg[i] ? -deg[i] : undefined,
+        title: f.path + '\n' + f.kind + ', ' + plural(f.symbols, 'symbol') + '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file'),
+        aria: 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, choose: go, open: go };
+    });
+    const lines = v.edges.map(([a, b]) => ({ a: a, b: b, w: 1 }));
+    const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
+    const reach = Math.max(inner, shellR) * 1.08 + 50;
+    const marks = [];
+    sides.forEach((list, s) => {
+      if (!list.length) return;
+      const sign = s === 0 ? -1 : 1;
+      // A point at the files' near side where the side's lines meet.
+      const hub = nodes.length;
+      nodes.push({ x: sign * core, y: 0, z: 0, r: 0 });
+      const spots = cap(list.length, reach, sign, 1.2);
+      spots.forEach((p, k) => {
+        const o = list[k], j = nodes.length;
+        const words = (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
+        const go = o.module ? () => ctx.go('module', o.module) : null;
+        nodes.push({ x: p[0], y: p[1], z: p[2], r: 10 + 1.5 * Math.log2(1 + o.in + o.out), color: STEEL, bright: 0.45,
+          label: clip(o.module || '(no module)', 24), sub: 'in ' + num(o.in) + ' · out ' + num(o.out), rank: 1e6 - o.in - o.out, pin: true,
+          title: words, aria: o.module ? 'module ' + o.module + ', ' + words : words, choose: go, open: go });
+        lines.push(s === 0 ? { a: j, b: hub, w: Math.min(5, 1 + 0.7 * Math.log2(1 + o.in)), color: LINK } : { a: hub, b: j, w: Math.min(5, 1 + 0.7 * Math.log2(1 + o.out)), color: LINK });
+      });
+      const top = Math.max(...spots.map((q) => q[1])) + 30;
+      marks.push({ x: sign * Math.max(...spots.map((q) => Math.abs(q[0]))), y: top, z: 0, text: s === 0 ? 'modules importing it' : 'modules it imports' });
+    });
+    if (lone.length) marks.push({ x: 0, y: -shellR - 16, z: 0, text: 'no imports among these files (' + lone.length + ')' });
+    const legend = [legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'), legendKey(STEEL, 'other module'),
+      lineKey('', 'imports; pulses run to the file needed')];
+    if (lone.length) legend.push(textKey('outer shell: no imports among these files'));
+    return {
+      scene: { label: 'Files of module ' + name + ' in 3D and the modules around it; the lists beside it have the same content',
+        nodes: nodes, edges: lines, marks: marks, labels: 12, angle: [0.18, 0.2] },
+      legend: legend,
+      note: 'Sphere size grows with a file\'s imports in and out; names are shown for the 12 files with most imports and for the one under the pointer. ' +
+        'The large dim spheres are the other modules: on the left those importing this one, on the right those it imports. ' +
+        'A click or Enter opens a file or a module. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
+    };
+  }
+
+  // Level 3: the file in the middle, its symbols on rings around it, the files importing it in a
+  // fan on the left and the files it imports on the right.
+  function file3d(v, ctx) {
+    const nodes = [{ x: 0, y: 0, z: 0, r: 15, color: PALETTE[2], label: clip(base(v.path), 40), sub: v.kind + ' · ' + plural(v.lines, 'line'), rank: -1e9,
+      title: v.path + '\n' + (v.module ? 'module ' + v.module + ' · ' : '') + v.kind + ' · ' + plural(v.lines, 'line') + ' · ' + plural(v.symbols_total, 'symbol') }];
+    const sr = v.symbols.map((s) => 3.5 + 1.5 * Math.log2(1 + s.uses + s.used_by));
+    // Rings from the inside out, each holding as many symbols as its length allows.
+    let k = 0, ringR = 64, outer = 30, turn = 0;
+    const loops = [];
+    while (k < v.symbols.length) {
+      const room = Math.max(6, Math.floor(2 * Math.PI * ringR / 30));
+      const part = v.symbols.slice(k, k + room);
+      // A ring in the plane facing the opening view, each one turned a little from the last,
+      // with its orbit drawn.
+      const t = turn, plane = ([x, , z]) => [x * Math.cos(t) - z * Math.sin(t), z * Math.cos(t) + x * Math.sin(t) * 0.3, x * Math.sin(t) * 0.2];
+      loops.push(G3.ring(96, ringR, 0).map(plane));
+      G3.ring(part.length, ringR, 0).map(plane).forEach((p, j) => {
+        const s = part[j], i = k + j, go = () => ctx.go('symbol', s.target);
+        const words = symName(s) + ': ' + s.kind + ', ' + lines(s) + (s.exported ? ', exported' : '') + '; uses ' + num(s.uses) + ', used by ' + num(s.used_by);
+        nodes.push({ x: p[0], y: p[1], z: p[2], r: sr[i], color: s.exported ? PALETTE[1] : PALETTE[0], label: clip(symName(s), 22),
+          rank: -1000 - s.uses - s.used_by, title: words, aria: 'symbol ' + words, choose: go, open: go });
+      });
+      outer = ringR;
+      k += part.length;
+      ringR += 34;
+      turn += 0.35;
+    }
+    const lines3 = [], marks = [];
+    const reach = outer + 120;
+    [[v.importers, v.importers_total, -1], [v.imports, v.imports_total, 1]].forEach(([list, total, sign]) => {
+      cap(list.length, reach, sign).forEach((p, j) => {
+        const f = list[j], i = nodes.length, go = () => ctx.go('file', f.path);
+        nodes.push({ x: p[0], y: p[1], z: p[2], r: 7, color: STEEL, label: clip(base(f.path), 28), sub: f.module || undefined, rank: 0,
+          title: f.path + (f.module ? '\nmodule ' + f.module : ''), aria: 'file ' + f.path, choose: go, open: go });
+        lines3.push(sign < 0 ? { a: i, b: 0, w: 1.5 } : { a: 0, b: i, w: 1.5 });
+      });
+      const more = total > list.length ? ', ' + num(total - list.length) + ' more in the list' : '';
+      marks.push({ x: sign * reach, y: -reach * 0.5, z: 0, text: (sign < 0 ? 'imported by (' : 'imports (') + num(total) + more + ')' });
+    });
+    return {
+      scene: { label: 'File ' + v.path + ' in 3D with its symbols, the files that import it and the files it imports; the lists beside it have the same content',
+        nodes: nodes, edges: lines3, marks: marks, loops: loops, labels: 24, angle: [0.18, 0.2] },
+      legend: [legendKey(PALETTE[2], 'the file'), legendKey(PALETTE[1], 'exported symbol'), legendKey(PALETTE[0], 'other symbol'), legendKey(STEEL, 'file'),
+        lineKey('', 'imports'), textKey('symbol size: uses and users')],
+      note: 'The file in the middle with its symbols on rings around it; on the left the files that import it, on the right the files it imports. ' +
+        'A click or Enter opens a symbol, or recentres on a file. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
+    };
+  }
+
+  // Level 4: the symbol in the middle, what uses it on the left and what it uses on the right,
+  // several from one file inside a shell named after the file.
+  function symbol3d(v, ctx) {
+    const s = v.symbol;
+    const nodes = [{ x: 0, y: 0, z: 0, r: 14, color: PALETTE[2], label: clip(symName(s), 40), sub: s.kind + (s.name === null ? '' : ' · ' + lines(s)), rank: -1e9,
+      title: symName(s) + '\n' + s.kind + (s.exported ? ', exported' : '') + (s.name === null ? '' : ' · ' + lines(s)) + (s.module ? ' · module ' + s.module : '') + '\n' + s.path }];
+    const lines4 = [], groups = [], marks = [];
+    [[v.used_by, v.used_by_total, -1], [v.uses, v.uses_total, 1]].forEach(([list, total, sign]) => {
+      const byFile = [];
+      for (const x of list) {
+        if (!byFile.length || byFile[byFile.length - 1].path !== x.path) byFile.push({ path: x.path, module: x.module, nodes: [] });
+        byFile[byFile.length - 1].nodes.push(x);
+      }
+      const reach = 120 + 16 * Math.sqrt(list.length);
+      const size = byFile.map((grp) => (grp.nodes.length > 1 ? 9 + 7 * Math.sqrt(grp.nodes.length) : 0));
+      const centres = cap(byFile.length, reach, sign);
+      G3.separate(centres, size.map((x) => x + 18), 8);
+      centres.forEach((p, g) => {
+        const grp = byFile[g], many = grp.nodes.length > 1;
+        const gr = size[g];
+        const spots = many ? G3.sphere(grp.nodes.length, gr, p) : [p];
+        if (many) groups.push({ x: p[0], y: p[1], z: p[2], r: gr + 10, color: STEEL, label: base(grp.path) });
+        grp.nodes.forEach((x, j) => {
+          const i = nodes.length, go = () => ctx.go('symbol', x.target);
+          const words = symName(x) + ' (' + x.kind + ') in ' + x.path + (x.name === null ? '' : ', ' + lines(x)) + (x.module ? ', module ' + x.module : '');
+          nodes.push({ x: spots[j][0], y: spots[j][1], z: spots[j][2], r: 6, color: x.name === null ? GREY : PALETTE[0], label: clip(symName(x), 24),
+            sub: many && j ? undefined : base(x.path), rank: -10, title: words, aria: words, choose: go, open: go });
+          lines4.push(sign < 0 ? { a: i, b: 0, w: 1.4 } : { a: 0, b: i, w: 1.4 });
+        });
+      });
+      const more = total > list.length ? ', ' + num(total - list.length) + ' more in the list' : '';
+      marks.push({ x: sign * reach, y: -reach * 0.55, z: 0, text: (sign < 0 ? 'used by (' : 'uses (') + num(total) + more + ')' });
+    });
+    return {
+      scene: { label: 'Symbol ' + symName(s) + ' in 3D with what uses it and what it uses; the lists beside it have the same content',
+        nodes: nodes, edges: lines4, groups: groups, marks: marks, labels: 30, angle: [0.18, 0.2] },
+      legend: [legendKey(PALETTE[2], 'the symbol'), legendKey(PALETTE[0], 'symbol'), legendKey(GREY, 'a file\'s own code'), lineKey('', 'uses (pulses run to what is used)'),
+        textKey('shell: several from one file')],
+      note: 'Left: what uses it. Right: what it uses; several from one file sit inside a shell named after the file. ' +
+        'A click or Enter recentres on a neighbour. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
+    };
   }
 
   return view;

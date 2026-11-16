@@ -15,6 +15,7 @@ const CSS: &str = include_str!("../assets/ui/app.css");
 const JS: &str = include_str!("../assets/ui/app.js");
 const GRAPH_JS: &str = include_str!("../assets/ui/graph.js");
 const FAVICON: &str = include_str!("../assets/ui/favicon.svg");
+const GRAPH3D_JS: &str = include_str!("../assets/ui/graph3d.js");
 
 /// The API methods only the page has, beside the repo, stats and graph methods.
 const PAGE_METHODS: [&str; 2] = ["daemon", "fs.list"];
@@ -151,6 +152,11 @@ impl Listener {
             "/app.js" if is_get => (200, "text/javascript; charset=utf-8", JS.to_string()),
             "/graph.js" if is_get => (200, "text/javascript; charset=utf-8", GRAPH_JS.to_string()),
             "/favicon.svg" if is_get => (200, "image/svg+xml", FAVICON.to_string()),
+            "/graph3d.js" if is_get => (
+                200,
+                "text/javascript; charset=utf-8",
+                GRAPH3D_JS.to_string(),
+            ),
             _ => match path.strip_prefix("/api/") {
                 Some(method)
                     if crate::repo::is_method(method)
