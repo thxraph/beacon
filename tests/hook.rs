@@ -1071,3 +1071,51 @@ fn pre_tool_does_not_wait_on_an_unreachable_host() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Asks the hook `input` (with `{n}` replaced by a fresh number each time, so no cap applies)
+/// until it prints something other than `stale`, for at most fifteen seconds.
+fn until_changed(home: &Path, input: &str, stale: Option<&str>) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    for n in 0.. {
+        let printed = note_of(pre(home, &input.replace("{n}", &n.to_string())));
+        if printed.as_deref() != stale || std::time::Instant::now() > deadline {
+            return printed;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    unreachable!()
+}
+
+/// The hook answers from the index as it is, and the daemon then brings that worktree up to
+/// date, so a later note is right: after an edit no Beacon tool saw, and in a new worktree
+/// (third audit H6).
+#[test]
+fn pre_tool_brings_the_worktree_up_to_date_afterwards() {
+    let (dir, repo, home) = pre_setup("pre-fresh");
+    let _guard = common::Guard(home.clone());
+    let big = repo.join("packages/users/src/big.ts");
+    let text = std::fs::read_to_string(&big).unwrap();
+    std::fs::write(&big, "// added\n".repeat(100) + &text).unwrap();
+    common::write(
+        &repo,
+        "packages/users/src/fresh.ts",
+        "export function freshName() {}\n",
+    );
+    // Past the refresh window `init` left.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let grep = pre_input("f{n}", None, &repo, "Grep", json!({"pattern": "freshName"}));
+    let first = note_of(pre(&home, &grep.replace("{n}", "first")));
+    let later = first.clone().or_else(|| until_changed(&home, &grep, None));
+    assert!(later.is_some_and(|n| n.contains("packages/users/src/fresh.ts:1-1")));
+    let read = pre_input("r{n}", None, &repo, "Read", json!({"file_path": s(&big)}));
+    let note = note_of(pre(&home, &read.replace("{n}", "x"))).unwrap();
+    assert!(note.contains("parseInput 101-140"), "{note}");
+
+    // A worktree no Beacon tool has run in.
+    let wt = dir.join("wt1");
+    git(&repo, &["worktree", "add", "-q", &s(&wt), "-b", "wt1"]);
+    let grep = pre_input("w{n}", None, &wt, "Grep", json!({"pattern": "formatRow"}));
+    let note = until_changed(&home, &grep, None);
+    assert!(note.is_some_and(|n| n.starts_with("Beacon knows formatRow:")));
+    let _ = std::fs::remove_dir_all(&dir);
+}

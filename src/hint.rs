@@ -140,7 +140,8 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         }
         _ => bail!("{method} needs text, name or path"),
     };
-    // A hook answers from the index as it is: a refresh could take longer than the hook waits.
+    // A hook answers from the index as it is: a refresh could take longer than the hook waits;
+    // the worktree is brought up to date after the answer instead.
     let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
         let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
         if late() {
@@ -167,6 +168,10 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             (_, None) => None,
         })
     })?;
+    // The hook answered from the index as it is; the next one should find it up to date.
+    if session.is_some() {
+        ops.refresh_later(&checkout);
+    }
     let Some(session) = session else {
         return Ok(Value::String(found.map_or_else(
             || "nothing in the text names a file or symbol Beacon knows here".to_string(),

@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default for `BEACON_REFRESH_MS`.
@@ -40,6 +40,9 @@ pub struct Ops {
     pub(crate) started: Instant,
     /// The daemon's request gate, shared by the socket and the page.
     pub gate: Arc<crate::daemon::Gate>,
+    /// Worktrees the pre-tool hook asked about, to bring up to date outside its requests.
+    later: Mutex<Vec<Checkout>>,
+    later_added: Condvar,
 }
 
 pub(crate) struct Inner {
@@ -135,6 +138,8 @@ impl Ops {
             ui: Mutex::new(None),
             started: Instant::now(),
             gate: Default::default(),
+            later: Mutex::new(Vec::new()),
+            later_added: Condvar::new(),
         })
     }
 
@@ -176,6 +181,40 @@ impl Ops {
             &checkout.common_dir,
             &crate::repo::name(&self.home, checkout),
         )
+    }
+
+    /// Queues the worktree to be brought up to date by `refresh_queued`, once however often it
+    /// is asked for before that runs.
+    pub(crate) fn refresh_later(&self, checkout: &Checkout) {
+        let mut later = self.later.lock().unwrap_or_else(|e| e.into_inner());
+        if !later.iter().any(|c| c.root == checkout.root) {
+            later.push(checkout.clone());
+            self.later_added.notify_one();
+        }
+    }
+
+    /// Brings each queued worktree up to date as the tools do, at most once per refresh window,
+    /// while its repo is served; runs for the daemon's life on a thread of its own, each refresh
+    /// through the request gate so a stopping daemon waits for it.
+    pub fn refresh_queued(&self) {
+        loop {
+            let checkout = {
+                let mut later = self.later.lock().unwrap_or_else(|e| e.into_inner());
+                while later.is_empty() {
+                    later = self
+                        .later_added
+                        .wait(later)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                later.remove(0)
+            };
+            self.gate.call("refresh", || {
+                if self.refusal(&self.list()?, &checkout).is_none() {
+                    self.with_repo(&checkout, true, |_, _| Ok(()))?;
+                }
+                Ok(Value::Null)
+            });
+        }
     }
 
     /// Runs `f` on the store and the in-memory caches, opening `index.db` if needed.
