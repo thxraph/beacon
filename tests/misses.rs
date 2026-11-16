@@ -500,7 +500,27 @@ fn an_empty_period_and_a_missing_logs_folder() {
     Log::new(&shop, 24 * 30)
         .bash("rg cartTotal", "abc")
         .write(&logs.join("old.jsonl"));
+    // The same, last written before the window: not opened.
+    std::fs::copy(logs.join("old.jsonl"), logs.join("older.jsonl")).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(logs.join("older.jsonl"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400))
+        .unwrap();
     let (text, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        (
+            &v["files_parsed"],
+            &v["files_skipped"],
+            &v["files_skipped_old"]
+        ),
+        (&json!(1), &json!(0), &json!(1))
+    );
+    assert!(
+        text.contains("- Files parsed: 1; files skipped: 0 that could not be read, 1 last written before the window; lines skipped: 0"),
+        "{text}"
+    );
     assert_eq!(v["total"]["searches"], json!({"count": 0, "bytes": 0}));
     assert_eq!(v["total"]["runs"]["main"], json!(0));
     assert_eq!(

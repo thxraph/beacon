@@ -742,6 +742,36 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
     Ok(run)
 }
 
+/// Parses the transcripts in parallel. A file last written before the window holds no record
+/// in it (a transcript is only appended to) and is not opened; a file that cannot be opened or
+/// read (removed since it was listed, say) is skipped. Returns the runs, the files skipped
+/// because they could not be read, and those skipped because they were last written before
+/// the window.
+fn parse_all(
+    files: &[(PathBuf, bool)],
+    repos: &[Tracked],
+    since: &str,
+    since_unix: i64,
+) -> (Vec<Run>, u64, u64) {
+    let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(since_unix.max(0) as u64);
+    let parsed: Vec<Option<Option<Run>>> = files
+        .par_iter()
+        .map(|(path, sub)| {
+            let old = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < start);
+            (!old).then(|| parse(path, *sub, repos, since).ok())
+        })
+        .collect();
+    let old = parsed.iter().filter(|p| p.is_none()).count() as u64;
+    let unreadable = parsed.iter().filter(|p| matches!(p, Some(None))).count() as u64;
+    (
+        parsed.into_iter().flatten().flatten().collect(),
+        unreadable,
+        old,
+    )
+}
+
 // ---- the report ----
 
 /// Writes the report and the JSON beside it, and returns the report's path and its text.
@@ -752,12 +782,8 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
     }
     let store = Store::open_read_only(&home.join("index.db"))?;
     let repos = tracked(home, store.as_ref(), opts.repo.as_deref())?;
-    let runs: Vec<Run> = files
-        .par_iter()
-        .map(|(path, sub)| {
-            parse(path, *sub, &repos, &opts.since).with_context(|| path.display().to_string())
-        })
-        .collect::<Result<_>>()?;
+    let (runs, files_skipped, files_skipped_old) =
+        parse_all(&files, &repos, &opts.since, opts.since_unix);
 
     let mut per_repo = vec![Figures::default(); repos.len()];
     for r in &runs {
@@ -811,7 +837,9 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
         "days": opts.days,
         "logs": opts.logs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "repo_filter": opts.repo,
-        "files_parsed": files.len(),
+        "files_parsed": runs.len(),
+        "files_skipped": files_skipped,
+        "files_skipped_old": files_skipped_old,
         "lines_skipped": runs.iter().map(|r| r.skipped).sum::<u64>(),
         "summary": summary(&total),
         "repos": repos.iter().zip(&per_repo).map(|(r, f)| {
@@ -1102,8 +1130,10 @@ pub fn render(d: &Value) -> String {
     );
     let _ = writeln!(
         o,
-        "- Files parsed: {}; lines skipped: {}\n",
+        "- Files parsed: {}; files skipped: {} that could not be read, {} last written before the window; lines skipped: {}\n",
         n(u(&d["files_parsed"])),
+        n(u(&d["files_skipped"])),
+        n(u(&d["files_skipped_old"])),
         n(u(&d["lines_skipped"]))
     );
     for r in rows(&d["repos"])
@@ -1369,6 +1399,35 @@ mod tests {
         assert_eq!(absolute("d:/r", r"D:\R\x.ts"), "d:/r/x.ts");
         assert_eq!(absolute("d:/r", "/d/r/x.ts"), "d:/r/x.ts");
         assert_eq!(absolute("/home/u/r", "/d/r/x.ts"), "/d/r/x.ts");
+    }
+
+    #[test]
+    fn unreadable_and_old_files_are_skipped_and_counted() {
+        let dir = std::env::temp_dir().join(format!("beacon-misses-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = "{\"type\":\"user\",\"timestamp\":\"2026-11-16T00:00:00.000Z\"}\n";
+        let (good, old) = (dir.join("good.jsonl"), dir.join("old.jsonl"));
+        std::fs::write(&good, line).unwrap();
+        std::fs::write(&old, line).unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * day)
+            .unwrap();
+        let since = std::time::SystemTime::now() - day;
+        let since_unix = since
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // Listed, then removed before it was opened.
+        let gone = dir.join("gone.jsonl");
+        let files = vec![(good, false), (gone, false), (old, false)];
+        let (runs, unreadable, old) = parse_all(&files, &[], "", since_unix);
+        assert_eq!((runs.len(), unreadable, old), (1, 1, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
