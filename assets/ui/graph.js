@@ -726,7 +726,8 @@ window.beaconGraph = function (h) {
   try { use3d = localStorage.getItem(MODE) !== '2d'; } catch (e) { /* the default */ }
   const want3d = () => use3d && !!G3 && G3.supported();
   // `o.flip`: the switch draws the tab again instead (the map, which has no 2D drawing);
-  // `o.note`: a sentence on the 2D drawing.
+  // `o.note`: a sentence on the 2D drawing; `o.shown(view)`: called each time the drawing is
+  // shown again, with the new 3D view or null, so the level can restyle it.
   function mount(c, build, o) {
     const box = c.node, section = box.closest('.gdraw'), legend = section.querySelector('.legend');
     for (const k of legend.children) k.classList.add('only2d');
@@ -768,6 +769,7 @@ window.beaconGraph = function (h) {
       b3.disabled = !!why;
       note.textContent = why ? '3D is not available in this browser.' : !three && o && o.note ? o.note : '';
       if (!three) c.refit();
+      if (o && o.shown) o.shown(view);
     }
     const pick = (three) => {
       use3d = three;
@@ -991,21 +993,26 @@ window.beaconGraph = function (h) {
           meta(f.kind + ' · ' + plural(f.symbols, 'symbol') + ' · imported by ' + num(f.in) + ' · imports ' + num(f.out))]))),
         overlays, outsideList));
     // The overlays of the map, over this module's drawn files and their imports; the impact
-    // radius starts from the file chosen with ] and [ in 3D, else from the changed files.
+    // radius starts from the file chosen with ] and [ in 3D (`file` in the address), else from
+    // the changed files. A new 3D view gets the chosen file again (its onChoice applies the
+    // overlays), else the overlays are applied.
     let kit = null, pick = null;
-    const m3 = mount(c, () => module3d(v, name, ctx, (i) => { pick = i >= 0 && i < n ? i : null; if (kit) kit.apply(); }));
+    const at = files.findIndex((f) => f.path === params.get('file'));
+    if (at >= 0) pick = at;
+    const reapply = (view) => { if (!kit) return; if (view && pick !== null) view.choose(pick); else kit.apply(); };
+    const m3 = mount(c, () => module3d(v, name, ctx, (i) => { pick = i >= 0 && i < n ? i : null; if (kit) kit.apply(); }), { shown: reapply });
     const flatLinks = [];
     for (const [a, b] of v.edges) flatLinks.push(a, b);
     kit = overlayKit(ctx, {
       repo: ctx.repo, files: files.map((f) => ({ path: f.path, kind: f.kind, where: '' })), rows: linkRows(n, flatLinks),
       colors: files.map((f) => FILE_COLORS[f.kind] || GREY), linkEdge: 0, view: m3.view, canvas: c.node, box: overlays, keys: () => (m3.built() ? m3.built().keys : null), sizes: () => (m3.built() ? m3.built().sizes : []),
       impact: params.get('impact'), changed: params.get('changed') === '1',
-      onChange: () => history.replaceState(null, '', address(ctx.repo, 'module', name, kit ? kit.state() : {})),
+      onChange: () => history.replaceState(null, '', address(ctx.repo, 'module', name, Object.assign({ file: pick !== null ? files[pick].path : null }, kit ? kit.state() : {}))),
       starts: (here) => (pick !== null ? [pick] : here), from: () => (pick !== null ? base(files[pick].path) : null),
       none: 'Choose a file in the drawing with ] and [, or turn on Changed, to see what it touches.',
       cut: 'only among the ' + num(n) + ' files of this module drawn here.',
     });
-    kit.apply();
+    reapply(m3.view());
     // The groups' force layouts do not depend on the canvas, so they are made once.
     const pairs = v.edges.map(([a, b]) => ({ a: a, b: b }));
     const radius = files.map((f) => Math.min(13, 3 + 1.6 * Math.log2(1 + f.in + f.out)));

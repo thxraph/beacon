@@ -162,13 +162,13 @@ module.exports = [
       const hash = await x.hash();
       ok(/[?&]impact=users/.test(hash) && /[?&]file=/.test(hash), 'the address holds the impact and its start file: …' + hash.slice(-80));
       // The address alone gives the same view.
-      const panel = () => p.eval(`(([...document.querySelectorAll('.gside h2')].find((h) => h.textContent.startsWith('Impact')) || {}).textContent || '') + ' ' + ((document.querySelector('.gside h2 + .panel-body p') || {}).textContent || '')`);
+      const panel = () => p.eval(`(() => { const h = [...document.querySelectorAll('.gside h2')].find((x) => x.textContent.startsWith('Impact')); return h ? h.textContent + ': ' + h.closest('section').querySelector('.panel-body p').textContent : 'no Impact panel'; })()`);
       const before = await panel();
       await p.eval('location.reload()');
       await sleep(500);
       await x.settle();
       const after = await panel();
-      ok(before === after && (await x.inspect('s.lit')) === lit1, 'reloaded: ' + after.slice(0, 80) + ', lit ' + await x.inspect('s.lit'));
+      ok(before === after && /hooks1/.test(after) && (await x.inspect('s.lit')) === lit1, 'reloaded: ' + after.slice(0, 90) + ', lit ' + await x.inspect('s.lit'));
     },
   },
 ];
