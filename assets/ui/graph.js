@@ -245,7 +245,9 @@ window.beaconGraph = function (h) {
   // deeper than `cols` layers has consecutive layers folded into `cols` columns of about equal
   // size, so a long chain of modules does not make a long thin strip; edges inside a column
   // are drawn as arcs. `size(i)` is {w, h}, the room node i needs. Returns {x, y} per node.
-  function layered(n, edges, size, gap, cols) {
+  // The greedy order that breaks cycles, for n nodes and edges a -> b: sinks last, sources
+  // first, else the node with most more out than in edges. The 2D layers and the 3D heights use it.
+  function greedyOrder(n, edges) {
     const out = range(n).map(() => []), inn = range(n).map(() => []);
     for (const e of edges) { out[e.a].push(e.b); inn[e.b].push(e.a); }
     const left = new Set(range(n));
@@ -267,7 +269,10 @@ window.beaconGraph = function (h) {
       left.delete(best);
       s1.push(best);
     }
-    const order = s1.concat(s2);
+    return s1.concat(s2);
+  }
+  function layered(n, edges, size, gap, cols) {
+    const order = greedyOrder(n, edges);
     const at = [];
     order.forEach((v, i) => { at[v] = i; });
     const succ = range(n).map(() => []), pred = range(n).map(() => []);
@@ -808,24 +813,9 @@ window.beaconGraph = function (h) {
   // first, else the node with most more out than in edges); an edge going back in that order is
   // left out, and a node's height is its longest chain of needs below it. Spread over `span`.
   function heights(n, edges, span) {
-    const out = range(n).map(() => []), inn = range(n).map(() => []);
-    for (const e of edges) { out[e.a].push(e.b); inn[e.b].push(e.a); }
-    const left = new Set(range(n)), live = (list) => list.filter((j) => left.has(j)).length;
-    const first = [], last = [];
-    while (left.size) {
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const i of [...left]) if (left.has(i) && !live(out[i])) { left.delete(i); last.unshift(i); changed = true; }
-        for (const i of [...left]) if (left.has(i) && !live(inn[i])) { left.delete(i); first.push(i); changed = true; }
-      }
-      if (!left.size) break;
-      let best = -1, value = -Infinity;
-      for (const i of left) { const d = live(out[i]) - live(inn[i]); if (d > value) { value = d; best = i; } }
-      left.delete(best);
-      first.push(best);
-    }
-    const order = first.concat(last), at = [];
+    const out = range(n).map(() => []);
+    for (const e of edges) out[e.a].push(e.b);
+    const order = greedyOrder(n, edges), at = [];
     order.forEach((v, k) => { at[v] = k; });
     const h = new Array(n).fill(0);
     for (const v of order.slice().reverse()) for (const j of out[v]) if (at[j] > at[v]) h[v] = Math.max(h[v], h[j] + 1);
