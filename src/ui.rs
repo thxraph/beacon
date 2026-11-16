@@ -14,6 +14,7 @@ const INDEX: &str = include_str!("../assets/ui/index.html");
 const CSS: &str = include_str!("../assets/ui/app.css");
 const JS: &str = include_str!("../assets/ui/app.js");
 const GRAPH_JS: &str = include_str!("../assets/ui/graph.js");
+const FAVICON: &str = include_str!("../assets/ui/favicon.svg");
 
 /// The API methods only the page has, beside the repo, stats and graph methods.
 const PAGE_METHODS: [&str; 2] = ["daemon", "fs.list"];
@@ -22,7 +23,8 @@ const PAGE_METHODS: [&str; 2] = ["daemon", "fs.list"];
 pub const BODY_LIMIT: usize = 64 * 1024;
 
 const FORBIDDEN_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-<title>Beacon</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body>\
+<title>Beacon</title><link rel=\"stylesheet\" href=\"/app.css\">\
+<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"></head><body>\
 <main class=\"forbidden\"><h1>Beacon</h1><p>This page needs the address <code>beacon ui</code> \
 prints. Run <code>beacon ui</code> to open it.</p></main><script src=\"/app.js\"></script>\
 </body></html>";
@@ -148,6 +150,7 @@ impl Listener {
             "/app.css" if is_get => (200, "text/css; charset=utf-8", CSS.to_string()),
             "/app.js" if is_get => (200, "text/javascript; charset=utf-8", JS.to_string()),
             "/graph.js" if is_get => (200, "text/javascript; charset=utf-8", GRAPH_JS.to_string()),
+            "/favicon.svg" if is_get => (200, "image/svg+xml", FAVICON.to_string()),
             _ => match path.strip_prefix("/api/") {
                 Some(method)
                     if crate::repo::is_method(method)

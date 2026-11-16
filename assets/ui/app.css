@@ -80,6 +80,10 @@ input[type="text"] { min-width: 0; flex: 1 1 auto; }
 .error { color: var(--accent); border-left: 2px solid var(--accent); padding: 4px 8px; background: #1d1810; white-space: pre-wrap; }
 .notice { color: var(--secondary); border-left: 2px solid var(--link); padding: 4px 8px; }
 .error:empty, .notice:empty { display: none; }
+.loading { color: var(--secondary); padding: 4px 8px; }
+.loading::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 8px; border-radius: 50%; background: var(--muted); vertical-align: middle; animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) { .loading::before { animation: none; } }
 pre.text { margin: 0; padding: 10px 12px; background: var(--page); border: 1px solid var(--border); font-size: 12px; line-height: 1.5; overflow-x: auto; max-height: 360px; white-space: pre; }
 dl.facts { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 dl.facts dd { margin: 2px 0 0; font-family: var(--mono); font-size: 16px; font-weight: 600; }

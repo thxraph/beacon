@@ -159,6 +159,8 @@ fn ui_no_open_prints_an_address_that_serves_the_page() {
     let r = page.get(&format!("/?t={}", page.token));
     assert_eq!(r.status, 200);
     assert!(r.body.contains("<main id=\"app\""), "{}", r.body);
+    let icon = "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">";
+    assert!(r.body.contains(icon), "{}", r.body);
     assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
     for (name, value) in [
         (
@@ -178,6 +180,7 @@ fn ui_no_open_prints_an_address_that_serves_the_page() {
         let r = page.get(path);
         assert_eq!(r.status, 403, "{path}");
         assert!(r.body.contains("beacon ui"), "{}", r.body);
+        assert!(r.body.contains(icon), "{}", r.body);
         assert_eq!(r.header("cache-control"), Some("no-store"));
     }
     assert_eq!(page.get("/app.js").status, 200);
@@ -185,6 +188,10 @@ fn ui_no_open_prints_an_address_that_serves_the_page() {
         page.get("/app.css").header("content-type"),
         Some("text/css; charset=utf-8")
     );
+    let r = page.get("/favicon.svg");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("image/svg+xml"));
+    assert!(r.body.starts_with("<svg"), "{}", r.body);
     let r = page.get("/nothing");
     assert_eq!(r.status, 404);
     assert_eq!(r.header("x-content-type-options"), Some("nosniff"));

@@ -77,10 +77,27 @@
   // tab that was left.
   let generation = 0;
   const current = () => { const g = generation; return () => g === generation; };
-  // Runs an action, showing its error in `box` and leaving the page usable.
+  // Runs an action, showing its error in `box` and leaving the page usable. While the action
+  // waits, the box says so after 300 ms and again after 3 s, as a status rather than an alert.
   async function attempt(box, action) {
     box.textContent = '';
-    try { await action(); } catch (e) { box.textContent = e.message; }
+    let waiting = false;
+    const wait = (text) => () => {
+      waiting = true;
+      box.className = 'loading';
+      box.setAttribute('role', 'status');
+      box.textContent = text;
+    };
+    const timers = [setTimeout(wait('Loading…'), 300),
+      setTimeout(wait('Still waiting for the daemon. It may be indexing a repo.'), 3000)];
+    const done = () => {
+      timers.forEach(clearTimeout);
+      if (!waiting) return;
+      box.className = 'error';
+      box.setAttribute('role', 'alert');
+      box.textContent = '';
+    };
+    try { await action(); done(); } catch (e) { done(); box.textContent = e.message; }
   }
   // Changes the repo's exclusions, then reloads the view.
   const editExclude = (box, r, params) => attempt(box, async () => {
