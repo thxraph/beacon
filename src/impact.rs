@@ -40,8 +40,6 @@ pub struct Graph {
     importers: Vec<Vec<u32>>,
     /// For each path, the indexes of the paths it imports, sorted, without repeats.
     imports: Vec<Vec<u32>>,
-    /// Workspace package name to its entry file.
-    entries: HashMap<String, String>,
     /// For each path, where its specifiers start in `spec_hashes` and `spec_targets`; one more
     /// at the end.
     spec_at: Vec<u32>,
@@ -73,60 +71,15 @@ impl Graph {
             .enumerate()
             .map(|(i, f)| (f.path.as_str(), i as u32))
             .collect();
-        let mut by_blob: Vec<(i64, u32)> = files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.blob_id, i as u32))
-            .collect();
-        by_blob.sort_unstable();
-        let entries: HashMap<String, String> =
-            crate::modules::workspace_packages(checkout, &files)?
-                .into_iter()
-                .filter_map(|(name, dir)| {
-                    ENTRY_FILES
-                        .iter()
-                        .map(|e| format!("{dir}/{e}"))
-                        .find(|p| paths.contains(p.as_str()))
-                        .map(|p| (name, p))
-                })
-                .collect();
-        // Per file, the tsconfig or jsconfig that applies to it, when any sets `paths` or
-        // `baseUrl`.
-        let aliases = crate::tsconfig::Aliases::read(checkout, &files)?;
-        let configs: Vec<Option<&crate::tsconfig::Config>> = if aliases.is_empty() {
-            Vec::new()
-        } else {
-            files.iter().map(|f| aliases.nearest(&f.path)).collect()
-        };
-        let mut stmt = store.conn.prepare(
-            "SELECT blob_id, target FROM import_edge WHERE blob_id IN
-                 (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
-        )?;
-        let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut importers: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
         let mut specs: Vec<Vec<(u64, u32)>> = vec![Vec::new(); files.len()];
-        let mut buf = String::new();
-        for row in rows {
-            let (blob, spec) = row?;
-            let first = by_blob.partition_point(|(b, _)| *b < blob);
-            for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
-                let path = files[from as usize].path.as_str();
-                let aliased = configs
-                    .get(from as usize)
-                    .copied()
-                    .flatten()
-                    .and_then(|c| c.resolve(&spec, &paths, &mut buf));
-                if let Some(to) =
-                    aliased.or_else(|| resolve(path, &spec, &paths, &entries, &mut buf))
-                {
-                    let at = index[to];
-                    specs[from as usize].push((spec_hash(&spec), at));
-                    if to != path {
-                        importers[at as usize].push(from);
-                    }
-                }
+        each_resolved(store, checkout, id, &files, &paths, |from, spec, to| {
+            let at = index[to];
+            specs[from as usize].push((spec_hash(spec), at));
+            if to != files[from as usize].path {
+                importers[at as usize].push(from);
             }
-        }
+        })?;
         let mut spec_at = Vec::with_capacity(files.len() + 1);
         let (mut spec_hashes, mut spec_targets) = (Vec::new(), Vec::new());
         for mut list in specs {
@@ -153,7 +106,6 @@ impl Graph {
             paths: files.into_iter().map(|f| f.path).collect(),
             importers,
             imports,
-            entries,
             spec_at,
             spec_hashes,
             spec_targets,
@@ -191,11 +143,6 @@ impl Graph {
         Some(self.spec_targets[range.start + i] as usize)
     }
 
-    /// Workspace package name to its entry file.
-    pub fn entries(&self) -> &HashMap<String, String> {
-        &self.entries
-    }
-
     /// The files `path` imports, sorted.
     pub fn imports(&self, path: &str) -> Vec<&str> {
         match self.paths.binary_search_by(|p| p.as_str().cmp(path)) {
@@ -230,6 +177,95 @@ impl Graph {
     }
 }
 
+/// Calls `hit(from, specifier, to)` for each import edge of the view's `files` (in path order)
+/// that resolves to a path of `paths`, `from` being the importing file's index in `files`: the
+/// tsconfig aliases of the importing file first, then `resolve`. `paths` may hold paths that
+/// `files` does not (a deleted file, to find what imported it).
+fn each_resolved(
+    store: &Store,
+    checkout: &Checkout,
+    id: i64,
+    files: &[File],
+    paths: &HashSet<&str>,
+    mut hit: impl FnMut(u32, &str, &str),
+) -> Result<()> {
+    let mut by_blob: Vec<(i64, u32)> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.blob_id, i as u32))
+        .collect();
+    by_blob.sort_unstable();
+    let entries: HashMap<String, String> = crate::modules::workspace_packages(checkout, files)?
+        .into_iter()
+        .filter_map(|(name, dir)| {
+            ENTRY_FILES
+                .iter()
+                .map(|e| format!("{dir}/{e}"))
+                .find(|p| paths.contains(p.as_str()))
+                .map(|p| (name, p))
+        })
+        .collect();
+    // Per file, the tsconfig or jsconfig that applies to it, when any sets `paths` or
+    // `baseUrl`.
+    let aliases = crate::tsconfig::Aliases::read(checkout, files)?;
+    let configs: Vec<Option<&crate::tsconfig::Config>> = if aliases.is_empty() {
+        Vec::new()
+    } else {
+        files.iter().map(|f| aliases.nearest(&f.path)).collect()
+    };
+    let mut stmt = store.conn.prepare(
+        "SELECT blob_id, target FROM import_edge WHERE blob_id IN
+             (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
+    )?;
+    let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut buf = String::new();
+    for row in rows {
+        let (blob, spec) = row?;
+        let first = by_blob.partition_point(|(b, _)| *b < blob);
+        for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
+            let path = files[from as usize].path.as_str();
+            let aliased = configs
+                .get(from as usize)
+                .copied()
+                .flatten()
+                .and_then(|c| c.resolve(&spec, paths, &mut buf));
+            if let Some(to) = aliased.or_else(|| resolve(path, &spec, paths, &entries, &mut buf)) {
+                hit(from, &spec, to);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The folder of a repo-relative path: `""` at the root.
+pub(crate) fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// `rel` written in the folder `dir`, with `.`, `..` and empty segments resolved, into `buf`;
+/// `None` above the repo root.
+pub(crate) fn normalize_into(dir: &str, rel: &str, buf: &mut String) -> Option<()> {
+    buf.clear();
+    for seg in dir.split('/').chain(rel.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if buf.is_empty() {
+                    return None;
+                }
+                buf.truncate(buf.rfind('/').unwrap_or(0));
+            }
+            s => {
+                if !buf.is_empty() {
+                    buf.push('/');
+                }
+                buf.push_str(s);
+            }
+        }
+    }
+    Some(())
+}
+
 /// The file of the view a specifier written in `from` names: a relative path, tried as
 /// written, with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a
 /// folder's index; or a workspace package name for its entry file, or a sub-path of one for the
@@ -244,8 +280,7 @@ pub fn resolve<'a>(
     buf: &mut String,
 ) -> Option<&'a str> {
     if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
-        let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
-        return file_at(dir, spec, paths, buf);
+        return file_at(dir_of(from), spec, paths, buf);
     }
     if let Some(entry) = entries.get(spec) {
         return Some(entry);
@@ -274,23 +309,7 @@ pub(crate) fn file_at<'a>(
     paths: &HashSet<&'a str>,
     buf: &mut String,
 ) -> Option<&'a str> {
-    let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    buf.clear();
-    for (i, p) in parts.iter().enumerate() {
-        if i > 0 {
-            buf.push('/');
-        }
-        buf.push_str(p);
-    }
+    normalize_into(dir, rel, buf)?;
     let base = buf.len();
     let try_with = |buf: &mut String, keep: usize, end: &str| -> Option<&'a str> {
         buf.truncate(keep);

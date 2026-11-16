@@ -1218,3 +1218,61 @@ fn a_class_is_changed_only_by_its_own_lines() {
     );
     assert!(!out.contains("Svc.run"), "{out}");
 }
+
+// --- The third audit: configs ---
+
+/// R6: create-vue's and Vite's layout: the folder's `tsconfig.json` only references
+/// `tsconfig.app.json`, which sets `paths`. `tsc -b` resolves `@/lib/util` there.
+#[test]
+fn paths_of_a_referenced_config_resolve() {
+    let (_dir, repo, home) = setup(
+        "alias_references",
+        &[
+            (
+                "tsconfig.json",
+                "{\n  \"files\": [],\n  \"references\": [{ \"path\": \"./tsconfig.node.json\" }, { \"path\": \"./tsconfig.app.json\" }]\n}\n",
+            ),
+            (
+                "tsconfig.app.json",
+                "{\n  \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"] } },\n  \"include\": [\"src\"]\n}\n",
+            ),
+            (
+                "tsconfig.node.json",
+                "{\"include\": [\"vite.config.ts\"]}\n",
+            ),
+            ("src/lib/util.ts", "export const util = 1;\n"),
+            (
+                "src/main.ts",
+                "import { util } from '@/lib/util';\nexport const m = util;\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_, _, graph) = refresh(&mut store, &home, &repo);
+    assert_eq!(graph.imports("src/main.ts"), ["src/lib/util.ts"]);
+}
+
+/// R7: a `paths` pattern matched and none of its targets is a file: TypeScript reports
+/// TS2307 and does not try `baseUrl`.
+#[test]
+fn a_matched_pattern_without_a_file_does_not_go_on_to_base_url() {
+    let (_dir, repo, home) = setup(
+        "alias_matched",
+        &[
+            (
+                "tsconfig.json",
+                "{\"compilerOptions\": {\"baseUrl\": \".\", \"paths\": {\"lib/*\": [\"./nowhere/*\"]}}}\n",
+            ),
+            ("lib/util.ts", "export const util = 1;\n"),
+            (
+                "main.ts",
+                "import { util } from 'lib/util';\nimport { other } from 'other';\nexport const m = util + other;\n",
+            ),
+            ("other.ts", "export const other = 1;\n"),
+        ],
+    );
+    let mut store = open(&home);
+    let (_, _, graph) = refresh(&mut store, &home, &repo);
+    // `other` matches no pattern and still resolves under `baseUrl`.
+    assert_eq!(graph.imports("main.ts"), ["other.ts"]);
+}
