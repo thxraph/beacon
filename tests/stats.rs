@@ -355,7 +355,7 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
     let repo = dir.join("poly");
     for (path, text) in [
         ("src/a.ts", "export const a = 1;\n"),
-        ("src/b.ts", "export const b = 2;\n"),
+        ("src/b.mts", "export const b = 2;\n"),
         ("src/view.tsx", "export const View = () => <p />;\n"),
         ("src/app.js", "export function app() {}\n"),
         ("db/schema.sql", "CREATE TABLE cart (id int);\n"),

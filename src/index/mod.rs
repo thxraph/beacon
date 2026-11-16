@@ -587,6 +587,19 @@ mod tests {
                 }
             }
         }
+        // Every extension of the table is indexed: `filekind` classes a plain path as code or docs.
+        for l in LANGUAGES {
+            for ext in l.extensions {
+                let kind = crate::filekind::classify(&format!("src/a.{ext}"));
+                assert!(
+                    matches!(
+                        kind,
+                        crate::filekind::FileKind::Code | crate::filekind::FileKind::Docs
+                    ),
+                    "src/a.{ext} is {kind:?}, so its files are never indexed"
+                );
+            }
+        }
         // The stored values as they were before the table.
         for (path, stored) in [
             ("a.ts", "typescript"),

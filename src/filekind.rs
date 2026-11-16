@@ -13,8 +13,8 @@ const LOCKFILES: &[&str] = &["package-lock.json", "pnpm-lock.yaml"];
 const GENERATED_DIRS: &[&str] = &["dist", "build", "node_modules", "target"];
 const TEST_DIRS: &[&str] = &["tests", "test", "__tests__"];
 const CODE_EXTS: &[&str] = &[
-    "ts", "tsx", "js", "jsx", "mjs", "cjs", "sql", "rs", "py", "go", "java", "cs", "rb", "php",
-    "c", "h", "cpp", "css", "scss", "html", "sh",
+    "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "sql", "rs", "py", "pyi", "go", "java",
+    "cs", "rb", "php", "c", "h", "cpp", "css", "scss", "html", "sh", "bash",
 ];
 
 pub fn classify(path: &str) -> FileKind {
