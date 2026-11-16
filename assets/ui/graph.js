@@ -38,6 +38,10 @@ window.beaconGraph = function (h) {
   const KIND_COLORS = [PALETTE[0], PALETTE[1], PALETTE[3], '#8fd4b8', PALETTE[4]];
   const FILE_COLORS = { code: PALETTE[0], test: PALETTE[1] };
 
+  // A move started in the drawing (2D or 3D) keeps the focus there (see `after`).
+  let from = null;
+  const fromDrawing = (f) => () => { from = 'drawing'; try { f(); } finally { from = null; } };
+
   // ---- a pannable, zoomable drawing ----
   function canvas(label) {
     // Arrowheads are coloured in app.css, beside the edges they end.
@@ -148,17 +152,15 @@ window.beaconGraph = function (h) {
     // click opens where choosing and opening differ. The second click of a double click is
     // ignored, as it may land on a node the first click's move has just drawn.
     function interactive(g, label, choose, open) {
-      // A move started here keeps the focus in the drawing (see `after`).
-      const run = (f) => () => { from = 'drawing'; try { f(); } finally { from = null; } };
       g.setAttribute('tabindex', items.length === cur ? '0' : '-1');
       g.setAttribute('role', 'button');
       g.setAttribute('aria-label', label);
       items.push(g);
-      g.addEventListener('click', (e) => { if (e.detail <= 1) run(choose)(); });
-      if (open !== choose) g.addEventListener('dblclick', run(open));
+      g.addEventListener('click', (e) => { if (e.detail <= 1) fromDrawing(choose)(); });
+      if (open !== choose) g.addEventListener('dblclick', fromDrawing(open));
       g.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); run(open)(); }
-        else if (e.key === ' ') { e.preventDefault(); run(choose)(); }
+        if (e.key === 'Enter') { e.preventDefault(); fromDrawing(open)(); }
+        else if (e.key === ' ') { e.preventDefault(); fromDrawing(choose)(); }
       });
     }
     return {
@@ -171,12 +173,13 @@ window.beaconGraph = function (h) {
       refit: () => fit(topMode),
       size: size,
       // Draws with `draw` now, and again whenever the canvas changes size, for drawings laid
-      // out in the canvas's own shape.
-      paint(draw) {
+      // out in the canvas's own shape; with `once`, only the first time, for drawings that do
+      // not depend on it.
+      paint(draw, once) {
         // Observer calls are gathered into one relayout per frame. Behind the 3D view the
         // drawing waits until it is shown.
         let done = svg.clientWidth ? size() : null, frame = 0;
-        if (done) draw();
+        if (done) { draw(); if (once) return; }
         const watch = new ResizeObserver(() => {
           if (frame) return;
           frame = requestAnimationFrame(() => {
@@ -189,6 +192,7 @@ window.beaconGraph = function (h) {
             items = [];
             layer.replaceChildren();
             draw();
+            if (once) watch.disconnect();
             if (focused && items[cur]) items[cur].focus({ preventScroll: true });
           });
         });
@@ -243,7 +247,9 @@ window.beaconGraph = function (h) {
   // deeper than `cols` layers has consecutive layers folded into `cols` columns of about equal
   // size, so a long chain of modules does not make a long thin strip; edges inside a column
   // are drawn as arcs. `size(i)` is {w, h}, the room node i needs. Returns {x, y} per node.
-  function layered(n, edges, size, gap, cols) {
+  // The greedy order that breaks cycles, for n nodes and edges a -> b: sinks last, sources
+  // first, else the node with most more out than in edges. The 2D layers and the 3D heights use it.
+  function greedyOrder(n, edges) {
     const out = range(n).map(() => []), inn = range(n).map(() => []);
     for (const e of edges) { out[e.a].push(e.b); inn[e.b].push(e.a); }
     const left = new Set(range(n));
@@ -265,7 +271,10 @@ window.beaconGraph = function (h) {
       left.delete(best);
       s1.push(best);
     }
-    const order = s1.concat(s2);
+    return s1.concat(s2);
+  }
+  function layered(n, edges, size, gap, cols) {
+    const order = greedyOrder(n, edges);
     const at = [];
     order.forEach((v, i) => { at[v] = i; });
     const succ = range(n).map(() => []), pred = range(n).map(() => []);
@@ -397,15 +406,25 @@ window.beaconGraph = function (h) {
   // The files of a module in groups that import each other (connected components), each laid
   // out by forces; files with no import among the drawn ones are `lone`. This does not depend
   // on the canvas's size, so it runs once per answer.
-  function fileGroups(n, pairs, r) {
+  // The groups of n nodes joined by `pairs` ({a, b}; connected components), largest first, the
+  // nodes in none (`lone`), and each node's degree. The 2D and 3D module levels use it.
+  function components(n, pairs) {
     const up = range(n);
     const find = (i) => { while (up[i] !== i) { up[i] = up[up[i]]; i = up[i]; } return i; };
     const deg = new Array(n).fill(0);
     for (const { a, b } of pairs) { deg[a]++; deg[b]++; up[find(a)] = find(b); }
     const byRoot = new Map();
     for (let i = 0; i < n; i++) if (deg[i]) { const k = find(i); if (!byRoot.has(k)) byRoot.set(k, []); byRoot.get(k).push(i); }
-    const groups = [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]);
-    const lone = range(n).filter((i) => !deg[i]);
+    return { groups: [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]), lone: range(n).filter((i) => !deg[i]), deg: deg };
+  }
+  // The modules with an edge (`linked`) and those with none (`lone`), for both module layouts.
+  function linkedModules(n, edges) {
+    const on = new Set();
+    for (const x of edges) { on.add(x.a); on.add(x.b); }
+    return { linked: range(n).filter((i) => on.has(i)), lone: range(n).filter((i) => !on.has(i)) };
+  }
+  function fileGroups(n, pairs, r) {
+    const { groups, lone, deg } = components(n, pairs);
     const boxes = groups.map((g) => {
       const at = new Map(g.map((v, i) => [v, i]));
       const local = pairs.filter((e) => at.has(e.a)).map((e) => ({ a: at.get(e.a), b: at.get(e.b) }));
@@ -522,6 +541,24 @@ window.beaconGraph = function (h) {
     return 'M' + x1 + ',' + y1 + ' C' + (x1 + d) + ',' + y1 + ' ' + (x2 - d) + ',' + y2 + ' ' + x2 + ',' + y2;
   };
 
+  // Consecutive neighbours of one file in one group: [{path, module, nodes}], in list order.
+  function byFile(list) {
+    const groups = [];
+    for (const n of list) {
+      if (!groups.length || groups[groups.length - 1].path !== n.path) groups.push({ path: n.path, module: n.module, nodes: [] });
+      groups[groups.length - 1].nodes.push(n);
+    }
+    return groups;
+  }
+  // A file's title text on the module level and the map: path, its module (`where`) when given,
+  // kind, symbols, imports in and out.
+  const fileTitle = (f, where) => f.path + '\n' + (where ? where + ', ' : '') + f.kind + ', ' + plural(f.symbols, 'symbol') +
+    '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file');
+  // The other modules around a module: those importing it more than it imports them on the left,
+  // the rest on the right; and the sentence for one of them.
+  const outsideSides = (outside) => [outside.filter((o) => o.in >= o.out), outside.filter((o) => o.in < o.out)];
+  const outsideWords = (o, name) => (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
+
   // ---- the right-hand lists ----
   // A panel across both columns, for a level with nothing to draw.
   const wide = (node) => { node.classList.add('gwide'); return node; };
@@ -532,6 +569,10 @@ window.beaconGraph = function (h) {
   function more(shown, total, what) {
     return total > shown ? sentence(num(total - shown) + ' more ' + what + ' not listed (the daemon lists ' + num(shown) + ').') : null;
   }
+  // The same for a list the page cuts itself.
+  function pageMore(shown, total, what) {
+    return total > shown ? sentence(num(total - shown) + ' more ' + what + ' not listed (the page lists the first ' + num(shown) + ').') : null;
+  }
   // A list section: `title (total)`, the list or a sentence when it is empty, and the `N more` line.
   const listPanel = (title, items, total, list, none, what) =>
     panel(title + ' (' + num(total) + ')', null, items.length ? list(items) : sentence(none), more(items.length, total, what));
@@ -540,7 +581,7 @@ window.beaconGraph = function (h) {
   // The top row (repo picker, search box, breadcrumb) stays while the tab does; only the
   // breadcrumb and the body are drawn again. `after` says where the focus goes once a move
   // inside the tab is drawn: 'picker', 'search', 'drawing', else the lists' first heading.
-  let top = null, after = null, from = null, mapFind = null;
+  let top = null, after = null, mapFind = null;
   function move(hash, how) {
     if (location.hash === hash) return;
     after = how;
@@ -580,7 +621,7 @@ window.beaconGraph = function (h) {
     let level = params.get('level') || 'map';
     const target = params.get('target') || '';
     if (!LEVELS.includes(level) || (level !== 'modules' && level !== 'map' && !target)) level = 'map';
-    const flat = level === 'map' && !want3d();
+    const wasMap = level === 'map', flat = wasMap && !want3d();
     if (flat) level = 'modules';
     mapFind = null;
     await attempt(box, async () => {
@@ -606,10 +647,11 @@ window.beaconGraph = function (h) {
       const shown = active.slice();
       if (!active.some((r) => r.repo === repo)) shown.push(known || { repo: repo, name: repo });
       picker.replaceChildren(...shown.map((r) => el('option', { value: r.repo, text: r.name, selected: r.repo === repo })));
-      const name = shown.find((r) => r.repo === repo).name;
       if (top.repo !== repo) { finder.replaceChildren(...searchBox(repo)); top.repo = repo; }
       const answer = early || await settled(ASK[level](repo, target));
       if (!mine()) return;
+      // Whether the map can be drawn is decided again now: the context may have come or gone.
+      if (wasMap && flat === want3d()) { redraw(); return; }
       if (answer.e) throw answer.e;
       const ctx = {
         repo: repo,
@@ -664,7 +706,7 @@ window.beaconGraph = function (h) {
       if (mine !== asked) return;
       results.classList.remove('stale');
       // On the map a file is found in place: the camera flies to it.
-      const choose = (lvl, t) => () => { hide(); if (mapFind && mapFind(lvl, t)) return; move(address(repo, lvl, t), 'search'); };
+      const choose = (lvl, t) => () => { hide(); if (mapFind && mapFind(lvl, t)) { input.focus(); return; } move(address(repo, lvl, t), 'search'); };
       const groups = [];
       const rest = (shown, total, what) => (total > shown ? el('p', { class: 'muted small', text: num(total - shown) + ' more ' + what + ' match' }) : null);
       if (r.symbols.length) {
@@ -725,8 +767,13 @@ window.beaconGraph = function (h) {
   let use3d = true;
   try { use3d = localStorage.getItem(MODE) !== '2d'; } catch (e) { /* the default */ }
   const want3d = () => use3d && !!G3 && G3.supported();
+  // A tab drawn in 2D because the 3D context was lost is drawn again when it comes back.
+  let fellBack = null;
+  if (G3) G3.restored(() => { if (fellBack && fellBack()) { fellBack = null; redraw(); } });
+  const SLOW = '3D draws slowly in this browser, so the scene stays still until you move it (Turn starts it again). The 2D button shows the flat drawing.';
   // `o.flip`: the switch draws the tab again instead (the map, which has no 2D drawing);
-  // `o.note`: a sentence on the 2D drawing.
+  // `o.note`: a sentence on the 2D drawing; `o.shown(view)`: called each time the drawing is
+  // shown again, with the new 3D view or null, so the level can restyle it.
   function mount(c, build, o) {
     const box = c.node, section = box.closest('.gdraw'), legend = section.querySelector('.legend');
     for (const k of legend.children) k.classList.add('only2d');
@@ -737,8 +784,6 @@ window.beaconGraph = function (h) {
     const b3 = el('button', { type: 'button', text: '3D', title: 'The drawing in 3D' });
     const slot = el('div', { class: 'gslot' }, tools2d);
     box.append(note, el('div', { class: 'gbar' }, slot, el('div', { class: 'seg', role: 'group', 'aria-label': 'Drawing' }, b2, b3)));
-    // A move started in the 3D view keeps the focus in the drawing, as one from a 2D node does.
-    const run = (f) => (f ? () => { from = 'drawing'; try { f(); } finally { from = null; } } : null);
     let view = null, built = null, chosen = -1;
     function show(three, why) {
       if (view) { view.destroy(); view.node.remove(); view = null; }
@@ -750,10 +795,12 @@ window.beaconGraph = function (h) {
           section.append(el('p', { class: 'panel-foot small only3d', text: built.note }));
         }
         const nodes = built.scene.nodes.map((d) => {
-          const choose = run(d.choose);
+          // A move started in the 3D view keeps the focus in the drawing, as one from a 2D node does.
+          const run = (f) => (f ? fromDrawing(f) : null), choose = run(d.choose);
           return Object.assign({}, d, { choose: choose, open: d.open === d.choose ? choose : run(d.open) });
         });
-        view = G3.view(Object.assign({}, built.scene, { nodes: nodes, onLost: () => (o && o.flip ? o.flip() : show(false, 'lost')) }));
+        view = G3.view(Object.assign({}, built.scene, { nodes: nodes, onLost: () => (o && o.flip ? o.flip() : show(false, 'lost')),
+          onSlow: (on) => { note.textContent = on ? SLOW : ''; } }));
         if (view) {
           box.prepend(view.node);
           slot.replaceChildren(view.tools);
@@ -766,8 +813,10 @@ window.beaconGraph = function (h) {
       b2.setAttribute('aria-pressed', String(!three));
       b3.setAttribute('aria-pressed', String(three));
       b3.disabled = !!why;
-      note.textContent = why ? '3D is not available in this browser.' : !three && o && o.note ? o.note : '';
+      fellBack = why ? current() : null;
+      note.textContent = why ? '3D is not available in this browser.' : !three && o && o.note ? o.note : three && G3.slow() ? SLOW : '';
       if (!three) c.refit();
+      if (o && o.shown) o.shown(view);
     }
     const pick = (three) => {
       use3d = three;
@@ -788,35 +837,53 @@ window.beaconGraph = function (h) {
       return [sign * d * Math.cos(a), d * Math.sin(a) * Math.cos(b), d * Math.sin(a) * Math.sin(b)];
     });
   }
-  const extent = (p, r) => Math.max(0, ...p.map((q, i) => Math.hypot(q[0], q[1], q[2]) + r[i]));
   // Heights by dependency for n nodes and edges a -> b (a needs b): what is needed sits low,
   // what needs it above. Cycles are broken by the 2D layers' greedy order (sinks last, sources
   // first, else the node with most more out than in edges); an edge going back in that order is
   // left out, and a node's height is its longest chain of needs below it. Spread over `span`.
   function heights(n, edges, span) {
-    const out = range(n).map(() => []), inn = range(n).map(() => []);
-    for (const e of edges) { out[e.a].push(e.b); inn[e.b].push(e.a); }
-    const left = new Set(range(n)), live = (list) => list.filter((j) => left.has(j)).length;
-    const first = [], last = [];
-    while (left.size) {
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const i of [...left]) if (left.has(i) && !live(out[i])) { left.delete(i); last.unshift(i); changed = true; }
-        for (const i of [...left]) if (left.has(i) && !live(inn[i])) { left.delete(i); first.push(i); changed = true; }
-      }
-      if (!left.size) break;
-      let best = -1, value = -Infinity;
-      for (const i of left) { const d = live(out[i]) - live(inn[i]); if (d > value) { value = d; best = i; } }
-      left.delete(best);
-      first.push(best);
-    }
-    const order = first.concat(last), at = [];
+    const out = range(n).map(() => []);
+    for (const e of edges) out[e.a].push(e.b);
+    const order = greedyOrder(n, edges), at = [];
     order.forEach((v, k) => { at[v] = k; });
     const h = new Array(n).fill(0);
     for (const v of order.slice().reverse()) for (const j of out[v]) if (at[j] > at[v]) h[v] = Math.max(h[v], h[j] + 1);
     const top = Math.max(1, ...h);
     return h.map((x) => (x / top - 0.5) * span);
+  }
+  // What the module graph and the map share about modules and their edges: the kinds by name and
+  // their colours (more than five kinds, or none: grey), whether the profile declares needs, an
+  // edge's style ('undeclared' accent and dashed, 'unused' dotted grey, else ''), its 3D line kind,
+  // and the words for a need in the lists.
+  function moduleLook(ms, edges) {
+    const kinds = [...new Set(ms.map((m) => m.kind).filter((k) => k))].sort();
+    const needs = edges.some((e) => e.declared);
+    const style = (e) => (!needs ? '' : !e.declared ? 'undeclared' : e.imports === 0 ? 'unused' : '');
+    return {
+      kinds: kinds, needs: needs, style: style,
+      color: (k) => (k && kinds.indexOf(k) < KIND_COLORS.length ? KIND_COLORS[kinds.indexOf(k)] : GREY),
+      line: (e) => ({ undeclared: 'dashed', unused: 'dotted' })[style(e)] || 'solid',
+      words: (e) => (needs ? (!e.declared ? ', not declared in the profile' : e.imports === 0 ? ', declared but never imported' : ', declared') : ''),
+    };
+  }
+  // The chosen module's panel on the module graph and the map: `sub` (its figures), Open module,
+  // and what it depends on and what depends on it, each with imports, uses and the need's words;
+  // `pick(name)` chooses a module named there.
+  function modulePanel(ctx, m, sub, deps, users, look, pick) {
+    const entry = (name, e) => [open(name, () => pick(name)), meta(plural(e.imports, 'import') + ', ' + plural(e.uses, 'use') + look.words(e))];
+    const list = (title, xs, name) => [el('h3', { text: title + ' (' + xs.length + ')' }),
+      xs.length ? glist(xs.map((e) => entry(name(e), e))) : el('p', { class: 'muted', text: 'nothing' })];
+    return panel(m.name, null, el('div', { class: 'panel-body' },
+      el('p', { class: 'secondary', text: sub }),
+      el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: 'Open module', onclick: () => ctx.go('module', m.name) })),
+      ...list('Depends on', deps, (e) => e.to), ...list('Used by', users, (e) => e.from)));
+  }
+  // The legend's kind entries, the same on every level: the first five kinds by name in their
+  // colours, then one grey entry for the other kinds and the modules with no kind.
+  function kindKeys(kinds, color, noKind) {
+    const keys = kinds.slice(0, KIND_COLORS.length).map((k) => legendKey(color(k), k));
+    if (kinds.length > KIND_COLORS.length || noKind) keys.push(legendKey(GREY, kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    return keys;
   }
   // A 3D legend entry for a line the 2D legend does not have.
   const textKey = (text) => el('span', { class: 'gmeta', text: text });
@@ -830,19 +897,15 @@ window.beaconGraph = function (h) {
         'Search above still reaches its ' + plural(v.unassigned, 'code and test file') + ' and their symbols.'))));
       return;
     }
-    const kinds = [...new Set(ms.map((m) => m.kind).filter((k) => k))].sort();
-    const color = (k) => (k && kinds.indexOf(k) < KIND_COLORS.length ? KIND_COLORS[kinds.indexOf(k)] : GREY);
+    const look = moduleLook(ms, v.edges), { kinds, color, needs, style } = look;
     const at = new Map(ms.map((m, i) => [m.name, i]));
-    const needs = v.edges.some((e) => e.declared);
-    const style = (e) => (!needs ? '' : !e.declared ? 'undeclared' : e.imports === 0 ? 'unused' : '');
     const edges = v.edges.map((e) => ({ a: at.get(e.from), b: at.get(e.to), e: e }));
     const radius = (m) => 4 + 2.6 * Math.log2(1 + m.files);
     const label = (m) => clip(m.name, 26);
     const size = (i) => ({ w: Math.max(2 * radius(ms[i]), textW(label(ms[i]))) + 8, h: 2 * radius(ms[i]) + 30 });
     const c = canvas('Module graph: ' + ms.length + ' modules, ' + v.edges.length + ' edges; the lists beside it have the same content');
     const detail = el('div', {});
-    const legend = kinds.slice(0, KIND_COLORS.length).map((k) => legendKey(color(k), k));
-    if (kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(legendKey(GREY, kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    const legend = kindKeys(kinds, color, ms.some((m) => !m.kind));
     legend.push(lineKey('', 'imports; width by count'));
     if (needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     ctx.body.replaceChildren(
@@ -855,11 +918,10 @@ window.beaconGraph = function (h) {
     const deps = (i) => edges.filter((x) => x.a === i);
     const users = (i) => edges.filter((x) => x.b === i);
     let light = () => {}, chosen = -1;
-    const m3 = mount(c, () => modules3d(ms, edges, { color, kinds, style, needs, deps, users, choose, unchoose, go: (name) => ctx.go('module', name) }),
+    const m3 = mount(c, () => modules3d(ms, edges, { look, deps, users, choose, unchoose, go: (name) => ctx.go('module', name) }),
       flat ? { flip: redraw, note: 'The map needs 3D.' } : null);
     // Modules with a drawn edge are laid out in layers, the others in a grid beside or under them.
-    const linked = range(ms.length).filter((i) => edges.some((x) => x.a === i || x.b === i));
-    const lone = range(ms.length).filter((i) => !linked.includes(i));
+    const { linked, lone } = linkedModules(ms.length, edges);
     const loneText = 'no import to or from another module (' + lone.length + ')';
     const both = new Set(edges.map((x) => x.a + ' ' + x.b));
     // As many columns as suit the canvas's shape, then the columns spread out, or the rows, so
@@ -932,31 +994,22 @@ window.beaconGraph = function (h) {
     if (chosen >= 0) light(chosen);
     });
 
-    const needWords = (e) => (needs ? (!e.declared ? ', not declared in the profile' : e.imports === 0 ? ', declared but never imported' : ', declared') : '');
-    const entry = (name, e) => [open(name, () => choose(at.get(name))),
-      meta(plural(e.imports, 'import') + ', ' + plural(e.uses, 'use') + needWords(e))];
     function choose(i) {
       chosen = i;
       light(i);
       m3.choose(i);
       const m = ms[i];
-      history.replaceState(null, '', address(ctx.repo, 'modules', m.name));
-      const d = deps(i), u = users(i);
-      detail.replaceChildren(panel(m.name, null,
-        el('div', { class: 'panel-body' },
-          el('p', { class: 'secondary', text: figures(m) }),
-          el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: 'Open module', onclick: () => ctx.go('module', m.name) })),
-          el('h3', { text: 'Depends on (' + d.length + ')' }),
-          d.length ? glist(d.map((x) => entry(x.e.to, x.e))) : el('p', { class: 'muted', text: 'nothing' }),
-          el('h3', { text: 'Used by (' + u.length + ')' }),
-          u.length ? glist(u.map((x) => entry(x.e.from, x.e))) : el('p', { class: 'muted', text: 'nothing' }))));
+      // With the 2D drawing standing in for the map, the address stays the map's.
+      history.replaceState(null, '', address(ctx.repo, flat ? 'map' : 'modules', m.name));
+      detail.replaceChildren(modulePanel(ctx, m, figures(m), deps(i).map((x) => x.e), users(i).map((x) => x.e), look, (name) => choose(at.get(name))));
     }
     const hint = 'Choose a module in the drawing or the list to see what it depends on and what depends on it.';
     // Escape in the 3D view clears the choice.
     function unchoose() {
       chosen = -1;
       light(-1);
-      history.replaceState(null, '', address(ctx.repo, 'modules'));
+      m3.choose(-1);
+      history.replaceState(null, '', address(ctx.repo, flat ? 'map' : 'modules'));
       detail.replaceChildren(sentence(hint));
     }
     if (at.has(chosenName)) choose(at.get(chosenName));
@@ -991,33 +1044,42 @@ window.beaconGraph = function (h) {
           meta(f.kind + ' · ' + plural(f.symbols, 'symbol') + ' · imported by ' + num(f.in) + ' · imports ' + num(f.out))]))),
         overlays, outsideList));
     // The overlays of the map, over this module's drawn files and their imports; the impact
-    // radius starts from the file chosen with ] and [ in 3D, else from the changed files.
+    // radius starts from the file chosen with ] and [ in 3D (`file` in the address), else from
+    // the changed files. A new 3D view gets the chosen file again (its onChoice applies the
+    // overlays), else the overlays are applied.
     let kit = null, pick = null;
-    const m3 = mount(c, () => module3d(v, name, ctx, (i) => { pick = i >= 0 && i < n ? i : null; if (kit) kit.apply(); }));
+    const at = files.findIndex((f) => f.path === params.get('file'));
+    if (at >= 0) pick = at;
+    const reapply = (view) => { if (!kit) return; if (view && pick !== null) view.choose(pick); else kit.apply(); };
+    const m3 = mount(c, () => module3d(v, name, ctx, (i) => { pick = i >= 0 && i < n ? i : null; if (kit) kit.apply(); }), { shown: reapply });
     const flatLinks = [];
     for (const [a, b] of v.edges) flatLinks.push(a, b);
     kit = overlayKit(ctx, {
       repo: ctx.repo, files: files.map((f) => ({ path: f.path, kind: f.kind, where: '' })), rows: linkRows(n, flatLinks),
       colors: files.map((f) => FILE_COLORS[f.kind] || GREY), linkEdge: 0, view: m3.view, canvas: c.node, box: overlays, keys: () => (m3.built() ? m3.built().keys : null), sizes: () => (m3.built() ? m3.built().sizes : []),
       impact: params.get('impact'), changed: params.get('changed') === '1',
-      onChange: () => history.replaceState(null, '', address(ctx.repo, 'module', name, kit ? kit.state() : {})),
+      onChange: () => history.replaceState(null, '', address(ctx.repo, 'module', name, Object.assign({ file: pick !== null ? files[pick].path : null }, kit ? kit.state() : {}))),
       starts: (here) => (pick !== null ? [pick] : here), from: () => (pick !== null ? base(files[pick].path) : null),
       none: 'Choose a file in the drawing with ] and [, or turn on Changed, to see what it touches.',
       cut: 'only among the ' + num(n) + ' files of this module drawn here.',
     });
-    kit.apply();
-    // The groups' force layouts do not depend on the canvas, so they are made once.
+    reapply(m3.view());
+    // The groups' force layouts do not depend on the canvas, so they are made once, when the 2D
+    // drawing is first shown.
     const pairs = v.edges.map(([a, b]) => ({ a: a, b: b }));
     const radius = files.map((f) => Math.min(13, 3 + 1.6 * Math.log2(1 + f.in + f.out)));
-    const groups = fileGroups(n, pairs, radius);
-    for (const i of groups.lone) radius[i] = Math.min(radius[i], 8);
+    let groups = null;
     // Laid out in the canvas's own pixels, shown at 1:1: a column of module boxes at each edge
     // (as tall as the canvas allows, the rest as "N more"), the files between them.
     c.paint(() => {
+      if (!groups) {
+        groups = fileGroups(n, pairs, radius);
+        for (const i of groups.lone) radius[i] = Math.min(radius[i], 8);
+      }
       const [W, H] = c.size();
       const BW = 172, BH = 36, BG = 8, M = 12, TOOLS = 40;
       // On a canvas too narrow for the files between them, the module boxes are left out; the list has them.
-      let sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
+      let sides = outsideSides(v.outside);
       const narrow = W - 2 * M - sides.filter((l) => l.length).length * (BW + 60) < 240;
       if (narrow) sides = [[], []];
       const rowsFit = Math.max(2, Math.floor((H - 2 * M - TOOLS + BG) / (BH + BG)));
@@ -1032,7 +1094,7 @@ window.beaconGraph = function (h) {
     });
     const nodeEls = files.map((f, i) => {
       const g = sv('g', { class: 'node', transform: 'translate(' + pos[i].x.toFixed(1) + ',' + pos[i].y.toFixed(1) + ')' },
-        svTitle(f.path + '\n' + f.kind + ', ' + plural(f.symbols, 'symbol') + '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file')),
+        svTitle(fileTitle(f)),
         sv('circle', { class: 'shape', r: radius[i].toFixed(1), fill: FILE_COLORS[f.kind] || GREY }));
       const go = () => ctx.go('file', f.path);
       c.interactive(g, 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, go, go);
@@ -1064,7 +1126,7 @@ window.beaconGraph = function (h) {
       const bx = s === 0 ? M : W - M - BW;
       shown.forEach((o, i) => {
         const by = top + i * (BH + BG), my = by + BH / 2, ty = ey + (my - ey) * 0.4;
-        const words = (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
+        const words = outsideWords(o, name);
         boxes.push(s === 0
           ? sv('path', { class: 'edge', d: link(bx + BW, my, ex0, ty), 'stroke-width': Math.min(5, 1 + 0.7 * Math.log2(1 + o.in)).toFixed(2) }, svTitle(words))
           : sv('path', { class: 'edge', d: link(ex1, ty, bx, my), 'stroke-width': Math.min(5, 1 + 0.7 * Math.log2(1 + o.out)).toFixed(2) }, svTitle(words)));
@@ -1117,47 +1179,51 @@ window.beaconGraph = function (h) {
     const c = canvas('File ' + v.path + ' with its symbols, the files that import it and the files it imports; the lists beside it have the same content');
     const SW = 200, CW = 360, ROW = 22, HEAD = 58, BH = 36, BG = 10;
     const xc = SW + COL_GAP;
-    const parts = [];
-    // The middle: the file and one row per symbol.
-    const rows = v.symbols.length;
-    const ch = HEAD + Math.max(1, rows) * ROW + 10;
-    parts.push(sv('rect', { class: 'card', x: xc, y: 0, width: CW, height: ch }, svTitle(v.path)),
-      sv('text', { class: 'title', x: xc + 12, y: 22 }, clip(base(v.path), 40)),
-      sv('text', { class: 'dim', x: xc + 12, y: 40 }, clip((v.module ? 'module ' + v.module + ' · ' : '') + v.kind + ' · ' + plural(v.lines, 'line') +
-        ' · ' + plural(v.symbols_total, 'symbol'), 52)));
-    if (!rows) parts.push(sv('text', { class: 'dim', x: xc + 12, y: HEAD + 15 }, 'no symbols'));
-    v.symbols.forEach((s, i) => {
-      const y = HEAD + i * ROW;
-      const words = symName(s) + ': ' + s.kind + ', ' + lines(s) + (s.exported ? ', exported' : '') + '; uses ' + num(s.uses) + ', used by ' + num(s.used_by);
-      const g = sv('g', { class: 'node row', transform: 'translate(' + xc + ',' + y + ')' }, svTitle(words),
-        sv('rect', { class: 'shape', x: 1, y: 0, width: CW - 2, height: ROW }),
-        s.exported ? sv('rect', { class: 'exp', x: 1, y: 3, width: 3, height: ROW - 6 }) : null,
-        sv('text', { x: 12, y: 15, class: s.exported ? 'strong' : null }, clip(symName(s), 22)),
-        sv('text', { x: 166, y: 15, class: 'dim' }, clip(s.kind, 9)),
-        sv('text', { x: 232, y: 15, class: 'dim' }, s.start + '-' + s.end),
-        sv('text', { x: CW - 10, y: 15, class: 'dim', 'text-anchor': 'end' }, s.uses + ' / ' + s.used_by));
-      const go = () => ctx.go('symbol', s.target);
-      c.interactive(g, 'symbol ' + words, go, go);
-      parts.push(g);
-    });
-    // The two sides: importers on the left, imports on the right.
-    const boxes = (list, x, join, isLeft) => {
-      list.forEach((f, i) => {
-        const y = i * (BH + BG);
-        join(y + BH / 2, isLeft ? f.path + ' imports ' + v.path : v.path + ' imports ' + f.path);
-        const g = sv('g', { class: 'node fbox', transform: 'translate(' + x + ',' + y + ')' }, svTitle(f.path + (f.module ? '\nmodule ' + f.module : '')),
-          sv('rect', { class: 'shape', width: SW, height: BH }),
-          sv('text', { x: 10, y: 15, class: 'strong' }, clip(base(f.path), 28)),
-          sv('text', { x: 10, y: 29, class: 'dim' }, clip((f.module ? f.module + ' · ' : '') + dir(f.path), 30)));
-        const go = () => ctx.go('file', f.path);
-        c.interactive(g, 'file ' + f.path, go, go);
+    // Drawn when the 2D drawing is first shown.
+    const draw = () => {
+      const parts = [];
+      // The middle: the file and one row per symbol.
+      const rows = v.symbols.length;
+      const ch = HEAD + Math.max(1, rows) * ROW + 10;
+      parts.push(sv('rect', { class: 'card', x: xc, y: 0, width: CW, height: ch }, svTitle(v.path)),
+        sv('text', { class: 'title', x: xc + 12, y: 22 }, clip(base(v.path), 40)),
+        sv('text', { class: 'dim', x: xc + 12, y: 40 }, clip((v.module ? 'module ' + v.module + ' · ' : '') + v.kind + ' · ' + plural(v.lines, 'line') +
+          ' · ' + plural(v.symbols_total, 'symbol'), 52)));
+      if (!rows) parts.push(sv('text', { class: 'dim', x: xc + 12, y: HEAD + 15 }, 'no symbols'));
+      v.symbols.forEach((s, i) => {
+        const y = HEAD + i * ROW;
+        const words = symName(s) + ': ' + s.kind + ', ' + lines(s) + (s.exported ? ', exported' : '') + '; uses ' + num(s.uses) + ', used by ' + num(s.used_by);
+        const g = sv('g', { class: 'node row', transform: 'translate(' + xc + ',' + y + ')' }, svTitle(words),
+          sv('rect', { class: 'shape', x: 1, y: 0, width: CW - 2, height: ROW }),
+          s.exported ? sv('rect', { class: 'exp', x: 1, y: 3, width: 3, height: ROW - 6 }) : null,
+          sv('text', { x: 12, y: 15, class: s.exported ? 'strong' : null }, clip(symName(s), 22)),
+          sv('text', { x: 166, y: 15, class: 'dim' }, clip(s.kind, 9)),
+          sv('text', { x: 232, y: 15, class: 'dim' }, s.start + '-' + s.end),
+          sv('text', { x: CW - 10, y: 15, class: 'dim', 'text-anchor': 'end' }, s.uses + ' / ' + s.used_by));
+        const go = () => ctx.go('symbol', s.target);
+        c.interactive(g, 'symbol ' + words, go, go);
         parts.push(g);
       });
-      return list.length * (BH + BG);
+      // The two sides: importers on the left, imports on the right.
+      const boxes = (list, x, join, isLeft) => {
+        list.forEach((f, i) => {
+          const y = i * (BH + BG);
+          join(y + BH / 2, isLeft ? f.path + ' imports ' + v.path : v.path + ' imports ' + f.path);
+          const g = sv('g', { class: 'node fbox', transform: 'translate(' + x + ',' + y + ')' }, svTitle(f.path + (f.module ? '\nmodule ' + f.module : '')),
+            sv('rect', { class: 'shape', width: SW, height: BH }),
+            sv('text', { x: 10, y: 15, class: 'strong' }, clip(base(f.path), 28)),
+            sv('text', { x: 10, y: 29, class: 'dim' }, clip((f.module ? f.module + ' · ' : '') + dir(f.path), 30)));
+          const go = () => ctx.go('file', f.path);
+          c.interactive(g, 'file ' + f.path, go, go);
+          parts.push(g);
+        });
+        return list.length * (BH + BG);
     };
     frame(c, parts, { sw: SW, cw: CW, ch: ch, anchor: HEAD / 2 }, [
       { list: v.importers, total: v.importers_total, empty: 'nothing imports it', entries: boxes },
       { list: v.imports, total: v.imports_total, empty: 'imports no indexed file', entries: boxes }]);
+    c.fit(true);
+    };
     const fileEntry = (f) => [open(f.path, () => ctx.go('file', f.path)), meta(f.module ? 'module ' + f.module : 'in no module')];
     ctx.body.replaceChildren(
       drawing(c, [legendKey(PALETTE[1], 'exported (bar)'), lineKey('', 'imports'),
@@ -1171,7 +1237,7 @@ window.beaconGraph = function (h) {
       listPanel('Imported by', v.importers, v.importers_total, (xs) => glist(xs.map(fileEntry)), 'No indexed file imports it.', 'files'),
       listPanel('Imports', v.imports, v.imports_total, (xs) => glist(xs.map(fileEntry)), 'It imports no indexed file.', 'files')));
     mount(c, () => file3d(v, ctx));
-    c.fit(true);
+    c.paint(draw, true);
   }
 
   // ---- level 4: one symbol ----
@@ -1191,18 +1257,20 @@ window.beaconGraph = function (h) {
     const c = canvas('Symbol ' + symName(s) + ' with what uses it and what it uses; the lists beside it have the same content');
     const SW = 210, CW = 370, GH = 24, ROW = 20, GG = 12;
     const xc = SW + COL_GAP;
-    const parts = [];
-    // The middle card: name, place, signature and pointer, wrapped.
-    // Lines of at most n characters, broken at spaces where there are any, at most 8.
-    const wrap = (text, n) => {
-      const out = [];
-      let line = '';
-      for (let word of text.split(' ')) {
-        while (word.length > n) { if (line) { out.push(line); line = ''; } out.push(word.slice(0, n)); word = word.slice(n); }
-        if (line && line.length + 1 + word.length > n) { out.push(line); line = word; } else line = line ? line + ' ' + word : word;
-      }
-      if (line) out.push(line);
-      return out.length > 8 ? out.slice(0, 7).concat([clip(out.slice(7).join(' '), n)]) : out;
+    // Drawn when the 2D drawing is first shown.
+    const draw = () => {
+      const parts = [];
+      // The middle card: name, place, signature and pointer, wrapped.
+      // Lines of at most n characters, broken at spaces where there are any, at most 8.
+      const wrap = (text, n) => {
+        const out = [];
+        let line = '';
+        for (let word of text.split(' ')) {
+          while (word.length > n) { if (line) { out.push(line); line = ''; } out.push(word.slice(0, n)); word = word.slice(n); }
+          if (line && line.length + 1 + word.length > n) { out.push(line); line = word; } else line = line ? line + ' ' + word : word;
+        }
+        if (line) out.push(line);
+        return out.length > 8 ? out.slice(0, 7).concat([clip(out.slice(7).join(' '), n)]) : out;
     };
     const card = [];
     let y = 26;
@@ -1223,13 +1291,8 @@ window.beaconGraph = function (h) {
     parts.push(sv('rect', { class: 'card', x: xc, y: 0, width: CW, height: ch }), ...card);
     // The two sides: what uses it on the left, what it uses on the right, grouped by file.
     const neighbours = (list, x, join, isLeft) => {
-      const groups = [];
-      for (const n of list) {
-        if (!groups.length || groups[groups.length - 1].path !== n.path) groups.push({ path: n.path, module: n.module, nodes: [] });
-        groups[groups.length - 1].nodes.push(n);
-      }
       let gy = 0;
-      for (const g of groups) {
+      for (const g of byFile(list)) {
         const hh = GH + g.nodes.length * ROW + 4;
         parts.push(sv('rect', { class: 'group', x: x, y: gy, width: SW, height: hh }, svTitle(g.path + (g.module ? '\nmodule ' + g.module : ''))),
           sv('text', { class: 'strong', x: x + 10, y: gy + 16 }, clip(base(g.path), 20)),
@@ -1253,6 +1316,8 @@ window.beaconGraph = function (h) {
     frame(c, parts, { sw: SW, cw: CW, ch: ch, anchor: 22 }, [
       { list: v.used_by, total: v.used_by_total, empty: 'nothing uses it', entries: neighbours },
       { list: v.uses, total: v.uses_total, empty: 'uses nothing Beacon resolves', entries: neighbours }]);
+    c.fit(true);
+    };
     const box = errorBox();
     const copy = el('button', { type: 'button', text: 'Copy' });
     copy.addEventListener('click', () => attempt(box, async () => {
@@ -1260,15 +1325,9 @@ window.beaconGraph = function (h) {
       copy.textContent = 'Copied';
       setTimeout(() => { copy.textContent = 'Copy'; }, 1500);
     }));
-    const grouped = (list) => {
-      const out = [];
-      let last = null;
-      for (const n of list) {
-        if (n.path !== last) { out.push(el('li', { class: 'ghead' }, el('span', { class: 'path', text: n.path }), n.module ? meta('module ' + n.module) : null)); last = n.path; }
-        out.push(el('li', {}, open(symName(n), () => ctx.go('symbol', n.target)), meta(n.kind + (n.name === null ? '' : ' · ' + lines(n)))));
-      }
-      return el('ul', { class: 'plain glist' }, out);
-    };
+    const grouped = (list) => el('ul', { class: 'plain glist' }, byFile(list).flatMap((g) => [
+      el('li', { class: 'ghead' }, el('span', { class: 'path', text: g.path }), g.module ? meta('module ' + g.module) : null),
+      ...g.nodes.map((n) => el('li', {}, open(symName(n), () => ctx.go('symbol', n.target)), meta(n.kind + (n.name === null ? '' : ' · ' + lines(n)))))]));
     ctx.body.replaceChildren(
       drawing(c, [lineKey('', 'uses (arrow towards what is used)')],
         'Left: what uses it, grouped by file. Right: what it uses. A click or Enter recentres on a neighbour.'),
@@ -1281,7 +1340,7 @@ window.beaconGraph = function (h) {
       listPanel('Used by', v.used_by, v.used_by_total, grouped, 'Nothing Beacon resolves uses it.', 'users'),
       listPanel('Uses', v.uses, v.uses_total, grouped, 'It uses nothing Beacon resolves.', 'symbols or files')));
     mount(c, () => symbol3d(v, ctx));
-    c.fit(true);
+    c.paint(draw, true);
   }
 
   // ---- the map: every module a shell of its files (3D only) ----
@@ -1299,14 +1358,15 @@ window.beaconGraph = function (h) {
     }
     return { out: { start: os, to: ot, link: ol }, inn: { start: is, to: it, link: il } };
   }
-  // Breadth first from `starts` along `rows`: each file's distance (-1: not reached), the link that
-  // first reached it, and the files in the order reached.
-  function walk(rows, starts, n) {
+  // Breadth first from `starts` along `rows`, at most `most` hops: each file's distance (-1: not
+  // reached), the link that first reached it, and the files in the order reached.
+  function walk(rows, starts, n, most) {
     const dist = new Int32Array(n).fill(-1), via = new Int32Array(n).fill(-1), queue = new Int32Array(n);
     let h = 0, t = 0;
     for (const x of starts) if (dist[x] < 0) { dist[x] = 0; queue[t++] = x; }
     while (h < t) {
       const x = queue[h++];
+      if (dist[x] === most) continue;
       for (let q = rows.start[x]; q < rows.start[x + 1]; q++) {
         const y = rows.to[q];
         if (dist[y] < 0) { dist[y] = dist[x] + 1; via[y] = rows.link[q]; queue[t++] = y; }
@@ -1317,6 +1377,13 @@ window.beaconGraph = function (h) {
   // The impact ramp: the chosen thing, then 1, 2, 3 and more hops.
   const RAMP = ['#fff1cf', '#f0a93a', '#c2862a', '#8a6a3c'];
   const hops = (d) => (d === 0 ? 'chosen' : d >= 3 ? '3 or more hops' : d + (d === 1 ? ' hop' : ' hops'));
+  // The overlays' legend entries, hidden until their overlay is on: the ramp and the changed ring.
+  function overlayKeys() {
+    const ramp = RAMP.map((col, d) => { const kk = legendKey(col, hops(d)); kk.hidden = true; return kk; });
+    const changed = textKey('accent ring: changed against HEAD');
+    changed.hidden = true;
+    return { ramp: ramp, changed: changed };
+  }
 
   // The two overlays over a set of files and their import links, on the map and on the module
   // level: the impact radius (from `k.starts()`, by distance, along `links` in either direction)
@@ -1324,6 +1391,8 @@ window.beaconGraph = function (h) {
   // rows, colors, linkEdge, view(), starts(changed), from(), cut (sentence or null), canvas,
   // box (the side panel), impact, changed, onChange()}. The buttons go on the canvas.
   function overlayKit(ctx, k) {
+    // The view this kit belongs to: a late answer for a view that was left changes nothing.
+    const mine = current();
     const F = k.files.length, byPath = new Map(k.files.map((f, i) => [f.path, i]));
     const btn = (text, title) => el('button', { type: 'button', text: text, title: title });
     const bImpact = btn('Impact', 'Light what depends on the chosen file or module, by distance');
@@ -1351,33 +1420,50 @@ window.beaconGraph = function (h) {
       if (k.stats) k.stats.walk_ms = Math.round((performance.now() - t0) * 100) / 100;
       const isChanged = new Uint8Array(F);
       for (const i of here) isChanged[i] = 1;
-      const importers = [];
-      if (changedOn) {
-        const seen = new Uint8Array(F);
-        for (const i of here) for (let q = k.rows.inn.start[i]; q < k.rows.inn.start[i + 1]; q++) { const j = k.rows.inn.to[q]; if (!isChanged[j] && !seen[j]) { seen[j] = 1; importers.push(j); } }
-      }
+      // The files that import a changed file directly: one hop back from them.
+      const importers = changedOn ? Array.from(walk(k.rows.inn, here, F, 1).order).slice(new Set(here).size) : [];
       if (view) {
+        const sizes = k.sizes();
         view.restyle((i) => {
           if (i >= F) return null;
           const d = reach ? reach.dist[i] : -1;
           // A changed file is drawn larger, so its ring shows on a whole map.
-          const size = k.sizes()[i];
+          const size = sizes[i];
           return { color: d >= 0 ? RAMP[Math.min(d, 3)] : k.colors[i], bright: d >= 0 ? [1.5, 1.3, 1.1, 0.9][Math.min(d, 3)] : isChanged[i] ? 1.4 : 0.95, ring: isChanged[i],
             size: size === undefined ? undefined : isChanged[i] ? Math.max(size * 1.8, 7) : size };
         });
         view.light(reach ? Array.from(reach.order) : changedOn ? here.concat(importers) : null);
         const tree = [];
         if (reach) for (const i of reach.order) if (reach.via[i] >= 0) tree.push(k.linkEdge + reach.via[i]);
-        view.edges('focus', tree, RAMP[1]);
+        view.mark(tree, RAMP[1]);
       }
       last = { reach: reach, starts: starts, here: here, importers: importers };
       panels();
-      k.onChange();
+      if (mine()) k.onChange();
     }
+    // The Impact panel follows every choice; the Changed panel only what changed (the answer,
+    // its error, or the button), so a choice does not rebuild a list of every changed file.
+    // A status line (not shown) announces what the overlays found.
+    const status = el('p', { class: 'gstatus', role: 'status' }), impactBox = el('div'), changedBox = el('div');
+    k.box.replaceChildren(status, impactBox, changedBox);
+    let changedFrom;
     function panels() {
-      const { reach, starts, importers } = last, out = [];
+      const { reach, starts } = last, say = [];
       if (impact) {
-        if (!starts.length) out.push(panel('Impact', null, sentence(k.none)));
+        let n = 0;
+        if (reach) for (const i of reach.order) if (reach.dist[i] > 0) n++;
+        say.push(!starts.length ? 'Impact: nothing to start from' : 'Impact: ' + plural(n, 'file') + (dir === 'users' ? ' depend on ' : ' needed by ') + (k.from() || plural(starts.length, 'changed file')));
+      }
+      if (changedOn) say.push(changedError ? 'What changed: ' + changedError : !changed ? 'Asking what changed…' : plural(changed.length, 'changed file'));
+      if (status.textContent !== say.join('; ')) status.textContent = say.join('; ');
+      impactBox.replaceChildren(...impactPanel());
+      const from = changedOn ? changedError || changed || 'asking' : null;
+      if (from !== changedFrom) { changedFrom = from; changedBox.replaceChildren(...changedPanel()); }
+    }
+    function impactPanel() {
+      const { reach, starts } = last, out = [];
+      if (impact) {
+        if (!starts.length) out.push(panel('Impact', null, sentence(k.from() ? k.from() + ' has no file here, so the impact has nothing to start from.' : k.none)));
         else {
           const count = [0, 0, 0, 0];
           for (const i of reach.order) count[Math.min(reach.dist[i], 3)]++;
@@ -1390,11 +1476,15 @@ window.beaconGraph = function (h) {
               [0, 1, 2, 3].map((d) => num(count[d]) + ' ' + hops(d)).join(' · ') + '; tests first' }),
             rest.length ? null : el('p', { class: 'muted', text: 'nothing' })),
           rest.length ? glist(shown.map((i) => fileEntry(i, hops(reach.dist[i]) + ' · ' + k.files[i].kind + (k.files[i].where ? ' · ' + k.files[i].where : '')))) : null,
-          more(shown.length, rest.length, 'files'),
+          pageMore(shown.length, rest.length, 'files'),
           el('p', { class: 'panel-foot small', text: 'File level, through resolved imports only: dynamic forms Beacon does not resolve and external packages are not followed' +
             (k.cut ? '; ' + k.cut : '.') })));
         }
       }
+      return out;
+    }
+    function changedPanel() {
+      const { importers } = last, out = [];
       if (changedOn) {
         const body = [];
         if (changedError) body.push(el('p', { class: 'error', text: changedError }));
@@ -1404,35 +1494,35 @@ window.beaconGraph = function (h) {
           for (const kind of ['modified', 'added', 'deleted']) {
             const list = changed.filter((x) => x.change === kind);
             if (!list.length) continue;
-            body.push(el('h3', { class: 'gsub', text: kind + ' (' + list.length + ')' }), glist(list.map((x) => {
+            body.push(el('h3', { class: 'gsub', text: kind + ' (' + num(list.length) + ')' }), glist(list.slice(0, CUT).map((x) => {
               const code = x.kind === 'code' || x.kind === 'test', inScene = byPath.has(x.path);
               const why = x.change === 'deleted' ? x.kind + ', deleted' : !code ? x.kind + ', not drawn' : inScene ? x.kind : x.kind + ', not drawn here';
               return [code && x.change !== 'deleted' ? open(x.path, () => ctx.go('file', x.path)) : el('span', { class: 'mono', text: x.path }), meta(why)];
-            })));
+            })), pageMore(Math.min(CUT, list.length), list.length, 'files'));
           }
           const tests = importers.filter((i) => k.files[i].kind === 'test'), rest = importers.filter((i) => k.files[i].kind !== 'test');
           body.push(el('h3', { class: 'gsub', text: 'Tests that import a changed file (' + tests.length + ')' }),
             tests.length ? glist(tests.slice(0, CUT).map((i) => fileEntry(i, 'test' + (k.files[i].where ? ' · ' + k.files[i].where : '')))) : el('p', { class: 'muted', text: 'none' }),
-            more(Math.min(CUT, tests.length), tests.length, 'tests'),
+            pageMore(Math.min(CUT, tests.length), tests.length, 'tests'),
             el('h3', { class: 'gsub', text: 'Other files that import one (' + rest.length + ')' }),
             rest.length ? glist(rest.slice(0, CUT).map((i) => fileEntry(i, k.files[i].kind + (k.files[i].where ? ' · ' + k.files[i].where : '')))) : el('p', { class: 'muted', text: 'none' }),
-            more(Math.min(CUT, rest.length), rest.length, 'files'));
+            pageMore(Math.min(CUT, rest.length), rest.length, 'files'));
         }
-        out.push(panel('Changed' + (changed ? ' (' + changed.length + ')' : ''), null, el('div', { class: 'panel-body' }, ...body)));
+        out.push(panel('Changed' + (changed ? ' (' + num(changed.length) + ')' : ''), null, el('div', { class: 'panel-body' }, ...body)));
       }
-      k.box.replaceChildren(...out);
+      return out;
     }
     async function ask() {
-      const mine = ++asked;
+      const n = ++asked;
       changed = null;
       changedError = null;
       apply();
       try {
         const r = await api('graph.changed', { repo: k.repo });
-        if (mine !== asked) return;
+        if (n !== asked || !mine()) return;
         changed = r.files;
       } catch (e) {
-        if (mine !== asked) return;
+        if (n !== asked || !mine()) return;
         changedError = e.message;
       }
       apply();
@@ -1441,12 +1531,11 @@ window.beaconGraph = function (h) {
     bDir.addEventListener('click', () => { dir = dir === 'users' ? 'needs' : 'users'; if (impact) impact = dir; apply(); });
     bChanged.addEventListener('click', () => { changedOn = !changedOn; if (changedOn) ask(); else apply(); });
     bRefresh.addEventListener('click', () => ask());
-    // What changed is asked again when the browser tab is shown again; never by polling.
-    const again = () => {
-      if (!k.canvas.isConnected) { document.removeEventListener('visibilitychange', again); return; }
-      if (!document.hidden && changedOn) ask();
-    };
-    document.addEventListener('visibilitychange', again);
+    // What changed is asked again when the browser tab is shown again; never by polling. The
+    // listener goes with the view: every move inside the page is a hashchange.
+    const stop = new AbortController();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && changedOn) ask(); }, { signal: stop.signal });
+    window.addEventListener('hashchange', () => stop.abort(), { signal: stop.signal });
     if (changedOn) ask();
     return { apply: apply, state: () => ({ impact: impact, changed: changedOn ? '1' : null }) };
   }
@@ -1454,9 +1543,7 @@ window.beaconGraph = function (h) {
   function showMap(ctx, v, params) {
     ctx.crumbs([], true);
     const ms = v.modules, files = v.files, F = files.length, L = v.links.length / 2;
-    const kinds = [...new Set(ms.map((m) => m.kind).filter((x) => x))].sort();
-    const color = (x) => (x && kinds.indexOf(x) < KIND_COLORS.length ? KIND_COLORS[kinds.indexOf(x)] : GREY);
-    const needs = v.edges.some((e) => e.declared);
+    const look = moduleLook(ms, v.edges);
     const at = new Map(ms.map((m, i) => [m.name, i]));
     const byPath = new Map(files.map((f, i) => [f.path, i]));
     const rows = linkRows(F, v.links);
@@ -1474,7 +1561,7 @@ window.beaconGraph = function (h) {
       : panel('Modules', null, sentence('This repo has no modules (no profile with a module adapter), so the map is one cloud of files.'));
     ctx.body.replaceChildren(drawing(c, [], null), side(totals, detail, box, moduleList));
     let chosen = null, kit = null;
-    const built = mapScene(v, { color, needs, members, groupOf, choose: (g) => chooseModule(g), chooseFile: (i) => chooseFile(i), go: ctx.go, unchoose: () => unchoose() });
+    const built = mapScene(v, { look, members, groupOf, choose: (g) => chooseModule(g), chooseFile: (i) => chooseFile(i), go: ctx.go, unchoose: () => unchoose() });
     const m3 = mount(c, () => built, { flip: redraw });
     const syncAddress = () => history.replaceState(null, '', address(ctx.repo, 'map', chosen ? (chosen.kind === 'module' ? mname(chosen.i) : files[chosen.i].path) : '', kit ? kit.state() : {}));
     kit = overlayKit(ctx, {
@@ -1482,7 +1569,7 @@ window.beaconGraph = function (h) {
       rows: rows, colors: built.colors, linkEdge: built.linkEdge, view: m3.view, canvas: c.node, box: box, keys: () => built.keys, stats: built.scene.stats, sizes: () => built.sizes,
       impact: params.get('impact'), changed: params.get('changed') === '1', onChange: () => syncAddress(),
       starts: (here) => (chosen ? (chosen.kind === 'module' ? members[chosen.i] : [chosen.i]) : here),
-      from: () => (chosen ? (chosen.kind === 'module' ? 'module ' + mname(chosen.i) : base(files[chosen.i].path)) : null),
+      from: () => (chosen ? (chosen.kind === 'file' ? base(files[chosen.i].path) : chosen.i < ms.length ? 'module ' + mname(chosen.i) : 'the files in no module') : null),
       none: 'Choose a file or a module on the map, or turn on Changed, to see what it touches.',
       cut: v.more ? 'and only among the ' + num(F) + ' files on the map.' : null,
     });
@@ -1492,13 +1579,10 @@ window.beaconGraph = function (h) {
       chosen = { kind: 'module', i: g };
       m3.choose(F + g, fly ? built.radius[g] * 3.2 : undefined);
       const m = g < ms.length ? ms[g] : null;
-      const deps = m ? v.edges.filter((e) => e.from === m.name) : [], users = m ? v.edges.filter((e) => e.to === m.name) : [];
-      const entry = (name, e) => [open(name, () => chooseModule(at.get(name), true)), meta(plural(e.imports, 'import') + ', ' + plural(e.uses, 'use'))];
-      const list = (title, xs, name) => [el('h3', { text: title + ' (' + xs.length + ')' }), xs.length ? glist(xs.map((e) => entry(name(e), e))) : el('p', { class: 'muted', text: 'nothing' })];
-      detail.replaceChildren(panel(mname(g), null, el('div', { class: 'panel-body' },
-        el('p', { class: 'secondary', text: m ? figures(m) + ' · ' + plural(members[g].length, 'file') + ' on the map' : plural(members[g].length, 'file') + ' in no module on the map' }),
-        m ? el('div', { class: 'row' }, el('button', { type: 'button', class: 'primary', text: 'Open module', onclick: () => ctx.go('module', m.name) })) : null,
-        m ? list('Depends on', deps, (e) => e.to) : null, m ? list('Used by', users, (e) => e.from) : null)));
+      detail.replaceChildren(m
+        ? modulePanel(ctx, m, figures(m) + ' · ' + plural(members[g].length, 'file') + ' on the map', v.edges.filter((e) => e.from === m.name), v.edges.filter((e) => e.to === m.name), look,
+          (name) => chooseModule(at.get(name), true))
+        : panel(mname(g), null, el('div', { class: 'panel-body' }, el('p', { class: 'secondary', text: plural(members[g].length, 'file') + ' in no module on the map' }))));
       kit.apply();
     }
     function chooseFile(i, fly) {
@@ -1579,8 +1663,7 @@ window.beaconGraph = function (h) {
       const g = o.groupOf(i);
       return { x: p[i * 3], y: p[i * 3 + 1], z: p[i * 3 + 2], r: Math.min(7, 2.4 + 0.95 * Math.log2(1 + f.in + f.out)), color: colors[i], bright: 0.95,
         label: clip(base(f.path), 32), rank: 1e6 - f.in - f.out, quiet: true, pin: top.has(i), near: top.has(i) ? R[g] * 2.4 + 80 : undefined,
-        title: f.path + '\n' + (f.module === null ? 'in no module' : 'module ' + ms[f.module].name) + ', ' + f.kind + ', ' + plural(f.symbols, 'symbol') +
-          '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file'),
+        title: fileTitle(f, f.module === null ? 'in no module' : 'module ' + ms[f.module].name),
         aria: 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, choose: () => o.chooseFile(i), open: () => o.go('file', f.path) };
     });
     const groups = o.members.map((list, g) => {
@@ -1589,32 +1672,29 @@ window.beaconGraph = function (h) {
         title: m ? m.name + '\n' + figures(m) + '\n' + plural(list.length, 'file') + ' on the map' : 'no module\n' + plural(list.length, 'file') + ' in no module on the map',
         aria: m ? 'module ' + m.name + ', ' + figures(m) : 'files in no module', dive: R[g] * 0.9,
         choose: () => o.choose(g), open: m ? () => o.go('module', m.name) : () => o.choose(g) });
-      return { x: c[0], y: c[1], z: c[2], r: R[g], color: m ? o.color(m.kind) : GREY, label: m ? m.name : 'no module', hub: F + g, members: list };
+      return { x: c[0], y: c[1], z: c[2], r: R[g], color: m ? o.look.color(m.kind) : GREY, label: m ? clip(m.name, 26) : 'no module', hub: F + g, members: list };
     });
-    const style = (e) => (!o.needs ? 'solid' : !e.declared ? 'dashed' : e.imports === 0 ? 'dotted' : 'solid');
-    const edges = medges.map((x) => ({ a: F + x.a, b: F + x.b, ra: R[x.a], rb: R[x.b] + 1, always: true, kind: style(x.e),
+    const edges = medges.map((x) => ({ a: F + x.a, b: F + x.b, ra: R[x.a], rb: R[x.b] + 1, always: true, kind: o.look.line(x.e),
       w: x.imports > 0 ? Math.min(2.6, 1 + 0.35 * Math.log2(x.imports)) : 1 }));
     const linkEdge = edges.length;
     for (let q = 0; q < links.length; q += 2) edges.push({ a: links[q], b: links[q + 1], w: 1 });
     const loneMods = lone.filter((g) => g < ms.length);
     const marks = loneMods.length ? [{ x: 0, y: ground - Math.max(...loneMods.map((g) => R[g])) - 14, z: ringR, text: 'no import to or from another module (' + loneMods.length + ')' }] : [];
-    const legend = ms.length ? [...new Set(ms.map((m) => m.kind))].map((kd) => legendKey(o.color(kd), kd || 'no kind')) : [];
+    const legend = ms.length ? kindKeys(o.look.kinds, o.look.color, ms.some((m) => !m.kind)) : [];
     legend.push(legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'),
       lineKey('', 'module imports; width by count, pulses run to the module needed'));
-    if (o.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
+    if (o.look.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     legend.push(textKey('file links: those of the file under the pointer or chosen'));
-    const ramp = RAMP.map((col, d) => { const kk = legendKey(col, hops(d)); kk.hidden = true; return kk; });
-    const changedKey = textKey('accent ring: changed against HEAD');
-    changedKey.hidden = true;
+    const keys = overlayKeys();
     return {
       scene: { label: 'Map of the repo in 3D: ' + plural(ms.length, 'module') + ' as shells holding ' + plural(F, 'file') + '; the lists beside it have the same content',
         nodes: nodes, edges: edges, groups: groups, marks: marks, labels: 0, edgeMode: 'focus', stepChooses: true, onClear: o.unchoose,
         edgeQuiet: 0.45, stats: { files: F, links: links.length / 2, layout_ms: Math.round(layoutMs * 10) / 10 } },
-      legend: legend.concat(ramp, [changedKey]),
+      legend: legend.concat(keys.ramp, [keys.changed]),
       note: 'Each module is a shell holding its files as points; size grows with a file\'s imports in and out. Modules others need sit low. ' +
         'A click on a shell or its name chooses the module, a double click or Enter opens it; a click on a point chooses the file, a double click or Enter opens it. ' +
         'Impact lights what depends on the chosen thing, Changed what the working tree changed. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
-      keys: { ramp: ramp, changed: changedKey }, colors: colors, radius: R, linkEdge: linkEdge, layoutMs: layoutMs, sizes: nodes.slice(0, F).map((d) => d.r),
+      keys: keys, colors: colors, radius: R, linkEdge: linkEdge, sizes: nodes.slice(0, F).map((d) => d.r),
     };
   }
 
@@ -1628,15 +1708,27 @@ window.beaconGraph = function (h) {
   // its height by dependency; those with none on a ring on the ground around them. `edges`
   // [{a, b, imports}], `r` the radius each needs, `k` the spring length. Returns {pos, lone,
   // ringR, ground}.
+  // The forces are kept for the last module graph laid out. Above 300 linked modules (where the
+  // layout takes a good part of a second) they are worked out once at the spring length 120 and
+  // shared by the map and the module graph, each scaling them to its `k` (the layout scales with
+  // it, all but a constant in the step); smaller graphs are laid out at each level's own `k`, so
+  // their pictures stay exactly as they were. Each level then pushes its own spheres apart.
+  let forced = { key: null, pos: null };
+  const FORCE_K = 120;
   function placeModules(n, edges, r, k, gap) {
-    const linked = range(n).filter((i) => edges.some((x) => x.a === i || x.b === i));
-    const lone = range(n).filter((i) => !linked.includes(i));
+    const { linked, lone } = linkedModules(n, edges);
     const at = new Map(linked.map((v, j) => [v, j]));
     const pos = [];
     const local = edges.map((x) => ({ a: at.get(x.a), b: at.get(x.b), w: x.imports > 0 ? 1 : 0.4 }));
-    const lift = heights(linked.length, local.filter((e, q) => edges[q].imports > 0), k * 0.7 * Math.sqrt(linked.length));
-    G3.force(linked.length, local, linked.map((i) => r[i]), { k: k, pull: 0.022, gap: gap, hubs: 0.35, heights: lift, lift: 0.3 })
-      .forEach((p, j) => { pos[linked[j]] = p; });
+    const K = linked.length > 300 ? FORCE_K : k;
+    const key = K + ':' + linked.length + ':' + local.map((e) => e.a + ',' + e.b + ',' + e.w).join(';');
+    if (forced.key !== key) {
+      const lift = heights(linked.length, local.filter((e) => e.w === 1), K * 0.7 * Math.sqrt(linked.length));
+      forced = { key: key, pos: G3.force(linked.length, local, null, { k: K, pull: 0.022, hubs: 0.35, heights: lift, lift: 0.3 }) };
+    }
+    const f = k / K;
+    forced.pos.forEach((p, j) => { pos[linked[j]] = [p[0] * f, p[1] * f, p[2] * f]; });
+    G3.separate(linked.map((i) => pos[i]), linked.map((i) => r[i]), gap);
     // Around where most of the modules stand, not around the farthest one.
     const spread = linked.map((i) => Math.hypot(pos[i][0], pos[i][2]) + r[i]).sort((x, y) => x - y);
     const inner = spread.length ? spread[Math.floor(spread.length * 0.8)] : 0;
@@ -1653,17 +1745,16 @@ window.beaconGraph = function (h) {
     const { pos, lone, ringR, ground } = placeModules(ms.length, edges.map((x) => ({ a: x.a, b: x.b, imports: x.e.imports })), r, 120, 24);
     const deg = ms.map((m, i) => o.deps(i).length + o.users(i).length);
     const nodes = ms.map((m, i) => ({
-      x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: o.color(m.kind), label: clip(m.name, 26), rank: -(deg[i] * 1000 + m.files),
+      x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: o.look.color(m.kind), label: clip(m.name, 26), rank: -(deg[i] * 1000 + m.files),
       title: m.name + '\n' + figures(m) + '\ndepends on ' + plural(o.deps(i).length, 'module') + ', used by ' + plural(o.users(i).length, 'module'),
       aria: 'module ' + m.name + ', ' + figures(m), choose: () => o.choose(i), open: () => o.go(m.name),
     }));
     const lines = edges.map(({ a, b, e }) => ({ a: a, b: b, w: e.imports > 0 ? Math.min(6, 1 + 0.8 * Math.log2(e.imports)) : 1,
-      kind: o.style(e) === 'undeclared' ? 'dashed' : o.style(e) === 'unused' ? 'dotted' : 'solid' }));
+      kind: o.look.line(e) }));
     const loneText = 'no import to or from another module (' + lone.length + ')';
-    const legend = o.kinds.slice(0, KIND_COLORS.length).map((k) => legendKey(o.color(k), k));
-    if (o.kinds.length > KIND_COLORS.length || ms.some((m) => !m.kind)) legend.push(legendKey(GREY, o.kinds.length > KIND_COLORS.length ? 'other kinds, no kind' : 'no kind'));
+    const legend = kindKeys(o.look.kinds, o.look.color, ms.some((m) => !m.kind));
     legend.push(lineKey('', 'imports; width by count, pulses run to the module needed'));
-    if (o.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
+    if (o.look.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     if (lone.length) legend.push(textKey('outer ring: ' + loneText));
     return {
       scene: {
@@ -1684,15 +1775,8 @@ window.beaconGraph = function (h) {
   function module3d(v, name, ctx, onChoice) {
     const files = v.files, n = files.length;
     const r = files.map((f) => Math.min(13, 3.5 + 1.7 * Math.log2(1 + f.in + f.out)));
-    const deg = new Array(n).fill(0);
-    for (const [a, b] of v.edges) { deg[a]++; deg[b]++; }
     // Groups of files that import each other, largest first; files with no import among them.
-    const up = range(n), find = (x) => { while (up[x] !== x) { up[x] = up[up[x]]; x = up[x]; } return x; };
-    for (const [a, b] of v.edges) up[find(a)] = find(b);
-    const byRoot = new Map();
-    for (let i = 0; i < n; i++) if (deg[i]) { const k = find(i); if (!byRoot.has(k)) byRoot.set(k, []); byRoot.get(k).push(i); }
-    const comps = [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]);
-    const lone = range(n).filter((i) => !deg[i]);
+    const { groups: comps, lone, deg } = components(n, v.edges.map(([a, b]) => ({ a: a, b: b })));
     for (const i of lone) r[i] = Math.min(r[i], 8);
     // A group by forces. Springs at a hub are weakened, so a barrel imported by most files does
     // not pull them all into a ball; then the spheres are pushed apart.
@@ -1729,11 +1813,11 @@ window.beaconGraph = function (h) {
       const go = () => ctx.go('file', f.path);
       return { x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: FILE_COLORS[f.kind] || GREY, label: clip(base(f.path), 28),
         rank: deg[i] ? -deg[i] : undefined,
-        title: f.path + '\n' + f.kind + ', ' + plural(f.symbols, 'symbol') + '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file'),
+        title: fileTitle(f),
         aria: 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, choose: go, open: go };
     });
     const lines = v.edges.map(([a, b]) => ({ a: a, b: b, w: 1 }));
-    const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
+    const sides = outsideSides(v.outside);
     // The other modules just outside the files, their size against the files', their lines thin
     // and quiet to the cluster's edge, one per module.
     const modR = (o) => Math.min(17, 10 + 1.1 * Math.log2(1 + o.in + o.out));
@@ -1749,7 +1833,7 @@ window.beaconGraph = function (h) {
       G3.separate(spots, list.map((o) => modR(o) + 6), 4);
       spots.forEach((p, k) => {
         const o = list[k], j = nodes.length;
-        const words = (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
+        const words = outsideWords(o, name);
         const go = o.module ? () => ctx.go('module', o.module) : null;
         nodes.push({ x: p[0], y: p[1], z: p[2], r: modR(o), color: STEEL, bright: 0.8,
           label: clip(o.module || '(no module)', 24), sub: 'in ' + num(o.in) + ' · out ' + num(o.out), rank: 1e6 - o.in - o.out, pin: true,
@@ -1764,13 +1848,11 @@ window.beaconGraph = function (h) {
     const legend = [legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'), legendKey(STEEL, 'other module'),
       lineKey('', 'imports; pulses run to the file needed')];
     if (items.length) legend.push(textKey('outer shell: groups that do not import the rest, and files with no import among these'));
-    const ramp = RAMP.map((col, d) => { const kk = legendKey(col, hops(d)); kk.hidden = true; return kk; });
-    const changedKey = textKey('accent ring: changed against HEAD');
-    changedKey.hidden = true;
+    const keys = overlayKeys();
     return {
       scene: { label: 'Files of module ' + name + ' in 3D and the modules around it; the lists beside it have the same content',
         nodes: nodes, edges: lines, marks: marks, labels: 12, angle: [0.18, 0.2], fit: range(nodes.length), onChoice: onChoice },
-      legend: legend.concat(ramp, [changedKey]), keys: { ramp: ramp, changed: changedKey }, sizes: nodes.slice(0, n).map((d) => d.r),
+      legend: legend.concat(keys.ramp, [keys.changed]), keys: keys, sizes: nodes.slice(0, n).map((d) => d.r),
       note: 'Sphere size grows with a file\'s imports in and out; names are shown for the 12 files with most imports and for the one under the pointer. ' +
         'The large dim spheres are the other modules: on the left those importing this one, on the right those it imports. ' +
         'A click or Enter opens a file or a module. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
@@ -1840,20 +1922,16 @@ window.beaconGraph = function (h) {
       title: symName(s) + '\n' + s.kind + (s.exported ? ', exported' : '') + (s.name === null ? '' : ' · ' + lines(s)) + (s.module ? ' · module ' + s.module : '') + '\n' + s.path }];
     const lines4 = [], groups = [], marks = [];
     [[v.used_by, v.used_by_total, -1], [v.uses, v.uses_total, 1]].forEach(([list, total, sign]) => {
-      const byFile = [];
-      for (const x of list) {
-        if (!byFile.length || byFile[byFile.length - 1].path !== x.path) byFile.push({ path: x.path, module: x.module, nodes: [] });
-        byFile[byFile.length - 1].nodes.push(x);
-      }
+      const files = byFile(list);
       const reach = 120 + 16 * Math.sqrt(list.length);
-      const size = byFile.map((grp) => (grp.nodes.length > 1 ? 9 + 7 * Math.sqrt(grp.nodes.length) : 0));
-      const centres = cap(byFile.length, reach, sign);
+      const size = files.map((grp) => (grp.nodes.length > 1 ? 9 + 7 * Math.sqrt(grp.nodes.length) : 0));
+      const centres = cap(files.length, reach, sign);
       G3.separate(centres, size.map((x) => x + 18), 8);
       centres.forEach((p, g) => {
-        const grp = byFile[g], many = grp.nodes.length > 1;
+        const grp = files[g], many = grp.nodes.length > 1;
         const gr = size[g];
         const spots = many ? G3.sphere(grp.nodes.length, gr, p) : [p];
-        if (many) groups.push({ x: p[0], y: p[1], z: p[2], r: gr + 10, color: STEEL, label: base(grp.path) });
+        if (many) groups.push({ x: p[0], y: p[1], z: p[2], r: gr + 10, color: STEEL, label: clip(base(grp.path), 28) });
         grp.nodes.forEach((x, j) => {
           const i = nodes.length, go = () => ctx.go('symbol', x.target);
           const words = symName(x) + ' (' + x.kind + ') in ' + x.path + (x.name === null ? '' : ', ' + lines(x)) + (x.module ? ', module ' + x.module : '');

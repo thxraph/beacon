@@ -7,6 +7,8 @@
 window.beaconGraph3d = (function () {
   const MOTION = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
   const reduced = () => !!(MOTION && MOTION.matches);
+  // A browser that draws slowly gets a still scene, as with reduced motion: see `slowFrames`.
+  const still = () => reduced() || SLOW;
   const FOV = 40 * Math.PI / 180, TAN = Math.tan(FOV / 2);
   const SEGMENTS = 14;
   const css = (name, fallback) => (getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback);
@@ -141,6 +143,13 @@ window.beaconGraph3d = (function () {
     objects++;
     return kind === 'buffer' ? gl.createBuffer() : gl.createVertexArray();
   }
+  // A buffer holding `arr`.
+  function buffer(gl, arr, usage) {
+    const b = make(gl, 'buffer');
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, arr, usage);
+    return b;
+  }
   function free(gl, list) {
     for (const o of list) {
       if (!o) continue;
@@ -174,7 +183,7 @@ window.beaconGraph3d = (function () {
       halo: compile(gl, SRC.nodeV, SRC.haloF), edge: compile(gl, SRC.edgeV, SRC.edgeF), shell: compile(gl, SRC.shellV, SRC.shellF),
       grid: compile(gl, SRC.gridV, SRC.gridF),
     };
-    const data = (arr) => { const b = make(gl, 'buffer'); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW); return b; };
+    const data = (arr) => buffer(gl, arr, gl.STATIC_DRAW);
     r.tri = data(new Float32Array([-1, -1, 3, -1, -1, 3]));
     r.quad = data(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]));
     const strip = [];
@@ -221,6 +230,7 @@ window.beaconGraph3d = (function () {
       R.lost = false;
       R.failed = false;
       if (R.owner) R.owner.restored();
+      else if (onRestored) onRestored();
     });
     return R;
   }
@@ -239,10 +249,12 @@ window.beaconGraph3d = (function () {
   // middle, then `steps` rounds of repulsion between all nodes, springs along edges and a pull
   // to the middle, and overlaps pushed apart at the end. With `heights` (a number per node, or
   // null), each node is also pulled towards that height, so a direction can read top to bottom.
-  // All pairs each round: meant for up to about a thousand nodes. Returns [x, y, z] per node.
+  // All pairs each round: 300 rounds up to 300 nodes, fewer above (90,000 / n, at least 60), so
+  // a thousand nodes take about a third of the time. With `r` null the overlaps are left for the
+  // caller. Returns [x, y, z] per node.
   function force(n, edges, r, opts) {
     const o = opts || {};
-    const K = o.k || 34, STEPS = o.steps || 300, PULL = o.pull || 0.05;
+    const K = o.k || 34, STEPS = o.steps || (n > 300 ? Math.max(60, Math.round(90000 / n)) : 300), PULL = o.pull || 0.05;
     const deg = new Array(n).fill(0);
     for (const e of edges) { deg[e.a]++; deg[e.b]++; }
     const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => deg[b] - deg[a] || a - b);
@@ -281,7 +293,7 @@ window.beaconGraph3d = (function () {
       }
     }
     const p = Array.from({ length: n }, (_, i) => [x[i], y[i], z[i]]);
-    separate(p, r, o.gap === undefined ? 6 : o.gap);
+    if (r) separate(p, r, o.gap === undefined ? 6 : o.gap);
     return p;
   }
   // Pushes spheres (centres p, radii r) apart until no two overlap.
@@ -313,7 +325,8 @@ window.beaconGraph3d = (function () {
 
   // ---- a view: one scene on the shared canvas ----
   // opts: {label, nodes, edges, groups, marks, loops, chart, labels, angle, fit, edgeMode,
-  // stepChooses, edgeQuiet, stats, onChoice, onClear, onLost}. `onChoice(i)` hears every change of
+  // stepChooses, edgeQuiet, stats, onChoice, onClear, onLost, onSlow}. `onSlow(on)` hears when the
+  // scene goes still because frames come too slowly, and when Turn undoes it. `onChoice(i)` hears every change of
   // the chosen node (-1: none). `fit` lists the nodes the opening view frames
   // (default all); `edgeQuiet` (0 to 1) draws unlit edges quieter; `stats` is handed back by
   // inspect(). `loops` are closed lines through [x, y, z] points (orbits); `chart: false`
@@ -337,6 +350,8 @@ window.beaconGraph3d = (function () {
       muted: css('--muted', '#858e93'), card: css('--card', '#13171a'), border: css('--border', '#262c31'),
       link: css('--link', '#5b9cf0'), accent: css('--accent', '#f0a93a'), mono: css('--mono', 'monospace'),
     };
+    const colors = new Map();
+    const rgbOf = (c) => { let v = colors.get(c); if (!v) colors.set(c, v = rgb(c)); return v; };
     const nodes = opts.nodes, edges = opts.edges || [], groups = opts.groups || [], marks = opts.marks || [];
     const n = nodes.length, m = edges.length;
     const stop = new AbortController(), on = (t, ev, f, o) => t.addEventListener(ev, f, Object.assign({ signal: stop.signal }, o || {}));
@@ -344,7 +359,8 @@ window.beaconGraph3d = (function () {
     let flight = null, vel = { yaw: 0, pitch: 0 }, last = performance.now(), input = performance.now(), fade = 1, paused = PAUSED;
     let W = 1, H = 1, dpr = 1, V = null, P = null, VP = null;
     let markColor = C.accent;
-    let hovered = -1, chosen = -1, edgeMode = LINES || opts.edgeMode || 'all', subset = null, lit = null, mix = 0, keyTip = false, tipAt = null;
+    // A scene's own `edgeMode` (the map's 'focus') wins over the page's Lines choice.
+    let hovered = -1, chosen = -1, edgeMode = opts.edgeMode || LINES || 'all', subset = null, lit = null, mix = 0, keyTip = false, tipAt = null;
 
     // DOM: the GL canvas, a text canvas over it, a live region for the keyboard.
     const text = document.createElement('canvas');
@@ -355,7 +371,9 @@ window.beaconGraph3d = (function () {
     live.setAttribute('aria-live', 'polite');
     const wrap = document.createElement('div');
     wrap.className = 'g3d-wrap';
-    canvas.setAttribute('role', 'img');
+    // A control that takes keys, not an image.
+    canvas.setAttribute('role', 'application');
+    canvas.setAttribute('aria-roledescription', '3D graph');
     canvas.setAttribute('aria-label', opts.label);
     wrap.append(canvas, text, live);
     const ctx = text.getContext('2d');
@@ -392,30 +410,42 @@ window.beaconGraph3d = (function () {
     // `calm`: a solid line with no pulses, drawn quieter, for links that give context only.
     const KIND = { solid: 0, dashed: 1, dotted: 2, calm: 3 };
     const edgeColor = { solid: rgb('#8ea5bf'), dashed: rgb(C.accent), dotted: rgb(C.muted), calm: rgb('#8ea5bf') };
+    // Mutual pairs bend apart: whether an edge's reverse exists is found once, by numeric key.
+    const mutual = new Uint8Array(m);
+    const pairs = new Set();
+    for (const e of edges) pairs.add(e.a * n + e.b);
+    edges.forEach((e, k) => { if (pairs.has(e.b * n + e.a)) mutual[k] = 1; });
+    pairs.clear();
+    // Per edge 16 floats: its ends, its bend, the radii it stops at, width, kind and colour. A row
+    // depends on the sizes of its two nodes, so a restyle that resizes nodes writes only theirs.
+    const edgeRows = new Float32Array(m * 16);
+    function edgeRow(k) {
+      const e = edges[k], a = e.a * 3, b = e.b * 3, o = k * 16, out = edgeRows;
+      const ax = pos[a], ay = pos[a + 1], az = pos[a + 2], bx = pos[b], by = pos[b + 1], bz = pos[b + 2];
+      const ex = bx - ax, ey = by - ay, ez = bz - az, len = Math.hypot(ex, ey, ez) || 1;
+      // Other edges bow a little away from the middle, like routes on a globe.
+      let ox = (ax + bx) / 2 - mid[0], oy = (ay + by) / 2 - mid[1], oz = (az + bz) / 2 - mid[2];
+      const along = (ox * ex + oy * ey + oz * ez) / len;
+      ox -= ex / len * along; oy -= ey / len * along; oz -= ez / len * along;
+      let ol = Math.hypot(ox, oy, oz);
+      if (ol < 1e-3 || mutual[k]) {
+        // Perpendicular to the edge and to the vertical, flipped for the pair's second edge.
+        ox = -ez; oy = 0; oz = ex; ol = Math.hypot(ox, oz);
+        if (ol < 1e-3) { ox = 1; oz = 0; ol = 1; }
+        if (mutual[k] && e.a > e.b) { ox = -ox; oz = -oz; }
+      }
+      const bend = len * (mutual[k] ? 0.16 : 0.08) / ol;
+      const col = e.color ? rgbOf(e.color) : edgeColor[e.kind || 'solid'];
+      out[o] = ax; out[o + 1] = ay; out[o + 2] = az; out[o + 3] = bx; out[o + 4] = by; out[o + 5] = bz;
+      out[o + 6] = ox * bend; out[o + 7] = oy * bend; out[o + 8] = oz * bend;
+      out[o + 9] = e.ra === undefined ? style[e.a * S + 3] * 1.02 : e.ra;
+      out[o + 10] = e.rb === undefined ? style[e.b * S + 3] * 1.02 + 1 : e.rb;
+      out[o + 11] = e.w || 1; out[o + 12] = KIND[e.kind || 'solid'] || 0;
+      out[o + 13] = col[0]; out[o + 14] = col[1]; out[o + 15] = col[2];
+    }
     function edgeData() {
-      const out = new Float32Array(m * 16);
-      // Mutual pairs bend apart; other edges bow a little away from the middle, like routes on a globe.
-      const pair = new Set(edges.map((e) => e.a + ' ' + e.b));
-      edges.forEach((e, k) => {
-        const a = e.a * 3, b = e.b * 3;
-        const ax = pos[a], ay = pos[a + 1], az = pos[a + 2], bx = pos[b], by = pos[b + 1], bz = pos[b + 2];
-        const ex = bx - ax, ey = by - ay, ez = bz - az, len = Math.hypot(ex, ey, ez) || 1;
-        let ox = (ax + bx) / 2 - mid[0], oy = (ay + by) / 2 - mid[1], oz = (az + bz) / 2 - mid[2];
-        const along = (ox * ex + oy * ey + oz * ez) / len;
-        ox -= ex / len * along; oy -= ey / len * along; oz -= ez / len * along;
-        let ol = Math.hypot(ox, oy, oz);
-        if (ol < 1e-3 || pair.has(e.b + ' ' + e.a)) {
-          // Perpendicular to the edge and to the vertical, flipped for the pair's second edge.
-          ox = -ez; oy = 0; oz = ex; ol = Math.hypot(ox, oz);
-          if (ol < 1e-3) { ox = 1; oz = 0; ol = 1; }
-          if (pair.has(e.b + ' ' + e.a) && e.a > e.b) { ox = -ox; oz = -oz; }
-        }
-        const bend = len * (pair.has(e.b + ' ' + e.a) ? 0.16 : 0.08) / ol;
-        const col = e.color ? rgb(e.color) : edgeColor[e.kind || 'solid'];
-        out.set([ax, ay, az, bx, by, bz, ox * bend, oy * bend, oz * bend,
-          e.ra === undefined ? style[e.a * S + 3] * 1.02 : e.ra, e.rb === undefined ? style[e.b * S + 3] * 1.02 + 1 : e.rb, e.w || 1, KIND[e.kind || 'solid'] || 0, col[0], col[1], col[2]], k * 16);
-      });
-      return out;
+      for (let k = 0; k < m; k++) edgeRow(k);
+      return edgeRows;
     }
     // The chart: four rings and twelve spokes on a plane under the scene; then the scene's loops.
     // Sized to where most of the scene stands, not to its farthest node.
@@ -438,7 +468,7 @@ window.beaconGraph3d = (function () {
     const estate = new Float32Array(m);
     let B = null;
     function upload() {
-      const buf = (arr, usage) => { const b = make(gl, 'buffer'); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, usage); return b; };
+      const buf = (arr, usage) => buffer(gl, arr, usage);
       const attr = (loc, b, size, stride, off, div) => {
         gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.enableVertexAttribArray(loc);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, off); gl.vertexAttribDivisor(loc, div);
@@ -534,7 +564,17 @@ window.beaconGraph3d = (function () {
     }
     const cam = { t: mid.slice(), d: 100, yaw: 0.5, pitch: 0.32 };
     function flyTo(to, ms) {
-      if (reduced() || !ms) { Object.assign(cam, to); flight = null; wake(); return; }
+      // Without a flight the camera ends where the flight would: the target moves, the distance
+      // and the angles change only when given.
+      if (still() || !ms) {
+        cam.t = (to.t || cam.t).slice();
+        cam.d = to.d || cam.d;
+        if (to.yaw !== undefined) cam.yaw = to.yaw;
+        if (to.pitch !== undefined) cam.pitch = to.pitch;
+        flight = null;
+        wake();
+        return;
+      }
       const from = { t: cam.t.slice(), d: cam.d, yaw: cam.yaw, pitch: cam.pitch };
       let dy = (to.yaw === undefined ? cam.yaw : to.yaw) - cam.yaw;
       dy = Math.atan2(Math.sin(dy), Math.cos(dy));
@@ -542,7 +582,7 @@ window.beaconGraph3d = (function () {
         start: performance.now(), ms: ms };
       wake();
     }
-    const fit = (ms) => flyTo(fitView(cam.yaw, cam.pitch), ms === undefined ? 450 : ms);
+    const fit = (ms) => { fitted = true; flyTo(fitView(cam.yaw, cam.pitch), ms === undefined ? 450 : ms); };
     function eye() {
       const cp = Math.cos(cam.pitch);
       return [cam.t[0] + cam.d * cp * Math.sin(cam.yaw), cam.t[1] + cam.d * Math.sin(cam.pitch), cam.t[2] + cam.d * cp * Math.cos(cam.yaw)];
@@ -567,9 +607,10 @@ window.beaconGraph3d = (function () {
     // The opening flight, once the canvas has its size: from the last scene's angle, close in,
     // out to the whole scene; the first scene of the page comes in from afar.
     function opening() {
+      fitted = true;
       const want = opts.angle || (LAST ? [LAST.yaw, clamp(LAST.pitch, 0.12, 0.42)] : [0.5, 0.26]);
       const yaw = want[0], pitch = want[1], v = fitView(yaw, pitch);
-      if (reduced()) { Object.assign(cam, { t: v.t, d: v.d, yaw: yaw, pitch: pitch }); return; }
+      if (still()) { Object.assign(cam, { t: v.t, d: v.d, yaw: yaw, pitch: pitch }); return; }
       fade = 0;
       if (LAST) Object.assign(cam, { t: v.t.slice(), d: v.d * 0.3, yaw: LAST.yaw - 0.6, pitch: LAST.pitch });
       else Object.assign(cam, { t: v.t.slice(), d: v.d * 2.2, yaw: yaw + 0.8, pitch: 0.6 });
@@ -577,23 +618,54 @@ window.beaconGraph3d = (function () {
     }
 
     // ---- the frame ----
-    const turning = () => !paused && !reduced() && !flight && performance.now() - input > 5000;
+    const turning = () => !paused && !still() && !flight && performance.now() - input > 5000;
     function wake() { if (!raf && !destroyed && !r.lost) raf = requestAnimationFrame(frame); }
+    // The box's size as the ResizeObserver last gave it, so a frame after a change to the page
+    // (the lists) does not force a layout; read from the box only before the first report.
+    let box0 = null;
+    // Returns whether the box changed size.
     function size() {
-      const w = Math.max(1, wrap.clientWidth), h = Math.max(1, wrap.clientHeight);
+      const w = Math.max(1, box0 ? box0[0] : wrap.clientWidth), h = Math.max(1, box0 ? box0[1] : wrap.clientHeight);
       dpr = Math.min(2, window.devicePixelRatio || 1);
-      if (w === W && h === H && canvas.width === Math.round(w * dpr)) return;
+      if (w === W && h === H && canvas.width === Math.round(w * dpr)) return false;
+      const boxed = w !== W || h !== H;
       W = w; H = h;
       canvas.width = text.width = Math.round(w * dpr);
       canvas.height = text.height = Math.round(h * dpr);
+      return boxed;
+    }
+    // While the camera is where the last fit put it (or on its way there), a box that changes
+    // size is fitted again; any input on the canvas or a choice that moves the camera ends that.
+    let fitted = false;
+    function refit() {
+      const v = fitView(flight ? flight.to.yaw : cam.yaw, flight ? flight.to.pitch : cam.pitch);
+      if (flight) { flight.to.t = v.t; flight.to.d = v.d; } else { cam.t = v.t; cam.d = v.d; }
+    }
+    // When the loop runs frame after frame and they keep coming more than 100 ms apart for two
+    // seconds (a software renderer, a weak GPU), the scene goes still: no turn, no pulses, no
+    // flights, drawn only when something changes; `onSlow(true)` tells the page. Turn undoes it.
+    let chained = false, slowSince = 0;
+    function slowFrames(now, gap) {
+      if (!chained || SLOW) return;
+      if (gap <= 100) { slowSince = 0; return; }
+      if (!slowSince) { slowSince = now; return; }
+      if (now - slowSince < 2000) return;
+      SLOW = true;
+      paused = PAUSED = true;
+      showPause();
+      flight = null;
+      fade = 1;
+      vel = { yaw: 0, pitch: 0 };
+      if (opts.onSlow) opts.onSlow(true);
     }
     function frame(now) {
       raf = 0;
       if (destroyed) return;
       if (!canvas.isConnected) { destroy(); return; }
+      slowFrames(now, now - last);
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
-      size();
+      if (size() && started && fitted) refit();
       if (!started) { started = true; opening(); }
       let moving = false;
       if (flight) {
@@ -605,7 +677,7 @@ window.beaconGraph3d = (function () {
         if (k >= 1) flight = null;
         moving = true;
       }
-      if (fade < 1) { fade = reduced() ? 1 : Math.min(1, fade + dt / 0.45); moving = true; }
+      if (fade < 1) { fade = still() ? 1 : Math.min(1, fade + dt / 0.45); moving = true; }
       if (Math.abs(vel.yaw) + Math.abs(vel.pitch) > 1e-4) {
         cam.yaw += vel.yaw * dt; cam.pitch = clamp(cam.pitch + vel.pitch * dt, -1.45, 1.45);
         const k = Math.exp(-dt * 4);
@@ -614,14 +686,16 @@ window.beaconGraph3d = (function () {
       }
       if (turning()) { cam.yaw += dt * 0.07; moving = true; }
       const want = focusOn() ? 1 : 0;
-      if (mix !== want) { mix = reduced() ? want : want > mix ? Math.min(want, mix + dt / 0.18) : Math.max(want, mix - dt / 0.18); moving = true; }
+      if (mix !== want) { mix = still() ? want : want > mix ? Math.min(want, mix + dt / 0.18) : Math.max(want, mix - dt / 0.18); moving = true; }
       matrices();
       if (pick && pointer) { pick = false; setHover(hit(pointer.x, pointer.y)); }
-      const pulses = !reduced() && m > 0 && edgesShown();
+      // Pause stops the pulses as well as the turn.
+      const pulses = !still() && !paused && m > 0 && edgesShown();
       draw(now / 1000, pulses);
       labels();
-      if ((moving || pulses) && visible && !document.hidden) wake();
-      else if (!paused && !reduced() && !turnTimer) {
+      chained = (moving || pulses) && visible && !document.hidden;
+      if (chained) wake();
+      else if (!paused && !still() && !turnTimer) {
         // The slow turn starts after five seconds without input.
         const left = 5000 - (performance.now() - input);
         if (left > 0) turnTimer = setTimeout(() => { turnTimer = 0; wake(); }, left + 20);
@@ -882,7 +956,7 @@ window.beaconGraph3d = (function () {
     // ---- input ----
     const touches = new Map();
     let drag = null, moved = false;
-    const touched = () => { input = performance.now(); if (turnTimer) { clearTimeout(turnTimer); turnTimer = 0; } };
+    const touched = () => { input = performance.now(); fitted = false; if (turnTimer) { clearTimeout(turnTimer); turnTimer = 0; } };
     const local = (e) => { const b = canvas.getBoundingClientRect(); return { x: e.clientX - b.left, y: e.clientY - b.top }; };
     function pan(dx, dy) {
       const s = 2 * cam.d * TAN / H, cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
@@ -915,6 +989,8 @@ window.beaconGraph3d = (function () {
     on(canvas, 'pointermove', (e) => {
       const at = local(e);
       if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
+        // Three fingers or more do nothing.
+        if (touches.size > 2) { touches.set(e.pointerId, at); return; }
         if (touches.size === 2) {
           const [a, b] = [...touches.values()];
           const other = [...touches.entries()].find(([k]) => k !== e.pointerId)[1];
@@ -939,6 +1015,9 @@ window.beaconGraph3d = (function () {
         return;
       }
       if (!(e.buttons & 3) && e.pointerType !== 'touch') { drag = null; return; }
+      // The drag follows the pointer that started it; another finger's moves are not measured
+      // from its place.
+      if (e.pointerId !== drag.id) return;
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (!moved) {
         if (Math.hypot(dx, dy) < 4) return;
@@ -995,11 +1074,14 @@ window.beaconGraph3d = (function () {
     const steps = byRank.filter((i) => nodes[i].choose || nodes[i].open);
     on(canvas, 'keydown', (e) => {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
-      const k = e.key;
+      const k = e.key, was = { input: input, fitted: fitted };
       let done = true;
       touched();
       if (k.startsWith('Arrow')) { flight = null; vel = { yaw: 0, pitch: 0 }; }
-      if (k === 'ArrowLeft') cam.yaw += 0.12;
+      // Shift with an arrow key pans by 80 px, as in 2D.
+      const step = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[k];
+      if (step && e.shiftKey) pan(step[0] * 80, step[1] * 80);
+      else if (k === 'ArrowLeft') cam.yaw += 0.12;
       else if (k === 'ArrowRight') cam.yaw -= 0.12;
       else if (k === 'ArrowUp') cam.pitch = clamp(cam.pitch + 0.1, -1.45, 1.45);
       else if (k === 'ArrowDown') cam.pitch = clamp(cam.pitch - 0.1, -1.45, 1.45);
@@ -1013,19 +1095,28 @@ window.beaconGraph3d = (function () {
         keyTip = true;
         setChosen(i, true);
         if (opts.stepChooses && nodes[i].choose) nodes[i].choose();
-        live.textContent = nodes[i].aria || nodes[i].label || '';
       } else if (k === 'Enter' && chosen >= 0 && nodes[chosen].open) openNode(chosen);
       else if (k === ' ' && chosen >= 0 && nodes[chosen].choose) nodes[chosen].choose();
       else if (k === 'Escape' && chosen >= 0) { setChosen(-1); if (opts.onClear) opts.onClear(); }
       else done = false;
-      if (done) { e.preventDefault(); wake(); }
+      // A key the canvas does not handle leaves the slow turn's clock and the fit alone.
+      if (done) e.preventDefault();
+      else { input = was.input; fitted = was.fitted; }
+      wake();
     });
     on(canvas, 'blur', () => { keyTip = false; wake(); });
     on(document, 'visibilitychange', () => { if (!document.hidden) wake(); });
     if (MOTION) on(MOTION, 'change', () => wake());
+    // The backing store follows the device pixel ratio while the loop sleeps too.
+    const ratio = () => { if (window.matchMedia) on(window.matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)'), 'change', () => { wake(); ratio(); }, { once: true }); };
+    ratio();
     const seen = new IntersectionObserver((list) => { visible = list[list.length - 1].isIntersecting; if (visible) wake(); });
     seen.observe(wrap);
-    const resized = new ResizeObserver(() => wake());
+    const resized = new ResizeObserver((list) => {
+      const b = list[list.length - 1].contentRect;
+      box0 = [Math.round(b.width), Math.round(b.height)];
+      wake();
+    });
     resized.observe(wrap);
     // A view whose canvas left the page (another level, another tab) frees its buffers.
     const gone = new MutationObserver(() => { if (!canvas.isConnected) destroy(); });
@@ -1035,6 +1126,8 @@ window.beaconGraph3d = (function () {
     function setChosen(i, follow, near) {
       if (opts.onChoice && i !== chosen) opts.onChoice(i);
       chosen = i;
+      live.textContent = i >= 0 ? nodes[i].aria || nodes[i].label || '' : 'Nothing chosen';
+      if (i >= 0 && follow) fitted = false;
       relight();
       if (i >= 0 && follow) flyTo({ t: [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]], d: near ? Math.min(cam.d, near) : undefined }, near ? 650 : 420);
       wake();
@@ -1042,7 +1135,7 @@ window.beaconGraph3d = (function () {
     // A node with `dive` (a distance) is flown into before it opens.
     function openNode(i) {
       const d = nodes[i];
-      if (!d.dive || reduced()) { d.open(); return; }
+      if (!d.dive || still()) { d.open(); return; }
       flyTo({ t: [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]], d: d.dive }, 320);
       setTimeout(() => { if (!destroyed) d.open(); }, 330);
     }
@@ -1056,10 +1149,16 @@ window.beaconGraph3d = (function () {
     fitBtn.addEventListener('click', () => { touched(); fit(); });
     const showPause = () => {
       pauseBtn.textContent = paused ? 'Turn' : 'Pause';
-      pauseBtn.title = paused ? 'Turn the scene slowly when nothing is touched' : 'Stop the slow turn';
+      pauseBtn.title = paused ? 'Turn the scene slowly when nothing is touched, and run the pulses' : 'Stop the slow turn and the pulses';
       pauseBtn.setAttribute('aria-pressed', String(paused));
     };
-    pauseBtn.addEventListener('click', () => { paused = PAUSED = !paused; showPause(); touched(); wake(); });
+    pauseBtn.addEventListener('click', () => {
+      paused = PAUSED = !paused;
+      if (!paused && SLOW) { SLOW = false; slowSince = 0; if (opts.onSlow) opts.onSlow(false); }
+      showPause();
+      touched();
+      wake();
+    });
     showPause();
     if (reduced()) pauseBtn.disabled = true;
     // Every line, or only those of the node under the pointer or chosen; kept for the page.
@@ -1114,29 +1213,30 @@ window.beaconGraph3d = (function () {
       // Lights the nodes `list` (indices) as the hovered node's neighbours are lit, dimming the
       // rest, until it is called again (null: none).
       light(list) { lit = list && list.length ? list : null; relight(); },
-      // Changes a node's colour, size or brightness without laying the scene out again.
+      // Changes a node's colour, size or brightness without laying the scene out again. Only the
+      // edges at a node whose size changed are worked out again.
       restyle(fn) {
-        let sized = false;
+        const resized = [];
         for (let i = 0; i < n; i++) {
           const s = fn(i);
           if (!s) continue;
-          if (s.color) style.set(rgb(s.color), i * S);
-          if (s.size !== undefined) { style[i * S + 3] = s.size; sized = true; }
+          if (s.color) style.set(rgbOf(s.color), i * S);
+          if (s.size !== undefined && Math.fround(s.size) !== style[i * S + 3]) { style[i * S + 3] = s.size; resized.push(i); }
           if (s.bright !== undefined) style[i * S + 4] = s.bright;
           if (s.ring !== undefined) style[i * S + 5] = s.ring ? 1 : 0;
         }
+        if (m) for (const i of resized) for (const k of adj[i]) edgeRow(k);
         if (r.lost || !B) return;
         gl.bindBuffer(gl.ARRAY_BUFFER, B.style); gl.bufferSubData(gl.ARRAY_BUFFER, 0, style);
-        if (sized && m) { gl.bindBuffer(gl.ARRAY_BUFFER, B.edge); gl.bufferSubData(gl.ARRAY_BUFFER, 0, edgeData()); }
+        if (resized.length && m) { gl.bindBuffer(gl.ARRAY_BUFFER, B.edge); gl.bufferSubData(gl.ARRAY_BUFFER, 0, edgeRows); }
         wake();
       },
-      // 'all' draws every edge; 'focus' only those of the hovered or chosen node, the edges
-      // marked `always`, and `subset` (edge indices), drawn marked in `color` when one is given.
-      edges(mode, list, color) {
-        edgeMode = mode;
+      // Draws the edges `list` (indices; null: none) marked in `color` whatever the Lines choice:
+      // with 'all' every edge is drawn, with 'focus' those of the hovered or chosen node, the
+      // edges marked `always`, and these.
+      mark(list, color) {
         subset = list && list.length ? list.slice() : null;
         if (subset && color) { subset.lit = true; markColor = color; }
-        showLines();
         relight();
       },
       // What a script checking the page needs: each node's place on the canvas in CSS pixels
@@ -1151,17 +1251,21 @@ window.beaconGraph3d = (function () {
           }),
           groups: groups.map((g) => { const p = project(g.x, g.y, g.z); return { label: g.label || null, hub: g.hub === undefined ? null : g.hub, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null, r: p ? g.r * pxPerUnit(p[2]) : 0 }; }),
           labels: labelHits.map(([q, i]) => ({ node: i, x: b.left + (q[0] + q[2]) / 2, y: b.top + (q[1] + q[3]) / 2 })),
-          lit: lit ? lit.length : 0, ring: nodes.map((d, i) => style[i * S + 5]).filter((x) => x > 0).length };
+          lit: lit ? lit.length : 0, ring: nodes.map((d, i) => style[i * S + 5]).filter((x) => x > 0).length, edgesShown: estate.filter((x) => x > 0.5).length };
       },
     };
     r.owner = api;
     wake();
     return api;
   }
-  let LAST = null, PAUSED = false, LINES = null, SCENES = 0;
+  let LAST = null, PAUSED = false, LINES = null, SCENES = 0, SLOW = false, onRestored = null;
 
   return {
     supported: () => !!renderer(),
+    // `f()` runs when a lost context comes back while no scene holds it.
+    restored: (f) => { onRestored = f; },
+    // Whether frames came too slowly, so the scenes stay still (see `slowFrames`).
+    slow: () => SLOW,
     view: view,
     force: force,
     sphere: sphere,

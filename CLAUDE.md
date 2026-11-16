@@ -89,7 +89,7 @@ Read the doc that matches the task before changing code:
 | [docs/handoff.md](docs/handoff.md) | Starting any session (current state, next steps, open questions) |
 | [docs/build-plan.md](docs/build-plan.md) | Choosing what to build next, or finishing a wave (update its status) |
 | [docs/architecture.md](docs/architecture.md) | Changing a module, the transcript rules, or what is stored where |
-| [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, or running the checks on Linux |
+| [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, running the checks on Linux, or running the page checks (`tests/page/`) |
 | [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
@@ -157,6 +157,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `assets/ui/graph.js`: the page's Graph tab: the `graph.*` answers drawn as SVG (layered module graph, a module's files in groups packed to the canvas, three-column file and symbol views) beside lists, each level's 3D scene with the `2D | 3D` switch, the repo map (3D only) and its impact and changed overlays.
 - `assets/ui/graph3d.js`: the Graph tab's 3D renderer in hand-written WebGL2: draws a scene it is handed (spheres, curved edges with pulses, shells, rings, labels), restyles it, orbit, zoom, picking of nodes, shells and names, the keyboard; knows nothing of the levels.
 - `tests/ui.rs`: the page and API over raw HTTP: access rules, headers, one full flow, `beacon ui --no-open`.
+- `tests/page/`: the page checks in headless Edge (Node 22, not `cargo test`): `run.js` (the runner), `checks.js`, `lib.js` (scratch home, driver), `gen.js` (synthetic repos), `speed/` (figures only).
 - `tests/init.rs`: profile proposals, install, update, uninstall and `doctor`, against temp homes and temp Claude folders.
 - `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
 - `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.

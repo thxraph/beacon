@@ -25,19 +25,27 @@
 
   const dialog = document.getElementById('dialog');
 
+  // A call belongs to the route that made it: route() aborts the calls of the route it leaves,
+  // so they free the browser's connections, and an aborted call never settles, so nothing that
+  // waits on it runs.
+  let calls = new AbortController();
   async function api(method, params) {
+    const signal = calls.signal;
     let res;
     try {
       res = await fetch('/api/' + method, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': token || '' },
         body: JSON.stringify(params || {}),
+        signal: signal,
       });
     } catch (e) {
+      if (signal.aborted) return new Promise(() => {});
       throw new Error('the daemon does not answer; run beacon ui again');
     }
     let body = null;
     try { body = await res.json(); } catch (e) { /* not JSON */ }
+    if (signal.aborted) return new Promise(() => {});
     if (!body) throw new Error('the daemon answered ' + res.status);
     if (!body.ok) throw new Error(body.error || 'the daemon answered ' + res.status);
     return body.result;
@@ -790,6 +798,8 @@
   const TABS = ['overview', 'repos', 'graph', 'activity', 'tokens', 'benchmark', 'settings'];
   function route() {
     generation++;
+    calls.abort();
+    calls = new AbortController();
     let hash = location.hash || '#overview';
     // A repo's address; a malformed one (`#repo/%`) shows the default tab.
     let dir = null;
