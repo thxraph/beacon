@@ -690,3 +690,94 @@ fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
     );
     assert_eq!(v["logs"].as_array().unwrap().len(), 4);
 }
+
+/// The time of `beacon misses` on a generated repo of 3,000 files and 90,000 symbols, with 1
+/// and with 11 synced worktrees, without logs and with 100 recent transcripts of 3,000 calls
+/// each (an `rg` for a symbol, a whole Read and a ranged Read, each returning 2,000 bytes;
+/// about 800 MB). Run with
+/// `cargo test --release --test misses misses_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn misses_timing() {
+    let (dir, home) = folder("timing");
+    let root = dir.join("big");
+    for f in 0..3000 {
+        let text: String = (0..30)
+            .map(|i| {
+                format!(
+                    "export function thing{f}x{i}(value: number) {{\n  return value + {i};\n}}\n"
+                )
+            })
+            .collect();
+        write(&root, &format!("src/m{}/f{f}.ts", f % 40), &text);
+    }
+    let main = repo(&dir, &home, "big", &[], false);
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let ts = ago(1);
+    let body = "x".repeat(2000);
+    for f in 0..100 {
+        let mut out = std::io::BufWriter::new(
+            std::fs::File::create(logs.join(format!("r{f}.jsonl"))).unwrap(),
+        );
+        for i in 0..1000 {
+            let n = (f * 7 + i) % 3000;
+            let path = format!("{main}/src/m{}/f{n}.ts", n % 40);
+            for (k, (tool, input)) in [
+                (
+                    "Bash",
+                    json!({"command": format!("rg -n thing{n}x{} src", i % 30)}),
+                ),
+                ("Read", json!({"file_path": path})),
+                ("Read", json!({"file_path": path, "offset": 1, "limit": 50})),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = format!("toolu_{f}_{i}_{k}");
+                let call = json!({"type": "assistant", "timestamp": ts, "cwd": main,
+                    "message": {"id": format!("msg_{id}"), "content": [{"type": "tool_use", "id": id, "name": tool, "input": input}]}});
+                let result = json!({"type": "user", "timestamp": ts, "cwd": main,
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": body}]}});
+                std::io::Write::write_all(&mut out, format!("{call}\n{result}\n").as_bytes())
+                    .unwrap();
+            }
+        }
+    }
+    let time = |label: &str, logs: &Path| {
+        let ms: Vec<u128> = (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                report(&home, &["--logs", &logs.to_string_lossy()]);
+                t.elapsed().as_millis()
+            })
+            .collect();
+        println!("{label}: {ms:?} ms");
+    };
+    time("1 worktree, no logs", &empty);
+    time("1 worktree, 100 transcripts", &logs);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    for w in 1..=10 {
+        let wt = dir.join(format!("big-wt{w}"));
+        git(
+            Path::new(&main),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &wt.to_string_lossy(),
+                "-b",
+                &format!("wt{w}"),
+            ],
+        );
+        let c = beacon::git::discover(&wt).unwrap();
+        store::sync(&mut store, &c).unwrap();
+        beacon::index::index_worktree(&mut store, &c).unwrap();
+    }
+    drop(store);
+    time("11 worktrees, no logs", &empty);
+    time("11 worktrees, 100 transcripts", &logs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
