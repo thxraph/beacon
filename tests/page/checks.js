@@ -266,4 +266,36 @@ module.exports = [
       }
     },
   },
+{
+    // W12: after a context loss the tab follows the context, whenever the level's answer comes.
+    name: 'context loss',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const st = () => p.eval(`(() => { const b3 = [...document.querySelectorAll('.gbar button')].find((b) => b.textContent === '3D'), s = beaconGraph3d.inspect();
+        return { is3d: !!document.querySelector('.gdraw.is3d'), b3: b3 ? !b3.disabled : null, map: !!(s && s.stats), crumbs: document.querySelector('.gcrumbs').textContent }; })()`);
+      const lose = () => p.eval(`(window.ext = window.ext || document.querySelector('canvas.g3d').getContext('webgl2').getExtension('WEBGL_lose_context'), ext.loseContext())`);
+      await x.open('#graph?repo=' + R + '&level=modules');
+      await x.settle();
+      await lose();
+      await sleep(100);
+      await p.eval(`location.hash = '#graph?repo=${R}&level=module&target=auth'`);
+      await sleep(1200);
+      const lost = await st();
+      await p.eval('ext.restoreContext()');
+      await sleep(1500);
+      const back = await st();
+      ok(!lost.is3d && back.is3d && back.b3, 'a level drawn while the context was lost comes back in 3D when it is restored: ' + JSON.stringify(lost) + ' -> ' + JSON.stringify(back));
+      await x.to('#graph?repo=' + R);
+      await x.settle();
+      await p.eval(`window.__hold['graph.modules'] = []`);
+      await lose();
+      await sleep(2600);
+      await p.eval('ext.restoreContext()');
+      await sleep(300);
+      await p.eval(`__release('graph.modules')`);
+      await sleep(2500);
+      const s = await st();
+      ok(s.is3d && s.map && s.crumbs === 'map', 'the map lost for 2.6 s and restored before its stand-in answer: ' + JSON.stringify(s));
+    },
+  },
 ];

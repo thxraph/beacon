@@ -223,6 +223,7 @@ window.beaconGraph3d = (function () {
       R.lost = false;
       R.failed = false;
       if (R.owner) R.owner.restored();
+      else if (onRestored) onRestored();
     });
     return R;
   }
@@ -1222,10 +1223,12 @@ window.beaconGraph3d = (function () {
     wake();
     return api;
   }
-  let LAST = null, PAUSED = false, LINES = null, SCENES = 0, SLOW = false;
+  let LAST = null, PAUSED = false, LINES = null, SCENES = 0, SLOW = false, onRestored = null;
 
   return {
     supported: () => !!renderer(),
+    // `f()` runs when a lost context comes back while no scene holds it.
+    restored: (f) => { onRestored = f; },
     // Whether frames came too slowly, so the scenes stay still (see `slowFrames`).
     slow: () => SLOW,
     view: view,

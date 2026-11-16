@@ -586,7 +586,7 @@ window.beaconGraph = function (h) {
     let level = params.get('level') || 'map';
     const target = params.get('target') || '';
     if (!LEVELS.includes(level) || (level !== 'modules' && level !== 'map' && !target)) level = 'map';
-    const flat = level === 'map' && !want3d();
+    const wasMap = level === 'map', flat = wasMap && !want3d();
     if (flat) level = 'modules';
     mapFind = null;
     await attempt(box, async () => {
@@ -616,6 +616,8 @@ window.beaconGraph = function (h) {
       if (top.repo !== repo) { finder.replaceChildren(...searchBox(repo)); top.repo = repo; }
       const answer = early || await settled(ASK[level](repo, target));
       if (!mine()) return;
+      // Whether the map can be drawn is decided again now: the context may have come or gone.
+      if (wasMap && flat === want3d()) { redraw(); return; }
       if (answer.e) throw answer.e;
       const ctx = {
         repo: repo,
@@ -731,6 +733,9 @@ window.beaconGraph = function (h) {
   let use3d = true;
   try { use3d = localStorage.getItem(MODE) !== '2d'; } catch (e) { /* the default */ }
   const want3d = () => use3d && !!G3 && G3.supported();
+  // A tab drawn in 2D because the 3D context was lost is drawn again when it comes back.
+  let fellBack = null;
+  if (G3) G3.restored(() => { if (fellBack && fellBack()) { fellBack = null; redraw(); } });
   const SLOW = '3D draws slowly in this browser, so the scene stays still until you move it (Turn starts it again). The 2D button shows the flat drawing.';
   // `o.flip`: the switch draws the tab again instead (the map, which has no 2D drawing);
   // `o.note`: a sentence on the 2D drawing; `o.shown(view)`: called each time the drawing is
@@ -775,6 +780,7 @@ window.beaconGraph = function (h) {
       b2.setAttribute('aria-pressed', String(!three));
       b3.setAttribute('aria-pressed', String(three));
       b3.disabled = !!why;
+      fellBack = why ? current() : null;
       note.textContent = why ? '3D is not available in this browser.' : !three && o && o.note ? o.note : three && G3.slow() ? SLOW : '';
       if (!three) c.refit();
       if (o && o.shown) o.shown(view);
