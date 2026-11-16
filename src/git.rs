@@ -522,9 +522,38 @@ impl Reader {
     /// Like [`Reader::worktree_file`], with the content only when it is at most `max` bytes; a
     /// larger file that no filter changes is hashed without being held in memory.
     pub fn worktree_file_within(&self, path: &str, max: u64) -> Result<Option<Clean>> {
-        let index = self.repo.index_or_empty()?;
-        let (mut pipeline, _) = self.repo.filter_pipeline(None)?;
-        clean_file(&mut pipeline, &index, &self.root, path, max)
+        self.worktree_files()?.file_within(path, max)
+    }
+
+    /// The working-tree files, read through one git index and one filter pipeline: for reading
+    /// many, each [`Reader::worktree_file`] reads the index and sets up the filters again.
+    pub fn worktree_files(&self) -> Result<WorktreeFiles<'_>> {
+        Ok(WorktreeFiles {
+            root: &self.root,
+            index: self.repo.index_or_empty()?,
+            pipeline: self.repo.filter_pipeline(None)?.0,
+        })
+    }
+}
+
+/// See [`Reader::worktree_files`].
+pub struct WorktreeFiles<'r> {
+    root: &'r Path,
+    index: gix::worktree::Index,
+    pipeline: gix::filter::Pipeline<'r>,
+}
+
+impl WorktreeFiles<'_> {
+    /// Like [`Reader::worktree_file`].
+    pub fn file(&mut self, path: &str) -> Result<Option<(Vec<u8>, Hash)>> {
+        Ok(self
+            .file_within(path, u64::MAX)?
+            .and_then(|c| Some((c.content?, c.hash))))
+    }
+
+    /// Like [`Reader::worktree_file_within`].
+    pub fn file_within(&mut self, path: &str, max: u64) -> Result<Option<Clean>> {
+        clean_file(&mut self.pipeline, &self.index, self.root, path, max)
     }
 }
 

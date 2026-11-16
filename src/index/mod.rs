@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use rusqlite::params;
 
 /// Files larger than this are skipped.
-const MAX_SIZE: usize = 1024 * 1024;
+pub(crate) const MAX_SIZE: usize = 1024 * 1024;
 /// A NUL byte in this many leading bytes marks a file as binary.
 const BINARY_PROBE: usize = 8000;
 /// Blobs read and parsed in parallel, then written in one transaction.
@@ -78,6 +78,11 @@ fn grammar(path: &str) -> Option<Grammar> {
         "sql" => Some(Grammar::Sql),
         _ => None,
     }
+}
+
+/// Whether `path` is TypeScript or JavaScript by its extension, as the indexer reads it.
+pub(crate) fn is_ts_js(path: &str) -> bool {
+    matches!(grammar(path), Some(Grammar::TypeScript | Grammar::Tsx))
 }
 
 fn extension(path: &str) -> String {

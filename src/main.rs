@@ -5,7 +5,37 @@ use serde_json::json;
 use std::path::PathBuf;
 use time::{Duration, OffsetDateTime};
 
+/// The status a shell gives a process its closed pipe stopped (128 + SIGPIPE).
+const CLOSED_PIPE: i32 = 141;
+
+/// Ends the process quietly with `CLOSED_PIPE` when a print to stdout fails because the reader
+/// closed the pipe (`beacon graph map --json | head`): `println!` panics then, and every command
+/// prints through it. Any other panic is reported as before.
+fn quiet_on_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let text = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        // `failed printing to stdout: <the io error> (os error N)`
+        let os_error = text
+            .strip_prefix("failed printing to stdout: ")
+            .and_then(|e| e.rsplit_once("(os error "))
+            .and_then(|(_, n)| n.strip_suffix(')')?.parse::<i32>().ok());
+        if os_error.is_some_and(|n| {
+            std::io::Error::from_raw_os_error(n).kind() == std::io::ErrorKind::BrokenPipe
+        }) {
+            std::process::exit(CLOSED_PIPE);
+        }
+        report(info);
+    }));
+}
+
 fn main() {
+    quiet_on_closed_pipe();
     match Cli::parse().command {
         Command::Init {
             claude_dir,

@@ -53,8 +53,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         bail!(line);
     }
     if method == "graph.changed" {
-        // The view and `HEAD` alone: no graph to build.
-        return ops.with_repo(&checkout, true, |store, _| changed(store, &checkout));
+        // The view and `HEAD` alone: no graph to build. Asked about right after an edit, so
+        // refreshed whatever the refresh window.
+        return ops.with_fresh_repo(&checkout, |store, _| changed(store, &checkout));
     }
     ops.with_graphs(&checkout, |store, repo, graphs, sg| {
         let cx = Cx {
@@ -130,11 +131,78 @@ fn module_name(repo: &Repo, path: &str) -> Option<String> {
     repo.module_of(path).map(|m| m.name.clone())
 }
 
+/// A file listed by `graph.module` or `graph.map`: its path, kind, importer and import counts,
+/// and its index in the import graph.
+struct Row<'v> {
+    path: &'v str,
+    kind: &'v str,
+    ins: usize,
+    outs: usize,
+    at: usize,
+}
+
 impl Cx<'_> {
     /// The worktree's current view, shared with the store's memory.
     fn view(&self) -> Result<store::SharedFiles> {
         let id = crate::locate::worktree(self.store, self.checkout)?;
         store::files_shared(self.store, id)
+    }
+
+    /// How many symbols the symbol graph holds for `path`.
+    fn symbol_count(&self, path: &str) -> usize {
+        self.sg
+            .file_of(path)
+            .map_or(0, |i| self.sg.files()[i].symbols().count())
+    }
+
+    /// `files` with their import counts, most connected first then by path (with `linked_only`,
+    /// those with an import edge), the first `cap` of them, how many more there were, and the
+    /// imports among those listed as (row, row) pairs, by importing row then imported row.
+    fn rows<'v>(
+        &self,
+        files: impl Iterator<Item = &'v store::File>,
+        cap: usize,
+        linked_only: bool,
+    ) -> (Vec<Row<'v>>, usize, Vec<(usize, usize)>) {
+        let g = self.graph;
+        let mut rows: Vec<Row> = files
+            .filter_map(|f| {
+                let at = g.path_index(&f.path)?;
+                let (ins, outs) = (g.importers_at(at).len(), g.imports_at(at).len());
+                (!linked_only || ins + outs > 0).then_some(Row {
+                    path: &f.path,
+                    kind: &f.kind,
+                    ins,
+                    outs,
+                    at,
+                })
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| {
+            (b.ins + b.outs)
+                .cmp(&(a.ins + a.outs))
+                .then(a.path.cmp(b.path))
+        });
+        let more = rows.len().saturating_sub(cap);
+        rows.truncate(cap);
+        // Per path index of the import graph: its row, if listed.
+        let mut listed = vec![None; g.path_count()];
+        for (i, r) in rows.iter().enumerate() {
+            listed[r.at] = Some(i);
+        }
+        let mut links = Vec::new();
+        let mut targets = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            targets.clear();
+            targets.extend(
+                g.imports_at(r.at)
+                    .iter()
+                    .filter_map(|&k| listed[k as usize]),
+            );
+            targets.sort_unstable();
+            links.extend(targets.iter().map(|&j| (i, j)));
+        }
+        (rows, more, links)
     }
 
     /// A symbol graph node as JSON; a file's own node has no name and no lines.
@@ -332,44 +400,21 @@ impl Cx<'_> {
             .iter()
             .filter(|f| is_code(f) && inside(&f.path))
             .collect();
-        let symbol_count = |path: &str| {
-            self.sg
-                .file_of(path)
-                .map_or(0, |i| self.sg.files()[i].symbols().count())
-        };
         // Per other module (None: no module): edges into this one, edges out of it.
         let mut outside: BTreeMap<Option<String>, (usize, usize)> = BTreeMap::new();
-        let mut rows: Vec<(usize, &str, &str, usize, usize)> = Vec::new();
         for f in &own {
-            let importers = self.graph.importers(&f.path);
-            let imports = self.graph.imports(&f.path);
-            for p in &importers {
+            for p in self.graph.importers(&f.path) {
                 if !inside(p) {
                     outside.entry(module_name(self.repo, p)).or_default().0 += 1;
                 }
             }
-            for p in &imports {
+            for p in self.graph.imports(&f.path) {
                 if !inside(p) {
                     outside.entry(module_name(self.repo, p)).or_default().1 += 1;
                 }
             }
-            let (i, o) = (importers.len(), imports.len());
-            if i + o > 0 {
-                rows.push((i + o, &f.path, &f.kind, i, o));
-            }
         }
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-        let more = rows.len().saturating_sub(MAX_FILES);
-        rows.truncate(MAX_FILES);
-        let listed: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.1, i)).collect();
-        let mut edges = Vec::new();
-        for (i, r) in rows.iter().enumerate() {
-            for p in self.graph.imports(r.1) {
-                if let Some(&j) = listed.get(p) {
-                    edges.push(json!([i, j]));
-                }
-            }
-        }
+        let (rows, more, links) = self.rows(own.iter().copied(), MAX_FILES, true);
         let mut outside: Vec<(Option<String>, (usize, usize))> = outside.into_iter().collect();
         outside.sort_by(|a, b| {
             (b.1.0 + b.1.1)
@@ -380,13 +425,13 @@ impl Cx<'_> {
         Ok(json!({
             "module": {
                 "name": m.name, "kind": m.kind, "files": own.len(),
-                "symbols": own.iter().map(|f| symbol_count(&f.path)).sum::<usize>(),
+                "symbols": own.iter().map(|f| self.symbol_count(&f.path)).sum::<usize>(),
             },
-            "files": rows.iter().map(|&(_, path, kind, i, o)| json!({
-                "path": path, "kind": kind, "symbols": symbol_count(path),
-                "in": i, "out": o,
+            "files": rows.iter().map(|r| json!({
+                "path": r.path, "kind": r.kind, "symbols": self.symbol_count(r.path),
+                "in": r.ins, "out": r.outs,
             })).collect::<Vec<_>>(),
-            "edges": edges,
+            "edges": links.iter().map(|&(i, j)| json!([i, j])).collect::<Vec<_>>(),
             "outside": outside.into_iter().map(|(module, (i, o))| json!({
                 "module": module, "in": i, "out": o,
             })).collect::<Vec<_>>(),
@@ -586,58 +631,33 @@ impl Cx<'_> {
             .enumerate()
             .map(|(i, m)| (m.name.as_str(), i))
             .collect();
-        let g = self.graph;
         let view = self.view()?;
-        // (in + out, path, kind, in, out, path index in the import graph)
-        let mut rows: Vec<(usize, &str, &str, usize, usize, usize)> = view
-            .iter()
-            .filter(|f| is_code(f))
-            .filter_map(|f| {
-                let k = g.path_index(&f.path)?;
-                let (i, o) = (g.importers_at(k).len(), g.imports_at(k).len());
-                Some((i + o, f.path.as_str(), f.kind.as_str(), i, o, k))
-            })
-            .collect();
-        rows.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-        let more = rows.len().saturating_sub(cap);
-        rows.truncate(cap);
-        // Per path index of the import graph: its index in `rows`, if listed.
-        let mut listed = vec![None; g.path_count()];
-        for (i, r) in rows.iter().enumerate() {
-            listed[r.5] = Some(i);
-        }
-        let mut links = Vec::new();
-        let mut targets = Vec::new();
-        for (i, r) in rows.iter().enumerate() {
-            targets.clear();
-            targets.extend(g.imports_at(r.5).iter().filter_map(|&k| listed[k as usize]));
-            targets.sort_unstable();
-            for &j in &targets {
-                links.push(i);
-                links.push(j);
-            }
-        }
+        let (rows, more, links) = self.rows(view.iter().filter(|f| is_code(f)), cap, false);
         let files: Vec<Value> = rows
             .iter()
-            .map(|&(_, path, kind, i, o, _)| {
+            .map(|r| {
                 json!({
-                    "path": path,
-                    "module": self.repo.module_of(path).map(|m| at[m.name.as_str()]),
-                    "kind": kind,
-                    "symbols": self.sg.file_of(path).map_or(0, |k| self.sg.files()[k].symbols().count()),
-                    "in": i, "out": o,
+                    "path": r.path,
+                    "module": self.repo.module_of(r.path).map(|m| at[m.name.as_str()]),
+                    "kind": r.kind,
+                    "symbols": self.symbol_count(r.path),
+                    "in": r.ins, "out": r.outs,
                 })
             })
             .collect();
-        Ok(json!({
-            "worktree": modules["worktree"],
-            "modules": modules["modules"],
-            "edges": modules["edges"],
-            "unassigned": modules["unassigned"],
-            "files": files,
-            "links": links,
-            "more": more,
-        }))
+        let flat: Vec<Value> = links
+            .iter()
+            .flat_map(|&(i, j)| [Value::from(i), Value::from(j)])
+            .collect();
+        // Built by hand so the lists move into the answer: `json!` would copy them.
+        let mut out = serde_json::Map::new();
+        for key in ["worktree", "modules", "edges", "unassigned"] {
+            out.insert(key.to_string(), modules[key].clone());
+        }
+        out.insert("files".to_string(), Value::Array(files));
+        out.insert("links".to_string(), Value::Array(flat));
+        out.insert("more".to_string(), Value::from(more));
+        Ok(Value::Object(out))
     }
 }
 
@@ -676,10 +696,7 @@ fn is_code(f: &store::File) -> bool {
 
 /// A symbol's name, or a method's `Class.name`.
 fn label(s: &store::StoredSymbol) -> String {
-    match &s.parent {
-        Some(p) => format!("{p}.{}", s.name),
-        None => s.name.clone(),
-    }
+    crate::impact::label(&s.name, s.parent.as_deref())
 }
 
 fn plural(n: u64, word: &str) -> String {

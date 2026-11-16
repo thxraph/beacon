@@ -990,11 +990,18 @@ changed, 1 use in 1 file:
   src/cart.ts:2-2  show
 src/money.ts:6-8  function round(x: number): number  [{h}]
 added, nothing uses it
+src/money.ts
+imported by 4 files, 1 of them tests:
+  src/cart.ts
+  src/other.ts
+  src/pay.ts
+  src/money.test.ts
 removed: parse (src/money.ts)
-tests to run (2):
+tests to run (3):
   src/money.test.ts  same name
   src/cart.test.ts  imports a user
-run: pnpm exec vitest run src/money.test.ts src/cart.test.ts"
+  src/other.test.ts  imports an importer
+run: pnpm exec vitest run src/money.test.ts src/cart.test.ts src/other.test.ts"
         )
     );
 }
@@ -1045,11 +1052,15 @@ src/cart.ts
 imported by 2 files, 1 of them tests:
   src/fresh.ts
   src/cart.test.ts
+src/other.ts
+deleted, imported by 1 file, 1 of them tests:
+  src/other.test.ts
 removed: p (src/other.ts)
 not TS/JS code: README.md
-tests to run (2):
+tests to run (3):
   src/money.test.ts  changed
-  src/cart.test.ts  same name"
+  src/cart.test.ts  same name
+  src/other.test.ts  same name"
         )
     );
 }
@@ -1217,4 +1228,183 @@ fn a_class_is_changed_only_by_its_own_lines() {
         "{out}"
     );
     assert!(!out.contains("Svc.run"), "{out}");
+}
+
+// --- The third audit: removed symbols, deleted files, `never_index`, configs ---
+
+/// R1: a symbol removed from a file that others still import. The file's own tests and the
+/// tests reaching it through its importers are named, as `impact src/money.ts` names them.
+#[test]
+fn a_removed_symbol_still_gets_its_files_tests() {
+    let (_dir, repo, home) = setup("changed_removed", &symbols_project());
+    write(
+        &repo,
+        "src/money.ts",
+        &MONEY.replace(
+            "export function parse(s: string): number {\n  return Number(s);\n}\n\n",
+            "",
+        ),
+    );
+    assert_eq!(
+        changed(&Ops::open(&home).unwrap(), &repo, None),
+        "1 file changed against HEAD: 0 symbols changed, 0 added, 1 removed
+src/money.ts
+imported by 4 files, 1 of them tests:
+  src/cart.ts
+  src/other.ts
+  src/pay.ts
+  src/money.test.ts
+removed: parse (src/money.ts)
+tests to run (3):
+  src/money.test.ts  same name
+  src/cart.test.ts  imports an importer
+  src/other.test.ts  imports an importer"
+    );
+}
+
+/// R1: the same for a file that no longer parses (its symbols count as removed).
+#[test]
+fn a_file_that_no_longer_parses_still_gets_its_tests() {
+    let (_dir, repo, home) = setup("changed_unparsed", &symbols_project());
+    write(
+        &repo,
+        "src/money.ts",
+        "export function format( {\n  return 1;\n",
+    );
+    assert_eq!(
+        changed(&Ops::open(&home).unwrap(), &repo, None),
+        "1 file changed against HEAD: 0 symbols changed, 0 added, 4 removed
+src/money.ts
+imported by 4 files, 1 of them tests:
+  src/cart.ts
+  src/other.ts
+  src/pay.ts
+  src/money.test.ts
+removed: format (src/money.ts), parse (src/money.ts), Wallet (src/money.ts), Wallet.total (src/money.ts)
+tests to run (3):
+  src/money.test.ts  same name
+  src/cart.test.ts  imports an importer
+  src/other.test.ts  imports an importer"
+    );
+}
+
+/// R1: a deleted file names its same-name test and the files whose imports named it at
+/// `HEAD`; a renamed one (`git mv`) is a deleted path and an added one.
+#[test]
+fn a_deleted_or_renamed_file_names_its_importers_and_tests() {
+    let (_dir, repo, home) = setup("changed_deleted", &symbols_project());
+    git(&repo, &["mv", "src/money.ts", "src/cash.ts"]);
+    let h = &git(&repo, &["hash-object", "src/cash.ts"])[..7];
+    let none = "added, nothing uses it and no test covers it";
+    assert_eq!(
+        changed(&Ops::open(&home).unwrap(), &repo, None),
+        format!(
+            "2 files changed against HEAD: 0 symbols changed, 4 added, 4 removed
+src/cash.ts:2-4  function format(x: number): string  # Formats an amount.  [{h}]
+{none}
+src/cash.ts:6-8  function parse(s: string): number  [{h}]
+{none}
+src/cash.ts:10-14  class Wallet  [{h}]
+{none}
+src/cash.ts:11-13  Wallet.total(): number  [{h}]
+{none}
+src/money.ts
+deleted, imported by 4 files, 1 of them tests:
+  src/cart.ts
+  src/other.ts
+  src/pay.ts
+  src/money.test.ts
+removed: format (src/money.ts), parse (src/money.ts), Wallet (src/money.ts), Wallet.total (src/money.ts)
+tests to run (3):
+  src/money.test.ts  same name
+  src/cart.test.ts  imports an importer
+  src/other.test.ts  imports an importer"
+        )
+    );
+}
+
+/// R3: `never_index` content is never read. A tracked file of such a folder is untracked
+/// again (`git rm --cached`); its symbol names stay out of the answer.
+#[test]
+fn never_index_names_stay_out_of_the_changed_answer() {
+    let (_dir, repo, home) = setup(
+        "changed_never",
+        &[
+            ("src/a.ts", "export const a = 1;\n"),
+            (
+                "src/secrets/keys.ts",
+                "export const STRIPE_LIVE_KEY = 'sk_live_x';\nexport function rotateMasterPassword() {\n  return 1;\n}\n",
+            ),
+        ],
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[exclude]\nnever_index = [\"**/secrets/**\"]\n",
+    );
+    git(&repo, &["rm", "-q", "--cached", "src/secrets/keys.ts"]);
+    // The path alone: nothing of its content is read.
+    assert_eq!(
+        changed(&Ops::open(&home).unwrap(), &repo, None),
+        "1 file changed against HEAD: 0 symbols changed, 0 added, 0 removed
+src/secrets/keys.ts
+deleted, nothing imports src/secrets/keys.ts and no test covers it
+no test covers the change"
+    );
+}
+
+/// R6: create-vue's and Vite's layout: the folder's `tsconfig.json` only references
+/// `tsconfig.app.json`, which sets `paths`. `tsc -b` resolves `@/lib/util` there.
+#[test]
+fn paths_of_a_referenced_config_resolve() {
+    let (_dir, repo, home) = setup(
+        "alias_references",
+        &[
+            (
+                "tsconfig.json",
+                "{\n  \"files\": [],\n  \"references\": [{ \"path\": \"./tsconfig.node.json\" }, { \"path\": \"./tsconfig.app.json\" }]\n}\n",
+            ),
+            (
+                "tsconfig.app.json",
+                "{\n  \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"] } },\n  \"include\": [\"src\"]\n}\n",
+            ),
+            (
+                "tsconfig.node.json",
+                "{\"include\": [\"vite.config.ts\"]}\n",
+            ),
+            ("src/lib/util.ts", "export const util = 1;\n"),
+            (
+                "src/main.ts",
+                "import { util } from '@/lib/util';\nexport const m = util;\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_, _, graph) = refresh(&mut store, &home, &repo);
+    assert_eq!(graph.imports("src/main.ts"), ["src/lib/util.ts"]);
+}
+
+/// R7: a `paths` pattern matched and none of its targets is a file: TypeScript reports
+/// TS2307 and does not try `baseUrl`.
+#[test]
+fn a_matched_pattern_without_a_file_does_not_go_on_to_base_url() {
+    let (_dir, repo, home) = setup(
+        "alias_matched",
+        &[
+            (
+                "tsconfig.json",
+                "{\"compilerOptions\": {\"baseUrl\": \".\", \"paths\": {\"lib/*\": [\"./nowhere/*\"]}}}\n",
+            ),
+            ("lib/util.ts", "export const util = 1;\n"),
+            (
+                "main.ts",
+                "import { util } from 'lib/util';\nimport { other } from 'other';\nexport const m = util + other;\n",
+            ),
+            ("other.ts", "export const other = 1;\n"),
+        ],
+    );
+    let mut store = open(&home);
+    let (_, _, graph) = refresh(&mut store, &home, &repo);
+    // `other` matches no pattern and still resolves under `baseUrl`.
+    assert_eq!(graph.imports("main.ts"), ["other.ts"]);
 }

@@ -2,7 +2,7 @@
 //! files, and the specifiers they resolve. See docs/architecture.md#impact.
 
 use crate::git::{Checkout, Reader, SharedReader};
-use crate::impact::file_at;
+use crate::impact::{dir_of, file_at, normalize_into};
 use crate::locate::file_text;
 use crate::store::File;
 use anyhow::Result;
@@ -29,6 +29,8 @@ pub struct Config {
     /// there is no `baseUrl`.
     paths_dir: String,
     patterns: Vec<Pattern>,
+    /// The exact patterns (no `*`) by key, as indexes into `patterns`.
+    exact: HashMap<String, usize>,
 }
 
 /// One key of `paths`: the text before its `*`, the text after it (`None`: no `*`, an exact
@@ -52,10 +54,6 @@ fn is_config(path: &str) -> bool {
     NAMES.contains(&name)
 }
 
-fn dir_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(d, _)| d)
-}
-
 /// `rel` written in the folder `dir`, without resolving `.` or `..`.
 fn join(dir: &str, rel: &str) -> String {
     if dir.is_empty() {
@@ -67,17 +65,8 @@ fn join(dir: &str, rel: &str) -> String {
 
 /// `path` with `.`, `..` and empty segments resolved; `None` above the repo root.
 fn normalize(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    Some(parts.join("/"))
+    let mut out = String::new();
+    normalize_into("", path, &mut out).map(|()| out)
 }
 
 /// JSON with comments and trailing commas made plain JSON: `//` and `/* */` comments outside
@@ -208,6 +197,24 @@ impl Loader<'_> {
         }
         Some(raw)
     }
+
+    /// The first config the one at `path` references (`references`, one level, each `path`
+    /// relative to its folder: a file, or a folder holding a `tsconfig.json`) that sets `paths`
+    /// or `baseUrl`, with what it extends.
+    fn referenced(&mut self, path: &str) -> Option<Raw> {
+        let json = self.json(path)?;
+        let dir = dir_of(path);
+        json["references"]
+            .as_array()?
+            .iter()
+            .filter_map(|r| r["path"].as_str())
+            .filter_map(|r| normalize(&join(dir, r)))
+            .find_map(|r| {
+                self.load(&r, 0)
+                    .or_else(|| self.load(&join(&r, "tsconfig.json"), 0))
+                    .filter(|raw| raw.base.is_some() || raw.paths.is_some())
+            })
+    }
 }
 
 impl Aliases {
@@ -229,16 +236,34 @@ impl Aliases {
         };
         let mut by_dir = HashMap::new();
         for dir in dirs {
-            let Some(raw) = NAMES.iter().find_map(|n| loader.load(&join(dir, n), 0)) else {
+            let Some((path, mut raw)) = NAMES.iter().find_map(|n| {
+                let path = join(dir, n);
+                loader.load(&path, 0).map(|raw| (path, raw))
+            }) else {
                 continue;
             };
+            // A solution-style config (create-vue, Vite) sets nothing and references the
+            // configs that do.
+            if raw.base.is_none()
+                && raw.paths.is_none()
+                && let Some(r) = loader.referenced(&path)
+            {
+                raw = r;
+            }
             let (paths_dir, patterns) = raw.paths.unwrap_or_default();
+            let exact = patterns
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.suffix.is_none())
+                .map(|(i, p)| (p.prefix.clone(), i))
+                .collect();
             by_dir.insert(
                 dir.to_string(),
                 Config {
                     base: raw.base,
                     paths_dir,
                     patterns,
+                    exact,
                 },
             );
         }
@@ -278,12 +303,8 @@ impl Config {
     /// The pattern matching `spec` and what its `*` stands for: an exact pattern first, else
     /// the one with the longest prefix (the first of equal ones), as TypeScript chooses.
     fn matching<'s>(&self, spec: &'s str) -> Option<(&Pattern, Option<&'s str>)> {
-        if let Some(p) = self
-            .patterns
-            .iter()
-            .find(|p| p.suffix.is_none() && p.prefix == spec)
-        {
-            return Some((p, None));
+        if let Some(&i) = self.exact.get(spec) {
+            return Some((&self.patterns[i], None));
         }
         let mut best: Option<(&Pattern, &str)> = None;
         for p in &self.patterns {
@@ -301,8 +322,10 @@ impl Config {
 
     /// The file of `paths` a non-relative specifier names through this config: each target of
     /// the matching pattern in order, under `baseUrl` or else the folder of the config that set
-    /// `paths`; then, with `baseUrl`, the specifier under it. Each candidate is tried as a
-    /// relative specifier is (extensions, a folder's index). `None` for a relative specifier.
+    /// `paths`, and nothing more when none gives a file (as TypeScript stops there); when no
+    /// pattern matches and there is a `baseUrl`, the specifier under it. Each candidate is tried
+    /// as a relative specifier is (extensions, a folder's index). `None` for a relative
+    /// specifier.
     pub fn resolve<'a>(
         &self,
         spec: &str,
@@ -323,6 +346,7 @@ impl Config {
                     return Some(hit);
                 }
             }
+            return None;
         }
         let base = self.base.as_deref()?;
         file_at("", &join(base, spec), paths, buf)

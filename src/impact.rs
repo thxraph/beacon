@@ -40,8 +40,6 @@ pub struct Graph {
     importers: Vec<Vec<u32>>,
     /// For each path, the indexes of the paths it imports, sorted, without repeats.
     imports: Vec<Vec<u32>>,
-    /// Workspace package name to its entry file.
-    entries: HashMap<String, String>,
     /// For each path, where its specifiers start in `spec_hashes` and `spec_targets`; one more
     /// at the end.
     spec_at: Vec<u32>,
@@ -73,60 +71,15 @@ impl Graph {
             .enumerate()
             .map(|(i, f)| (f.path.as_str(), i as u32))
             .collect();
-        let mut by_blob: Vec<(i64, u32)> = files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.blob_id, i as u32))
-            .collect();
-        by_blob.sort_unstable();
-        let entries: HashMap<String, String> =
-            crate::modules::workspace_packages(checkout, &files)?
-                .into_iter()
-                .filter_map(|(name, dir)| {
-                    ENTRY_FILES
-                        .iter()
-                        .map(|e| format!("{dir}/{e}"))
-                        .find(|p| paths.contains(p.as_str()))
-                        .map(|p| (name, p))
-                })
-                .collect();
-        // Per file, the tsconfig or jsconfig that applies to it, when any sets `paths` or
-        // `baseUrl`.
-        let aliases = crate::tsconfig::Aliases::read(checkout, &files)?;
-        let configs: Vec<Option<&crate::tsconfig::Config>> = if aliases.is_empty() {
-            Vec::new()
-        } else {
-            files.iter().map(|f| aliases.nearest(&f.path)).collect()
-        };
-        let mut stmt = store.conn.prepare(
-            "SELECT blob_id, target FROM import_edge WHERE blob_id IN
-                 (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
-        )?;
-        let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut importers: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
         let mut specs: Vec<Vec<(u64, u32)>> = vec![Vec::new(); files.len()];
-        let mut buf = String::new();
-        for row in rows {
-            let (blob, spec) = row?;
-            let first = by_blob.partition_point(|(b, _)| *b < blob);
-            for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
-                let path = files[from as usize].path.as_str();
-                let aliased = configs
-                    .get(from as usize)
-                    .copied()
-                    .flatten()
-                    .and_then(|c| c.resolve(&spec, &paths, &mut buf));
-                if let Some(to) =
-                    aliased.or_else(|| resolve(path, &spec, &paths, &entries, &mut buf))
-                {
-                    let at = index[to];
-                    specs[from as usize].push((spec_hash(&spec), at));
-                    if to != path {
-                        importers[at as usize].push(from);
-                    }
-                }
+        each_resolved(store, checkout, id, &files, &paths, |from, spec, to| {
+            let at = index[to];
+            specs[from as usize].push((spec_hash(spec), at));
+            if to != files[from as usize].path {
+                importers[at as usize].push(from);
             }
-        }
+        })?;
         let mut spec_at = Vec::with_capacity(files.len() + 1);
         let (mut spec_hashes, mut spec_targets) = (Vec::new(), Vec::new());
         for mut list in specs {
@@ -153,7 +106,6 @@ impl Graph {
             paths: files.into_iter().map(|f| f.path).collect(),
             importers,
             imports,
-            entries,
             spec_at,
             spec_hashes,
             spec_targets,
@@ -191,11 +143,6 @@ impl Graph {
         Some(self.spec_targets[range.start + i] as usize)
     }
 
-    /// Workspace package name to its entry file.
-    pub fn entries(&self) -> &HashMap<String, String> {
-        &self.entries
-    }
-
     /// The files `path` imports, sorted.
     pub fn imports(&self, path: &str) -> Vec<&str> {
         match self.paths.binary_search_by(|p| p.as_str().cmp(path)) {
@@ -230,6 +177,125 @@ impl Graph {
     }
 }
 
+/// Calls `hit(from, specifier, to)` for each import edge of the view's `files` (in path order)
+/// that resolves to a path of `paths`, `from` being the importing file's index in `files`: the
+/// tsconfig aliases of the importing file first, then `resolve`. `paths` may hold paths that
+/// `files` does not (a deleted file, to find what imported it).
+fn each_resolved(
+    store: &Store,
+    checkout: &Checkout,
+    id: i64,
+    files: &[File],
+    paths: &HashSet<&str>,
+    mut hit: impl FnMut(u32, &str, &str),
+) -> Result<()> {
+    let mut by_blob: Vec<(i64, u32)> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.blob_id, i as u32))
+        .collect();
+    by_blob.sort_unstable();
+    let entries: HashMap<String, String> = crate::modules::workspace_packages(checkout, files)?
+        .into_iter()
+        .filter_map(|(name, dir)| {
+            ENTRY_FILES
+                .iter()
+                .map(|e| format!("{dir}/{e}"))
+                .find(|p| paths.contains(p.as_str()))
+                .map(|p| (name, p))
+        })
+        .collect();
+    // Per file, the tsconfig or jsconfig that applies to it, when any sets `paths` or
+    // `baseUrl`.
+    let aliases = crate::tsconfig::Aliases::read(checkout, files)?;
+    let configs: Vec<Option<&crate::tsconfig::Config>> = if aliases.is_empty() {
+        Vec::new()
+    } else {
+        files.iter().map(|f| aliases.nearest(&f.path)).collect()
+    };
+    let mut stmt = store.conn.prepare(
+        "SELECT blob_id, target FROM import_edge WHERE blob_id IN
+             (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
+    )?;
+    let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut buf = String::new();
+    for row in rows {
+        let (blob, spec) = row?;
+        let first = by_blob.partition_point(|(b, _)| *b < blob);
+        for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
+            let path = files[from as usize].path.as_str();
+            let aliased = configs
+                .get(from as usize)
+                .copied()
+                .flatten()
+                .and_then(|c| c.resolve(&spec, paths, &mut buf));
+            if let Some(to) = aliased.or_else(|| resolve(path, &spec, paths, &entries, &mut buf)) {
+                hit(from, &spec, to);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// For each of `gone` (paths `HEAD` has and the view does not), the files of the view (`files`,
+/// in path order) whose import specifiers resolve to it when it is counted among the view's
+/// paths: what imported it before it was deleted or moved. Each list in path order.
+fn importers_of_gone<'f>(
+    store: &Store,
+    checkout: &Checkout,
+    files: &'f [File],
+    gone: &[&str],
+) -> Result<HashMap<String, Vec<&'f str>>> {
+    let mut out: HashMap<String, Vec<&str>> = HashMap::new();
+    if gone.is_empty() {
+        return Ok(out);
+    }
+    let mut paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    paths.extend(gone.iter().copied());
+    let id = worktree(store, checkout)?;
+    each_resolved(store, checkout, id, files, &paths, |from, _, to| {
+        if gone.contains(&to) {
+            out.entry(to.to_string())
+                .or_default()
+                .push(files[from as usize].path.as_str());
+        }
+    })?;
+    for list in out.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+    Ok(out)
+}
+
+/// The folder of a repo-relative path: `""` at the root.
+pub(crate) fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// `rel` written in the folder `dir`, with `.`, `..` and empty segments resolved, into `buf`;
+/// `None` above the repo root.
+pub(crate) fn normalize_into(dir: &str, rel: &str, buf: &mut String) -> Option<()> {
+    buf.clear();
+    for seg in dir.split('/').chain(rel.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if buf.is_empty() {
+                    return None;
+                }
+                buf.truncate(buf.rfind('/').unwrap_or(0));
+            }
+            s => {
+                if !buf.is_empty() {
+                    buf.push('/');
+                }
+                buf.push_str(s);
+            }
+        }
+    }
+    Some(())
+}
+
 /// The file of the view a specifier written in `from` names: a relative path, tried as
 /// written, with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a
 /// folder's index; or a workspace package name for its entry file, or a sub-path of one for the
@@ -244,8 +310,7 @@ pub fn resolve<'a>(
     buf: &mut String,
 ) -> Option<&'a str> {
     if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
-        let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
-        return file_at(dir, spec, paths, buf);
+        return file_at(dir_of(from), spec, paths, buf);
     }
     if let Some(entry) = entries.get(spec) {
         return Some(entry);
@@ -274,23 +339,7 @@ pub(crate) fn file_at<'a>(
     paths: &HashSet<&'a str>,
     buf: &mut String,
 ) -> Option<&'a str> {
-    let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    buf.clear();
-    for (i, p) in parts.iter().enumerate() {
-        if i > 0 {
-            buf.push('/');
-        }
-        buf.push_str(p);
-    }
+    normalize_into(dir, rel, buf)?;
     let base = buf.len();
     let try_with = |buf: &mut String, keep: usize, end: &str| -> Option<&'a str> {
         buf.truncate(keep);
@@ -417,25 +466,22 @@ pub fn impact_with(
         return changed::changed(store, checkout, repo, graph, symbols, budget);
     }
     let files = store::files_shared(store, worktree(store, checkout)?)?;
-    // The view is in path order.
-    let file = |p: &str| {
-        files
-            .binary_search_by(|f| f.path.as_str().cmp(p))
-            .ok()
-            .map(|i| &files[i])
-    };
-    let is_test = |p: &str| file(p).is_some_and(|f| f.kind == "test");
+    let is_test = |p: &str| is_test_in(&files, p);
     let raw = t.target.trim();
     let path = target_path(raw);
 
     let mut first = String::new();
     let mut sections = Vec::new();
-    if file(&path).is_some() {
-        let head = match repo.module_of(&path) {
-            Some(m) => format!("{path}  (module {})", m.name),
-            None => path.clone(),
-        };
-        sections.push(section(head, &path, &files, graph, &is_test));
+    if file_in(&files, &path).is_some() {
+        let direct = graph.importers(&path);
+        sections.push(section(
+            file_head(repo, &path),
+            &path,
+            direct,
+            &files,
+            graph,
+            &is_test,
+        ));
     } else {
         let sg = symbols()?;
         let (found, resolved) = named(&sg, raw);
@@ -478,8 +524,7 @@ pub fn impact_with(
             }
         }
         let fixed = [s.head.clone(), s.count.clone()];
-        let list = s.list.iter().map(|p| format!("  {p}")).collect();
-        parts.push((fixed.join("\n"), list));
+        parts.push((fixed.join("\n"), s.list.clone()));
         let mut after = Vec::new();
         if s.tests.is_empty() {
             match repo.module_of(&s.path) {
@@ -500,29 +545,13 @@ pub fn impact_with(
                 None => {}
             }
         } else {
-            after.push(format!("tests to run ({}):", s.tests.len()));
-            for (p, why) in s.tests.iter().take(MAX_TESTS) {
-                after.push(format!("  {p}  {why}"));
-            }
-            if s.tests.len() > MAX_TESTS {
-                after.push(format!("  … {} more", s.tests.len() - MAX_TESTS));
-            }
+            after.extend(tests_block(&s.tests));
         }
         if !after.is_empty() {
             parts.push((after.join("\n"), Vec::new()));
         }
     }
-    let command = repo
-        .profile
-        .as_ref()
-        .and_then(|l| l.profile.tests.command.as_deref());
-    let mut last = String::new();
-    if let Some(cmd) = command
-        && !run_tests.is_empty()
-    {
-        let chosen: Vec<&str> = run_tests.iter().take(MAX_TESTS).copied().collect();
-        last = format!("run: {}", cmd.replace("{files}", &chosen.join(" ")));
-    }
+    let last = run_line(repo, &run_tests).unwrap_or_default();
 
     let fixed_bytes: usize = std::iter::once(&first)
         .chain(parts.iter().map(|(f, _)| f))
@@ -537,28 +566,104 @@ pub fn impact_with(
     }
     for (fixed, list) in parts {
         out.push(fixed);
-        let mut shown = 0;
-        for line in &list {
-            let more = if shown + 1 < list.len() {
-                format!("  … {} more", list.len() - shown - 1).len() + 1
-            } else {
-                0
-            };
-            if line.len() + 1 + more > room {
-                break;
-            }
-            room -= line.len() + 1;
-            out.push(line.clone());
-            shown += 1;
-        }
-        if shown < list.len() {
-            out.push(format!("  … {} more", list.len() - shown));
-        }
+        push_cut(&mut out, &list, &mut room);
     }
     if !last.is_empty() {
         out.push(last);
     }
     Ok(out.join("\n"))
+}
+
+/// The view's file at `path`; `files` are in path order.
+fn file_in<'f>(files: &'f [File], path: &str) -> Option<&'f File> {
+    files
+        .binary_search_by(|f| f.path.as_str().cmp(path))
+        .ok()
+        .map(|i| &files[i])
+}
+
+/// Whether the view's file at `path` is a test; `files` are in path order.
+fn is_test_in(files: &[File], path: &str) -> bool {
+    file_in(files, path).is_some_and(|f| f.kind == "test")
+}
+
+/// A file's head line: its path, with its module when it has one.
+fn file_head(repo: &Repo, path: &str) -> String {
+    match repo.module_of(path) {
+        Some(m) => format!("{path}  (module {})", m.name),
+        None => path.to_string(),
+    }
+}
+
+/// A symbol's lines of `text`, 1-based and inclusive.
+fn lines_of(text: &str, start: usize, end: usize) -> impl Iterator<Item = &str> {
+    text.lines()
+        .skip(start.saturating_sub(1))
+        .take((end + 1).saturating_sub(start))
+}
+
+/// `Class.name` for a method, else the name.
+pub(crate) fn label(name: &str, parent: Option<&str>) -> String {
+    match parent {
+        Some(p) => format!("{p}.{name}"),
+        None => name.to_string(),
+    }
+}
+
+/// The tests block: `tests to run (N):`, the first `MAX_TESTS` as `  path  why`, then
+/// `  … N more` for the rest.
+fn tests_block<S: AsRef<str>>(tests: &[(S, &str)]) -> Vec<String> {
+    let mut out = vec![format!("tests to run ({}):", tests.len())];
+    for (p, why) in tests.iter().take(MAX_TESTS) {
+        out.push(format!("  {}  {why}", p.as_ref()));
+    }
+    if tests.len() > MAX_TESTS {
+        out.push(format!("  … {} more", tests.len() - MAX_TESTS));
+    }
+    out
+}
+
+/// The `run:` line: the profile's test command with `{files}` replaced by the first
+/// `MAX_TESTS` of `tests`; none without a command or without tests.
+fn run_line(repo: &Repo, tests: &[&str]) -> Option<String> {
+    let cmd = repo.profile.as_ref()?.profile.tests.command.as_deref()?;
+    if tests.is_empty() {
+        return None;
+    }
+    let chosen: Vec<&str> = tests.iter().take(MAX_TESTS).copied().collect();
+    Some(format!(
+        "run: {}",
+        cmd.replace("{files}", &chosen.join(" "))
+    ))
+}
+
+/// The bytes of `  … N more` and its newline; none for nothing left out.
+fn marker(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        format!("  … {n} more").len() + 1
+    }
+}
+
+/// Pushes the lines of `list`, indented two spaces, while each fits in `room` with the marker
+/// for those after it kept back, then `  … N more` for the rest; what it pushes comes off
+/// `room`.
+fn push_cut(out: &mut Vec<String>, list: &[String], room: &mut usize) {
+    let mut shown = 0;
+    for line in list {
+        let line = format!("  {line}");
+        if line.len() + 1 + marker(list.len() - shown - 1) > *room {
+            break;
+        }
+        *room -= line.len() + 1;
+        out.push(line);
+        shown += 1;
+    }
+    if shown < list.len() {
+        *room = room.saturating_sub(marker(list.len() - shown));
+        out.push(format!("  … {} more", list.len() - shown));
+    }
 }
 
 /// Whether `text` holds `name` with no identifier character touching it.
@@ -570,17 +675,21 @@ fn mentions(text: &str, name: &str) -> bool {
 }
 
 /// Test files beside `path` whose name starts with its name minus the last extension and a
-/// `.`, by path.
+/// `.`, by path. `files` are in path order.
 fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     // `user.service.ts` has `user.service.spec.ts`, not `user.controller.spec.ts`.
-    let prefix = format!("{}.", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
-    files
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let start = match dir {
+        "" => format!("{stem}."),
+        _ => format!("{dir}/{stem}."),
+    };
+    // The paths that start so are one run of the view.
+    let first = files.partition_point(|f| f.path.as_str() < start.as_str());
+    files[first..]
         .iter()
-        .filter(|f| {
-            let (d, n) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-            d == dir && n.starts_with(&prefix) && f.kind == "test" && f.path != path
-        })
+        .take_while(|f| f.path.starts_with(&start))
+        .filter(|f| !f.path[start.len()..].contains('/') && f.kind == "test" && f.path != path)
         .map(|f| f.path.as_str())
         .collect()
 }
@@ -623,15 +732,15 @@ fn tests_of(
     out
 }
 
-/// The importers and tests of one file.
+/// The importers and tests of one file, given `direct`, the files that import it.
 fn section(
     head: String,
     path: &str,
+    direct: Vec<&str>,
     files: &[File],
     graph: &Graph,
     is_test: &dyn Fn(&str) -> bool,
 ) -> Section {
-    let direct = graph.importers(path);
     let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| is_test(p));
     let out = tests_of(
         path,
@@ -722,10 +831,7 @@ fn node_section(
             match un.symbol {
                 Some(k) => {
                     let x = uf.symbol(k);
-                    text.lines()
-                        .skip(x.start.saturating_sub(1))
-                        .take(x.end + 1 - x.start)
-                        .any(|l| mentions(l, name))
+                    lines_of(text, x.start, x.end).any(|l| mentions(l, name))
                 }
                 None => mentions(text, name),
             }
@@ -755,10 +861,7 @@ fn symbol_section(
             match u.symbol {
                 Some(k) => {
                     let s = f.symbol(k);
-                    let label = match &s.parent {
-                        Some(p) => format!("{p}.{}", s.name),
-                        None => s.name.clone(),
-                    };
+                    let label = label(&s.name, s.parent.as_deref());
                     let line = format!("{}:{}-{}  {label}", f.path, s.start, s.end);
                     (f.is_test(), f.path.as_str(), s.start, line)
                 }

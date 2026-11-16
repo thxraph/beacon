@@ -1,32 +1,26 @@
 //! `impact --changed`: the symbols the working tree changed against `HEAD`, who uses them, and
 //! the tests to run. See docs/decisions/0032-impact-of-the-uncommitted-change.md.
 
-use super::{Graph, MAX_TESTS, Section, Texts, node_section, section};
+use super::{
+    Graph, Section, Texts, file_head, importers_of_gone, is_test_in, label, lines_of, marker,
+    node_section, push_cut, run_line, section, tests_block,
+};
 use crate::git::{self, Checkout, Hash, SharedReader};
-use crate::index::Extractor;
-use crate::locate::{file_text, worktree};
+use crate::index::{Extractor, MAX_SIZE, Symbol, is_ts_js};
+use crate::locate::{file_text_in, worktree};
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
 use crate::symgraph::SymbolGraph;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// The extensions whose files have symbols compared.
-const TS_JS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+/// The `HEAD` side of a changed file: its symbols and its text.
+type Before = Arc<(Vec<Symbol>, String)>;
 
-fn is_ts_js(path: &str) -> bool {
-    let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
-    name.rsplit_once('.')
-        .is_some_and(|(_, e)| TS_JS.contains(&e.to_ascii_lowercase().as_str()))
-}
-
-/// A symbol's lines of `text`, 1-based and inclusive.
-fn lines_of(text: &str, start: usize, end: usize) -> impl Iterator<Item = &str> {
-    text.lines()
-        .skip(start.saturating_sub(1))
-        .take((end + 1).saturating_sub(start))
-}
+/// The `HEAD` sides the last call compared, by path and blob hash, so that the next call on the
+/// same change parses none of them again. Only the last call's are kept.
+static BEFORE: Mutex<Option<HashMap<(String, Hash), Before>>> = Mutex::new(None);
 
 /// A container's own lines of `text` (`start..=end`, 1-based) outside its members' line
 /// ranges, blank lines left out, so a member added or removed does not change them.
@@ -41,14 +35,6 @@ fn own_lines<'t>(
         .filter(|(l, n)| !l.trim().is_empty() && !members.iter().any(|&(a, b)| (a..=b).contains(n)))
         .map(|(l, _)| l)
         .collect()
-}
-
-/// `Class.name` for a method, else the name.
-fn label(name: &str, parent: Option<&str>) -> String {
-    match parent {
-        Some(p) => format!("{p}.{name}"),
-        None => name.to_string(),
-    }
 }
 
 /// `label` (budget room permitting, then `… N more`) followed by `items` joined with `, `.
@@ -124,16 +110,16 @@ pub(super) fn changed(
         return Ok("nothing changed against HEAD".to_string());
     }
 
-    let file = |p: &str| {
-        files
-            .binary_search_by(|f| f.path.as_str().cmp(p))
-            .ok()
-            .map(|i| &files[i])
-    };
-    let is_test = |p: &str| file(p).is_some_and(|f| f.kind == "test");
-    let shared = SharedReader::open(checkout)?;
-    let reader = shared.reader();
+    let is_test = |p: &str| is_test_in(&files, p);
+    let reader = SharedReader::open(checkout)?.reader();
+    let mut worktree_files = None;
     let mut extractor = Extractor::default();
+    let mut kept = BEFORE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    let mut keep: HashMap<(String, Hash), Before> = HashMap::new();
     let mut sg: Option<Arc<SymbolGraph>> = None;
     // (file of the symbol graph, symbol, added)
     let mut touched: Vec<(usize, usize, bool)> = Vec::new();
@@ -141,6 +127,7 @@ pub(super) fn changed(
     let mut outside: Vec<&str> = Vec::new();
     let mut other: Vec<String> = Vec::new();
     let mut changed_tests: Vec<&str> = Vec::new();
+    let mut deleted: Vec<&str> = Vec::new();
     for &(path, before, now) in &changes {
         let kind = now.map_or_else(|| store::kind_name(path), |f| f.kind.clone());
         if now.is_some() && kind == "test" {
@@ -150,30 +137,52 @@ pub(super) fn changed(
             other.push(path.to_string());
             continue;
         }
-        // The symbols at `HEAD`, extracted now, with that text.
-        let (old, old_text) = match before.map(|h| reader.blob(h)) {
-            Some(Ok(bytes)) => (
-                extractor.extract(path, &bytes).symbols,
-                String::from_utf8_lossy(&bytes).into_owned(),
-            ),
-            _ => (Vec::new(), String::new()),
+        // A deleted file gets what imported it and its tests, below.
+        if now.is_none() && kind != "test" {
+            deleted.push(path);
+        }
+        // No symbols compared when nothing of its content may be read (`never_index`), when it
+        // is not indexed now (too large, or still pending), or when its `HEAD` content is over
+        // the indexer's limit: it is answered as a file.
+        let unread = repo.never_indexed(path)
+            || now.is_some_and(|f| !f.indexed)
+            || before.is_some_and(|h| reader.blob_size(h).is_ok_and(|n| n > MAX_SIZE as u64));
+        if unread {
+            if now.is_some() && kind != "test" {
+                outside.push(path);
+            }
+            continue;
+        }
+        // The symbols at `HEAD`, with that text: kept from the last call, else extracted now.
+        let old_side: Before = match before {
+            Some(h) => {
+                let key = (path.to_string(), *h);
+                let side = match kept.remove(&key) {
+                    Some(side) => side,
+                    None => match reader.blob(h) {
+                        Ok(bytes) => Arc::new((
+                            extractor.extract(path, &bytes).symbols,
+                            String::from_utf8_lossy(&bytes).into_owned(),
+                        )),
+                        Err(_) => Before::default(),
+                    },
+                };
+                keep.insert(key, side.clone());
+                side
+            }
+            None => Before::default(),
         };
+        let (old, old_text) = (&old_side.0, &old_side.1);
         // The symbols stored for the view's content, with its text.
         let mut current: Option<(usize, Option<String>)> = None;
         if let Some(f) = now {
-            // Not indexed (too large, or still pending): no symbols to compare.
-            if !f.indexed {
-                if kind != "test" {
-                    outside.push(path);
-                }
-                continue;
-            }
             if sg.is_none() {
                 sg = Some(symbols()?);
             }
             let g = sg.as_ref().expect("built above");
             if let Some(at) = g.file_of(path) {
-                current = Some((at, file_text(&reader, f).ok().flatten()));
+                let text = file_text_in(&reader, &mut worktree_files, f);
+                current = Some((at, text.ok().flatten()));
             }
         }
         // Old symbols by name and parent, each list in order, taken as new ones pair up.
@@ -218,13 +227,13 @@ pub(super) fn changed(
                         let same = text.as_ref().is_some_and(|t| {
                             if new_members.is_empty() && old_members.is_empty() {
                                 lines_of(t, s.start, s.end).eq(lines_of(
-                                    &old_text,
+                                    old_text,
                                     o.start_line,
                                     o.end_line,
                                 ))
                             } else {
                                 own_lines(t, s.start, s.end, &new_members)
-                                    == own_lines(&old_text, o.start_line, o.end_line, &old_members)
+                                    == own_lines(old_text, o.start_line, o.end_line, &old_members)
                             }
                         });
                         if !same {
@@ -237,19 +246,25 @@ pub(super) fn changed(
         }
         let mut gone: Vec<usize> = by_key.into_values().flatten().collect();
         gone.sort_unstable();
-        for k in gone {
+        for &k in &gone {
             let s = &old[k];
             removed.push(format!("{} ({path})", label(&s.name, s.parent.as_deref())));
-            any = true;
         }
-        // A changed test file is in the tests already.
-        if !any && now.is_some() && kind != "test" {
+        // A file none of whose symbols changed, or that lost one (what used it still imports
+        // the file), is answered as a file too. A changed test file is in the tests already.
+        if (!any || !gone.is_empty()) && now.is_some() && kind != "test" {
             outside.push(path);
         }
     }
 
+    *BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(keep);
+    drop(worktree_files);
+
     // One section per changed or added symbol, then per file changed outside its symbols.
-    let mut texts = Texts::default();
+    let mut texts = Texts {
+        reader: Some(reader),
+        by_file: HashMap::new(),
+    };
     let mut symbol_sections: Vec<Section> = Vec::new();
     if let Some(g) = &sg {
         for &(at, k, added) in &touched {
@@ -267,16 +282,19 @@ pub(super) fn changed(
         }
     }
     symbol_sections.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
+    let head = |p: &str| file_head(repo, p);
     let mut file_sections: Vec<Section> = outside
         .iter()
-        .map(|&p| {
-            let head = match repo.module_of(p) {
-                Some(m) => format!("{p}  (module {})", m.name),
-                None => p.to_string(),
-            };
-            section(head, p, &files, graph, &is_test)
-        })
+        .map(|&p| section(head(p), p, graph.importers(p), &files, graph, &is_test))
         .collect();
+    // A deleted file: the files whose imports named it, which will now break, and its tests.
+    let mut gone = importers_of_gone(store, checkout, &files, &deleted)?;
+    for &p in &deleted {
+        let direct = gone.remove(p).unwrap_or_default();
+        let mut s = section(head(p), p, direct, &files, graph, &is_test);
+        s.count = format!("deleted, {}", s.count);
+        file_sections.push(s);
+    }
     file_sections.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
     let sections: Vec<Section> = symbol_sections.into_iter().chain(file_sections).collect();
 
@@ -309,31 +327,13 @@ pub(super) fn changed(
         if modified == 1 { "" } else { "s" },
         removed.len()
     );
-    let mut tail: Vec<String> = Vec::new();
-    if tests.is_empty() {
-        tail.push("no test covers the change".to_string());
+    let mut tail = if tests.is_empty() {
+        vec!["no test covers the change".to_string()]
     } else {
-        tail.push(format!("tests to run ({}):", tests.len()));
-        for (p, why) in tests.iter().take(MAX_TESTS) {
-            tail.push(format!("  {p}  {why}"));
-        }
-        if tests.len() > MAX_TESTS {
-            tail.push(format!("  … {} more", tests.len() - MAX_TESTS));
-        }
-    }
-    let command = repo
-        .profile
-        .as_ref()
-        .and_then(|l| l.profile.tests.command.as_deref());
-    if let Some(cmd) = command
-        && !tests.is_empty()
-    {
-        let chosen: Vec<&str> = tests.iter().take(MAX_TESTS).map(|t| t.0).collect();
-        tail.push(format!(
-            "run: {}",
-            cmd.replace("{files}", &chosen.join(" "))
-        ));
-    }
+        tests_block(&tests)
+    };
+    let paths: Vec<&str> = tests.iter().map(|t| t.0).collect();
+    tail.extend(run_line(repo, &paths));
 
     // The first line and the tests are kept; the sections, then the removed and other lines,
     // share what the budget leaves, in that order. The room each cut needs for its `… N more`
@@ -342,13 +342,6 @@ pub(super) fn changed(
         .chain(&tail)
         .map(|l| l.len() + 1)
         .sum();
-    let marker = |n: usize| {
-        if n == 0 {
-            0
-        } else {
-            format!("  … {n} more").len() + 1
-        }
-    };
     let cut = |n: usize| format!("… {n} more changed symbols and files");
     let cut_room = if sections.is_empty() {
         0
@@ -377,20 +370,7 @@ pub(super) fn changed(
         }
         room -= unit.len() + 1;
         out.push(unit);
-        let mut shown = 0;
-        for line in &s.list {
-            let line = format!("  {line}");
-            if line.len() + 1 + marker(s.list.len() - shown - 1) > room {
-                break;
-            }
-            room -= line.len() + 1;
-            out.push(line);
-            shown += 1;
-        }
-        if shown < s.list.len() {
-            room -= marker(s.list.len() - shown);
-            out.push(format!("  … {} more", s.list.len() - shown));
-        }
+        push_cut(&mut out, &s.list, &mut room);
     }
     if !was_cut {
         room += cut_room;
