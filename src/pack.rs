@@ -385,7 +385,7 @@ fn list(ctx: &Ctx, tasks: &[String], cards: &[String], budget: usize) -> Result<
 
 /// One exported symbol of a module's surface.
 struct Entry {
-    /// 0 functions and classes, 1 types and interfaces, 2 the rest.
+    /// 0 functions, classes and structs, 1 types, interfaces and traits, 2 the rest.
     group: u8,
     /// Its full pointer line.
     line: String,
@@ -440,8 +440,8 @@ fn surface(ctx: &mut Ctx, m: &Module) -> Result<Option<Vec<Entry>>> {
                 continue;
             }
             let group = match s.kind.as_str() {
-                "function" | "class" => 0,
-                "interface" | "type" | "enum" => 1,
+                "function" | "class" | "struct" => 0,
+                "interface" | "type" | "enum" | "trait" => 1,
                 _ => 2,
             };
             out.push(Entry {

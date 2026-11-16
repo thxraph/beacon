@@ -275,7 +275,7 @@ fn an_empty_home_gives_empty_answers() {
     assert_eq!(o["attention"], json!([]));
     assert_eq!(o["index"]["parts"].as_array().unwrap().len(), 7);
     let languages = o["languages"].as_array().unwrap();
-    assert_eq!(languages.len(), 6);
+    assert_eq!(languages.len(), beacon::index::LANGUAGES.len());
     assert!(languages.iter().all(|l| l["contents"] == json!(0)), "{o}");
     assert_eq!(o["text_only"], json!([]));
 
@@ -387,16 +387,14 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
             {"name": "TypeScript", "extensions": ["ts", "mts", "cts"], "reads": "symbols, imports, uses", "contents": 2},
             {"name": "TSX", "extensions": ["tsx"], "reads": "symbols, imports, uses", "contents": 1},
             {"name": "JavaScript", "extensions": ["js", "jsx", "mjs", "cjs"], "reads": "symbols, imports, uses", "contents": 1},
+            {"name": "Rust", "extensions": ["rs"], "reads": "symbols", "contents": 3},
             {"name": "Shell", "extensions": ["sh", "bash"], "reads": "functions", "contents": 2},
             {"name": "SQL", "extensions": ["sql"], "reads": "CREATE statements", "contents": 1},
             {"name": "Markdown", "extensions": ["md", "mdx", "markdown"], "reads": "sections by heading", "contents": 1},
         ]),
         "{v}"
     );
-    assert_eq!(
-        v["text_only"],
-        json!([{"ext": "rs", "contents": 3}, {"ext": "py", "contents": 1}])
-    );
+    assert_eq!(v["text_only"], json!([{"ext": "py", "contents": 1}]));
     assert_eq!(v["text_only_more"], json!(0));
     drop(ops);
 
@@ -411,9 +409,10 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
     for line in [
         "| language | extensions | Beacon reads | contents |",
         "| TypeScript | ts mts cts | symbols, imports, uses | 2 |",
+        "| Rust | rs | symbols | 3 |",
         "| Shell | sh bash | functions | 2 |",
         "| Markdown | md mdx markdown | sections by heading | 1 |",
-        "text only (lines found by locate, no symbols): rs 3 · py 1\n",
+        "text only (lines found by locate, no symbols): py 1\n",
     ] {
         assert!(text.contains(line), "{line}: {text}");
     }

@@ -240,6 +240,60 @@ fn golden_pointer_lines() {
     );
 }
 
+const LEDGER: &str = r#"//! A ledger of coins.
+
+// tally_coins is called once a day
+pub struct Ledger {
+    coins: u32,
+}
+
+impl Ledger {
+    /// Adds the coins.
+    pub fn deposit(&mut self, n: u32) {
+        self.coins += n;
+    }
+}
+
+/// Counts the coins in a purse.
+#[inline]
+pub fn tally_coins(purse: &[u32]) -> u32 {
+    purse.iter().sum()
+}
+"#;
+
+#[test]
+fn rust_functions_and_methods_are_found_and_read_by_name() {
+    let (dir, repo) = setup("rust", &[("src/ledger.rs", LEDGER)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h = hash7(&repo, "src/ledger.rs");
+    assert_eq!(
+        first_line(&find(&store, &c, "tally_coins")),
+        format!(
+            "src/ledger.rs:16-19  pub fn tally_coins(purse: &[u32]) -> u32  # Counts the coins in a purse.  [{h}]"
+        )
+    );
+    assert_eq!(
+        read_target(&store, &c, "src/ledger.rs#tally_coins").unwrap(),
+        format!(
+            "src/ledger.rs:16-19  [{h}]\n#[inline]\npub fn tally_coins(purse: &[u32]) -> u32 {{\n    purse.iter().sum()\n}}"
+        )
+    );
+    // A method is `Type.method`, as a TypeScript class's.
+    assert_eq!(
+        first_line(&find(&store, &c, "deposit")),
+        format!(
+            "src/ledger.rs:10-12  pub fn Ledger.deposit(&mut self, n: u32)  # Adds the coins.  [{h}]"
+        )
+    );
+    assert_eq!(
+        read_target(&store, &c, "src/ledger.rs#Ledger.deposit").unwrap(),
+        format!(
+            "src/ledger.rs:10-12  [{h}]\n    pub fn deposit(&mut self, n: u32) {{\n        self.coins += n;\n    }}"
+        )
+    );
+}
+
 #[test]
 fn the_budget_cuts_and_counts_what_was_left_out() {
     let src: String = (0..60)

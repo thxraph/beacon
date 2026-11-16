@@ -55,5 +55,6 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0033](decisions/0033-pre-tool-hook-hints-and-briefs.md) | A `PreToolUse` hook adds a short note with Beacon's pointers beside a search for a known name or a whole read of a large file, and appends a brief to a subagent's prompt, under hard caps |
 | [0034](decisions/0034-misses-report.md) | `beacon misses` counts, from Claude Code's session logs and the index, the searches and whole reads that went around Beacon and the Beacon answers that were not followed |
 | [0035](decisions/0035-graph-in-3d.md) | The Graph tab is drawn in 3D with hand-written WebGL2 (no library), the 2D drawing kept as fallback and choice, the lists unchanged, the renderer knowing nothing of the levels |
+| [0036](decisions/0036-rust-symbols.md) | Rust files get symbols (items, `impl` and `trait` items, parents, `pub` as exported) but no imports or uses yet; the index format goes to 8 so every index rebuilds once |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->

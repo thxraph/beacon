@@ -10,7 +10,7 @@ Every command and tool in the spec is built and tested on both systems. It has b
 
 What is not known yet: whether whole tasks get cheaper. No on/off comparison has been run, and Beacon has not been used in day-to-day sessions. Current state, open questions and next steps are in [docs/handoff.md](docs/handoff.md).
 
-Languages indexed today: TypeScript, TSX, JavaScript, shell (functions), SQL, and Markdown for docs.
+Languages indexed today: TypeScript, TSX, JavaScript, Rust (symbols only), shell (functions), SQL, and Markdown for docs.
 
 ## What the agent gets
 

@@ -1,0 +1,232 @@
+//! Symbols for Rust: the items of the file, of inline modules, and of `impl` and `trait` blocks.
+//! Function bodies are not walked; fields, variants, imports and uses are not read.
+
+use super::{Symbol, node_text, tidy};
+use tree_sitter::{Node, Tree};
+
+/// What holds a list of items.
+#[derive(Clone)]
+enum Holder {
+    /// The file, or the inline module of that name.
+    Module(Option<String>),
+    /// An `impl` block: the implemented type's last path segment, and whether it implements a
+    /// trait.
+    Impl { ty: String, of_trait: bool },
+    /// A `trait` block: its name and whether the trait is exported.
+    Trait { name: String, exported: bool },
+}
+
+pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    // Items still to look at, the next one last: an explicit stack, since modules can nest
+    // deeper than a thread's stack.
+    let mut todo: Vec<(Node, Holder)> = items(tree.root_node())
+        .into_iter()
+        .rev()
+        .map(|n| (n, Holder::Module(None)))
+        .collect();
+    while let Some((node, holder)) = todo.pop() {
+        let inner = item(node, &holder, src, &mut out);
+        if let Some((body, h)) = inner {
+            todo.extend(items(body).into_iter().rev().map(|n| (n, h.clone())));
+        }
+    }
+    out
+}
+
+/// One item: its symbol pushed to `out`, and the body whose items are walked next with their
+/// holder, if any.
+fn item<'t>(
+    node: Node<'t>,
+    holder: &Holder,
+    src: &[u8],
+    out: &mut Vec<Symbol>,
+) -> Option<(Node<'t>, Holder)> {
+    let in_block = !matches!(holder, Holder::Module(_));
+    let kind = match node.kind() {
+        "function_item" | "function_signature_item" if in_block => "method",
+        "function_item" | "function_signature_item" => "function",
+        "const_item" => "const",
+        "type_item" | "associated_type" => "type",
+        "static_item" if !in_block => "static",
+        "struct_item" | "union_item" if !in_block => "struct",
+        "enum_item" if !in_block => "enum",
+        "trait_item" if !in_block => "trait",
+        "mod_item" if !in_block => "module",
+        "macro_definition" if !in_block => "macro",
+        "impl_item" if !in_block => {
+            let ty = last_segment(node.child_by_field_name("type")?, src);
+            let of_trait = node.child_by_field_name("trait").is_some();
+            return Some((
+                node.child_by_field_name("body")?,
+                Holder::Impl { ty, of_trait },
+            ));
+        }
+        _ => return None,
+    };
+    let name = node_text(src, node.child_by_field_name("name")?);
+    let above = above(node, src);
+    let exported = match holder {
+        Holder::Impl { of_trait: true, .. } => true,
+        Holder::Trait { exported, .. } => *exported,
+        _ if kind == "macro" => above.macro_export,
+        _ => is_pub(node, src),
+    };
+    let parent = match holder {
+        Holder::Module(m) => m.clone(),
+        Holder::Impl { ty, .. } => Some(ty.clone()),
+        Holder::Trait { name, .. } => Some(name.clone()),
+    };
+    out.push(Symbol {
+        name: name.clone(),
+        kind,
+        parent,
+        signature: signature(node, kind, src),
+        start_line: above.start_row.unwrap_or(node.start_position().row) + 1,
+        end_line: node.end_position().row + 1,
+        exported,
+        doc: above.doc,
+    });
+    let body = node.child_by_field_name("body")?;
+    match kind {
+        "module" => Some((body, Holder::Module(Some(name)))),
+        "trait" => Some((body, Holder::Trait { name, exported })),
+        _ => None,
+    }
+}
+
+/// The named children of an item list (the file, or a `{ … }` body), those inside an error
+/// node (at any depth) included. A cursor walk: error nodes can nest deeper than a thread's
+/// stack.
+fn items(list: Node) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut cursor = list.walk();
+    if !cursor.goto_first_child() {
+        return out;
+    }
+    loop {
+        let node = cursor.node();
+        if node.is_error() {
+            if cursor.goto_first_child() {
+                continue;
+            }
+        } else if node.is_named() {
+            out.push(node);
+        }
+        while !cursor.goto_next_sibling() {
+            // A cursor does not leave the node it was made from.
+            if !cursor.goto_parent() {
+                return out;
+            }
+        }
+    }
+}
+
+/// The text from the item's first token (after its attributes) to its body's `{`, or to its
+/// end without the final `;`. A `const`, `static` or `type` alias gives its first line, as
+/// TypeScript's constants do.
+fn signature(node: Node, kind: &str, src: &[u8]) -> String {
+    let end = match node.child_by_field_name("body") {
+        Some(b) if b.kind() != "ordered_field_declaration_list" => b.start_byte(),
+        _ => node.end_byte(),
+    };
+    let text = String::from_utf8_lossy(&src[node.start_byte()..end]);
+    let text = if matches!(kind, "const" | "static") || node.kind() == "type_item" {
+        text.lines().next().unwrap_or("").to_string()
+    } else if kind == "macro" {
+        // `macro_rules! name`, without its rules.
+        let name_end = node
+            .child_by_field_name("name")
+            .map_or(end, |n| n.end_byte());
+        String::from_utf8_lossy(&src[node.start_byte()..name_end]).into_owned()
+    } else {
+        text.into_owned()
+    };
+    tidy(text.trim_end().trim_end_matches(';'))
+}
+
+/// A plain `pub`, not `pub(crate)`, `pub(super)` or `pub(in …)`.
+fn is_pub(node: Node, src: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|c| c.kind() == "visibility_modifier" && node_text(src, c) == "pub")
+}
+
+/// The type an `impl` is for: its last path segment without generics (`a::B<T>` gives `B`,
+/// `&Foo` gives `Foo`).
+fn last_segment(mut ty: Node, src: &[u8]) -> String {
+    // A loop: `&&&…T` can nest deeper than a thread's stack.
+    while matches!(
+        ty.kind(),
+        "generic_type" | "reference_type" | "pointer_type"
+    ) && let Some(inner) = ty.child_by_field_name("type")
+    {
+        ty = inner;
+    }
+    match ty.kind() {
+        "scoped_type_identifier" | "scoped_identifier" => ty
+            .child_by_field_name("name")
+            .map_or_else(|| tidy(&node_text(src, ty)), |n| node_text(src, n)),
+        _ => tidy(&node_text(src, ty)),
+    }
+}
+
+/// What the outer attributes and doc comments directly above an item say.
+struct Above {
+    /// The row of the topmost attribute, when there is one: an item's lines start there.
+    start_row: Option<usize>,
+    /// The first text line of the outer doc comments (`///`, `/** */`).
+    doc: Option<String>,
+    /// Whether one attribute is `#[macro_export]`.
+    macro_export: bool,
+}
+
+/// The run of attributes and outer doc comments, each on the line just above the next, that
+/// ends on the line above `node`.
+fn above(node: Node, src: &[u8]) -> Above {
+    let mut found = Above {
+        start_row: None,
+        doc: None,
+        macro_export: false,
+    };
+    let mut docs = Vec::new();
+    let mut next = node;
+    while let Some(prev) = next.prev_sibling() {
+        if last_row(prev) + 1 != next.start_position().row {
+            break;
+        }
+        match prev.kind() {
+            "attribute_item" => {
+                found.start_row = Some(prev.start_position().row);
+                found.macro_export |= tidy(&node_text(src, prev)) == "#[macro_export]";
+            }
+            "line_comment" | "block_comment" if prev.child_by_field_name("outer").is_some() => {
+                docs.extend(prev.child_by_field_name("doc"));
+            }
+            _ => break,
+        }
+        next = prev;
+    }
+    found.doc = docs
+        .iter()
+        .rev()
+        .flat_map(|d| {
+            node_text(src, *d)
+                .lines()
+                .map(|l| tidy(l.trim().trim_start_matches('*')))
+                .collect::<Vec<_>>()
+        })
+        .find(|l| !l.is_empty());
+    found
+}
+
+/// The last row holding a character of `node`: a line comment ends at the start of the next
+/// row.
+fn last_row(node: Node) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > node.start_position().row {
+        end.row - 1
+    } else {
+        end.row
+    }
+}

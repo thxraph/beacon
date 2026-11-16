@@ -458,6 +458,242 @@ fn postgres_symbols() {
 }
 
 #[test]
+fn rust_symbols() {
+    let (jar, st, tests) = (Some("Jar"), Some("Storable"), Some("tests"));
+    let want = vec![
+        row("module", "shelf", None, "mod shelf", (5, 5), false, None),
+        row(
+            "const",
+            "SHELF_SIZE",
+            None,
+            "pub const SHELF_SIZE: usize = 12",
+            (8, 8),
+            true,
+            Some("How many jars fit on one shelf."),
+        ),
+        row(
+            "static",
+            "LABEL_PREFIX",
+            None,
+            "pub(crate) static LABEL_PREFIX: &str = \"jar-\"",
+            (10, 10),
+            false,
+            None,
+        ),
+        // The doc above the attributes; the lines start at the first attribute.
+        row(
+            "struct",
+            "Jar",
+            None,
+            "pub struct Jar<T> where T: Clone,",
+            (15, 23),
+            true,
+            Some("A jar with a lid."),
+        ),
+        row(
+            "struct",
+            "Weight",
+            None,
+            "pub struct Weight(pub u32)",
+            (25, 25),
+            true,
+            None,
+        ),
+        row(
+            "enum",
+            "Seal",
+            None,
+            "pub enum Seal",
+            (28, 31),
+            true,
+            Some("The state of a jar's seal."),
+        ),
+        row("struct", "Bits", None, "union Bits", (33, 36), false, None),
+        row(
+            "trait",
+            "Storable",
+            None,
+            "pub trait Storable",
+            (39, 51),
+            true,
+            Some("Something that can be stored."),
+        ),
+        row(
+            "type",
+            "Label",
+            st,
+            "type Label",
+            (41, 41),
+            true,
+            Some("The kind of label it takes."),
+        ),
+        row(
+            "const",
+            "SHELF",
+            st,
+            "const SHELF: usize",
+            (43, 43),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "store",
+            st,
+            "fn store(&self) -> bool",
+            (46, 46),
+            true,
+            Some("Stores it."),
+        ),
+        row(
+            "method",
+            "describe",
+            st,
+            "fn describe(&self) -> String",
+            (48, 50),
+            true,
+            None,
+        ),
+        row(
+            "type",
+            "Pantry",
+            None,
+            "pub(crate) type Pantry = Vec<Jar<String>>",
+            (53, 53),
+            false,
+            None,
+        ),
+        // `impl<T> crate::pantry::Jar<T>`; `helper` and the closure in its body are not symbols.
+        row(
+            "method",
+            "new",
+            jar,
+            "pub fn new() -> Self",
+            (60, 69),
+            true,
+            Some("Makes an empty jar."),
+        ),
+        row(
+            "const",
+            "EMPTY",
+            jar,
+            "pub(crate) const EMPTY: usize = 0",
+            (71, 71),
+            false,
+            None,
+        ),
+        row(
+            "method",
+            "fill",
+            jar,
+            "async fn fill(&mut self, item: T)",
+            (73, 77),
+            false,
+            None,
+        ),
+        // A trait's method implemented for a type is exported.
+        row(
+            "method",
+            "fmt",
+            Some("Weight"),
+            "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result",
+            (81, 83),
+            true,
+            None,
+        ),
+        row(
+            "macro",
+            "jar",
+            None,
+            "macro_rules! jar",
+            (86, 91),
+            true,
+            None,
+        ),
+        row(
+            "function",
+            "raw_count",
+            None,
+            "pub unsafe extern \"C\" fn raw_count( ptr: *const u8, len: usize, ) -> usize",
+            (93, 98),
+            true,
+            None,
+        ),
+        row(
+            "module",
+            "tests",
+            None,
+            "mod tests",
+            (100, 112),
+            false,
+            None,
+        ),
+        row(
+            "function",
+            "a_new_jar_has_a_lid",
+            tests,
+            "fn a_new_jar_has_a_lid()",
+            (104, 107),
+            false,
+            None,
+        ),
+        row(
+            "module",
+            "deeper",
+            tests,
+            "mod deeper",
+            (109, 111),
+            false,
+            None,
+        ),
+        row(
+            "function",
+            "probe",
+            Some("deeper"),
+            "pub fn probe()",
+            (110, 110),
+            true,
+            None,
+        ),
+    ];
+    assert_eq!(symbols("src/pantry.rs", &fixture("sample.rs")), want);
+}
+
+#[test]
+fn rust_docs_are_outer_doc_comments_only() {
+    let src = "//! The file's doc.
+fn inner() {}
+
+// A plain comment.
+fn plain() {}
+
+/// Spaced.
+
+fn spaced() {}
+
+#[inline]
+/// After the attribute.
+fn after() {}
+";
+    let docs: Vec<(String, Option<String>)> = symbols("a.rs", src.as_bytes())
+        .into_iter()
+        .map(|r| (r.1, r.7))
+        .collect();
+    assert_eq!(
+        docs,
+        [
+            ("inner".to_string(), None),
+            ("plain".to_string(), None),
+            ("spaced".to_string(), None),
+            (
+                "after".to_string(),
+                Some("After the attribute.".to_string())
+            ),
+        ]
+    );
+}
+
+#[test]
 fn shell_symbols() {
     let f = |name: &str, signature: &str, lines, doc| {
         row("function", name, None, signature, lines, true, doc)

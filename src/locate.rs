@@ -510,9 +510,10 @@ fn line_masks(text: &str, terms: &[String]) -> Vec<u64> {
 }
 
 /// Whether a symbol's body counts toward the terms it covers: at most `SHORT_LINES` lines, and
-/// not a `const` holding a value (its body is a list of rows that each say something else).
+/// not a `const` or `static` holding a value (its body is a list of rows that each say something
+/// else).
 fn body_counts(s: &StoredSymbol) -> bool {
-    s.end - s.start < SHORT_LINES && s.kind != "const"
+    s.end - s.start < SHORT_LINES && s.kind != "const" && s.kind != "static"
 }
 
 /// How many distinct terms are in `own`, in `path` or (by index) in the `inside` mask; the mask

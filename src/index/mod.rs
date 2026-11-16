@@ -2,6 +2,7 @@
 //! worktree that the store has not indexed yet.
 
 pub mod md;
+mod rust;
 mod shell;
 mod sql;
 mod ts;
@@ -71,6 +72,7 @@ impl Default for Extractor {
 enum Grammar {
     TypeScript,
     Tsx,
+    Rust,
     Shell,
     Sql,
     /// Sections by heading (`md::sections`), no tree-sitter grammar.
@@ -121,6 +123,13 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("javascript"),
         reads: "symbols, imports, uses",
         grammar: Grammar::Tsx,
+    },
+    Language {
+        name: "Rust",
+        extensions: &["rs"],
+        stored: Some("rust"),
+        reads: "symbols",
+        grammar: Grammar::Rust,
     },
     Language {
         name: "Shell",
@@ -186,6 +195,7 @@ impl Extractor {
         let language: tree_sitter::Language = match g {
             Grammar::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Grammar::Rust => tree_sitter_rust::LANGUAGE.into(),
             Grammar::Shell => tree_sitter_bash::LANGUAGE.into(),
             Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Grammar::Markdown => return Extracted::default(),
@@ -197,6 +207,10 @@ impl Extractor {
             return Extracted::default();
         };
         match g {
+            Grammar::Rust => Extracted {
+                symbols: rust::symbols(&tree, src),
+                ..Extracted::default()
+            },
             Grammar::Shell => Extracted {
                 symbols: shell::symbols(&tree, src),
                 ..Extracted::default()
@@ -624,7 +638,8 @@ mod tests {
             ("a.sql", "sql"),
             ("a.md", "md"),
             ("a.markdown", "markdown"),
-            ("a.rs", "rs"),
+            // `rs` until Rust was parsed.
+            ("a.rs", "rust"),
             ("Makefile", ""),
         ] {
             assert_eq!(lang(path), stored, "{path}");

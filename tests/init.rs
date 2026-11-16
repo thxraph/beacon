@@ -641,6 +641,7 @@ fn doctor_checks() {
     for line in [
         "ok  the TypeScript grammar parses",
         "ok  the TSX grammar parses",
+        "ok  the Rust grammar parses",
         "ok  the SQL grammar parses",
         "ok  3 modules (manifest)",
         "ok  MCP server `beacon`",
