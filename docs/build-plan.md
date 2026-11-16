@@ -155,9 +155,51 @@ Added on 2026-11-16 on the user's request ("audit everything since the last audi
 
 | Step | What | Result | Status |
 | --- | --- | --- | --- |
-| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | | R, H and M in progress; W waiting for 11.3 |
-| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | | Planned |
+| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | H: 18 findings (1 high), M: 14 (1 high); listed below. R still running | H and M done; R in progress; W waiting for 11.3 |
+| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | Started: `fix/audit3-hook` (H1 to H18, and the shared command rules: M1, M6, M9) and `fix/audit3-misses` (the rest of M; M3 and M7 after the hook branch is merged, on its exact-name lookup) | In progress |
 | 12.3 Check | The three checks on both systems on the merged result; answers on a real repo compared between the builds before and after, in scratch homes | | Planned |
+
+Findings of the third audit, by id (kind, severity). The reviewers' full texts, with the reproductions, were in the session's scratch folder and went to the fix builders; the fix commits name the ids.
+
+H, the pre-tool hook:
+
+- **H1** (bug, high): A large `Agent` prompt makes `brief` hold the daemon's lock for seconds to minutes
+- **H2** (bug, medium): A note the hook gave up on is counted, logged and never delivered
+- **H3** (bug, medium): A whole read of a path on an unreachable network host blocks the hook for up to 42 s
+- **H4** (bug, medium): `cd sub && cat file` gets a note about another file, and a search aimed at another folder gets this repo's note
+- **H5** (bug, medium): A brief puts up to 100 characters of repository text per symbol into the subagent's prompt, and the hook approves the changed call
+- **H6** (bug, medium): The hook never syncs or refreshes: an unsynced worktree gets nothing, and notes state positions from an index of unbounded age
+- **H7** (bug, medium): `brief` panics on a repo under a folder whose name changes length in lower case, and misses absolute paths there
+- **H8** (test, medium): The pre-tool tests fail when the machine is busy: they assert a note that the 150 ms limit drops
+- **H9** (speed, medium): Every `hint` and `brief` rebuilds a map of the whole view and scans every symbol name for an exact match
+- **H10** (duplication, medium): `src/misses.rs` and `src/hook.rs` each parse "a search for one plain name" and "a whole read", and they disagree
+- **H11** (duplication, low): `hint::exact` and `Code::of` restate `locate`'s scope filter and ranking
+- **H12** (bug, low): An option value the hook does not know is taken as the search pattern
+- **H13** (bug, low): `beacon init` panics on a `hooks.<event>` entry that is not an object, and writes `"hooks": null` into a user's group that has no handlers
+- **H14** (bug, low): `doctor` says the `PreToolUse` hook is ok when `init` would rewrite it
+- **H15** (bug, low): On Windows a `cat` of a Git Bash path gets no note, and the `PowerShell` tool is not covered at all
+- **H16** (bug, low): A brief gives the test command with its `{files}` placeholder
+- **H17** (docs, low): After install into a folder with no settings and then uninstall, empty entries stay and the backups hold Beacon's own entries
+- **H18** (duplication, low): Test helpers copied again in `tests/hook.rs`
+
+M, the misses report and the page's additions of wave 11.0:
+
+- **M1** (bug, high): Rules 1 and 2 give a call the output of the whole command line, so `cat small.ts && <anything loud>` is a large whole read
+- **M2** (bug, medium): Rule 4 takes a Beacon `read` of any file with the same extension as following the answer
+- **M3** (bug, medium): A name counts as "known to Beacon" when `locate` would not return it, and the top list shows the size of `nothing found` as Beacon's answer
+- **M4** (bug, medium): With two actions on one message line, an error is shown as a grey loading status and then erased
+- **M5** (bug, medium): One transcript that disappears or cannot be opened aborts the whole report
+- **M6** (bug, medium): Rule 1 misses searches that use `--exclude-dir`, `--iglob`, `--max-depth` or `grep.exe`
+- **M7** (speed, medium): The report reads every symbol of every synced worktree before it looks at a log: 145 ms per worktree per 90,000 symbols
+- **M8** (bug, medium): One misses file the page cannot use hides the whole Token use tab, the baseline included
+- **M9** (duplication, medium): The rules for "a search for one known name" and "a whole read" exist twice and have drifted
+- **M10** (bug, low): The same records in two transcript files are counted twice
+- **M11** (speed, low): Files with no record in the window are parsed in full
+- **M12** (bug, low): Memory is about twice the longest line per thread, with no cap: 3.9 GB for eight files of one 256 MB line
+- **M13** (duplication, low): Small helpers copied instead of shared
+- **M14** (docs, low): Docs and behaviour that disagree
+
+Found sound by H: the hook never breaks a call (exit 0, empty stderr, at most one JSON line for every malformed or hostile input), gives up in time against hung and stopping daemons on both systems, never starts a daemon, keeps every field of the tool input in `updatedInput`, and installs beside a user's own hooks. Found sound by M: hostile log lines, the read-only opens, what the report holds (names and paths, no log content), hostile report strings shown as text in the page, the loading line with a single action.
 
 ## What was learned about monorepo
 
