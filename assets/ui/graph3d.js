@@ -143,6 +143,13 @@ window.beaconGraph3d = (function () {
     objects++;
     return kind === 'buffer' ? gl.createBuffer() : gl.createVertexArray();
   }
+  // A buffer holding `arr`.
+  function buffer(gl, arr, usage) {
+    const b = make(gl, 'buffer');
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, arr, usage);
+    return b;
+  }
   function free(gl, list) {
     for (const o of list) {
       if (!o) continue;
@@ -176,7 +183,7 @@ window.beaconGraph3d = (function () {
       halo: compile(gl, SRC.nodeV, SRC.haloF), edge: compile(gl, SRC.edgeV, SRC.edgeF), shell: compile(gl, SRC.shellV, SRC.shellF),
       grid: compile(gl, SRC.gridV, SRC.gridF),
     };
-    const data = (arr) => { const b = make(gl, 'buffer'); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW); return b; };
+    const data = (arr) => buffer(gl, arr, gl.STATIC_DRAW);
     r.tri = data(new Float32Array([-1, -1, 3, -1, -1, 3]));
     r.quad = data(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]));
     const strip = [];
@@ -461,7 +468,7 @@ window.beaconGraph3d = (function () {
     const estate = new Float32Array(m);
     let B = null;
     function upload() {
-      const buf = (arr, usage) => { const b = make(gl, 'buffer'); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, usage); return b; };
+      const buf = (arr, usage) => buffer(gl, arr, usage);
       const attr = (loc, b, size, stride, off, div) => {
         gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.enableVertexAttribArray(loc);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, off); gl.vertexAttribDivisor(loc, div);

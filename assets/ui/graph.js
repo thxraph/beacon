@@ -38,6 +38,10 @@ window.beaconGraph = function (h) {
   const KIND_COLORS = [PALETTE[0], PALETTE[1], PALETTE[3], '#8fd4b8', PALETTE[4]];
   const FILE_COLORS = { code: PALETTE[0], test: PALETTE[1] };
 
+  // A move started in the drawing (2D or 3D) keeps the focus there (see `after`).
+  let from = null;
+  const fromDrawing = (f) => () => { from = 'drawing'; try { f(); } finally { from = null; } };
+
   // ---- a pannable, zoomable drawing ----
   function canvas(label) {
     // Arrowheads are coloured in app.css, beside the edges they end.
@@ -148,17 +152,15 @@ window.beaconGraph = function (h) {
     // click opens where choosing and opening differ. The second click of a double click is
     // ignored, as it may land on a node the first click's move has just drawn.
     function interactive(g, label, choose, open) {
-      // A move started here keeps the focus in the drawing (see `after`).
-      const run = (f) => () => { from = 'drawing'; try { f(); } finally { from = null; } };
       g.setAttribute('tabindex', items.length === cur ? '0' : '-1');
       g.setAttribute('role', 'button');
       g.setAttribute('aria-label', label);
       items.push(g);
-      g.addEventListener('click', (e) => { if (e.detail <= 1) run(choose)(); });
-      if (open !== choose) g.addEventListener('dblclick', run(open));
+      g.addEventListener('click', (e) => { if (e.detail <= 1) fromDrawing(choose)(); });
+      if (open !== choose) g.addEventListener('dblclick', fromDrawing(open));
       g.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); run(open)(); }
-        else if (e.key === ' ') { e.preventDefault(); run(choose)(); }
+        if (e.key === 'Enter') { e.preventDefault(); fromDrawing(open)(); }
+        else if (e.key === ' ') { e.preventDefault(); fromDrawing(choose)(); }
       });
     }
     return {
@@ -579,7 +581,7 @@ window.beaconGraph = function (h) {
   // The top row (repo picker, search box, breadcrumb) stays while the tab does; only the
   // breadcrumb and the body are drawn again. `after` says where the focus goes once a move
   // inside the tab is drawn: 'picker', 'search', 'drawing', else the lists' first heading.
-  let top = null, after = null, from = null, mapFind = null;
+  let top = null, after = null, mapFind = null;
   function move(hash, how) {
     if (location.hash === hash) return;
     after = how;
@@ -782,8 +784,6 @@ window.beaconGraph = function (h) {
     const b3 = el('button', { type: 'button', text: '3D', title: 'The drawing in 3D' });
     const slot = el('div', { class: 'gslot' }, tools2d);
     box.append(note, el('div', { class: 'gbar' }, slot, el('div', { class: 'seg', role: 'group', 'aria-label': 'Drawing' }, b2, b3)));
-    // A move started in the 3D view keeps the focus in the drawing, as one from a 2D node does.
-    const run = (f) => (f ? () => { from = 'drawing'; try { f(); } finally { from = null; } } : null);
     let view = null, built = null, chosen = -1;
     function show(three, why) {
       if (view) { view.destroy(); view.node.remove(); view = null; }
@@ -795,7 +795,8 @@ window.beaconGraph = function (h) {
           section.append(el('p', { class: 'panel-foot small only3d', text: built.note }));
         }
         const nodes = built.scene.nodes.map((d) => {
-          const choose = run(d.choose);
+          // A move started in the 3D view keeps the focus in the drawing, as one from a 2D node does.
+          const run = (f) => (f ? fromDrawing(f) : null), choose = run(d.choose);
           return Object.assign({}, d, { choose: choose, open: d.open === d.choose ? choose : run(d.open) });
         });
         view = G3.view(Object.assign({}, built.scene, { nodes: nodes, onLost: () => (o && o.flip ? o.flip() : show(false, 'lost')),
@@ -1344,14 +1345,15 @@ window.beaconGraph = function (h) {
     }
     return { out: { start: os, to: ot, link: ol }, inn: { start: is, to: it, link: il } };
   }
-  // Breadth first from `starts` along `rows`: each file's distance (-1: not reached), the link that
-  // first reached it, and the files in the order reached.
-  function walk(rows, starts, n) {
+  // Breadth first from `starts` along `rows`, at most `most` hops: each file's distance (-1: not
+  // reached), the link that first reached it, and the files in the order reached.
+  function walk(rows, starts, n, most) {
     const dist = new Int32Array(n).fill(-1), via = new Int32Array(n).fill(-1), queue = new Int32Array(n);
     let h = 0, t = 0;
     for (const x of starts) if (dist[x] < 0) { dist[x] = 0; queue[t++] = x; }
     while (h < t) {
       const x = queue[h++];
+      if (dist[x] === most) continue;
       for (let q = rows.start[x]; q < rows.start[x + 1]; q++) {
         const y = rows.to[q];
         if (dist[y] < 0) { dist[y] = dist[x] + 1; via[y] = rows.link[q]; queue[t++] = y; }
@@ -1405,11 +1407,8 @@ window.beaconGraph = function (h) {
       if (k.stats) k.stats.walk_ms = Math.round((performance.now() - t0) * 100) / 100;
       const isChanged = new Uint8Array(F);
       for (const i of here) isChanged[i] = 1;
-      const importers = [];
-      if (changedOn) {
-        const seen = new Uint8Array(F);
-        for (const i of here) for (let q = k.rows.inn.start[i]; q < k.rows.inn.start[i + 1]; q++) { const j = k.rows.inn.to[q]; if (!isChanged[j] && !seen[j]) { seen[j] = 1; importers.push(j); } }
-      }
+      // The files that import a changed file directly: one hop back from them.
+      const importers = changedOn ? Array.from(walk(k.rows.inn, here, F, 1).order).slice(new Set(here).size) : [];
       if (view) {
         const sizes = k.sizes();
         view.restyle((i) => {
