@@ -532,6 +532,10 @@ window.beaconGraph = function (h) {
   function more(shown, total, what) {
     return total > shown ? sentence(num(total - shown) + ' more ' + what + ' not listed (the daemon lists ' + num(shown) + ').') : null;
   }
+  // The same for a list the page cuts itself.
+  function pageMore(shown, total, what) {
+    return total > shown ? sentence(num(total - shown) + ' more ' + what + ' not listed (the page lists the first ' + num(shown) + ').') : null;
+  }
   // A list section: `title (total)`, the list or a sentence when it is empty, and the `N more` line.
   const listPanel = (title, items, total, list, none, what) =>
     panel(title + ' (' + num(total) + ')', null, items.length ? list(items) : sentence(none), more(items.length, total, what));
@@ -725,6 +729,7 @@ window.beaconGraph = function (h) {
   let use3d = true;
   try { use3d = localStorage.getItem(MODE) !== '2d'; } catch (e) { /* the default */ }
   const want3d = () => use3d && !!G3 && G3.supported();
+  const SLOW = '3D draws slowly in this browser, so the scene stays still until you move it (Turn starts it again). The 2D button shows the flat drawing.';
   // `o.flip`: the switch draws the tab again instead (the map, which has no 2D drawing);
   // `o.note`: a sentence on the 2D drawing; `o.shown(view)`: called each time the drawing is
   // shown again, with the new 3D view or null, so the level can restyle it.
@@ -754,7 +759,8 @@ window.beaconGraph = function (h) {
           const choose = run(d.choose);
           return Object.assign({}, d, { choose: choose, open: d.open === d.choose ? choose : run(d.open) });
         });
-        view = G3.view(Object.assign({}, built.scene, { nodes: nodes, onLost: () => (o && o.flip ? o.flip() : show(false, 'lost')) }));
+        view = G3.view(Object.assign({}, built.scene, { nodes: nodes, onLost: () => (o && o.flip ? o.flip() : show(false, 'lost')),
+          onSlow: (on) => { note.textContent = on ? SLOW : ''; } }));
         if (view) {
           box.prepend(view.node);
           slot.replaceChildren(view.tools);
@@ -767,7 +773,7 @@ window.beaconGraph = function (h) {
       b2.setAttribute('aria-pressed', String(!three));
       b3.setAttribute('aria-pressed', String(three));
       b3.disabled = !!why;
-      note.textContent = why ? '3D is not available in this browser.' : !three && o && o.note ? o.note : '';
+      note.textContent = why ? '3D is not available in this browser.' : !three && o && o.note ? o.note : three && G3.slow() ? SLOW : '';
       if (!three) c.refit();
       if (o && o.shown) o.shown(view);
     }
@@ -1366,11 +1372,12 @@ window.beaconGraph = function (h) {
         for (const i of here) for (let q = k.rows.inn.start[i]; q < k.rows.inn.start[i + 1]; q++) { const j = k.rows.inn.to[q]; if (!isChanged[j] && !seen[j]) { seen[j] = 1; importers.push(j); } }
       }
       if (view) {
+        const sizes = k.sizes();
         view.restyle((i) => {
           if (i >= F) return null;
           const d = reach ? reach.dist[i] : -1;
           // A changed file is drawn larger, so its ring shows on a whole map.
-          const size = k.sizes()[i];
+          const size = sizes[i];
           return { color: d >= 0 ? RAMP[Math.min(d, 3)] : k.colors[i], bright: d >= 0 ? [1.5, 1.3, 1.1, 0.9][Math.min(d, 3)] : isChanged[i] ? 1.4 : 0.95, ring: isChanged[i],
             size: size === undefined ? undefined : isChanged[i] ? Math.max(size * 1.8, 7) : size };
         });
@@ -1383,8 +1390,18 @@ window.beaconGraph = function (h) {
       panels();
       if (mine()) k.onChange();
     }
+    // The Impact panel follows every choice; the Changed panel only what changed (the answer,
+    // its error, or the button), so a choice does not rebuild a list of every changed file.
+    const impactBox = el('div'), changedBox = el('div');
+    k.box.replaceChildren(impactBox, changedBox);
+    let changedFrom;
     function panels() {
-      const { reach, starts, importers } = last, out = [];
+      impactBox.replaceChildren(...impactPanel());
+      const from = changedOn ? changedError || changed || 'asking' : null;
+      if (from !== changedFrom) { changedFrom = from; changedBox.replaceChildren(...changedPanel()); }
+    }
+    function impactPanel() {
+      const { reach, starts } = last, out = [];
       if (impact) {
         if (!starts.length) out.push(panel('Impact', null, sentence(k.none)));
         else {
@@ -1399,11 +1416,15 @@ window.beaconGraph = function (h) {
               [0, 1, 2, 3].map((d) => num(count[d]) + ' ' + hops(d)).join(' · ') + '; tests first' }),
             rest.length ? null : el('p', { class: 'muted', text: 'nothing' })),
           rest.length ? glist(shown.map((i) => fileEntry(i, hops(reach.dist[i]) + ' · ' + k.files[i].kind + (k.files[i].where ? ' · ' + k.files[i].where : '')))) : null,
-          more(shown.length, rest.length, 'files'),
+          pageMore(shown.length, rest.length, 'files'),
           el('p', { class: 'panel-foot small', text: 'File level, through resolved imports only: dynamic forms Beacon does not resolve and external packages are not followed' +
             (k.cut ? '; ' + k.cut : '.') })));
         }
       }
+      return out;
+    }
+    function changedPanel() {
+      const { importers } = last, out = [];
       if (changedOn) {
         const body = [];
         if (changedError) body.push(el('p', { class: 'error', text: changedError }));
@@ -1413,23 +1434,23 @@ window.beaconGraph = function (h) {
           for (const kind of ['modified', 'added', 'deleted']) {
             const list = changed.filter((x) => x.change === kind);
             if (!list.length) continue;
-            body.push(el('h3', { class: 'gsub', text: kind + ' (' + list.length + ')' }), glist(list.map((x) => {
+            body.push(el('h3', { class: 'gsub', text: kind + ' (' + num(list.length) + ')' }), glist(list.slice(0, CUT).map((x) => {
               const code = x.kind === 'code' || x.kind === 'test', inScene = byPath.has(x.path);
               const why = x.change === 'deleted' ? x.kind + ', deleted' : !code ? x.kind + ', not drawn' : inScene ? x.kind : x.kind + ', not drawn here';
               return [code && x.change !== 'deleted' ? open(x.path, () => ctx.go('file', x.path)) : el('span', { class: 'mono', text: x.path }), meta(why)];
-            })));
+            })), pageMore(Math.min(CUT, list.length), list.length, 'files'));
           }
           const tests = importers.filter((i) => k.files[i].kind === 'test'), rest = importers.filter((i) => k.files[i].kind !== 'test');
           body.push(el('h3', { class: 'gsub', text: 'Tests that import a changed file (' + tests.length + ')' }),
             tests.length ? glist(tests.slice(0, CUT).map((i) => fileEntry(i, 'test' + (k.files[i].where ? ' · ' + k.files[i].where : '')))) : el('p', { class: 'muted', text: 'none' }),
-            more(Math.min(CUT, tests.length), tests.length, 'tests'),
+            pageMore(Math.min(CUT, tests.length), tests.length, 'tests'),
             el('h3', { class: 'gsub', text: 'Other files that import one (' + rest.length + ')' }),
             rest.length ? glist(rest.slice(0, CUT).map((i) => fileEntry(i, k.files[i].kind + (k.files[i].where ? ' · ' + k.files[i].where : '')))) : el('p', { class: 'muted', text: 'none' }),
-            more(Math.min(CUT, rest.length), rest.length, 'files'));
+            pageMore(Math.min(CUT, rest.length), rest.length, 'files'));
         }
-        out.push(panel('Changed' + (changed ? ' (' + changed.length + ')' : ''), null, el('div', { class: 'panel-body' }, ...body)));
+        out.push(panel('Changed' + (changed ? ' (' + num(changed.length) + ')' : ''), null, el('div', { class: 'panel-body' }, ...body)));
       }
-      k.box.replaceChildren(...out);
+      return out;
     }
     async function ask() {
       const n = ++asked;
@@ -1636,15 +1657,28 @@ window.beaconGraph = function (h) {
   // its height by dependency; those with none on a ring on the ground around them. `edges`
   // [{a, b, imports}], `r` the radius each needs, `k` the spring length. Returns {pos, lone,
   // ringR, ground}.
+  // The forces are kept for the last module graph laid out. Above 300 linked modules (where the
+  // layout takes a good part of a second) they are worked out once at the spring length 120 and
+  // shared by the map and the module graph, each scaling them to its `k` (the layout scales with
+  // it, all but a constant in the step); smaller graphs are laid out at each level's own `k`, so
+  // their pictures stay exactly as they were. Each level then pushes its own spheres apart.
+  let forced = { key: null, pos: null };
+  const FORCE_K = 120;
   function placeModules(n, edges, r, k, gap) {
     const linked = range(n).filter((i) => edges.some((x) => x.a === i || x.b === i));
     const lone = range(n).filter((i) => !linked.includes(i));
     const at = new Map(linked.map((v, j) => [v, j]));
     const pos = [];
     const local = edges.map((x) => ({ a: at.get(x.a), b: at.get(x.b), w: x.imports > 0 ? 1 : 0.4 }));
-    const lift = heights(linked.length, local.filter((e, q) => edges[q].imports > 0), k * 0.7 * Math.sqrt(linked.length));
-    G3.force(linked.length, local, linked.map((i) => r[i]), { k: k, pull: 0.022, gap: gap, hubs: 0.35, heights: lift, lift: 0.3 })
-      .forEach((p, j) => { pos[linked[j]] = p; });
+    const K = linked.length > 300 ? FORCE_K : k;
+    const key = K + ':' + linked.length + ':' + local.map((e) => e.a + ',' + e.b + ',' + e.w).join(';');
+    if (forced.key !== key) {
+      const lift = heights(linked.length, local.filter((e) => e.w === 1), K * 0.7 * Math.sqrt(linked.length));
+      forced = { key: key, pos: G3.force(linked.length, local, null, { k: K, pull: 0.022, hubs: 0.35, heights: lift, lift: 0.3 }) };
+    }
+    const f = k / K;
+    forced.pos.forEach((p, j) => { pos[linked[j]] = [p[0] * f, p[1] * f, p[2] * f]; });
+    G3.separate(linked.map((i) => pos[i]), linked.map((i) => r[i]), gap);
     // Around where most of the modules stand, not around the farthest one.
     const spread = linked.map((i) => Math.hypot(pos[i][0], pos[i][2]) + r[i]).sort((x, y) => x - y);
     const inner = spread.length ? spread[Math.floor(spread.length * 0.8)] : 0;

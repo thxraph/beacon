@@ -124,7 +124,7 @@ async function launch(a, o) {
     });
   }
   const p = {
-    send, logs,
+    send, logs, dir,
     async go(url) { await send('Page.navigate', { url }); await sleep(300); },
     async eval(expr) {
       const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
@@ -206,6 +206,21 @@ function helpers(p, h) {
   };
 }
 
+// A CPU profile of what `fn` does: wall time, sampled script time and the `n` functions with the
+// most self time. For the speed scripts.
+async function profile(p, fn, n) {
+  await p.send('Profiler.enable');
+  await p.send('Profiler.setSamplingInterval', { interval: 200 });
+  await p.send('Profiler.start');
+  const t0 = Date.now();
+  await fn();
+  const { profile: prof } = await p.send('Profiler.stop');
+  const self = new Map(), byId = new Map(prof.nodes.map((x) => [x.id, x]));
+  prof.samples.forEach((id, i) => { const f = byId.get(id).callFrame; const key = (f.functionName || '(anonymous)') + ' ' + f.url.split('/').pop() + ':' + (f.lineNumber + 1); self.set(key, (self.get(key) || 0) + prof.timeDeltas[i] / 1000); });
+  const rows = [...self.entries()].filter((r) => !/^\((idle|program)\)/.test(r[0])).sort((x, y) => y[1] - x[1]);
+  return { wall_ms: Date.now() - t0, script_ms: Math.round(rows.reduce((t, r) => t + r[1], 0)), top: rows.slice(0, n || 10).map((r) => r[0] + ' ' + r[1].toFixed(1) + ' ms') };
+}
+
 // Results: each `ok` prints one line; the process exits non-zero when any failed.
 let failed = 0, passed = 0;
 function ok(cond, what) {
@@ -215,4 +230,4 @@ function ok(cond, what) {
 }
 const tally = () => ({ passed, failed });
 
-module.exports = { args, prepare, launch, helpers, ok, tally, sleep, SHIFT };
+module.exports = { args, prepare, launch, helpers, profile, ok, tally, sleep, SHIFT };

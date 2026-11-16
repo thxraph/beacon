@@ -9,6 +9,7 @@ const { ok, sleep } = require('./lib.js');
 const placed = `(() => { const s = beaconGraph3d.inspect(), lab = s.nodes.filter((n) => n.label);
   return { placed: lab.filter((n) => n.x !== null && isFinite(n.x) && isFinite(n.y)).length, of: lab.length, d: s.distance }; })()`;
 const allPlaced = (s) => s.of > 0 && s.placed === s.of && Number.isFinite(s.d);
+const EOL = String.fromCharCode(10);
 
 module.exports = [
   {
@@ -185,6 +186,67 @@ module.exports = [
       const t = Date.now();
       await x.to('#graph?repo=' + R + '&again=1');
       ok(Date.now() - t < 8000, 'the map shows ' + (Date.now() - t) + ' ms after going back');
+    },
+  },
+  {
+    // W7: the change lists are cut at 200, and a choice does not rebuild the Changed panel.
+    name: 'changed panel',
+    async run(p, x, h) {
+      const R = h.repo('big'), root = h.dir('big');
+      const files = require('child_process').execFileSync('git', ['ls-files', 'src/modules'], { cwd: root }).toString().trim().split(EOL).slice(0, 250);
+      try {
+        for (const f of files) fs.appendFileSync(path.join(root, f), EOL + '// touched' + EOL);
+        await x.open('#graph?repo=' + R);
+        await x.settle();
+        await x.click('.goverlay button', 'Changed');
+        await p.waitFor(`[...document.querySelectorAll('.gside h2')].some((h) => /^Changed [(][0-9]/.test(h.textContent))`);
+        const st = await p.eval(`(() => { const h = [...document.querySelectorAll('.gside h2')].find((x) => x.textContent.startsWith('Changed')), sec = h.closest('section'); window.__changedHead = h;
+          return { rows: sec.querySelector('h3.gsub + ul').children.length, more: [...sec.querySelectorAll('p')].map((q) => q.textContent).find((t) => /more files not listed/.test(t)) || '' }; })()`);
+        ok(st.rows === 200 && /^50 more files not listed [(]the page lists the first 200[)][.]$/.test(st.more), 'modified (250): ' + st.rows + ' rows, "' + st.more + '"');
+        await x.click('.gside ul.glist button.link', 'auth');
+        await sleep(300);
+        ok(await p.eval('__changedHead.isConnected'), 'a choice keeps the Changed panel as it was');
+        await x.click('.gside ul.glist button.link', 'core');
+        await x.click('.goverlay button', 'Impact');
+        await sleep(300);
+        const more = await p.eval(`(() => { const sec = [...document.querySelectorAll('.gside h2')].find((x) => x.textContent.startsWith('Impact')).closest('section'); return [...sec.querySelectorAll('p')].map((q) => q.textContent).find((t) => /not listed/.test(t)) || ''; })()`);
+        ok(/the page lists the first 200/.test(more), 'the cut of the impact list names the page: "' + more + '"');
+      } finally {
+        require('child_process').execFileSync('git', ['checkout', '--', '.'], { cwd: root });
+      }
+    },
+  },
+  {
+    // W8: Pause stops the pulses as well as the turn, so the loop sleeps; frames that keep coming
+    // slowly make the scene still and say so.
+    name: 'still',
+    async run(p, x, h) {
+      const fps = () => p.eval(`(async () => { const f0 = __count.frames; await new Promise((r) => setTimeout(r, 1500)); return Math.round((__count.frames - f0) / 1.5); })()`);
+      await x.open('#graph?repo=' + h.repo('big') + '&level=modules');
+      await x.settle();
+      ok(await fps() > 10, 'modules level with lines: the pulses run');
+      await x.click('.gbar button', 'Pause');
+      await sleep(300);
+      const f = await fps();
+      ok(f === 0, 'Pause pressed: ' + f + ' frames a second');
+      await x.click('.gbar button', 'Turn');
+    },
+  },
+  {
+    name: 'still when slow',
+    // Every frame comes 150 ms after it was asked for, as on a software renderer.
+    opts: { init: `(() => { const raf = window.requestAnimationFrame.bind(window); window.requestAnimationFrame = (f) => raf((t0) => setTimeout(() => raf(f), 150)); })();` },
+    async run(p, x, h) {
+      await x.open('#graph?repo=' + h.repo('big') + '&level=modules');
+      await p.waitFor(`(document.querySelector('.g3d-note') || {}).textContent.includes('2D')`, 15000);
+      ok(true, 'the note says so: ' + await p.eval(`document.querySelector('.g3d-note').textContent`));
+      ok(await x.pressed('.gbar button', 'Turn') === 'true', 'the turn is stopped');
+      await sleep(500);
+      const f0 = await p.eval('__count.frames');
+      await sleep(1500);
+      ok(await p.eval('__count.frames') === f0, 'no frame while nothing changes');
+      await x.click('.gbar button', 'Turn');
+      ok(await p.eval(`document.querySelector('.g3d-note').textContent`) === '', 'Turn starts it again and clears the note');
     },
   },
 ];
