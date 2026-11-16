@@ -155,8 +155,8 @@ Added on 2026-11-16 on the user's request ("audit everything since the last audi
 
 | Step | What | Result | Status |
 | --- | --- | --- | --- |
-| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | H: 18 findings (1 high), M: 14 (1 high), R: 12 (2 high); listed below | H, M and R done; W in progress |
-| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | Started: `fix/audit3-hook` (H1 to H18, and the shared command rules: M1, M6, M9) and `fix/audit3-misses` (the rest of M; M3 and M7 after the hook branch is merged, on its exact-name lookup) and `fix/audit3-resolution` (R1 to R12) | In progress |
+| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | H: 18 findings (1 high), M: 14 (1 high), R: 12 (2 high), W: 24 (2 high); 68 in all, listed below | Done |
+| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | Started: `fix/audit3-hook` (H1 to H18, and the shared command rules: M1, M6, M9) and `fix/audit3-misses` (the rest of M; M3 and M7 after the hook branch is merged, on its exact-name lookup) `fix/audit3-resolution` (R1 to R12) and `fix/audit3-page` (W1 to W24) | In progress |
 | 12.3 Check | The three checks on both systems on the merged result; answers on a real repo compared between the builds before and after, in scratch homes | | Planned |
 
 Findings of the third audit, by id (kind, severity). The reviewers' full texts, with the reproductions, were in the session's scratch folder and went to the fix builders; the fix commits name the ids.
@@ -198,6 +198,35 @@ R, import resolution, `impact --changed`, `graph.map` and `graph.changed`:
 - **R12** (test (dead code), low): `Graph::entries()` and the `entries` field it returns have no caller
 
 Found sound by R: the tsconfig parser (comments, trailing commas, a BOM, an `extends` cycle), the nearest config per worktree and both graphs following a config edit, `against_head` against `git status` in every state tried, the symbol comparison, the budget of `impact --changed`, `graph.map` against `graph.modules` and `graph.module`, the refusal of a relative `BEACON_HOME`.
+
+W, the Graph tab in 3D:
+
+- **W1** (bug, high): With reduced motion, choosing a node blanks the 3D scene
+- **W2** (bug, high): Every visit to the map or a module level leaves a document listener that holds the whole answer and scene
+- **W3** (bug, medium): A late `graph.changed` answer rewrites the address of a view that was left
+- **W4** (bug, medium): The module level opens with none of its lines, and the Lines choice is undone by every overlay update
+- **W5** (bug, medium): On the module level the overlays vanish from the drawing after a 2D/3D switch, and the impact's start file is in no address
+- **W6** (speed, medium): Every overlay update rebuilds and re-uploads every edge
+- **W7** (speed, medium): The Changed panel lists every changed file with no cut and is rebuilt on every choice
+- **W8** (speed, medium): With lines shown the loop never idles; on software GL the opening view takes twelve cores for about one frame a second
+- **W9** (test, medium): No check of the 3D page is kept in the repo, and two of the builder's assertions cannot fail
+- **W10** (speed, low): The module layout compares all pairs for 300 steps with no limit on modules, on the map and again on the modules level
+- **W11** (speed, low): The module level computes the 2D force layout while 3D is shown; the file and symbol levels build their SVG
+- **W12** (bug, low): After a context loss, what the tab shows depends on when the level's answer arrives
+- **W13** (bug, low): Choosing a search result on the map with ArrowDown and Enter drops the focus to the body
+- **W14** (bug, low): Escape clears the choice in the view but not in `mount`; a 2D/3D switch chooses the module again
+- **W15** (bug, low): On the map drawn in 2D, choosing a module makes the `3D` button open the module graph, not the map
+- **W16** (bug, low): A key the canvas does not handle cancels the slow turn until the next input
+- **W17** (bug, low): Three fingers on the canvas send the scene spinning
+- **W18** (bug, low): The 3D view does not fit again when its box changes, and does not follow the pixel ratio while the loop sleeps
+- **W19** (bug, low): Overlay results are not announced, the 3D view has no keyboard pan, and the canvas says it is an image
+- **W20** (docs, low): Sentences that say the wrong thing
+- **W21** (bug, low): The map's legend lists every kind, grey after the fifth, and shell names and legend entries are not clipped
+- **W22** (duplication, low): Duplication
+- **W23** (speed, low): Work done again every frame or every view that could be done once
+- **W24** (docs, low): Dead code from today's waves
+
+Found sound by W: every name stays text on all five levels (lists, label canvas, tooltips, address), no inline style, `eval` or remote load, no randomness in layouts; degenerate answers (0 or 1 file, 300 modules, self and mutual links) give no NaN; the impact counts equal an independent walk in both directions; GL objects are flat over 100 level changes, repo switches and 2D/3D switches; the fallbacks (WebGL2 refused, context lost and restored); addresses typed by hand and history. Seen outside its area: the page never aborts the calls of a route it left; `beacon graph map --json | head` panics on the closed pipe.
 
 M, the misses report and the page's additions of wave 11.0:
 
