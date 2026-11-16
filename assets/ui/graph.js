@@ -404,15 +404,25 @@ window.beaconGraph = function (h) {
   // The files of a module in groups that import each other (connected components), each laid
   // out by forces; files with no import among the drawn ones are `lone`. This does not depend
   // on the canvas's size, so it runs once per answer.
-  function fileGroups(n, pairs, r) {
+  // The groups of n nodes joined by `pairs` ({a, b}; connected components), largest first, the
+  // nodes in none (`lone`), and each node's degree. The 2D and 3D module levels use it.
+  function components(n, pairs) {
     const up = range(n);
     const find = (i) => { while (up[i] !== i) { up[i] = up[up[i]]; i = up[i]; } return i; };
     const deg = new Array(n).fill(0);
     for (const { a, b } of pairs) { deg[a]++; deg[b]++; up[find(a)] = find(b); }
     const byRoot = new Map();
     for (let i = 0; i < n; i++) if (deg[i]) { const k = find(i); if (!byRoot.has(k)) byRoot.set(k, []); byRoot.get(k).push(i); }
-    const groups = [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]);
-    const lone = range(n).filter((i) => !deg[i]);
+    return { groups: [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]), lone: range(n).filter((i) => !deg[i]), deg: deg };
+  }
+  // The modules with an edge (`linked`) and those with none (`lone`), for both module layouts.
+  function linkedModules(n, edges) {
+    const on = new Set();
+    for (const x of edges) { on.add(x.a); on.add(x.b); }
+    return { linked: range(n).filter((i) => on.has(i)), lone: range(n).filter((i) => !on.has(i)) };
+  }
+  function fileGroups(n, pairs, r) {
+    const { groups, lone, deg } = components(n, pairs);
     const boxes = groups.map((g) => {
       const at = new Map(g.map((v, i) => [v, i]));
       const local = pairs.filter((e) => at.has(e.a)).map((e) => ({ a: at.get(e.a), b: at.get(e.b) }));
@@ -868,8 +878,7 @@ window.beaconGraph = function (h) {
     const m3 = mount(c, () => modules3d(ms, edges, { color, kinds, style, needs, deps, users, choose, unchoose, go: (name) => ctx.go('module', name) }),
       flat ? { flip: redraw, note: 'The map needs 3D.' } : null);
     // Modules with a drawn edge are laid out in layers, the others in a grid beside or under them.
-    const linked = range(ms.length).filter((i) => edges.some((x) => x.a === i || x.b === i));
-    const lone = range(ms.length).filter((i) => !linked.includes(i));
+    const { linked, lone } = linkedModules(ms.length, edges);
     const loneText = 'no import to or from another module (' + lone.length + ')';
     const both = new Set(edges.map((x) => x.a + ' ' + x.b));
     // As many columns as suit the canvas's shape, then the columns spread out, or the rows, so
@@ -1690,8 +1699,7 @@ window.beaconGraph = function (h) {
   let forced = { key: null, pos: null };
   const FORCE_K = 120;
   function placeModules(n, edges, r, k, gap) {
-    const linked = range(n).filter((i) => edges.some((x) => x.a === i || x.b === i));
-    const lone = range(n).filter((i) => !linked.includes(i));
+    const { linked, lone } = linkedModules(n, edges);
     const at = new Map(linked.map((v, j) => [v, j]));
     const pos = [];
     const local = edges.map((x) => ({ a: at.get(x.a), b: at.get(x.b), w: x.imports > 0 ? 1 : 0.4 }));
@@ -1750,15 +1758,8 @@ window.beaconGraph = function (h) {
   function module3d(v, name, ctx, onChoice) {
     const files = v.files, n = files.length;
     const r = files.map((f) => Math.min(13, 3.5 + 1.7 * Math.log2(1 + f.in + f.out)));
-    const deg = new Array(n).fill(0);
-    for (const [a, b] of v.edges) { deg[a]++; deg[b]++; }
     // Groups of files that import each other, largest first; files with no import among them.
-    const up = range(n), find = (x) => { while (up[x] !== x) { up[x] = up[up[x]]; x = up[x]; } return x; };
-    for (const [a, b] of v.edges) up[find(a)] = find(b);
-    const byRoot = new Map();
-    for (let i = 0; i < n; i++) if (deg[i]) { const k = find(i); if (!byRoot.has(k)) byRoot.set(k, []); byRoot.get(k).push(i); }
-    const comps = [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]);
-    const lone = range(n).filter((i) => !deg[i]);
+    const { groups: comps, lone, deg } = components(n, v.edges.map(([a, b]) => ({ a: a, b: b })));
     for (const i of lone) r[i] = Math.min(r[i], 8);
     // A group by forces. Springs at a hub are weakened, so a barrel imported by most files does
     // not pull them all into a ball; then the spheres are pushed apart.
