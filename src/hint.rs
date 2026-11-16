@@ -13,7 +13,6 @@ use crate::rules::{LARGE_READ_BYTES, MAX_DEFINITIONS, is_identifier};
 use crate::store::{self, File, SharedFiles, Store, StoredSymbol};
 use anyhow::{Result, bail};
 use serde_json::Value;
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -108,13 +107,17 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let name = params["name"].as_str();
     let path = params["path"].as_str();
     // A hook answers from the index as it is: a refresh could take longer than the hook waits.
-    let found = ops.with_repo(&checkout, session.is_none(), |store, repo| {
+    let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
         Ok(match (method, text, name, path) {
-            ("brief", Some(text), _, _) => brief(store, &checkout, repo, text)?.map(|b| (b, None)),
+            _ if code.is_none() && path.is_none() => None,
+            ("brief", Some(text), _, _) => {
+                brief(store, &checkout, repo, code.expect("checked"), text)?.map(|b| (b, None))
+            }
             ("hint", _, Some(name), _) => {
                 let key = format!("name:{name}");
                 match session.is_some_and(|s| ops.hints.allowed(s, agent, &key)) {
-                    true => search_note(store, &checkout, repo, name)?.map(|n| (n, Some(key))),
+                    true => search_note(store, repo, code.expect("checked"), name)?
+                        .map(|n| (n, Some(key))),
                     false => None,
                 }
             }
@@ -161,38 +164,60 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     Ok(Value::String(text))
 }
 
-/// The code files `locate` may return (indexed, not hidden by the profile), by blob; built
-/// once per request.
-struct Code {
+/// The code files of one worktree's effective view that `locate` may return (indexed, not
+/// hidden by the profile), by blob. The daemon keeps one per worktree while its profile and view
+/// stay the same.
+pub struct Code {
     files: SharedFiles,
     by_blob: HashMap<i64, Vec<usize>>,
-    blobs: Vec<i64>,
 }
 
 impl Code {
-    /// `None` when the worktree was never synced.
-    fn of(store: &Store, checkout: &Checkout, repo: &Repo) -> Result<Option<Code>> {
-        let Some(id) = store.worktree_id(&checkout.root)? else {
-            return Ok(None);
-        };
-        let files = store::files_shared(store, id)?;
+    /// The code files of the view of the worktree with id `worktree`.
+    pub fn of(store: &Store, worktree: i64, repo: &Repo) -> Result<Code> {
+        let files = store::files_shared(store, worktree)?;
         let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
         for (i, f) in files.iter().enumerate() {
-            if f.kind == "code" && f.indexed && !repo.hidden(&f.path) {
+            if locate::visible(f, repo, "code") {
                 by_blob.entry(f.blob_id).or_default().push(i);
             }
         }
-        let blobs = by_blob.keys().copied().collect();
-        Ok(Some(Code {
-            files,
-            by_blob,
-            blobs,
-        }))
+        Ok(Code { files, by_blob })
+    }
+
+    /// The symbols named exactly `name` in these files, each with every file holding its blob,
+    /// through the `symbol_name` index; in no particular order.
+    pub fn named(&self, store: &Store, name: &str) -> Result<Vec<(&File, StoredSymbol)>> {
+        let mut out = Vec::new();
+        for s in store::symbols_named(store, name)? {
+            for &i in self.by_blob.get(&s.blob_id).into_iter().flatten() {
+                out.push((&self.files[i], s.clone()));
+            }
+        }
+        Ok(out)
     }
 }
 
+/// The definitions of `name`: the symbols named exactly so in the code files of the worktree's
+/// effective view that `locate` may return, each with a file holding it; empty when the
+/// worktree was never synced. For many names of one worktree, build [`Code::of`] once and call
+/// [`Code::named`].
+pub fn definitions(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    name: &str,
+) -> Result<Vec<(File, StoredSymbol)>> {
+    let Some(id) = store.worktree_id(&checkout.root)? else {
+        return Ok(Vec::new());
+    };
+    let code = Code::of(store, id, repo)?;
+    let found = code.named(store, name)?;
+    Ok(found.into_iter().map(|(f, s)| (f.clone(), s)).collect())
+}
+
 /// `locate`'s ranking of the code symbols named exactly `name` (with `parent`, only methods of
-/// it): the order its stage 1 gives them, best first.
+/// it): the order its stage 1 gives them, best first, one per file and line.
 fn exact(
     store: &Store,
     repo: &Repo,
@@ -208,38 +233,27 @@ fn exact(
         .filter(|m| locate::picks(m, &terms))
         .map(|m| m.name.as_str())
         .collect();
-    let lower = name.to_lowercase();
-    let mut hits = Vec::new();
-    for s in store::symbols_named_like_in(store, &code.blobs, name)? {
-        if s.name != name || parent.is_some_and(|p| s.parent.as_deref() != Some(p)) {
-            continue;
-        }
-        for &i in &code.by_blob[&s.blob_id] {
-            let f = &code.files[i];
-            // As `locate` scores a name hit: the path naming the term, a picked module.
-            let mut score = 0;
-            if f.path.to_lowercase().contains(&lower) {
-                score += 8;
-            }
-            if repo
+    let mut hits: Vec<(i32, &File, StoredSymbol)> = code
+        .named(store, name)?
+        .into_iter()
+        .filter(|(_, s)| parent.is_none_or(|p| s.parent.as_deref() == Some(p)))
+        .map(|(f, s)| {
+            let in_picked = repo
                 .module_of(&f.path)
-                .is_some_and(|m| picked.contains(&m.name.as_str()))
-            {
-                score += locate::PICKED_BONUS;
-            }
-            hits.push((score, f.clone(), s.clone()));
-        }
-    }
+                .is_some_and(|m| picked.contains(&m.name.as_str()));
+            let score = locate::place_bonus(&f.path.to_lowercase(), &terms, in_picked);
+            (score, f, s)
+        })
+        .collect();
     hits.sort_by(|(sa, fa, a), (sb, fb, b)| {
-        (Reverse(sa), Reverse(a.exported))
-            .cmp(&(Reverse(sb), Reverse(b.exported)))
-            .then(fa.path.len().cmp(&fb.path.len()))
-            .then(fa.path.cmp(&fb.path))
-            .then(a.start.cmp(&b.start))
+        locate::by_rank(
+            (*sa, a.exported, fa, a.start),
+            (*sb, b.exported, fb, b.start),
+        )
     });
     let mut kept = HashSet::new();
-    hits.retain(|(_, f, s)| kept.insert((f.path.clone(), s.start)));
-    Ok(hits.into_iter().map(|(_, f, s)| (f, s)).collect())
+    hits.retain(|(_, f, s)| kept.insert((f.path.as_str(), s.start)));
+    Ok(hits.into_iter().map(|(_, f, s)| (f.clone(), s)).collect())
 }
 
 /// A symbol's pointer line, its body without the doc and cut to `BODY_CHARS`.
@@ -269,16 +283,8 @@ fn range(f: &File, s: &StoredSymbol) -> String {
 /// The note beside a search for `name`, when it is the exact name of a symbol in the
 /// worktree's code defined in at most `MAX_DEFINITIONS` places: up to three pointer lines,
 /// best first, within `NOTE_MAX` bytes.
-pub(crate) fn search_note(
-    store: &Store,
-    checkout: &Checkout,
-    repo: &Repo,
-    name: &str,
-) -> Result<Option<String>> {
-    let Some(code) = Code::of(store, checkout, repo)? else {
-        return Ok(None);
-    };
-    let hits = exact(store, repo, &code, name, None)?;
+fn search_note(store: &Store, repo: &Repo, code: &Code, name: &str) -> Result<Option<String>> {
+    let hits = exact(store, repo, code, name, None)?;
     if hits.len() > MAX_DEFINITIONS {
         return Ok(None);
     }
@@ -372,11 +378,9 @@ pub fn brief(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
+    code: &Code,
     text: &str,
 ) -> Result<Option<String>> {
-    let Some(code) = Code::of(store, checkout, repo)? else {
-        return Ok(None);
-    };
     // The view is in path order (byte order, as SQLite sorts it).
     let files = &code.files;
     let named: Vec<&File> = paths_in(text, &checkout.root)
@@ -393,7 +397,7 @@ pub fn brief(
             Some((p, n)) => (Some(p), n),
             None => (None, word.as_str()),
         };
-        let hits = exact(store, repo, &code, name, parent)?;
+        let hits = exact(store, repo, code, name, parent)?;
         if hits.len() > MAX_DEFINITIONS {
             continue;
         }

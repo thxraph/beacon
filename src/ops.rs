@@ -61,6 +61,9 @@ pub(crate) struct Inner {
     /// pending, under the profile still loaded. While the generation is the same, indexing
     /// again would find nothing to do.
     indexed_at: HashMap<String, u64>,
+    /// Per worktree root: its code files for `hint` and `brief`, with the key of the `Cached`
+    /// entry they were worked out under.
+    codes: HashMap<String, (u64, Arc<crate::hint::Code>)>,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
@@ -324,6 +327,22 @@ impl Ops {
         })
     }
 
+    /// Runs `f` on the worktree's store, its profile and modules and its code files (`None`
+    /// when it was never synced); with `refresh`, after refreshing it as the tools do.
+    pub(crate) fn with_code<T>(
+        &self,
+        checkout: &Checkout,
+        refresh: bool,
+        f: impl FnOnce(&Store, &Repo, Option<&crate::hint::Code>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_inner(|inner| {
+            let window = refresh.then_some(self.window);
+            let (repo, _) = inner.setup(&self.home, checkout, window)?;
+            let code = inner.code(checkout, &repo)?;
+            f(&inner.store, &repo, code.as_deref())
+        })
+    }
+
     /// Runs `f` on `<home>/state.db`, opening it if needed.
     pub(crate) fn with_state<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -439,6 +458,7 @@ impl Inner {
             graphs: Default::default(),
             next_key: 1,
             indexed_at: HashMap::new(),
+            codes: HashMap::new(),
         })
     }
 
@@ -454,6 +474,24 @@ impl Inner {
                 modules: OnceLock::new(),
             })
         })
+    }
+
+    /// The worktree's code files under its current `Cached` key, worked out now when there are
+    /// none; `None` when it was never synced. Call after `setup`.
+    fn code(&mut self, checkout: &Checkout, repo: &Repo) -> Result<Option<Arc<crate::hint::Code>>> {
+        let key = self.repos.get(&checkout.root).map_or(0, |c| c.key);
+        if let Some((k, code)) = self.codes.get(&checkout.root)
+            && *k == key
+        {
+            return Ok(Some(code.clone()));
+        }
+        let Some(id) = self.store.worktree_id(&checkout.root)? else {
+            return Ok(None);
+        };
+        let code = Arc::new(crate::hint::Code::of(&self.store, id, repo)?);
+        self.codes
+            .insert(checkout.root.clone(), (key, code.clone()));
+        Ok(Some(code))
     }
 
     /// `beacon index`: refreshes the worktree now, then prunes the store.
@@ -474,6 +512,7 @@ impl Inner {
         self.schemas.forget(root);
         self.graphs.forget(root);
         self.indexed_at.remove(root);
+        self.codes.remove(root);
     }
 
     /// Removes the worktree's view from the store and forgets it in memory; the next call from
