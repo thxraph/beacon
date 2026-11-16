@@ -539,6 +539,24 @@ window.beaconGraph = function (h) {
     return 'M' + x1 + ',' + y1 + ' C' + (x1 + d) + ',' + y1 + ' ' + (x2 - d) + ',' + y2 + ' ' + x2 + ',' + y2;
   };
 
+  // Consecutive neighbours of one file in one group: [{path, module, nodes}], in list order.
+  function byFile(list) {
+    const groups = [];
+    for (const n of list) {
+      if (!groups.length || groups[groups.length - 1].path !== n.path) groups.push({ path: n.path, module: n.module, nodes: [] });
+      groups[groups.length - 1].nodes.push(n);
+    }
+    return groups;
+  }
+  // A file's title text on the module level and the map: path, its module (`where`) when given,
+  // kind, symbols, imports in and out.
+  const fileTitle = (f, where) => f.path + '\n' + (where ? where + ', ' : '') + f.kind + ', ' + plural(f.symbols, 'symbol') +
+    '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file');
+  // The other modules around a module: those importing it more than it imports them on the left,
+  // the rest on the right; and the sentence for one of them.
+  const outsideSides = (outside) => [outside.filter((o) => o.in >= o.out), outside.filter((o) => o.in < o.out)];
+  const outsideWords = (o, name) => (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
+
   // ---- the right-hand lists ----
   // A panel across both columns, for a level with nothing to draw.
   const wide = (node) => { node.classList.add('gwide'); return node; };
@@ -1047,7 +1065,7 @@ window.beaconGraph = function (h) {
       const [W, H] = c.size();
       const BW = 172, BH = 36, BG = 8, M = 12, TOOLS = 40;
       // On a canvas too narrow for the files between them, the module boxes are left out; the list has them.
-      let sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
+      let sides = outsideSides(v.outside);
       const narrow = W - 2 * M - sides.filter((l) => l.length).length * (BW + 60) < 240;
       if (narrow) sides = [[], []];
       const rowsFit = Math.max(2, Math.floor((H - 2 * M - TOOLS + BG) / (BH + BG)));
@@ -1062,7 +1080,7 @@ window.beaconGraph = function (h) {
     });
     const nodeEls = files.map((f, i) => {
       const g = sv('g', { class: 'node', transform: 'translate(' + pos[i].x.toFixed(1) + ',' + pos[i].y.toFixed(1) + ')' },
-        svTitle(f.path + '\n' + f.kind + ', ' + plural(f.symbols, 'symbol') + '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file')),
+        svTitle(fileTitle(f)),
         sv('circle', { class: 'shape', r: radius[i].toFixed(1), fill: FILE_COLORS[f.kind] || GREY }));
       const go = () => ctx.go('file', f.path);
       c.interactive(g, 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, go, go);
@@ -1094,7 +1112,7 @@ window.beaconGraph = function (h) {
       const bx = s === 0 ? M : W - M - BW;
       shown.forEach((o, i) => {
         const by = top + i * (BH + BG), my = by + BH / 2, ty = ey + (my - ey) * 0.4;
-        const words = (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
+        const words = outsideWords(o, name);
         boxes.push(s === 0
           ? sv('path', { class: 'edge', d: link(bx + BW, my, ex0, ty), 'stroke-width': Math.min(5, 1 + 0.7 * Math.log2(1 + o.in)).toFixed(2) }, svTitle(words))
           : sv('path', { class: 'edge', d: link(ex1, ty, bx, my), 'stroke-width': Math.min(5, 1 + 0.7 * Math.log2(1 + o.out)).toFixed(2) }, svTitle(words)));
@@ -1259,13 +1277,8 @@ window.beaconGraph = function (h) {
     parts.push(sv('rect', { class: 'card', x: xc, y: 0, width: CW, height: ch }), ...card);
     // The two sides: what uses it on the left, what it uses on the right, grouped by file.
     const neighbours = (list, x, join, isLeft) => {
-      const groups = [];
-      for (const n of list) {
-        if (!groups.length || groups[groups.length - 1].path !== n.path) groups.push({ path: n.path, module: n.module, nodes: [] });
-        groups[groups.length - 1].nodes.push(n);
-      }
       let gy = 0;
-      for (const g of groups) {
+      for (const g of byFile(list)) {
         const hh = GH + g.nodes.length * ROW + 4;
         parts.push(sv('rect', { class: 'group', x: x, y: gy, width: SW, height: hh }, svTitle(g.path + (g.module ? '\nmodule ' + g.module : ''))),
           sv('text', { class: 'strong', x: x + 10, y: gy + 16 }, clip(base(g.path), 20)),
@@ -1298,15 +1311,9 @@ window.beaconGraph = function (h) {
       copy.textContent = 'Copied';
       setTimeout(() => { copy.textContent = 'Copy'; }, 1500);
     }));
-    const grouped = (list) => {
-      const out = [];
-      let last = null;
-      for (const n of list) {
-        if (n.path !== last) { out.push(el('li', { class: 'ghead' }, el('span', { class: 'path', text: n.path }), n.module ? meta('module ' + n.module) : null)); last = n.path; }
-        out.push(el('li', {}, open(symName(n), () => ctx.go('symbol', n.target)), meta(n.kind + (n.name === null ? '' : ' · ' + lines(n)))));
-      }
-      return el('ul', { class: 'plain glist' }, out);
-    };
+    const grouped = (list) => el('ul', { class: 'plain glist' }, byFile(list).flatMap((g) => [
+      el('li', { class: 'ghead' }, el('span', { class: 'path', text: g.path }), g.module ? meta('module ' + g.module) : null),
+      ...g.nodes.map((n) => el('li', {}, open(symName(n), () => ctx.go('symbol', n.target)), meta(n.kind + (n.name === null ? '' : ' · ' + lines(n)))))]));
     ctx.body.replaceChildren(
       drawing(c, [lineKey('', 'uses (arrow towards what is used)')],
         'Left: what uses it, grouped by file. Right: what it uses. A click or Enter recentres on a neighbour.'),
@@ -1355,6 +1362,13 @@ window.beaconGraph = function (h) {
   // The impact ramp: the chosen thing, then 1, 2, 3 and more hops.
   const RAMP = ['#fff1cf', '#f0a93a', '#c2862a', '#8a6a3c'];
   const hops = (d) => (d === 0 ? 'chosen' : d >= 3 ? '3 or more hops' : d + (d === 1 ? ' hop' : ' hops'));
+  // The overlays' legend entries, hidden until their overlay is on: the ramp and the changed ring.
+  function overlayKeys() {
+    const ramp = RAMP.map((col, d) => { const kk = legendKey(col, hops(d)); kk.hidden = true; return kk; });
+    const changed = textKey('accent ring: changed against HEAD');
+    changed.hidden = true;
+    return { ramp: ramp, changed: changed };
+  }
 
   // The two overlays over a set of files and their import links, on the map and on the module
   // level: the impact radius (from `k.starts()`, by distance, along `links` in either direction)
@@ -1642,8 +1656,7 @@ window.beaconGraph = function (h) {
       const g = o.groupOf(i);
       return { x: p[i * 3], y: p[i * 3 + 1], z: p[i * 3 + 2], r: Math.min(7, 2.4 + 0.95 * Math.log2(1 + f.in + f.out)), color: colors[i], bright: 0.95,
         label: clip(base(f.path), 32), rank: 1e6 - f.in - f.out, quiet: true, pin: top.has(i), near: top.has(i) ? R[g] * 2.4 + 80 : undefined,
-        title: f.path + '\n' + (f.module === null ? 'in no module' : 'module ' + ms[f.module].name) + ', ' + f.kind + ', ' + plural(f.symbols, 'symbol') +
-          '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file'),
+        title: fileTitle(f, f.module === null ? 'in no module' : 'module ' + ms[f.module].name),
         aria: 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, choose: () => o.chooseFile(i), open: () => o.go('file', f.path) };
     });
     const groups = o.members.map((list, g) => {
@@ -1666,18 +1679,16 @@ window.beaconGraph = function (h) {
       lineKey('', 'module imports; width by count, pulses run to the module needed'));
     if (o.needs) legend.push(lineKey('undeclared', 'not declared in the profile'), lineKey('unused', 'declared, no import'));
     legend.push(textKey('file links: those of the file under the pointer or chosen'));
-    const ramp = RAMP.map((col, d) => { const kk = legendKey(col, hops(d)); kk.hidden = true; return kk; });
-    const changedKey = textKey('accent ring: changed against HEAD');
-    changedKey.hidden = true;
+    const keys = overlayKeys();
     return {
       scene: { label: 'Map of the repo in 3D: ' + plural(ms.length, 'module') + ' as shells holding ' + plural(F, 'file') + '; the lists beside it have the same content',
         nodes: nodes, edges: edges, groups: groups, marks: marks, labels: 0, edgeMode: 'focus', stepChooses: true, onClear: o.unchoose,
         edgeQuiet: 0.45, stats: { files: F, links: links.length / 2, layout_ms: Math.round(layoutMs * 10) / 10 } },
-      legend: legend.concat(ramp, [changedKey]),
+      legend: legend.concat(keys.ramp, [keys.changed]),
       note: 'Each module is a shell holding its files as points; size grows with a file\'s imports in and out. Modules others need sit low. ' +
         'A click on a shell or its name chooses the module, a double click or Enter opens it; a click on a point chooses the file, a double click or Enter opens it. ' +
         'Impact lights what depends on the chosen thing, Changed what the working tree changed. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
-      keys: { ramp: ramp, changed: changedKey }, colors: colors, radius: R, linkEdge: linkEdge, sizes: nodes.slice(0, F).map((d) => d.r),
+      keys: keys, colors: colors, radius: R, linkEdge: linkEdge, sizes: nodes.slice(0, F).map((d) => d.r),
     };
   }
 
@@ -1796,11 +1807,11 @@ window.beaconGraph = function (h) {
       const go = () => ctx.go('file', f.path);
       return { x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: FILE_COLORS[f.kind] || GREY, label: clip(base(f.path), 28),
         rank: deg[i] ? -deg[i] : undefined,
-        title: f.path + '\n' + f.kind + ', ' + plural(f.symbols, 'symbol') + '\nimported by ' + plural(f.in, 'file') + ', imports ' + plural(f.out, 'file'),
+        title: fileTitle(f),
         aria: 'file ' + f.path + ', imported by ' + f.in + ', imports ' + f.out, choose: go, open: go };
     });
     const lines = v.edges.map(([a, b]) => ({ a: a, b: b, w: 1 }));
-    const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
+    const sides = outsideSides(v.outside);
     // The other modules just outside the files, their size against the files', their lines thin
     // and quiet to the cluster's edge, one per module.
     const modR = (o) => Math.min(17, 10 + 1.1 * Math.log2(1 + o.in + o.out));
@@ -1816,7 +1827,7 @@ window.beaconGraph = function (h) {
       G3.separate(spots, list.map((o) => modR(o) + 6), 4);
       spots.forEach((p, k) => {
         const o = list[k], j = nodes.length;
-        const words = (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
+        const words = outsideWords(o, name);
         const go = o.module ? () => ctx.go('module', o.module) : null;
         nodes.push({ x: p[0], y: p[1], z: p[2], r: modR(o), color: STEEL, bright: 0.8,
           label: clip(o.module || '(no module)', 24), sub: 'in ' + num(o.in) + ' · out ' + num(o.out), rank: 1e6 - o.in - o.out, pin: true,
@@ -1831,13 +1842,11 @@ window.beaconGraph = function (h) {
     const legend = [legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'), legendKey(STEEL, 'other module'),
       lineKey('', 'imports; pulses run to the file needed')];
     if (items.length) legend.push(textKey('outer shell: groups that do not import the rest, and files with no import among these'));
-    const ramp = RAMP.map((col, d) => { const kk = legendKey(col, hops(d)); kk.hidden = true; return kk; });
-    const changedKey = textKey('accent ring: changed against HEAD');
-    changedKey.hidden = true;
+    const keys = overlayKeys();
     return {
       scene: { label: 'Files of module ' + name + ' in 3D and the modules around it; the lists beside it have the same content',
         nodes: nodes, edges: lines, marks: marks, labels: 12, angle: [0.18, 0.2], fit: range(nodes.length), onChoice: onChoice },
-      legend: legend.concat(ramp, [changedKey]), keys: { ramp: ramp, changed: changedKey }, sizes: nodes.slice(0, n).map((d) => d.r),
+      legend: legend.concat(keys.ramp, [keys.changed]), keys: keys, sizes: nodes.slice(0, n).map((d) => d.r),
       note: 'Sphere size grows with a file\'s imports in and out; names are shown for the 12 files with most imports and for the one under the pointer. ' +
         'The large dim spheres are the other modules: on the left those importing this one, on the right those it imports. ' +
         'A click or Enter opens a file or a module. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
@@ -1907,17 +1916,13 @@ window.beaconGraph = function (h) {
       title: symName(s) + '\n' + s.kind + (s.exported ? ', exported' : '') + (s.name === null ? '' : ' · ' + lines(s)) + (s.module ? ' · module ' + s.module : '') + '\n' + s.path }];
     const lines4 = [], groups = [], marks = [];
     [[v.used_by, v.used_by_total, -1], [v.uses, v.uses_total, 1]].forEach(([list, total, sign]) => {
-      const byFile = [];
-      for (const x of list) {
-        if (!byFile.length || byFile[byFile.length - 1].path !== x.path) byFile.push({ path: x.path, module: x.module, nodes: [] });
-        byFile[byFile.length - 1].nodes.push(x);
-      }
+      const files = byFile(list);
       const reach = 120 + 16 * Math.sqrt(list.length);
-      const size = byFile.map((grp) => (grp.nodes.length > 1 ? 9 + 7 * Math.sqrt(grp.nodes.length) : 0));
-      const centres = cap(byFile.length, reach, sign);
+      const size = files.map((grp) => (grp.nodes.length > 1 ? 9 + 7 * Math.sqrt(grp.nodes.length) : 0));
+      const centres = cap(files.length, reach, sign);
       G3.separate(centres, size.map((x) => x + 18), 8);
       centres.forEach((p, g) => {
-        const grp = byFile[g], many = grp.nodes.length > 1;
+        const grp = files[g], many = grp.nodes.length > 1;
         const gr = size[g];
         const spots = many ? G3.sphere(grp.nodes.length, gr, p) : [p];
         if (many) groups.push({ x: p[0], y: p[1], z: p[2], r: gr + 10, color: STEEL, label: clip(base(grp.path), 28) });
