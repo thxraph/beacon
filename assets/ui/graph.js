@@ -1634,6 +1634,11 @@ window.beaconGraph = function (h) {
         const w = (q * step) % n, y = n === 1 ? 0 : 1 - 2 * (w + 0.5) / n, s = Math.sqrt(1 - y * y), a = w * 2.399963, d = R[g] * 0.86 * Math.pow((q + 0.5) / n, 0.42);
         home[i * 3] = c[0] + d * s * Math.cos(a); home[i * 3 + 1] = c[1] + d * y; home[i * 3 + 2] = c[2] + d * s * Math.sin(a);
       });
+      // The files as a whole around the middle of the shell: one file, or a few, would sit to a side.
+      for (let d = 0; d < 3; d++) {
+        const off = mean(list.map((i) => home[i * 3 + d])) - c[d];
+        list.forEach((i) => { home[i * 3 + d] -= off; });
+      }
     });
     p.set(home);
     // A few relaxation steps over the links inside each module: each file moves part of the way

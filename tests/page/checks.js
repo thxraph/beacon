@@ -504,7 +504,9 @@ module.exports = [
       await x.focusCanvas();
       for (let i = 0; i < 2; i++) await p.key('ArrowLeft', 8);
       await sleep(300);
-      const s = (await x.inspect('s.groups'))[0];
+      const s = (await x.inspect('s.groups'))[0], f = (await x.inspect('s.nodes'))[0];
+      // The layout once put a module's only file at 0.64 of the radius from the middle.
+      ok(Math.hypot(f.x - s.x, f.y - s.y) <= 2, 'the only file of a module is in the middle of its shell: ' + Math.hypot(f.x - s.x, f.y - s.y).toFixed(0) + ' px away, radius ' + s.r.toFixed(0));
       const png = (await p.send('Page.captureScreenshot', { format: 'png' })).data;
       // The first and last pixel of the row lit above the page beside the shell; the median of
       // five rows, so a star on one of them does not count.
