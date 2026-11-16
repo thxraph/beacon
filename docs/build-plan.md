@@ -155,8 +155,8 @@ Added on 2026-11-16 on the user's request ("audit everything since the last audi
 
 | Step | What | Result | Status |
 | --- | --- | --- | --- |
-| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | H: 18 findings (1 high), M: 14 (1 high); listed below. R still running | H and M done; R in progress; W waiting for 11.3 |
-| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | Started: `fix/audit3-hook` (H1 to H18, and the shared command rules: M1, M6, M9) and `fix/audit3-misses` (the rest of M; M3 and M7 after the hook branch is merged, on its exact-name lookup) | In progress |
+| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | H: 18 findings (1 high), M: 14 (1 high), R: 12 (2 high); listed below | H, M and R done; W waiting for 11.3 |
+| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | Started: `fix/audit3-hook` (H1 to H18, and the shared command rules: M1, M6, M9) and `fix/audit3-misses` (the rest of M; M3 and M7 after the hook branch is merged, on its exact-name lookup) and `fix/audit3-resolution` (R1 to R12) | In progress |
 | 12.3 Check | The three checks on both systems on the merged result; answers on a real repo compared between the builds before and after, in scratch homes | | Planned |
 
 Findings of the third audit, by id (kind, severity). The reviewers' full texts, with the reproductions, were in the session's scratch folder and went to the fix builders; the fix commits name the ids.
@@ -181,6 +181,23 @@ H, the pre-tool hook:
 - **H16** (bug, low): A brief gives the test command with its `{files}` placeholder
 - **H17** (docs, low): After install into a folder with no settings and then uninstall, empty entries stay and the backups hold Beacon's own entries
 - **H18** (duplication, low): Test helpers copied again in `tests/hook.rs`
+
+R, import resolution, `impact --changed`, `graph.map` and `graph.changed`:
+
+- **R1** (bug, high): `impact --changed` says `no test covers the change` when a file's symbols were only removed, when it no longer parses, or when it was deleted or renamed
+- **R2** (bug, high): Inside the refresh window `impact --changed` and `graph.changed` answer from before the edit: `nothing changed against HEAD` right after a change
+- **R3** (bug, medium): `impact --changed` reads a `never_index` file's content at `HEAD` and prints its symbol names
+- **R4** (speed, medium): `impact --changed` scans the whole view once per changed symbol and repeats all its work on every call, holding the daemon's lock
+- **R5** (speed, medium): A changed TS/JS file over the indexer's 1 MB limit has its `HEAD` blob parsed in full on every call, and the result thrown away
+- **R6** (bug, medium): Aliases set in a config that the folder's `tsconfig.json` only references are not resolved (create-vue's and Vite's layout)
+- **R7** (bug, low): A `paths` pattern that matches but names no file goes on to `baseUrl`; TypeScript stops there, and the decision says this follows TypeScript
+- **R8** (speed, low): `graph.map` copies its whole answer once more before returning it
+- **R9** (speed, low): Each non-relative import is compared with every exact `paths` key in turn
+- **R10** (duplication, low): `impact/changed.rs` writes again what `impact.rs` already has
+- **R11** (duplication, low): Three more things done twice around the graphs
+- **R12** (test (dead code), low): `Graph::entries()` and the `entries` field it returns have no caller
+
+Found sound by R: the tsconfig parser (comments, trailing commas, a BOM, an `extends` cycle), the nearest config per worktree and both graphs following a config edit, `against_head` against `git status` in every state tried, the symbol comparison, the budget of `impact --changed`, `graph.map` against `graph.modules` and `graph.module`, the refusal of a relative `BEACON_HOME`.
 
 M, the misses report and the page's additions of wave 11.0:
 
