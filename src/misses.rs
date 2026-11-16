@@ -2,7 +2,8 @@
 //! in tracked repos did around Beacon: searches for a name the index knows, whole reads of large
 //! indexed files, repeat whole reads, `locate` answers not followed, and how much Beacon was used.
 //! Reads the logs, `repos.toml`, `index.db` and `state.db` (both read-only); writes only the
-//! report and its JSON. See docs/benchmark.md#misses and decision 0034.
+//! report and its JSON, besides the side files SQLite makes when it opens a database with no
+//! daemon running. See docs/benchmark.md#misses and decision 0034.
 
 use crate::filekind::{FileKind, classify};
 use crate::locate::{Query, locate};
