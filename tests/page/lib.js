@@ -77,7 +77,9 @@ async function launch(a, o) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beacon-edge-'));
   const flags = ['--headless=new', '--disable-extensions', '--user-data-dir=' + dir, '--remote-debugging-port=0', '--no-first-run',
     '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync',
-    '--window-size=' + o.width + ',' + o.height, '--hide-scrollbars'];
+    '--window-size=' + o.width + ',' + o.height];
+  // `scrollbars`: keep the page's scrollbar, for a check of its gutter.
+  if (!o.scrollbars) flags.push('--hide-scrollbars');
   if (a.sw || o.sw) flags.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
   else if (process.platform === 'win32') flags.push('--use-angle=d3d11', '--enable-gpu', '--ignore-gpu-blocklist');
   flags.push('about:blank');

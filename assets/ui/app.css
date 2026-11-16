@@ -230,3 +230,32 @@ canvas.g3d-text { position: absolute; inset: 0; width: 100%; height: 100%; point
 h3.gsub { margin-top: 6px; }
 .legend [hidden] { display: none; }
 .gcanvas:not(.is3d) .goverlay { display: none; }
+
+/* The full window (graph.js, `setFull`): the drawing box covers the browser window above the
+   header. The top row, the loading line and the overlay buttons (or the 2D note) share the rows
+   of one grid with the box, which lays its own children on them (subgrid), so each sits under
+   the one before whatever its height. The lists come over the right edge, the box keeps its size. */
+html.gfull { overflow: hidden; scrollbar-gutter: auto; }
+html.gfull #app { position: fixed; inset: 0; z-index: 10; max-width: none; margin: 0; padding: 0; gap: 0; background: var(--page);
+  display: grid; grid-template: auto auto auto 1fr / minmax(0, 1fr); }
+html.gfull .gbody, html.gfull .gdraw { display: contents; }
+html.gfull .gdraw > .panel-head, html.gfull .gdraw > .panel-foot, html.gfull:not(.glists) .gside, html:not(.gfull) .gfull-only { display: none; }
+html.gfull .gcanvas { grid-area: 1 / 1 / -1 / 2; height: auto; display: grid; grid-template-rows: subgrid; }
+html.gfull .gsvg { position: absolute; inset: 0; }
+html.gfull .gtop, html.gfull .gtop + p, html.gfull .goverlay, html.gfull .gcanvas:not(.is3d) .g3d-note {
+  position: relative; z-index: 2; top: auto; left: auto; justify-self: start; align-self: start; margin: 8px 8px 0; max-width: min(900px, calc(100vw - 16px)); }
+/* As wide as its content on one line (a wrapping row is sized as its widest part), the
+   breadcrumb wrapping in its part; the search box's width is definite so that both agree. */
+html.gfull .gtop { grid-area: 1 / 1; flex-wrap: nowrap; padding: 8px 10px; background: var(--card); border: 1px solid var(--border); }
+html.gfull .gsearch { flex: 0 1 auto; width: 300px; min-width: 160px; }
+html.gfull .gtop + p { grid-area: 2 / 1; }
+html.gfull .gtop + .loading, html.gfull .gcanvas:not(.is3d) .g3d-note { padding: 4px 8px; background: var(--card); border: 1px solid var(--border); }
+/* Above the drawing but under the search results, which hang from the top row. */
+html.gfull .goverlay, html.gfull .gcanvas:not(.is3d) .g3d-note { z-index: auto; grid-row: 3; }
+html.gfull.glists .gtop, html.gfull.glists .gtop + p, html.gfull.glists .goverlay { max-width: min(900px, calc(100vw - 344px)); }
+html.gfull.glists .gbar { right: calc(min(320px, 100vw) + 8px); }
+/* The 3D note keeps clear of the bar, which has Lists here. */
+html.gfull .gcanvas.is3d .g3d-note { max-width: calc(100% - 350px); }
+html.gfull.glists .gcanvas.is3d .g3d-note { max-width: calc(100% - 680px); }
+html.gfull.glists .gside { position: fixed; top: 0; right: 0; bottom: 0; z-index: 3; width: min(320px, 100vw); max-height: none; overflow-y: auto;
+  padding: 8px; background: var(--card); border-left: 1px solid var(--border); }

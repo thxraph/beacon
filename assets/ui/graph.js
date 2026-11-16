@@ -600,6 +600,19 @@ window.beaconGraph = function (h) {
   // Repo paths compared as the daemon compares them: `/` or `\`, a trailing `/` and case do not matter.
   const norm = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 
+  // The full window: the drawing covers the browser window and the lists come over its right
+  // edge on demand (app.css, `html.gfull`, `html.glists`). The classes stay on <html> while
+  // `view()` rebuilds the body, so a move never paints the normal layout in between. In memory
+  // only: a reload, or leaving the tab, ends it.
+  let full = false, lists = false;
+  function setFull(on) {
+    full = on;
+    lists = false;
+    document.documentElement.classList.toggle('gfull', on);
+    document.documentElement.classList.remove('glists');
+  }
+  window.addEventListener('hashchange', () => { const hash = location.hash; if (full && hash !== '#graph' && !hash.startsWith('#graph?')) setFull(false); });
+
   async function view(params) {
     const mine = current();
     const kept = top !== null && top.node.parentNode === app;
@@ -671,9 +684,13 @@ window.beaconGraph = function (h) {
       else if (level === 'file') showFile(ctx, answer.v);
       else showSymbol(ctx, answer.v, target);
     });
+    // A move with nothing to draw (an error, no repo, no modules) ends the full window, so it is
+    // never left without its button and the message shows in the normal layout.
+    if (full && mine() && !body.querySelector('.gbar')) setFull(false);
     if (!focus || !mine()) return;
     let node = focus === 'picker' ? picker : focus === 'search' ? finder.querySelector('input') : null;
-    if (focus === 'drawing') node = body.querySelector('.gcanvas.is3d canvas.g3d') || body.querySelector('.gsvg [tabindex="0"]');
+    // In the full window with the lists hidden their heading cannot take the focus: the drawing does.
+    if (focus === 'drawing' || (focus === 'lists' && full && !lists)) node = body.querySelector('.gcanvas.is3d canvas.g3d') || body.querySelector('.gsvg [tabindex="0"]');
     if (focus === 'mode') node = body.querySelector('.gbar .seg button[aria-pressed="true"]');
     if (!node) {
       node = body.querySelector('.gside h2') || body.querySelector('h2');
@@ -783,7 +800,19 @@ window.beaconGraph = function (h) {
     const b2 = el('button', { type: 'button', text: '2D', title: 'The flat drawing' });
     const b3 = el('button', { type: 'button', text: '3D', title: 'The drawing in 3D' });
     const slot = el('div', { class: 'gslot' }, tools2d);
-    box.append(note, el('div', { class: 'gbar' }, slot, el('div', { class: 'seg', role: 'group', 'aria-label': 'Drawing' }, b2, b3)));
+    // The full window (see `setFull`): Full and the key F in the drawing toggle it; Lists, shown
+    // only there, shows the lists over the right edge.
+    const bLists = el('button', { type: 'button', class: 'gfull-only', text: 'Lists', title: 'Show the lists over the right edge of the window' });
+    const bFull = el('button', { type: 'button', text: 'Full', title: 'Fill the browser window with the drawing (F)' });
+    const pressed = () => { bFull.setAttribute('aria-pressed', String(full)); bLists.setAttribute('aria-pressed', String(lists)); };
+    const toggle = () => { setFull(!full); pressed(); };
+    bFull.addEventListener('click', toggle);
+    bLists.addEventListener('click', () => { lists = !lists; document.documentElement.classList.toggle('glists', lists); pressed(); });
+    box.addEventListener('keydown', (e) => {
+      if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.altKey && !e.metaKey && e.target.closest('canvas.g3d, .gsvg')) { e.preventDefault(); toggle(); }
+    });
+    pressed();
+    box.append(note, el('div', { class: 'gbar' }, slot, bLists, el('div', { class: 'seg', role: 'group', 'aria-label': 'Drawing' }, b2, b3), bFull));
     let view = null, built = null, chosen = -1;
     function show(three, why) {
       if (view) { view.destroy(); view.node.remove(); view = null; }
@@ -1698,7 +1727,7 @@ window.beaconGraph = function (h) {
       legend: legend.concat(keys.ramp, [keys.changed]),
       note: 'Each module is a shell holding its files as points; size grows with a file\'s imports in and out. Modules others need sit low. ' +
         'A click on a shell or its name chooses the module, a double click or Enter opens it; a click on a point chooses the file, a double click or Enter opens it. ' +
-        'Impact lights what depends on the chosen thing, Changed what the working tree changed. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
+        'Impact lights what depends on the chosen thing, Changed what the working tree changed. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits, F fills the window.',
       keys: keys, colors: colors, radius: R, linkEdge: linkEdge, sizes: nodes.slice(0, F).map((d) => d.r),
     };
   }
@@ -1770,7 +1799,7 @@ window.beaconGraph = function (h) {
       legend: legend,
       note: 'Arrows run from the module that imports to the module it needs, and pulses travel the same way. Modules others need sit low, ' +
         'the modules that need them above; sphere size grows with the code file count. A click or Space chooses a module, a double click or Enter opens it. ' +
-        'Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through the modules, 0 fits.',
+        'Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through the modules, 0 fits, F fills the window.',
     };
   }
 
@@ -1860,7 +1889,7 @@ window.beaconGraph = function (h) {
       legend: legend.concat(keys.ramp, [keys.changed]), keys: keys, sizes: nodes.slice(0, n).map((d) => d.r),
       note: 'Sphere size grows with a file\'s imports in and out; names are shown for the 12 files with most imports and for the one under the pointer. ' +
         'The large dim spheres are the other modules: on the left those importing this one, on the right those it imports. ' +
-        'A click or Enter opens a file or a module. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
+        'A click or Enter opens a file or a module. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits, F fills the window.',
     };
   }
 
@@ -1915,7 +1944,7 @@ window.beaconGraph = function (h) {
       legend: [legendKey(PALETTE[2], 'the file'), legendKey(PALETTE[1], 'exported symbol'), legendKey(PALETTE[0], 'other symbol'), legendKey(STEEL, 'file'),
         lineKey('', 'imports'), textKey('symbol size: uses and users')],
       note: 'The file in the middle with its symbols on rings around it; on the left the files that import it, on the right the files it imports. ' +
-        'A click or Enter opens a symbol, or recentres on a file. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
+        'A click or Enter opens a symbol, or recentres on a file. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits, F fills the window.',
     };
   }
 
@@ -1954,7 +1983,7 @@ window.beaconGraph = function (h) {
       legend: [legendKey(PALETTE[2], 'the symbol'), legendKey(PALETTE[0], 'symbol'), legendKey(GREY, 'a file\'s own code'), lineKey('', 'uses (pulses run to what is used)'),
         textKey('shell: several from one file')],
       note: 'Left: what uses it. Right: what it uses; several from one file sit inside a shell named after the file. ' +
-        'A click or Enter recentres on a neighbour. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits.',
+        'A click or Enter recentres on a neighbour. Drag to turn, right-drag or Shift-drag to pan, the wheel zooms; ] and [ step through, 0 fits, F fills the window.',
     };
   }
 

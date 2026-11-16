@@ -11,6 +11,23 @@ const placed = `(() => { const s = beaconGraph3d.inspect(), lab = s.nodes.filter
 const allPlaced = (s) => s.of > 0 && s.placed === s.of && Number.isFinite(s.d);
 const EOL = String.fromCharCode(10);
 
+// The full window: whether the drawing box (and its svg, in 2D) is the viewport, the 3D backing
+// store against the canvas's box, whether the header shows, and the Full and Lists buttons.
+const fullState = `(() => { const r = (s) => { const n = document.querySelector(s); if (!n) return null; const b = n.getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map(Math.round).join(','); };
+  const c = document.querySelector('.gcanvas.is3d canvas.g3d'), k = Math.min(2, devicePixelRatio), hd = document.elementFromPoint(innerWidth - 30, 12);
+  const b = (t) => { const n = [...document.querySelectorAll('.gbar button')].find((q) => q.textContent === t); return n ? (n.getClientRects().length ? n.getAttribute('aria-pressed') : 'hidden') : null; };
+  return { vp: '0,0,' + innerWidth + ',' + innerHeight, box: r('.gcanvas'), svg: r('.gcanvas:not(.is3d) .gsvg'), backing: c ? c.width + 'x' + c.height : null,
+    want: c ? Math.round(c.clientWidth * k) + 'x' + Math.round(c.clientHeight * k) : null, header: !!hd && !!hd.closest('header'), full: b('Full'), lists: b('Lists') }; })()`;
+// Whether `elementFromPoint` at the centre of the first `sel` with that text (any text when
+// null) is that element or inside it: nothing lies over it.
+const hits = (sel, text) => `(() => { const n = [...document.querySelectorAll(${JSON.stringify(sel)})].find((q) => ${JSON.stringify(text)} === null || q.textContent === ${JSON.stringify(text)});
+  if (!n) return 'no ' + ${JSON.stringify(sel)}; const b = n.getBoundingClientRect(), e = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+  return n.contains(e) ? true : 'covered by ' + (e ? e.tagName + '.' + e.className : 'nothing'); })()`;
+// Counts the frames on which the header showed, from now until __watchStop().
+const watchHeader = `(() => { let on = true; window.__shown = 0; window.__sampled = 0; window.__watchStop = () => { on = false; return { shown: __shown, sampled: __sampled }; };
+  const tick = () => { if (!on) return; const e = document.elementFromPoint(innerWidth - 30, 12); if (e && e.closest('header')) __shown++; __sampled++; requestAnimationFrame(tick); };
+  requestAnimationFrame(tick); })()`;
+
 module.exports = [
   {
     // W1: with reduced motion, choosing a node keeps the camera's distance and the scene drawn.
@@ -524,6 +541,153 @@ module.exports = [
       })()`);
       ok(Math.abs(left - (s.x - s.r)) <= 3 && Math.abs(right - (s.x + s.r)) <= 3,
         'a shell is drawn around its centre: outline at ' + left + ' and ' + right + ' px, centre ' + s.x.toFixed(0) + ', radius ' + s.r.toFixed(0));
+    },
+  },
+  {
+    // The drawing fills the window and stays so while moving between levels; the lists come over
+    // it on demand; leaving the tab gives the page back.
+    name: 'full window',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const st = () => p.eval(fullState);
+      const scroll = () => p.eval(`(() => { scrollTo(0, 400); const y = scrollY; scrollTo(0, 0); return y; })()`);
+      const page = () => p.eval(`(() => { const c = getComputedStyle(document.documentElement); return c.overflowY + ' ' + c.scrollbarGutter; })()`);
+      await x.open('#graph?repo=' + R);
+      await x.settle();
+      let s = await st();
+      const scrolled = await scroll(), page0 = await page();
+      ok(s.full === 'false' && s.lists === 'hidden' && s.header && s.box !== s.vp && scrolled > 0, 'normal layout: ' + JSON.stringify(s) + ', the page scrolls ' + scrolled + ' px');
+      await x.click('.gbar button', 'Full');
+      await sleep(500);
+      s = await st();
+      ok(s.full === 'true' && s.box === s.vp && s.backing === s.want && !s.header, 'Full: box ' + s.box + ' for viewport ' + s.vp + ', backing ' + s.backing + ' for ' + s.want + ', header shown ' + s.header);
+      ok(await p.eval(`!!([...document.querySelectorAll('.gbar button')].find((q) => q.textContent === 'Full') || {}).title`), 'the Full button has a title');
+      for (const [sel, text] of [['.gbar button', 'Full'], ['.gcrumbs a', null], ['#graph-find', null], ['.goverlay button', 'Impact'], ['.gbar button', 'Fit']]) {
+        const hit = await p.eval(hits(sel, text));
+        ok(hit === true, 'in the full window nothing lies over ' + sel + (text ? ' ' + text : '') + (hit === true ? '' : ': ' + hit));
+      }
+      ok(await scroll() === 0 && await page() !== page0, 'in the full window the page does not scroll: ' + await page());
+      // A move by the address, with its answer held so the loading line shows meanwhile.
+      await p.eval(watchHeader);
+      await p.eval(`window.__hold['graph.modules'] = []`);
+      await p.eval(`location.hash = '#graph?repo=${R}&level=modules'`);
+      await sleep(700);
+      const loading = await p.eval(hits('#app .loading', null));
+      await p.eval(`__release('graph.modules')`);
+      await x.settle();
+      let w = await p.eval('__watchStop()');
+      s = await st();
+      ok(loading === true, 'while the answer is on its way the loading line shows in the full window' + (loading === true ? '' : ': ' + loading));
+      ok(s.full === 'true' && s.box === s.vp && w.shown === 0 && w.sampled > 10, 'moved by the address: Full ' + s.full + ', box ' + s.box + ', header shown on ' + w.shown + ' of ' + w.sampled + ' frames');
+      // A move from the drawing (] and Enter) keeps the focus there.
+      await x.focusCanvas();
+      await p.key(']');
+      await sleep(600);
+      const before = await x.inspect('s.scene');
+      await p.eval(watchHeader);
+      await p.key('Enter');
+      await p.waitFor(`beaconGraph3d.inspect() && beaconGraph3d.inspect().scene > ${before}`);
+      await x.settle();
+      w = await p.eval('__watchStop()');
+      s = await st();
+      const focus = await p.eval(`document.activeElement.tagName + '.' + document.activeElement.className`);
+      ok(s.full === 'true' && s.box === s.vp && s.backing === s.want && w.shown === 0 && /level=module&/.test(await x.hash()) && /^CANVAS/.test(focus),
+        'Enter in the drawing opens the module: Full ' + s.full + ', box ' + s.box + ', header shown on ' + w.shown + ' of ' + w.sampled + ' frames, focus on ' + focus);
+      // The lists over the right edge; the drawing keeps its size.
+      await x.click('.gbar button', 'Lists');
+      await sleep(300);
+      s = await st();
+      const side = await p.eval(`(() => { const b = document.querySelector('aside.gside').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round).join(','); })()`);
+      ok(s.lists === 'true' && side === (1600 - 320) + ',0,1600,1000' && s.box === s.vp, 'Lists: the lists at ' + side + ', box ' + s.box);
+      for (const [sel, text] of [['.gbar button', 'Full'], ['.gbar button', 'Lists'], ['#graph-find', null], ['.gside h2', null]]) {
+        const hit = await p.eval(hits(sel, text));
+        ok(hit === true, 'with the lists open nothing lies over ' + sel + (text ? ' ' + text : '') + (hit === true ? '' : ': ' + hit));
+      }
+      await x.to('#graph?repo=' + R + '&level=file&target=' + encodeURIComponent('src/modules/core/index.ts'));
+      await x.settle();
+      s = await st();
+      ok(s.full === 'true' && s.lists === 'true' && s.box === s.vp, 'the lists stay open across a move: ' + JSON.stringify(s));
+      await x.click('.gbar button', 'Lists');
+      // F in the drawing toggles; F in the search box is typed.
+      await x.focusCanvas();
+      await p.key('f');
+      await sleep(400);
+      const off = await st();
+      await p.key('f');
+      await sleep(400);
+      s = await st();
+      ok(off.full === 'false' && off.header && s.full === 'true' && s.box === s.vp && s.backing === s.want, 'F in the drawing: Full ' + off.full + ' then ' + s.full + ', backing ' + s.backing);
+      await p.eval(`document.getElementById('graph-find').focus()`);
+      await p.key('f');
+      await sleep(400);
+      s = await st();
+      ok(s.full === 'true' && await p.eval(`document.getElementById('graph-find').value`) === 'f', 'F typed in the search box stays in it: Full ' + s.full);
+      await p.eval(`(() => { const i = document.getElementById('graph-find'); i.value = ''; i.dispatchEvent(new Event('input')); i.blur(); })()`);
+      // Escape clears a choice and stays in the full window.
+      await x.focusCanvas();
+      await p.key(']');
+      await sleep(500);
+      const chosen = await x.inspect('s.chosen');
+      await p.key('Escape');
+      await sleep(300);
+      s = await st();
+      ok(chosen >= 0 && await x.inspect('s.chosen') === -1 && s.full === 'true' && s.box === s.vp, 'Escape with a node chosen: chosen ' + chosen + ' -> ' + await x.inspect('s.chosen') + ', Full ' + s.full);
+      // In 2D the svg fills the window.
+      await x.click('.gbar button', '2D');
+      await p.waitFor(`document.querySelectorAll('.gsvg .node').length > 0`, 5000).catch(() => {});
+      await sleep(300);
+      s = await st();
+      ok(s.full === 'true' && s.svg === s.vp, '2D in the full window: svg ' + s.svg + ' for ' + s.vp);
+      await x.click('.gbar button', '3D');
+      await x.settle();
+      // Leaving the tab gives the page back; coming back shows the normal layout.
+      await p.eval(`location.hash = '#overview'`);
+      await sleep(800);
+      const left = await page();
+      ok(await p.eval(`!!document.elementFromPoint(innerWidth - 30, 12).closest('header')`) && left === page0, 'to Overview: the header shows, the page scrolls as before (' + left + ')');
+      await x.to('#graph?repo=' + R);
+      await x.settle();
+      s = await st();
+      const again = await scroll();
+      ok(s.full === 'false' && s.header && s.box !== s.vp && s.lists === 'hidden' && again === scrolled, 'back to the Graph tab: ' + JSON.stringify(s) + ', the page scrolls ' + again + ' px');
+    },
+  },
+  {
+    // Under 1,000 px the full window works the same; a move to a level with nothing to draw ends
+    // it. With the scrollbar kept, the page's gutter must not be left as a strip beside the box.
+    // With reduced motion the loop sleeps, and the scene must still follow the box.
+    name: 'full window narrow',
+    opts: { width: 900, height: 700, scrollbars: true, reduced: true },
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const st = () => p.eval(fullState);
+      const gutter = () => p.eval('innerWidth - document.documentElement.clientWidth');
+      await x.open('#graph?repo=' + R + '&level=modules');
+      await x.settle();
+      await sleep(500);
+      const g0 = await gutter(), asleep = !await x.inspect('s.running');
+      await x.click('.gbar button', 'Full');
+      await sleep(500);
+      let s = await st();
+      ok(asleep && s.full === 'true' && s.box === s.vp && s.backing === s.want && !s.header && await gutter() === 0,
+        'Full at 900 px, the loop asleep (' + asleep + '): box ' + s.box + ' for ' + s.vp + ', backing ' + s.backing + ' for ' + s.want + ', gutter ' + g0 + ' -> ' + await gutter() + ' px');
+      await x.click('.gbar button', 'Full');
+      await sleep(500);
+      s = await st();
+      ok(g0 > 0 && await gutter() === g0 && s.full === 'false' && s.header, 'Full again: the header and the gutter (' + await gutter() + ' px) are back');
+      await x.click('.gbar button', 'Full');
+      await sleep(300);
+      await x.click('.gbar button', 'Lists');
+      await sleep(300);
+      const side = await p.eval(`(() => { const b = document.querySelector('aside.gside').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round).join(','); })()`);
+      const hit = await p.eval(hits('.gbar button', 'Full'));
+      ok(side === '580,0,900,700' && hit === true, 'Lists at 900 px: the lists at ' + side + ', Full ' + (hit === true ? 'free' : hit));
+      await p.eval(`window.__stub['graph.module'] = () => ({ worktree: 'w', module: { name: 'core', kind: null, files: 3, symbols: 9 }, files: [], links: [], outside: [], more: 0 })`);
+      await p.eval(`location.hash = '#graph?repo=${R}&level=module&target=core'`);
+      await sleep(1000);
+      s = await st();
+      const shown = await p.eval(hits('.gwide p', null));
+      ok(s.full === null && s.header && shown === true && await p.eval(`document.documentElement.className`) === '', 'a level with nothing to draw ends the full window: ' + JSON.stringify(s) + ', its sentence ' + (shown === true ? 'shown' : shown));
     },
   },
 ];
