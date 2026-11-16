@@ -149,6 +149,16 @@ Added on 2026-11-16 from three requests of the user: "can we give the web ui a n
 | 11.2 Map and changed methods | `graph.map` (every code and test file with its module, kind and import counts, and the import edges among them, in one answer) and `graph.changed` (the files the working tree changed against `HEAD`); `beacon graph map` and `beacon graph changed` | The data for 11.3 | Merged on 2026-11-16 (419 tests on Windows, 418 on Linux). On the 10,000-file corpus a warm `graph.map` takes 61 ms in the daemon and its answer is 1.5 MB (10,100 files, 39,992 links); at most 20,000 files, most connected first. `graph.changed` uses the comparison of `impact --changed` (`impact::against_head`): an untracked file git does not ignore counts as added. Not yet run on a real repo | Done |
 | 11.3 Repo map and overlays | A level above the modules: the whole repo as one scene, each module a cluster of its files. Two overlays worked out in the page from `graph.map`: the impact radius of a chosen file or module (what depends on it, coloured by distance) and the working tree's changed files with their users | "Add the functionality you see fit": the map answers where things are, the overlays answer Beacon's own question, what a change touches | | In progress |
 
+## The third audit
+
+Added on 2026-11-16 on the user's request ("audit everything since the last audit, then use opus agents to debug, dedup, optimise"). It covers what was built after the second audit's last merge (`e508112`): wave 10 and wave 11.
+
+| Step | What | Result | Status |
+| --- | --- | --- | --- |
+| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | | R, H and M in progress; W waiting for 11.3 |
+| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | | Planned |
+| 12.3 Check | The three checks on both systems on the merged result; answers on a real repo compared between the builds before and after, in scratch homes | | Planned |
+
 ## What was learned about monorepo
 
 The spec's draft profile was checked against the repo on 2026-11-13.
