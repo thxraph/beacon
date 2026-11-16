@@ -1324,6 +1324,8 @@ window.beaconGraph = function (h) {
   // rows, colors, linkEdge, view(), starts(changed), from(), cut (sentence or null), canvas,
   // box (the side panel), impact, changed, onChange()}. The buttons go on the canvas.
   function overlayKit(ctx, k) {
+    // The view this kit belongs to: a late answer for a view that was left changes nothing.
+    const mine = current();
     const F = k.files.length, byPath = new Map(k.files.map((f, i) => [f.path, i]));
     const btn = (text, title) => el('button', { type: 'button', text: text, title: title });
     const bImpact = btn('Impact', 'Light what depends on the chosen file or module, by distance');
@@ -1372,7 +1374,7 @@ window.beaconGraph = function (h) {
       }
       last = { reach: reach, starts: starts, here: here, importers: importers };
       panels();
-      k.onChange();
+      if (mine()) k.onChange();
     }
     function panels() {
       const { reach, starts, importers } = last, out = [];
@@ -1423,16 +1425,16 @@ window.beaconGraph = function (h) {
       k.box.replaceChildren(...out);
     }
     async function ask() {
-      const mine = ++asked;
+      const n = ++asked;
       changed = null;
       changedError = null;
       apply();
       try {
         const r = await api('graph.changed', { repo: k.repo });
-        if (mine !== asked) return;
+        if (n !== asked || !mine()) return;
         changed = r.files;
       } catch (e) {
-        if (mine !== asked) return;
+        if (n !== asked || !mine()) return;
         changedError = e.message;
       }
       apply();
@@ -1441,12 +1443,11 @@ window.beaconGraph = function (h) {
     bDir.addEventListener('click', () => { dir = dir === 'users' ? 'needs' : 'users'; if (impact) impact = dir; apply(); });
     bChanged.addEventListener('click', () => { changedOn = !changedOn; if (changedOn) ask(); else apply(); });
     bRefresh.addEventListener('click', () => ask());
-    // What changed is asked again when the browser tab is shown again; never by polling.
-    const again = () => {
-      if (!k.canvas.isConnected) { document.removeEventListener('visibilitychange', again); return; }
-      if (!document.hidden && changedOn) ask();
-    };
-    document.addEventListener('visibilitychange', again);
+    // What changed is asked again when the browser tab is shown again; never by polling. The
+    // listener goes with the view: every move inside the page is a hashchange.
+    const stop = new AbortController();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && changedOn) ask(); }, { signal: stop.signal });
+    window.addEventListener('hashchange', () => stop.abort(), { signal: stop.signal });
     if (changedOn) ask();
     return { apply: apply, state: () => ({ impact: impact, changed: changedOn ? '1' : null }) };
   }
