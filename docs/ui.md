@@ -184,7 +184,7 @@ Levels 2 to 4 open seen from a fixed angle, so left and right keep their meaning
 | `]` and `[` | Move to the next or previous node in order of importance, the camera following; on the module graph this chooses it; a live region names it |
 | Enter, Space, Escape | Open the current node, choose it, clear the choice |
 | `Fit` | Fits the whole scene |
-| `Lines` | Shows every line, or only those of the node under the pointer or chosen (kept for the page) |
+| `Lines` | Shows every line, or only those of the node under the pointer or chosen (kept for the page; the map always opens with only those). The overlays' marked lines are drawn either way and do not change the choice |
 | `Pause` / `Turn` | Stops or allows the slow turn (disabled with reduced motion) |
 
 Opening a level flies the camera from where it was to the new scene in about 650 ms. With `prefers-reduced-motion: reduce` there is no slow turn and no pulses, and a level opens without a flight.

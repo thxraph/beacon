@@ -344,7 +344,8 @@ window.beaconGraph3d = (function () {
     let flight = null, vel = { yaw: 0, pitch: 0 }, last = performance.now(), input = performance.now(), fade = 1, paused = PAUSED;
     let W = 1, H = 1, dpr = 1, V = null, P = null, VP = null;
     let markColor = C.accent;
-    let hovered = -1, chosen = -1, edgeMode = LINES || opts.edgeMode || 'all', subset = null, lit = null, mix = 0, keyTip = false, tipAt = null;
+    // A scene's own `edgeMode` (the map's 'focus') wins over the page's Lines choice.
+    let hovered = -1, chosen = -1, edgeMode = opts.edgeMode || LINES || 'all', subset = null, lit = null, mix = 0, keyTip = false, tipAt = null;
 
     // DOM: the GL canvas, a text canvas over it, a live region for the keyboard.
     const text = document.createElement('canvas');
@@ -1140,13 +1141,12 @@ window.beaconGraph3d = (function () {
         if (sized && m) { gl.bindBuffer(gl.ARRAY_BUFFER, B.edge); gl.bufferSubData(gl.ARRAY_BUFFER, 0, edgeData()); }
         wake();
       },
-      // 'all' draws every edge; 'focus' only those of the hovered or chosen node, the edges
-      // marked `always`, and `subset` (edge indices), drawn marked in `color` when one is given.
-      edges(mode, list, color) {
-        edgeMode = mode;
+      // Draws the edges `list` (indices; null: none) marked in `color` whatever the Lines choice:
+      // with 'all' every edge is drawn, with 'focus' those of the hovered or chosen node, the
+      // edges marked `always`, and these.
+      mark(list, color) {
         subset = list && list.length ? list.slice() : null;
         if (subset && color) { subset.lit = true; markColor = color; }
-        showLines();
         relight();
       },
       // What a script checking the page needs: each node's place on the canvas in CSS pixels
@@ -1161,7 +1161,7 @@ window.beaconGraph3d = (function () {
           }),
           groups: groups.map((g) => { const p = project(g.x, g.y, g.z); return { label: g.label || null, hub: g.hub === undefined ? null : g.hub, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null, r: p ? g.r * pxPerUnit(p[2]) : 0 }; }),
           labels: labelHits.map(([q, i]) => ({ node: i, x: b.left + (q[0] + q[2]) / 2, y: b.top + (q[1] + q[3]) / 2 })),
-          lit: lit ? lit.length : 0, ring: nodes.map((d, i) => style[i * S + 5]).filter((x) => x > 0).length };
+          lit: lit ? lit.length : 0, ring: nodes.map((d, i) => style[i * S + 5]).filter((x) => x > 0).length, edgesShown: estate.filter((x) => x > 0.5).length };
       },
     };
     r.owner = api;

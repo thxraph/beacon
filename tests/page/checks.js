@@ -107,7 +107,7 @@ module.exports = [
       await x.to('#graph?repo=' + R + '&level=module&target=core');
       await x.settle();
       ok(await x.pressed('.gbar button', 'Lines') === 'true', 'module level on opening: Lines pressed');
-      ok(await x.inspect('s.edges.shown') > 0, 'module level on opening: lines drawn (' + await x.inspect('s.edges.shown') + ')');
+      ok(await x.inspect('s.edgesShown') > 0, 'module level on opening: lines drawn (' + await x.inspect('s.edgesShown') + ')');
       await x.focusCanvas();
       await p.key(']');
       await sleep(500);

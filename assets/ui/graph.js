@@ -1370,7 +1370,7 @@ window.beaconGraph = function (h) {
         view.light(reach ? Array.from(reach.order) : changedOn ? here.concat(importers) : null);
         const tree = [];
         if (reach) for (const i of reach.order) if (reach.via[i] >= 0) tree.push(k.linkEdge + reach.via[i]);
-        view.edges('focus', tree, RAMP[1]);
+        view.mark(tree, RAMP[1]);
       }
       last = { reach: reach, starts: starts, here: here, importers: importers };
       panels();
