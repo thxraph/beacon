@@ -25,13 +25,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-/// Shortest name a search must look for to count (rule 1).
-pub const MIN_NAME_CHARS: usize = 4;
-/// A whole read counts when it returned more than this many bytes (rule 2).
-pub const LARGE_READ_BYTES: u64 = 16 * 1024;
-/// A search counts only for a name with at most this many definitions in the repo's index;
-/// a name defined in more places is a common word, for which a text search is reasonable.
-pub const MAX_DEFINITIONS: usize = 5;
+pub use crate::rules::{LARGE_READ_BYTES, MAX_DEFINITIONS, MIN_NAME_CHARS};
 /// The file-touching calls after a `locate` that may follow its answer (rule 4).
 pub const FOLLOW_WINDOW: usize = 5;
 /// Entries in each top list.
@@ -40,37 +34,6 @@ const TOP: usize = 20;
 const KNOWN_ACTIONS: &[&str] = &["start", "read", "search", "edit"];
 /// The prefix of Beacon's tools in a transcript.
 const BEACON: &str = "mcp__beacon__";
-/// Options of grep, rg, ag and git grep that take the next word as their value.
-const VALUE_OPTIONS: &[&str] = &[
-    "-e",
-    "--regexp",
-    "-f",
-    "--file",
-    "-m",
-    "--max-count",
-    "-A",
-    "-B",
-    "-C",
-    "--after-context",
-    "--before-context",
-    "--context",
-    "-g",
-    "--glob",
-    "-t",
-    "--type",
-    "-T",
-    "--type-not",
-    "-G",
-    "--file-search-regex",
-    "-M",
-    "--max-columns",
-    "-j",
-    "--threads",
-    "--include",
-    "--exclude",
-    "--ignore",
-];
-
 pub struct Options {
     pub logs: Vec<PathBuf>,
     /// Only this tracked repo: its name, common dir or main folder.
@@ -101,120 +64,6 @@ pub fn default_logs() -> Result<Vec<PathBuf>> {
         .collect();
     dirs.sort();
     Ok(dirs)
-}
-
-// ---- the rules, one small function each ----
-
-/// The pattern word of a shell search: the command line's first command is `grep`, `rg`, `ag`
-/// or `git grep`, and the pattern is the `-e` value or the first word that is not an option.
-pub fn shell_search_pattern(cmd: &str) -> Option<&str> {
-    let words = transcript::first_stage(cmd);
-    let rest = match transcript::leading(&words).as_str() {
-        "grep" | "rg" | "ag" => &words[1..],
-        "git" if words.get(1) == Some(&"grep") => &words[2..],
-        _ => return None,
-    };
-    let mut it = rest.iter();
-    while let Some(w) = it.next() {
-        if *w == "--" {
-            return it.next().copied();
-        }
-        if let Some(v) = w.strip_prefix("--regexp=") {
-            return Some(v);
-        }
-        if w.len() > 1 && w.starts_with('-') {
-            if VALUE_OPTIONS.contains(w) {
-                let v = it.next()?;
-                if matches!(*w, "-e" | "--regexp") {
-                    return Some(v);
-                }
-            }
-            continue;
-        }
-        return Some(w);
-    }
-    None
-}
-
-/// The identifier a search pattern looks for: one plain identifier of at least
-/// [`MIN_NAME_CHARS`] characters, possibly in quotes or between `\b` and `\b`; `None` when any
-/// other regex character is in it.
-pub fn plain_identifier(pattern: &str) -> Option<&str> {
-    let mut p = pattern;
-    for q in ['"', '\''] {
-        if p.len() >= 2 && p.starts_with(q) && p.ends_with(q) {
-            p = &p[1..p.len() - 1];
-        }
-    }
-    if let Some(inner) = p.strip_prefix("\\b").and_then(|x| x.strip_suffix("\\b")) {
-        p = inner;
-    }
-    let mut chars = p.chars();
-    let first = chars.next()?;
-    let ident = (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    (ident && p.len() >= MIN_NAME_CHARS).then_some(p)
-}
-
-/// The name a call searches for under rule 1, before the index is asked: a shell search or the
-/// built-in `Grep` whose pattern is a plain identifier.
-pub fn searched_name<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
-    let pattern = match tool {
-        "Grep" => input["pattern"].as_str()?,
-        "Bash" | "PowerShell" => shell_search_pattern(input["command"].as_str()?)?,
-        _ => return None,
-    };
-    plain_identifier(pattern)
-}
-
-/// Whether a built-in `Read` takes the whole file: neither `offset` nor `limit` is given.
-fn reads_whole(input: &Value) -> bool {
-    input["offset"].is_null() && input["limit"].is_null()
-}
-
-/// The file a call reads whole under rule 2, as written in the call: the built-in `Read`
-/// without `offset` and `limit`, or `cat` of one file as the first command of a command line.
-pub fn whole_read_target<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
-    match tool {
-        "Read" if reads_whole(input) => input["file_path"].as_str(),
-        "Bash" | "PowerShell" => {
-            let words = transcript::first_stage(input["command"].as_str()?);
-            if transcript::leading(&words) != "cat" {
-                return None;
-            }
-            let files: Vec<&str> = words[1..]
-                .iter()
-                .copied()
-                .filter(|w| !w.starts_with('-'))
-                .collect();
-            match files[..] {
-                [one] => Some(one.trim_matches(['"', '\''])),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-/// `raw` as an absolute path in `norm` form, a relative one taken from `cwd` (in `norm` form).
-/// Git Bash writes `d:/x` as `/d/x`; that is read back when `cwd` has a drive letter.
-fn absolute(cwd: &str, raw: &str) -> String {
-    let p = norm(raw);
-    let b = p.as_bytes();
-    if b.get(1) == Some(&b':') {
-        return p;
-    }
-    if b.first() == Some(&b'/') {
-        if cwd.as_bytes().get(1) == Some(&b':')
-            && b.len() >= 3
-            && b[1].is_ascii_alphabetic()
-            && b[2] == b'/'
-        {
-            return format!("{}:{}", b[1] as char, &p[2..]);
-        }
-        return p;
-    }
-    format!("{cwd}/{}", p.trim_start_matches("./"))
 }
 
 // ---- the tracked repos ----
@@ -821,28 +670,31 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     mark.locate = Some(pending.len() - 1);
                 }
             }
-            if let Some(name) = searched_name(&call.name, input) {
+            if let Some(search) = crate::rules::search(&call.name, input) {
+                let name = search.name;
+                // The result holds the output of the whole command line: its bytes are the
+                // search's only when nothing follows it.
                 match repo.symbols.get(name) {
                     Some(&d) if d <= MAX_DEFINITIONS => {
                         f.searches.calls += 1;
                         f.names.entry(name.to_string()).or_default().calls += 1;
-                        mark.search = Some(name.to_string());
+                        mark.search = search.alone.then(|| name.to_string());
                     }
                     Some(_) => {
                         f.common_names.calls += 1;
-                        mark.common = true;
+                        mark.common = search.alone;
                     }
                     None => {}
                 }
             }
-            if let Some(target) = whole_read_target(&call.name, input) {
+            if let Some(target) = crate::rules::whole_read(&call.name, input) {
                 mark.whole = repo
-                    .indexed_file(&absolute(&cwd, target))
+                    .indexed_file(&norm(&crate::rules::absolute(&cwd, target)))
                     .map(str::to_string);
             }
             // The baseline's repeat read: the same file and range since the last edit; here
             // the range is the whole file.
-            if call.read.as_ref().is_some_and(|r| r.2) && reads_whole(input) {
+            if call.read.as_ref().is_some_and(|r| r.2) && crate::rules::reads_whole(input) {
                 f.repeat_reads.calls += 1;
                 mark.repeat = true;
             }
@@ -1444,79 +1296,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_search_patterns() {
-        assert_eq!(
-            shell_search_pattern("rg -n cartTotal src"),
-            Some("cartTotal")
-        );
-        assert_eq!(
-            shell_search_pattern("grep -rn -e cartTotal ."),
-            Some("cartTotal")
-        );
-        assert_eq!(
-            shell_search_pattern("rg -g '*.ts' -w cartTotal"),
-            Some("cartTotal")
-        );
-        assert_eq!(
-            shell_search_pattern("git grep -n --regexp=foo"),
-            Some("foo")
-        );
-        assert_eq!(shell_search_pattern("cd web && ag -- -dash"), Some("-dash"));
-        assert_eq!(shell_search_pattern("/usr/bin/grep x"), Some("x"));
-        assert_eq!(shell_search_pattern("git log --grep foo"), None);
-        assert_eq!(shell_search_pattern("ls | grep foo"), None);
-        assert_eq!(shell_search_pattern("rg -n"), None);
-    }
-
-    #[test]
-    fn plain_identifiers() {
-        assert_eq!(plain_identifier("cartTotal"), Some("cartTotal"));
-        assert_eq!(plain_identifier("\"cart_total\""), Some("cart_total"));
-        assert_eq!(plain_identifier(r"'\bCart2\b'"), Some("Cart2"));
-        assert_eq!(plain_identifier("tax"), None);
-        assert_eq!(plain_identifier("cart.*Total"), None);
-        assert_eq!(plain_identifier(r"\bcart"), None);
-        assert_eq!(plain_identifier("^cartTotal"), None);
-        assert_eq!(plain_identifier("$cartTotal"), None);
-        assert_eq!(plain_identifier("2cart"), None);
-        assert_eq!(plain_identifier("\"cart"), None);
-    }
-
-    #[test]
-    fn whole_reads() {
-        let read = |v: Value| whole_read_target("Read", &v).map(str::to_string);
-        assert_eq!(
-            read(json!({"file_path": "/r/a.ts"})).as_deref(),
-            Some("/r/a.ts")
-        );
-        assert_eq!(read(json!({"file_path": "/r/a.ts", "limit": 5})), None);
-        assert_eq!(read(json!({"file_path": "/r/a.ts", "offset": 5})), None);
-        let bash =
-            |c: &str| whole_read_target("Bash", &json!({ "command": c })).map(str::to_string);
-        assert_eq!(bash("cat src/a.ts").as_deref(), Some("src/a.ts"));
-        assert_eq!(bash("cd x && cat -n 'a.ts'").as_deref(), Some("a.ts"));
-        assert_eq!(bash("cat \"a b.ts\""), None);
-        assert_eq!(bash("cat a.ts b.ts"), None);
-        assert_eq!(bash("cat a.ts > b.ts"), None);
-        assert_eq!(bash("head a.ts"), None);
-    }
-
-    #[test]
     fn common_parents() {
         assert_eq!(
             common_parent(&[r"C:\u\.claude\projects\a", "C:/u/.claude/projects/ab"]),
             "C:/u/.claude/projects"
         );
         assert_eq!(common_parent(&["/x/a", "/y/b"]), "");
-    }
-
-    #[test]
-    fn absolute_paths() {
-        assert_eq!(absolute("d:/r", "src/a.ts"), "d:/r/src/a.ts");
-        assert_eq!(absolute("d:/r", "./src/A.ts"), "d:/r/src/a.ts");
-        assert_eq!(absolute("d:/r", r"D:\R\x.ts"), "d:/r/x.ts");
-        assert_eq!(absolute("d:/r", "/d/r/x.ts"), "d:/r/x.ts");
-        assert_eq!(absolute("/home/u/r", "/d/r/x.ts"), "/d/r/x.ts");
     }
 
     #[test]
@@ -1527,7 +1312,7 @@ mod tests {
             "a\nb\t\"q\" \\ /",
             "\u{e9}\u{4e2d}\u{1f600} \u{7f}\u{80}\u{7ff}\u{800}\u{ffff}",
         ] {
-            // Escaped (`é`, `😀`) and as raw UTF-8.
+            // Each UTF-16 code unit escaped, and as raw UTF-8.
             let escaped: String = text.encode_utf16().map(|u| format!("\\u{u:04x}")).collect();
             for literal in [json!(text).to_string(), format!("\"{escaped}\"")] {
                 assert_eq!(string_bytes(&literal), text.len() as u64, "{literal}");

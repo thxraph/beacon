@@ -397,6 +397,15 @@ pub fn symbols_of(store: &Store, blob_id: i64) -> Result<Vec<StoredSymbol>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Every symbol named exactly `name` (case-sensitive), of any blob, in row order, through the
+/// `symbol_name` index.
+pub fn symbols_named(store: &Store, name: &str) -> Result<Vec<StoredSymbol>> {
+    let sql = format!("SELECT {SYMBOL_COLUMNS} WHERE name = ?1 ORDER BY id");
+    let mut stmt = store.conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map([name], symbol_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The symbols of the indexed blobs `blobs` whose name contains `text`, ignoring ASCII case
 /// (what `name LIKE '%text%'` matches), in row order. Symbols are kept in memory per blob
 /// after the first call that needs them.

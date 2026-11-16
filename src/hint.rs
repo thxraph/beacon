@@ -9,10 +9,10 @@ use crate::locate;
 use crate::ops::Ops;
 use crate::pointer;
 use crate::profile::Repo;
+use crate::rules::{LARGE_READ_BYTES, MAX_DEFINITIONS, is_identifier};
 use crate::store::{self, File, SharedFiles, Store, StoredSymbol};
 use anyhow::{Result, bail};
 use serde_json::Value;
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -26,18 +26,17 @@ pub const NOTE_MAX: usize = 600;
 pub const BRIEF_MAX: usize = 1600;
 /// Most notes per session and agent.
 pub const NOTES_PER_AGENT: usize = 5;
-/// A whole read of a file larger than this, in bytes, gets a note.
-pub const LARGE: u64 = 16 * 1024;
 /// Pointer lines in a search note.
 const SEARCH_LINES: usize = 3;
-/// A name defined in more places than this is a common word (`note`, `release`): a search for
-/// it gets no note, and a brief leaves it out.
-pub const MAX_DEFINITIONS: usize = 5;
 /// Top-level symbols named in a read note.
 const READ_SYMBOLS: usize = 8;
 /// Names a brief looks up, and symbol lines it gives.
 const BRIEF_LOOKUPS: usize = 12;
 const BRIEF_SYMBOLS: usize = 8;
+/// Paths a brief considers.
+const BRIEF_PATHS: usize = 64;
+/// The part of a prompt a brief reads, in bytes.
+const PROMPT_PREFIX: usize = 64 * 1024;
 /// Longest pointer body in a note or brief, in characters.
 const BODY_CHARS: usize = 100;
 /// A session not seen for this long is dropped the next time any note is counted.
@@ -95,6 +94,11 @@ impl Hints {
 /// add, or null for nothing, and each text sent is logged; from the command line (`brief`
 /// without a session) it is always a line of text.
 pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
+    // The hook says how long it still waits; past that, nothing is sent, counted or logged,
+    // so a note it gave up on can be given at the next search.
+    let arrived = Instant::now();
+    let wait = params["wait_ms"].as_u64().map(Duration::from_millis);
+    let late = || wait.is_some_and(|w| arrived.elapsed() >= w);
     let Some(cwd) = params["cwd"].as_str() else {
         bail!("the request has no cwd");
     };
@@ -108,33 +112,66 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     }
     let agent = params["agent"].as_str().unwrap_or_default();
     let tool = params["tool"].as_str().unwrap_or_default();
-    let text = params["text"].as_str();
-    let name = params["name"].as_str();
-    let path = params["path"].as_str();
-    // A hook answers from the index as it is: a refresh could take longer than the hook waits.
-    let found = ops.with_repo(&checkout, session.is_none(), |store, repo| {
-        Ok(match (method, text, name, path) {
-            ("brief", Some(text), _, _) => brief(store, &checkout, repo, text)?.map(|b| (b, None)),
-            ("hint", _, Some(name), _) => {
+    // What the request asks, worked out before the store's lock is taken: nothing here needs
+    // the store, and a large prompt must not hold the lock.
+    let ask = match (method, &params["text"], &params["name"], &params["path"]) {
+        ("brief", Value::String(text), _, _) => {
+            let text = prefix(text, PROMPT_PREFIX);
+            Ask::Brief(names_in(text), paths_in(text, &checkout.root))
+        }
+        ("hint", _, Value::String(name), _) => {
+            // A search aimed only at folders outside the worktree is about another tree.
+            let paths: Vec<&str> = params["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !paths.is_empty() && !paths.iter().any(|p| within(&checkout.root, cwd, p)) {
+                return Ok(Value::Null);
+            }
+            Ask::Name(name)
+        }
+        ("hint", _, _, Value::String(raw)) => {
+            let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
+                return Ok(Value::Null);
+            };
+            Ask::Path(rel)
+        }
+        _ => bail!("{method} needs text, name or path"),
+    };
+    // A hook answers from the index as it is: a refresh could take longer than the hook waits;
+    // the worktree is brought up to date after the answer instead.
+    let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
+        let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
+        if late() {
+            return Ok(None);
+        }
+        Ok(match (&ask, code) {
+            (Ask::Brief(names, paths), Some(code)) => {
+                brief(store, repo, code, names, paths)?.map(|b| (b, None))
+            }
+            (Ask::Name(name), Some(code)) => {
                 let key = format!("name:{name}");
-                match session.is_some_and(|s| ops.hints.allowed(s, agent, &key)) {
-                    true => search_note(store, &checkout, repo, name)?.map(|n| (n, Some(key))),
+                match allowed(&key) {
+                    true => search_note(store, repo, code, name)?.map(|n| (n, Some(key))),
                     false => None,
                 }
             }
-            ("hint", _, _, Some(raw)) => {
-                let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
-                    return Ok(None);
-                };
+            (Ask::Path(rel), _) => {
                 let key = format!("path:{rel}");
-                match session.is_some_and(|s| ops.hints.allowed(s, agent, &key)) {
-                    true => read_note(store, &checkout, repo, &rel)?.map(|n| (n, Some(key))),
+                match allowed(&key) {
+                    true => read_note(store, &checkout, repo, rel)?.map(|n| (n, Some(key))),
                     false => None,
                 }
             }
-            _ => bail!("{method} needs text, name or path"),
+            (_, None) => None,
         })
     })?;
+    // The hook answered from the index as it is; the next one should find it up to date.
+    if session.is_some() {
+        ops.refresh_later(&checkout);
+    }
     let Some(session) = session else {
         return Ok(Value::String(found.map_or_else(
             || "nothing in the text names a file or symbol Beacon knows here".to_string(),
@@ -144,6 +181,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let Some((text, key)) = found else {
         return Ok(Value::Null);
     };
+    if late() {
+        return Ok(Value::Null);
+    }
     if let Some(key) = &key
         && !ops.hints.take(session, agent, key, Instant::now())
     {
@@ -165,38 +205,114 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     Ok(Value::String(text))
 }
 
-/// The code files `locate` may return (indexed, not hidden by the profile), by blob; built
-/// once per request.
-struct Code {
+/// What a `hint` or `brief` request asks about.
+enum Ask<'a> {
+    /// The names and the repo-relative paths a prompt names.
+    Brief(Vec<String>, Vec<String>),
+    /// A search for this name.
+    Name(&'a str),
+    /// A whole read of this repo-relative path.
+    Path(String),
+}
+
+/// Whether `path` (absolute) lies in the worktree at `root`, by its text with `.` and `..`
+/// resolved, ignoring case: under `root`, or under `cwd`, the folder the hook ran in, which is
+/// inside it. Globs and paths that do not exist yet count by their text.
+fn within(root: &str, cwd: &str, path: &str) -> bool {
+    let p = crate::profile::same_dir(&lexical(path));
+    [root, cwd].iter().any(|base| {
+        let b = crate::profile::same_dir(&lexical(base));
+        p.strip_prefix(&b)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// `path` with `/` separators and its `.` and `..` parts resolved.
+fn lexical(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let lead = if path.starts_with("//") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    format!("{lead}{}", parts.join("/"))
+}
+
+/// The start of `text`, at most `max` bytes, cut on a character boundary.
+fn prefix(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The code files of one worktree's effective view that `locate` may return (indexed, not
+/// hidden by the profile), by blob. The daemon keeps one per worktree while its profile and view
+/// stay the same.
+pub struct Code {
     files: SharedFiles,
     by_blob: HashMap<i64, Vec<usize>>,
-    blobs: Vec<i64>,
 }
 
 impl Code {
-    /// `None` when the worktree was never synced.
-    fn of(store: &Store, checkout: &Checkout, repo: &Repo) -> Result<Option<Code>> {
-        let Some(id) = store.worktree_id(&checkout.root)? else {
-            return Ok(None);
-        };
-        let files = store::files_shared(store, id)?;
+    /// The code files of the view of the worktree with id `worktree`.
+    pub fn of(store: &Store, worktree: i64, repo: &Repo) -> Result<Code> {
+        let files = store::files_shared(store, worktree)?;
         let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
         for (i, f) in files.iter().enumerate() {
-            if f.kind == "code" && f.indexed && !repo.hidden(&f.path) {
+            if locate::visible(f, repo, "code") {
                 by_blob.entry(f.blob_id).or_default().push(i);
             }
         }
-        let blobs = by_blob.keys().copied().collect();
-        Ok(Some(Code {
-            files,
-            by_blob,
-            blobs,
-        }))
+        Ok(Code { files, by_blob })
+    }
+
+    /// The symbols named exactly `name` in these files, each with every file holding its blob,
+    /// through the `symbol_name` index; in no particular order.
+    pub fn named(&self, store: &Store, name: &str) -> Result<Vec<(&File, StoredSymbol)>> {
+        let mut out = Vec::new();
+        for s in store::symbols_named(store, name)? {
+            for &i in self.by_blob.get(&s.blob_id).into_iter().flatten() {
+                out.push((&self.files[i], s.clone()));
+            }
+        }
+        Ok(out)
     }
 }
 
+/// The definitions of `name`: the symbols named exactly so in the code files of the worktree's
+/// effective view that `locate` may return, each with a file holding it; empty when the
+/// worktree was never synced. For many names of one worktree, build [`Code::of`] once and call
+/// [`Code::named`].
+pub fn definitions(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    name: &str,
+) -> Result<Vec<(File, StoredSymbol)>> {
+    let Some(id) = store.worktree_id(&checkout.root)? else {
+        return Ok(Vec::new());
+    };
+    let code = Code::of(store, id, repo)?;
+    let found = code.named(store, name)?;
+    Ok(found.into_iter().map(|(f, s)| (f.clone(), s)).collect())
+}
+
 /// `locate`'s ranking of the code symbols named exactly `name` (with `parent`, only methods of
-/// it): the order its stage 1 gives them, best first.
+/// it): the order its stage 1 gives them, best first, one per file and line.
 fn exact(
     store: &Store,
     repo: &Repo,
@@ -212,38 +328,27 @@ fn exact(
         .filter(|m| locate::picks(m, &terms))
         .map(|m| m.name.as_str())
         .collect();
-    let lower = name.to_lowercase();
-    let mut hits = Vec::new();
-    for s in store::symbols_named_like_in(store, &code.blobs, name)? {
-        if s.name != name || parent.is_some_and(|p| s.parent.as_deref() != Some(p)) {
-            continue;
-        }
-        for &i in &code.by_blob[&s.blob_id] {
-            let f = &code.files[i];
-            // As `locate` scores a name hit: the path naming the term, a picked module.
-            let mut score = 0;
-            if f.path.to_lowercase().contains(&lower) {
-                score += 8;
-            }
-            if repo
+    let mut hits: Vec<(i32, &File, StoredSymbol)> = code
+        .named(store, name)?
+        .into_iter()
+        .filter(|(_, s)| parent.is_none_or(|p| s.parent.as_deref() == Some(p)))
+        .map(|(f, s)| {
+            let in_picked = repo
                 .module_of(&f.path)
-                .is_some_and(|m| picked.contains(&m.name.as_str()))
-            {
-                score += locate::PICKED_BONUS;
-            }
-            hits.push((score, f.clone(), s.clone()));
-        }
-    }
+                .is_some_and(|m| picked.contains(&m.name.as_str()));
+            let score = locate::place_bonus(&f.path.to_lowercase(), &terms, in_picked);
+            (score, f, s)
+        })
+        .collect();
     hits.sort_by(|(sa, fa, a), (sb, fb, b)| {
-        (Reverse(sa), Reverse(a.exported))
-            .cmp(&(Reverse(sb), Reverse(b.exported)))
-            .then(fa.path.len().cmp(&fb.path.len()))
-            .then(fa.path.cmp(&fb.path))
-            .then(a.start.cmp(&b.start))
+        locate::by_rank(
+            (*sa, a.exported, fa, a.start),
+            (*sb, b.exported, fb, b.start),
+        )
     });
     let mut kept = HashSet::new();
-    hits.retain(|(_, f, s)| kept.insert((f.path.clone(), s.start)));
-    Ok(hits.into_iter().map(|(_, f, s)| (f, s)).collect())
+    hits.retain(|(_, f, s)| kept.insert((f.path.as_str(), s.start)));
+    Ok(hits.into_iter().map(|(_, f, s)| (f.clone(), s)).collect())
 }
 
 /// A symbol's pointer line, its body without the doc and cut to `BODY_CHARS`.
@@ -254,6 +359,19 @@ fn line(f: &File, s: &StoredSymbol) -> String {
         None => body,
     };
     pointer::format(&f.path, s.start, s.end, &body, &f.hash)
+}
+
+/// A symbol's line in a brief: its place, kind and the name the prompt gave, nothing of its
+/// text. A brief stands in a subagent's prompt, where the task stands, so it carries no
+/// signature, initialiser or string from the repo's files.
+fn brief_line(f: &File, s: &StoredSymbol, word: &str) -> String {
+    pointer::format(
+        &f.path,
+        s.start,
+        s.end,
+        &format!("{} {word}", s.kind),
+        &f.hash,
+    )
 }
 
 /// `1 more definition`, `2 more definitions of <name>`.
@@ -273,16 +391,8 @@ fn range(f: &File, s: &StoredSymbol) -> String {
 /// The note beside a search for `name`, when it is the exact name of a symbol in the
 /// worktree's code defined in at most `MAX_DEFINITIONS` places: up to three pointer lines,
 /// best first, within `NOTE_MAX` bytes.
-pub(crate) fn search_note(
-    store: &Store,
-    checkout: &Checkout,
-    repo: &Repo,
-    name: &str,
-) -> Result<Option<String>> {
-    let Some(code) = Code::of(store, checkout, repo)? else {
-        return Ok(None);
-    };
-    let hits = exact(store, repo, &code, name, None)?;
+fn search_note(store: &Store, repo: &Repo, code: &Code, name: &str) -> Result<Option<String>> {
+    let hits = exact(store, repo, code, name, None)?;
     if hits.len() > MAX_DEFINITIONS {
         return Ok(None);
     }
@@ -309,7 +419,7 @@ pub(crate) fn search_note(
 }
 
 /// The note beside a whole read of `path`, when it is an indexed code or test file of the
-/// view larger than `LARGE`: its line count and up to eight top-level symbols with their
+/// view larger than `LARGE_READ_BYTES`: its line count and up to eight top-level symbols with their
 /// lines, within `NOTE_MAX` bytes.
 pub(crate) fn read_note(
     store: &Store,
@@ -333,7 +443,7 @@ pub(crate) fn read_note(
             .query_row("SELECT size FROM blob WHERE id = ?1", [f.blob_id], |r| {
                 r.get(0)
             })?;
-    if size.is_none_or(|b| b as u64 <= LARGE) {
+    if size.is_none_or(|b| b as u64 <= LARGE_READ_BYTES) {
         return Ok(None);
     }
     let top: Vec<StoredSymbol> = store::symbols_of(store, f.blob_id)?
@@ -372,18 +482,16 @@ pub(crate) fn read_note(
 /// The block for a subagent's prompt `text`: what Beacon knows about the files and symbols it
 /// names, starting with `MARKER`, within `BRIEF_MAX` bytes; `None` when it names nothing
 /// Beacon knows. Shared by the hook and `beacon brief`.
-pub fn brief(
+fn brief(
     store: &Store,
-    checkout: &Checkout,
     repo: &Repo,
-    text: &str,
+    code: &Code,
+    names: &[String],
+    paths: &[String],
 ) -> Result<Option<String>> {
-    let Some(code) = Code::of(store, checkout, repo)? else {
-        return Ok(None);
-    };
     // The view is in path order (byte order, as SQLite sorts it).
     let files = &code.files;
-    let named: Vec<&File> = paths_in(text, &checkout.root)
+    let named: Vec<&File> = paths
         .iter()
         .filter_map(|p| {
             let i = files.binary_search_by(|f| f.path.as_str().cmp(p)).ok()?;
@@ -392,12 +500,12 @@ pub fn brief(
         .filter(|f| !repo.never_indexed(&f.path))
         .collect();
     let mut symbols = Vec::new();
-    for word in names_in(text).iter().take(BRIEF_LOOKUPS) {
+    for word in names {
         let (parent, name) = match word.split_once('.') {
             Some((p, n)) => (Some(p), n),
             None => (None, word.as_str()),
         };
-        let hits = exact(store, repo, &code, name, parent)?;
+        let hits = exact(store, repo, code, name, parent)?;
         if hits.len() > MAX_DEFINITIONS {
             continue;
         }
@@ -437,8 +545,12 @@ pub fn brief(
     let mut symbol_lines: Vec<String> = symbols
         .iter()
         .map(|(f, s, word, more)| match more {
-            0 => line(f, s),
-            n => format!("{}\n  ({})", line(f, s), more_definitions(*n, word)),
+            0 => brief_line(f, s, word),
+            n => format!(
+                "{}\n  ({})",
+                brief_line(f, s, word),
+                more_definitions(*n, word)
+            ),
         })
         .collect();
     let mut file_lines: Vec<String> = named
@@ -448,12 +560,25 @@ pub fn brief(
             None => format!("{}: {} lines", f.path, f.lines),
         })
         .collect();
+    // Only as many file lines as could fit at all.
+    let mut room = BRIEF_MAX;
+    file_lines.retain(|l| match room.checked_sub(l.len() + 1) {
+        Some(left) => {
+            room = left;
+            true
+        }
+        None => {
+            room = 0;
+            false
+        }
+    });
     let module_line = module.map(|m| {
+        // The profile's placeholder is for Beacon's own runs; a subagent gets the words.
         let test = repo
             .profile
             .as_ref()
             .and_then(|l| l.profile.tests.command.as_deref())
-            .map(|c| format!("; tests run with {c}"))
+            .map(|c| format!("; tests run with {}", c.replace("{files}", "<test files>")))
             .unwrap_or_default();
         format!("Most of it is in module {m}: its pack is `pack {m}`{test}.")
     });
@@ -491,11 +616,13 @@ const EDGES: &[char] = &[
     '`', '\'', '"', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '.', '!', '?', '*',
 ];
 
-/// The repo-relative paths a prompt names: words holding `/` or `\`, without surrounding
-/// punctuation, a leading `./`, a trailing `:line` or `:start-end`, or the worktree's root.
+/// The repo-relative paths a prompt names, at most `BRIEF_PATHS`: words holding `/` or `\`,
+/// without surrounding punctuation, a leading `./`, a trailing `:line` or `:start-end`, or the
+/// worktree's root.
 pub(crate) fn paths_in(text: &str, root: &str) -> Vec<String> {
-    let root = format!("{}/", root.to_lowercase());
+    let root = format!("{root}/");
     let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for word in text.split_whitespace() {
         let w = word.trim_start_matches(|c| c != '.' && EDGES.contains(&c));
         let mut w = w.trim_end_matches(EDGES).replace('\\', "/");
@@ -508,24 +635,31 @@ pub(crate) fn paths_in(text: &str, root: &str) -> Vec<String> {
         {
             w = p.to_string();
         }
-        if w.to_lowercase().starts_with(&root) {
-            w = w[root.len()..].to_string();
+        if let Some(rest) = strip_prefix_ignoring_case(&w, &root) {
+            w = rest.to_string();
         }
         let w = w.strip_prefix("./").unwrap_or(&w).to_string();
-        if !w.is_empty() && !out.contains(&w) {
+        if !w.is_empty() && seen.insert(w.clone()) {
             out.push(w);
+            if out.len() == BRIEF_PATHS {
+                break;
+            }
         }
     }
     out
 }
 
-/// Whether `w` is a plain identifier: a letter or `_`, then letters, digits and `_`.
-pub fn is_identifier(w: &str) -> bool {
-    let mut chars = w.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+/// `w` without `prefix` at its start, compared character by character ignoring case; cut where
+/// the match ends in `w` itself, since a lower-cased character can be longer or shorter.
+fn strip_prefix_ignoring_case<'a>(w: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut rest = w.chars();
+    for p in prefix.chars() {
+        let c = rest.next()?;
+        if !c.to_lowercase().eq(p.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(rest.as_str())
 }
 
 /// An identifier or `Class.method` of at least four characters.
@@ -553,25 +687,27 @@ fn looks_like_code(w: &str) -> bool {
     camel || snake
 }
 
-/// The names a prompt may mean as symbols, in the order they are looked up: backticked
-/// names first (a trailing `()` dropped), then code-like words of the running text, each once.
+/// The names a prompt may mean as symbols, in the order they are looked up, at most
+/// `BRIEF_LOOKUPS`: backticked names first (a trailing `()` dropped), then code-like words of
+/// the running text, each once.
 pub(crate) fn names_in(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |w: &str| {
         if is_name(w) && !out.iter().any(|o| o == w) {
             out.push(w.to_string());
         }
+        out.len() == BRIEF_LOOKUPS
     };
     for (i, quoted) in text.split('`').enumerate() {
-        if i % 2 == 1 {
-            push(quoted.trim().trim_end_matches("()"));
+        if i % 2 == 1 && push(quoted.trim().trim_end_matches("()")) {
+            return out;
         }
     }
     let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'));
     for w in words {
         let w = w.trim_matches('.');
-        if looks_like_code(w) {
-            push(w);
+        if looks_like_code(w) && push(w) {
+            break;
         }
     }
     out
@@ -616,6 +752,34 @@ mod tests {
                 "mod5Fn9"
             ]
         );
+    }
+
+    /// A path under a root whose lower case is longer (`İ`) or shorter (the Kelvin sign) is cut
+    /// where the root ends in the word itself (third audit H7).
+    #[test]
+    fn a_root_that_changes_length_in_lower_case() {
+        assert_eq!(paths_in("/r/İx/ürün/a.ts", "/r/İx"), ["ürün/a.ts"]);
+        assert_eq!(paths_in("see /r/İx/src/b.ts", "/r/İx"), ["src/b.ts"]);
+        assert_eq!(paths_in("/r/\u{212A}x/src/b.ts", "/r/kx"), ["src/b.ts"]);
+        assert_eq!(paths_in("/r/other/b.ts", "/r/İx"), ["/r/other/b.ts"]);
+    }
+
+    /// A prompt of 1.5 MB of distinct names, or naming 20,000 files, costs a bounded time: the
+    /// names stop at the lookups a brief makes, the paths at `BRIEF_PATHS` (third audit H1).
+    #[test]
+    fn a_huge_prompt_is_read_in_bounded_time() {
+        let names: String = (0..100_000).map(|i| format!("someName{i} ")).collect();
+        assert!(names.len() > 1_000_000);
+        let files: String = (0..20_000)
+            .map(|i| format!("packages/p{}/src/file{i}.ts\n", i % 40))
+            .collect();
+        let start = Instant::now();
+        assert_eq!(names_in(&names).len(), BRIEF_LOOKUPS);
+        assert_eq!(paths_in(&files, "/r").len(), BRIEF_PATHS);
+        assert_eq!(paths_in(&names, "/r").len(), 0);
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(500), "took {took:?}");
+        assert_eq!(prefix("aé", 2), "a");
     }
 
     #[test]

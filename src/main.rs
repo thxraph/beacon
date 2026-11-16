@@ -287,6 +287,9 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
             beacon::daemon::write_log(&home.join("daemon.log"), &format!("error: {e:#}"));
         })?;
         let ops = std::sync::Arc::new(ops);
+        // What the pre-tool hook asked about is brought up to date outside its requests.
+        let worker = std::sync::Arc::clone(&ops);
+        std::thread::spawn(move || worker.refresh_queued());
         // For tests only: with BEACON_TEST_SLEEP set, `test.sleep` holds a request `ms` long.
         let sleep = std::env::var_os("BEACON_TEST_SLEEP").is_some();
         let gate = std::sync::Arc::clone(&ops.gate);

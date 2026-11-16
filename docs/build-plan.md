@@ -145,9 +145,9 @@ Added on 2026-11-16 from three requests of the user: "can we give the web ui a n
 | Wave | Builds | Why | Result | Status |
 | --- | --- | --- | --- | --- |
 | 11.0 Favicon and loading line | `assets/ui/favicon.svg` (the header's beacon mark, amber on a dark tile) served at `/favicon.svg`; a `Loading…` line in every view once an answer takes more than 300 ms, and after 3 s a sentence that the daemon may be indexing | The tab had no icon; an empty panel while the daemon is slow reads as "nothing there" | Merged on 2026-11-16 (414 tests on Windows, 413 on Linux). The loading line lives in `attempt()` in `app.js`, which every view's first load already went through, so no view changed. Seen in headless screenshots with `api()` slowed by 5 s: `Loading…` at 1 s, the longer sentence at 4 s, the list afterwards. Not looked into: why the page waited so long after the daemon restart | Done |
-| 11.1 The graph in 3D | `assets/ui/graph3d.js`: a hand-written WebGL2 renderer (no library; the page loads nothing from elsewhere) and the four levels drawn in 3D: shaded nodes, pulses along edges in the dependency direction, fog, labels on an overlay canvas, orbit, zoom, pan, camera flights between levels, keyboard. The 2D drawing stays as the fallback and behind a `2D / 3D` switch; the lists and the address do not change | The user's request | Merged on 2026-11-16 (419 tests on Windows, 418 on Linux), decision [0035](decisions/0035-graph-in-3d.md). `graph3d.js` is 1,071 lines: one draw call per kind of thing, one canvas and context for every scene. Measured through the renderer's API on this machine's GPU (RTX 3080 Ti): 60 fps for 3,000 nodes with 10,000 edges and for 20,000 points in 40 groups; no integrated GPU was measured. Checked by script in headless Edge on synthetic repos (input, keyboard, 2D fallback, context loss, reduced motion, no leaks over 50 level changes). Then seen on monorepo (scratch home): the module graph holds up; **a large module's 200 files collapse into a speck** between beams to the other modules, and a hub file's 41 symbols overlap on their ring. Both are being fixed on the 11.3 branch | Done, two fixes open |
+| 11.1 The graph in 3D | `assets/ui/graph3d.js`: a hand-written WebGL2 renderer (no library; the page loads nothing from elsewhere) and the four levels drawn in 3D: shaded nodes, pulses along edges in the dependency direction, fog, labels on an overlay canvas, orbit, zoom, pan, camera flights between levels, keyboard. The 2D drawing stays as the fallback and behind a `2D / 3D` switch; the lists and the address do not change | The user's request | Merged on 2026-11-16 (419 tests on Windows, 418 on Linux), decision [0035](decisions/0035-graph-in-3d.md). `graph3d.js` is 1,071 lines: one draw call per kind of thing, one canvas and context for every scene. Measured through the renderer's API on this machine's GPU (RTX 3080 Ti): 60 fps for 3,000 nodes with 10,000 edges and for 20,000 points in 40 groups; no integrated GPU was measured. Checked by script in headless Edge on synthetic repos (input, keyboard, 2D fallback, context loss, reduced motion, no leaks over 50 level changes). Then seen on monorepo (scratch home): the module graph holds up; **a large module's 200 files collapse into a speck** between beams to the other modules, and a hub file's 41 symbols overlap on their ring. Both were fixed with 11.3 and seen fixed on monorepo | Done |
 | 11.2 Map and changed methods | `graph.map` (every code and test file with its module, kind and import counts, and the import edges among them, in one answer) and `graph.changed` (the files the working tree changed against `HEAD`); `beacon graph map` and `beacon graph changed` | The data for 11.3 | Merged on 2026-11-16 (419 tests on Windows, 418 on Linux). On the 10,000-file corpus a warm `graph.map` takes 61 ms in the daemon and its answer is 1.5 MB (10,100 files, 39,992 links); at most 20,000 files, most connected first. `graph.changed` uses the comparison of `impact --changed` (`impact::against_head`): an untracked file git does not ignore counts as added. Not yet run on a real repo | Done |
-| 11.3 Repo map and overlays | A level above the modules: the whole repo as one scene, each module a cluster of its files. Two overlays worked out in the page from `graph.map`: the impact radius of a chosen file or module (what depends on it, coloured by distance) and the working tree's changed files with their users | "Add the functionality you see fit": the map answers where things are, the overlays answer Beacon's own question, what a change touches | | In progress |
+| 11.3 Repo map and overlays | A level above the modules: the whole repo as one scene, each module a cluster of its files. Two overlays worked out in the page from `graph.map`: the impact radius of a chosen file or module (what depends on it, coloured by distance) and the working tree's changed files with their users | "Add the functionality you see fit": the map answers where things are, the overlays answer Beacon's own question, what a change touches | Merged on 2026-11-16 (419 tests on Windows, 418 on Linux; the page only). The map is the tab's opening level in 3D (`level=map`); `&impact=users` or `needs` and `&changed=1` in the address. On a generated 20,000-file repo: layout 35 to 41 ms in the page, the impact walk under 1.5 ms, 60 fps on this machine's GPU, about 4 s from address to a ready map (a 4.2 MB answer). Counts of both overlays checked by script against an independent count from the `graph.map` JSON. Seen on monorepo (scratch home): the map reads at a glance, a large module's 200 files now fill the canvas, the impact of a module lights its dependents by distance. The fan of impact lines into the `no module` cloud is heavy. Not seen by a person in a visible browser before the merge | Done |
 
 ## The third audit
 
@@ -155,9 +155,97 @@ Added on 2026-11-16 on the user's request ("audit everything since the last audi
 
 | Step | What | Result | Status |
 | --- | --- | --- | --- |
-| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | | R, H and M in progress; W waiting for 11.3 |
-| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | | Planned |
+| 12.1 Review | Four reviewers, one per area, each in its own worktree and reproducing what it can: R, import resolution (`tsconfig` aliases), `impact --changed`, `graph.map` and `graph.changed`; H, the pre-tool hook, notes, subagent briefs and their install; M, the misses report, its panel in the page, the loading line and the favicon; W, the Graph tab in 3D with the repo map and overlays (starts when wave 11.3 is merged, since that code is still changing) | H: 18 findings (1 high), M: 14 (1 high), R: 12 (2 high), W: 24 (2 high); 68 in all, listed below | Done |
+| 12.2 Fixes | Opus builders, one per area: each bug with a test that fails first; duplication removed with the tests passing before and after; speed with a measurement before and after | Started: `fix/audit3-hook` (H1 to H18, and the shared command rules: M1, M6, M9) and `fix/audit3-misses` (the rest of M; M3 and M7 after the hook branch is merged, on its exact-name lookup) `fix/audit3-resolution` (R1 to R12) and `fix/audit3-page` (W1 to W24) | In progress |
 | 12.3 Check | The three checks on both systems on the merged result; answers on a real repo compared between the builds before and after, in scratch homes | | Planned |
+
+Findings of the third audit, by id (kind, severity). The reviewers' full texts, with the reproductions, were in the session's scratch folder and went to the fix builders; the fix commits name the ids.
+
+H, the pre-tool hook:
+
+- **H1** (bug, high): A large `Agent` prompt makes `brief` hold the daemon's lock for seconds to minutes
+- **H2** (bug, medium): A note the hook gave up on is counted, logged and never delivered
+- **H3** (bug, medium): A whole read of a path on an unreachable network host blocks the hook for up to 42 s
+- **H4** (bug, medium): `cd sub && cat file` gets a note about another file, and a search aimed at another folder gets this repo's note
+- **H5** (bug, medium): A brief puts up to 100 characters of repository text per symbol into the subagent's prompt, and the hook approves the changed call
+- **H6** (bug, medium): The hook never syncs or refreshes: an unsynced worktree gets nothing, and notes state positions from an index of unbounded age
+- **H7** (bug, medium): `brief` panics on a repo under a folder whose name changes length in lower case, and misses absolute paths there
+- **H8** (test, medium): The pre-tool tests fail when the machine is busy: they assert a note that the 150 ms limit drops
+- **H9** (speed, medium): Every `hint` and `brief` rebuilds a map of the whole view and scans every symbol name for an exact match
+- **H10** (duplication, medium): `src/misses.rs` and `src/hook.rs` each parse "a search for one plain name" and "a whole read", and they disagree
+- **H11** (duplication, low): `hint::exact` and `Code::of` restate `locate`'s scope filter and ranking
+- **H12** (bug, low): An option value the hook does not know is taken as the search pattern
+- **H13** (bug, low): `beacon init` panics on a `hooks.<event>` entry that is not an object, and writes `"hooks": null` into a user's group that has no handlers
+- **H14** (bug, low): `doctor` says the `PreToolUse` hook is ok when `init` would rewrite it
+- **H15** (bug, low): On Windows a `cat` of a Git Bash path gets no note, and the `PowerShell` tool is not covered at all
+- **H16** (bug, low): A brief gives the test command with its `{files}` placeholder
+- **H17** (docs, low): After install into a folder with no settings and then uninstall, empty entries stay and the backups hold Beacon's own entries
+- **H18** (duplication, low): Test helpers copied again in `tests/hook.rs`
+
+R, import resolution, `impact --changed`, `graph.map` and `graph.changed`:
+
+- **R1** (bug, high): `impact --changed` says `no test covers the change` when a file's symbols were only removed, when it no longer parses, or when it was deleted or renamed
+- **R2** (bug, high): Inside the refresh window `impact --changed` and `graph.changed` answer from before the edit: `nothing changed against HEAD` right after a change
+- **R3** (bug, medium): `impact --changed` reads a `never_index` file's content at `HEAD` and prints its symbol names
+- **R4** (speed, medium): `impact --changed` scans the whole view once per changed symbol and repeats all its work on every call, holding the daemon's lock
+- **R5** (speed, medium): A changed TS/JS file over the indexer's 1 MB limit has its `HEAD` blob parsed in full on every call, and the result thrown away
+- **R6** (bug, medium): Aliases set in a config that the folder's `tsconfig.json` only references are not resolved (create-vue's and Vite's layout)
+- **R7** (bug, low): A `paths` pattern that matches but names no file goes on to `baseUrl`; TypeScript stops there, and the decision says this follows TypeScript
+- **R8** (speed, low): `graph.map` copies its whole answer once more before returning it
+- **R9** (speed, low): Each non-relative import is compared with every exact `paths` key in turn
+- **R10** (duplication, low): `impact/changed.rs` writes again what `impact.rs` already has
+- **R11** (duplication, low): Three more things done twice around the graphs
+- **R12** (test (dead code), low): `Graph::entries()` and the `entries` field it returns have no caller
+
+Found sound by R: the tsconfig parser (comments, trailing commas, a BOM, an `extends` cycle), the nearest config per worktree and both graphs following a config edit, `against_head` against `git status` in every state tried, the symbol comparison, the budget of `impact --changed`, `graph.map` against `graph.modules` and `graph.module`, the refusal of a relative `BEACON_HOME`.
+
+W, the Graph tab in 3D:
+
+- **W1** (bug, high): With reduced motion, choosing a node blanks the 3D scene
+- **W2** (bug, high): Every visit to the map or a module level leaves a document listener that holds the whole answer and scene
+- **W3** (bug, medium): A late `graph.changed` answer rewrites the address of a view that was left
+- **W4** (bug, medium): The module level opens with none of its lines, and the Lines choice is undone by every overlay update
+- **W5** (bug, medium): On the module level the overlays vanish from the drawing after a 2D/3D switch, and the impact's start file is in no address
+- **W6** (speed, medium): Every overlay update rebuilds and re-uploads every edge
+- **W7** (speed, medium): The Changed panel lists every changed file with no cut and is rebuilt on every choice
+- **W8** (speed, medium): With lines shown the loop never idles; on software GL the opening view takes twelve cores for about one frame a second
+- **W9** (test, medium): No check of the 3D page is kept in the repo, and two of the builder's assertions cannot fail
+- **W10** (speed, low): The module layout compares all pairs for 300 steps with no limit on modules, on the map and again on the modules level
+- **W11** (speed, low): The module level computes the 2D force layout while 3D is shown; the file and symbol levels build their SVG
+- **W12** (bug, low): After a context loss, what the tab shows depends on when the level's answer arrives
+- **W13** (bug, low): Choosing a search result on the map with ArrowDown and Enter drops the focus to the body
+- **W14** (bug, low): Escape clears the choice in the view but not in `mount`; a 2D/3D switch chooses the module again
+- **W15** (bug, low): On the map drawn in 2D, choosing a module makes the `3D` button open the module graph, not the map
+- **W16** (bug, low): A key the canvas does not handle cancels the slow turn until the next input
+- **W17** (bug, low): Three fingers on the canvas send the scene spinning
+- **W18** (bug, low): The 3D view does not fit again when its box changes, and does not follow the pixel ratio while the loop sleeps
+- **W19** (bug, low): Overlay results are not announced, the 3D view has no keyboard pan, and the canvas says it is an image
+- **W20** (docs, low): Sentences that say the wrong thing
+- **W21** (bug, low): The map's legend lists every kind, grey after the fifth, and shell names and legend entries are not clipped
+- **W22** (duplication, low): Duplication
+- **W23** (speed, low): Work done again every frame or every view that could be done once
+- **W24** (docs, low): Dead code from today's waves
+
+Found sound by W: every name stays text on all five levels (lists, label canvas, tooltips, address), no inline style, `eval` or remote load, no randomness in layouts; degenerate answers (0 or 1 file, 300 modules, self and mutual links) give no NaN; the impact counts equal an independent walk in both directions; GL objects are flat over 100 level changes, repo switches and 2D/3D switches; the fallbacks (WebGL2 refused, context lost and restored); addresses typed by hand and history. Seen outside its area: the page never aborts the calls of a route it left; `beacon graph map --json | head` panics on the closed pipe.
+
+M, the misses report and the page's additions of wave 11.0:
+
+- **M1** (bug, high): Rules 1 and 2 give a call the output of the whole command line, so `cat small.ts && <anything loud>` is a large whole read
+- **M2** (bug, medium): Rule 4 takes a Beacon `read` of any file with the same extension as following the answer
+- **M3** (bug, medium): A name counts as "known to Beacon" when `locate` would not return it, and the top list shows the size of `nothing found` as Beacon's answer
+- **M4** (bug, medium): With two actions on one message line, an error is shown as a grey loading status and then erased
+- **M5** (bug, medium): One transcript that disappears or cannot be opened aborts the whole report
+- **M6** (bug, medium): Rule 1 misses searches that use `--exclude-dir`, `--iglob`, `--max-depth` or `grep.exe`
+- **M7** (speed, medium): The report reads every symbol of every synced worktree before it looks at a log: 145 ms per worktree per 90,000 symbols
+- **M8** (bug, medium): One misses file the page cannot use hides the whole Token use tab, the baseline included
+- **M9** (duplication, medium): The rules for "a search for one known name" and "a whole read" exist twice and have drifted
+- **M10** (bug, low): The same records in two transcript files are counted twice
+- **M11** (speed, low): Files with no record in the window are parsed in full
+- **M12** (bug, low): Memory is about twice the longest line per thread, with no cap: 3.9 GB for eight files of one 256 MB line
+- **M13** (duplication, low): Small helpers copied instead of shared
+- **M14** (docs, low): Docs and behaviour that disagree
+
+Found sound by H: the hook never breaks a call (exit 0, empty stderr, at most one JSON line for every malformed or hostile input), gives up in time against hung and stopping daemons on both systems, never starts a daemon, keeps every field of the tool input in `updatedInput`, and installs beside a user's own hooks. Found sound by M: hostile log lines, the read-only opens, what the report holds (names and paths, no log content), hostile report strings shown as text in the page, the loading line with a single action.
 
 ## What was learned about monorepo
 

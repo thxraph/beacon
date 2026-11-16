@@ -5,13 +5,54 @@ use beacon::client::Client;
 use beacon::daemon::spawn::is_alive;
 use beacon::store::Store;
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// The built `beacon` binary.
 pub fn exe() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_beacon"))
+}
+
+/// Runs the built binary in `dir` with the Beacon home `home`.
+pub fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(exe())
+        .args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap()
+}
+
+/// The pre-tool hook's wait for tests that assert the daemon's answer: long, so a busy machine
+/// does not make it give up (`BEACON_TEST_HOOK_WAIT_MS`, docs/development.md).
+pub const HOOK_WAIT: Option<&str> = Some("10000");
+
+/// Runs `beacon hook <event>` with the Beacon home `home` and `stdin`; with `wait`, the pre-tool
+/// hook waits that many milliseconds for the daemon instead of its 150. Asserts it exited 0
+/// with nothing on stderr.
+pub fn hook(home: &Path, event: &str, stdin: &str, wait: Option<&str>) -> Output {
+    let mut cmd = Command::new(exe());
+    cmd.args(["hook", event])
+        .env("BEACON_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ms) = wait {
+        cmd.env("BEACON_TEST_HOOK_WAIT_MS", ms);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    out
 }
 
 /// Runs git in `dir`, asserts it succeeded and returns its trimmed stdout.
