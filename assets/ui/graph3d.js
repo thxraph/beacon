@@ -57,18 +57,22 @@ window.beaconGraph3d = (function () {
     // Nodes: a camera-facing quad per node; the fragment shader casts a ray at the sphere, so
     // the outline, the shading and the depth are those of a real sphere.
     nodeV: HEAD + 'layout(location=0) in vec2 aQ; layout(location=1) in vec3 aPos; layout(location=2) in vec4 aStyle;' +
-      'layout(location=3) in float aBright; layout(location=4) in float aState;' +
+      'layout(location=3) in vec2 aMark; layout(location=4) in float aState;' +
       'uniform mat4 uView, uProj; uniform float uHalo;' +
-      'out vec2 vQ; out vec3 vC; out float vR; out vec3 vCol; out float vB; out float vS; out float vK;' +
+      'out vec2 vQ; out vec3 vC; out float vR; out vec3 vCol; out float vB; out float vS; out float vK; out float vRing;' +
       'void main() { float r = aStyle.w; vec4 c = uView * vec4(aPos, 1.0);' +
-      ' float k = uHalo > 0.5 ? (aState > 1.5 ? 4.6 : aState > 0.5 ? 3.4 : 3.0) : 1.3;' +
-      ' vQ = aQ; vC = c.xyz; vR = r; vCol = aStyle.rgb; vB = aBright; vS = aState; vK = k;' +
+      ' float k = uHalo > 0.5 ? (aState > 1.5 ? 4.6 : aState > 0.5 ? 3.4 : 3.0) : (aMark.y > 0.5 ? 1.75 : 1.3);' +
+      ' vQ = aQ; vC = c.xyz; vR = r; vCol = aStyle.rgb; vB = aMark.x; vS = aState; vK = k; vRing = aMark.y;' +
       ' if (r <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }' +
       ' gl_Position = uProj * vec4(c.xy + aQ * r * k, c.z, 1.0); }',
-    nodeF: HEAD + FOG + 'in vec2 vQ; in vec3 vC; in float vR; in vec3 vCol; in float vB; in float vS; in float vK;' +
-      'uniform mat4 uProj; uniform float uMix, uFade; out vec4 o;' +
+    nodeF: HEAD + FOG + 'in vec2 vQ; in vec3 vC; in float vR; in vec3 vCol; in float vB; in float vS; in float vK; in float vRing;' +
+      'uniform mat4 uProj; uniform float uMix, uFade; uniform vec3 uRing; out vec4 o;' +
       'void main() { vec3 p = vec3(vC.xy + vQ * vR * vK, vC.z); vec3 d = normalize(p); float b = dot(d, vC);' +
-      ' float h = b * b - (dot(vC, vC) - vR * vR); if (h < 0.0) discard;' +
+      ' float h = b * b - (dot(vC, vC) - vR * vR);' +
+      // A marked node has a ring around its outline, at the depth of its middle.
+      ' if (h < 0.0) { float q = length(vQ) * vK; if (vRing < 0.5 || q < 1.25 || q > 1.6) discard;' +
+      '  vec4 cc = uProj * vec4(vC, 1.0); gl_FragDepth = cc.z / cc.w * 0.5 + 0.5;' +
+      '  vec3 rc = mix(uRing, uBg, fogAt(-vC.z) * 0.6); o = vec4(mix(uBg, rc, uFade), 1.0); return; }' +
       ' vec3 hit = d * (b - sqrt(h)); vec3 n = (hit - vC) / vR; vec4 cl = uProj * vec4(hit, 1.0);' +
       ' gl_FragDepth = cl.z / cl.w * 0.5 + 0.5;' +
       ' vec3 L = normalize(vec3(-0.45, 0.65, 0.6)); vec3 V = -d; float nl = dot(n, L);' +
@@ -78,7 +82,7 @@ window.beaconGraph3d = (function () {
       ' if (vS > 1.5) col += rim * 0.9 + vec3(0.06);' +
       ' col = mix(col, uBg, fogAt(-hit.z) * 0.8); col = mix(col, uBg, vS < 0.5 ? uMix * 0.74 : 0.0);' +
       ' o = vec4(mix(uBg, col, uFade), 1.0); }',
-    haloF: HEAD + FOG + 'in vec2 vQ; in vec3 vC; in float vR; in vec3 vCol; in float vB; in float vS; in float vK;' +
+    haloF: HEAD + FOG + 'in vec2 vQ; in vec3 vC; in float vR; in vec3 vCol; in float vB; in float vS; in float vK; in float vRing;' +
       'uniform float uMix, uFade; out vec4 o;' +
       'void main() { float d2 = dot(vQ, vQ); if (d2 > 1.0) discard;' +
       ' float base = vS > 1.5 ? 1.0 : vS > 0.5 ? 0.45 : 0.3; float away = max(sqrt(d2) * vK - 1.0, 0.0);' +
@@ -105,28 +109,29 @@ window.beaconGraph3d = (function () {
       ' vS = t * len; vCol = aCol; vKind = aInfo.w; vState = aState; vW = aInfo.z;' +
       ' vFog = fogAt(-(uView * vec4(bez(t, c), 1.0)).z); vPhase = fract(float(gl_InstanceID) * 0.6180339); }',
     edgeF: HEAD + 'in float vS; in vec3 vCol; in float vKind; in float vState; in float vFog; in float vPhase; in float vHead; in float vW;' +
-      'uniform float uMix, uFade, uTime, uUnit, uPulse; uniform vec3 uLit; out vec4 o;' +
-      'void main() { bool lit = vState > 1.5; vec3 col = lit && vKind < 0.5 ? uLit : vCol;' +
-      ' float a = lit ? 0.95 : 0.42 + 0.08 * min(vW, 6.0);' +
+      'uniform float uMix, uFade, uTime, uUnit, uPulse, uQuiet; uniform vec3 uLit, uMark; out vec4 o;' +
+      'void main() { bool lit = vState > 1.5, marked = vState > 2.5; vec3 col = marked ? uMark : lit && vKind < 0.5 ? uLit : vCol;' +
+      ' float a = marked ? 0.55 : lit ? 0.95 : 0.42 + 0.08 * min(vW, 6.0);' +
       ' if (vHead < 0.5) { if (vKind > 0.5 && vKind < 1.5 && fract(vS / (uUnit * 2.4)) > 0.6) discard;' +
       '  if (vKind > 1.5 && vKind < 2.5 && abs(fract(vS / (uUnit * 1.5)) - 0.5) > 0.16) discard; }' +
       ' if (vKind > 2.5 && !lit) a *= 0.45;' +
       ' if (uPulse > 0.5 && vKind < 1.5 && vHead < 0.5) { float ph = fract((vS - uTime * uUnit * 7.0) / (uUnit * 18.0) + vPhase);' +
       '  float g = exp(-pow((ph - 0.5) * 18.0 / 1.4, 2.0)); col = mix(col, vec3(1.0), g * 0.55); a = min(1.0, a + g * (lit ? 0.4 : 0.55)); }' +
-      ' if (!lit) a *= 1.0 - uMix * 0.8; a *= (1.0 - vFog * 0.75) * uFade; o = vec4(col * a, a); }',
+      ' if (!lit) a *= (1.0 - uMix * 0.8) * (1.0 - uQuiet); a *= (1.0 - vFog * 0.75) * uFade; o = vec4(col * a, a); }',
     // The chart under the scene: rings and spokes on a plane, faint, fading with distance.
     gridV: HEAD + 'layout(location=0) in vec4 aP; uniform mat4 uView, uProj; out float vA; out float vZ;' +
       'void main() { vec4 c = uView * vec4(aP.xyz, 1.0); vA = aP.w; vZ = -c.z; gl_Position = uProj * c; }',
     gridF: HEAD + FOG + 'in float vA; in float vZ; uniform float uFade; uniform vec3 uCol; out vec4 o;' +
       'void main() { float a = vA * (1.0 - fogAt(vZ) * 0.9) * uFade; o = vec4(uCol * a, a); }',
     // Groups: a translucent shell, brightest at its outline, drawn in front of what it holds.
-    shellV: HEAD + 'layout(location=0) in vec2 aQ; layout(location=1) in vec4 aPos; layout(location=2) in vec3 aCol;' +
-      'uniform mat4 uView, uProj; out vec2 vQ; out vec3 vCol; out float vZ;' +
-      'void main() { vec4 c = uView * vec4(aPos.xyz, 1.0); vQ = aQ; vCol = aCol; vZ = -c.z;' +
+    shellV: HEAD + 'layout(location=0) in vec2 aQ; layout(location=1) in vec4 aPos; layout(location=2) in vec3 aCol; layout(location=3) in float aState;' +
+      'uniform mat4 uView, uProj; out vec2 vQ; out vec3 vCol; out float vZ; out float vS;' +
+      'void main() { vec4 c = uView * vec4(aPos.xyz, 1.0); vQ = aQ; vCol = aCol; vZ = -c.z; vS = aState;' +
       ' gl_Position = uProj * vec4(c.xy + aQ * aPos.w, min(c.z + aPos.w * 0.98, -1e-3), 1.0); }',
-    shellF: HEAD + FOG + 'in vec2 vQ; in vec3 vCol; in float vZ; uniform float uFade, uMix; out vec4 o;' +
+    shellF: HEAD + FOG + 'in vec2 vQ; in vec3 vCol; in float vZ; in float vS; uniform float uFade, uMix; out vec4 o;' +
       'void main() { float d2 = dot(vQ, vQ); if (d2 > 1.0) discard; float nz = sqrt(1.0 - d2);' +
-      ' float a = (0.03 + 0.42 * pow(1.0 - nz, 5.0)) * (1.0 - fogAt(vZ) * 0.7) * uFade * (1.0 - uMix * 0.5); o = vec4(vCol * a, a); }',
+      ' float lit = vS > 1.5 ? 2.2 : vS > 0.5 ? 1.5 : 1.0 - uMix * 0.6;' +
+      ' float a = (0.045 + 0.5 * pow(1.0 - nz, 4.0)) * lit * (1.0 - fogAt(vZ) * 0.6) * uFade; o = vec4(vCol * a, a); }',
   };
 
   // ---- the shared renderer: one canvas, one context, the programs and static buffers ----
@@ -308,14 +313,20 @@ window.beaconGraph3d = (function () {
 
   // ---- a view: one scene on the shared canvas ----
   // opts: {label, nodes, edges, groups, marks, loops, chart, labels, angle, fit, edgeMode,
-  // stepChooses, onClear, onLost}. `fit` lists the nodes the opening view frames (default all). `loops` are closed lines through [x, y, z] points (orbits); `chart: false`
+  // stepChooses, edgeQuiet, stats, onChoice, onClear, onLost}. `onChoice(i)` hears every change of
+  // the chosen node (-1: none). `fit` lists the nodes the opening view frames
+  // (default all); `edgeQuiet` (0 to 1) draws unlit edges quieter; `stats` is handed back by
+  // inspect(). `loops` are closed lines through [x, y, z] points (orbits); `chart: false`
   // leaves out the rings drawn under the scene.
   // `angle` [yaw, pitch] is where the opening flight ends, for scenes with a left and a right;
   // without it the flight keeps the angle of the scene before.
-  // node: {x, y, z, r, color, bright, label, sub, title, aria, rank, pin, choose, open}; `pin`
-  // labels it whenever its label fits, outside the `labels` count.
+  // node: {x, y, z, r, color, bright, ring, label, sub, title, aria, rank, pin, near, quiet, dive,
+  // choose, open}; `quiet` is not named for being lit; `pin` labels it whenever its label fits, outside the `labels` count; `near` only when
+  // the camera is that close; `dive` flies that close before `open` runs; `ring` draws a ring.
   // edge: {a, b, w, kind: 'solid' | 'dashed' | 'dotted' | 'calm', color}
-  // group: {x, y, z, r, color, label};  mark: {x, y, z, text}
+  // group: {x, y, z, r, color, label, hub, members}: `hub` is a node of size 0 at its middle that
+  // stands for the group (its edges, its title, choose and open, hover); `members` are the nodes
+  // lit with it.  mark: {x, y, z, text}
   function view(opts) {
     const r = renderer();
     if (!r) return null;
@@ -332,7 +343,8 @@ window.beaconGraph3d = (function () {
     let raf = 0, visible = true, destroyed = false, started = false, lostTimer = 0, turnTimer = 0, pointer = null, pick = false;
     let flight = null, vel = { yaw: 0, pitch: 0 }, last = performance.now(), input = performance.now(), fade = 1, paused = PAUSED;
     let W = 1, H = 1, dpr = 1, V = null, P = null, VP = null;
-    let hovered = -1, chosen = -1, edgeMode = LINES || opts.edgeMode || 'all', subset = null, mix = 0, keyTip = false, tipAt = null;
+    let markColor = C.accent;
+    let hovered = -1, chosen = -1, edgeMode = LINES || opts.edgeMode || 'all', subset = null, lit = null, mix = 0, keyTip = false, tipAt = null;
 
     // DOM: the GL canvas, a text canvas over it, a live region for the keyboard.
     const text = document.createElement('canvas');
@@ -349,11 +361,17 @@ window.beaconGraph3d = (function () {
     const ctx = text.getContext('2d');
 
     // ---- scene data on the CPU, and its GL buffers ----
-    const pos = new Float32Array(n * 3), style = new Float32Array(n * 5), state = new Float32Array(n);
+    // Per node: colour, size, brightness and a ring (0 or 1), all changeable after the build.
+    const S = 6, pos = new Float32Array(n * 3), style = new Float32Array(n * S), state = new Float32Array(n);
     nodes.forEach((d, i) => {
       pos.set([d.x, d.y, d.z], i * 3);
-      style.set(rgb(d.color).concat([d.r, d.bright === undefined ? 1 : d.bright]), i * 5);
+      style.set(rgb(d.color).concat([d.r, d.bright === undefined ? 1 : d.bright, d.ring ? 1 : 0]), i * S);
     });
+    // A group's hub is a node of size 0 at its middle: the group's edges end on it, and choosing
+    // or hovering the group is choosing or hovering it.
+    const hubOf = new Map();
+    groups.forEach((g, k) => { if (g.hub !== undefined) hubOf.set(g.hub, k); });
+    const gstate = new Float32Array(groups.length);
     const adj = Array.from({ length: n }, () => []);
     edges.forEach((e, k) => { adj[e.a].push(k); adj[e.b].push(k); });
     // The middle and the size of the scene, for the camera, the fog and the edges' bends.
@@ -395,7 +413,7 @@ window.beaconGraph3d = (function () {
         const bend = len * (pair.has(e.b + ' ' + e.a) ? 0.16 : 0.08) / ol;
         const col = e.color ? rgb(e.color) : edgeColor[e.kind || 'solid'];
         out.set([ax, ay, az, bx, by, bz, ox * bend, oy * bend, oz * bend,
-          style[e.a * 5 + 3] * 1.02, style[e.b * 5 + 3] * 1.02 + 1, e.w || 1, KIND[e.kind || 'solid'] || 0, col[0], col[1], col[2]], k * 16);
+          e.ra === undefined ? style[e.a * S + 3] * 1.02 : e.ra, e.rb === undefined ? style[e.b * S + 3] * 1.02 + 1 : e.rb, e.w || 1, KIND[e.kind || 'solid'] || 0, col[0], col[1], col[2]], k * 16);
       });
       return out;
     }
@@ -430,7 +448,7 @@ window.beaconGraph3d = (function () {
       B.vgrid = make(gl, 'vao'); gl.bindVertexArray(B.vgrid);
       attr(0, B.grid, 4, 0, 0, 0);
       B.vnode = make(gl, 'vao'); gl.bindVertexArray(B.vnode);
-      attr(0, r.quad, 2, 0, 0, 0); attr(1, B.pos, 3, 0, 0, 1); attr(2, B.style, 4, 20, 0, 1); attr(3, B.style, 1, 20, 16, 1); attr(4, B.state, 1, 0, 0, 1);
+      attr(0, r.quad, 2, 0, 0, 0); attr(1, B.pos, 3, 0, 0, 1); attr(2, B.style, 4, S * 4, 0, 1); attr(3, B.style, 2, S * 4, 16, 1); attr(4, B.state, 1, 0, 0, 1);
       if (m) {
         B.edge = buf(edgeData(), gl.DYNAMIC_DRAW); B.estate = buf(estate, gl.DYNAMIC_DRAW);
         B.vedge = make(gl, 'vao'); gl.bindVertexArray(B.vedge);
@@ -440,37 +458,47 @@ window.beaconGraph3d = (function () {
       if (groups.length) {
         const g = new Float32Array(groups.length * 7);
         groups.forEach((x, i) => g.set([x.x, x.y, x.z, x.r].concat(rgb(x.color || C.muted)), i * 7));
-        B.group = buf(g, gl.STATIC_DRAW);
+        B.group = buf(g, gl.STATIC_DRAW); B.gstate = buf(gstate, gl.DYNAMIC_DRAW);
         B.vgroup = make(gl, 'vao'); gl.bindVertexArray(B.vgroup);
-        attr(0, r.quad, 2, 0, 0, 0); attr(1, B.group, 4, 28, 0, 1); attr(2, B.group, 3, 28, 16, 1);
+        attr(0, r.quad, 2, 0, 0, 0); attr(1, B.group, 4, 28, 0, 1); attr(2, B.group, 3, 28, 16, 1); attr(3, B.gstate, 1, 0, 0, 1);
       }
       gl.bindVertexArray(null);
     }
     function release() {
       if (!B) return;
-      if (!r.lost) free(gl, [B.grid, B.vgrid, B.pos, B.style, B.state, B.vnode, B.edge, B.estate, B.vedge, B.group, B.vgroup]);
+      if (!r.lost) free(gl, [B.grid, B.vgrid, B.pos, B.style, B.state, B.vnode, B.edge, B.estate, B.vedge, B.group, B.gstate, B.vgroup]);
       B = null;
     }
     upload();
 
     // ---- highlight: the hovered node, else the chosen one, its neighbours and its edges ----
+    const always = edges.map((e) => !!e.always);
     function relight() {
       const f = hovered >= 0 ? hovered : chosen;
       state.fill(0);
-      for (let k = 0; k < m; k++) estate[k] = edgeMode === 'all' ? 1 : 0;
-      if (subset) for (const k of subset) estate[k] = 1;
+      gstate.fill(0);
+      for (let k = 0; k < m; k++) estate[k] = edgeMode === 'all' || always[k] ? 1 : 0;
+      if (subset) for (const k of subset) estate[k] = Math.max(estate[k], subset.lit ? 3 : 1);
+      if (lit) for (const i of lit) state[i] = 1;
       if (f >= 0) {
         for (const k of adj[f]) { estate[k] = 2; state[edges[k].a] = 1; state[edges[k].b] = 1; }
         state[f] = 2;
         if (chosen >= 0) state[chosen] = 2;
       }
+      // A lit hub lights its group; the focused group lights its members too.
+      for (const [hub, k] of hubOf) {
+        if (state[hub] < 0.5) continue;
+        gstate[k] = state[hub];
+        if (state[hub] > 1.5) for (const i of groups[k].members || []) state[i] = Math.max(state[i], 1);
+      }
       if (r.lost || !B) return;
       gl.bindBuffer(gl.ARRAY_BUFFER, B.state); gl.bufferSubData(gl.ARRAY_BUFFER, 0, state);
       if (m) { gl.bindBuffer(gl.ARRAY_BUFFER, B.estate); gl.bufferSubData(gl.ARRAY_BUFFER, 0, estate); }
+      if (B.gstate) { gl.bindBuffer(gl.ARRAY_BUFFER, B.gstate); gl.bufferSubData(gl.ARRAY_BUFFER, 0, gstate); }
       wake();
     }
     relight();
-    const focusOn = () => hovered >= 0 || chosen >= 0;
+    const focusOn = () => hovered >= 0 || chosen >= 0 || !!(lit && lit.length) || !!(subset && subset.lit);
     const edgesShown = () => { for (let k = 0; k < m; k++) if (estate[k] > 0.5) return true; return false; };
 
     // ---- camera ----
@@ -633,6 +661,7 @@ window.beaconGraph3d = (function () {
         gl.disable(gl.BLEND);
         u = use(r.prog.node); common(u);
         gl.uniform1f(u.uHalo, 0);
+        gl.uniform3fv(u.uRing, rgb(C.accent));
         gl.bindVertexArray(B.vnode);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
       }
@@ -657,7 +686,9 @@ window.beaconGraph3d = (function () {
         gl.uniform1f(u.uTime, time % 1000);
         gl.uniform1f(u.uUnit, unit);
         gl.uniform1f(u.uPulse, pulses ? 1 : 0);
+        gl.uniform1f(u.uQuiet, opts.edgeQuiet || 0);
         gl.uniform3fv(u.uLit, rgb(C.link));
+        gl.uniform3fv(u.uMark, rgb(markColor));
         gl.bindVertexArray(B.vedge);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, (SEGMENTS + 2) * 2, m);
       }
@@ -678,10 +709,17 @@ window.beaconGraph3d = (function () {
     }
 
     // ---- picking, on the CPU from the projected centres ----
+    // A label first (the last drawn is on top), then the nearest node under the pointer, then
+    // the innermost group around it (as its hub).
+    let labelHits = [];
     function hit(x, y) {
+      for (let k = labelHits.length - 1; k >= 0; k--) {
+        const [b, i] = labelHits[k];
+        if (x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) return i;
+      }
       let best = -1, depth = Infinity;
       for (let i = 0; i < n; i++) {
-        const s = style[i * 5 + 3];
+        const s = style[i * S + 3];
         if (s <= 0 || !nodes[i].title) continue;
         const p = project(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
         if (!p) continue;
@@ -689,6 +727,15 @@ window.beaconGraph3d = (function () {
         const dx = p[0] - x, dy = p[1] - y;
         if (dx * dx + dy * dy <= pr * pr && p[2] < depth) { depth = p[2]; best = i; }
       }
+      if (best >= 0) return best;
+      let size = Infinity;
+      groups.forEach((g) => {
+        if (g.hub === undefined || !nodes[g.hub].title) return;
+        const p = project(g.x, g.y, g.z);
+        if (!p) return;
+        const pr = g.r * pxPerUnit(p[2]);
+        if (Math.hypot(p[0] - x, p[1] - y) <= pr && pr < size) { size = pr; best = g.hub; }
+      });
       return best;
     }
     function setHover(i) {
@@ -703,12 +750,15 @@ window.beaconGraph3d = (function () {
     const byRank = Array.from({ length: n }, (_, i) => i).sort((a, b) => rank(a) - rank(b) || a - b);
     const order = byRank.filter((i) => nodes[i].label).sort((a, b) => (nodes[b].pin ? 1 : 0) - (nodes[a].pin ? 1 : 0));
     const limit = opts.labels === undefined ? Infinity : opts.labels;
+    const groupOrder = groups.map((g, k) => k).sort((a, b) => groups[b].r - groups[a].r || a - b);
     function labels() {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
       ctx.globalAlpha = fade;
       const placed = [];
+      labelHits = [];
       const clear = (b) => !placed.some((q) => b[0] < q[2] && q[0] < b[2] && b[1] < q[3] && q[1] < b[3]);
+      const eye0 = eye();
       ctx.lineJoin = 'round';
       ctx.textBaseline = 'alphabetic';
       for (const k of marks) {
@@ -723,25 +773,34 @@ window.beaconGraph3d = (function () {
         ctx.fillText(text, x, p[1]);
         placed.push(b);
       }
-      for (const g of groups) {
+      // Group names above their shells, largest first, in the group's colour; a group with a hub
+      // is named while the name fits (the focused one first and always), and its name chooses it.
+      const focusFirst = groupOrder.slice().sort((a, b) => (gstate[b] > 1.5 ? 1 : 0) - (gstate[a] > 1.5 ? 1 : 0));
+      for (const k of focusFirst) {
+        const g = groups[k];
         if (!g.label) continue;
         const p = project(g.x, g.y + g.r, g.z);
         if (!p) continue;
-        ctx.font = '10px ' + C.mono;
-        const w = ctx.measureText(g.label).width, b = [p[0] - w / 2 - 3, p[1] - 15, p[0] + w / 2 + 3, p[1] - 2];
-        ctx.globalAlpha = fade * (1 - fogAt(p[2]) * 0.6) * (focusOn() ? 0.6 : 0.9);
+        const st = gstate[k], big = g.hub !== undefined;
+        ctx.font = (st > 1.5 ? '600 ' : '') + (big ? 12 : 10) + 'px ' + C.mono;
+        const w = ctx.measureText(g.label).width, b = [p[0] - w / 2 - 3, p[1] - 17, p[0] + w / 2 + 3, p[1] - 1];
+        if (big && st < 1.5 && !clear(b)) continue;
+        ctx.globalAlpha = fade * (1 - fogAt(p[2]) * 0.5) * (focusOn() && st < 0.5 ? 0.35 : 1);
         ctx.strokeStyle = C.page;
-        ctx.lineWidth = 3;
+        ctx.lineWidth = 3.5;
         ctx.strokeText(g.label, p[0], p[1] - 5);
-        ctx.fillStyle = C.secondary;
+        ctx.fillStyle = st > 1.5 ? C.text : big ? (g.color || C.secondary) : C.secondary;
         ctx.fillText(g.label, p[0], p[1] - 5);
         placed.push(b);
+        if (big) labelHits.push([b, g.hub]);
       }
       ctx.textAlign = 'left';
-      const lit = (i) => state[i] > 0.5;
+      const isLit = (i) => state[i] > 0.5;
       const one = (i, always) => {
-        const d = nodes[i], s = style[i * 5 + 3];
+        const d = nodes[i], s = style[i * S + 3];
         if (s <= 0) return;
+        // A label kept for when the camera is near (inside or by its group).
+        if (d.near && !always && Math.hypot(eye0[0] - pos[i * 3], eye0[1] - pos[i * 3 + 1], eye0[2] - pos[i * 3 + 2]) > d.near) return;
         const p = project(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
         if (!p || p[0] < -50 || p[0] > W + 50 || p[1] < -20 || p[1] > H + 20) return;
         const fog = fogAt(p[2]);
@@ -762,7 +821,8 @@ window.beaconGraph3d = (function () {
         }
         if (!at) { if (!always) return; at = [spots[0][0], spots[0][1], [0, 0, 0, 0]]; }
         placed.push(at[2]);
-        const dim = focusOn() && !lit(i) ? 0.25 : 1;
+        if (d.choose || d.open) labelHits.push([at[2], i]);
+        const dim = focusOn() && !isLit(i) ? 0.25 : 1;
         ctx.globalAlpha = fade * dim * (strong ? 1 : 1 - fog * 0.75);
         ctx.strokeStyle = C.page;
         ctx.lineWidth = 3.5;
@@ -780,11 +840,11 @@ window.beaconGraph3d = (function () {
       if (chosen >= 0 && chosen !== hovered) one(chosen, true);
       let count = 0;
       for (const i of order) {
-        const pin = nodes[i].pin;
-        if (i === hovered || i === chosen || (count >= limit && !lit(i) && !pin)) continue;
+        const pin = nodes[i].pin, shown = isLit(i) && !nodes[i].quiet;
+        if (i === hovered || i === chosen || (count >= limit && !shown && !pin)) continue;
         const before = placed.length;
         one(i, false);
-        if (placed.length > before && !lit(i) && !pin) count++;
+        if (placed.length > before && !shown && !pin) count++;
       }
       tip();
       ctx.globalAlpha = 1;
@@ -928,7 +988,7 @@ window.beaconGraph3d = (function () {
       const at = local(e), i = hit(at.x, at.y);
       if (i < 0) { touched(); fit(); return; }
       const d = nodes[i];
-      if (d.open && d.open !== d.choose) d.open();
+      if (d.open && d.open !== d.choose) openNode(i);
     });
     // The keyboard: arrows turn, + and - zoom, 0 fits, ] and [ step through the nodes in order
     // of importance, Enter opens, Space chooses, Escape clears.
@@ -954,7 +1014,7 @@ window.beaconGraph3d = (function () {
         setChosen(i, true);
         if (opts.stepChooses && nodes[i].choose) nodes[i].choose();
         live.textContent = nodes[i].aria || nodes[i].label || '';
-      } else if (k === 'Enter' && chosen >= 0 && nodes[chosen].open) nodes[chosen].open();
+      } else if (k === 'Enter' && chosen >= 0 && nodes[chosen].open) openNode(chosen);
       else if (k === ' ' && chosen >= 0 && nodes[chosen].choose) nodes[chosen].choose();
       else if (k === 'Escape' && chosen >= 0) { setChosen(-1); if (opts.onClear) opts.onClear(); }
       else done = false;
@@ -971,11 +1031,20 @@ window.beaconGraph3d = (function () {
     const gone = new MutationObserver(() => { if (!canvas.isConnected) destroy(); });
     gone.observe(document.body, { childList: true, subtree: true });
 
-    function setChosen(i, follow) {
+    // `near`: also come at least this close.
+    function setChosen(i, follow, near) {
+      if (opts.onChoice && i !== chosen) opts.onChoice(i);
       chosen = i;
       relight();
-      if (i >= 0 && follow) flyTo({ t: [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]] }, 420);
+      if (i >= 0 && follow) flyTo({ t: [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]], d: near ? Math.min(cam.d, near) : undefined }, near ? 650 : 420);
       wake();
+    }
+    // A node with `dive` (a distance) is flown into before it opens.
+    function openNode(i) {
+      const d = nodes[i];
+      if (!d.dive || reduced()) { d.open(); return; }
+      flyTo({ t: [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]], d: d.dive }, 320);
+      setTimeout(() => { if (!destroyed) d.open(); }, 330);
     }
 
     // ---- the buttons that go with the canvas ----
@@ -1040,34 +1109,49 @@ window.beaconGraph3d = (function () {
       destroy: destroy,
       fit: () => fit(),
       // Chooses node i (-1: none) from outside, the camera following it.
-      choose: (i) => { if (i === chosen) return; keyTip = false; setChosen(i, i >= 0); },
+      // `near`: also bring the camera at least this close.
+      choose: (i, near) => { if (i === chosen && near === undefined) return; keyTip = false; setChosen(i, i >= 0, near); },
+      // Lights the nodes `list` (indices) as the hovered node's neighbours are lit, dimming the
+      // rest, until it is called again (null: none).
+      light(list) { lit = list && list.length ? list : null; relight(); },
       // Changes a node's colour, size or brightness without laying the scene out again.
       restyle(fn) {
         let sized = false;
         for (let i = 0; i < n; i++) {
           const s = fn(i);
           if (!s) continue;
-          if (s.color) style.set(rgb(s.color), i * 5);
-          if (s.size !== undefined) { style[i * 5 + 3] = s.size; sized = true; }
-          if (s.bright !== undefined) style[i * 5 + 4] = s.bright;
+          if (s.color) style.set(rgb(s.color), i * S);
+          if (s.size !== undefined) { style[i * S + 3] = s.size; sized = true; }
+          if (s.bright !== undefined) style[i * S + 4] = s.bright;
+          if (s.ring !== undefined) style[i * S + 5] = s.ring ? 1 : 0;
         }
         if (r.lost || !B) return;
         gl.bindBuffer(gl.ARRAY_BUFFER, B.style); gl.bufferSubData(gl.ARRAY_BUFFER, 0, style);
         if (sized && m) { gl.bindBuffer(gl.ARRAY_BUFFER, B.edge); gl.bufferSubData(gl.ARRAY_BUFFER, 0, edgeData()); }
         wake();
       },
-      // 'all' draws every edge; 'focus' only those of the hovered or chosen node, and `subset`.
-      edges(mode, list) { edgeMode = mode; subset = list || null; showLines(); relight(); },
+      // 'all' draws every edge; 'focus' only those of the hovered or chosen node, the edges
+      // marked `always`, and `subset` (edge indices), drawn marked in `color` when one is given.
+      edges(mode, list, color) {
+        edgeMode = mode;
+        subset = list && list.length ? list.slice() : null;
+        if (subset && color) { subset.lit = true; markColor = color; }
+        showLines();
+        relight();
+      },
       // What a script checking the page needs: each node's place on the canvas in CSS pixels
       // (null when hidden or behind the camera), the hovered and chosen nodes, whether it runs.
       inspect() {
         if (!VP) matrices();
         const b = canvas.getBoundingClientRect();
-        return { scene: scene, hovered: hovered, chosen: chosen, running: !!raf, flying: !!flight, mix: mix, fade: fade, yaw: cam.yaw, pitch: cam.pitch, distance: cam.d,
+        return { stats: opts.stats || null, scene: scene, hovered: hovered, chosen: chosen, running: !!raf, flying: !!flight, mix: mix, fade: fade, yaw: cam.yaw, pitch: cam.pitch, distance: cam.d,
           nodes: nodes.map((d, i) => {
-            const p = style[i * 5 + 3] > 0 ? project(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]) : null;
-            return { label: d.label || null, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null, r: p ? style[i * 5 + 3] * pxPerUnit(p[2]) : 0 };
-          }) };
+            const p = style[i * S + 3] > 0 ? project(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]) : null;
+            return { label: d.label || null, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null, r: p ? style[i * S + 3] * pxPerUnit(p[2]) : 0 };
+          }),
+          groups: groups.map((g) => { const p = project(g.x, g.y, g.z); return { label: g.label || null, hub: g.hub === undefined ? null : g.hub, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null, r: p ? g.r * pxPerUnit(p[2]) : 0 }; }),
+          labels: labelHits.map(([q, i]) => ({ node: i, x: b.left + (q[0] + q[2]) / 2, y: b.top + (q[1] + q[3]) / 2 })),
+          lit: lit ? lit.length : 0, ring: nodes.map((d, i) => style[i * S + 5]).filter((x) => x > 0).length };
       },
     };
     r.owner = api;
