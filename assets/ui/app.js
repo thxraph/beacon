@@ -652,7 +652,9 @@
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
-      const [b, m] = await Promise.all([api('stats.baseline'), api('stats.misses')]);
+      // The misses part never hides the baseline: its failure becomes a sentence in its panel.
+      const [b, m] = await Promise.all([api('stats.baseline'),
+        api('stats.misses').catch((e) => ({ error: e.message }))]);
       if (!mine()) return;
       if (!b.report) {
         app.append(panel('Token use', cmd('beacon baseline'), sentence(b.markdown
@@ -688,10 +690,16 @@
   // ---- what went around Beacon: the newest misses report ----
   function missesPanels(m) {
     const title = 'What went around Beacon';
+    const unusable = (why) => [panel(title, cmd('beacon misses'), sentence((m.file ? 'The newest misses report, ' + m.file + ', ' : 'The misses report ') +
+      'cannot be read: ' + why + '. Run beacon misses again.'))];
+    if (m.error) return unusable(m.error);
     if (!m.report) {
       return [panel(title, cmd('beacon misses'), sentence('No misses report yet. Run beacon misses to count, from the session logs, ' +
         'the searches, whole reads and locate answers that went around Beacon in tracked repos.'))];
     }
+    try { return drawMisses(m, title); } catch (e) { return unusable(e.message); }
+  }
+  function drawMisses(m, title) {
     const r = m.report, t = r.total;
     const range = r.since.slice(0, 10) + ' to ' + r.now.slice(0, 10);
     // One row per repo, then the total when there are several.

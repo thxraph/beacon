@@ -1008,13 +1008,11 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
         "note_actions": notes.iter().map(|(a, c)| json!({"action": a, "count": c})).collect::<Vec<_>>(),
     });
     let text = render(&d);
-    if let Some(dir) = opts.out.parent() {
-        std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-    }
-    std::fs::write(&opts.out, &text).with_context(|| opts.out.display().to_string())?;
-    std::fs::write(
-        opts.out.with_extension("json"),
-        serde_json::to_string_pretty(&d)?,
+    // Through a temporary file, so the page never reads a report cut short.
+    crate::registry::write_atomic(&opts.out, &text)?;
+    crate::registry::write_atomic(
+        &opts.out.with_extension("json"),
+        &serde_json::to_string_pretty(&d)?,
     )?;
     Ok((opts.out.clone(), text))
 }

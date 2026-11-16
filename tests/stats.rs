@@ -462,6 +462,67 @@ fn misses_lists_the_reports_newest_first_with_the_newest_figures() {
     assert!(text.contains("# Beacon misses"), "{text}");
 }
 
+#[test]
+fn an_unusable_misses_report_is_named_and_only_dated_files_count() {
+    let (dir, home) = folder("misses-bad");
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let out = Command::new(exe())
+        .arg("misses")
+        .arg("--logs")
+        .arg(&logs)
+        .env("BEACON_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let reports = home.join("reports");
+    let good = stats(&home, "stats.misses", json!({}));
+    let today = good["date"].as_str().unwrap().to_string();
+    // Names that are not `misses-<YYYY-MM-DD>.json`, and a baseline that is not dated either.
+    for name in [
+        "misses-backup-of-old.json",
+        "misses-2099-1-1.json",
+        "baseline-backup.json",
+    ] {
+        std::fs::copy(
+            reports.join(format!("misses-{today}.json")),
+            reports.join(name),
+        )
+        .unwrap();
+    }
+    let v = stats(&home, "stats.misses", json!({}));
+    assert_eq!(v["date"], json!(today), "{v}");
+    assert_eq!(v["reports"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(
+        stats(&home, "stats.baseline", json!({}))["file"],
+        Value::Null
+    );
+
+    // A newer report the page cannot use: the shape of an older version, a write cut short,
+    // a list. The answer names it and says why, beside the list of reports.
+    let newest = reports.join("misses-2099-01-01.json");
+    for (text, why) in [
+        (json!({"summary": ["old"]}).to_string(), "since"),
+        ("{\"since\": \"2026".to_string(), "EOF"),
+        ("[1,2]".to_string(), "not a JSON object"),
+    ] {
+        std::fs::write(&newest, &text).unwrap();
+        let v = stats(&home, "stats.misses", json!({}));
+        assert_eq!(v["date"], json!("2099-01-01"), "{v}");
+        assert_eq!(v["report"], Value::Null, "{v}");
+        assert_eq!(v["reports"].as_array().unwrap().len(), 2, "{v}");
+        let error = v["error"].as_str().unwrap();
+        assert!(error.contains(why), "{error}");
+        let text = beacon::stats::render("stats.misses", &v);
+        assert!(
+            text.starts_with("the newest misses report, ")
+                && text.contains("cannot be read")
+                && text.contains(why),
+            "{text}"
+        );
+    }
+}
+
 fn run_line(
     task: &str,
     arm: &str,
