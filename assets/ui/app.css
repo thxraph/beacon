@@ -224,3 +224,8 @@ canvas.g3d-text { position: absolute; inset: 0; width: 100%; height: 100%; point
 .gbar .gtools { position: static; }
 .g3d-note { position: absolute; top: 8px; left: 10px; color: var(--secondary); }
 .g3d-note:empty { display: none; }
+.goverlay { position: absolute; top: 8px; left: 8px; display: flex; flex-wrap: wrap; gap: 8px; }
+.goverlay button { height: 26px; }
+h3.gsub { margin-top: 6px; }
+.legend [hidden] { display: none; }
+.gcanvas:not(.is3d) .goverlay { display: none; }

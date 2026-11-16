@@ -152,8 +152,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/stats.rs`: the `stats.*` methods against synthetic `state.db` rows, an index, baseline reports and bench results; `beacon stats`.
 - `src/desktop.rs`: opens the default browser and lists Windows drives (OS-specific).
 - `assets/ui/`: the page: `index.html`, `app.css`, `app.js`, `favicon.svg`, embedded in the binary.
-- `assets/ui/graph.js`: the page's Graph tab: the `graph.*` answers drawn as SVG (layered module graph, a module's files in groups packed to the canvas, three-column file and symbol views) beside lists, and each level's 3D scene with the `2D | 3D` switch.
-- `assets/ui/graph3d.js`: the Graph tab's 3D renderer in hand-written WebGL2: draws a scene it is handed (spheres, curved edges with pulses, shells, labels), orbit, zoom, picking, the keyboard; knows nothing of the levels.
+- `assets/ui/graph.js`: the page's Graph tab: the `graph.*` answers drawn as SVG (layered module graph, a module's files in groups packed to the canvas, three-column file and symbol views) beside lists, each level's 3D scene with the `2D | 3D` switch, the repo map (3D only) and its impact and changed overlays.
+- `assets/ui/graph3d.js`: the Graph tab's 3D renderer in hand-written WebGL2: draws a scene it is handed (spheres, curved edges with pulses, shells, rings, labels), restyles it, orbit, zoom, picking of nodes, shells and names, the keyboard; knows nothing of the levels.
 - `tests/ui.rs`: the page and API over raw HTTP: access rules, headers, one full flow, `beacon ui --no-open`.
 - `tests/init.rs`: profile proposals, install, update, uninstall and `doctor`, against temp homes and temp Claude folders.
 - `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
