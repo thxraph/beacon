@@ -180,7 +180,13 @@ fn a_session_through_the_mcp_process() {
             assert!(t["inputSchema"]["properties"][r.as_str().unwrap()].is_object());
         }
     }
-    let size = beacon::budget::tokens(&list.to_string()) + beacon::budget::tokens(instructions);
+    // Each tool is marked to load up front; the mark is metadata the model does not see.
+    let mut shown = list.clone();
+    for t in shown["tools"].as_array_mut().unwrap() {
+        assert_eq!(t["_meta"], json!({"anthropic/alwaysLoad": true}), "{t}");
+        t.as_object_mut().unwrap().remove("_meta");
+    }
+    let size = beacon::budget::tokens(&shown.to_string()) + beacon::budget::tokens(instructions);
     assert!(size <= 700, "{size} tokens");
     assert_eq!(size, beacon::mcp::overhead_tokens());
 
