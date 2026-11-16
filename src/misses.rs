@@ -2,18 +2,22 @@
 //! in tracked repos did around Beacon: searches for a name the index knows, whole reads of large
 //! indexed files, repeat whole reads, `locate` answers not followed, and how much Beacon was used.
 //! Reads the logs, `repos.toml`, `index.db` and `state.db` (both read-only); writes only the
-//! report and its JSON. See docs/benchmark.md#misses and decision 0034.
+//! report and its JSON, besides the side files SQLite makes when it opens a database with no
+//! daemon running. See docs/benchmark.md#misses and decision 0034.
 
 use crate::filekind::{FileKind, classify};
 use crate::locate::{Query, locate};
 use crate::profile::{Repo, same_dir};
-use crate::report::{n, pct, table};
+use crate::report::{n, pct, rows, s, size, table, u};
 use crate::state::State;
 use crate::store::Store;
 use crate::transcript::{self, Category, Count, inside, norm};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rusqlite::params;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
@@ -71,13 +75,11 @@ struct Tracked {
     /// The main folder, the index's worktree roots and the linked worktrees git records, in
     /// `norm` form. A session in any of them, existing or not, is in the repo.
     roots: Vec<String>,
-    /// A worktree the index synced that is still on disk, to answer `locate` from.
-    locate_root: Option<String>,
+    /// The worktrees the index synced that are still on disk, the main one first: where a
+    /// name's definitions are counted and (the first) where `locate` answers from.
+    synced: Vec<(i64, String)>,
     /// Whether the index holds a worktree of the repo.
     indexed: bool,
-    /// Every symbol name in the repo's views, with its definitions: the distinct files and
-    /// parents it is defined in.
-    symbols: HashMap<String, usize>,
     /// The repo's indexed code and test files, `norm` form to the path as stored.
     files: HashMap<String, String>,
 }
@@ -134,25 +136,16 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
         roots.extend(git_worktrees(&common_dir).iter().map(|r| norm(r)));
         roots.sort();
         roots.dedup();
-        let on_disk = |root: &str| Path::new(root).is_dir();
-        let locate_root = mine
+        let is_main = |r: &str| main.as_deref().is_some_and(|m| same_dir(m) == same_dir(r));
+        let mut synced: Vec<(i64, String)> = mine
             .iter()
-            .map(|w| &w.1)
-            .find(|r| main.as_deref().is_some_and(|m| same_dir(m) == same_dir(r)) && on_disk(r))
-            .or_else(|| mine.iter().map(|w| &w.1).find(|r| on_disk(r)))
-            .cloned();
-        let mut definitions: HashSet<(String, String, Option<String>)> = HashSet::new();
+            .filter(|w| Path::new(&w.1).is_dir())
+            .map(|w| (w.0, w.1.clone()))
+            .collect();
+        synced.sort_by_key(|w| !is_main(&w.1));
         let mut files = HashMap::new();
         if let Some(s) = store {
             for (id, _, _) in &mine {
-                let mut stmt = s.conn.prepare_cached(
-                    "SELECT DISTINCT s.name, v.path, s.parent FROM view v
-                     JOIN blob b ON b.hash = v.hash JOIN symbol s ON s.blob_id = b.id
-                     WHERE v.worktree_id = ?1",
-                )?;
-                for row in stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
-                    definitions.insert(row?);
-                }
                 let mut stmt = s.conn.prepare_cached(
                     "SELECT DISTINCT v.path FROM view v JOIN blob b ON b.hash = v.hash
                      WHERE v.worktree_id = ?1 AND b.state = ?2",
@@ -167,17 +160,12 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
                 }
             }
         }
-        let mut symbols: HashMap<String, usize> = HashMap::new();
-        for (name, _, _) in definitions {
-            *symbols.entry(name).or_default() += 1;
-        }
         out.push(Tracked {
             name,
             common_dir,
             roots,
-            locate_root,
+            synced,
             indexed: !mine.is_empty(),
-            symbols,
             files,
         });
     }
@@ -243,7 +231,8 @@ struct Figures {
     subagent: u64,
     subagent_with_beacon: u64,
     beacon_calls: BTreeMap<String, u64>,
-    /// Per name searched for: searches and bytes returned.
+    /// Per name a search looked for: searches and bytes returned. After `resolve`, only the
+    /// names Beacon knows, defined in at most `MAX_DEFINITIONS` places.
     names: HashMap<String, Count>,
     /// Per indexed file read whole over the size: reads and bytes.
     files: HashMap<String, Count>,
@@ -293,8 +282,6 @@ struct Run {
 struct Mark {
     repo: usize,
     search: Option<String>,
-    /// A search for a name with more than `MAX_DEFINITIONS` definitions.
-    common: bool,
     /// The indexed file it reads whole, counted if the result is large.
     whole: Option<String>,
     repeat: bool,
@@ -315,7 +302,7 @@ enum Touch {
 /// calls after it.
 struct Pending {
     repo: usize,
-    /// The files the answer names and the words of its pointer lines.
+    /// The files the answer names and the names in its pointer lines.
     answer: Option<(Vec<String>, HashSet<String>)>,
     touches: Vec<Touch>,
 }
@@ -345,46 +332,205 @@ fn touch_of(tool: &str, input: &Value) -> Option<Touch> {
     }
 }
 
-/// Whether a touch reaches a file the answer named: a path or command that contains one of its
-/// paths, or a `read` target that contains one or is a name in its pointer lines.
-fn follows(t: &Touch, paths: &[String], words: &HashSet<String>) -> bool {
-    let names_path = |s: &str| paths.iter().any(|p| s.contains(p.as_str()));
+/// Whether a touch reaches a file the answer named: a path or command line that names one of
+/// its paths, or a `read` target whose path is one of them or, for a target that is not a path,
+/// that is a name in its pointer lines.
+fn follows(t: &Touch, paths: &[String], names: &HashSet<String>) -> bool {
+    let named = |s: &str| paths.iter().any(|p| names_path(s, p));
     match t {
-        Touch::Text(s) => names_path(s),
+        Touch::Text(s) => named(s),
         Touch::Targets(ts) => ts.iter().any(|t| {
-            names_path(t)
-                || t.rsplit(['.', '#'])
-                    .next()
-                    .is_some_and(|w| words.contains(w))
+            let t = t.replace('\\', "/");
+            if t.contains(['/', ':', '#']) || paths.contains(&t) {
+                let path = t.split('#').next().unwrap_or("");
+                let path = crate::pointer::parse(path)
+                    .map(|p| p.path)
+                    .unwrap_or_else(|_| crate::pointer::normalize(path));
+                named(&path)
+            } else {
+                names.contains(&t)
+            }
         }),
     }
 }
 
-/// The files a `locate` answer names (lower case) and the words of its pointer lines.
+/// Whether `text` holds `path` as a whole path: not inside a longer file or folder name, so
+/// `src/cart.ts` is in `d:/r/src/cart.ts` and `sed -n 1,3p src/cart.ts:` but not in
+/// `legacy-src/cart.tsx`.
+fn names_path(text: &str, path: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || "_-.$@".contains(c);
+    text.match_indices(path).any(|(i, _)| {
+        text[..i].chars().next_back().is_none_or(|c| !part(c))
+            && text[i + path.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !part(c) && c != '/')
+    })
+}
+
+/// The files a `locate` answer names (lower case) and the names in its pointer lines: the
+/// words of each signature before its parameters, type or value (`function cartTotal`,
+/// `Cart.total` and `total`), lower case; not the path, the parameters, the doc or the hash.
 fn answer_of(text: &str) -> (Vec<String>, HashSet<String>) {
     let mut paths = Vec::new();
-    let mut words = HashSet::new();
+    let mut names = HashSet::new();
     for line in text.lines() {
         let Ok(p) = crate::pointer::parse(line) else {
             continue;
         };
         paths.push(p.path.to_lowercase());
-        words.extend(
-            line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                .filter(|w| !w.is_empty())
-                .map(str::to_lowercase),
-        );
+        let body = line.trim().split("  ").nth(1).unwrap_or("");
+        if body.starts_with(['[', '#']) {
+            continue;
+        }
+        let head = body.split(['(', '<', '=', ':', '{']).next().unwrap_or("");
+        for w in head
+            .split(|c: char| !(c.is_alphanumeric() || "_$.".contains(c)))
+            .filter(|w| !w.is_empty())
+        {
+            let w = w.to_lowercase();
+            names.extend(w.split('.').filter(|p| !p.is_empty()).map(str::to_string));
+            names.insert(w);
+        }
     }
-    (paths, words)
+    (paths, names)
+}
+
+// ---- one line, read without copying what the report does not keep ----
+//
+// A tool result can be hundreds of MB on one line. The fields are taken as raw JSON slices of
+// the line, which serde_json checks without copying, and only the small ones are decoded; a
+// result's size is counted on its raw text.
+
+/// The fields of a log record the report reads.
+#[derive(Deserialize)]
+struct Line<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    timestamp: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cwd: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Message<'a> {
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+}
+
+/// A content block: a `tool_use`, a `tool_result` or a `text` block.
+#[derive(Deserialize)]
+struct Block<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    name: Option<&'a RawValue>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_use_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
+}
+
+impl Block<'_> {
+    fn is(&self, kind: &str) -> bool {
+        string(self.kind).is_some_and(|k| k == kind)
+    }
+}
+
+/// A raw value as a string; `None` when it is absent or not a string.
+fn string(raw: Option<&RawValue>) -> Option<String> {
+    serde_json::from_str(raw?.get()).ok()
+}
+
+/// The blocks of a content field that is a list; none for a string or anything else. An
+/// element that is not an object is left out.
+fn blocks(content: Option<&RawValue>) -> Vec<Block<'_>> {
+    let Some(raw) = content.filter(|c| c.get().starts_with('[')) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<&RawValue>>(raw.get())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|b| serde_json::from_str(b.get()).ok())
+        .collect()
+}
+
+/// The blocks of a record's `message.content`.
+fn message_blocks(message: Option<&RawValue>) -> Vec<Block<'_>> {
+    let content = message.and_then(|m| serde_json::from_str::<Message>(m.get()).ok());
+    blocks(content.and_then(|m| m.content))
+}
+
+/// The bytes of the text a JSON string literal holds (`"a\nb"` holds 3), counted on the
+/// literal, which serde_json has already checked.
+fn string_bytes(literal: &str) -> u64 {
+    let s = &literal.as_bytes()[1..literal.len() - 1];
+    let hex = |i: usize| {
+        std::str::from_utf8(s.get(i..i + 4).unwrap_or_default())
+            .ok()
+            .and_then(|h| u16::from_str_radix(h, 16).ok())
+            .unwrap_or(0)
+    };
+    let (mut n, mut i) = (0, 0);
+    while i < s.len() {
+        if s[i] != b'\\' {
+            n += 1;
+            i += 1;
+        } else if s.get(i + 1) != Some(&b'u') {
+            n += 1;
+            i += 2;
+        } else {
+            let unit = hex(i + 2);
+            let low = (s.get(i + 6..i + 8) == Some(b"\\u")).then(|| hex(i + 8));
+            if (0xd800..0xdc00).contains(&unit)
+                && low.is_some_and(|l| (0xdc00..0xe000).contains(&l))
+            {
+                n += 4;
+                i += 12;
+            } else {
+                n += match unit {
+                    0..0x80 => 1,
+                    0x80..0x800 => 2,
+                    _ => 3,
+                };
+                i += 6;
+            }
+        }
+    }
+    n
+}
+
+/// The bytes a tool result returned: its content's text when that is a string, else the text
+/// of its `text` blocks, as `transcript::result_bytes` counts them.
+fn result_bytes(content: Option<&RawValue>) -> u64 {
+    match content {
+        Some(c) if c.get().starts_with('"') => string_bytes(c.get()),
+        _ => blocks(content)
+            .iter()
+            .filter(|b| b.is("text"))
+            .filter_map(|b| b.text.filter(|t| t.get().starts_with('"')))
+            .map(|t| string_bytes(t.get()))
+            .sum(),
+    }
 }
 
 /// The text of a tool result whose content is a string or a list of blocks.
-fn result_text(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        _ => transcript::blocks(content)
-            .filter(|b| b["type"] == "text")
-            .filter_map(|b| b["text"].as_str())
+fn result_text(content: Option<&RawValue>) -> String {
+    match string(content) {
+        Some(s) => s,
+        None => blocks(content)
+            .iter()
+            .filter(|b| b.is("text"))
+            .filter_map(|b| string(b.text))
             .collect::<Vec<_>>()
             .join("\n"),
     }
@@ -416,35 +562,34 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         if buf.trim_ascii().is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
-            run.skipped += 1;
+        let Ok(v) = serde_json::from_slice::<Line>(&buf) else {
+            // Valid JSON that is not an object is no record, as before; only broken lines count.
+            if serde_json::from_slice::<IgnoredAny>(&buf).is_err() {
+                run.skipped += 1;
+            }
             continue;
         };
-        let kind = v["type"].as_str().unwrap_or("");
-        if !matches!(kind, "assistant" | "user") {
+        let kind = string(v.kind).unwrap_or_default();
+        if !matches!(kind.as_str(), "assistant" | "user") {
             continue;
         }
-        let cwd = norm(v["cwd"].as_str().unwrap_or(""));
+        let cwd = norm(&string(v.cwd).unwrap_or_default());
         let repo = *places
             .entry(cwd.clone())
             .or_insert_with(|| repo_of(repos, &cwd));
-        let here = repo.filter(|_| v["timestamp"].as_str().unwrap_or("") >= since);
+        let here = repo.filter(|_| string(v.timestamp).unwrap_or_default().as_str() >= since);
         if let Some(r) = here {
             seen[r] = true;
         }
-        let content = &v["message"]["content"];
+        let content = message_blocks(v.message);
         if kind == "user" {
-            for res in transcript::blocks(content).filter(|b| b["type"] == "tool_result") {
-                let Some(m) = res["tool_use_id"].as_str().and_then(|id| marks.remove(id)) else {
+            for res in content.iter().filter(|b| b.is("tool_result")) {
+                let Some(m) = string(res.tool_use_id).and_then(|id| marks.remove(&id)) else {
                     continue;
                 };
-                let bytes = transcript::result_bytes(&res["content"]);
+                let bytes = result_bytes(res.content);
                 let f = &mut run.repos[m.repo];
-                if m.common {
-                    f.common_names.bytes += bytes;
-                }
                 if let Some(name) = &m.search {
-                    f.searches.bytes += bytes;
                     f.names.entry(name.clone()).or_default().bytes += bytes;
                 }
                 if let Some(file) = m.whole
@@ -460,14 +605,19 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     f.repeat_reads.bytes += bytes;
                 }
                 if let Some(i) = m.locate {
-                    pending[i].answer = Some(answer_of(&result_text(&res["content"])));
+                    pending[i].answer = Some(answer_of(&result_text(res.content)));
                 }
             }
             continue;
         }
-        for block in transcript::blocks(content).filter(|b| b["type"] == "tool_use") {
-            let call = transcript::record_call(block, &mut history);
-            let input = &block["input"];
+        for block in content.iter().filter(|b| b.is("tool_use")) {
+            let input: Value = block
+                .input
+                .and_then(|i| serde_json::from_str(i.get()).ok())
+                .unwrap_or(Value::Null);
+            let use_ = json!({"name": string(block.name), "input": input});
+            let call = transcript::record_call(&use_, &mut history);
+            let input = &use_["input"];
             if let Some(t) = touch_of(&call.name, input) {
                 for p in pending
                     .iter_mut()
@@ -481,7 +631,6 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             let mut mark = Mark {
                 repo: r,
                 search: None,
-                common: false,
                 whole: None,
                 repeat: false,
                 locate: None,
@@ -501,20 +650,11 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             }
             if let Some(search) = crate::rules::search(&call.name, input) {
                 let name = search.name;
-                // The result holds the output of the whole command line: its bytes are the
-                // search's only when nothing follows it.
-                match repo.symbols.get(name) {
-                    Some(&d) if d <= MAX_DEFINITIONS => {
-                        f.searches.calls += 1;
-                        f.names.entry(name.to_string()).or_default().calls += 1;
-                        mark.search = search.alone.then(|| name.to_string());
-                    }
-                    Some(_) => {
-                        f.common_names.calls += 1;
-                        mark.common = search.alone;
-                    }
-                    None => {}
-                }
+                // Every name is kept; `run` asks the index about each one once, after all the
+                // logs are read. The result holds the output of the whole command line: its
+                // bytes are the search's only when nothing follows it.
+                f.names.entry(name.to_string()).or_default().calls += 1;
+                mark.search = search.alone.then(|| name.to_string());
             }
             if let Some(target) = crate::rules::whole_read(&call.name, input) {
                 mark.whole = repo
@@ -527,14 +667,14 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 f.repeat_reads.calls += 1;
                 mark.repeat = true;
             }
-            if let Some(id) = block["id"].as_str() {
-                marks.insert(id.to_string(), mark);
+            if let Some(id) = string(block.id) {
+                marks.insert(id, mark);
             }
         }
     }
 
     for p in pending {
-        let Some((paths, words)) = p.answer else {
+        let Some((paths, names)) = p.answer else {
             continue;
         };
         if paths.is_empty() {
@@ -542,7 +682,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         }
         let f = &mut run.repos[p.repo];
         f.locate_with_pointers += 1;
-        if !p.touches.iter().any(|t| follows(t, &paths, &words)) {
+        if !p.touches.iter().any(|t| follows(t, &paths, &names)) {
             f.locate_not_followed += 1;
         }
     }
@@ -563,6 +703,36 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
     Ok(run)
 }
 
+/// Parses the transcripts in parallel. A file last written before the window holds no record
+/// in it (a transcript is only appended to) and is not opened; a file that cannot be opened or
+/// read (removed since it was listed, say) is skipped. Returns the runs, the files skipped
+/// because they could not be read, and those skipped because they were last written before
+/// the window.
+fn parse_all(
+    files: &[(PathBuf, bool)],
+    repos: &[Tracked],
+    since: &str,
+    since_unix: i64,
+) -> (Vec<Run>, u64, u64) {
+    let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(since_unix.max(0) as u64);
+    let parsed: Vec<Option<Option<Run>>> = files
+        .par_iter()
+        .map(|(path, sub)| {
+            let old = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < start);
+            (!old).then(|| parse(path, *sub, repos, since).ok())
+        })
+        .collect();
+    let old = parsed.iter().filter(|p| p.is_none()).count() as u64;
+    let unreadable = parsed.iter().filter(|p| matches!(p, Some(None))).count() as u64;
+    (
+        parsed.into_iter().flatten().flatten().collect(),
+        unreadable,
+        old,
+    )
+}
+
 // ---- the report ----
 
 /// Writes the report and the JSON beside it, and returns the report's path and its text.
@@ -573,12 +743,8 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
     }
     let store = Store::open_read_only(&home.join("index.db"))?;
     let repos = tracked(home, store.as_ref(), opts.repo.as_deref())?;
-    let runs: Vec<Run> = files
-        .par_iter()
-        .map(|(path, sub)| {
-            parse(path, *sub, &repos, &opts.since).with_context(|| path.display().to_string())
-        })
-        .collect::<Result<_>>()?;
+    let (runs, files_skipped, files_skipped_old) =
+        parse_all(&files, &repos, &opts.since, opts.since_unix);
 
     let mut per_repo = vec![Figures::default(); repos.len()];
     for r in &runs {
@@ -586,6 +752,20 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
             per_repo[i].add(f);
         }
     }
+    // Only now is the index asked about the names the logs searched for, once each.
+    let views: Vec<Vec<View>> = repos
+        .iter()
+        .zip(&per_repo)
+        .map(|(t, f)| match &store {
+            Some(s) if !f.names.is_empty() => views(home, s, t),
+            _ => Vec::new(),
+        })
+        .collect();
+    let definitions: Vec<HashMap<String, usize>> = per_repo
+        .iter_mut()
+        .zip(&views)
+        .map(|(f, v)| resolve(f, store.as_ref(), v))
+        .collect();
     let mut total = Figures::default();
     for f in &per_repo {
         total.add(f);
@@ -612,7 +792,7 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
             .then(a.1.cmp(b.1))
     });
     names.truncate(TOP);
-    let answers = locate_bytes(home, store.as_ref(), &repos, &names);
+    let answers = locate_bytes(store.as_ref(), &views, &names);
     let mut top_files: Vec<(usize, &String, &Count)> = per_repo
         .iter()
         .enumerate()
@@ -632,7 +812,12 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
         "days": opts.days,
         "logs": opts.logs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "repo_filter": opts.repo,
-        "files_parsed": files.len(),
+        "max_definitions": MAX_DEFINITIONS,
+        "large_read_bytes": LARGE_READ_BYTES,
+        "follow_window": FOLLOW_WINDOW,
+        "files_parsed": runs.len(),
+        "files_skipped": files_skipped,
+        "files_skipped_old": files_skipped_old,
         "lines_skipped": runs.iter().map(|r| r.skipped).sum::<u64>(),
         "summary": summary(&total),
         "repos": repos.iter().zip(&per_repo).map(|(r, f)| {
@@ -641,14 +826,13 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
             o.insert("name".into(), json!(r.name));
             o.insert("repo".into(), json!(r.common_dir));
             o.insert("indexed".into(), json!(r.indexed));
-            o.insert("symbols".into(), json!(r.symbols.len()));
             v
         }).collect::<Vec<_>>(),
         "total": figures_json(&total),
         "top_names": names.iter().zip(answers).map(|((i, name, c), answer)| json!({
             "repo": repos[*i].name,
             "name": name,
-            "definitions": repos[*i].symbols.get(name.as_str()).copied().unwrap_or(0),
+            "definitions": definitions[*i].get(name.as_str()).copied().unwrap_or(0),
             "searches": c.calls,
             "bytes": c.bytes,
             "locate_bytes": answer,
@@ -662,44 +846,115 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
         "note_actions": notes.iter().map(|(a, c)| json!({"action": a, "count": c})).collect::<Vec<_>>(),
     });
     let text = render(&d);
-    if let Some(dir) = opts.out.parent() {
-        std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-    }
-    std::fs::write(&opts.out, &text).with_context(|| opts.out.display().to_string())?;
-    std::fs::write(
-        opts.out.with_extension("json"),
-        serde_json::to_string_pretty(&d)?,
+    // Through a temporary file, so the page never reads a report cut short.
+    crate::registry::write_atomic(&opts.out, &text)?;
+    crate::registry::write_atomic(
+        &opts.out.with_extension("json"),
+        &serde_json::to_string_pretty(&d)?,
     )?;
     Ok((opts.out.clone(), text))
 }
 
-/// The bytes of Beacon's `locate` answer for each name, from the index opened read-only and
-/// the repo's worktree that is still on disk; `None` where there is none or `locate` fails.
+/// A synced worktree still on disk: its checkout, its profile setup, and the code files
+/// `locate` may return (the working tree's state, the profile's hidden paths left out), by
+/// blob.
+struct View {
+    checkout: crate::git::Checkout,
+    repo: Repo,
+    code: HashMap<i64, Vec<String>>,
+}
+
+/// The views of a tracked repo's synced worktrees still on disk, the main one first; a
+/// worktree whose setup fails is left out.
+fn views(home: &Path, store: &Store, t: &Tracked) -> Vec<View> {
+    t.synced
+        .iter()
+        .filter_map(|(id, root)| {
+            let checkout = crate::git::discover(Path::new(root)).ok()?;
+            let repo = Repo::load(home, store, &checkout).ok()?;
+            let mut code: HashMap<i64, Vec<String>> = HashMap::new();
+            for f in crate::store::files_shared(store, *id).ok()?.iter() {
+                if crate::locate::visible(f, &repo, "code") {
+                    code.entry(f.blob_id).or_default().push(f.path.clone());
+                }
+            }
+            Some(View {
+                checkout,
+                repo,
+                code,
+            })
+        })
+        .collect()
+}
+
+/// The definitions of each of `names` in a repo, counted as the pre-tool hook counts them: one
+/// per file and line among the views' code files. One pass over those files' symbols, which
+/// the store keeps in memory for `locate` too, so the cost does not grow with the names.
+fn definitions(store: &Store, views: &[View], names: &HashSet<&str>) -> HashMap<String, usize> {
+    let blobs: HashSet<i64> = views.iter().flat_map(|v| v.code.keys().copied()).collect();
+    let blobs: Vec<i64> = blobs.into_iter().collect();
+    let symbols = crate::store::symbols_by_blob(store, &blobs).unwrap_or_default();
+    let mut at: HashMap<&str, HashSet<(&str, usize)>> = HashMap::new();
+    for v in views {
+        for (blob, paths) in &v.code {
+            for (_, _, s) in symbols.get(blob).into_iter().flat_map(|x| x.iter()) {
+                let Some(&name) = names.get(s.name.as_str()) else {
+                    continue;
+                };
+                let places = at.entry(name).or_default();
+                places.extend(paths.iter().map(|p| (p.as_str(), s.start)));
+            }
+        }
+    }
+    at.into_iter()
+        .map(|(n, p)| (n.to_string(), p.len()))
+        .collect()
+}
+
+/// Sorts the names one repo's sessions searched for: a name with no definition is dropped, one
+/// with more than `MAX_DEFINITIONS` goes to the common names, the rest to the searches and stay
+/// in `names`. Returns the definitions of the names that stay.
+fn resolve(f: &mut Figures, store: Option<&Store>, views: &[View]) -> HashMap<String, usize> {
+    let names = std::mem::take(&mut f.names);
+    let wanted: HashSet<&str> = names.keys().map(String::as_str).collect();
+    let mut found = store
+        .map(|s| definitions(s, views, &wanted))
+        .unwrap_or_default();
+    for (name, c) in names {
+        match found.get(&name).copied() {
+            None => {}
+            Some(d) if d > MAX_DEFINITIONS => {
+                add_count(&mut f.common_names, &c);
+                found.remove(&name);
+            }
+            Some(_) => {
+                add_count(&mut f.searches, &c);
+                f.names.insert(name, c);
+            }
+        }
+    }
+    found
+}
+
+/// The bytes of Beacon's `locate` answer for each name, from the index opened read-only and the
+/// repo's first view; `None` where there is none, `locate` fails, or the answer holds no
+/// pointer line (`nothing found for ...`).
 fn locate_bytes(
-    home: &Path,
     store: Option<&Store>,
-    repos: &[Tracked],
+    views: &[Vec<View>],
     names: &[(usize, &String, &Count)],
 ) -> Vec<Option<usize>> {
-    let Some(store) = store else {
-        return vec![None; names.len()];
-    };
-    let mut setups: HashMap<usize, Option<(crate::git::Checkout, Repo)>> = HashMap::new();
     names
         .iter()
         .map(|(i, name, _)| {
-            let setup = setups.entry(*i).or_insert_with(|| {
-                let root = repos[*i].locate_root.as_ref()?;
-                let c = crate::git::discover(Path::new(root)).ok()?;
-                let repo = Repo::load(home, store, &c).ok()?;
-                Some((c, repo))
-            });
-            let (c, repo) = setup.as_ref()?;
+            let (store, v) = (store?, views[*i].first()?);
             let q = Query {
                 text: name.to_string(),
                 ..Query::default()
             };
-            locate(store, c, repo, &q).ok().map(|a| a.len())
+            let answer = locate(store, &v.checkout, &v.repo, &q).ok()?;
+            let pointers = answer.lines().any(|l| crate::pointer::parse(l).is_ok());
+            pointers.then_some(answer.len())
         })
         .collect()
 }
@@ -766,36 +1021,28 @@ fn figures_json(f: &Figures) -> Value {
     })
 }
 
-/// Bytes in plain words.
-fn size(bytes: u64) -> String {
-    match bytes {
-        b if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.0),
-        b if b >= 1024 => format!("{:.1} KB", b as f64 / 1024.0),
-        b => format!("{b} bytes"),
-    }
-}
-
 /// The report's opening lines: the three byte figures, largest first, then one line on use.
 fn summary(t: &Figures) -> Vec<String> {
     let runs = t.main + t.subagent;
     if runs == 0 {
         return vec!["No session or subagent run in a tracked repo in this period.".into()];
     }
+    let large = LARGE_READ_BYTES / 1024;
     let mut parts = [
         (
             t.searches,
-            "searches for a name Beacon knows",
-            "No search for a name Beacon knows.",
+            "searches for a name Beacon knows".to_string(),
+            "No search for a name Beacon knows.".to_string(),
         ),
         (
             t.whole_reads,
-            "whole reads of indexed code or test files over 16 KB",
-            "No whole read of an indexed code or test file over 16 KB.",
+            format!("whole reads of indexed code or test files over {large} KB"),
+            format!("No whole read of an indexed code or test file over {large} KB."),
         ),
         (
             t.repeat_reads,
-            "repeat whole reads of a file already read whole in the same session",
-            "No file was read whole twice in one session.",
+            "repeat whole reads of a file already read whole in the same session".to_string(),
+            "No file was read whole twice in one session.".to_string(),
         ),
     ];
     parts.sort_by_key(|(c, _, _)| std::cmp::Reverse(c.bytes));
@@ -803,7 +1050,7 @@ fn summary(t: &Figures) -> Vec<String> {
         .iter()
         .map(|(c, what, none)| {
             if c.calls == 0 {
-                none.to_string()
+                none.clone()
             } else {
                 format!(
                     "{} {what} returned {} (about {} tokens).",
@@ -831,21 +1078,6 @@ fn summary(t: &Figures) -> Vec<String> {
     last.push('.');
     out.push(last);
     out
-}
-
-/// A JSON number as `u64`; 0 when it is not one.
-fn u(v: &Value) -> u64 {
-    v.as_u64().unwrap_or(0)
-}
-
-/// A JSON string; "" when it is not one.
-fn s(v: &Value) -> &str {
-    v.as_str().unwrap_or("")
-}
-
-/// The elements of a JSON array; none when it is not one.
-fn rows(v: &Value) -> &[Value] {
-    v.as_array().map_or(&[], Vec::as_slice)
 }
 
 /// Each repo's row and then the total's, as `cells` makes them from the figures.
@@ -923,8 +1155,10 @@ pub fn render(d: &Value) -> String {
     );
     let _ = writeln!(
         o,
-        "- Files parsed: {}; lines skipped: {}\n",
+        "- Files parsed: {}; files skipped: {} that could not be read, {} last written before the window; lines skipped: {}\n",
         n(u(&d["files_parsed"])),
+        n(u(&d["files_skipped"])),
+        n(u(&d["files_skipped_old"])),
         n(u(&d["lines_skipped"]))
     );
     for r in rows(&d["repos"])
@@ -1126,17 +1360,111 @@ mod tests {
     }
 
     #[test]
+    fn result_sizes_are_counted_on_the_raw_text() {
+        for text in [
+            "",
+            "plain",
+            "a\nb\t\"q\" \\ /",
+            "\u{e9}\u{4e2d}\u{1f600} \u{7f}\u{80}\u{7ff}\u{800}\u{ffff}",
+        ] {
+            // Each UTF-16 code unit escaped, and as raw UTF-8.
+            let escaped: String = text.encode_utf16().map(|u| format!("\\u{u:04x}")).collect();
+            for literal in [json!(text).to_string(), format!("\"{escaped}\"")] {
+                assert_eq!(string_bytes(&literal), text.len() as u64, "{literal}");
+            }
+        }
+        fn raw(s: &str) -> &RawValue {
+            serde_json::from_str(s).unwrap()
+        }
+        assert_eq!(result_bytes(Some(raw(r#""a\nb""#))), 3);
+        assert_eq!(
+            result_bytes(Some(raw(
+                r#"[{"type":"text","text":"abc"},{"type":"image"},5,{"type":"text","text":"de"}]"#
+            ))),
+            5
+        );
+        assert_eq!(result_bytes(Some(raw("7"))), 0);
+        assert_eq!(result_bytes(None), 0);
+        assert_eq!(
+            result_text(Some(raw(
+                r#"[{"type":"text","text":"a"},{"type":"text","text":"b"}]"#
+            ))),
+            "a\nb"
+        );
+    }
+
+    #[test]
+    fn a_line_is_read_without_copying_the_result() {
+        let big = "x\\n".repeat(100_000);
+        let line = format!(
+            r#"{{"type":"user","cwd":"/r","toolUseResult":{{"stdout":"{big}"}},"message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":"{big}"}}]}}}}"#
+        );
+        let buf = line.as_bytes();
+        let v: Line = serde_json::from_slice(buf).unwrap();
+        let blocks = message_blocks(v.message);
+        let content = blocks[0].content.unwrap();
+        // The result is a slice of the line, not a copy of its text.
+        assert!(buf.as_ptr_range().contains(&content.get().as_ptr()));
+        assert_eq!(result_bytes(Some(content)), 200_000);
+        assert_eq!(string(blocks[0].tool_use_id).as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn unreadable_and_old_files_are_skipped_and_counted() {
+        let dir = std::env::temp_dir().join(format!("beacon-misses-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = "{\"type\":\"user\",\"timestamp\":\"2026-11-16T00:00:00.000Z\"}\n";
+        let (good, old) = (dir.join("good.jsonl"), dir.join("old.jsonl"));
+        std::fs::write(&good, line).unwrap();
+        std::fs::write(&old, line).unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * day)
+            .unwrap();
+        let since = std::time::SystemTime::now() - day;
+        let since_unix = since
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // Listed, then removed before it was opened.
+        let gone = dir.join("gone.jsonl");
+        let files = vec![(good, false), (gone, false), (old, false)];
+        let (runs, unreadable, old) = parse_all(&files, &[], "", since_unix);
+        assert_eq!((runs.len(), unreadable, old), (1, 1, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn follow_check() {
-        let (paths, words) =
-            answer_of("modules: web\nsrc/a.ts:1-3  function cartTotal()  [abc1234]\nnot a pointer");
-        assert_eq!(paths, vec!["src/a.ts"]);
+        let (paths, names) = answer_of(
+            "modules: web\nsrc/a.ts:1-3  function cartTotal(items: number[])  [abc1234]\n\
+             src/c.ts:4-9  Cart.total(): number  # The sum.  [abc1234]\nnot a pointer",
+        );
+        assert_eq!(paths, vec!["src/a.ts", "src/c.ts"]);
+        for name in ["carttotal", "cart.total", "total"] {
+            assert!(names.contains(name), "{name}: {names:?}");
+        }
+        for word in ["src", "ts", "items", "number", "sum", "abc1234"] {
+            assert!(!names.contains(word), "{word}: {names:?}");
+        }
         let text = |s: &str| Touch::Text(s.to_string());
-        assert!(follows(&text("d:/r/src/a.ts"), &paths, &words));
-        assert!(follows(&text("sed -n 1,3p src/a.ts"), &paths, &words));
-        assert!(!follows(&text("d:/r/src/b.ts"), &paths, &words));
+        assert!(follows(&text("d:/r/src/a.ts"), &paths, &names));
+        assert!(follows(&text("sed -n 1,3p src/a.ts"), &paths, &names));
+        assert!(!follows(&text("d:/r/src/b.ts"), &paths, &names));
+        assert!(!follows(&text("d:/r/legacy-src/a.tsx"), &paths, &names));
+        assert!(!follows(&text("cat src/a.ts.bak"), &paths, &names));
         let targets = |t: &[&str]| Touch::Targets(t.iter().map(|s| s.to_string()).collect());
-        assert!(follows(&targets(&["carttotal"]), &paths, &words));
-        assert!(follows(&targets(&["src/a.ts#carttotal"]), &paths, &words));
-        assert!(!follows(&targets(&["other"]), &paths, &words));
+        assert!(follows(&targets(&["carttotal"]), &paths, &names));
+        assert!(follows(&targets(&["cart.total"]), &paths, &names));
+        assert!(follows(&targets(&["src/a.ts#carttotal"]), &paths, &names));
+        assert!(follows(&targets(&["src/c.ts:4-9"]), &paths, &names));
+        assert!(!follows(&targets(&["other"]), &paths, &names));
+        assert!(!follows(&targets(&["src/other.ts"]), &paths, &names));
+        assert!(!follows(&targets(&["src/b.ts#carttotal"]), &paths, &names));
+        assert!(!follows(&targets(&["items"]), &paths, &names));
     }
 }

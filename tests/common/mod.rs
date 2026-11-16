@@ -74,17 +74,32 @@ pub fn write(root: &Path, path: &str, content: &str) {
     std::fs::write(full, content).unwrap();
 }
 
+/// A fresh, empty temp folder `beacon-<tag>-<pid>-<name>` for one test, and the Beacon home
+/// inside it (not created).
+pub fn folder(tag: &str, name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("beacon-{tag}-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("home");
+    (dir, home)
+}
+
+/// Makes `dir` (created if needed) an empty git repo with no line-ending conversion and a test
+/// author.
+pub fn init(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
+    git(dir, &["config", "user.name", "t"]);
+    git(dir, &["config", "user.email", "t@example.com"]);
+}
+
 /// A fresh temp folder `beacon-<tag>-<pid>-<name>` holding an empty git repo at `repo/`, with
 /// no line-ending conversion and a test author. Returns the folder and the repo.
 pub fn repo(tag: &str, name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-{tag}-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let (dir, _) = folder(tag, name);
     let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    init(&repo);
     (dir, repo)
 }
 

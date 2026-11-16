@@ -14,7 +14,7 @@ interprocess = "2.4.8"
 rayon = "1.12.0"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 time = { version = "0.3.55", features = ["local-offset"] }
 tiny_http = "0.12.0"
 toml = "1.2.1"

@@ -79,25 +79,29 @@
   const current = () => { const g = generation; return () => g === generation; };
   // Runs an action, showing its error in `box` and leaving the page usable. While the action
   // waits, the box says so after 300 ms and again after 3 s, as a status rather than an alert.
+  // Several actions can share a box: the one started last owns it, so an earlier one's timers
+  // and success leave it alone; an error, from any of them, is shown as an alert and takes the
+  // box from all of them, so no other action's wait or success erases it.
   async function attempt(box, action) {
-    box.textContent = '';
-    let waiting = false;
-    const wait = (text) => () => {
-      waiting = true;
-      box.className = 'loading';
-      box.setAttribute('role', 'status');
+    const turn = box.turn = (box.turn || 0) + 1;
+    const show = (kind, role, text) => {
+      box.className = kind;
+      box.setAttribute('role', role);
       box.textContent = text;
     };
+    box.textContent = '';
+    const wait = (text) => () => { if (box.turn === turn) show('loading', 'status', text); };
     const timers = [setTimeout(wait('Loading…'), 300),
       setTimeout(wait('Still waiting for the daemon. It may be indexing a repo.'), 3000)];
-    const done = () => {
+    try {
+      await action();
       timers.forEach(clearTimeout);
-      if (!waiting) return;
-      box.className = 'error';
-      box.setAttribute('role', 'alert');
-      box.textContent = '';
-    };
-    try { await action(); done(); } catch (e) { done(); box.textContent = e.message; }
+      if (box.turn === turn) show('error', 'alert', '');
+    } catch (e) {
+      timers.forEach(clearTimeout);
+      box.turn += 1;
+      show('error', 'alert', e.message);
+    }
   }
   // Changes the repo's exclusions, then reloads the view.
   const editExclude = (box, r, params) => attempt(box, async () => {
@@ -648,7 +652,9 @@
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
-      const [b, m] = await Promise.all([api('stats.baseline'), api('stats.misses')]);
+      // The misses part never hides the baseline: its failure becomes a sentence in its panel.
+      const [b, m] = await Promise.all([api('stats.baseline'),
+        api('stats.misses').catch((e) => ({ error: e.message }))]);
       if (!mine()) return;
       if (!b.report) {
         app.append(panel('Token use', cmd('beacon baseline'), sentence(b.markdown
@@ -684,10 +690,16 @@
   // ---- what went around Beacon: the newest misses report ----
   function missesPanels(m) {
     const title = 'What went around Beacon';
+    const unusable = (why) => [panel(title, cmd('beacon misses'), sentence((m.file ? 'The newest misses report, ' + m.file + ', ' : 'The misses report ') +
+      'cannot be read: ' + why + '. Run beacon misses again.'))];
+    if (m.error) return unusable(m.error);
     if (!m.report) {
       return [panel(title, cmd('beacon misses'), sentence('No misses report yet. Run beacon misses to count, from the session logs, ' +
         'the searches, whole reads and locate answers that went around Beacon in tracked repos.'))];
     }
+    try { return drawMisses(m, title); } catch (e) { return unusable(e.message); }
+  }
+  function drawMisses(m, title) {
     const r = m.report, t = r.total;
     const range = r.since.slice(0, 10) + ' to ' + r.now.slice(0, 10);
     // One row per repo, then the total when there are several.
@@ -698,18 +710,22 @@
     const calls = (x) => Object.entries(x.beacon_calls).map(([k, v]) => k + ' ' + num(v)).join(', ') || '-';
     const h3 = (text) => el('div', { class: 'panel-body' }, el('h3', { text: text }));
     const top = (text) => el('span', { class: 'muted small', text: text });
+    // The rules' numbers come with the report; a report from before they did leaves the phrase out.
+    const rule = (v, text) => (typeof v === 'number' ? text(v) : '');
+    const large = rule(r.large_read_bytes, (v) => ' over ' + v / 1024 + ' KB');
     return [
       panel(title, cmd('beacon misses'),
         sentence('Report of ' + m.date + ', covering ' + range + ', from ' + num(r.files_parsed) + ' session log files.'),
         el('div', { class: 'panel-body' }, el('ul', { class: 'plain' }, r.summary.map((s) => el('li', { text: s })))),
-        h3('Searches for a name Beacon knows (defined in at most 5 places)'), bytesGrid('searches', 'Searches'),
+        h3('Searches for a name Beacon knows' + rule(r.max_definitions, (v) => ' (defined in at most ' + v + ' places)')), bytesGrid('searches', 'Searches'),
         t.common_names && t.common_names.count
-          ? sentence(num(t.common_names.count) + ' searches for names defined in more than 5 places returned ' +
+          ? sentence(num(t.common_names.count) + ' searches for common names' +
+            rule(r.max_definitions, (v) => ' (defined in more than ' + v + ' places)') + ' returned ' +
             bytes(t.common_names.bytes) + '; not counted.')
           : null,
-        h3('Whole reads of indexed code and test files over 16 KB'), bytesGrid('whole_reads', 'Reads'),
+        h3('Whole reads of indexed code and test files' + large), bytesGrid('whole_reads', 'Reads'),
         h3('Repeat whole reads in one session'), bytesGrid('repeat_reads', 'Reads'),
-        h3('locate answers not followed within the next 5 file-touching calls'),
+        h3('locate answers not followed' + rule(r.follow_window, (v) => ' within the next ' + v + ' file-touching calls')),
         t.locate.calls
           ? grid([['Repo'], ['locate calls', 1], ['With pointers', 1], ['Not followed', 1], ['Share', 1]],
             rows((x) => [num(x.locate.calls), num(x.locate.with_pointers), num(x.locate.not_followed),
@@ -731,7 +747,7 @@
         r.top_files.length
           ? grid([['File'], ['Repo'], ['Reads', 1], ['Bytes returned', 1]],
             r.top_files.map((x) => [el('span', { class: 'mono small', text: x.path }), x.repo, num(x.reads), num(x.bytes)]))
-          : sentence('No whole read of an indexed code or test file over 16 KB.')),
+          : sentence('No whole read of an indexed code or test file' + large + '.')),
       panel('Misses reports', top('newest first'),
         grid([['Date'], ['File']], m.reports.map((x) => [x.date, el('span', { class: 'path', text: x.file })])),
         sentence('A search for a name can be the right tool (to find every use of it), and "not followed" is a rule of thumb.')),

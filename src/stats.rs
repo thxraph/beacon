@@ -6,7 +6,7 @@
 
 use crate::ops::Ops;
 use crate::profile::same_dir;
-use crate::report::{n, pct, percentile, table};
+use crate::report::{n, pct, percentile, size, table, u};
 use crate::state::{self, State};
 use crate::store;
 use anyhow::{Context, Result, bail};
@@ -487,17 +487,28 @@ fn no_hooks(ever: bool) -> Value {
     json!({"recorded": false, "reason": reason})
 }
 
-/// The files in `dir` named `<prefix><date><ext>` with their dates, newest first.
+/// The files in `dir` named `<prefix><YYYY-MM-DD><ext>` with their dates, newest first; any
+/// other name (a copy, a backup) is left out.
 fn reports(dir: &Path, prefix: &str, ext: &str) -> Vec<(PathBuf, String)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
+    };
+    let dated = |d: &str| {
+        d.len() == 10
+            && d.bytes().enumerate().all(|(i, c)| {
+                if i == 4 || i == 7 {
+                    c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
     };
     let mut found: Vec<(PathBuf, String)> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let date = name.strip_prefix(prefix)?.strip_suffix(ext)?.to_string();
-            Some((e.path(), date))
+            dated(&date).then(|| (e.path(), date))
         })
         .collect();
     found.sort_by(|a, b| b.1.cmp(&a.1));
@@ -533,7 +544,8 @@ fn baseline(home: &Path) -> Result<Value> {
 }
 
 /// Every `misses-<date>.json` that `beacon misses` wrote, newest first, and the newest one's
-/// figures.
+/// figures; or, when the newest cannot be read or lacks what the page draws (a file cut short,
+/// one of another version), `error` saying why in place of the figures.
 fn misses(home: &Path) -> Result<Value> {
     let list = reports(&home.join("reports"), "misses-", ".json");
     let names: Vec<Value> = list
@@ -547,9 +559,44 @@ fn misses(home: &Path) -> Result<Value> {
             "message": "no misses report yet; run `beacon misses`",
         }));
     };
-    let text = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
-    let report: Value = serde_json::from_str(&text).with_context(|| file.display().to_string())?;
-    Ok(json!({"file": file.to_string_lossy(), "date": date, "report": report, "reports": names}))
+    let report = std::fs::read_to_string(file)
+        .map_err(|e| e.to_string())
+        .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
+        .and_then(|r| match unusable(&r) {
+            Some(why) => Err(why),
+            None => Ok(r),
+        });
+    Ok(match report {
+        Ok(r) => {
+            json!({"file": file.to_string_lossy(), "date": date, "report": r, "reports": names})
+        }
+        Err(e) => {
+            json!({"file": file.to_string_lossy(), "date": date, "error": e, "reports": names})
+        }
+    })
+}
+
+/// Why a misses report cannot be drawn: the first field the page and `render` read that is
+/// missing or of another type.
+fn unusable(r: &Value) -> Option<String> {
+    if !r.is_object() {
+        return Some("it is not a JSON object".into());
+    }
+    let missing = |k: &str| Some(format!("it has no `{k}` field of the expected type"));
+    for k in ["since", "now"] {
+        if !r[k].is_string() {
+            return missing(k);
+        }
+    }
+    for k in ["summary", "repos", "top_names", "top_files", "note_actions"] {
+        if !r[k].is_array() {
+            return missing(k);
+        }
+    }
+    if !r["total"].is_object() {
+        return missing("total");
+    }
+    None
 }
 
 /// One benchmark run as `stats.bench` shows it.
@@ -657,16 +704,6 @@ fn num(v: &Value) -> String {
     v.as_u64().map_or("-".to_string(), n)
 }
 
-/// Bytes in KB below a megabyte, else in MB.
-fn size(v: &Value) -> String {
-    let b = v.as_f64().unwrap_or(0.0);
-    if b < 1_048_576.0 {
-        format!("{:.1} KB", b / 1024.0)
-    } else {
-        format!("{:.1} MB", b / 1_048_576.0)
-    }
-}
-
 pub(crate) fn arr(v: &Value) -> Vec<Value> {
     v.as_array().cloned().unwrap_or_default()
 }
@@ -687,8 +724,8 @@ pub fn render(method: &str, v: &Value) -> String {
             let i = &v["index"];
             o.push_str(&format!(
                 "index: {} in tables, indexes and free pages; the file itself {}\n\n",
-                size(&i["bytes"]),
-                size(&i["file_bytes"])
+                size(u(&i["bytes"])),
+                size(u(&i["file_bytes"]))
             ));
             let total: u64 = arr(&i["parts"])
                 .iter()
@@ -938,6 +975,12 @@ pub fn render(method: &str, v: &Value) -> String {
             );
         }
         "stats.misses" => {
+            if let Some(e) = v["error"].as_str() {
+                return format!(
+                    "the newest misses report, {}, cannot be read: {e}; run `beacon misses` again",
+                    v["file"].as_str().unwrap_or_default()
+                );
+            }
             let Some(r) = v["report"].as_object() else {
                 return v["message"].as_str().unwrap_or_default().to_string();
             };

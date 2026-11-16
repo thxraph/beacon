@@ -1,5 +1,5 @@
 use crate::filekind::FileKind;
-use crate::report::{n, pct, percentile, table};
+use crate::report::{n, pct, percentile, rows, s, table, u};
 use crate::transcript::{Filter, RunStats, summarize};
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -167,21 +167,6 @@ fn merge(runs: &[Run]) -> RunStats {
 
 fn tool_bytes(s: &RunStats) -> u64 {
     s.categories.values().map(|c| c.bytes).sum()
-}
-
-/// A JSON number as `u64`; 0 when it is not one.
-fn u(v: &Value) -> u64 {
-    v.as_u64().unwrap_or(0)
-}
-
-/// A JSON string; "" when it is not one.
-fn s(v: &Value) -> &str {
-    v.as_str().unwrap_or("")
-}
-
-/// The elements of a JSON array; none when it is not one.
-fn rows(v: &Value) -> &[Value] {
-    v.as_array().map_or(&[], Vec::as_slice)
 }
 
 /// The Markdown report, rendered from the figures `data` worked out.

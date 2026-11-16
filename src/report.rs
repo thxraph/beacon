@@ -1,3 +1,4 @@
+use serde_json::Value;
 use std::fmt::Write;
 
 pub fn table(o: &mut String, head: &[&str], rows: Vec<Vec<String>>) {
@@ -39,6 +40,43 @@ pub fn stamp() -> String {
     )
 }
 
+/// ISO-8601 UTC with milliseconds, so it compares as a string with log timestamps.
+pub fn iso(t: time::OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+/// Bytes in plain words: MB from a megabyte, KB from a kilobyte, else bytes.
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.0),
+        b if b >= 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{} bytes", n(b)),
+    }
+}
+
+/// A JSON number as `u64`; 0 when it is not one.
+pub fn u(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+/// A JSON string; "" when it is not one.
+pub fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+/// The elements of a JSON array; none when it is not one.
+pub fn rows(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
 /// Thousands separators.
 pub fn n(v: u64) -> String {
     let s = v.to_string();
@@ -62,5 +100,8 @@ mod tests {
         assert_eq!(n(1234567), "1,234,567");
         assert_eq!(percentile(vec![5, 1, 3, 2, 4], 50), 3);
         assert_eq!(percentile((1..=10).collect(), 90), 9);
+        assert_eq!(size(1000), "1,000 bytes");
+        assert_eq!(size(16 * 1024), "16.0 KB");
+        assert_eq!(size(5 * 1_048_576 + 1), "5.0 MB");
     }
 }

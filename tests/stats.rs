@@ -7,20 +7,11 @@ mod common;
 use beacon::ops::Ops;
 use beacon::state::{Call, State};
 use beacon::stats::{day_offset, period_start};
-use common::{Guard, exe, git};
+use common::{Guard, exe, folder, git, init, write};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// A fresh folder for one test, and the Beacon home inside it.
-fn folder(name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-stats-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let home = dir.join("home");
-    (dir, home)
-}
 
 fn repo(dir: &Path, name: &str) -> PathBuf {
     let repo = dir.join(name);
@@ -31,14 +22,9 @@ fn repo(dir: &Path, name: &str) -> PathBuf {
         ),
         ("docs/guide.md", "# Guide\n\n## Setup\n\nRun it.\n"),
     ] {
-        let full = repo.join(path);
-        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        std::fs::write(full, text).unwrap();
+        write(&repo, path, text);
     }
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    init(&repo);
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     repo
@@ -96,7 +82,7 @@ const MAPS: &str = "/work/maps/.git";
 
 #[test]
 fn activity_per_tool_figures_and_read_against_whole_files() {
-    let (_dir, home) = folder("tools");
+    let (_dir, home) = folder("stats", "tools");
     let state = State::open(&home.join("state.db")).unwrap();
     let t = now() - 60;
     // locate: 20 calls taking 1..=20 ms, the last one failed.
@@ -131,7 +117,7 @@ fn activity_per_tool_figures_and_read_against_whole_files() {
 
 #[test]
 fn activity_splits_days_at_midnight_and_filters_period_and_repo() {
-    let (_dir, home) = folder("days");
+    let (_dir, home) = folder("stats", "days");
     let (zone, offset) = day_offset();
     let n = now();
     let today = period_start(n, 1, offset);
@@ -183,7 +169,7 @@ fn activity_splits_days_at_midnight_and_filters_period_and_repo() {
 
 #[test]
 fn activity_sessions_and_hook_figures() {
-    let (_dir, home) = folder("hooks");
+    let (_dir, home) = folder("stats", "hooks");
     let t = now() - 100;
     let state = State::open(&home.join("state.db")).unwrap();
     state.record(&call(t, "a", SHOP, "locate", 10, 1)).unwrap();
@@ -274,7 +260,7 @@ fn activity_sessions_and_hook_figures() {
 
 #[test]
 fn an_empty_home_gives_empty_answers() {
-    let (_dir, home) = folder("empty");
+    let (_dir, home) = folder("stats", "empty");
     let v = stats(&home, "stats.activity", json!({"days": 0}));
     assert_eq!(v["totals"]["calls"], json!(0));
     assert_eq!(v["tools"], json!([]));
@@ -302,7 +288,7 @@ fn an_empty_home_gives_empty_answers() {
 
 #[test]
 fn overview_counts_the_index_and_says_what_needs_attention() {
-    let (dir, home) = folder("overview");
+    let (dir, home) = folder("stats", "overview");
     let shop = repo(&dir, "shop");
     let linked = dir.join("shop-linked");
     git(&shop, &["worktree", "add", "-q", linked.to_str().unwrap()]);
@@ -360,7 +346,7 @@ fn overview_counts_the_index_and_says_what_needs_attention() {
 
 #[test]
 fn baseline_writes_json_beside_the_report_and_stats_returns_the_newest() {
-    let (_dir, home) = folder("baseline");
+    let (_dir, home) = folder("stats", "baseline");
     let reports = home.join("reports");
     let logs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logs");
     for date in ["2026-01-02", "2026-01-01"] {
@@ -390,7 +376,7 @@ fn baseline_writes_json_beside_the_report_and_stats_returns_the_newest() {
     assert_eq!(v["date"], json!("2026-01-02"), "{v}");
     assert_eq!(v["report"]["totals"]["output"], json!(180));
 
-    let (_dir, md_only) = folder("baseline-md");
+    let (_dir, md_only) = folder("stats", "baseline-md");
     std::fs::create_dir_all(md_only.join("reports")).unwrap();
     std::fs::write(
         md_only.join("reports").join("baseline-2026-01-03.md"),
@@ -411,7 +397,7 @@ fn baseline_writes_json_beside_the_report_and_stats_returns_the_newest() {
 
 #[test]
 fn misses_lists_the_reports_newest_first_with_the_newest_figures() {
-    let (dir, home) = folder("misses");
+    let (dir, home) = folder("stats", "misses");
     let v = stats(&home, "stats.misses", json!({}));
     assert_eq!(v["file"], Value::Null);
     assert_eq!(v["reports"], json!([]));
@@ -462,6 +448,67 @@ fn misses_lists_the_reports_newest_first_with_the_newest_figures() {
     assert!(text.contains("# Beacon misses"), "{text}");
 }
 
+#[test]
+fn an_unusable_misses_report_is_named_and_only_dated_files_count() {
+    let (dir, home) = folder("stats", "misses-bad");
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let out = Command::new(exe())
+        .arg("misses")
+        .arg("--logs")
+        .arg(&logs)
+        .env("BEACON_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let reports = home.join("reports");
+    let good = stats(&home, "stats.misses", json!({}));
+    let today = good["date"].as_str().unwrap().to_string();
+    // Names that are not `misses-<YYYY-MM-DD>.json`, and a baseline that is not dated either.
+    for name in [
+        "misses-backup-of-old.json",
+        "misses-2099-1-1.json",
+        "baseline-backup.json",
+    ] {
+        std::fs::copy(
+            reports.join(format!("misses-{today}.json")),
+            reports.join(name),
+        )
+        .unwrap();
+    }
+    let v = stats(&home, "stats.misses", json!({}));
+    assert_eq!(v["date"], json!(today), "{v}");
+    assert_eq!(v["reports"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(
+        stats(&home, "stats.baseline", json!({}))["file"],
+        Value::Null
+    );
+
+    // A newer report the page cannot use: the shape of an older version, a write cut short,
+    // a list. The answer names it and says why, beside the list of reports.
+    let newest = reports.join("misses-2099-01-01.json");
+    for (text, why) in [
+        (json!({"summary": ["old"]}).to_string(), "since"),
+        ("{\"since\": \"2026".to_string(), "EOF"),
+        ("[1,2]".to_string(), "not a JSON object"),
+    ] {
+        std::fs::write(&newest, &text).unwrap();
+        let v = stats(&home, "stats.misses", json!({}));
+        assert_eq!(v["date"], json!("2099-01-01"), "{v}");
+        assert_eq!(v["report"], Value::Null, "{v}");
+        assert_eq!(v["reports"].as_array().unwrap().len(), 2, "{v}");
+        let error = v["error"].as_str().unwrap();
+        assert!(error.contains(why), "{error}");
+        let text = beacon::stats::render("stats.misses", &v);
+        assert!(
+            text.starts_with("the newest misses report, ")
+                && text.contains("cannot be read")
+                && text.contains(why),
+            "{text}"
+        );
+    }
+}
+
 fn run_line(
     task: &str,
     arm: &str,
@@ -483,7 +530,7 @@ fn run_line(
 
 #[test]
 fn bench_shows_the_newest_results_and_medians_when_both_arms_ran() {
-    let (_dir, home) = folder("bench");
+    let (_dir, home) = folder("stats", "bench");
     let results = home.join("bench").join("demo").join("results");
     let old = results.join("20260101T000000Z");
     std::fs::create_dir_all(&old).unwrap();
@@ -528,7 +575,7 @@ fn bench_shows_the_newest_results_and_medians_when_both_arms_ran() {
 
 #[test]
 fn stats_command_prints_text_and_json() {
-    let (dir, home) = folder("cli");
+    let (dir, home) = folder("stats", "cli");
     let _guard = Guard(home.clone());
     let state = State::open(&home.join("state.db")).unwrap();
     for ms in [4, 8] {
@@ -576,7 +623,7 @@ fn stats_command_prints_text_and_json() {
 
 #[test]
 fn contents_the_profile_never_indexes_are_counted_apart_and_need_no_attention() {
-    let (dir, home) = folder("never");
+    let (dir, home) = folder("stats", "never");
     let shop = repo(&dir, "shop");
     std::fs::write(shop.join(".env.example"), "SECRET=1\n").unwrap();
     std::fs::write(shop.join("src/secret.ts"), "export const secret = 1;\n").unwrap();

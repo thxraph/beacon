@@ -4,20 +4,16 @@
 mod common;
 
 use beacon::store::{self, Store};
-use common::{exe, git, write};
+use common::{exe, git, init, write};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A fresh folder for one test, and the Beacon home inside it.
+/// A fresh folder for one test as Beacon writes folders, and the Beacon home inside it.
 fn folder(name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-misses-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let dir = PathBuf::from(beacon::git::identity(&dir).unwrap());
-    let home = dir.join("home");
-    (dir, home)
+    let dir = PathBuf::from(beacon::git::identity(&common::folder("misses", name).0).unwrap());
+    (dir.clone(), dir.join("home"))
 }
 
 /// A committed repo at `dir/name`, indexed in `home` and listed in its repo list (`paused` or
@@ -27,10 +23,7 @@ fn repo(dir: &Path, home: &Path, name: &str, files: &[(&str, &str)], paused: boo
     for (path, text) in files {
         write(&root, path, text);
     }
-    git(&root, &["init", "-q"]);
-    git(&root, &["config", "core.autocrlf", "false"]);
-    git(&root, &["config", "user.name", "t"]);
-    git(&root, &["config", "user.email", "t@example.com"]);
+    init(&root);
     git(&root, &["add", "."]);
     git(&root, &["commit", "-q", "-m", "one"]);
     let c = beacon::git::discover(&root).unwrap();
@@ -43,16 +36,7 @@ fn repo(dir: &Path, home: &Path, name: &str, files: &[(&str, &str)], paused: boo
 
 /// ISO-8601 UTC `hours` ago, as the logs write timestamps.
 fn ago(hours: i64) -> String {
-    let t = time::OffsetDateTime::now_utc() - time::Duration::hours(hours);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
+    beacon::report::iso(time::OffsetDateTime::now_utc() - time::Duration::hours(hours))
 }
 
 /// One synthetic transcript: tool calls and their results, all in one folder at one time.
@@ -354,7 +338,7 @@ fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 
 #[test]
 fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
-    let (_dir, home, logs) = fixture("main");
+    let (dir, home, logs) = fixture("main");
     let logs = logs.to_string_lossy().into_owned();
     let (text, v) = report(&home, &["--logs", &logs]);
 
@@ -393,6 +377,15 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
     assert_eq!(v["total"]["searches"], json!({"count": 6, "bytes": 1193}));
     assert_eq!(v["total"]["runs"]["main"], json!(4));
     assert_eq!(v["files_parsed"], json!(7));
+    // The rules' numbers, for the page's headings.
+    assert_eq!(
+        [
+            &v["max_definitions"],
+            &v["large_read_bytes"],
+            &v["follow_window"]
+        ],
+        [&json!(5), &json!(16_384), &json!(5)]
+    );
 
     // The top lists, with Beacon's own answer for each name.
     let top = &v["top_names"][0];
@@ -401,8 +394,23 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
     assert_eq!(top["searches"], json!(3));
     assert_eq!(top["definitions"], json!(1));
     assert_eq!(top["bytes"], json!(1000));
+    // The size of Beacon's own answer, which holds the pointer to the definition.
+    let store = Store::open_read_only(&home.join("index.db"))
+        .unwrap()
+        .unwrap();
+    let c = beacon::git::discover(&dir.join("shop")).unwrap();
+    let repo = beacon::profile::Repo::load(&home, &store, &c).unwrap();
+    let q = beacon::locate::Query {
+        text: "cartTotal".into(),
+        ..Default::default()
+    };
+    let beacon_answer = beacon::locate::locate(&store, &c, &repo, &q).unwrap();
+    assert!(
+        beacon_answer.contains("src/cart.ts:1-3  function cartTotal"),
+        "{beacon_answer}"
+    );
     let answer = top["locate_bytes"].as_u64().unwrap();
-    assert!(answer > 0 && answer < 1000, "{top}");
+    assert_eq!(answer, beacon_answer.len() as u64, "{top}");
     assert_eq!(v["top_names"].as_array().unwrap().len(), 3);
     assert_eq!(
         v["top_files"],
@@ -500,7 +508,27 @@ fn an_empty_period_and_a_missing_logs_folder() {
     Log::new(&shop, 24 * 30)
         .bash("rg cartTotal", "abc")
         .write(&logs.join("old.jsonl"));
+    // The same, last written before the window: not opened.
+    std::fs::copy(logs.join("old.jsonl"), logs.join("older.jsonl")).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(logs.join("older.jsonl"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400))
+        .unwrap();
     let (text, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        (
+            &v["files_parsed"],
+            &v["files_skipped"],
+            &v["files_skipped_old"]
+        ),
+        (&json!(1), &json!(0), &json!(1))
+    );
+    assert!(
+        text.contains("- Files parsed: 1; files skipped: 0 that could not be read, 1 last written before the window; lines skipped: 0"),
+        "{text}"
+    );
     assert_eq!(v["total"]["searches"], json!({"count": 0, "bytes": 0}));
     assert_eq!(v["total"]["runs"]["main"], json!(0));
     assert_eq!(
@@ -540,6 +568,62 @@ fn a_repo_not_in_the_index_is_named_and_counts_runs_only() {
     assert!(
         text.contains("raw is not in the index, so its searches and reads cannot be checked"),
         "{text}"
+    );
+}
+
+#[test]
+fn a_read_of_another_file_or_a_longer_path_does_not_follow_an_answer() {
+    let (dir, home) = folder("follow");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            ("src/cart.ts", "export function cartTotal() {}\n"),
+            ("src/other.ts", "export function otherThing() {}\n"),
+        ],
+        false,
+    );
+    let logs = dir.join("logs");
+    let answer = "src/cart.ts:1-1  function cartTotal(items: number[])  [abc1234]";
+    let locate = json!({"query": "cart total"});
+    // Beacon's read of another file with the same extension.
+    Log::new(&shop, 1)
+        .call("mcp__beacon__locate", locate.clone(), answer)
+        .call("mcp__beacon__read", json!({"target": "src/other.ts"}), "x")
+        .write(&logs.join("a.jsonl"));
+    // A Read of a path that only contains the named path.
+    Log::new(&shop, 1)
+        .call("mcp__beacon__locate", locate.clone(), answer)
+        .call(
+            "Read",
+            json!({"file_path": format!("{shop}/legacy-src/cart.tsx"), "offset": 1, "limit": 5}),
+            "x",
+        )
+        .write(&logs.join("b.jsonl"));
+    // Followed: a pointer target, `path#name`, a quoted path in a shell read.
+    for (i, (tool, input)) in [
+        ("mcp__beacon__read", json!({"target": "src/cart.ts:1-1"})),
+        (
+            "mcp__beacon__read",
+            json!({"targets": ["src/cart.ts#cartTotal"]}),
+        ),
+        ("Bash", json!({"command": "sed -n 1,3p \"src/cart.ts\""})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Log::new(&shop, 1)
+            .call("mcp__beacon__locate", locate.clone(), answer)
+            .call(tool, input, "x")
+            .write(&logs.join(format!("c{i}.jsonl")));
+    }
+    let (_, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        v["total"]["locate"],
+        json!({"calls": 5, "with_pointers": 5, "not_followed": 2}),
+        "{:#}",
+        v["total"]
     );
 }
 
@@ -608,7 +692,7 @@ fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
     );
     assert!(
         text.contains(
-            "2 searches for names defined in more than 5 places returned 1000 bytes; not counted."
+            "2 searches for names defined in more than 5 places returned 1,000 bytes; not counted."
         ),
         "{text}"
     );
@@ -620,6 +704,97 @@ fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
         "{text}"
     );
     assert_eq!(v["logs"].as_array().unwrap().len(), 4);
+}
+
+/// The time of `beacon misses` on a generated repo of 3,000 files and 90,000 symbols, with 1
+/// and with 11 synced worktrees, without logs and with 100 recent transcripts of 3,000 calls
+/// each (an `rg` for a symbol, a whole Read and a ranged Read, each returning 2,000 bytes;
+/// about 800 MB). Run with
+/// `cargo test --release --test misses misses_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn misses_timing() {
+    let (dir, home) = folder("timing");
+    let root = dir.join("big");
+    for f in 0..3000 {
+        let text: String = (0..30)
+            .map(|i| {
+                format!(
+                    "export function thing{f}x{i}(value: number) {{\n  return value + {i};\n}}\n"
+                )
+            })
+            .collect();
+        write(&root, &format!("src/m{}/f{f}.ts", f % 40), &text);
+    }
+    let main = repo(&dir, &home, "big", &[], false);
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let ts = ago(1);
+    let body = "x".repeat(2000);
+    for f in 0..100 {
+        let mut out = std::io::BufWriter::new(
+            std::fs::File::create(logs.join(format!("r{f}.jsonl"))).unwrap(),
+        );
+        for i in 0..1000 {
+            let n = (f * 7 + i) % 3000;
+            let path = format!("{main}/src/m{}/f{n}.ts", n % 40);
+            for (k, (tool, input)) in [
+                (
+                    "Bash",
+                    json!({"command": format!("rg -n thing{n}x{} src", i % 30)}),
+                ),
+                ("Read", json!({"file_path": path})),
+                ("Read", json!({"file_path": path, "offset": 1, "limit": 50})),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = format!("toolu_{f}_{i}_{k}");
+                let call = json!({"type": "assistant", "timestamp": ts, "cwd": main,
+                    "message": {"id": format!("msg_{id}"), "content": [{"type": "tool_use", "id": id, "name": tool, "input": input}]}});
+                let result = json!({"type": "user", "timestamp": ts, "cwd": main,
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": body}]}});
+                std::io::Write::write_all(&mut out, format!("{call}\n{result}\n").as_bytes())
+                    .unwrap();
+            }
+        }
+    }
+    let time = |label: &str, logs: &Path| {
+        let ms: Vec<u128> = (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                report(&home, &["--logs", &logs.to_string_lossy()]);
+                t.elapsed().as_millis()
+            })
+            .collect();
+        println!("{label}: {ms:?} ms");
+    };
+    time("1 worktree, no logs", &empty);
+    time("1 worktree, 100 transcripts", &logs);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    for w in 1..=10 {
+        let wt = dir.join(format!("big-wt{w}"));
+        git(
+            Path::new(&main),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &wt.to_string_lossy(),
+                "-b",
+                &format!("wt{w}"),
+            ],
+        );
+        let c = beacon::git::discover(&wt).unwrap();
+        store::sync(&mut store, &c).unwrap();
+        beacon::index::index_worktree(&mut store, &c).unwrap();
+    }
+    drop(store);
+    time("11 worktrees, no logs", &empty);
+    time("11 worktrees, 100 transcripts", &logs);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A repo with `cartTotal`, a 45-byte `src/small.ts` and a large `src/big.ts`.
@@ -708,4 +883,71 @@ fn searches_with_value_options_and_exe_names_count() {
         json!({"count": 7, "bytes": 700}),
         "{v:#}"
     );
+}
+
+/// A name counts as one Beacon knows only when `locate` could return it: a definition in a
+/// code file of a worktree's current state that the profile does not hide, counted per file
+/// and line (third audit M3). `locate_bytes` is null when Beacon's answer holds no pointer.
+#[test]
+fn only_names_locate_could_return_are_known() {
+    let (dir, home) = folder("known");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            ("src/cart.ts", "export function cartTotal() {}\n"),
+            ("src/other.ts", "export function otherThing() {}\n"),
+            ("vendor/v.ts", "export function vendorThing() {}\n"),
+            (".beacon.toml", "[exclude]\nsearch = [\"vendor/**\"]\n"),
+        ],
+        false,
+    );
+    // Deleted in both working trees, then synced: its committed symbols are no definition.
+    std::fs::remove_file(Path::new(&shop).join("src/other.ts")).unwrap();
+    // A linked worktree whose branch adds a name the main worktree does not have.
+    let wt = format!("{}/shop-wt", dir.to_string_lossy());
+    git(
+        Path::new(&shop),
+        &["worktree", "add", "-q", &wt, "-b", "wt"],
+    );
+    write(
+        Path::new(&wt),
+        "src/wt.ts",
+        "export function wtThing() {}\n",
+    );
+    git(Path::new(&wt), &["add", "."]);
+    git(Path::new(&wt), &["commit", "-q", "-m", "wt"]);
+    std::fs::remove_file(Path::new(&wt).join("src/other.ts")).unwrap();
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    for root in [&shop, &wt] {
+        let c = beacon::git::discover(Path::new(root)).unwrap();
+        store::sync(&mut store, &c).unwrap();
+        beacon::index::index_worktree(&mut store, &c).unwrap();
+    }
+    drop(store);
+    let logs = dir.join("logs");
+    Log::new(&shop, 1)
+        .bash("rg cartTotal", &"x".repeat(100))
+        .bash("rg vendorThing", &"x".repeat(100))
+        .bash("rg otherThing", &"x".repeat(100))
+        .write(&logs.join("a.jsonl"));
+    Log::new(&wt, 1)
+        .bash("rg wtThing", &"x".repeat(10))
+        .write(&logs.join("b.jsonl"));
+    let (_, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        v["total"]["searches"],
+        json!({"count": 2, "bytes": 110}),
+        "{:#}",
+        v["top_names"]
+    );
+    assert_eq!(v["total"]["common_names"]["count"], json!(0));
+    let top = v["top_names"].as_array().unwrap();
+    let names: Vec<&str> = top.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["cartTotal", "wtThing"]);
+    // Beacon answers from the main worktree, where `wtThing` is not: no pointer, no figure.
+    assert!(top[0]["locate_bytes"].as_u64().is_some(), "{top:?}");
+    assert_eq!(top[1]["locate_bytes"], Value::Null, "{top:?}");
+    assert_eq!(top[1]["definitions"], json!(1));
 }
