@@ -61,8 +61,22 @@ pub(crate) fn worktree(store: &Store, checkout: &Checkout) -> Result<i64> {
 
 /// The file's text as indexed; `None` if an overlay file changed since the last refresh.
 pub(crate) fn file_text(reader: &Reader, f: &File) -> Result<Option<String>> {
+    file_text_in(reader, &mut None, f)
+}
+
+/// Like [`file_text`], for reading many: `worktree` keeps what an overlay file is read through
+/// (the git index and the filters) for the next one, opened on first need.
+pub(crate) fn file_text_in<'r>(
+    reader: &'r Reader,
+    worktree: &mut Option<crate::git::WorktreeFiles<'r>>,
+    f: &File,
+) -> Result<Option<String>> {
     let bytes = if f.overlay {
-        match reader.worktree_file(&f.path)? {
+        let files = match worktree {
+            Some(w) => w,
+            None => worktree.insert(reader.worktree_files()?),
+        };
+        match files.file(&f.path)? {
             Some((bytes, hash)) if hash == f.hash => bytes,
             _ => return Ok(None),
         }

@@ -466,26 +466,22 @@ pub fn impact_with(
         return changed::changed(store, checkout, repo, graph, symbols, budget);
     }
     let files = store::files_shared(store, worktree(store, checkout)?)?;
-    // The view is in path order.
-    let file = |p: &str| {
-        files
-            .binary_search_by(|f| f.path.as_str().cmp(p))
-            .ok()
-            .map(|i| &files[i])
-    };
-    let is_test = |p: &str| file(p).is_some_and(|f| f.kind == "test");
+    let is_test = |p: &str| is_test_in(&files, p);
     let raw = t.target.trim();
     let path = target_path(raw);
 
     let mut first = String::new();
     let mut sections = Vec::new();
-    if file(&path).is_some() {
-        let head = match repo.module_of(&path) {
-            Some(m) => format!("{path}  (module {})", m.name),
-            None => path.clone(),
-        };
+    if file_in(&files, &path).is_some() {
         let direct = graph.importers(&path);
-        sections.push(section(head, &path, direct, &files, graph, &is_test));
+        sections.push(section(
+            file_head(repo, &path),
+            &path,
+            direct,
+            &files,
+            graph,
+            &is_test,
+        ));
     } else {
         let sg = symbols()?;
         let (found, resolved) = named(&sg, raw);
@@ -528,8 +524,7 @@ pub fn impact_with(
             }
         }
         let fixed = [s.head.clone(), s.count.clone()];
-        let list = s.list.iter().map(|p| format!("  {p}")).collect();
-        parts.push((fixed.join("\n"), list));
+        parts.push((fixed.join("\n"), s.list.clone()));
         let mut after = Vec::new();
         if s.tests.is_empty() {
             match repo.module_of(&s.path) {
@@ -550,29 +545,13 @@ pub fn impact_with(
                 None => {}
             }
         } else {
-            after.push(format!("tests to run ({}):", s.tests.len()));
-            for (p, why) in s.tests.iter().take(MAX_TESTS) {
-                after.push(format!("  {p}  {why}"));
-            }
-            if s.tests.len() > MAX_TESTS {
-                after.push(format!("  … {} more", s.tests.len() - MAX_TESTS));
-            }
+            after.extend(tests_block(&s.tests));
         }
         if !after.is_empty() {
             parts.push((after.join("\n"), Vec::new()));
         }
     }
-    let command = repo
-        .profile
-        .as_ref()
-        .and_then(|l| l.profile.tests.command.as_deref());
-    let mut last = String::new();
-    if let Some(cmd) = command
-        && !run_tests.is_empty()
-    {
-        let chosen: Vec<&str> = run_tests.iter().take(MAX_TESTS).copied().collect();
-        last = format!("run: {}", cmd.replace("{files}", &chosen.join(" ")));
-    }
+    let last = run_line(repo, &run_tests).unwrap_or_default();
 
     let fixed_bytes: usize = std::iter::once(&first)
         .chain(parts.iter().map(|(f, _)| f))
@@ -587,28 +566,104 @@ pub fn impact_with(
     }
     for (fixed, list) in parts {
         out.push(fixed);
-        let mut shown = 0;
-        for line in &list {
-            let more = if shown + 1 < list.len() {
-                format!("  … {} more", list.len() - shown - 1).len() + 1
-            } else {
-                0
-            };
-            if line.len() + 1 + more > room {
-                break;
-            }
-            room -= line.len() + 1;
-            out.push(line.clone());
-            shown += 1;
-        }
-        if shown < list.len() {
-            out.push(format!("  … {} more", list.len() - shown));
-        }
+        push_cut(&mut out, &list, &mut room);
     }
     if !last.is_empty() {
         out.push(last);
     }
     Ok(out.join("\n"))
+}
+
+/// The view's file at `path`; `files` are in path order.
+fn file_in<'f>(files: &'f [File], path: &str) -> Option<&'f File> {
+    files
+        .binary_search_by(|f| f.path.as_str().cmp(path))
+        .ok()
+        .map(|i| &files[i])
+}
+
+/// Whether the view's file at `path` is a test; `files` are in path order.
+fn is_test_in(files: &[File], path: &str) -> bool {
+    file_in(files, path).is_some_and(|f| f.kind == "test")
+}
+
+/// A file's head line: its path, with its module when it has one.
+fn file_head(repo: &Repo, path: &str) -> String {
+    match repo.module_of(path) {
+        Some(m) => format!("{path}  (module {})", m.name),
+        None => path.to_string(),
+    }
+}
+
+/// A symbol's lines of `text`, 1-based and inclusive.
+fn lines_of(text: &str, start: usize, end: usize) -> impl Iterator<Item = &str> {
+    text.lines()
+        .skip(start.saturating_sub(1))
+        .take((end + 1).saturating_sub(start))
+}
+
+/// `Class.name` for a method, else the name.
+pub(crate) fn label(name: &str, parent: Option<&str>) -> String {
+    match parent {
+        Some(p) => format!("{p}.{name}"),
+        None => name.to_string(),
+    }
+}
+
+/// The tests block: `tests to run (N):`, the first `MAX_TESTS` as `  path  why`, then
+/// `  … N more` for the rest.
+fn tests_block<S: AsRef<str>>(tests: &[(S, &str)]) -> Vec<String> {
+    let mut out = vec![format!("tests to run ({}):", tests.len())];
+    for (p, why) in tests.iter().take(MAX_TESTS) {
+        out.push(format!("  {}  {why}", p.as_ref()));
+    }
+    if tests.len() > MAX_TESTS {
+        out.push(format!("  … {} more", tests.len() - MAX_TESTS));
+    }
+    out
+}
+
+/// The `run:` line: the profile's test command with `{files}` replaced by the first
+/// `MAX_TESTS` of `tests`; none without a command or without tests.
+fn run_line(repo: &Repo, tests: &[&str]) -> Option<String> {
+    let cmd = repo.profile.as_ref()?.profile.tests.command.as_deref()?;
+    if tests.is_empty() {
+        return None;
+    }
+    let chosen: Vec<&str> = tests.iter().take(MAX_TESTS).copied().collect();
+    Some(format!(
+        "run: {}",
+        cmd.replace("{files}", &chosen.join(" "))
+    ))
+}
+
+/// The bytes of `  … N more` and its newline; none for nothing left out.
+fn marker(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        format!("  … {n} more").len() + 1
+    }
+}
+
+/// Pushes the lines of `list`, indented two spaces, while each fits in `room` with the marker
+/// for those after it kept back, then `  … N more` for the rest; what it pushes comes off
+/// `room`.
+fn push_cut(out: &mut Vec<String>, list: &[String], room: &mut usize) {
+    let mut shown = 0;
+    for line in list {
+        let line = format!("  {line}");
+        if line.len() + 1 + marker(list.len() - shown - 1) > *room {
+            break;
+        }
+        *room -= line.len() + 1;
+        out.push(line);
+        shown += 1;
+    }
+    if shown < list.len() {
+        *room = room.saturating_sub(marker(list.len() - shown));
+        out.push(format!("  … {} more", list.len() - shown));
+    }
 }
 
 /// Whether `text` holds `name` with no identifier character touching it.
@@ -620,17 +675,21 @@ fn mentions(text: &str, name: &str) -> bool {
 }
 
 /// Test files beside `path` whose name starts with its name minus the last extension and a
-/// `.`, by path.
+/// `.`, by path. `files` are in path order.
 fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     // `user.service.ts` has `user.service.spec.ts`, not `user.controller.spec.ts`.
-    let prefix = format!("{}.", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
-    files
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let start = match dir {
+        "" => format!("{stem}."),
+        _ => format!("{dir}/{stem}."),
+    };
+    // The paths that start so are one run of the view.
+    let first = files.partition_point(|f| f.path.as_str() < start.as_str());
+    files[first..]
         .iter()
-        .filter(|f| {
-            let (d, n) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-            d == dir && n.starts_with(&prefix) && f.kind == "test" && f.path != path
-        })
+        .take_while(|f| f.path.starts_with(&start))
+        .filter(|f| !f.path[start.len()..].contains('/') && f.kind == "test" && f.path != path)
         .map(|f| f.path.as_str())
         .collect()
 }
@@ -772,10 +831,7 @@ fn node_section(
             match un.symbol {
                 Some(k) => {
                     let x = uf.symbol(k);
-                    text.lines()
-                        .skip(x.start.saturating_sub(1))
-                        .take(x.end + 1 - x.start)
-                        .any(|l| mentions(l, name))
+                    lines_of(text, x.start, x.end).any(|l| mentions(l, name))
                 }
                 None => mentions(text, name),
             }
@@ -805,10 +861,7 @@ fn symbol_section(
             match u.symbol {
                 Some(k) => {
                     let s = f.symbol(k);
-                    let label = match &s.parent {
-                        Some(p) => format!("{p}.{}", s.name),
-                        None => s.name.clone(),
-                    };
+                    let label = label(&s.name, s.parent.as_deref());
                     let line = format!("{}:{}-{}  {label}", f.path, s.start, s.end);
                     (f.is_test(), f.path.as_str(), s.start, line)
                 }

@@ -80,6 +80,11 @@ fn grammar(path: &str) -> Option<Grammar> {
     }
 }
 
+/// Whether `path` is TypeScript or JavaScript by its extension, as the indexer reads it.
+pub(crate) fn is_ts_js(path: &str) -> bool {
+    matches!(grammar(path), Some(Grammar::TypeScript | Grammar::Tsx))
+}
+
 fn extension(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit_once('.')
