@@ -710,18 +710,22 @@
     const calls = (x) => Object.entries(x.beacon_calls).map(([k, v]) => k + ' ' + num(v)).join(', ') || '-';
     const h3 = (text) => el('div', { class: 'panel-body' }, el('h3', { text: text }));
     const top = (text) => el('span', { class: 'muted small', text: text });
+    // The rules' numbers come with the report; a report from before they did leaves the phrase out.
+    const rule = (v, text) => (typeof v === 'number' ? text(v) : '');
+    const large = rule(r.large_read_bytes, (v) => ' over ' + v / 1024 + ' KB');
     return [
       panel(title, cmd('beacon misses'),
         sentence('Report of ' + m.date + ', covering ' + range + ', from ' + num(r.files_parsed) + ' session log files.'),
         el('div', { class: 'panel-body' }, el('ul', { class: 'plain' }, r.summary.map((s) => el('li', { text: s })))),
-        h3('Searches for a name Beacon knows (defined in at most 5 places)'), bytesGrid('searches', 'Searches'),
+        h3('Searches for a name Beacon knows' + rule(r.max_definitions, (v) => ' (defined in at most ' + v + ' places)')), bytesGrid('searches', 'Searches'),
         t.common_names && t.common_names.count
-          ? sentence(num(t.common_names.count) + ' searches for names defined in more than 5 places returned ' +
+          ? sentence(num(t.common_names.count) + ' searches for common names' +
+            rule(r.max_definitions, (v) => ' (defined in more than ' + v + ' places)') + ' returned ' +
             bytes(t.common_names.bytes) + '; not counted.')
           : null,
-        h3('Whole reads of indexed code and test files over 16 KB'), bytesGrid('whole_reads', 'Reads'),
+        h3('Whole reads of indexed code and test files' + large), bytesGrid('whole_reads', 'Reads'),
         h3('Repeat whole reads in one session'), bytesGrid('repeat_reads', 'Reads'),
-        h3('locate answers not followed within the next 5 file-touching calls'),
+        h3('locate answers not followed' + rule(r.follow_window, (v) => ' within the next ' + v + ' file-touching calls')),
         t.locate.calls
           ? grid([['Repo'], ['locate calls', 1], ['With pointers', 1], ['Not followed', 1], ['Share', 1]],
             rows((x) => [num(x.locate.calls), num(x.locate.with_pointers), num(x.locate.not_followed),
@@ -743,7 +747,7 @@
         r.top_files.length
           ? grid([['File'], ['Repo'], ['Reads', 1], ['Bytes returned', 1]],
             r.top_files.map((x) => [el('span', { class: 'mono small', text: x.path }), x.repo, num(x.reads), num(x.bytes)]))
-          : sentence('No whole read of an indexed code or test file over 16 KB.')),
+          : sentence('No whole read of an indexed code or test file' + large + '.')),
       panel('Misses reports', top('newest first'),
         grid([['Date'], ['File']], m.reports.map((x) => [x.date, el('span', { class: 'path', text: x.file })])),
         sentence('A search for a name can be the right tool (to find every use of it), and "not followed" is a rule of thumb.')),

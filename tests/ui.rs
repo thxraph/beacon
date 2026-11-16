@@ -3,20 +3,12 @@
 
 mod common;
 
-use common::{Guard, exe, git};
+use common::{Guard, exe, folder, git, init, write};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn folder(name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-ui-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let home = dir.join("home");
-    (dir, home)
-}
 
 fn repo(dir: &Path, name: &str) -> PathBuf {
     let repo = dir.join(name);
@@ -27,14 +19,9 @@ fn repo(dir: &Path, name: &str) -> PathBuf {
         ),
         ("vendor/v.ts", "export const v = 1;\n"),
     ] {
-        let full = repo.join(path);
-        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        std::fs::write(full, text).unwrap();
+        write(&repo, path, text);
     }
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "user.name", "t"]);
-    git(&repo, &["config", "user.email", "t@example.com"]);
+    init(&repo);
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
     repo
@@ -153,7 +140,7 @@ impl Page {
 
 #[test]
 fn ui_no_open_prints_an_address_that_serves_the_page() {
-    let (_dir, home) = folder("page");
+    let (_dir, home) = folder("ui", "page");
     let _guard = Guard(home.clone());
     let page = open(&home);
     let r = page.get(&format!("/?t={}", page.token));
@@ -211,7 +198,7 @@ fn refs<'a>(h: &'a [(&'a str, String)]) -> Vec<(&'a str, &'a str)> {
 
 #[test]
 fn api_calls_need_post_json_the_token_the_host_and_the_origin() {
-    let (_dir, home) = folder("access");
+    let (_dir, home) = folder("ui", "access");
     let _guard = Guard(home.clone());
     let page = open(&home);
     let host = page.host();
@@ -304,7 +291,7 @@ fn api_calls_need_post_json_the_token_the_host_and_the_origin() {
 
 #[test]
 fn a_full_flow_through_the_api_and_folder_names_only_from_fs_list() {
-    let (dir, home) = folder("flow");
+    let (dir, home) = folder("ui", "flow");
     let _guard = Guard(home.clone());
     let shop = repo(&dir, "shop");
     std::fs::write(dir.join("notes.txt"), "a file, not a folder").unwrap();
@@ -429,7 +416,7 @@ fn a_full_flow_through_the_api_and_folder_names_only_from_fs_list() {
 
 #[test]
 fn the_stats_methods_answer_through_the_api_and_other_daemon_methods_do_not() {
-    let (_dir, home) = folder("stats");
+    let (_dir, home) = folder("ui", "stats");
     let _guard = Guard(home.clone());
     let page = open(&home);
     let overview = page.api("stats.overview", json!({}));
@@ -471,7 +458,7 @@ fn the_stats_methods_answer_through_the_api_and_other_daemon_methods_do_not() {
 
 #[test]
 fn the_graph_methods_answer_through_the_api_with_the_token() {
-    let (dir, home) = folder("graph");
+    let (dir, home) = folder("ui", "graph");
     let _guard = Guard(home.clone());
     let shop = repo(&dir, "shop");
     let page = open(&home);
@@ -646,7 +633,7 @@ roots = [\"src/*\"]
 
 #[test]
 fn folder_buttons_exclude_exactly_a_folder_with_glob_characters_in_its_name() {
-    let (dir, home) = folder("glob-names");
+    let (dir, home) = folder("ui", "glob-names");
     let _guard = Guard(home.clone());
     let shop = repo(&dir, "shop");
     let mut names = vec!["[id]", "i", "d", "{a,b}", "a"];

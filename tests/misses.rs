@@ -4,20 +4,16 @@
 mod common;
 
 use beacon::store::{self, Store};
-use common::{exe, git, write};
+use common::{exe, git, init, write};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A fresh folder for one test, and the Beacon home inside it.
+/// A fresh folder for one test as Beacon writes folders, and the Beacon home inside it.
 fn folder(name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-misses-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let dir = PathBuf::from(beacon::git::identity(&dir).unwrap());
-    let home = dir.join("home");
-    (dir, home)
+    let dir = PathBuf::from(beacon::git::identity(&common::folder("misses", name).0).unwrap());
+    (dir.clone(), dir.join("home"))
 }
 
 /// A committed repo at `dir/name`, indexed in `home` and listed in its repo list (`paused` or
@@ -27,10 +23,7 @@ fn repo(dir: &Path, home: &Path, name: &str, files: &[(&str, &str)], paused: boo
     for (path, text) in files {
         write(&root, path, text);
     }
-    git(&root, &["init", "-q"]);
-    git(&root, &["config", "core.autocrlf", "false"]);
-    git(&root, &["config", "user.name", "t"]);
-    git(&root, &["config", "user.email", "t@example.com"]);
+    init(&root);
     git(&root, &["add", "."]);
     git(&root, &["commit", "-q", "-m", "one"]);
     let c = beacon::git::discover(&root).unwrap();
@@ -43,16 +36,7 @@ fn repo(dir: &Path, home: &Path, name: &str, files: &[(&str, &str)], paused: boo
 
 /// ISO-8601 UTC `hours` ago, as the logs write timestamps.
 fn ago(hours: i64) -> String {
-    let t = time::OffsetDateTime::now_utc() - time::Duration::hours(hours);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
+    beacon::report::iso(time::OffsetDateTime::now_utc() - time::Duration::hours(hours))
 }
 
 /// One synthetic transcript: tool calls and their results, all in one folder at one time.
@@ -393,6 +377,15 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
     assert_eq!(v["total"]["searches"], json!({"count": 6, "bytes": 1193}));
     assert_eq!(v["total"]["runs"]["main"], json!(4));
     assert_eq!(v["files_parsed"], json!(7));
+    // The rules' numbers, for the page's headings.
+    assert_eq!(
+        [
+            &v["max_definitions"],
+            &v["large_read_bytes"],
+            &v["follow_window"]
+        ],
+        [&json!(5), &json!(16_384), &json!(5)]
+    );
 
     // The top lists, with Beacon's own answer for each name.
     let top = &v["top_names"][0];
@@ -684,7 +677,7 @@ fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
     );
     assert!(
         text.contains(
-            "2 searches for names defined in more than 5 places returned 1000 bytes; not counted."
+            "2 searches for names defined in more than 5 places returned 1,000 bytes; not counted."
         ),
         "{text}"
     );

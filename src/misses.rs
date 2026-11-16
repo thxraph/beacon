@@ -7,7 +7,7 @@
 use crate::filekind::{FileKind, classify};
 use crate::locate::{Query, locate};
 use crate::profile::{Repo, same_dir};
-use crate::report::{n, pct, table};
+use crate::report::{n, pct, rows, s, size, table, u};
 use crate::state::State;
 use crate::store::Store;
 use crate::transcript::{self, Category, Count, inside, norm};
@@ -976,6 +976,9 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
         "days": opts.days,
         "logs": opts.logs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "repo_filter": opts.repo,
+        "max_definitions": MAX_DEFINITIONS,
+        "large_read_bytes": LARGE_READ_BYTES,
+        "follow_window": FOLLOW_WINDOW,
         "files_parsed": runs.len(),
         "files_skipped": files_skipped,
         "files_skipped_old": files_skipped_old,
@@ -1110,36 +1113,28 @@ fn figures_json(f: &Figures) -> Value {
     })
 }
 
-/// Bytes in plain words.
-fn size(bytes: u64) -> String {
-    match bytes {
-        b if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.0),
-        b if b >= 1024 => format!("{:.1} KB", b as f64 / 1024.0),
-        b => format!("{b} bytes"),
-    }
-}
-
 /// The report's opening lines: the three byte figures, largest first, then one line on use.
 fn summary(t: &Figures) -> Vec<String> {
     let runs = t.main + t.subagent;
     if runs == 0 {
         return vec!["No session or subagent run in a tracked repo in this period.".into()];
     }
+    let large = LARGE_READ_BYTES / 1024;
     let mut parts = [
         (
             t.searches,
-            "searches for a name Beacon knows",
-            "No search for a name Beacon knows.",
+            "searches for a name Beacon knows".to_string(),
+            "No search for a name Beacon knows.".to_string(),
         ),
         (
             t.whole_reads,
-            "whole reads of indexed code or test files over 16 KB",
-            "No whole read of an indexed code or test file over 16 KB.",
+            format!("whole reads of indexed code or test files over {large} KB"),
+            format!("No whole read of an indexed code or test file over {large} KB."),
         ),
         (
             t.repeat_reads,
-            "repeat whole reads of a file already read whole in the same session",
-            "No file was read whole twice in one session.",
+            "repeat whole reads of a file already read whole in the same session".to_string(),
+            "No file was read whole twice in one session.".to_string(),
         ),
     ];
     parts.sort_by_key(|(c, _, _)| std::cmp::Reverse(c.bytes));
@@ -1147,7 +1142,7 @@ fn summary(t: &Figures) -> Vec<String> {
         .iter()
         .map(|(c, what, none)| {
             if c.calls == 0 {
-                none.to_string()
+                none.clone()
             } else {
                 format!(
                     "{} {what} returned {} (about {} tokens).",
@@ -1175,21 +1170,6 @@ fn summary(t: &Figures) -> Vec<String> {
     last.push('.');
     out.push(last);
     out
-}
-
-/// A JSON number as `u64`; 0 when it is not one.
-fn u(v: &Value) -> u64 {
-    v.as_u64().unwrap_or(0)
-}
-
-/// A JSON string; "" when it is not one.
-fn s(v: &Value) -> &str {
-    v.as_str().unwrap_or("")
-}
-
-/// The elements of a JSON array; none when it is not one.
-fn rows(v: &Value) -> &[Value] {
-    v.as_array().map_or(&[], Vec::as_slice)
 }
 
 /// Each repo's row and then the total's, as `cells` makes them from the figures.

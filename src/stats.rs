@@ -6,7 +6,7 @@
 
 use crate::ops::Ops;
 use crate::profile::same_dir;
-use crate::report::{n, pct, percentile, table};
+use crate::report::{n, pct, percentile, size, table, u};
 use crate::state::{self, State};
 use crate::store;
 use anyhow::{Context, Result, bail};
@@ -704,16 +704,6 @@ fn num(v: &Value) -> String {
     v.as_u64().map_or("-".to_string(), n)
 }
 
-/// Bytes in KB below a megabyte, else in MB.
-fn size(v: &Value) -> String {
-    let b = v.as_f64().unwrap_or(0.0);
-    if b < 1_048_576.0 {
-        format!("{:.1} KB", b / 1024.0)
-    } else {
-        format!("{:.1} MB", b / 1_048_576.0)
-    }
-}
-
 pub(crate) fn arr(v: &Value) -> Vec<Value> {
     v.as_array().cloned().unwrap_or_default()
 }
@@ -734,8 +724,8 @@ pub fn render(method: &str, v: &Value) -> String {
             let i = &v["index"];
             o.push_str(&format!(
                 "index: {} in tables, indexes and free pages; the file itself {}\n\n",
-                size(&i["bytes"]),
-                size(&i["file_bytes"])
+                size(u(&i["bytes"])),
+                size(u(&i["file_bytes"]))
             ));
             let total: u64 = arr(&i["parts"])
                 .iter()

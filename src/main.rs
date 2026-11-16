@@ -1,4 +1,5 @@
 use beacon::cli::{Cli, Command, GraphCommand, HookEvent, NoteKind, RepoCommand, Stats};
+use beacon::report::iso;
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
@@ -217,12 +218,12 @@ fn exit_on_error(name: &str, result: anyhow::Result<()>) {
 fn print_sizes() -> anyhow::Result<()> {
     let path = beacon::home::dir()?.join("index.db");
     let rows = beacon::store::table_sizes(&path)?;
-    let mb = |b: i64| format!("{:.1} MB", b as f64 / 1_048_576.0);
+    let size = |b: i64| beacon::report::size(b.max(0) as u64);
     println!("{}", path.display());
     for (name, bytes) in &rows {
-        println!("  {name}  {}", mb(*bytes));
+        println!("  {name}  {}", size(*bytes));
     }
-    println!("total  {}", mb(rows.iter().map(|r| r.1).sum()));
+    println!("total  {}", size(rows.iter().map(|r| r.1).sum()));
     Ok(())
 }
 
@@ -446,17 +447,15 @@ fn baseline(
     days: u32,
     out: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    let now = OffsetDateTime::now_utc();
+    let (since, now) = window(days);
     let out = match out {
         Some(p) => p,
-        None => beacon::home::dir()?
-            .join("reports")
-            .join(format!("baseline-{}.md", &iso(now)[..10])),
+        None => report_file(&beacon::home::dir()?, "baseline", now),
     };
     let (path, summary) = beacon::baseline::run(&beacon::baseline::Options {
         logs,
         repos,
-        since: iso(now.saturating_sub(Duration::days(days.into()))),
+        since: iso(since),
         now: iso(now),
         out,
     })?;
@@ -474,8 +473,7 @@ fn misses(logs: Vec<PathBuf>, repo: Option<String>, days: u32) -> anyhow::Result
     } else {
         logs
     };
-    let now = OffsetDateTime::now_utc();
-    let since = now.saturating_sub(Duration::days(days.into()));
+    let (since, now) = window(days);
     let (path, text) = beacon::misses::run(
         &home,
         &beacon::misses::Options {
@@ -485,9 +483,7 @@ fn misses(logs: Vec<PathBuf>, repo: Option<String>, days: u32) -> anyhow::Result
             since: iso(since),
             since_unix: since.unix_timestamp(),
             now: iso(now),
-            out: home
-                .join("reports")
-                .join(format!("misses-{}.md", &iso(now)[..10])),
+            out: report_file(&home, "misses", now),
         },
     )?;
     print!("{text}");
@@ -499,15 +495,14 @@ fn misses(logs: Vec<PathBuf>, repo: Option<String>, days: u32) -> anyhow::Result
     Ok(())
 }
 
-/// ISO-8601 UTC with milliseconds, so it compares as a string with log timestamps.
-fn iso(t: OffsetDateTime) -> String {
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
+/// The last `days` days (N x 24 hours) up to now: its start and its end.
+fn window(days: u32) -> (OffsetDateTime, OffsetDateTime) {
+    let now = OffsetDateTime::now_utc();
+    (now.saturating_sub(Duration::days(days.into())), now)
+}
+
+/// `<home>/reports/<kind>-<UTC date>.md`, the report of a run at `now`.
+fn report_file(home: &std::path::Path, kind: &str, now: OffsetDateTime) -> PathBuf {
+    home.join("reports")
+        .join(format!("{kind}-{}.md", &iso(now)[..10]))
 }

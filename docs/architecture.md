@@ -13,7 +13,7 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/baseline.rs` | Finds transcripts in logs folders, aggregates them and writes the baseline report. |
 | `src/misses.rs` | `beacon misses`: from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON (see Misses in [benchmark.md](benchmark.md#misses)). |
 | `src/bench.rs` | Runs suite tasks through headless Claude Code and records what each run cost. Holds the shell helper, one of the few OS-specific spots. |
-| `src/report.rs` | Markdown table, number formatting and percentile helpers shared by the two reports. |
+| `src/report.rs` | Markdown table, number and byte-size formatting, the ISO time of a window, the JSON accessors and percentile helpers shared by the reports and `beacon stats`. |
 | `src/home.rs` | Beacon's state folder: `BEACON_HOME` if set, else `~/.beacon`. |
 | `src/ipc.rs` | The daemon's local socket: its name for a Beacon home, listen and connect. OS-specific. |
 | `src/daemon/` | The daemon (`mod.rs`): accept loop, protocol, `ping` and `shutdown`, log. `spawn.rs` starts it detached; OS-specific. |
