@@ -1161,7 +1161,7 @@ mod tests {
         ]);
         let (languages, text_only, more) = languages(by_lang);
         assert_eq!(languages[0]["contents"], json!(4));
-        assert_eq!(languages[4]["contents"], json!(3));
+        assert_eq!(languages[5]["contents"], json!(3));
         assert_eq!(text_only.len(), 10);
         assert_eq!(text_only[0], json!({"ext": "py", "contents": 5}));
         assert_eq!(text_only[1], json!({"ext": "rs", "contents": 5}));

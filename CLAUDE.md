@@ -95,7 +95,7 @@ Read the doc that matches the task before changing code:
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols |
 
 ## Session handoff
 
@@ -141,6 +141,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows.
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
+- `src/index/rust.rs`: symbols for Rust items, inline modules' items and `impl` and `trait` items.
 - `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief.
 - `src/hint.rs`: the daemon's `hint` and `brief`: notes beside searches and whole reads with their per-session caps, and the subagent brief behind the hook and `beacon brief`.
 - `tests/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon), `beacon brief`, and the hook part of `beacon ledger`.
@@ -194,6 +195,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/pack.rs`: `beacon pack`: the module list, a module's pack, its interface card, and hand-written contract cards.
 - `tests/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests (`uses.ts`, `uses.tsx`: every binding, export and use form).
+- `tests/fixtures/sample.rs`: the synthetic Rust sample for the Rust golden test (every item kind, `impl`, `trait`, nested modules).
 - `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `src/run.rs`: `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget.
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs.

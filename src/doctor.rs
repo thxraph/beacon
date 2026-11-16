@@ -120,6 +120,7 @@ fn check_grammars(r: &mut Report) {
             "doctor.tsx",
             "export function Probe() { return <div />; }\n",
         ),
+        ("Rust", "doctor.rs", "pub fn probe() -> u32 {\n    1\n}\n"),
         ("SQL", "doctor.sql", "CREATE TABLE probe (id integer);\n"),
     ] {
         let found = ex
