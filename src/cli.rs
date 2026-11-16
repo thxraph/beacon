@@ -223,7 +223,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Prints the current worktree's module, file and symbol graphs: who imports and uses what
+    /// Prints the current worktree's module, file and symbol graphs: who imports and uses what,
+    /// and the files changed against HEAD
     Graph {
         #[command(subcommand)]
         which: GraphCommand,
@@ -315,6 +316,10 @@ pub enum GraphCommand {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// Every code and test file with its module and import counts, and the imports among them
+    Map,
+    /// The files the working tree changed against HEAD: modified, added or deleted
+    Changed,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

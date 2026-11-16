@@ -400,6 +400,8 @@ fn graph(which: GraphCommand, json: bool) -> anyhow::Result<()> {
         GraphCommand::Find { query, limit } => {
             ("graph.find", json!({"query": query, "limit": limit}))
         }
+        GraphCommand::Map => ("graph.map", json!({})),
+        GraphCommand::Changed => ("graph.changed", json!({})),
     };
     params["cwd"] = json!(cwd.to_string_lossy());
     let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;

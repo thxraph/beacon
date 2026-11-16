@@ -3,6 +3,8 @@
 
 mod changed;
 
+pub(crate) use changed::against_head;
+
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::locate::{file_text, worktree};
 use crate::pointer;
@@ -166,6 +168,16 @@ impl Graph {
     /// How many paths the view has.
     pub fn path_count(&self) -> usize {
         self.paths.len()
+    }
+
+    /// The path indexes of the files that import the file at path index `i`, sorted.
+    pub fn importers_at(&self, i: usize) -> &[u32] {
+        &self.importers[i]
+    }
+
+    /// The path indexes of the files the file at path index `i` imports, sorted.
+    pub fn imports_at(&self, i: usize) -> &[u32] {
+        &self.imports[i]
     }
 
     /// What a specifier written in the file at path index `from` resolved to when the graph was

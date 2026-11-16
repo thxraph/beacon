@@ -73,18 +73,14 @@ fn joined(label: &str, items: &[String], room: &mut usize) -> String {
     line
 }
 
-pub(super) fn changed(
-    store: &Store,
-    checkout: &Checkout,
-    repo: &Repo,
-    graph: &Graph,
-    symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
-    budget: usize,
-) -> Result<String> {
-    let files = store::files_shared(store, worktree(store, checkout)?)?;
-    let head = git::head_files(checkout)?;
-    // Both in path order: every path whose content differs, or that one side lacks.
-    let mut changes: Vec<(&str, Option<&Hash>, Option<&File>)> = Vec::new();
+/// A path the working tree changed against `HEAD`: its hash at `HEAD` (none: added) and its
+/// file in the view (none: deleted).
+pub(crate) type Change<'a> = (&'a str, Option<&'a Hash>, Option<&'a File>);
+
+/// Every path of `head` (`git::head_files`) and of the view's `files`, both in path order,
+/// whose content differs or that one side lacks, in path order.
+pub(crate) fn against_head<'a>(head: &'a [(String, Hash)], files: &'a [File]) -> Vec<Change<'a>> {
+    let mut changes: Vec<Change> = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < head.len() || j < files.len() {
         let order = match (head.get(i), files.get(j)) {
@@ -110,6 +106,20 @@ pub(super) fn changed(
             }
         }
     }
+    changes
+}
+
+pub(super) fn changed(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    graph: &Graph,
+    symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
+    budget: usize,
+) -> Result<String> {
+    let files = store::files_shared(store, worktree(store, checkout)?)?;
+    let head = git::head_files(checkout)?;
+    let changes = against_head(&head, &files);
     if changes.is_empty() {
         return Ok("nothing changed against HEAD".to_string());
     }

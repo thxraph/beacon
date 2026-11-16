@@ -1183,6 +1183,44 @@ fn graph_methods_timing() {
     println!("import graph rebuild: median {ms:.1} ms");
 }
 
+/// `graph.map` on the corpus of `timing_corpus` (10,100 code files): the first answer, the
+/// warm one, and the size of its JSON. Run alone, with
+/// `cargo test --release --test graph graph_map_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn graph_map_timing() {
+    // SAFETY: an ignored test run on its own; nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var("BEACON_REFRESH_MS", "600000") };
+    let (_dir, repo, home) = timing_corpus("map_timing");
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    let start = Instant::now();
+    let v = ask(&ops, &repo, "graph.map", json!({}));
+    println!(
+        "first graph.map (both graphs built): {:.1} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    println!(
+        "{} files, {} links, {} more",
+        v["files"].as_array().unwrap().len(),
+        v["links"].as_array().unwrap().len() / 2,
+        v["more"]
+    );
+    let ms = median_ms(21, || {
+        ask(&ops, &repo, "graph.map", json!({}));
+    });
+    println!("graph.map: median {ms:.1} ms");
+    let ms = median_ms(21, || {
+        serde_json::to_string(&ask(&ops, &repo, "graph.map", json!({}))).unwrap();
+    });
+    println!("graph.map with its JSON written: median {ms:.1} ms");
+    println!(
+        "answer: {} bytes of JSON (compact), {} pretty-printed (`--json`)",
+        serde_json::to_string(&v).unwrap().len(),
+        serde_json::to_string_pretty(&v).unwrap().len()
+    );
+}
+
 /// `impact --changed` on the corpus of `timing_corpus` after changing five files: two
 /// functions edited (one staged), a function added, a file deleted, an untracked file. Run
 /// alone, with
@@ -1689,4 +1727,236 @@ fn the_kept_module_graph_follows_the_profile_and_the_view() {
     ask(&ops, &repo, "index", json!({}));
     let v = ask(&ops, &repo, "graph.modules", json!({}));
     assert_eq!(v["modules"][0]["files"], json!(4), "{v}");
+}
+
+// --- The whole map and the changed files ---
+
+#[test]
+fn graph_map_shares_the_module_graph_and_lists_every_file_with_its_links() {
+    let (_dir, repo, home) = setup("map", &modules_project());
+    write(&home, "profiles/repo.toml", MANIFEST_PROFILE);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.map", json!({}));
+    let m = ask(&ops, &repo, "graph.modules", json!({}));
+    for key in ["worktree", "modules", "edges", "unassigned"] {
+        assert_eq!(v[key], m[key], "{key}");
+    }
+    // Most connected first, then by path; `module` indexes `modules` (admin, core, shop).
+    assert_eq!(
+        v["files"],
+        json!([
+            {"path": "src/core/index.ts", "module": 1, "kind": "code", "symbols": 0, "in": 1, "out": 1},
+            {"path": "src/core/price.ts", "module": 1, "kind": "code", "symbols": 1, "in": 2, "out": 0},
+            {"path": "src/shop/cart.ts", "module": 2, "kind": "code", "symbols": 1, "in": 1, "out": 1},
+            {"path": "src/admin/report.ts", "module": 0, "kind": "code", "symbols": 1, "in": 0, "out": 1},
+            {"path": "src/shop/cart.test.ts", "module": 2, "kind": "test", "symbols": 0, "in": 0, "out": 1},
+            {"path": "src/admin/manifest.ts", "module": 0, "kind": "code", "symbols": 0, "in": 0, "out": 0},
+            {"path": "src/core/manifest.ts", "module": 1, "kind": "code", "symbols": 0, "in": 0, "out": 0},
+            {"path": "src/loose.ts", "module": null, "kind": "code", "symbols": 1, "in": 0, "out": 0},
+            {"path": "src/shop/manifest.ts", "module": 2, "kind": "code", "symbols": 0, "in": 0, "out": 0},
+        ])
+    );
+    // index -> price, cart -> index, report -> price, cart.test -> cart; ordered by (i, j).
+    assert_eq!(v["links"], json!([0, 1, 2, 0, 3, 1, 4, 2]));
+    assert_eq!(v["more"], json!(0));
+    assert_eq!(
+        beacon::graph::render("graph.map", &v),
+        "3 modules, 9 code or test files, 4 links, 0 left out
+most connected (9):
+  src/core/index.ts  (module core, code, in 1, out 1)
+  src/core/price.ts  (module core, code, in 2, out 0)
+  src/shop/cart.ts  (module shop, code, in 1, out 1)
+  src/admin/report.ts  (module admin, code, in 0, out 1)
+  src/shop/cart.test.ts  (module shop, test, in 0, out 1)
+  src/admin/manifest.ts  (module admin, code, in 0, out 0)
+  src/core/manifest.ts  (module core, code, in 0, out 0)
+  src/loose.ts  (code, in 0, out 0)
+  src/shop/manifest.ts  (module shop, code, in 0, out 0)"
+    );
+
+    // Cut to three files: `in` and `out` still count every file, links only the listed ones.
+    let cut = ask(&ops, &repo, "graph.map", json!({"limit": 3}));
+    let paths: Vec<&str> = cut["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["src/core/index.ts", "src/core/price.ts", "src/shop/cart.ts"]
+    );
+    assert_eq!(cut["files"][1]["in"], json!(2));
+    assert_eq!(cut["links"], json!([0, 1, 2, 0]));
+    assert_eq!(cut["more"], json!(6));
+    assert!(beacon::graph::render("graph.map", &cut).starts_with(
+        "3 modules, 3 code or test files, 2 links, 6 left out\nmost connected (3):\n"
+    ));
+}
+
+#[test]
+fn graph_map_without_a_profile_puts_every_file_in_no_module() {
+    let (_dir, repo, home) = setup("map_no_profile", &modules_project());
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, "graph.map", json!({}));
+    assert_eq!(v["modules"], json!([]));
+    assert_eq!(v["unassigned"], json!(9));
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 9);
+    assert!(files.iter().all(|f| f["module"].is_null()), "{v}");
+}
+
+#[test]
+fn graph_map_through_the_cli_follows_an_edit_and_answers_per_worktree() {
+    let (dir, repo, home) = setup("map_cli", &modules_project());
+    let _guard = Guard(home.clone());
+    write(&home, "profiles/repo.toml", MANIFEST_PROFILE);
+    let map = |root: &Path| -> Value {
+        serde_json::from_str(&stdout(&beacon(root, &home, &["graph", "map", "--json"]))).unwrap()
+    };
+    let link_paths = |v: &Value| -> Vec<(String, String)> {
+        let files = v["files"].as_array().unwrap();
+        let path = |i: &Value| {
+            files[i.as_u64().unwrap() as usize]["path"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        v["links"]
+            .as_array()
+            .unwrap()
+            .chunks(2)
+            .map(|p| (path(&p[0]), path(&p[1])))
+            .collect()
+    };
+    let loose = ("src/loose.ts".to_string(), "src/core/index.ts".to_string());
+    let before = map(&repo);
+    assert_eq!(before["links"].as_array().unwrap().len(), 8);
+    assert!(!link_paths(&before).contains(&loose));
+    let text = stdout(&beacon(&repo, &home, &["graph", "map"]));
+    assert!(
+        text.starts_with("3 modules, 9 code or test files, 4 links, 0 left out\nmost connected (9):\n  src/core/index.ts  (module core, code, in 1, out 1)\n"),
+        "{text}"
+    );
+
+    // A second worktree with the new import uncommitted; the first one is unchanged.
+    let wt2 = dir.join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+    );
+    write(
+        &wt2,
+        "src/loose.ts",
+        "import { price } from './core';\nexport const loose = price(3);\n",
+    );
+    let other = map(&wt2);
+    assert!(link_paths(&other).contains(&loose), "{other}");
+    assert_eq!(other["worktree"], json!(git::discover(&wt2).unwrap().root));
+    assert!(!link_paths(&map(&repo)).contains(&loose));
+
+    // The same edit in the first worktree is in its next answer.
+    write(
+        &repo,
+        "src/loose.ts",
+        "import { price } from './core';\nexport const loose = price(3);\n",
+    );
+    let after = map(&repo);
+    assert!(link_paths(&after).contains(&loose), "{after}");
+    assert_eq!(after["links"].as_array().unwrap().len(), 10);
+    // Graph methods are not agent tool calls: no ledger rows.
+    let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
+    assert!(!ledger.contains("graph"), "{ledger}");
+}
+
+#[test]
+fn graph_changed_lists_modified_added_and_deleted_files_with_their_kinds() {
+    let (_dir, repo, home) = setup(
+        "changed",
+        &[
+            ("src/a.ts", "export const a = 1;\n"),
+            ("src/b.ts", "export const b = 1;\n"),
+            ("src/b.test.ts", "test('b', () => {});\n"),
+            ("docs/guide.md", "# Guide\n"),
+            ("package.json", "{}\n"),
+            (".gitignore", "ignored.ts\n"),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let root = git::discover(&repo).unwrap().root;
+    let v = ask(&ops, &repo, "graph.changed", json!({}));
+    assert_eq!(v, json!({"worktree": root, "files": []}));
+    assert_eq!(
+        beacon::graph::render("graph.changed", &v),
+        "nothing changed against HEAD"
+    );
+
+    write(&repo, "src/a.ts", "export const a = 2;\n");
+    write(&repo, "docs/guide.md", "# Guide\n\nMore.\n");
+    // A change staged counts like one that is not.
+    write(&repo, "package.json", "{\"name\": \"x\"}\n");
+    git(&repo, &["add", "package.json"]);
+    std::fs::remove_file(repo.join("src/b.test.ts")).unwrap();
+    // A new file staged, a new file untracked, a new file git ignores.
+    write(&repo, "src/c.ts", "export const c = 1;\n");
+    git(&repo, &["add", "src/c.ts"]);
+    write(&repo, "src/d.test.ts", "test('d', () => {});\n");
+    write(&repo, "ignored.ts", "export const i = 1;\n");
+    ask(&ops, &repo, "index", json!({}));
+    let v = ask(&ops, &repo, "graph.changed", json!({}));
+    assert_eq!(
+        v["files"],
+        json!([
+            {"path": "docs/guide.md", "change": "modified", "kind": "docs"},
+            {"path": "package.json", "change": "modified", "kind": "config"},
+            {"path": "src/a.ts", "change": "modified", "kind": "code"},
+            {"path": "src/b.test.ts", "change": "deleted", "kind": "test"},
+            {"path": "src/c.ts", "change": "added", "kind": "code"},
+            {"path": "src/d.test.ts", "change": "added", "kind": "test"},
+        ])
+    );
+    assert_eq!(
+        beacon::graph::render("graph.changed", &v),
+        "modified  docs/guide.md
+modified  package.json
+modified  src/a.ts
+deleted  src/b.test.ts
+added  src/c.ts
+added  src/d.test.ts"
+    );
+    // Committing it all leaves nothing changed.
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    ask(&ops, &repo, "index", json!({}));
+    let v = ask(&ops, &repo, "graph.changed", json!({}));
+    assert_eq!(v["files"], json!([]));
+}
+
+#[test]
+fn graph_changed_through_the_cli() {
+    let (_dir, repo, home) = setup("changed_cli", &modules_project());
+    let _guard = Guard(home.clone());
+    assert_eq!(
+        stdout(&beacon(&repo, &home, &["graph", "changed"])),
+        "nothing changed against HEAD\n"
+    );
+    write(&repo, "src/loose.ts", "export const loose = 2;\n");
+    write(&repo, "src/new.ts", "export const fresh = 1;\n");
+    assert_eq!(
+        stdout(&beacon(&repo, &home, &["graph", "changed"])),
+        "modified  src/loose.ts\nadded  src/new.ts\n"
+    );
+    let v: Value = serde_json::from_str(&stdout(&beacon(
+        &repo,
+        &home,
+        &["graph", "changed", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(
+        v["files"],
+        json!([
+            {"path": "src/loose.ts", "change": "modified", "kind": "code"},
+            {"path": "src/new.ts", "change": "added", "kind": "code"},
+        ])
+    );
 }
