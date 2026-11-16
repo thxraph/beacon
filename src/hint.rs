@@ -33,6 +33,10 @@ const READ_SYMBOLS: usize = 8;
 /// Names a brief looks up, and symbol lines it gives.
 const BRIEF_LOOKUPS: usize = 12;
 const BRIEF_SYMBOLS: usize = 8;
+/// Paths a brief considers.
+const BRIEF_PATHS: usize = 64;
+/// The part of a prompt a brief reads, in bytes.
+const PROMPT_PREFIX: usize = 64 * 1024;
 /// Longest pointer body in a note or brief, in characters.
 const BODY_CHARS: usize = 100;
 /// A session not seen for this long is dropped the next time any note is counted.
@@ -103,35 +107,44 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     }
     let agent = params["agent"].as_str().unwrap_or_default();
     let tool = params["tool"].as_str().unwrap_or_default();
-    let text = params["text"].as_str();
-    let name = params["name"].as_str();
-    let path = params["path"].as_str();
+    // What the request asks, worked out before the store's lock is taken: nothing here needs
+    // the store, and a large prompt must not hold the lock.
+    let ask = match (method, &params["text"], &params["name"], &params["path"]) {
+        ("brief", Value::String(text), _, _) => {
+            let text = prefix(text, PROMPT_PREFIX);
+            Ask::Brief(names_in(text), paths_in(text, &checkout.root))
+        }
+        ("hint", _, Value::String(name), _) => Ask::Name(name),
+        ("hint", _, _, Value::String(raw)) => {
+            let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
+                return Ok(Value::Null);
+            };
+            Ask::Path(rel)
+        }
+        _ => bail!("{method} needs text, name or path"),
+    };
     // A hook answers from the index as it is: a refresh could take longer than the hook waits.
     let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
-        Ok(match (method, text, name, path) {
-            _ if code.is_none() && path.is_none() => None,
-            ("brief", Some(text), _, _) => {
-                brief(store, &checkout, repo, code.expect("checked"), text)?.map(|b| (b, None))
+        let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
+        Ok(match (&ask, code) {
+            (Ask::Brief(names, paths), Some(code)) => {
+                brief(store, repo, code, names, paths)?.map(|b| (b, None))
             }
-            ("hint", _, Some(name), _) => {
+            (Ask::Name(name), Some(code)) => {
                 let key = format!("name:{name}");
-                match session.is_some_and(|s| ops.hints.allowed(s, agent, &key)) {
-                    true => search_note(store, repo, code.expect("checked"), name)?
-                        .map(|n| (n, Some(key))),
+                match allowed(&key) {
+                    true => search_note(store, repo, code, name)?.map(|n| (n, Some(key))),
                     false => None,
                 }
             }
-            ("hint", _, _, Some(raw)) => {
-                let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
-                    return Ok(None);
-                };
+            (Ask::Path(rel), _) => {
                 let key = format!("path:{rel}");
-                match session.is_some_and(|s| ops.hints.allowed(s, agent, &key)) {
-                    true => read_note(store, &checkout, repo, &rel)?.map(|n| (n, Some(key))),
+                match allowed(&key) {
+                    true => read_note(store, &checkout, repo, rel)?.map(|n| (n, Some(key))),
                     false => None,
                 }
             }
-            _ => bail!("{method} needs text, name or path"),
+            (_, None) => None,
         })
     })?;
     let Some(session) = session else {
@@ -162,6 +175,25 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         )
     });
     Ok(Value::String(text))
+}
+
+/// What a `hint` or `brief` request asks about.
+enum Ask<'a> {
+    /// The names and the repo-relative paths a prompt names.
+    Brief(Vec<String>, Vec<String>),
+    /// A search for this name.
+    Name(&'a str),
+    /// A whole read of this repo-relative path.
+    Path(String),
+}
+
+/// The start of `text`, at most `max` bytes, cut on a character boundary.
+fn prefix(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// The code files of one worktree's effective view that `locate` may return (indexed, not
@@ -264,6 +296,19 @@ fn line(f: &File, s: &StoredSymbol) -> String {
         None => body,
     };
     pointer::format(&f.path, s.start, s.end, &body, &f.hash)
+}
+
+/// A symbol's line in a brief: its place, kind and the name the prompt gave, nothing of its
+/// text. A brief stands in a subagent's prompt, where the task stands, so it carries no
+/// signature, initialiser or string from the repo's files.
+fn brief_line(f: &File, s: &StoredSymbol, word: &str) -> String {
+    pointer::format(
+        &f.path,
+        s.start,
+        s.end,
+        &format!("{} {word}", s.kind),
+        &f.hash,
+    )
 }
 
 /// `1 more definition`, `2 more definitions of <name>`.
@@ -374,16 +419,16 @@ pub(crate) fn read_note(
 /// The block for a subagent's prompt `text`: what Beacon knows about the files and symbols it
 /// names, starting with `MARKER`, within `BRIEF_MAX` bytes; `None` when it names nothing
 /// Beacon knows. Shared by the hook and `beacon brief`.
-pub fn brief(
+fn brief(
     store: &Store,
-    checkout: &Checkout,
     repo: &Repo,
     code: &Code,
-    text: &str,
+    names: &[String],
+    paths: &[String],
 ) -> Result<Option<String>> {
     // The view is in path order (byte order, as SQLite sorts it).
     let files = &code.files;
-    let named: Vec<&File> = paths_in(text, &checkout.root)
+    let named: Vec<&File> = paths
         .iter()
         .filter_map(|p| {
             let i = files.binary_search_by(|f| f.path.as_str().cmp(p)).ok()?;
@@ -392,7 +437,7 @@ pub fn brief(
         .filter(|f| !repo.never_indexed(&f.path))
         .collect();
     let mut symbols = Vec::new();
-    for word in names_in(text).iter().take(BRIEF_LOOKUPS) {
+    for word in names {
         let (parent, name) = match word.split_once('.') {
             Some((p, n)) => (Some(p), n),
             None => (None, word.as_str()),
@@ -437,8 +482,12 @@ pub fn brief(
     let mut symbol_lines: Vec<String> = symbols
         .iter()
         .map(|(f, s, word, more)| match more {
-            0 => line(f, s),
-            n => format!("{}\n  ({})", line(f, s), more_definitions(*n, word)),
+            0 => brief_line(f, s, word),
+            n => format!(
+                "{}\n  ({})",
+                brief_line(f, s, word),
+                more_definitions(*n, word)
+            ),
         })
         .collect();
     let mut file_lines: Vec<String> = named
@@ -448,12 +497,25 @@ pub fn brief(
             None => format!("{}: {} lines", f.path, f.lines),
         })
         .collect();
+    // Only as many file lines as could fit at all.
+    let mut room = BRIEF_MAX;
+    file_lines.retain(|l| match room.checked_sub(l.len() + 1) {
+        Some(left) => {
+            room = left;
+            true
+        }
+        None => {
+            room = 0;
+            false
+        }
+    });
     let module_line = module.map(|m| {
+        // The profile's placeholder is for Beacon's own runs; a subagent gets the words.
         let test = repo
             .profile
             .as_ref()
             .and_then(|l| l.profile.tests.command.as_deref())
-            .map(|c| format!("; tests run with {c}"))
+            .map(|c| format!("; tests run with {}", c.replace("{files}", "<test files>")))
             .unwrap_or_default();
         format!("Most of it is in module {m}: its pack is `pack {m}`{test}.")
     });
@@ -491,11 +553,13 @@ const EDGES: &[char] = &[
     '`', '\'', '"', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '.', '!', '?', '*',
 ];
 
-/// The repo-relative paths a prompt names: words holding `/` or `\`, without surrounding
-/// punctuation, a leading `./`, a trailing `:line` or `:start-end`, or the worktree's root.
+/// The repo-relative paths a prompt names, at most `BRIEF_PATHS`: words holding `/` or `\`,
+/// without surrounding punctuation, a leading `./`, a trailing `:line` or `:start-end`, or the
+/// worktree's root.
 pub(crate) fn paths_in(text: &str, root: &str) -> Vec<String> {
-    let root = format!("{}/", root.to_lowercase());
+    let root = format!("{root}/");
     let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for word in text.split_whitespace() {
         let w = word.trim_start_matches(|c| c != '.' && EDGES.contains(&c));
         let mut w = w.trim_end_matches(EDGES).replace('\\', "/");
@@ -508,15 +572,31 @@ pub(crate) fn paths_in(text: &str, root: &str) -> Vec<String> {
         {
             w = p.to_string();
         }
-        if w.to_lowercase().starts_with(&root) {
-            w = w[root.len()..].to_string();
+        if let Some(rest) = strip_prefix_ignoring_case(&w, &root) {
+            w = rest.to_string();
         }
         let w = w.strip_prefix("./").unwrap_or(&w).to_string();
-        if !w.is_empty() && !out.contains(&w) {
+        if !w.is_empty() && seen.insert(w.clone()) {
             out.push(w);
+            if out.len() == BRIEF_PATHS {
+                break;
+            }
         }
     }
     out
+}
+
+/// `w` without `prefix` at its start, compared character by character ignoring case; cut where
+/// the match ends in `w` itself, since a lower-cased character can be longer or shorter.
+fn strip_prefix_ignoring_case<'a>(w: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut rest = w.chars();
+    for p in prefix.chars() {
+        let c = rest.next()?;
+        if !c.to_lowercase().eq(p.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(rest.as_str())
 }
 
 /// An identifier or `Class.method` of at least four characters.
@@ -544,25 +624,27 @@ fn looks_like_code(w: &str) -> bool {
     camel || snake
 }
 
-/// The names a prompt may mean as symbols, in the order they are looked up: backticked
-/// names first (a trailing `()` dropped), then code-like words of the running text, each once.
+/// The names a prompt may mean as symbols, in the order they are looked up, at most
+/// `BRIEF_LOOKUPS`: backticked names first (a trailing `()` dropped), then code-like words of
+/// the running text, each once.
 pub(crate) fn names_in(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |w: &str| {
         if is_name(w) && !out.iter().any(|o| o == w) {
             out.push(w.to_string());
         }
+        out.len() == BRIEF_LOOKUPS
     };
     for (i, quoted) in text.split('`').enumerate() {
-        if i % 2 == 1 {
-            push(quoted.trim().trim_end_matches("()"));
+        if i % 2 == 1 && push(quoted.trim().trim_end_matches("()")) {
+            return out;
         }
     }
     let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'));
     for w in words {
         let w = w.trim_matches('.');
-        if looks_like_code(w) {
-            push(w);
+        if looks_like_code(w) && push(w) {
+            break;
         }
     }
     out
@@ -607,6 +689,34 @@ mod tests {
                 "mod5Fn9"
             ]
         );
+    }
+
+    /// A path under a root whose lower case is longer (`İ`) or shorter (the Kelvin sign) is cut
+    /// where the root ends in the word itself (third audit H7).
+    #[test]
+    fn a_root_that_changes_length_in_lower_case() {
+        assert_eq!(paths_in("/r/İx/ürün/a.ts", "/r/İx"), ["ürün/a.ts"]);
+        assert_eq!(paths_in("see /r/İx/src/b.ts", "/r/İx"), ["src/b.ts"]);
+        assert_eq!(paths_in("/r/\u{212A}x/src/b.ts", "/r/kx"), ["src/b.ts"]);
+        assert_eq!(paths_in("/r/other/b.ts", "/r/İx"), ["/r/other/b.ts"]);
+    }
+
+    /// A prompt of 1.5 MB of distinct names, or naming 20,000 files, costs a bounded time: the
+    /// names stop at the lookups a brief makes, the paths at `BRIEF_PATHS` (third audit H1).
+    #[test]
+    fn a_huge_prompt_is_read_in_bounded_time() {
+        let names: String = (0..100_000).map(|i| format!("someName{i} ")).collect();
+        assert!(names.len() > 1_000_000);
+        let files: String = (0..20_000)
+            .map(|i| format!("packages/p{}/src/file{i}.ts\n", i % 40))
+            .collect();
+        let start = Instant::now();
+        assert_eq!(names_in(&names).len(), BRIEF_LOOKUPS);
+        assert_eq!(paths_in(&files, "/r").len(), BRIEF_PATHS);
+        assert_eq!(paths_in(&names, "/r").len(), 0);
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(500), "took {took:?}");
+        assert_eq!(prefix("aé", 2), "a");
     }
 
     #[test]
