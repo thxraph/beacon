@@ -249,3 +249,44 @@ fn a_relative_beacon_home_is_refused() {
         entries_besides_git(&repo)
     );
 }
+
+/// R13: a reader that closes the pipe after the first line (`beacon graph map --json | head -1`)
+/// ends the command quietly, with the status a shell gives a process its closed pipe stopped
+/// (141), and no panic text.
+#[test]
+fn a_closed_stdout_ends_a_command_quietly() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    let (dir, repo) = common::repo("cli", "closed_pipe");
+    let home = dir.join("home");
+    let _guard = Guard(home.clone());
+    // About 250 KB of JSON, more than any pipe holds.
+    for i in 0..2000 {
+        common::write(
+            &repo,
+            &format!("src/f{i}.ts"),
+            &format!("export const v{i} = {i};\n"),
+        );
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    assert!(common::beacon(&repo, &home, &["index"]).status.success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["graph", "map", "--json"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    assert_eq!(first.trim_end(), "{");
+    drop(out);
+    let done = child.wait_with_output().unwrap();
+    let err = stderr(&done);
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(done.status.code(), Some(141));
+}
