@@ -466,7 +466,7 @@ enum Touch {
 /// calls after it.
 struct Pending {
     repo: usize,
-    /// The files the answer names and the words of its pointer lines.
+    /// The files the answer names and the names in its pointer lines.
     answer: Option<(Vec<String>, HashSet<String>)>,
     touches: Vec<Touch>,
 }
@@ -496,37 +496,68 @@ fn touch_of(tool: &str, input: &Value) -> Option<Touch> {
     }
 }
 
-/// Whether a touch reaches a file the answer named: a path or command that contains one of its
-/// paths, or a `read` target that contains one or is a name in its pointer lines.
-fn follows(t: &Touch, paths: &[String], words: &HashSet<String>) -> bool {
-    let names_path = |s: &str| paths.iter().any(|p| s.contains(p.as_str()));
+/// Whether a touch reaches a file the answer named: a path or command line that names one of
+/// its paths, or a `read` target whose path is one of them or, for a target that is not a path,
+/// that is a name in its pointer lines.
+fn follows(t: &Touch, paths: &[String], names: &HashSet<String>) -> bool {
+    let named = |s: &str| paths.iter().any(|p| names_path(s, p));
     match t {
-        Touch::Text(s) => names_path(s),
+        Touch::Text(s) => named(s),
         Touch::Targets(ts) => ts.iter().any(|t| {
-            names_path(t)
-                || t.rsplit(['.', '#'])
-                    .next()
-                    .is_some_and(|w| words.contains(w))
+            let t = t.replace('\\', "/");
+            if t.contains(['/', ':', '#']) || paths.contains(&t) {
+                let path = t.split('#').next().unwrap_or("");
+                let path = crate::pointer::parse(path)
+                    .map(|p| p.path)
+                    .unwrap_or_else(|_| crate::pointer::normalize(path));
+                named(&path)
+            } else {
+                names.contains(&t)
+            }
         }),
     }
 }
 
-/// The files a `locate` answer names (lower case) and the words of its pointer lines.
+/// Whether `text` holds `path` as a whole path: not inside a longer file or folder name, so
+/// `src/cart.ts` is in `d:/r/src/cart.ts` and `sed -n 1,3p src/cart.ts:` but not in
+/// `legacy-src/cart.tsx`.
+fn names_path(text: &str, path: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || "_-.$@".contains(c);
+    text.match_indices(path).any(|(i, _)| {
+        text[..i].chars().next_back().is_none_or(|c| !part(c))
+            && text[i + path.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !part(c) && c != '/')
+    })
+}
+
+/// The files a `locate` answer names (lower case) and the names in its pointer lines: the
+/// words of each signature before its parameters, type or value (`function cartTotal`,
+/// `Cart.total` and `total`), lower case; not the path, the parameters, the doc or the hash.
 fn answer_of(text: &str) -> (Vec<String>, HashSet<String>) {
     let mut paths = Vec::new();
-    let mut words = HashSet::new();
+    let mut names = HashSet::new();
     for line in text.lines() {
         let Ok(p) = crate::pointer::parse(line) else {
             continue;
         };
         paths.push(p.path.to_lowercase());
-        words.extend(
-            line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                .filter(|w| !w.is_empty())
-                .map(str::to_lowercase),
-        );
+        let body = line.trim().split("  ").nth(1).unwrap_or("");
+        if body.starts_with(['[', '#']) {
+            continue;
+        }
+        let head = body.split(['(', '<', '=', ':', '{']).next().unwrap_or("");
+        for w in head
+            .split(|c: char| !(c.is_alphanumeric() || "_$.".contains(c)))
+            .filter(|w| !w.is_empty())
+        {
+            let w = w.to_lowercase();
+            names.extend(w.split('.').filter(|p| !p.is_empty()).map(str::to_string));
+            names.insert(w);
+        }
     }
-    (paths, words)
+    (paths, names)
 }
 
 /// The text of a tool result whose content is a string or a list of blocks.
@@ -682,7 +713,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
     }
 
     for p in pending {
-        let Some((paths, words)) = p.answer else {
+        let Some((paths, names)) = p.answer else {
             continue;
         };
         if paths.is_empty() {
@@ -690,7 +721,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         }
         let f = &mut run.repos[p.repo];
         f.locate_with_pointers += 1;
-        if !p.touches.iter().any(|t| follows(t, &paths, &words)) {
+        if !p.touches.iter().any(|t| follows(t, &paths, &names)) {
             f.locate_not_followed += 1;
         }
     }
@@ -1342,16 +1373,31 @@ mod tests {
 
     #[test]
     fn follow_check() {
-        let (paths, words) =
-            answer_of("modules: web\nsrc/a.ts:1-3  function cartTotal()  [abc1234]\nnot a pointer");
-        assert_eq!(paths, vec!["src/a.ts"]);
+        let (paths, names) = answer_of(
+            "modules: web\nsrc/a.ts:1-3  function cartTotal(items: number[])  [abc1234]\n\
+             src/c.ts:4-9  Cart.total(): number  # The sum.  [abc1234]\nnot a pointer",
+        );
+        assert_eq!(paths, vec!["src/a.ts", "src/c.ts"]);
+        for name in ["carttotal", "cart.total", "total"] {
+            assert!(names.contains(name), "{name}: {names:?}");
+        }
+        for word in ["src", "ts", "items", "number", "sum", "abc1234"] {
+            assert!(!names.contains(word), "{word}: {names:?}");
+        }
         let text = |s: &str| Touch::Text(s.to_string());
-        assert!(follows(&text("d:/r/src/a.ts"), &paths, &words));
-        assert!(follows(&text("sed -n 1,3p src/a.ts"), &paths, &words));
-        assert!(!follows(&text("d:/r/src/b.ts"), &paths, &words));
+        assert!(follows(&text("d:/r/src/a.ts"), &paths, &names));
+        assert!(follows(&text("sed -n 1,3p src/a.ts"), &paths, &names));
+        assert!(!follows(&text("d:/r/src/b.ts"), &paths, &names));
+        assert!(!follows(&text("d:/r/legacy-src/a.tsx"), &paths, &names));
+        assert!(!follows(&text("cat src/a.ts.bak"), &paths, &names));
         let targets = |t: &[&str]| Touch::Targets(t.iter().map(|s| s.to_string()).collect());
-        assert!(follows(&targets(&["carttotal"]), &paths, &words));
-        assert!(follows(&targets(&["src/a.ts#carttotal"]), &paths, &words));
-        assert!(!follows(&targets(&["other"]), &paths, &words));
+        assert!(follows(&targets(&["carttotal"]), &paths, &names));
+        assert!(follows(&targets(&["cart.total"]), &paths, &names));
+        assert!(follows(&targets(&["src/a.ts#carttotal"]), &paths, &names));
+        assert!(follows(&targets(&["src/c.ts:4-9"]), &paths, &names));
+        assert!(!follows(&targets(&["other"]), &paths, &names));
+        assert!(!follows(&targets(&["src/other.ts"]), &paths, &names));
+        assert!(!follows(&targets(&["src/b.ts#carttotal"]), &paths, &names));
+        assert!(!follows(&targets(&["items"]), &paths, &names));
     }
 }

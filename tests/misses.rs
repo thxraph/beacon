@@ -544,6 +544,62 @@ fn a_repo_not_in_the_index_is_named_and_counts_runs_only() {
 }
 
 #[test]
+fn a_read_of_another_file_or_a_longer_path_does_not_follow_an_answer() {
+    let (dir, home) = folder("follow");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            ("src/cart.ts", "export function cartTotal() {}\n"),
+            ("src/other.ts", "export function otherThing() {}\n"),
+        ],
+        false,
+    );
+    let logs = dir.join("logs");
+    let answer = "src/cart.ts:1-1  function cartTotal(items: number[])  [abc1234]";
+    let locate = json!({"query": "cart total"});
+    // Beacon's read of another file with the same extension.
+    Log::new(&shop, 1)
+        .call("mcp__beacon__locate", locate.clone(), answer)
+        .call("mcp__beacon__read", json!({"target": "src/other.ts"}), "x")
+        .write(&logs.join("a.jsonl"));
+    // A Read of a path that only contains the named path.
+    Log::new(&shop, 1)
+        .call("mcp__beacon__locate", locate.clone(), answer)
+        .call(
+            "Read",
+            json!({"file_path": format!("{shop}/legacy-src/cart.tsx"), "offset": 1, "limit": 5}),
+            "x",
+        )
+        .write(&logs.join("b.jsonl"));
+    // Followed: a pointer target, `path#name`, a quoted path in a shell read.
+    for (i, (tool, input)) in [
+        ("mcp__beacon__read", json!({"target": "src/cart.ts:1-1"})),
+        (
+            "mcp__beacon__read",
+            json!({"targets": ["src/cart.ts#cartTotal"]}),
+        ),
+        ("Bash", json!({"command": "sed -n 1,3p \"src/cart.ts\""})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Log::new(&shop, 1)
+            .call("mcp__beacon__locate", locate.clone(), answer)
+            .call(tool, input, "x")
+            .write(&logs.join(format!("c{i}.jsonl")));
+    }
+    let (_, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        v["total"]["locate"],
+        json!({"calls": 5, "with_pointers": 5, "not_followed": 2}),
+        "{:#}",
+        v["total"]
+    );
+}
+
+#[test]
 fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
     let (dir, home) = folder("common");
     // `noteText` is defined in 5 files, `helpText` in 6.
