@@ -67,7 +67,7 @@ The tabs, in order: Overview (shown first), Repos, Graph, Activity, Token use, B
 - **Repo detail** (click a repo's name): state, counts, the profile's path and text; **Worktrees** with Sync now and Forget; **Folders**, browsable, with Leave out of search, Never index and Include again per folder (each adds or removes the pattern `<folder>/**` that `repo.folders` gives as the folder's `pattern`, with `[ ] * ? { }` in the folder's path escaped as `[[]`, `[]]`, `[*]`, `[?]`, `[{]`, `[}]`, so a folder named `[id]` means that folder only); **Patterns**, the two lists with a box for other globs.
 - **Settings:** the policy for unlisted repos, and the list file's path.
 
-The page is plain HTML, CSS and JavaScript embedded in the binary (`assets/ui/`: `index.html`, `app.css`, `app.js`, and `graph.js` for the Graph tab). It loads nothing from anywhere else. After every change it reloads what it shows from the daemon.
+The page is plain HTML, CSS and JavaScript embedded in the binary (`assets/ui/`: `index.html`, `app.css`, `app.js`, `graph.js` for the Graph tab, and `favicon.svg`). It loads nothing from anywhere else. The tab icon is the header's beacon mark, served at `/favicon.svg`. After every change it reloads what it shows from the daemon.
 
 ### Access rules
 
