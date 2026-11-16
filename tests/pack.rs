@@ -1536,7 +1536,8 @@ fn task_packs_through_the_cli_and_mcp() {
                     "card": {"type": "boolean"},
                     "budget": {"type": "integer"}
                 }
-            }
+            },
+            "_meta": {"anthropic/alwaysLoad": true}
         })
     );
     assert!(beacon::mcp::overhead_tokens() <= 700);

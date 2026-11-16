@@ -15,7 +15,7 @@ pub const ROUTING_RULE: &str = include_str!("../assets/routing-rule.md");
 /// server uses are the same in all of them.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// The `tools/list` result.
+/// The tool definitions the model sees.
 pub fn tools() -> Value {
     json!({"tools": [
         {
@@ -91,6 +91,17 @@ pub fn tools() -> Value {
             }
         }
     ]})
+}
+
+/// The `tools/list` result: the definitions, each marked to load up front. Claude Code defers MCP
+/// tools behind its tool search by default, and sessions then reached for Grep and Read instead.
+/// The mark is protocol metadata, not shown to the model, so the overhead leaves it out.
+fn listed() -> Value {
+    let mut list = tools();
+    for tool in list["tools"].as_array_mut().into_iter().flatten() {
+        tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+    }
+    list
 }
 
 /// Tokens every session pays up front: the tool definitions plus the routing rule.
@@ -216,7 +227,7 @@ impl Server {
             "initialize" => initialize(params["protocolVersion"].as_str(), self.served),
             "ping" => json!({}),
             "tools/list" if !self.served => json!({"tools": []}),
-            "tools/list" => tools(),
+            "tools/list" => listed(),
             "tools/call" if !self.served => {
                 return Some(error(id, -32602, "Beacon is not serving this repository"));
             }
