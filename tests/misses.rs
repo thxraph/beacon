@@ -621,3 +621,91 @@ fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
     );
     assert_eq!(v["logs"].as_array().unwrap().len(), 4);
 }
+
+/// A repo with `cartTotal`, a 45-byte `src/small.ts` and a large `src/big.ts`.
+fn shop(dir: &Path, home: &Path) -> String {
+    repo(
+        dir,
+        home,
+        "shop",
+        &[
+            (
+                "src/cart.ts",
+                "export function cartTotal(items: number[]) {\n  return items.length;\n}\n",
+            ),
+            (
+                "src/small.ts",
+                "export function smallHelper() {\n  return 1;\n}\n",
+            ),
+            ("src/big.ts", &big_file()),
+        ],
+        false,
+    )
+}
+
+/// The result of a shell call holds the output of every command on the line: a `cat` of a
+/// small file followed by a loud command is no large whole read, and the bytes of what follows
+/// a search are not the search's (third audit M1).
+#[test]
+fn output_of_later_commands_is_not_the_search_s_or_the_read_s() {
+    let (dir, home) = folder("later");
+    let shop = shop(&dir, &home);
+    let logs = dir.join("logs");
+    let loud = "x".repeat(50_000);
+    Log::new(&shop, 1)
+        .bash("cat src/small.ts && pnpm build", &loud)
+        .bash("cat src/small.ts; git log -p", &loud)
+        .bash("cat src/big.ts | grep -c bigThing", "400")
+        .bash("cat src/small.ts && cat src/big.ts", &loud)
+        .bash("rg -l cartTotal src && pnpm test", &loud)
+        .bash("cat -n src/big.ts", &loud)
+        .write(&logs.join("s.jsonl"));
+    let (_, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    // Only `cat -n src/big.ts` reads one file whole and nothing else.
+    assert_eq!(
+        v["total"]["whole_reads"],
+        json!({"count": 1, "bytes": 50_000}),
+        "{v:#}"
+    );
+    assert_eq!(v["top_files"][0]["path"], "src/big.ts");
+    // The search is counted, without the bytes of `pnpm test`.
+    assert_eq!(
+        v["total"]["searches"],
+        json!({"count": 1, "bytes": 0}),
+        "{v:#}"
+    );
+}
+
+/// The options both rule copies knew take their value, and `grep.exe` is `grep` (third audit
+/// M6).
+#[test]
+fn searches_with_value_options_and_exe_names_count() {
+    let (dir, home) = folder("options");
+    let shop = shop(&dir, &home);
+    let logs = dir.join("logs");
+    let mut log = Log::new(&shop, 1);
+    for command in [
+        "grep -rn --exclude-dir node_modules cartTotal .",
+        "rg --iglob '*.ts' cartTotal",
+        "rg --max-depth 3 cartTotal",
+        "grep.exe -rn cartTotal .",
+        "rg --max-columns 200 cartTotal",
+        "grep -d skip -n cartTotal src",
+    ] {
+        log.bash(command, &"x".repeat(100));
+    }
+    log.call(
+        "PowerShell",
+        json!({"command": "rg --regexp=cartTotal src"}),
+        &"x".repeat(100),
+    );
+    // Two patterns: not one name.
+    log.bash("grep -e cartTotal -e smallHelper src", &"x".repeat(100));
+    log.write(&logs.join("s.jsonl"));
+    let (_, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        v["total"]["searches"],
+        json!({"count": 7, "bytes": 700}),
+        "{v:#}"
+    );
+}

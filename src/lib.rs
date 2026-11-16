@@ -31,6 +31,7 @@ pub mod read;
 pub mod registry;
 pub mod repo;
 pub mod report;
+pub mod rules;
 pub mod run;
 pub mod schema;
 pub mod served;

@@ -31,3 +31,9 @@ Checked against the Claude Code documentation on 2026-11-14 (code.claude.com/doc
 
 - 2026-11-14 (audit findings C3, C9): settings are read again after the question and planned again when their bytes changed since they were loaded; `Doc::save` refuses a file whose bytes are not the ones it loaded, writes a temp file beside the real file (through a symlink, which stays a link) with that file's permissions and renames it over, so a kill cannot truncate it. The backup is made with a file copy, which keeps the file's permissions, and an earlier backup is never overwritten. This narrows the race with Claude Code's own writes to the moment between the last read and the rename; it does not remove it.
 - 2026-11-14 (audit findings C4, C6): an existing `mcpServers.beacon` that is not a Beacon entry is reported and left alone instead of replaced; only a Beacon entry pointing at another binary is updated. `doctor` reports such an entry as a problem, and checks that every Beacon hook's executable exists.
+
+## 2026-11-16: third audit
+
+- **A file `init` creates gets the backup `{}`** (H17). Before, an install into a folder with no settings followed by an uninstall left `{"hooks": {"SessionStart": [], "PostToolUse": [], "PreToolUse": []}}` and `{"mcpServers": {}}`, and the backups were made at the uninstall, holding Beacon's own entries, so every later round kept the empty containers. With the `{}` backup the uninstall knows those containers were Beacon's and removes them.
+- **An event list entry that is not an object is reported and left alone** (H13), as a list that is not an array was: `init` and `--uninstall` panicked on `"PreToolUse": ["oops"]`, and wrote `"hooks": null` into a user's group that had no handlers.
+- **`doctor` checks the `PreToolUse` group as `init` writes it** (H14), so it says ok exactly when `init` would change nothing.

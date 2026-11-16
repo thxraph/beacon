@@ -12,7 +12,7 @@ pub const SESSION_MATCHER: &str = "startup|clear|compact";
 /// The tools `beacon hook post-tool` records (src/hook.rs).
 pub const TOOL_MATCHER: &str = "Read|Grep|Glob|Edit|Write|Bash|PowerShell";
 /// The tools `beacon hook pre-tool` may add to (src/hook.rs).
-pub const PRE_MATCHER: &str = "Bash|Grep|Read|Agent|Task";
+pub const PRE_MATCHER: &str = "Bash|PowerShell|Grep|Read|Agent|Task";
 /// Seconds Claude Code waits for the pre-tool hook; the hook itself gives up after 150 ms.
 pub const PRE_TIMEOUT: u64 = 5;
 
@@ -143,7 +143,8 @@ impl Doc {
     }
 
     /// Writes the object, first copying the original to `<file>.beacon-backup` unless that
-    /// backup exists. Refuses when the file's bytes are no longer the ones loaded. Writes a
+    /// backup exists; for a file that did not exist the backup is `{}`, so an uninstall knows
+    /// which containers Beacon created. Refuses when the file's bytes are no longer the ones loaded. Writes a
     /// temp file beside the real file (through a symlink) with its permissions, then renames
     /// it over, so a kill never leaves a truncated file.
     pub fn save(&self) -> Result<()> {
@@ -161,15 +162,16 @@ impl Doc {
         if now != self.original {
             bail!("it changed since Beacon read it; nothing written, run the command again");
         }
-        if self.original.is_some() {
-            let backup = backup_path(&self.path);
-            if !backup.exists() {
-                // `copy` keeps the file's permissions: it can hold other servers' secrets.
-                std::fs::copy(&target, &backup)?;
-            }
-        }
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir)?;
+        }
+        let backup = backup_path(&self.path);
+        if !backup.exists() {
+            match self.original {
+                // `copy` keeps the file's permissions: it can hold other servers' secrets.
+                Some(_) => drop(std::fs::copy(&target, &backup)?),
+                None => std::fs::write(&backup, "{}\n")?,
+            }
         }
         let mut tmp = target.as_os_str().to_owned();
         tmp.push(format!(".beacon-{}.tmp", std::process::id()));
@@ -429,8 +431,12 @@ fn check_hooks(doc: &Doc) -> Result<()> {
         bail!("`hooks` is not an object; left alone");
     };
     for (event, _) in HOOKS {
-        if hooks.get(event).is_some_and(|v| !v.is_array()) {
-            bail!("`hooks.{event}` is not an array; left alone");
+        match hooks.get(event) {
+            Some(Value::Array(groups)) if groups.iter().any(|g| !g.is_object()) => {
+                bail!("`hooks.{event}` holds an entry that is not an object; left alone")
+            }
+            Some(v) if !v.is_array() => bail!("`hooks.{event}` is not an array; left alone"),
+            _ => {}
         }
     }
     Ok(())
@@ -442,7 +448,7 @@ fn remove_handlers(groups: &mut Vec<Value>, args: &[&str]) -> Option<usize> {
     let mut first = None;
     let mut i = 0;
     while i < groups.len() {
-        let handlers = groups[i]["hooks"].as_array_mut();
+        let handlers = groups[i].get_mut("hooks").and_then(Value::as_array_mut);
         let Some(handlers) = handlers else {
             i += 1;
             continue;

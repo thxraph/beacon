@@ -8,7 +8,7 @@ use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSymbol};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +120,7 @@ pub(crate) fn scope(
     lap.lap("files");
     let files: Vec<File> = all
         .iter()
-        .filter(|f| f.kind == kind && f.indexed && !repo.hidden(&f.path))
+        .filter(|f| visible(f, repo, kind))
         .filter(|f| {
             q.module
                 .as_ref()
@@ -169,6 +169,37 @@ pub(crate) fn scope(
         picked,
         head,
     })
+}
+
+/// Whether `locate` may return the file for a query of `kind`: of that kind, indexed and not
+/// hidden by the profile.
+pub(crate) fn visible(f: &File, repo: &Repo, kind: &str) -> bool {
+    f.kind == kind && f.indexed && !repo.hidden(&f.path)
+}
+
+/// What the place of a hit adds to its score: 8 when its path (lower-cased) holds a term, and
+/// [`PICKED_BONUS`] inside a module the query picked.
+pub(crate) fn place_bonus(path: &str, terms: &[String], picked: bool) -> i32 {
+    let mut score = 0;
+    if terms.iter().any(|t| path.contains(t.as_str())) {
+        score += 8;
+    }
+    if picked {
+        score += PICKED_BONUS;
+    }
+    score
+}
+
+/// How two hits of equal stage and coverage are ordered: higher score, exported, a code file,
+/// shorter path, path, earlier line.
+pub(crate) fn by_rank(a: (i32, bool, &File, usize), b: (i32, bool, &File, usize)) -> Ordering {
+    let ((sa, ea, fa, la), (sb, eb, fb, lb)) = (a, b);
+    (Reverse(sa), Reverse(ea))
+        .cmp(&(Reverse(sb), Reverse(eb)))
+        .then((fa.kind != "code").cmp(&(fb.kind != "code")))
+        .then(fa.path.len().cmp(&fb.path.len()))
+        .then(fa.path.cmp(&fb.path))
+        .then(la.cmp(&lb))
 }
 
 /// English question and function words left out of a query's terms when another term remains.
@@ -351,12 +382,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
 
     for h in &mut hits {
         let path = files[h.file].path.to_lowercase();
-        if terms.iter().any(|t| path.contains(t.as_str())) {
-            h.score += 8;
-        }
-        if picked[h.file] {
-            h.score += PICKED_BONUS;
-        }
+        h.score += place_bonus(&path, &terms, picked[h.file]);
         if terms.len() >= 2 {
             let inside = body
                 .get(&(files[h.file].blob_id, h.start, h.end))
@@ -366,14 +392,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         }
     }
     hits.sort_by(|a, b| {
-        let (fa, fb) = (&files[a.file], &files[b.file]);
-        let key = |h: &Hit| (Reverse(h.stage1), Reverse(h.covered), Reverse(h.score));
-        (key(a), Reverse(a.exported))
-            .cmp(&(key(b), Reverse(b.exported)))
-            .then((fa.kind != "code").cmp(&(fb.kind != "code")))
-            .then(fa.path.len().cmp(&fb.path.len()))
-            .then(fa.path.cmp(&fb.path))
-            .then(a.start.cmp(&b.start))
+        let key = |h: &Hit| (Reverse(h.stage1), Reverse(h.covered));
+        let rank = |h: &Hit| (h.score, h.exported, &files[h.file], h.start);
+        key(a).cmp(&key(b)).then(by_rank(rank(a), rank(b)))
     });
     let mut kept = HashSet::new();
     hits.retain(|h| kept.insert((h.file, h.start)));
