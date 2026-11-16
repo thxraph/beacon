@@ -82,6 +82,7 @@ async function launch(a, o) {
   else if (process.platform === 'win32') flags.push('--use-angle=d3d11', '--enable-gpu', '--ignore-gpu-blocklist');
   flags.push('about:blank');
   const proc = spawn(EDGE, flags, { stdio: 'ignore' });
+  const exited = new Promise((r) => proc.on('exit', r));
   let port = null;
   for (let i = 0; i < 150 && !port; i++) {
     await sleep(100);
@@ -147,9 +148,13 @@ async function launch(a, o) {
     async close() {
       try { await send('Browser.close'); } catch (e) { /* gone */ }
       ws.close();
-      await sleep(400);
+      // Edge's helper processes can hold the profile folder for a while after the browser exits.
+      await Promise.race([exited, sleep(5000)]);
       try { proc.kill(); } catch (e) { /* gone */ }
-      for (let i = 0; i < 10; i++) { try { fs.rmSync(dir, { recursive: true, force: true }); break; } catch (e) { await sleep(300); } }
+      for (let i = 0; i < 40 && fs.existsSync(dir); i++) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* in use */ }
+        if (fs.existsSync(dir)) await sleep(500);
+      }
     },
   };
   return p;
