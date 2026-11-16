@@ -65,19 +65,87 @@ impl Default for Extractor {
     }
 }
 
+/// How the indexer reads a language's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Grammar {
     TypeScript,
     Tsx,
     Sql,
+    /// Sections by heading (`md::sections`), no tree-sitter grammar.
+    Markdown,
+}
+
+/// One language the indexer parses. A file of any other extension gets its text row only.
+#[derive(Debug)]
+pub struct Language {
+    pub name: &'static str,
+    /// Lowercase, without the dot.
+    pub extensions: &'static [&'static str],
+    /// The `blob.lang` its contents are stored under; `None`: the extension itself.
+    pub stored: Option<&'static str>,
+    /// What Beacon reads from its files.
+    pub reads: &'static str,
+    grammar: Grammar,
+}
+
+impl Language {
+    /// Whether contents stored with `blob.lang` = `lang` are of this language.
+    pub fn holds(&self, lang: &str) -> bool {
+        self.stored
+            .map_or(self.extensions.contains(&lang), |s| s == lang)
+    }
+}
+
+/// The languages the indexer parses, in the order they are shown. Adding one is a row here,
+/// its `Grammar` and its extractor in `Extractor::extract`.
+pub const LANGUAGES: &[Language] = &[
+    Language {
+        name: "TypeScript",
+        extensions: &["ts", "mts", "cts"],
+        stored: Some("typescript"),
+        reads: "symbols, imports, uses",
+        grammar: Grammar::TypeScript,
+    },
+    Language {
+        name: "TSX",
+        extensions: &["tsx"],
+        stored: Some("tsx"),
+        reads: "symbols, imports, uses",
+        grammar: Grammar::Tsx,
+    },
+    Language {
+        name: "JavaScript",
+        extensions: &["js", "jsx", "mjs", "cjs"],
+        stored: Some("javascript"),
+        reads: "symbols, imports, uses",
+        grammar: Grammar::Tsx,
+    },
+    Language {
+        name: "SQL",
+        extensions: &["sql"],
+        stored: Some("sql"),
+        reads: "CREATE statements",
+        grammar: Grammar::Sql,
+    },
+    Language {
+        name: "Markdown",
+        extensions: &["md", "mdx", "markdown"],
+        stored: None,
+        reads: "sections by heading",
+        grammar: Grammar::Markdown,
+    },
+];
+
+/// The language of `path` by its extension.
+fn language(path: &str) -> Option<&'static Language> {
+    let ext = extension(path);
+    LANGUAGES
+        .iter()
+        .find(|l| l.extensions.contains(&ext.as_str()))
 }
 
 fn grammar(path: &str) -> Option<Grammar> {
-    match extension(path).as_str() {
-        "ts" | "mts" | "cts" => Some(Grammar::TypeScript),
-        "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Grammar::Tsx),
-        "sql" => Some(Grammar::Sql),
-        _ => None,
-    }
+    language(path).map(|l| l.grammar)
 }
 
 /// Whether `path` is TypeScript or JavaScript by its extension, as the indexer reads it.
@@ -91,18 +159,17 @@ fn extension(path: &str) -> String {
         .map_or(String::new(), |(_, e)| e.to_lowercase())
 }
 
-/// The language name stored in `blob.lang`.
+/// The language name stored in `blob.lang`: its row's, else the bare lowercase extension.
 fn lang(path: &str) -> String {
-    match extension(path).as_str() {
-        "ts" | "mts" | "cts" => "typescript".to_string(),
-        "tsx" => "tsx".to_string(),
-        "js" | "jsx" | "mjs" | "cjs" => "javascript".to_string(),
-        ext => ext.to_string(),
+    match language(path).and_then(|l| l.stored) {
+        Some(s) => s.to_string(),
+        None => extension(path),
     }
 }
 
 impl Extractor {
-    /// Symbols and imports of a file, chosen by its extension; empty when there is no grammar.
+    /// Symbols and imports of a file, chosen by its extension; empty when there is no grammar
+    /// (Markdown's sections are read apart).
     pub fn extract(&mut self, path: &str, src: &[u8]) -> Extracted {
         let Some(g) = grammar(path) else {
             return Extracted::default();
@@ -111,6 +178,7 @@ impl Extractor {
             Grammar::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
+            Grammar::Markdown => return Extracted::default(),
         };
         self.parser
             .set_language(&language)
@@ -497,4 +565,42 @@ fn first_line(src: &[u8], node: tree_sitter::Node) -> String {
 
 fn node_text(src: &[u8], node: tree_sitter::Node) -> String {
     String::from_utf8_lossy(&src[node.byte_range()]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_extension_is_stored_under_its_language_and_in_one_row() {
+        for (i, l) in LANGUAGES.iter().enumerate() {
+            for ext in l.extensions {
+                assert_eq!(*ext, ext.to_lowercase());
+                let stored = lang(&format!("src/a.{}", ext.to_uppercase()));
+                assert_eq!(stored, l.stored.unwrap_or(ext), "{ext}");
+                assert!(l.holds(&stored), "{ext}");
+                for (j, o) in LANGUAGES.iter().enumerate() {
+                    if i != j {
+                        assert!(!o.extensions.contains(ext), "{ext} is in two rows");
+                        assert!(!o.holds(&stored), "{stored} is held by two rows");
+                    }
+                }
+            }
+        }
+        // The stored values as they were before the table.
+        for (path, stored) in [
+            ("a.ts", "typescript"),
+            ("a.mts", "typescript"),
+            ("a.tsx", "tsx"),
+            ("a.jsx", "javascript"),
+            ("a.cjs", "javascript"),
+            ("a.sql", "sql"),
+            ("a.md", "md"),
+            ("a.markdown", "markdown"),
+            ("a.rs", "rs"),
+            ("Makefile", ""),
+        ] {
+            assert_eq!(lang(path), stored, "{path}");
+        }
+    }
 }

@@ -690,4 +690,30 @@ module.exports = [
       ok(s.full === null && s.header && shown === true && await p.eval(`document.documentElement.className`) === '', 'a level with nothing to draw ends the full window: ' + JSON.stringify(s) + ', its sentence ' + (shown === true ? 'shown' : shown));
     },
   },
+  {
+    // The Overview's Languages panel: the parsed languages from the index, and the text-only line
+    // (from a stubbed answer, since the synthetic repos hold only TypeScript and Markdown).
+    name: 'overview languages',
+    repos: ['small'],
+    async run(p, x, h) {
+      const langs = () => p.eval(`(() => { const t = [...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Languages'); if (!t) return null; const s = t.closest('section'), f = s.querySelector('.panel-foot');
+        return { rows: [...s.querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.textContent)), mono: !!s.querySelector('tbody td .mono'), foot: f ? f.textContent : null }; })()`);
+      await x.open('#overview');
+      await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Languages')`);
+      let s = await langs();
+      ok(s.rows.map((r) => r[0]).join(',') === 'TypeScript,TSX,JavaScript,SQL,Markdown', 'the five languages in order: ' + s.rows.map((r) => r[0]).join(','));
+      const ts = s.rows[0];
+      ok(ts[1] === 'ts mts cts' && ts[2] === 'symbols, imports, uses' && Number(ts[3].replace(/,/g, '')) > 0 && s.mono, 'the TypeScript row, extensions in mono: ' + ts.join(' | '));
+      ok(s.rows[4][3] === '1' && s.foot === null, 'Markdown holds the README and no text-only line shows: ' + s.rows[4].join(' | ') + ', ' + s.foot);
+      const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
+      await p.eval(`fetch('/api/stats.overview', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: '{}' })
+        .then((r) => r.json()).then((j) => { const o = j.result; o.text_only = [{ ext: 'rs', contents: 1690 }, { ext: 'py', contents: 3 }]; o.text_only_more = 2; window.__stub['stats.overview'] = () => o; })`);
+      await p.eval(`location.hash = '#activity'`);
+      await p.waitFor(`!document.querySelector('.panel h2') || ![...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Languages')`);
+      await p.eval(`location.hash = '#overview'`);
+      await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Languages')`);
+      s = await langs();
+      ok(s.foot === 'Text only (lines found by locate, no symbols): rs 1,690 · py 3 · … 2 more', 'the text-only line: ' + s.foot);
+    },
+  },
 ];

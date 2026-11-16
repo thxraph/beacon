@@ -274,6 +274,10 @@ fn an_empty_home_gives_empty_answers() {
     assert_eq!(o["totals"]["files"], json!(0));
     assert_eq!(o["attention"], json!([]));
     assert_eq!(o["index"]["parts"].as_array().unwrap().len(), 7);
+    let languages = o["languages"].as_array().unwrap();
+    assert_eq!(languages.len(), 5);
+    assert!(languages.iter().all(|l| l["contents"] == json!(0)), "{o}");
+    assert_eq!(o["text_only"], json!([]));
 
     let b = stats(&home, "stats.baseline", json!({}));
     assert_eq!(b["file"], Value::Null);
@@ -342,6 +346,73 @@ fn overview_counts_the_index_and_says_what_needs_attention() {
         text.starts_with("The worktree ") && text.contains("is gone"),
         "{text}"
     );
+}
+
+#[test]
+fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() {
+    let (dir, home) = folder("stats", "languages");
+    let _guard = Guard(home.clone());
+    let repo = dir.join("poly");
+    for (path, text) in [
+        ("src/a.ts", "export const a = 1;\n"),
+        ("src/b.ts", "export const b = 2;\n"),
+        ("src/view.tsx", "export const View = () => <p />;\n"),
+        ("src/app.js", "export function app() {}\n"),
+        ("db/schema.sql", "CREATE TABLE cart (id int);\n"),
+        ("docs/guide.md", "# Guide\n"),
+        ("src/one.rs", "fn one() {}\n"),
+        ("src/two.rs", "fn two() {}\n"),
+        ("src/three.rs", "fn three() {}\n"),
+        // The same content as three.rs: one distinct content.
+        ("src/copy.rs", "fn three() {}\n"),
+        ("tools/run.py", "def run():\n    pass\n"),
+        // A test file without an extension: indexed, stored with no language.
+        ("tests/runner", "run all\n"),
+    ] {
+        write(&repo, path, text);
+    }
+    init(&repo);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let ops = Ops::open(&home).unwrap();
+    ops.handle("index", json!({"cwd": repo.to_string_lossy()}))
+        .unwrap();
+    let v = ops.handle("stats.overview", json!({})).unwrap();
+    assert_eq!(v["totals"]["indexed"], json!(11), "{v}");
+    assert_eq!(
+        v["languages"],
+        json!([
+            {"name": "TypeScript", "extensions": ["ts", "mts", "cts"], "reads": "symbols, imports, uses", "contents": 2},
+            {"name": "TSX", "extensions": ["tsx"], "reads": "symbols, imports, uses", "contents": 1},
+            {"name": "JavaScript", "extensions": ["js", "jsx", "mjs", "cjs"], "reads": "symbols, imports, uses", "contents": 1},
+            {"name": "SQL", "extensions": ["sql"], "reads": "CREATE statements", "contents": 1},
+            {"name": "Markdown", "extensions": ["md", "mdx", "markdown"], "reads": "sections by heading", "contents": 1},
+        ]),
+        "{v}"
+    );
+    assert_eq!(
+        v["text_only"],
+        json!([{"ext": "rs", "contents": 3}, {"ext": "py", "contents": 1}])
+    );
+    assert_eq!(v["text_only_more"], json!(0));
+    drop(ops);
+
+    let out = Command::new(exe())
+        .args(["stats", "overview"])
+        .current_dir(&dir)
+        .env("BEACON_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for line in [
+        "| language | extensions | Beacon reads | contents |",
+        "| TypeScript | ts mts cts | symbols, imports, uses | 2 |",
+        "| Markdown | md mdx markdown | sections by heading | 1 |",
+        "text only (lines found by locate, no symbols): rs 3 · py 1\n",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
 }
 
 #[test]

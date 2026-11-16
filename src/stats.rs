@@ -124,7 +124,7 @@ fn overview(ops: &Ops) -> Result<Value> {
             .cloned()
             .unwrap_or_else(|| crate::repo::name_of_dir(home, dir))
     };
-    let totals = ops.with_inner(|inner| {
+    let (totals, by_lang) = ops.with_inner(|inner| {
         let conn = &inner.store.conn;
         let count = |sql: &str| -> Result<u64> {
             Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
@@ -190,7 +190,7 @@ fn overview(ops: &Ops) -> Result<Value> {
                 ),
             ));
         }
-        Ok(json!({
+        let totals = json!({
             "worktrees": worktrees.len(),
             // The effective views: overlay rows win over index rows, deleted paths are absent.
             "files": count(
@@ -206,8 +206,14 @@ fn overview(ops: &Ops) -> Result<Value> {
             "excluded": states[store::EXCLUDED as usize],
             "symbols": count("SELECT COUNT(*) FROM symbol")?,
             "doc_sections": count("SELECT COUNT(*) FROM doc_section")?,
-        }))
+        });
+        let by_lang: Vec<(String, u64)> = conn
+            .prepare("SELECT COALESCE(lang, ''), COUNT(*) FROM blob WHERE state = ?1 GROUP BY lang")?
+            .query_map([store::INDEXED], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((totals, by_lang))
     })?;
+    let (languages, text_only, text_only_more) = languages(by_lang);
     let mut totals = totals;
     totals["repos"] = json!(repos.len());
     totals["repos_by_state"] = json!(by_state);
@@ -221,8 +227,45 @@ fn overview(ops: &Ops) -> Result<Value> {
             "parts": PARTS.iter().zip(parts).map(|(name, bytes)| json!({"name": name, "bytes": bytes})).collect::<Vec<_>>(),
         },
         "totals": totals,
+        "languages": languages,
+        "text_only": text_only,
+        "text_only_more": text_only_more,
         "attention": attention,
     }))
+}
+
+/// The extensions of text-only contents shown, most contents first.
+const TEXT_ONLY_SHOWN: usize = 10;
+
+/// From the indexed contents per `blob.lang`: each parsed language's row with its contents, the
+/// extensions read as text only (no row holds them; contents without an extension left out)
+/// and how many further such extensions there are.
+fn languages(by_lang: Vec<(String, u64)>) -> (Vec<Value>, Vec<Value>, usize) {
+    let langs = crate::index::LANGUAGES;
+    let mut contents = vec![0u64; langs.len()];
+    let mut text_only: Vec<(String, u64)> = Vec::new();
+    for (lang, c) in by_lang {
+        match langs.iter().position(|l| l.holds(&lang)) {
+            Some(i) => contents[i] += c,
+            None if !lang.is_empty() => text_only.push((lang, c)),
+            None => {}
+        }
+    }
+    text_only.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let more = text_only.len().saturating_sub(TEXT_ONLY_SHOWN);
+    text_only.truncate(TEXT_ONLY_SHOWN);
+    (
+        langs
+            .iter()
+            .zip(contents)
+            .map(|(l, c)| json!({"name": l.name, "extensions": l.extensions, "reads": l.reads, "contents": c}))
+            .collect(),
+        text_only
+            .into_iter()
+            .map(|(ext, c)| json!({"ext": ext, "contents": c}))
+            .collect(),
+        more,
+    )
 }
 
 fn concern(dir: &str, name: &str, text: String) -> Value {
@@ -769,6 +812,44 @@ pub fn render(method: &str, v: &Value) -> String {
                 num(&t["symbols"]),
                 num(&t["doc_sections"])
             ));
+            table(
+                &mut o,
+                &["language", "extensions", "Beacon reads", "contents"],
+                arr(&v["languages"])
+                    .iter()
+                    .map(|l| {
+                        vec![
+                            l["name"].as_str().unwrap_or_default().to_string(),
+                            arr(&l["extensions"])
+                                .iter()
+                                .filter_map(|e| e.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            l["reads"].as_str().unwrap_or_default().to_string(),
+                            num(&l["contents"]),
+                        ]
+                    })
+                    .collect(),
+            );
+            let mut text_only: Vec<String> = arr(&v["text_only"])
+                .iter()
+                .map(|x| {
+                    format!(
+                        "{} {}",
+                        x["ext"].as_str().unwrap_or_default(),
+                        num(&x["contents"])
+                    )
+                })
+                .collect();
+            if let Some(more) = v["text_only_more"].as_u64().filter(|&m| m > 0) {
+                text_only.push(format!("… {} more", n(more)));
+            }
+            if !text_only.is_empty() {
+                o.push_str(&format!(
+                    "text only (lines found by locate, no symbols): {}\n\n",
+                    text_only.join(" · ")
+                ));
+            }
             let attention = arr(&v["attention"]);
             if attention.is_empty() {
                 o.push_str("nothing needs attention");
@@ -1061,4 +1142,30 @@ pub fn render(method: &str, v: &Value) -> String {
         _ => return v.to_string(),
     }
     o.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_only_keeps_the_ten_largest_extensions_and_counts_the_rest() {
+        let mut by_lang: Vec<(String, u64)> = (0..12).map(|i| (format!("x{i:02}"), 1)).collect();
+        by_lang.extend([
+            ("rs".into(), 5),
+            ("py".into(), 5),
+            (String::new(), 9),
+            ("typescript".into(), 4),
+            ("mdx".into(), 2),
+            ("md".into(), 1),
+        ]);
+        let (languages, text_only, more) = languages(by_lang);
+        assert_eq!(languages[0]["contents"], json!(4));
+        assert_eq!(languages[4]["contents"], json!(3));
+        assert_eq!(text_only.len(), 10);
+        assert_eq!(text_only[0], json!({"ext": "py", "contents": 5}));
+        assert_eq!(text_only[1], json!({"ext": "rs", "contents": 5}));
+        assert_eq!(text_only[2], json!({"ext": "x00", "contents": 1}));
+        assert_eq!(more, 4);
+    }
 }

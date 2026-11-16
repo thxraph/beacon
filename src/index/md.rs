@@ -14,9 +14,9 @@ pub struct Section {
     pub own_end: usize,
 }
 
-/// Whether the path names a Markdown file (`.md`, `.mdx`, `.markdown`).
+/// Whether the path names a Markdown file (`.md`, `.mdx`, `.markdown`: its row of `LANGUAGES`).
 pub fn is_markdown(path: &str) -> bool {
-    matches!(super::extension(path).as_str(), "md" | "mdx" | "markdown")
+    super::grammar(path) == Some(super::Grammar::Markdown)
 }
 
 /// The file's sections in line order.

@@ -524,6 +524,11 @@
           tile('Distinct contents', num(t.contents), num(t.indexed) + ' indexed, ' + num(t.skipped) + ' skipped, ' + (t.excluded ? num(t.excluded) + ' never indexed by the profile, ' : '') + num(t.pending) + ' to index'),
           tile('Symbols', num(t.symbols), num(t.doc_sections) + ' doc sections'),
           tile('Index size', bytes(o.index.bytes), 'tables, indexes and free pages')),
+        panel('Languages', null,
+          grid([['Language'], ['Extensions'], ['Beacon reads'], ['Contents', 1]],
+            o.languages.map((l) => [l.name, el('span', { class: 'mono', text: l.extensions.join(' ') }), l.reads, num(l.contents)])),
+          o.text_only.length ? sentence('Text only (lines found by locate, no symbols): ' +
+            o.text_only.map((x) => x.ext + ' ' + num(x.contents)).concat(o.text_only_more ? ['… ' + num(o.text_only_more) + ' more'] : []).join(' · ')) : null),
         panel('Index file', el('span', { class: 'path', text: o.index.file }),
           el('div', { class: 'panel-body' }, total ? bar : el('p', { class: 'secondary', text: 'The index file is empty.' })),
           total ? grid([['Part'], ['Bytes', 1], ['Size', 1], ['Share', 1]],
