@@ -109,7 +109,8 @@ window.beaconGraph3d = (function () {
       'void main() { bool lit = vState > 1.5; vec3 col = lit && vKind < 0.5 ? uLit : vCol;' +
       ' float a = lit ? 0.95 : 0.42 + 0.08 * min(vW, 6.0);' +
       ' if (vHead < 0.5) { if (vKind > 0.5 && vKind < 1.5 && fract(vS / (uUnit * 2.4)) > 0.6) discard;' +
-      '  if (vKind > 1.5 && abs(fract(vS / (uUnit * 1.5)) - 0.5) > 0.16) discard; }' +
+      '  if (vKind > 1.5 && vKind < 2.5 && abs(fract(vS / (uUnit * 1.5)) - 0.5) > 0.16) discard; }' +
+      ' if (vKind > 2.5 && !lit) a *= 0.45;' +
       ' if (uPulse > 0.5 && vKind < 1.5 && vHead < 0.5) { float ph = fract((vS - uTime * uUnit * 7.0) / (uUnit * 18.0) + vPhase);' +
       '  float g = exp(-pow((ph - 0.5) * 18.0 / 1.4, 2.0)); col = mix(col, vec3(1.0), g * 0.55); a = min(1.0, a + g * (lit ? 0.4 : 0.55)); }' +
       ' if (!lit) a *= 1.0 - uMix * 0.8; a *= (1.0 - vFog * 0.75) * uFade; o = vec4(col * a, a); }',
@@ -306,14 +307,14 @@ window.beaconGraph3d = (function () {
   }
 
   // ---- a view: one scene on the shared canvas ----
-  // opts: {label, nodes, edges, groups, marks, loops, chart, labels, angle, edgeMode, stepChooses,
-  // onClear, onLost}. `loops` are closed lines through [x, y, z] points (orbits); `chart: false`
+  // opts: {label, nodes, edges, groups, marks, loops, chart, labels, angle, fit, edgeMode,
+  // stepChooses, onClear, onLost}. `fit` lists the nodes the opening view frames (default all). `loops` are closed lines through [x, y, z] points (orbits); `chart: false`
   // leaves out the rings drawn under the scene.
   // `angle` [yaw, pitch] is where the opening flight ends, for scenes with a left and a right;
   // without it the flight keeps the angle of the scene before.
   // node: {x, y, z, r, color, bright, label, sub, title, aria, rank, pin, choose, open}; `pin`
   // labels it whenever its label fits, outside the `labels` count.
-  // edge: {a, b, w, kind: 'solid' | 'dashed' | 'dotted', color}
+  // edge: {a, b, w, kind: 'solid' | 'dashed' | 'dotted' | 'calm', color}
   // group: {x, y, z, r, color, label};  mark: {x, y, z, text}
   function view(opts) {
     const r = renderer();
@@ -370,8 +371,9 @@ window.beaconGraph3d = (function () {
     marks.forEach((k) => { rad = Math.max(rad, Math.hypot(k.x - mid[0], k.y - mid[1], k.z - mid[2]) + 20); });
     const radii = nodes.map((d) => d.r).filter((x) => x > 0).sort((a, b) => a - b);
     const unit = radii.length ? radii[radii.length >> 1] : 6;
-    const KIND = { solid: 0, dashed: 1, dotted: 2 };
-    const edgeColor = { solid: rgb('#8ea5bf'), dashed: rgb(C.accent), dotted: rgb(C.muted) };
+    // `calm`: a solid line with no pulses, drawn quieter, for links that give context only.
+    const KIND = { solid: 0, dashed: 1, dotted: 2, calm: 3 };
+    const edgeColor = { solid: rgb('#8ea5bf'), dashed: rgb(C.accent), dotted: rgb(C.muted), calm: rgb('#8ea5bf') };
     function edgeData() {
       const out = new Float32Array(m * 16);
       // Mutual pairs bend apart; other edges bow a little away from the middle, like routes on a globe.
@@ -400,7 +402,7 @@ window.beaconGraph3d = (function () {
     // The chart: four rings and twelve spokes on a plane under the scene; then the scene's loops.
     // Sized to where most of the scene stands, not to its farthest node.
     const spread = nodes.filter((d) => d.r > 0).map((d) => Math.hypot(d.x - mid[0], d.z - mid[2]) + d.r).sort((a, b) => a - b);
-    const chartY = box[1] - rad * 0.06, chartR = Math.max(rad * 0.3, Math.min(rad, (spread[Math.floor(spread.length * 0.8)] || rad) * 1.15));
+    const chartY = box[1] - rad * 0.06, chartR = Math.max(rad * 0.3, Math.min(rad, (spread[Math.floor(spread.length * 0.8)] || rad) * 0.95));
     function gridData() {
       const out = [], y = chartY, R = chartR;
       const at = (r, a) => [mid[0] + r * Math.cos(a), y, mid[2] + r * Math.sin(a)];
@@ -473,17 +475,34 @@ window.beaconGraph3d = (function () {
 
     // ---- camera ----
     // The distance at which the whole scene fits the canvas, seen from the angle (yaw, pitch).
-    const extents = nodes.map((d) => [d.x, d.y, d.z, d.r]).concat(groups.map((g) => [g.x, g.y, g.z, g.r]), marks.map((k) => [k.x, k.y, k.z, 24]));
-    if (opts.chart !== false) for (let j = 0; j < 8; j++) extents.push([mid[0] + chartR * Math.cos(j * Math.PI / 4), chartY, mid[2] + chartR * Math.sin(j * Math.PI / 4), 0]);
-    function fitDist(yaw, pitch) {
-      const cy = Math.cos(yaw), sy = Math.sin(yaw), sp = Math.sin(pitch), cp = Math.cos(pitch), tx = TAN * W / H;
-      let d = 10;
-      for (const [x, y, z, s] of extents) {
+    // What the opening view and Fit frame: `opts.fit` (node indices) or every node, the groups
+    // and the marks; the chart under the scene may be cut by the canvas edge.
+    const framed = (opts.fit || nodes.map((d, i) => i)).filter((i) => nodes[i].r > 0).map((i) => [nodes[i].x, nodes[i].y, nodes[i].z, nodes[i].r])
+      .concat(opts.fit ? [] : groups.map((g) => [g.x, g.y, g.z, g.r]), opts.fit ? [] : marks.map((k) => [k.x, k.y, k.z, 0]));
+    if (!framed.length) framed.push([mid[0], mid[1], mid[2], 10]);
+    // The camera (target and distance) at which the framed points fill the canvas seen from
+    // (yaw, pitch), less a margin for labels: the projected extent is centred, not the box.
+    function fitView(yaw, pitch) {
+      const cy = Math.cos(yaw), sy = Math.sin(yaw), sp = Math.sin(pitch), cp = Math.cos(pitch);
+      const tx = TAN * W / H * Math.max(0.3, 1 - 2 * 70 / W), ty = TAN * Math.max(0.3, 1 - 2 * 28 / H);
+      const pts = framed.map(([x, y, z, s]) => {
         const qx = x - mid[0], qy = y - mid[1], qz = z - mid[2];
-        const px = cy * qx - sy * qz, py = -sp * sy * qx + cp * qy - sp * cy * qz, pz = cp * sy * qx + sp * qy + cp * cy * qz;
-        d = Math.max(d, (Math.abs(px) + s * 1.6) / tx + pz + s, (Math.abs(py) + s * 1.6) / TAN + pz + s);
+        return [cy * qx - sy * qz, -sp * sy * qx + cp * qy - sp * cy * qz, cp * sy * qx + sp * qy + cp * cy * qz, s];
+      });
+      let a = 0, b = 0, d = 10;
+      for (let it = 0; it < 4; it++) {
+        d = 10;
+        for (const [px, py, pz, s] of pts) d = Math.max(d, (Math.abs(px - a) + s) / tx + pz + s, (Math.abs(py - b) + s) / ty + pz + s);
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+        for (const [px, py, pz, s] of pts) {
+          const k = 1 / Math.max(1e-3, d - pz);
+          x0 = Math.min(x0, (px - a - s) * k); x1 = Math.max(x1, (px - a + s) * k);
+          y0 = Math.min(y0, (py - b - s) * k); y1 = Math.max(y1, (py - b + s) * k);
+        }
+        a += (x0 + x1) / 2 * d; b += (y0 + y1) / 2 * d;
       }
-      return d * 1.04;
+      const t = [mid[0] + cy * a - sp * sy * b, mid[1] + cp * b, mid[2] - sy * a - sp * cy * b];
+      return { t: t, d: d * 1.02 };
     }
     const cam = { t: mid.slice(), d: 100, yaw: 0.5, pitch: 0.32 };
     function flyTo(to, ms) {
@@ -495,7 +514,7 @@ window.beaconGraph3d = (function () {
         start: performance.now(), ms: ms };
       wake();
     }
-    const fit = (ms) => flyTo({ t: mid.slice(), d: fitDist(cam.yaw, cam.pitch) }, ms === undefined ? 450 : ms);
+    const fit = (ms) => flyTo(fitView(cam.yaw, cam.pitch), ms === undefined ? 450 : ms);
     function eye() {
       const cp = Math.cos(cam.pitch);
       return [cam.t[0] + cam.d * cp * Math.sin(cam.yaw), cam.t[1] + cam.d * Math.sin(cam.pitch), cam.t[2] + cam.d * cp * Math.cos(cam.yaw)];
@@ -521,12 +540,12 @@ window.beaconGraph3d = (function () {
     // out to the whole scene; the first scene of the page comes in from afar.
     function opening() {
       const want = opts.angle || (LAST ? [LAST.yaw, clamp(LAST.pitch, 0.12, 0.42)] : [0.5, 0.26]);
-      const yaw = want[0], pitch = want[1], d = fitDist(yaw, pitch);
-      if (reduced()) { Object.assign(cam, { d: d, yaw: yaw, pitch: pitch }); return; }
+      const yaw = want[0], pitch = want[1], v = fitView(yaw, pitch);
+      if (reduced()) { Object.assign(cam, { t: v.t, d: v.d, yaw: yaw, pitch: pitch }); return; }
       fade = 0;
-      if (LAST) Object.assign(cam, { d: d * 0.3, yaw: LAST.yaw - 0.6, pitch: LAST.pitch });
-      else Object.assign(cam, { d: d * 2.2, yaw: yaw + 0.8, pitch: 0.6 });
-      flyTo({ t: mid.slice(), d: d, yaw: yaw, pitch: pitch }, LAST ? 650 : 900);
+      if (LAST) Object.assign(cam, { t: v.t.slice(), d: v.d * 0.3, yaw: LAST.yaw - 0.6, pitch: LAST.pitch });
+      else Object.assign(cam, { t: v.t.slice(), d: v.d * 2.2, yaw: yaw + 0.8, pitch: 0.6 });
+      flyTo({ t: v.t, d: v.d, yaw: yaw, pitch: pitch }, LAST ? 650 : 900);
     }
 
     // ---- the frame ----

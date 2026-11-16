@@ -1258,7 +1258,7 @@ window.beaconGraph = function (h) {
   // Level 1: a force layout over the module edges, each module pulled to its height by
   // dependency (what is needed low); the modules with no edge on a ring around it on the ground.
   function modules3d(ms, edges, o) {
-    const r = ms.map((m) => 3 + 1.9 * Math.log2(1 + m.files));
+    const r = ms.map((m) => 4.5 + 2.7 * Math.log2(1 + m.files));
     const linked = range(ms.length).filter((i) => edges.some((x) => x.a === i || x.b === i));
     const lone = range(ms.length).filter((i) => !linked.includes(i));
     const at = new Map(linked.map((v, j) => [v, j]));
@@ -1306,21 +1306,48 @@ window.beaconGraph = function (h) {
   // on the right, joined to the near side of the files.
   function module3d(v, name, ctx) {
     const files = v.files, n = files.length;
-    const r = files.map((f) => Math.min(17, 4 + 2.1 * Math.log2(1 + f.in + f.out)));
+    const r = files.map((f) => Math.min(13, 3.5 + 1.7 * Math.log2(1 + f.in + f.out)));
     const deg = new Array(n).fill(0);
     for (const [a, b] of v.edges) { deg[a]++; deg[b]++; }
-    const linked = range(n).filter((i) => deg[i]), lone = range(n).filter((i) => !deg[i]);
-    for (const i of lone) r[i] = Math.min(r[i], 10);
-    const at = new Map(linked.map((x, j) => [x, j]));
+    // Groups of files that import each other, largest first; files with no import among them.
+    const up = range(n), find = (x) => { while (up[x] !== x) { up[x] = up[up[x]]; x = up[x]; } return x; };
+    for (const [a, b] of v.edges) up[find(a)] = find(b);
+    const byRoot = new Map();
+    for (let i = 0; i < n; i++) if (deg[i]) { const k = find(i); if (!byRoot.has(k)) byRoot.set(k, []); byRoot.get(k).push(i); }
+    const comps = [...byRoot.values()].sort((a, b) => b.length - a.length || a[0] - b[0]);
+    const lone = range(n).filter((i) => !deg[i]);
+    for (const i of lone) r[i] = Math.min(r[i], 8);
+    // A group by forces. Springs at a hub are weakened, so a barrel imported by most files does
+    // not pull them all into a ball; then the spheres are pushed apart.
+    const layout = (ids) => {
+      const at = new Map(ids.map((x, k) => [x, k]));
+      const local = v.edges.filter(([a]) => at.has(a)).map(([a, b]) => ({ a: at.get(a), b: at.get(b), w: Math.min(1, 2 / Math.sqrt(Math.max(deg[a], deg[b]))) }));
+      return G3.force(ids.length, local, ids.map((x) => r[x]), { k: 38, pull: 0.06, gap: 8, hubs: 0.12 });
+    };
     const pos = [];
-    G3.force(linked.length, v.edges.map(([a, b]) => ({ a: at.get(a), b: at.get(b) })), linked.map((i) => r[i]), { k: 50, pull: 0.05, gap: 10 })
-      .forEach((p, j) => { pos[linked[j]] = p; });
-    const inner = extent(linked.map((i) => pos[i]), linked.map((i) => r[i]));
-    // The side's lines meet where most of the files are, not at the farthest one.
-    const dists = linked.map((i) => Math.hypot(pos[i][0], pos[i][1], pos[i][2])).sort((a, b) => a - b);
-    const core = dists.length ? dists[Math.floor(dists.length * 0.35)] : 0;
-    const shellR = lone.length ? Math.max(inner * 1.2 + 30, Math.sqrt(lone.length) * 22 / (2 * Math.sqrt(Math.PI)) * 2) : inner;
-    G3.sphere(lone.length, shellR).forEach((p, j) => { pos[lone[j]] = p; });
+    const main = comps.length ? comps[0] : [];
+    layout(main).forEach((p, k) => { pos[main[k]] = p; });
+    // The main group's radius where nearly all of its files are, not at the farthest one.
+    const reachOf = (ids) => { const d = ids.map((x) => Math.hypot(pos[x][0], pos[x][1], pos[x][2]) + r[x]).sort((a, b) => a - b); return d.length ? d[Math.floor((d.length - 1) * 0.92)] : 0; };
+    const core = reachOf(main);
+    // The other groups and the files with no import among these, each laid out on its own,
+    // on a shell just outside the main group, so nothing is flung far away.
+    const items = comps.slice(1).map((ids) => {
+      const p = layout(ids), cx = mean(p.map((q) => q[0])), cy = mean(p.map((q) => q[1])), cz = mean(p.map((q) => q[2]));
+      const local = p.map((q) => [q[0] - cx, q[1] - cy, q[2] - cz]);
+      return { ids: ids, local: local, r: Math.max(...local.map((q, k) => Math.hypot(q[0], q[1], q[2]) + r[ids[k]])) };
+    }).concat(lone.map((x) => ({ ids: [x], local: [[0, 0, 0]], r: r[x] })));
+    let outerR = core;
+    if (items.length) {
+      const big = Math.max(...items.map((it) => it.r));
+      const area = items.reduce((a, it) => a + Math.pow(2 * it.r + 10, 2), 0);
+      const shell = Math.max(core + big + 24, Math.sqrt(area / (4 * Math.PI)) * 1.1);
+      const centres = G3.sphere(items.length, shell);
+      G3.separate(centres, items.map((it) => it.r + 4), 6);
+      items.forEach((it, k) => it.ids.forEach((x, q) => { pos[x] = [centres[k][0] + it.local[q][0], centres[k][1] + it.local[q][1], centres[k][2] + it.local[q][2]]; }));
+      outerR = shell + big;
+    }
+    const shellR = outerR;
     const nodes = files.map((f, i) => {
       const go = () => ctx.go('file', f.path);
       return { x: pos[i][0], y: pos[i][1], z: pos[i][2], r: r[i], color: FILE_COLORS[f.kind] || GREY, label: clip(base(f.path), 28),
@@ -1330,34 +1357,39 @@ window.beaconGraph = function (h) {
     });
     const lines = v.edges.map(([a, b]) => ({ a: a, b: b, w: 1 }));
     const sides = [v.outside.filter((o) => o.in >= o.out), v.outside.filter((o) => o.in < o.out)];
-    const reach = Math.max(inner, shellR) * 1.08 + 50;
+    // The other modules just outside the files, their size against the files', their lines thin
+    // and quiet to the cluster's edge, one per module.
+    const modR = (o) => Math.min(17, 10 + 1.1 * Math.log2(1 + o.in + o.out));
+    const reach = outerR + 28 + Math.max(10, ...v.outside.map(modR));
     const marks = [];
     sides.forEach((list, s) => {
       if (!list.length) return;
       const sign = s === 0 ? -1 : 1;
       // A point at the files' near side where the side's lines meet.
       const hub = nodes.length;
-      nodes.push({ x: sign * core, y: 0, z: 0, r: 0 });
-      const spots = cap(list.length, reach, sign, 1.2);
+      nodes.push({ x: sign * core * 0.9, y: 0, z: 0, r: 0 });
+      const spots = cap(list.length, reach, sign, 1.1);
+      G3.separate(spots, list.map((o) => modR(o) + 6), 4);
       spots.forEach((p, k) => {
         const o = list[k], j = nodes.length;
         const words = (o.module || 'files in no module') + ': ' + num(o.in) + ' imports from it into ' + name + ', ' + num(o.out) + ' from ' + name + ' into it';
         const go = o.module ? () => ctx.go('module', o.module) : null;
-        nodes.push({ x: p[0], y: p[1], z: p[2], r: 10 + 1.5 * Math.log2(1 + o.in + o.out), color: STEEL, bright: 0.45,
+        nodes.push({ x: p[0], y: p[1], z: p[2], r: modR(o), color: STEEL, bright: 0.8,
           label: clip(o.module || '(no module)', 24), sub: 'in ' + num(o.in) + ' · out ' + num(o.out), rank: 1e6 - o.in - o.out, pin: true,
           title: words, aria: o.module ? 'module ' + o.module + ', ' + words : words, choose: go, open: go });
-        lines.push(s === 0 ? { a: j, b: hub, w: Math.min(5, 1 + 0.7 * Math.log2(1 + o.in)), color: LINK } : { a: hub, b: j, w: Math.min(5, 1 + 0.7 * Math.log2(1 + o.out)), color: LINK });
+        const w = (x) => Math.min(2.2, 1 + 0.25 * Math.log2(1 + x));
+        lines.push(s === 0 ? { a: j, b: hub, w: w(o.in), kind: 'calm', color: LINK } : { a: hub, b: j, w: w(o.out), kind: 'calm', color: LINK });
       });
       const top = Math.max(...spots.map((q) => q[1])) + 30;
       marks.push({ x: sign * Math.max(...spots.map((q) => Math.abs(q[0]))), y: top, z: 0, text: s === 0 ? 'modules importing it' : 'modules it imports' });
     });
-    if (lone.length) marks.push({ x: 0, y: -shellR - 16, z: 0, text: 'no imports among these files (' + lone.length + ')' });
+    if (lone.length) marks.push({ x: 0, y: -shellR - 12, z: 0, text: 'outer shell: groups apart and ' + plural(lone.length, 'file') + ' with no import among these' });
     const legend = [legendKey(FILE_COLORS.code, 'code file'), legendKey(FILE_COLORS.test, 'test file'), legendKey(STEEL, 'other module'),
       lineKey('', 'imports; pulses run to the file needed')];
-    if (lone.length) legend.push(textKey('outer shell: no imports among these files'));
+    if (items.length) legend.push(textKey('outer shell: groups that do not import the rest, and files with no import among these'));
     return {
       scene: { label: 'Files of module ' + name + ' in 3D and the modules around it; the lists beside it have the same content',
-        nodes: nodes, edges: lines, marks: marks, labels: 12, angle: [0.18, 0.2] },
+        nodes: nodes, edges: lines, marks: marks, labels: 12, angle: [0.18, 0.2], fit: range(nodes.length) },
       legend: legend,
       note: 'Sphere size grows with a file\'s imports in and out; names are shown for the 12 files with most imports and for the one under the pointer. ' +
         'The large dim spheres are the other modules: on the left those importing this one, on the right those it imports. ' +
@@ -1370,43 +1402,49 @@ window.beaconGraph = function (h) {
   function file3d(v, ctx) {
     const nodes = [{ x: 0, y: 0, z: 0, r: 15, color: PALETTE[2], label: clip(base(v.path), 40), sub: v.kind + ' · ' + plural(v.lines, 'line'), rank: -1e9,
       title: v.path + '\n' + (v.module ? 'module ' + v.module + ' · ' : '') + v.kind + ' · ' + plural(v.lines, 'line') + ' · ' + plural(v.symbols_total, 'symbol') }];
-    const sr = v.symbols.map((s) => 3.5 + 1.5 * Math.log2(1 + s.uses + s.used_by));
-    // Rings from the inside out, each holding as many symbols as its length allows.
-    let k = 0, ringR = 64, outer = 30, turn = 0;
+    // Sizes are capped and every symbol gets a slot of the largest size, so neighbours never meet.
+    const MAXR = 8, SLOT = 2 * MAXR + 10;
+    const sr = v.symbols.map((s) => Math.min(MAXR, 3 + 1.1 * Math.log2(1 + s.uses + s.used_by)));
+    // Rings from the inside out in the plane facing the opening view, each holding as many
+    // symbols as its length has slots, each turned half a slot from the last, orbits drawn.
+    let k = 0, ringR = 15 + MAXR + 26, outer = 30, ring = 0;
     const loops = [];
     while (k < v.symbols.length) {
-      const room = Math.max(6, Math.floor(2 * Math.PI * ringR / 30));
-      const part = v.symbols.slice(k, k + room);
-      // A ring in the plane facing the opening view, each one turned a little from the last,
-      // with its orbit drawn.
-      const t = turn, plane = ([x, , z]) => [x * Math.cos(t) - z * Math.sin(t), z * Math.cos(t) + x * Math.sin(t) * 0.3, x * Math.sin(t) * 0.2];
-      loops.push(G3.ring(96, ringR, 0).map(plane));
-      G3.ring(part.length, ringR, 0).map(plane).forEach((p, j) => {
-        const s = part[j], i = k + j, go = () => ctx.go('symbol', s.target);
-        const words = symName(s) + ': ' + s.kind + ', ' + lines(s) + (s.exported ? ', exported' : '') + '; uses ' + num(s.uses) + ', used by ' + num(s.used_by);
-        nodes.push({ x: p[0], y: p[1], z: p[2], r: sr[i], color: s.exported ? PALETTE[1] : PALETTE[0], label: clip(symName(s), 22),
-          rank: -1000 - s.uses - s.used_by, title: words, aria: 'symbol ' + words, choose: go, open: go });
+      const room = Math.max(6, Math.floor(2 * Math.PI * ringR / SLOT));
+      const part = v.symbols.slice(k, k + room), z = ring % 2 ? 6 : -6, R = ringR, turn = ring * Math.PI / room;
+      loops.push(range(96).map((q) => [R * Math.cos(q / 96 * 2 * Math.PI), R * Math.sin(q / 96 * 2 * Math.PI), z]));
+      part.forEach((sym, q) => {
+        const a = Math.PI / 2 + turn + 2 * Math.PI * q / part.length, i = k + q, go = () => ctx.go('symbol', sym.target);
+        const words = symName(sym) + ': ' + sym.kind + ', ' + lines(sym) + (sym.exported ? ', exported' : '') + '; uses ' + num(sym.uses) + ', used by ' + num(sym.used_by);
+        nodes.push({ x: R * Math.cos(a), y: R * Math.sin(a), z: z, r: sr[i], color: sym.exported ? PALETTE[1] : PALETTE[0], label: clip(symName(sym), 22),
+          rank: -1000 - sym.uses - sym.used_by, title: words, aria: 'symbol ' + words, choose: go, open: go });
       });
       outer = ringR;
       k += part.length;
-      ringR += 34;
-      turn += 0.35;
+      ringR += SLOT + 6;
+      ring++;
     }
+    // The files importing it on the left, those it imports on the right: a fan for a few, a
+    // compact cloud for many, with thin quiet lines.
     const lines3 = [], marks = [];
-    const reach = outer + 120;
     [[v.importers, v.importers_total, -1], [v.imports, v.imports_total, 1]].forEach(([list, total, sign]) => {
-      cap(list.length, reach, sign).forEach((p, j) => {
+      const many = list.length > 12, cloudR = 11.5 * Math.cbrt(list.length);
+      const reach = many ? outer + 70 + cloudR : outer + 90;
+      const dirs = G3.sphere(list.length, 1);
+      const spots = many ? dirs.map((q, j) => { const d = cloudR * Math.cbrt((j + 0.5) / list.length); return [sign * reach + q[0] * d, q[1] * d, q[2] * d]; }) : cap(list.length, reach, sign);
+      spots.forEach((p, j) => {
         const f = list[j], i = nodes.length, go = () => ctx.go('file', f.path);
-        nodes.push({ x: p[0], y: p[1], z: p[2], r: 7, color: STEEL, label: clip(base(f.path), 28), sub: f.module || undefined, rank: 0,
+        nodes.push({ x: p[0], y: p[1], z: p[2], r: many ? 5 : 7, color: STEEL, label: clip(base(f.path), 28), sub: f.module || undefined, rank: 0,
           title: f.path + (f.module ? '\nmodule ' + f.module : ''), aria: 'file ' + f.path, choose: go, open: go });
-        lines3.push(sign < 0 ? { a: i, b: 0, w: 1.5 } : { a: 0, b: i, w: 1.5 });
+        lines3.push(sign < 0 ? { a: i, b: 0, w: many ? 1 : 1.5, kind: many ? 'calm' : 'solid' } : { a: 0, b: i, w: many ? 1 : 1.5, kind: many ? 'calm' : 'solid' });
       });
       const more = total > list.length ? ', ' + num(total - list.length) + ' more in the list' : '';
-      marks.push({ x: sign * reach, y: -reach * 0.5, z: 0, text: (sign < 0 ? 'imported by (' : 'imports (') + num(total) + more + ')' });
+      const at = list.length ? sign * reach : sign * (outer + 40);
+      marks.push({ x: at, y: -(many ? cloudR + 22 : list.length ? reach * 0.5 : 0), z: 0, text: (sign < 0 ? 'imported by (' : 'imports (') + num(total) + more + ')' });
     });
     return {
       scene: { label: 'File ' + v.path + ' in 3D with its symbols, the files that import it and the files it imports; the lists beside it have the same content',
-        nodes: nodes, edges: lines3, marks: marks, loops: loops, labels: 24, angle: [0.18, 0.2] },
+        nodes: nodes, edges: lines3, marks: marks, loops: loops, labels: v.symbols.length > 16 ? 10 : 24, angle: [0.18, 0.2] },
       legend: [legendKey(PALETTE[2], 'the file'), legendKey(PALETTE[1], 'exported symbol'), legendKey(PALETTE[0], 'other symbol'), legendKey(STEEL, 'file'),
         lineKey('', 'imports'), textKey('symbol size: uses and users')],
       note: 'The file in the middle with its symbols on rings around it; on the left the files that import it, on the right the files it imports. ' +
