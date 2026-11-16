@@ -16,10 +16,12 @@ use anyhow::Result;
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long `pre_tool` waits for the daemon's answer before giving up.
 const PRE_TOOL_WAIT: Duration = Duration::from_millis(150);
+/// Of that wait, what is left for the answer to come back once the daemon is done.
+const ANSWER_MARGIN: Duration = Duration::from_millis(10);
 
 /// For a `SessionStart` hook input: records the start and returns the JSON that adds the
 /// branch's resume block to the session, or `None` when there is none or anything fails. The
@@ -124,10 +126,12 @@ pub(crate) fn inside(c: &Checkout, cwd: &Path, raw: &str) -> Option<Option<Strin
 /// not a candidate returns before any connection; a candidate asks the home's daemon only if
 /// one is running, and gives up after `PRE_TOOL_WAIT`.
 pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
+    let started = Instant::now();
     let v: Value = serde_json::from_str(input).ok()?;
     let tool = v["tool_name"].as_str()?;
     let ti = &v["tool_input"];
     let cwd = v["cwd"].as_str()?;
+    let mut large = None;
     let mut params = match tool {
         "Agent" | "Task" => {
             let prompt = ti["prompt"].as_str()?;
@@ -137,8 +141,12 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             json!({ "text": prompt })
         }
         _ => match rules::search(tool, ti) {
-            Some(search) => json!({ "name": search.name }),
-            None => whole_read(cwd, rules::whole_read(tool, ti)?)?,
+            Some(search) => json!({ "name": search.name, "paths": search_paths(cwd, &search) }),
+            None => {
+                let path = whole_read(cwd, rules::whole_read(tool, ti)?)?;
+                large = Some(path.clone());
+                json!({ "path": path })
+            }
         },
     };
     params["cwd"] = json!(cwd);
@@ -146,7 +154,8 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     params["agent"] = v["agent_id"].clone();
     params["tool"] = json!(tool);
     let brief = matches!(tool, "Agent" | "Task");
-    let answer = ask_daemon(home, if brief { "brief" } else { "hint" }, params)?;
+    let method = if brief { "brief" } else { "hint" };
+    let answer = ask_daemon(home, method, params, large, started)?;
     let text = answer.as_str()?;
     let out = if brief {
         let mut updated = ti.clone();
@@ -166,35 +175,77 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     Some(out.to_string())
 }
 
+/// How long the hook waits for the daemon: `PRE_TOOL_WAIT`, or for tests that assert the
+/// daemon's answer on a busy machine, the milliseconds in `BEACON_TEST_HOOK_WAIT_MS`.
+fn wait() -> Duration {
+    std::env::var("BEACON_TEST_HOOK_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(PRE_TOOL_WAIT, Duration::from_millis)
+}
+
 /// One request to the home's daemon if one is running, never starting one; `None` on any
-/// failure or when it has not answered within `PRE_TOOL_WAIT` (the request is left to a thread
-/// that ends with the process).
-fn ask_daemon(home: &Path, method: &'static str, params: Value) -> Option<Value> {
+/// failure or when no answer came within the wait counted from `started` (the request is left
+/// to a thread that ends with the process). With `large`, only when that file is larger than
+/// `rules::LARGE_READ_BYTES`, which the thread checks first: a path on a host that does not
+/// answer can block for many seconds. The daemon is told how long the hook still waits, and
+/// answers nothing past it.
+fn ask_daemon(
+    home: &Path,
+    method: &'static str,
+    mut params: Value,
+    large: Option<String>,
+    started: Instant,
+) -> Option<Value> {
     let home = home.to_path_buf();
-    let (done, wait) = std::sync::mpsc::channel();
+    let wait = wait();
+    let (done, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        if let Some(path) = &large
+            && !std::fs::metadata(path).is_ok_and(|m| m.len() > rules::LARGE_READ_BYTES)
+        {
+            let _ = done.send(None);
+            return;
+        }
+        let left = wait.saturating_sub(started.elapsed() + ANSWER_MARGIN);
+        params["wait_ms"] = json!(left.as_millis() as u64);
         let answer = crate::client::Client::connect_existing(&home)
             .ok()
             .flatten()
             .and_then(|mut c| c.call(method, params).ok());
         let _ = done.send(answer);
     });
-    wait.recv_timeout(PRE_TOOL_WAIT).ok().flatten()
+    answer
+        .recv_timeout(wait.saturating_sub(started.elapsed()))
+        .ok()
+        .flatten()
 }
 
-/// The request for a whole read of `raw` (relative to `cwd`): only a file larger than
-/// `rules::LARGE_READ_BYTES` whose name is a code or test file's.
-fn whole_read(cwd: &str, raw: &str) -> Option<Value> {
+/// Where a search looks, as absolute paths: its path words taken from the folder its `cd`
+/// segments moved to, or that folder when it names none; nothing to check when it neither
+/// names one nor moved, or uses a place the hook cannot follow (`cd -`, `~`, a variable).
+fn search_paths(cwd: &str, search: &rules::Search) -> Vec<String> {
+    let unknown = |w: &str| w.starts_with(['-', '~']) || w.contains(['$', '%', '`', '"', '\'']);
+    if search.cd.iter().chain(&search.paths).any(|w| unknown(w)) {
+        return Vec::new();
+    }
+    let base = search
+        .cd
+        .iter()
+        .fold(cwd.to_string(), |base, d| rules::absolute(&base, d));
+    match search.paths.as_slice() {
+        [] if search.cd.is_empty() => Vec::new(),
+        [] => vec![base],
+        paths => paths.iter().map(|p| rules::absolute(&base, p)).collect(),
+    }
+}
+
+/// The path of a whole read of `raw` (relative to `cwd`) whose name is a code or test file's.
+fn whole_read(cwd: &str, raw: &str) -> Option<String> {
     let path = rules::absolute(cwd, raw);
     let name = path.rsplit('/').next()?;
     let kind = crate::filekind::classify(name);
-    if !matches!(kind, FileKind::Code | FileKind::Test) {
-        return None;
-    }
-    if std::fs::metadata(&path).ok()?.len() <= rules::LARGE_READ_BYTES {
-        return None;
-    }
-    Some(json!({ "path": path }))
+    matches!(kind, FileKind::Code | FileKind::Test).then_some(path)
 }
 
 fn len(v: &Value) -> Option<usize> {

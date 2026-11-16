@@ -94,6 +94,11 @@ impl Hints {
 /// add, or null for nothing, and each text sent is logged; from the command line (`brief`
 /// without a session) it is always a line of text.
 pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
+    // The hook says how long it still waits; past that, nothing is sent, counted or logged,
+    // so a note it gave up on can be given at the next search.
+    let arrived = Instant::now();
+    let wait = params["wait_ms"].as_u64().map(Duration::from_millis);
+    let late = || wait.is_some_and(|w| arrived.elapsed() >= w);
     let Some(cwd) = params["cwd"].as_str() else {
         bail!("the request has no cwd");
     };
@@ -114,7 +119,19 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             let text = prefix(text, PROMPT_PREFIX);
             Ask::Brief(names_in(text), paths_in(text, &checkout.root))
         }
-        ("hint", _, Value::String(name), _) => Ask::Name(name),
+        ("hint", _, Value::String(name), _) => {
+            // A search aimed only at folders outside the worktree is about another tree.
+            let paths: Vec<&str> = params["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !paths.is_empty() && !paths.iter().any(|p| within(&checkout.root, cwd, p)) {
+                return Ok(Value::Null);
+            }
+            Ask::Name(name)
+        }
         ("hint", _, _, Value::String(raw)) => {
             let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
                 return Ok(Value::Null);
@@ -126,6 +143,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // A hook answers from the index as it is: a refresh could take longer than the hook waits.
     let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
         let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
+        if late() {
+            return Ok(None);
+        }
         Ok(match (&ask, code) {
             (Ask::Brief(names, paths), Some(code)) => {
                 brief(store, repo, code, names, paths)?.map(|b| (b, None))
@@ -156,6 +176,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let Some((text, key)) = found else {
         return Ok(Value::Null);
     };
+    if late() {
+        return Ok(Value::Null);
+    }
     if let Some(key) = &key
         && !ops.hints.take(session, agent, key, Instant::now())
     {
@@ -185,6 +208,41 @@ enum Ask<'a> {
     Name(&'a str),
     /// A whole read of this repo-relative path.
     Path(String),
+}
+
+/// Whether `path` (absolute) lies in the worktree at `root`, by its text with `.` and `..`
+/// resolved, ignoring case: under `root`, or under `cwd`, the folder the hook ran in, which is
+/// inside it. Globs and paths that do not exist yet count by their text.
+fn within(root: &str, cwd: &str, path: &str) -> bool {
+    let p = crate::profile::same_dir(&lexical(path));
+    [root, cwd].iter().any(|base| {
+        let b = crate::profile::same_dir(&lexical(base));
+        p.strip_prefix(&b)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// `path` with `/` separators and its `.` and `..` parts resolved.
+fn lexical(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let lead = if path.starts_with("//") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    format!("{lead}{}", parts.join("/"))
 }
 
 /// The start of `text`, at most `max` bytes, cut on a character boundary.

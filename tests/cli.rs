@@ -28,15 +28,6 @@ fn help_lists_every_command() {
     }
 }
 
-fn beacon_in(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_beacon"))
-        .args(args)
-        .current_dir(dir)
-        .env("BEACON_HOME", home)
-        .output()
-        .unwrap()
-}
-
 #[test]
 fn index_then_status_in_a_repo() {
     let dir = std::env::temp_dir().join(format!("beacon-cli-{}-index", std::process::id()));
@@ -77,11 +68,11 @@ export const answer = 42;
     )
     .unwrap();
 
-    let out = beacon_in(&repo, &home, &["status"]);
+    let out = common::beacon(&repo, &home, &["status"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains("never synced"));
 
-    let out = beacon_in(&repo, &home, &["index"]);
+    let out = common::beacon(&repo, &home, &["index"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let line = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
@@ -94,7 +85,7 @@ export const answer = 42;
     );
     assert!(home.join("index.db").exists());
 
-    let out = beacon_in(&repo, &home, &["status"]);
+    let out = common::beacon(&repo, &home, &["status"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     for want in [
@@ -111,7 +102,7 @@ export const answer = 42;
 fn status_outside_a_repo_fails() {
     let dir = std::env::temp_dir().join(format!("beacon-cli-{}-norepo", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = beacon_in(&dir, &dir.join("home"), &["status"]);
+    let out = common::beacon(&dir, &dir.join("home"), &["status"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         stderr(&out).contains("not inside a git worktree"),
@@ -126,7 +117,7 @@ fn locate_with_options_parses() {
     let dir = std::env::temp_dir().join(format!("beacon-cli-{}-locate", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let home = dir.join("home");
-    let out = beacon_in(
+    let out = common::beacon(
         &dir,
         &home,
         &["locate", "foo", "--kind", "docs", "--budget", "400"],
@@ -156,7 +147,7 @@ fn status_sizes_prints_each_table_of_the_index_file() {
     let _ = std::fs::remove_dir_all(&dir);
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let out = beacon_in(&dir, &home, &["status", "--sizes"]);
+    let out = common::beacon(&dir, &home, &["status", "--sizes"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         stderr(&out).contains("no index file at"),
@@ -165,7 +156,7 @@ fn status_sizes_prints_each_table_of_the_index_file() {
     );
 
     let sizes = || {
-        let out = beacon_in(&dir, &home, &["status", "--sizes"]);
+        let out = common::beacon(&dir, &home, &["status", "--sizes"]);
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         for part in [
@@ -218,7 +209,7 @@ fn a_relative_beacon_home_is_refused() {
             &["daemon"],
             &["serve", "--mcp"],
         ] {
-            let out = beacon_in(&repo, Path::new(value), args);
+            let out = common::beacon(&repo, Path::new(value), args);
             assert_eq!(out.status.code(), Some(1), "{args:?} {value}: {out:?}");
             assert!(
                 stderr(&out).contains(&format!("BEACON_HOME must be an absolute path: {value}")),

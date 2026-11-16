@@ -13,7 +13,6 @@ use beacon::state::{Call, State};
 use common::git;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -34,23 +33,9 @@ fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     (dir, repo, home)
 }
 
+/// Runs a hook that never starts a daemon, and asserts none was started.
 fn hook(home: &Path, event: &str, stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
-        .args(["hook", event])
-        .env("BEACON_HOME", home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = common::hook(home, event, stdin, None);
     assert!(
         Client::connect_existing(home).unwrap().is_none(),
         "a daemon was started"
@@ -470,26 +455,15 @@ fn pre_setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     (dir, repo, home)
 }
 
-/// Runs `beacon hook pre-tool`; asserts it exited 0 with nothing on stderr and at most one
-/// line on stdout, and returns that line parsed, or `None`.
+/// Runs `beacon hook pre-tool`, waiting long for the daemon; asserts it printed at most one
+/// line, and returns that line parsed, or `None`.
 fn pre(home: &Path, stdin: &str) -> Option<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
-        .args(["hook", "pre-tool"])
-        .env("BEACON_HOME", home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(out.stderr.is_empty(), "{out:?}");
+    pre_waiting(home, stdin, common::HOOK_WAIT)
+}
+
+/// `pre` with the hook's own wait (`None`: its real 150 ms).
+fn pre_waiting(home: &Path, stdin: &str, wait: Option<&str>) -> Option<Value> {
+    let out = common::hook(home, "pre-tool", stdin, wait);
     let text = String::from_utf8(out.stdout).unwrap();
     if text.is_empty() {
         return None;
@@ -542,14 +516,7 @@ fn hash7(repo: &Path, path: &str) -> String {
 }
 
 fn beacon_in(repo: &Path, home: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
-        .args(args)
-        .current_dir(repo)
-        .env("BEACON_HOME", home)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    String::from_utf8(out.stdout).unwrap()
+    common::stdout(&common::beacon(repo, home, args))
 }
 
 #[test]
@@ -726,9 +693,9 @@ fn pre_tool_without_a_daemon_or_with_bad_input_prints_nothing_and_starts_nothing
     common::write(&repo, "src/rows.ts", "export function formatRow() {}\n");
     let input = pre_input("n1", None, &repo, "Grep", json!({"pattern": "formatRow"}));
     // The first start of a fresh build can be slow (a virus scan on Windows); time the second.
-    assert_eq!(pre(&home, &input), None);
+    assert_eq!(pre_waiting(&home, &input, None), None);
     let start = std::time::Instant::now();
-    assert_eq!(pre(&home, &input), None);
+    assert_eq!(pre_waiting(&home, &input, None), None);
     // A candidate with no daemon makes one failed connection; under parallel tests a process
     // start alone has taken seconds, so the bound only tells it from waiting on something.
     let took = start.elapsed();
@@ -777,10 +744,10 @@ fn pre_tool_gives_up_on_a_daemon_that_does_not_answer() {
     }
     // The first start of a fresh build can be slow (a virus scan on Windows): warm it with a
     // call that is not a candidate.
-    assert_eq!(pre(&home, "{}"), None);
+    assert_eq!(pre_waiting(&home, "{}", None), None);
     let start = std::time::Instant::now();
     let input = pre_input("w1", None, &repo, "Grep", json!({"pattern": "formatRow"}));
-    assert_eq!(pre(&home, &input), None);
+    assert_eq!(pre_waiting(&home, &input, None), None);
     // It gives up after 150 ms; under parallel tests a process start alone has taken seconds,
     // so the bound only tells it from waiting the daemon's 8 s.
     let took = start.elapsed();
@@ -994,6 +961,113 @@ fn a_huge_prompt_gets_its_brief_quickly() {
             "{block}"
         );
         assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The rules shared with the misses report, through the hook: option values are not patterns,
+/// two patterns give no name, a search aimed only outside the worktree or a `cat` after a `cd`
+/// gets nothing, the `PowerShell` tool is a shell, and on Windows a Git Bash `/c/...` path is
+/// read (third audit H4, H10, H12, H15).
+#[test]
+fn pre_tool_follows_the_shared_rules() {
+    let (dir, repo, home) = pre_setup("pre-rules");
+    let _guard = common::Guard(home.clone());
+    // `small` is a symbol of the repo: the value of `-d`, not the pattern.
+    for (i, command) in [
+        "grep -d small -n TOKEN_X .",
+        "grep -e formatRow -e parseInput .",
+        "grep -rn formatRow ../elsewhere",
+        "grep -rn formatRow /some/other/repo",
+        "cd .. && grep -rn formatRow .",
+        "cd packages/other && cat ../users/src/big.ts",
+        "cat -n packages/users/src/big.ts | head",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            search(&home, &repo, &format!("x{i}"), command),
+            None,
+            "{command}"
+        );
+    }
+    for (i, command) in [
+        "grep -rn --exclude-dir node_modules formatRow .",
+        "rg --max-columns 200 formatRow",
+        "rg --regexp=formatRow packages",
+        "grep -rn formatRow ../elsewhere packages",
+        "cd packages/users && grep -rn formatRow src",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let note = search(&home, &repo, &format!("y{i}"), command);
+        assert!(
+            note.is_some_and(|n| n.starts_with("Beacon knows formatRow:")),
+            "{command}"
+        );
+    }
+    let note = search(&home, &repo, "z1", "cat -n packages/users/src/big.ts");
+    assert!(note.is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has")));
+    let ps = json!({"command": "rg formatRow"});
+    let printed = pre(&home, &pre_input("z2", None, &repo, "PowerShell", ps));
+    assert!(note_of(printed).is_some_and(|n| n.starts_with("Beacon knows formatRow:")));
+    if cfg!(windows) {
+        let full = s(&repo.join("packages/users/src/big.ts")).replace('\\', "/");
+        let bash = format!("/{}{}", full[..1].to_lowercase(), &full[2..]);
+        let note = search(&home, &repo, "z3", &format!("cat {bash}"));
+        assert!(
+            note.is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has")),
+            "{bash}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A note asked for after the hook stopped waiting is not sent, counted or logged, so the next
+/// search for the name still gets it (third audit H2).
+#[test]
+fn pre_tool_counts_nothing_the_hook_gave_up_on() {
+    let (dir, repo, home) = pre_setup("pre-late");
+    let _guard = common::Guard(home.clone());
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    let late = c
+        .call(
+            "hint",
+            json!({"cwd": s(&repo), "session": "late", "agent": null, "tool": "Grep",
+                "name": "formatRow", "wait_ms": 0}),
+        )
+        .unwrap();
+    assert_eq!(late, Value::Null);
+    // Nothing was logged: the only `hint` row below is the note the hook got.
+    let grep = json!({"pattern": "formatRow"});
+    let note = note_of(pre(&home, &pre_input("late", None, &repo, "Grep", grep)));
+    assert!(note.is_some_and(|n| n.starts_with("Beacon knows formatRow:")));
+    assert_eq!(rows(&home).iter().filter(|r| r.2 == "hint").count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A whole read of a path on a host that does not answer gives up in the hook's time, not the
+/// network's (third audit H3). Ignored: it needs an address nothing answers on.
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn pre_tool_does_not_wait_on_an_unreachable_host() {
+    let (dir, repo, home) = setup("pre-unc");
+    assert_eq!(pre_waiting(&home, "{}", None), None);
+    for path in [
+        r"\\10.255.255.4\share\big.ts",
+        "//10.255.255.2/share/big.ts",
+    ] {
+        let start = std::time::Instant::now();
+        let input = pre_input("u1", None, &repo, "Read", json!({ "file_path": path }));
+        assert_eq!(pre_waiting(&home, &input, None), None);
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "{path} took {took:?}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

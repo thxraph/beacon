@@ -738,6 +738,8 @@ fn run_handler(handler: &Value, home: &Path, stdin: &str) -> Output {
     let mut child = Command::new(handler["command"].as_str().unwrap())
         .args(args)
         .env("BEACON_HOME", home)
+        // The pre-tool hook waits long for the daemon here: the test asserts its answer.
+        .env("BEACON_TEST_HOOK_WAIT_MS", "10000")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
