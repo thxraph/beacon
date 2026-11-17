@@ -728,28 +728,63 @@ fn run_line(repo: &Repo, tests: &[&str], files: &[File]) -> Option<String> {
 /// when only Rust tests are left for it. A PHP test file goes into it only when it is a PHP
 /// runner's (`php_runner`); else the PHP tests are named last, on a line of their own for
 /// PHPUnit, and when they are all the tests a command without `{files}` that is not Cargo's is
-/// kept beside it, as for Rust. `files` are in path order. Shared by `impact` and `pack`.
+/// kept beside it, as for Rust. A Python test file goes into it only when it is Python's
+/// (`python_command`); else the Python tests are named on a line of their own for pytest, before
+/// the PHP tests' line, kept beside such a command in the same way. A `conftest.py` is given to
+/// pytest as its folder, whose tests it serves. `files` are in path order. Shared by `impact`
+/// and `pack`.
 pub(crate) fn run_lines(cmd: &str, tests: &[&str], files: &[File]) -> Vec<String> {
-    let (php, tests): (Vec<&str>, Vec<&str>) = tests
-        .iter()
-        .partition(|p| !php_runner(cmd) && crate::imports::of(p) == Some(Imports::Php));
-    if php.is_empty() {
-        return lines_but_php(cmd, &tests, files);
+    let (php_cmd, python) = (php_runner(cmd), python_command(cmd));
+    let (mut php, mut py, mut rest): (Vec<&str>, Vec<String>, Vec<String>) = Default::default();
+    for &p in tests {
+        match crate::imports::of(p) {
+            Some(Imports::Php) if !php_cmd => php.push(p),
+            Some(Imports::Python) if !python => push_new(&mut py, pytest_target(p)),
+            Some(Imports::Python) => push_new(&mut rest, pytest_target(p)),
+            _ => push_new(&mut rest, p.to_string()),
+        }
+    }
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    if php.is_empty() && py.is_empty() {
+        return lines_but_php(cmd, &rest, files);
     }
     let whole = !cmd.contains("{files}");
-    let mut out = if !tests.is_empty() {
-        lines_but_php(cmd, &tests, files)
+    let mut out = if !rest.is_empty() {
+        lines_but_php(cmd, &rest, files)
     } else if whole && cmd.split_whitespace().next() != Some("cargo") {
         vec![format!("run: {cmd}")]
     } else {
         Vec::new()
     };
-    let chosen: Vec<&str> = php.iter().take(MAX_TESTS).copied().collect();
-    out.push(format!(
-        "run the PHP tests: vendor/bin/phpunit {}",
-        chosen.join(" ")
-    ));
+    if !py.is_empty() {
+        let chosen: Vec<&str> = py.iter().take(MAX_TESTS).map(String::as_str).collect();
+        out.push(format!("run the Python tests: pytest {}", chosen.join(" ")));
+    }
+    if !php.is_empty() {
+        let chosen: Vec<&str> = php.iter().take(MAX_TESTS).copied().collect();
+        out.push(format!(
+            "run the PHP tests: vendor/bin/phpunit {}",
+            chosen.join(" ")
+        ));
+    }
     out
+}
+
+/// Pushes `item` unless `list` holds it.
+fn push_new(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+/// What pytest is given for the Python test file `path`: the file, or for a `conftest.py`,
+/// which holds no tests of its own, its folder (`.` at the root).
+fn pytest_target(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, "conftest.py")) => dir.to_string(),
+        None if path == "conftest.py" => ".".to_string(),
+        _ => path.to_string(),
+    }
 }
 
 /// Whether the test command runs PHP tests: its program is PHPUnit, Pest, ParaTest, `php` or
@@ -808,6 +843,18 @@ fn lines_but_php(cmd: &str, tests: &[&str], files: &[File]) -> Vec<String> {
         out.push(format!("run the Rust tests: {}", commands.join("; ")));
     }
     out
+}
+
+/// Whether a test command runs Python's tests: it calls `pytest` (`uv run pytest`,
+/// `python -m pytest`), or it starts with a Python interpreter.
+fn python_command(cmd: &str) -> bool {
+    let mut words = cmd.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let name = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
+    name(first).starts_with("python")
+        || std::iter::once(first)
+            .chain(words)
+            .any(|w| matches!(name(w).as_str(), "pytest" | "py.test"))
 }
 
 /// The `cargo test` that runs the tests of the Rust file `path`: `--test <name>` for an
@@ -874,13 +921,66 @@ fn mentions(text: &str, name: &str) -> bool {
 /// The test files named after `path` by its language's convention, by path. `files` are in
 /// path order. TypeScript (and a file of no language with imports): beside it, whose name
 /// starts with its name minus the last extension and a `.`. Rust: its package's integration
-/// test of the same name (fifth audit R6).
+/// test of the same name (fifth audit R6). Python: pytest's `test_<stem>.py` and
+/// `<stem>_test.py`, beside it or in a `tests/` folder.
 fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     match crate::imports::of(path) {
         Some(Imports::Rust) => rust_same_name_tests(path, files),
+        Some(Imports::Python) => python_same_name_tests(path, files),
         Some(Imports::Php) => php_same_name_tests(path, files),
         Some(Imports::TypeScript) | None => beside_by_name(path, files),
     }
+}
+
+/// For a Python file `<dir>/<stem>.py` (a package's `__init__.py`: the package's name), the
+/// test files `test_<stem>.py` and `<stem>_test.py` beside it, or in a `tests` or `test` folder
+/// of any folder above it, directly or under the end of the path from there to the file
+/// (`src/shop/money.py` has `tests/test_money.py` and `tests/shop/test_money.py`), by path.
+fn python_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let Some(stem) = name
+        .strip_suffix(".py")
+        .or_else(|| name.strip_suffix(".pyi"))
+    else {
+        return Vec::new();
+    };
+    let stem = match stem {
+        "__init__" => dir.rsplit('/').next().unwrap_or(""),
+        s => s,
+    };
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let names = [format!("test_{stem}.py"), format!("{stem}_test.py")];
+    let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    let mut wanted: Vec<String> = Vec::new();
+    let under = |folder: &str, name: &str| match folder {
+        "" => name.to_string(),
+        f => format!("{f}/{name}"),
+    };
+    for n in &names {
+        wanted.push(under(dir, n));
+        // Each folder above the file (`segs[..a]`), and from there each end of the rest.
+        for a in 0..=segs.len() {
+            for t in ["tests", "test"] {
+                for s in a..=segs.len() {
+                    let mut folder: Vec<&str> = segs[..a].to_vec();
+                    folder.push(t);
+                    folder.extend(&segs[s..]);
+                    wanted.push(under(&folder.join("/"), n));
+                }
+            }
+        }
+    }
+    let mut out: Vec<&str> = wanted
+        .iter()
+        .filter_map(|p| file_in(files, p))
+        .filter(|f| f.kind == "test" && f.path != path)
+        .map(|f| f.path.as_str())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// For a Rust file under a package's `src/`, the package's `tests/<stem>.rs` and

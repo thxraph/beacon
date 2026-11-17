@@ -5,6 +5,7 @@ pub mod md;
 mod php;
 mod php_uses;
 mod python;
+mod python_uses;
 mod rust;
 mod rust_uses;
 mod shell;
@@ -154,9 +155,9 @@ pub const LANGUAGES: &[Language] = &[
         name: "Python",
         extensions: &["py", "pyi"],
         stored: Some("python"),
-        reads: "symbols",
+        reads: "symbols, imports, uses",
         grammar: Grammar::Python,
-        imports: None,
+        imports: Some(Imports::Python),
     },
     Language {
         name: "PHP",
@@ -267,10 +268,7 @@ impl Extractor {
                 symbols: shell::symbols(tree, src),
                 ..Extracted::default()
             },
-            Grammar::Python => Extracted {
-                symbols: python::symbols(tree, src),
-                ..Extracted::default()
-            },
+            Grammar::Python => python_uses::extract(tree, src),
             Grammar::Php => php_uses::extract(tree, src),
             Grammar::Sql => Extracted {
                 symbols: sql::symbols(tree, src),

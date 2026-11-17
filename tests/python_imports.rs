@@ -1,0 +1,928 @@
+//! Python imports and uses (decision 0041): extraction of every import and use form, resolution
+//! of module paths through package roots (the repo root, a `src/` layout, `__init__.py` chains,
+//! roots a `pyproject.toml`, `setup.cfg` or `setup.py` declares, namespace packages, relative
+//! imports); the symbol graph; `impact` for a file, a symbol and the uncommitted change; the
+//! `graph.*` methods; and a repo of Python, TypeScript and Rust together. Everything runs on
+//! throwaway git repos with synthetic Python.
+
+mod common;
+
+use beacon::git::{self, Checkout};
+use beacon::impact::{Graph, Target, impact};
+use beacon::index::Extractor;
+use beacon::index::uses::{Binding, Export, Use};
+use beacon::ops::Ops;
+use beacon::profile::Repo;
+use beacon::store::{self, Store};
+use beacon::symgraph::SymbolGraph;
+use common::{git, write};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// A fresh folder holding `repo/` (with `files` committed) and `home/`.
+fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, repo) = common::repo("python", name);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    (dir, repo, home)
+}
+
+/// Syncs and indexes the worktree, loads its profile and modules, and builds both graphs.
+fn refresh(store: &mut Store, home: &Path, root: &Path) -> (Checkout, Repo, Graph, SymbolGraph) {
+    let c = git::discover(root).unwrap();
+    store::sync(store, &c).unwrap();
+    beacon::index::index_worktree(store, &c).unwrap();
+    let repo = Repo::load(home, store, &c).unwrap();
+    let graph = Graph::build(store, &c).unwrap();
+    let sg = SymbolGraph::build(store, &c, &graph).unwrap();
+    (c, repo, graph, sg)
+}
+
+fn open(home: &Path) -> Store {
+    Store::open(&home.join("index.db")).unwrap()
+}
+
+fn ask(store: &Store, c: &Checkout, repo: &Repo, graph: &Graph, target: &str) -> String {
+    let t = Target {
+        target: target.to_string(),
+        budget: None,
+    };
+    impact(store, c, repo, graph, &t).unwrap()
+}
+
+/// A node as `path#name`, `path#Parent.name`, or `path` for a file's own node.
+fn label(sg: &SymbolGraph, id: u32) -> String {
+    let n = sg.node(id);
+    let f = &sg.files()[n.file];
+    match n.symbol {
+        Some(k) => {
+            let s = f.symbol(k);
+            match &s.parent {
+                Some(p) => format!("{}#{p}.{}", f.path, s.name),
+                None => format!("{}#{}", f.path, s.name),
+            }
+        }
+        None => f.path.clone(),
+    }
+}
+
+/// The node of the symbol `name` (with `parent`) of `path`.
+fn node(sg: &SymbolGraph, path: &str, parent: Option<&str>, name: &str) -> u32 {
+    let i = sg.file_of(path).expect(path);
+    let k = sg.files()[i]
+        .symbols()
+        .position(|s| s.name == name && s.parent.as_deref() == parent)
+        .expect(name);
+    sg.symbol_node(i, k)
+}
+
+fn users(sg: &SymbolGraph, path: &str, parent: Option<&str>, name: &str) -> Vec<String> {
+    let id = node(sg, path, parent, name);
+    sg.used_by(id).iter().map(|&u| label(sg, u)).collect()
+}
+
+fn used(sg: &SymbolGraph, path: &str, parent: Option<&str>, name: &str) -> Vec<String> {
+    let id = node(sg, path, parent, name);
+    sg.uses(id).iter().map(|&u| label(sg, u)).collect()
+}
+
+/// `impact` through the in-process daemon handler.
+fn impact_of(ops: &Ops, root: &Path, target: &str) -> String {
+    let params = json!({"cwd": root.to_string_lossy(), "target": target});
+    ops.handle("impact", params)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn method(ops: &Ops, root: &Path, name: &str, mut params: Value) -> Value {
+    params["cwd"] = json!(root.to_string_lossy());
+    ops.handle(name, params).unwrap()
+}
+
+const PY_SEEN: &str = "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances (self.x()), dynamic imports, names in strings, packages outside the repo";
+
+// --- Extraction ---
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .unwrap()
+}
+
+fn bind(local: &str, imported: &str, spec: &str) -> Binding {
+    Binding {
+        local: local.into(),
+        imported: imported.into(),
+        spec: spec.into(),
+        owner: None,
+    }
+}
+
+fn bind_in(owner: u32, local: &str, imported: &str, spec: &str) -> Binding {
+    Binding {
+        owner: Some(owner),
+        ..bind(local, imported, spec)
+    }
+}
+
+fn export(name: &str, target: &str, spec: &str) -> Export {
+    Export {
+        name: name.into(),
+        target: target.into(),
+        spec: Some(spec.into()),
+    }
+}
+
+fn use_(owner: Option<u32>, name: &str, member: Option<&str>) -> Use {
+    Use {
+        owner,
+        name: name.into(),
+        member: member.map(str::to_string),
+    }
+}
+
+#[test]
+fn python_imports_and_uses_of_every_form() {
+    let got = Extractor::default().extract("pkg/shop/cart.py", &fixture("uses.py"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Cart", None),
+            ("total", Some("Cart")),
+            ("add", Some("Cart")),
+            ("helper", None),
+            ("shadow", None),
+            ("deep", None),
+        ]
+    );
+    // Every specifier once, in the order first written: a module path, relative ones with their
+    // dots, a `from` import's specifier through each name it imports, the chains written on a
+    // module an `import` bound; `__future__` has none.
+    assert_eq!(
+        got.imports,
+        [
+            "os",
+            "pkg.store.files",
+            "pkg.budget",
+            ".sibling",
+            "..parent_name",
+            ".models.Item",
+            ".models.Order",
+            "..core.engine",
+            "typing.TYPE_CHECKING",
+            "pkg.types.Kind",
+            ".lazy.load",
+            "pkg.budget.track",
+            "pkg.budget.LIMIT",
+            "pkg.store.files.count",
+            "os.getcwd",
+            "pkg.store.files.Reader",
+            "pkg.budget.cut",
+        ]
+    );
+    let u = got.uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind("os", "os", "os"),
+            // `import a.b.c` binds the chain as written.
+            bind("pkg.store.files", "files", "pkg.store.files"),
+            bind("budget", "budget", "pkg.budget"),
+            bind("sibling", "sibling", ".sibling"),
+            bind("renamed", "parent_name", "..parent_name"),
+            bind("Item", "Item", ".models.Item"),
+            bind("Purchase", "Order", ".models.Order"),
+            bind("*", "*", "..core.engine"),
+            bind("TYPE_CHECKING", "TYPE_CHECKING", "typing.TYPE_CHECKING"),
+            // Under `if TYPE_CHECKING:` still a binding of the file.
+            bind("Kind", "Kind", "pkg.types.Kind"),
+            // An import in a function binds for that function alone.
+            bind_in(3, "load", "load", ".lazy.load"),
+            // A chain on a module an `import` bound gets a binding named by the chain as
+            // written, its specifier the module path cut after the name it reaches: the first
+            // capitalized name after the imported module, else the last.
+            bind("budget.track", "track", "pkg.budget.track"),
+            bind("budget.LIMIT", "LIMIT", "pkg.budget.LIMIT"),
+            bind("pkg.store.files.count", "count", "pkg.store.files.count"),
+            bind("os.getcwd", "getcwd", "os.getcwd"),
+            bind("pkg.store.files.Reader", "Reader", "pkg.store.files.Reader"),
+            bind("pkg.budget.cut", "cut", "pkg.budget.cut"),
+        ]
+    );
+    // Every name a file-level import binds is a name of the module, so another file may import
+    // it from there: a re-export. `import a.b.c` binds `a`, which is no specifier of the file.
+    assert_eq!(
+        u.exports,
+        [
+            export("os", "os", "os"),
+            export("budget", "budget", "pkg.budget"),
+            export("sibling", "sibling", ".sibling"),
+            export("renamed", "parent_name", "..parent_name"),
+            export("Item", "Item", ".models.Item"),
+            export("Purchase", "Order", ".models.Order"),
+            export("*", "*", "..core.engine"),
+            export("TYPE_CHECKING", "TYPE_CHECKING", "typing.TYPE_CHECKING"),
+            export("Kind", "Kind", "pkg.types.Kind"),
+        ]
+    );
+    assert_eq!(
+        u.uses,
+        [
+            // The file's own code.
+            use_(None, "Cart", None),
+            use_(None, "TYPE_CHECKING", None),
+            use_(None, "helper", None),
+            // A decorator, a base class, a metaclass the glob import may give, and the class
+            // body.
+            use_(Some(0), "Item", None),
+            use_(Some(0), "Meta", None),
+            use_(Some(0), "budget.LIMIT", None),
+            use_(Some(0), "budget.track", None),
+            // A parameter's annotation; `self` and `int` are not uses.
+            use_(Some(1), "Kind", None),
+            use_(Some(1), "helper", None),
+            use_(Some(1), "pkg.store.files.count", None),
+            // An attribute of an imported name: the name, and the member.
+            use_(Some(2), "Purchase", None),
+            use_(Some(2), "Purchase", Some("check")),
+            use_(Some(3), "load", None),
+            use_(Some(3), "os.getcwd", None),
+            use_(Some(3), "renamed", None),
+            use_(Some(3), "sibling", None),
+            use_(Some(3), "sibling", Some("run")),
+            // `helper` is used before the local of that name; the parameter `sibling` and the
+            // loop variable `Item` hide the imports; `print` is a builtin.
+            use_(Some(4), "engine_name", None),
+            use_(Some(4), "helper", None),
+            use_(Some(5), "pkg.budget.cut", None),
+            use_(Some(5), "pkg.store.files.Reader", None),
+        ]
+    );
+    assert!(u.tests.is_empty());
+}
+
+/// The symbols (by name) the top-level symbol `name` uses, as (name, member).
+fn uses_of(got: &beacon::index::Extracted, name: &str) -> Vec<(String, Option<String>)> {
+    let k = got
+        .symbols
+        .iter()
+        .position(|s| s.name == name && s.parent.is_none())
+        .expect(name) as u32;
+    got.uses
+        .uses
+        .iter()
+        .filter(|u| u.owner == Some(k))
+        .map(|u| (u.name.clone(), u.member.clone()))
+        .collect()
+}
+
+fn named(name: &str, member: Option<&str>) -> (String, Option<String>) {
+    (name.to_string(), member.map(str::to_string))
+}
+
+/// A local name hides the uses of that name written after its binding in its scope only (the
+/// fifth audit's U1, for Python).
+#[test]
+fn python_locals_hide_only_later_names_in_their_scope() {
+    let src = "from app import store, helper, tokens, Kind
+
+def param(store):
+    return store.files() + helper()
+
+def later():
+    a = helper()
+    helper = 3
+    return helper
+
+def same(tokens=tokens):
+    tokens = tokens(1)
+    return tokens
+
+def lam():
+    f = lambda helper: helper + 1
+    return f(helper())
+
+def comp(xs):
+    return [tokens for tokens in xs] + tokens()
+
+def loops(xs):
+    for helper in xs:
+        pass
+    return helper
+
+def handlers():
+    with open('x') as store:
+        store.read()
+    try:
+        pass
+    except Kind as tokens:
+        tokens.args
+    return helper()
+
+def walrus():
+    if (helper := 1):
+        return helper
+
+def matcher(v):
+    match v:
+        case Kind(tokens=t):
+            return t + helper()
+        case store:
+            return store
+
+def nested():
+    def helper():
+        return 1
+    return helper()
+
+def outer_uses():
+    def inner(store):
+        return store
+    return store.files()
+
+class Holder:
+    store = store
+    other = store.files()
+";
+    let got = Extractor::default().extract("app/a.py", src.as_bytes());
+    // The parameter hides the module, also as an attribute chain's head.
+    assert_eq!(uses_of(&got, "param"), [named("helper", None)]);
+    // `helper()` is called before the local is assigned.
+    assert_eq!(uses_of(&got, "later"), [named("helper", None)]);
+    // A default is evaluated outside the function; in the body the parameter hides the name.
+    assert_eq!(uses_of(&got, "same"), [named("tokens", None)]);
+    // A lambda's parameter is seen inside the lambda only.
+    assert_eq!(uses_of(&got, "lam"), [named("helper", None)]);
+    // A comprehension's variable is seen inside the comprehension only.
+    assert_eq!(uses_of(&got, "comp"), [named("tokens", None)]);
+    // A loop variable stays after the loop.
+    assert!(uses_of(&got, "loops").is_empty());
+    // `with … as` and `except … as` bind after them.
+    assert_eq!(
+        uses_of(&got, "handlers"),
+        [named("Kind", None), named("helper", None)]
+    );
+    assert!(uses_of(&got, "walrus").is_empty());
+    // A class pattern is a use; a capture binds for what follows.
+    assert_eq!(
+        uses_of(&got, "matcher"),
+        [named("Kind", None), named("helper", None)]
+    );
+    // A nested function's name is local; its parameter hides nothing outside it.
+    assert!(uses_of(&got, "nested").is_empty());
+    assert_eq!(
+        uses_of(&got, "outer_uses"),
+        [named("store", None), named("store", Some("files"))]
+    );
+    // A class body's assignment hides what follows it in the class body.
+    assert_eq!(uses_of(&got, "Holder"), [named("store", None)]);
+}
+
+#[test]
+fn python_glob_imports_keep_any_name_but_builtins() {
+    let src = "from .parts import *
+from os.path import *
+
+def pick(k: Kind) -> int:
+    return len(helper(k)) + Shape.area() + __name__
+";
+    let got = Extractor::default().extract("app/a.py", src.as_bytes());
+    assert_eq!(got.imports, [".parts", "os.path"]);
+    assert_eq!(
+        got.uses.bindings,
+        [bind("*", "*", ".parts"), bind("*", "*", "os.path")]
+    );
+    assert_eq!(
+        uses_of(&got, "pick"),
+        [
+            named("Kind", None),
+            named("Shape", None),
+            named("helper", None)
+        ]
+    );
+    // Without a glob only the file's own names and bindings are kept.
+    let got = Extractor::default().extract(
+        "app/b.py",
+        b"def f():\n    return g() + unknown() + len([])\n\ndef g():\n    return f\n",
+    );
+    assert_eq!(uses_of(&got, "f"), [named("g", None)]);
+    assert_eq!(uses_of(&got, "g"), [named("f", None)]);
+}
+
+#[test]
+fn python_nested_deeper_than_the_stack_does_not_overflow_it() {
+    let depth = 30_000;
+    let chain = format!(
+        "import a\ndef f():\n    return a{}\ndef after():\n    pass\n",
+        ".b".repeat(depth)
+    );
+    let parens = format!(
+        "def f():\n    return {}x{}\ndef after():\n    pass\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    for src in [chain, parens] {
+        let got = Extractor::default().extract("deep.py", src.as_bytes());
+        assert!(got.symbols.iter().any(|s| s.name == "after"));
+    }
+}
+
+// --- Resolution ---
+
+/// A flat layout: a regular package with relative imports and a module named like the
+/// standard library's, a namespace package, a script folder, tests.
+fn flat() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("app/__init__.py", "from .core import Engine\n"),
+        (
+            "app/core.py",
+            "import logging\n\n\nclass Engine:\n    def run(self):\n        return start()\n\n\ndef start():\n    \"\"\"Starts.\"\"\"\n    return 1\n",
+        ),
+        ("app/logging.py", "def log():\n    pass\n"),
+        ("app/util/__init__.py", "\"\"\"Utilities.\"\"\"\n"),
+        ("app/util/text.py", "def slug(s):\n    return s.lower()\n"),
+        (
+            "app/views.py",
+            "import os\nimport json\nimport requests\nfrom . import core\nfrom . import Engine\nfrom .util.text import slug\nfrom .util import text\nfrom .. import nothing\n\n\ndef page():\n    return core.start() + slug(\"A\") + text.slug(\"b\")\n",
+        ),
+        ("nsp/tools/fmt.py", "def fmt(x):\n    return str(x)\n"),
+        (
+            "scripts/run.py",
+            "import app.views\nimport nsp.tools.fmt as f\nfrom app import Engine\nfrom helpers import assist\n\n\ndef main():\n    Engine().run()\n    app.views.page()\n    f.fmt(1)\n    assist()\n",
+        ),
+        ("scripts/helpers.py", "def assist():\n    return 2\n"),
+        (
+            "tests/test_core.py",
+            "from app.core import Engine, start\n\n\ndef test_start():\n    assert start() == 1\n\n\ndef test_engine():\n    assert Engine().run() == 1\n",
+        ),
+        ("tests/conftest.py", "import pytest\n"),
+    ]
+}
+
+#[test]
+fn a_flat_layout_relative_imports_and_namespace_packages_resolve() {
+    let (_dir, repo, home) = setup("flat", &flat());
+    let mut store = open(&home);
+    let (_c, _r, graph, _sg) = refresh(&mut store, &home, &repo);
+    let imports = |p: &str| graph.imports(p);
+    // `.core.Engine` names the module `core`.
+    assert_eq!(imports("app/__init__.py"), ["app/core.py"]);
+    // `import logging` inside the package is the standard library's, not `app/logging.py`.
+    assert!(imports("app/core.py").is_empty());
+    // `from . import core` names the module; `from . import Engine` a name of the package's
+    // `__init__.py`; `..` above the repo and the external modules name nothing.
+    assert_eq!(
+        imports("app/views.py"),
+        ["app/__init__.py", "app/core.py", "app/util/text.py"]
+    );
+    // Through a namespace package (`nsp/` has no `__init__.py`), the package's `__init__.py`,
+    // and the script's own folder.
+    assert_eq!(
+        imports("scripts/run.py"),
+        [
+            "app/__init__.py",
+            "app/views.py",
+            "nsp/tools/fmt.py",
+            "scripts/helpers.py"
+        ]
+    );
+    assert_eq!(imports("tests/test_core.py"), ["app/core.py"]);
+    assert!(imports("tests/conftest.py").is_empty());
+}
+
+#[test]
+fn a_src_layout_resolves() {
+    let (_dir, repo, home) = setup("src", &src_layout());
+    let mut store = open(&home);
+    let (_c, _r, graph, _sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(graph.imports("src/shop/cart.py"), ["src/shop/money.py"]);
+    assert_eq!(graph.imports("tests/test_cart.py"), ["src/shop/cart.py"]);
+    // `tests/shop/` is a folder of its own: `shop` is still `src/shop`.
+    assert_eq!(
+        graph.imports("tests/shop/test_money.py"),
+        ["src/shop/money.py"]
+    );
+    // `src` itself can head an import too.
+    assert_eq!(graph.imports("tools/report.py"), ["src/shop/money.py"]);
+}
+
+fn src_layout() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("pyproject.toml", "[project]\nname = \"shop\"\n"),
+        ("src/shop/__init__.py", "\"\"\"Shop.\"\"\"\n"),
+        (
+            "src/shop/cart.py",
+            "from shop.money import cents\n\n\ndef total(items):\n    return sum(cents(i) for i in items)\n",
+        ),
+        ("src/shop/money.py", "def cents(x):\n    return x * 100\n"),
+        (
+            "tests/test_cart.py",
+            "from shop.cart import total\n\n\ndef test_total():\n    assert total([1]) == 100\n",
+        ),
+        (
+            "tests/test_money.py",
+            "from shop.cart import total\n\n\ndef test_via_cart():\n    assert total([2]) == 200\n",
+        ),
+        (
+            "tests/shop/test_money.py",
+            "import shop.money\n\n\ndef test_cents():\n    assert shop.money.cents(1) == 100\n",
+        ),
+        (
+            "tools/report.py",
+            "from src.shop.money import cents\n\n\ndef report():\n    return cents(3)\n",
+        ),
+    ]
+}
+
+#[test]
+fn declared_package_roots_resolve() {
+    let (_dir, repo, home) = setup(
+        "declared",
+        &[
+            (
+                "pyproject.toml",
+                "[tool.setuptools]\npackage-dir = {\"\" = \"lib\", \"alias\" = \"vendor/real\"}\n\n[tool.poetry]\npackages = [{ include = \"acme\", from = \"code\" }]\n",
+            ),
+            ("lib/kit/money.py", "def cents():\n    return 1\n"),
+            ("vendor/real/__init__.py", "def thing():\n    return 1\n"),
+            ("vendor/real/part.py", "def piece():\n    return 1\n"),
+            ("code/acme/x.py", "def ax():\n    return 1\n"),
+            (
+                "setup.cfg",
+                "[metadata]\nname = t\n\n[options]\npackage_dir =\n    =pysrc\n",
+            ),
+            ("pysrc/cfgpkg/y.py", "def why():\n    return 1\n"),
+            (
+                "tools/setup.py",
+                "from setuptools import setup\n\nsetup(name=\"t\", package_dir={\"\": \"tsrc\"})\n",
+            ),
+            ("tools/tsrc/tpkg/z.py", "def zed():\n    return 1\n"),
+            (
+                "other/setup.py",
+                "from setuptools import setup\n\nsetup(name=\"o\", package_dir=dirs())\n",
+            ),
+            ("other/osrc/opkg/w.py", "def w():\n    return 1\n"),
+            (
+                "main.py",
+                "from kit.money import cents\nfrom alias import thing\nfrom alias.part import piece\nfrom acme.x import ax\nfrom cfgpkg.y import why\nfrom tpkg.z import zed\nfrom opkg.w import w\nfrom undeclared.q import q\n",
+            ),
+            ("elsewhere/undeclared/q.py", "def q():\n    return 1\n"),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, _sg) = refresh(&mut store, &home, &repo);
+    // `package-dir`'s root and named package, poetry's `from`, `setup.cfg`'s and a literal
+    // `setup.py` `package_dir`; not one `setup.py` computes, and not a folder nothing declares.
+    assert_eq!(
+        graph.imports("main.py"),
+        [
+            "code/acme/x.py",
+            "lib/kit/money.py",
+            "pysrc/cfgpkg/y.py",
+            "tools/tsrc/tpkg/z.py",
+            "vendor/real/__init__.py",
+            "vendor/real/part.py",
+        ]
+    );
+}
+
+// --- The symbol graph ---
+
+#[test]
+fn uses_resolve_through_imports_chains_and_re_exports() {
+    let (_dir, repo, home) = setup("symbols", &flat());
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    // In its own file, through a module bound by `from . import core`, and by name.
+    assert_eq!(
+        users(&sg, "app/core.py", None, "start"),
+        [
+            "app/core.py#Engine.run",
+            "app/views.py#page",
+            "tests/test_core.py#test_start"
+        ]
+    );
+    // Through the package's re-export `from .core import Engine`.
+    assert_eq!(
+        users(&sg, "app/core.py", None, "Engine"),
+        ["scripts/run.py#main", "tests/test_core.py#test_engine"]
+    );
+    // A chain on a module `import app.views` bound, one on an aliased module, a name from the
+    // script's folder, a re-exported class.
+    assert_eq!(
+        used(&sg, "scripts/run.py", None, "main"),
+        [
+            "app/core.py#Engine",
+            "app/views.py#page",
+            "nsp/tools/fmt.py#fmt",
+            "scripts/helpers.py#assist"
+        ]
+    );
+    // By name and through the module `text`; the module itself too.
+    assert_eq!(
+        used(&sg, "app/views.py", None, "page"),
+        [
+            "app/core.py",
+            "app/core.py#start",
+            "app/util/text.py",
+            "app/util/text.py#slug"
+        ]
+    );
+}
+
+// --- impact ---
+
+const PYTEST: &str = "[tests]\ncommand = \"pytest {files}\"\n";
+
+#[test]
+fn impact_of_a_python_file_and_symbol_with_their_tests() {
+    let (_dir, repo, home) = setup("impact", &src_layout());
+    write(&home, "profiles/repo.toml", PYTEST);
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    // Test files by name, `tests/<package>/test_<module>.py` and `tests/test_<module>.py`,
+    // before the importers' tests.
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "src/shop/money.py"),
+        "src/shop/money.py
+imported by 3 files, 1 of them tests:
+  src/shop/cart.py
+  tools/report.py
+  tests/shop/test_money.py
+tests to run (3):
+  tests/shop/test_money.py  same name
+  tests/test_money.py  same name
+  tests/test_cart.py  imports an importer
+run: pytest tests/shop/test_money.py tests/test_money.py tests/test_cart.py"
+    );
+    let h = &git(&repo, &["hash-object", "src/shop/money.py"])[..7];
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "cents"),
+        format!(
+            "{PY_SEEN}
+src/shop/money.py:1-2  def cents(x)  [{h}]
+3 uses in 3 files, 1 of them tests:
+  src/shop/cart.py:4-5  total
+  tools/report.py:4-5  report
+  tests/shop/test_money.py:4-5  test_cents
+tests to run (3):
+  tests/shop/test_money.py  same name
+  tests/test_money.py  same name
+  tests/test_cart.py  imports a user
+run: pytest tests/shop/test_money.py tests/test_money.py tests/test_cart.py"
+        )
+    );
+}
+
+/// `impact --changed` through the in-process daemon handler.
+fn changed(ops: &Ops, root: &Path) -> String {
+    impact_of(ops, root, "--changed")
+}
+
+#[test]
+fn impact_of_a_python_edit_and_a_deleted_module() {
+    let (_dir, repo, home) = setup("changed", &flat());
+    write(&home, "profiles/repo.toml", PYTEST);
+    let ops = Ops::open(&home).unwrap();
+    assert_eq!(changed(&ops, &repo), "nothing changed against HEAD");
+    write(
+        &repo,
+        "app/core.py",
+        &flat()[1].1.replace("return 1\n", "return 2\n"),
+    );
+    let h = &git(&repo, &["hash-object", "app/core.py"])[..7];
+    assert_eq!(
+        changed(&ops, &repo),
+        format!(
+            "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed
+app/core.py:9-11  def start()  # Starts.  [{h}]
+changed, 3 uses in 3 files, 1 of them tests:
+  app/core.py:5-6  Engine.run
+  app/views.py:11-12  page
+  tests/test_core.py:4-5  test_start
+tests to run (1):
+  tests/test_core.py  same name
+run: pytest tests/test_core.py"
+        )
+    );
+    git(&repo, &["checkout", "-q", "--", "app/core.py"]);
+    git(&repo, &["rm", "-q", "app/util/text.py"]);
+    let got = changed(&ops, &repo);
+    assert!(
+        got.contains("app/util/text.py\ndeleted, imported by 1 file:\n  app/views.py\n"),
+        "{got}"
+    );
+}
+
+// --- The graph methods ---
+
+#[test]
+fn graph_methods_on_a_python_repo() {
+    let (_dir, repo, home) = setup("graph", &flat());
+    let ops = Ops::open(&home).unwrap();
+    let file = method(&ops, &repo, "graph.file", json!({"path": "app/core.py"}));
+    let paths = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                x["path"]
+                    .as_str()
+                    .unwrap_or_else(|| x.as_str().unwrap())
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(
+        paths(&file["importers"]),
+        ["app/__init__.py", "app/views.py", "tests/test_core.py"]
+    );
+    let start = file["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "start")
+        .unwrap();
+    assert_eq!(start["used_by"], 3);
+    let symbol = method(&ops, &repo, "graph.symbol", json!({"target": "slug"}));
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                x["pointer"]
+                    .as_str()
+                    .unwrap()
+                    .split("  ")
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(names(&symbol["used_by"]), ["app/views.py:11-12"]);
+}
+
+// --- Python beside TypeScript and Rust ---
+
+#[test]
+fn python_typescript_and_rust_in_one_repo_each_resolve_their_own() {
+    let (_dir, repo, home) = setup(
+        "mixed",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub mod budget;\n"),
+            ("src/budget.rs", "pub fn tokens() -> usize {\n    1\n}\n"),
+            (
+                "tests/budget.rs",
+                "#[test]\nfn t() {\n    kit::budget::tokens();\n}\n",
+            ),
+            (
+                "web/src/tokens.ts",
+                "export function tokens(s: string): number {\n  return s.length;\n}\n",
+            ),
+            (
+                "web/src/tokens.test.ts",
+                "import { tokens } from './tokens';\ntest('t', () => tokens('a'));\n",
+            ),
+            ("py/app/__init__.py", ""),
+            ("py/app/tokens.py", "def tokens(s):\n    return len(s)\n"),
+            (
+                "py/tests/test_tokens.py",
+                "from app.tokens import tokens\n\n\ndef test_tokens():\n    assert tokens(\"a\") == 1\n",
+            ),
+        ],
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest run {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let py = &git(&repo, &["hash-object", "py/app/tokens.py"])[..7];
+    let rs = &git(&repo, &["hash-object", "src/budget.rs"])[..7];
+    let ts = &git(&repo, &["hash-object", "web/src/tokens.ts"])[..7];
+    const RUST_SEEN: &str = "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates";
+    const TS_SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
+    // Each language resolves its own; the `run:` line hands no `.py` or `.rs` file to the
+    // TypeScript runner.
+    assert_eq!(
+        impact_of(&ops, &repo, "tokens"),
+        format!(
+            "{PY_SEEN}
+{RUST_SEEN}
+{TS_SEEN}
+py/app/tokens.py:1-2  def tokens(s)  [{py}]
+1 use in 1 file, 1 of them tests:
+  py/tests/test_tokens.py:4-5  test_tokens
+tests to run (1):
+  py/tests/test_tokens.py  same name
+src/budget.rs:1-3  pub fn tokens() -> usize  [{rs}]
+1 use in 1 file, 1 of them tests:
+  tests/budget.rs:1-4  t
+tests to run (1):
+  tests/budget.rs  same name
+web/src/tokens.ts:1-3  function tokens(s: string): number  [{ts}]
+1 use in 1 file, 1 of them tests:
+  web/src/tokens.test.ts
+tests to run (1):
+  web/src/tokens.test.ts  same name
+run: vitest run web/src/tokens.test.ts
+run the Rust tests: cargo test --test budget
+run the Python tests: pytest py/tests/test_tokens.py"
+        )
+    );
+    write(
+        &repo,
+        "py/app/tokens.py",
+        "def tokens(s):\n    return len(s) + 1\n",
+    );
+    let got = changed(&ops, &repo);
+    assert!(
+        got.starts_with("1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed\n"),
+        "{got}"
+    );
+    assert!(
+        got.ends_with("tests to run (1):\n  py/tests/test_tokens.py  same name\nrun the Python tests: pytest py/tests/test_tokens.py"),
+        "{got}"
+    );
+}
+
+/// A Python command takes the Python tests; another language's test goes on a line of its own.
+#[test]
+fn a_python_test_command_takes_the_python_tests() {
+    let (_dir, repo, home) = setup("command", &src_layout());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"uv run pytest -q\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "src/shop/cart.py");
+    assert!(got.ends_with("\nrun: uv run pytest -q"), "{got}");
+}
+
+/// A `conftest.py` holds no tests: pytest is given its folder, whose tests it serves, on the
+/// Python line and in a Python command alike.
+#[test]
+fn a_conftest_is_run_as_its_folder() {
+    let (_dir, repo, home) = setup(
+        "conftest",
+        &[
+            ("app/__init__.py", ""),
+            ("app/db.py", "def connect():\n    return 1\n"),
+            (
+                "tests/conftest.py",
+                "from app.db import connect\n\n\ndef db():\n    return connect()\n",
+            ),
+            (
+                "tests/api/conftest.py",
+                "from app.db import connect\n\n\ndef api_db():\n    return connect()\n",
+            ),
+            ("conftest.py", "import app.db\n"),
+        ],
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest run {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "app/db.py");
+    assert!(
+        got.ends_with(
+            "tests to run (3):
+  conftest.py  imports it
+  tests/api/conftest.py  imports it
+  tests/conftest.py  imports it
+run the Python tests: pytest . tests/api tests"
+        ),
+        "{got}"
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"python -m pytest {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "app/db.py");
+    assert!(
+        got.ends_with("\nrun: python -m pytest . tests/api tests"),
+        "{got}"
+    );
+}

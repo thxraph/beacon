@@ -145,6 +145,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/rust_uses.rs`: a Rust blob's imports and uses: `use` trees, `mod name;`, paths written in items, `pub use` exports, what each item refers to, `#[cfg(test)]` items.
 - `src/index/shell.rs`: symbols for shell scripts (`.sh`, `.bash`): function definitions.
 - `src/index/python.rs`: symbols for Python: functions, classes, methods and nested classes.
+- `src/index/python_uses.rs`: a Python blob's imports and uses: `import` and `from` statements, file-level imports as re-exports, attribute chains on imported modules, what each function, class and method refers to.
 - `src/index/php.rs`: symbols for PHP: functions, classes, interfaces, traits, enums and their methods.
 - `src/index/php_uses.rs`: a PHP blob's imports and uses: `use` statements, every class, function and constant name resolved to its fully qualified specifier against the namespace, literal `require`/`include` paths, and its declarations as exports.
 - `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief.
@@ -181,7 +182,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters.
 - `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), the importers and tests of a file, and the users and tests of a symbol.
-- `src/imports/mod.rs`: the languages with imports and uses (`Imports`) and the per-language resolver the import graph calls (decision 0041); `imports/ts.rs` (workspace packages, tsconfig aliases, then `impact::resolve`) and `imports/rust.rs` (module paths through the file layout, crate roots and the Cargo workspace) and `imports/php.rs` (Composer PSR-4 and PSR-0 maps, the names the PHP files declare, include paths).
+- `src/imports/mod.rs`: the languages with imports and uses (`Imports`) and the per-language resolver the import graph calls (decision 0041); `imports/ts.rs` (workspace packages, tsconfig aliases, then `impact::resolve`) and `imports/rust.rs` (module paths through the file layout, crate roots and the Cargo workspace), `imports/python.rs` (module paths through the package roots: `__init__.py` chains, `src/`, the roots build configs declare, namespace packages) and `imports/php.rs` (Composer PSR-4 and PSR-0 maps, the names the PHP files declare, include paths).
 - `src/impact/changed.rs`: `impact --changed`: the symbols the working tree changed, added or removed against `HEAD`, their users, and the tests to run.
 - `src/tsconfig.rs`: the `paths` and `baseUrl` of the view's `tsconfig.json` and `jsconfig.json` files (with `extends`), and the specifiers they resolve for the import graph.
 - `src/index/uses.rs`: a blob's import bindings, exports, what each symbol uses and its test-code symbols, and their one-row encoding (the same forms for every language with imports).
@@ -210,6 +211,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/rust_imports.rs`: Rust imports and uses on synthetic Cargo workspaces: resolution, the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, a pack, TypeScript beside Rust (a name both define, the `run:` line), and the fifth audit's cases.
 - `tests/fixtures/sample.sh`: the synthetic shell script of the Shell golden test (both definition forms, docs, heredoc, `case`, nested functions).
 - `tests/fixtures/sample.py`: the synthetic Python sample for the Python golden test.
+- `tests/fixtures/uses.py`: the synthetic Python sample of every import and use form, for `tests/python_imports.rs`.
+- `tests/python_imports.rs`: Python imports and uses: the golden extraction, locals, globs, resolution (flat, `src/` and declared layouts, relative imports, namespace packages, the standard library), the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, the `run:` line, and Python beside TypeScript and Rust.
 - `tests/fixtures/sample.php`: the synthetic PHP sample for the PHP golden test (inline HTML, namespace, every class-like, each visibility, a closure, an anonymous class, a syntax error).
 - `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `src/run.rs`: `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget.
