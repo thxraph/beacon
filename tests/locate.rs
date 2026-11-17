@@ -1557,3 +1557,125 @@ fn a_php_method_is_located_and_read() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Fourth audit M7: `path:N`, as grep -n and editors name a line, reads that line; another
+/// almost-pointer says which forms `read` takes.
+#[test]
+fn m7_a_line_number_reads_that_line() {
+    let (dir, repo) = setup("m7", &[("src/cart.ts", CART)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let line = read_target(&store, &c, "src/cart.ts:2-2").unwrap();
+    assert_eq!(read_target(&store, &c, "src/cart.ts:2").unwrap(), line);
+    for target in [
+        "src/cart.ts:10-",
+        "src/cart.ts:",
+        "src/cart.ts:0",
+        "src/cart.ts:-3",
+    ] {
+        assert_eq!(
+            read_target(&store, &c, target).unwrap_err().to_string(),
+            format!(
+                "not a pointer or a file: {target:?}; read takes path:start-end, path:line, a \
+                 path or path#symbol"
+            )
+        );
+    }
+    // A line past the end is the pointer's error.
+    assert_eq!(
+        read_target(&store, &c, "src/cart.ts:99")
+            .unwrap_err()
+            .to_string(),
+        format!("src/cart.ts has only {} lines", CART.lines().count())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fourth audit M8: an absolute path inside the worktree, with either slash and any case of
+/// the drive letter, reads as its repo-relative path; one outside says so.
+#[test]
+fn m8_an_absolute_path_inside_the_worktree_reads_as_its_relative_path() {
+    let (dir, repo) = setup("m8", &[("src/cart.ts", CART)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let whole = read_target(&store, &c, "src/cart.ts").unwrap();
+    let pointer = read_target(&store, &c, "src/cart.ts:2-2").unwrap();
+    let symbol = read_target(&store, &c, "src/cart.ts#Cart.total").unwrap();
+    let root = c.root.clone();
+    let mut roots = vec![root.clone(), root.replace('/', "\\")];
+    let b = root.as_bytes();
+    if b.len() > 1 && b[1] == b':' {
+        let swapped = if b[0].is_ascii_uppercase() {
+            root.to_ascii_lowercase()[..1].to_string()
+        } else {
+            root.to_ascii_uppercase()[..1].to_string()
+        };
+        roots.push(format!("{swapped}{}", &root[1..]));
+    }
+    for r in &roots {
+        let abs = format!("{r}/src/cart.ts");
+        assert_eq!(read_target(&store, &c, &abs).unwrap(), whole, "{abs}");
+        assert_eq!(
+            read_target(&store, &c, &format!("{abs}:2-2")).unwrap(),
+            pointer
+        );
+        assert_eq!(
+            read_target(&store, &c, &format!("{abs}#Cart.total")).unwrap(),
+            symbol
+        );
+    }
+    let req = Request {
+        targets: Some(vec![format!("{root}/src/cart.ts:2-2")]),
+        target: Some(format!("{root}/src/cart.ts")),
+        ..Request::default()
+    };
+    assert_eq!(read_req(&store, &c, req), format!("{whole}\n\n{pointer}"));
+    let parent = root.rsplit_once('/').unwrap().0;
+    let outside = format!("{parent}/other.ts");
+    assert_eq!(
+        read_target(&store, &c, &outside).unwrap_err().to_string(),
+        format!("{outside} is outside this worktree ({root})")
+    );
+    assert_eq!(
+        read_target(&store, &c, &root).unwrap_err().to_string(),
+        format!("{root} is the worktree's root folder, not a file")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fourth audit M9 and M10: an empty file read by path answers its header alone; a file that
+/// is not text is refused with the reason.
+#[test]
+fn m9_m10_empty_and_binary_files_by_plain_path() {
+    let (dir, repo) = setup(
+        "m9",
+        &[
+            ("src/empty.py", ""),
+            ("bin.dat", "ab\0cd\n"),
+            ("src/cart.ts", CART),
+        ],
+    );
+    std::fs::write(repo.join("latin.txt"), b"caf\xe9\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    assert_eq!(
+        read_target(&store, &c, "src/empty.py").unwrap(),
+        format!(
+            "src/empty.py:1-0  [{}]  (empty file)",
+            hash7(&repo, "src/empty.py")
+        )
+    );
+    assert_eq!(
+        read_target(&store, &c, "bin.dat").unwrap_err().to_string(),
+        "bin.dat is not a text file (it holds NUL bytes)"
+    );
+    assert_eq!(
+        read_target(&store, &c, "latin.txt")
+            .unwrap_err()
+            .to_string(),
+        "latin.txt is not a text file (it is not UTF-8)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -353,7 +353,24 @@ fn read_of_plain_paths_through_the_mcp_process() {
     let r = mcp.call(4, "read", json!({"target": "src/gone.ts"}));
     assert_eq!(r["isError"], true, "{r}");
     assert_eq!(text(&r), "src/gone.ts is not a file in this worktree");
+    // Fourth audit M8: an absolute path, as the built-in tools write it, in `target`,
+    // `targets` and on the command line.
+    let abs = repo
+        .join("src")
+        .join("cart.ts")
+        .to_string_lossy()
+        .into_owned();
+    let r = mcp.call(5, "read", json!({"target": abs, "again": true}));
+    assert_eq!(text(&r), whole, "{r}");
+    let r = mcp.call(6, "read", json!({"targets": [abs], "again": true}));
+    assert_eq!(text(&r), whole, "{r}");
     mcp.finish();
+    let out = beacon(&repo, &home, &["read", &abs]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        whole,
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -440,11 +457,19 @@ id bigint not null"
         )
     );
     mcp.finish();
-    // Without it, the working folder is used, and it is not a repo.
+    // Without it, the working folder is used: it is not a repo and no listed repo lies below,
+    // so the tools are not offered (fourth audit M6).
     let mut mcp = Mcp::start(&dir, &home, None);
     mcp.initialize();
-    let r = mcp.call(2, "schema", json!({"name": "carts"}));
-    assert_eq!(r["isError"], true, "{r}");
+    let r = mcp.request(
+        2,
+        "tools/call",
+        json!({"name": "schema", "arguments": {"name": "carts"}}),
+    );
+    assert_eq!(
+        r["error"]["message"], "Beacon is not serving this repository",
+        "{r}"
+    );
     mcp.finish();
 }
 
@@ -472,11 +497,56 @@ fn blog(dir: &Path) -> PathBuf {
 
 /// Runs the real post-tool hook as Claude Code does after `session` read `file` in `repo`.
 fn saw(home: &Path, session: &str, repo: &Path, file: &str) {
-    let input = json!({"session_id": session, "cwd": repo.to_string_lossy(),
-        "hook_event_name": "PostToolUse", "tool_name": "Read",
-        "tool_input": {"file_path": repo.join(file).to_string_lossy()},
-        "tool_response": {}});
+    saw_from(
+        home,
+        session,
+        repo,
+        &repo.join(file).to_string_lossy(),
+        None,
+    );
+}
+
+/// Runs the real post-tool hook after `session` (or its subagent `agent`), working in `cwd`,
+/// read `file` (absolute, or relative to `cwd`).
+fn saw_from(home: &Path, session: &str, cwd: &Path, file: &str, agent: Option<&str>) {
+    post(
+        home,
+        session,
+        cwd,
+        "Read",
+        json!({"file_path": file}),
+        agent,
+    );
+}
+
+/// Runs the real post-tool hook after `session` (or its subagent `agent`), working in `cwd`,
+/// called `tool` with `input`.
+fn post(home: &Path, session: &str, cwd: &Path, tool: &str, input: Value, agent: Option<&str>) {
+    let input = json!({"session_id": session, "cwd": cwd.to_string_lossy(),
+        "hook_event_name": "PostToolUse", "tool_name": tool, "agent_id": agent,
+        "tool_input": input, "tool_response": {}});
     common::hook(home, "post-tool", &input.to_string(), None);
+}
+
+/// Runs the real session-start hook for `session` in `cwd`, a hook of the Claude Code process
+/// `pid`.
+fn started(home: &Path, session: &str, cwd: &Path, source: &str, pid: u32) {
+    let input = json!({"session_id": session, "cwd": cwd.to_string_lossy(),
+        "hook_event_name": "SessionStart", "source": source});
+    common::hook_in(home, "session-start", &input.to_string(), None, Some(pid));
+}
+
+/// The first line of an answer from a repo the session's folder is not in (fourth audit M4).
+fn root_line(repo: &Path) -> String {
+    format!("repo root: {}", beacon::git::identity(repo).unwrap())
+}
+
+/// The answer's text after its first line, which names `repo`'s root.
+fn from<'a>(r: &'a Value, repo: &Path) -> &'a str {
+    let t = text(r);
+    let (first, rest) = t.split_once('\n').unwrap_or((t, ""));
+    assert_eq!(first, root_line(repo), "{r}");
+    rest
 }
 
 /// The ledger's rows in order: (session, tool, repo, worktree).
@@ -518,7 +588,8 @@ fn a_session_outside_git_answers_from_the_repo_its_hooks_saw() {
 
     let found = mcp.call(3, "locate", json!({"query": "total"}));
     assert_eq!(found.get("isError"), None, "{found}");
-    let pointer = text(&found).lines().next().unwrap().to_string();
+    // The first line names the repo the pointers are relative to (fourth audit M4).
+    let pointer = from(&found, &repo).lines().next().unwrap().to_string();
     let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
     assert_eq!(
         pointer,
@@ -526,13 +597,20 @@ fn a_session_outside_git_answers_from_the_repo_its_hooks_saw() {
     );
     let source = mcp.call(4, "read", json!({"target": pointer}));
     assert_eq!(source.get("isError"), None, "{source}");
-    assert!(text(&source).starts_with(&format!("src/cart.ts:6-8  [{hash}]\n  total()")));
+    assert!(from(&source, &repo).starts_with(&format!("src/cart.ts:6-8  [{hash}]\n  total()")));
     let saved = mcp.call(
         5,
         "note",
         json!({"kind": "decision", "text": "Carts sum lazily."}),
     );
-    assert_eq!(text(&saved), "saved decision #1", "{saved}");
+    assert_eq!(from(&saved, &repo), "saved decision #1", "{saved}");
+    // An error names the root too.
+    let missing = mcp.call(6, "read", json!({"target": "cart.ts"}));
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert_eq!(
+        from(&missing, &repo),
+        "cart.ts is not a file in this worktree"
+    );
     mcp.finish();
 
     assert_eq!(
@@ -541,6 +619,7 @@ fn a_session_outside_git_answers_from_the_repo_its_hooks_saw() {
             row("s-follow", "locate", &repo),
             row("s-follow", "read", &repo),
             row("s-follow", "note", &repo),
+            row("s-follow", "read", &repo),
         ]
     );
     // The note went to the repo's branch.
@@ -563,13 +642,13 @@ fn each_session_outside_git_gets_the_repo_its_own_hooks_saw() {
     cart.initialize();
     posts.initialize();
     let r = cart.call(2, "locate", json!({"query": "Cart"}));
-    assert!(text(&r).starts_with("src/cart.ts:"), "{r}");
+    assert!(from(&r, &repo).starts_with("src/cart.ts:"), "{r}");
     let r = posts.call(2, "locate", json!({"query": "postTitle"}));
-    assert!(text(&r).starts_with("src/post.ts:"), "{r}");
+    assert!(from(&r, &blog).starts_with("src/post.ts:"), "{r}");
     // Each call follows the session's latest hook row: the cart session moved to the blog.
     saw(&home, "s-cart", &blog, "src/post.ts");
     let r = cart.call(3, "locate", json!({"query": "postTitle"}));
-    assert!(text(&r).starts_with("src/post.ts:"), "{r}");
+    assert!(from(&r, &blog).starts_with("src/post.ts:"), "{r}");
     cart.finish();
     posts.finish();
     assert_eq!(
@@ -582,27 +661,35 @@ fn each_session_outside_git_gets_the_repo_its_own_hooks_saw() {
     );
 }
 
+/// A session whose listed repo below went away after its start gets a clear error; the follow
+/// is promised only to a session whose id came from Claude Code (fourth audit M11).
 #[test]
 fn a_session_outside_git_without_a_hook_row_gets_a_clear_error() {
     let (dir, repo, home) = setup("unfollowed");
     let _guard = Guard(home.clone());
+    list(&home, &[(&repo, false)]);
     // The hooks saw this session in a folder that has since moved away.
     saw(&home, "s-gone", &repo, "src/cart.ts");
-    std::fs::rename(&repo, dir.join("moved")).unwrap();
-    for session in [Some("s-none"), None, Some("s-gone")] {
+    let moved = dir.join("moved");
+    for (session, second) in [
+        (Some("s-none"), unfollowed()),
+        (
+            None,
+            "The session's folder is not in a git repo; start the session inside the repo you \
+             work in.",
+        ),
+        (Some("s-gone"), unfollowed()),
+    ] {
         let mut mcp = Mcp::start(&dir, &home, session);
-        mcp.initialize();
+        // Served at the start: a listed repo lies below.
+        assert!(mcp.initialize()["result"]["instructions"].is_string());
+        std::fs::rename(&repo, &moved).unwrap();
         let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+        std::fs::rename(&moved, &repo).unwrap();
         assert_eq!(r["isError"], true, "{r}");
         let t = text(&r);
         assert!(t.starts_with("not inside a git worktree: "), "{t}");
-        let second = t.lines().nth(1).unwrap_or_default();
-        assert_eq!(
-            second,
-            "The session's folder is not in a git repo; Beacon follows the repo the session \
-             works in once the session has read, searched or edited a file there.",
-            "{t}"
-        );
+        assert_eq!(t.lines().nth(1).unwrap_or_default(), second, "{t}");
         assert_eq!(t.lines().count(), 2, "{t}");
         mcp.finish();
     }
@@ -630,7 +717,10 @@ fn a_session_outside_git_with_one_listed_repo_below_answers_at_once() {
     mcp.initialize();
     let r = mcp.call(2, "locate", json!({"query": "total"}));
     assert_eq!(r.get("isError"), None, "{r}");
-    assert!(text(&r).starts_with("src/cart.ts:6-8  Cart.total()"), "{r}");
+    assert!(
+        from(&r, &repo).starts_with("src/cart.ts:6-8  Cart.total()"),
+        "{r}"
+    );
     mcp.finish();
     assert_eq!(ledger_rows(&home), [row("s-one", "locate", &repo)]);
 }
@@ -663,8 +753,25 @@ fn a_session_outside_git_with_several_listed_repos_below_is_told_which() {
     mcp.finish();
 }
 
+/// Asserts the MCP process offers no rule and no tools, as for a repo Beacon does not serve.
+fn not_served(mcp: &mut Mcp) {
+    let init = mcp.initialize();
+    assert!(init["result"].get("instructions").is_none(), "{init}");
+    let list = mcp.request(2, "tools/list", json!({}));
+    assert_eq!(list["result"]["tools"], json!([]), "{list}");
+    let r = mcp.request(
+        3,
+        "tools/call",
+        json!({"name": "locate", "arguments": {"query": "x"}}),
+    );
+    assert_eq!(
+        r["error"]["message"], "Beacon is not serving this repository",
+        "{r}"
+    );
+}
+
 /// A listed repo beside the folder, not below it, is not guessed, even when its path starts
-/// with the folder's.
+/// with the folder's: with nothing else to answer from, the MCP process offers no tools.
 #[test]
 fn a_session_outside_git_ignores_a_listed_repo_outside_its_folder() {
     let (dir, repo, home) = setup("outside");
@@ -673,12 +780,39 @@ fn a_session_outside_git_ignores_a_listed_repo_outside_its_folder() {
     let folder = dir.join("rep");
     std::fs::create_dir_all(&folder).unwrap();
     let mut mcp = Mcp::start(&folder, &home, Some("s-outside"));
-    mcp.initialize();
-    let r = mcp.call(2, "locate", json!({"query": "Cart"}));
-    assert_eq!(r["isError"], true, "{r}");
-    let t = text(&r);
-    assert!(t.starts_with("not inside a git worktree: "), "{t}");
-    assert!(t.ends_with(&format!("\n{}", unfollowed())), "{t}");
+    not_served(&mut mcp);
+    mcp.finish();
+}
+
+/// Fourth audit M6: a folder in no repo, with no served listed repo below and no hook row for
+/// the session, gets no rule and no tools; a hook row or a served repo below brings them.
+#[test]
+fn m6_a_folder_outside_git_gets_tools_only_when_beacon_can_answer_there() {
+    let (dir, repo, home) = setup("m6");
+    let _guard = Guard(home.clone());
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    // An empty folder, and a folder whose repo below is not listed.
+    for folder in [&empty, &dir] {
+        let mut mcp = Mcp::start(folder, &home, Some("s-m6"));
+        not_served(&mut mcp);
+        mcp.finish();
+    }
+    // The hooks followed the session into the repo.
+    saw(&home, "s-m6", &repo, "src/cart.ts");
+    let mut mcp = Mcp::start(&empty, &home, Some("s-m6"));
+    assert!(mcp.initialize()["result"]["instructions"].is_string());
+    let r = mcp.call(2, "locate", json!({"query": "total"}));
+    assert!(from(&r, &repo).starts_with("src/cart.ts:6-8"), "{r}");
+    mcp.finish();
+    // Another session there has no row, and nothing is listed below the empty folder.
+    let mut mcp = Mcp::start(&empty, &home, Some("s-other"));
+    not_served(&mut mcp);
+    mcp.finish();
+    // A served listed repo below.
+    list(&home, &[(&repo, false)]);
+    let mut mcp = Mcp::start(&dir, &home, None);
+    assert!(mcp.initialize()["result"]["instructions"].is_string());
     mcp.finish();
 }
 
@@ -687,19 +821,87 @@ fn unfollowed() -> &'static str {
      once the session has read, searched or edited a file there."
 }
 
+/// A folder whose only listed repo below is paused is served as the paused repo is: no rule
+/// and no tools (M6). A session that was served at its start gets the paused line.
 #[test]
 fn a_session_outside_git_whose_only_listed_repo_below_is_paused_is_told_so() {
     let (dir, repo, home) = setup("paused-below");
     let _guard = Guard(home.clone());
     list(&home, &[(&repo, true)]);
     let mut mcp = Mcp::start(&dir, &home, Some("s-paused"));
+    not_served(&mut mcp);
+    mcp.finish();
+    list(&home, &[(&repo, false)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-paused"));
     mcp.initialize();
+    list(&home, &[(&repo, true)]);
     let r = mcp.call(2, "locate", json!({"query": "Cart"}));
     assert_eq!(r.get("isError"), None, "{r}");
     assert!(
         text(&r).starts_with("Beacon is paused for this repository; run `beacon repo resume "),
         "{r}"
     );
+    mcp.finish();
+}
+
+/// Fourth audit M11: with only paused repos below, the error promises no follow, which the
+/// hooks, skipping paused repos, could never make.
+#[test]
+fn m11_only_paused_repos_below_promise_no_follow() {
+    let (dir, repo, home) = setup("m11");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    list(&home, &[(&repo, false), (&blog, true)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-m11"));
+    mcp.initialize();
+    list(&home, &[(&repo, true), (&blog, true)]);
+    let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert_eq!(r["isError"], true, "{r}");
+    let lines: Vec<&str> = text(&r).lines().collect();
+    assert_eq!(
+        lines[1..],
+        [format!(
+            "The folder holds 2 repos Beacon tracks, all paused: {}, {}",
+            beacon::git::identity(&repo).unwrap(),
+            beacon::git::identity(&blog).unwrap()
+        )],
+        "{r}"
+    );
+    mcp.finish();
+    // Several served ones and no session id from Claude Code: no follow is promised either.
+    list(&home, &[(&repo, false), (&blog, false)]);
+    let mut mcp = Mcp::start(&dir, &home, None);
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert_eq!(
+        text(&r).lines().last().unwrap(),
+        "Start the session inside the repo you work in.",
+        "{r}"
+    );
+    mcp.finish();
+}
+
+/// Fourth audit M4: with one active and one paused repo below, the answer says which repo it
+/// came from and which it passed over.
+#[test]
+fn m4_a_guess_past_a_paused_repo_says_so() {
+    let (dir, repo, home) = setup("m4");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    list(&home, &[(&repo, true), (&blog, false)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-m4"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "postTitle"}));
+    let t = text(&r);
+    assert_eq!(
+        t.lines().next().unwrap(),
+        format!(
+            "{} (the one active repo here; paused: repo)",
+            root_line(&blog)
+        ),
+        "{r}"
+    );
+    assert!(t.lines().nth(1).unwrap().starts_with("src/post.ts:"), "{r}");
     mcp.finish();
 }
 
@@ -714,11 +916,11 @@ fn a_session_outside_git_follows_its_hooks_before_the_repo_list() {
     let mut mcp = Mcp::start(&dir, &home, Some("s-wins"));
     mcp.initialize();
     let r = mcp.call(2, "locate", json!({"query": "postTitle"}));
-    assert!(text(&r).starts_with("src/post.ts:"), "{r}");
+    assert!(from(&r, &blog).starts_with("src/post.ts:"), "{r}");
     // With only the cart listed, the hooks' blog still answers.
     list(&home, &[(&repo, false)]);
     let r = mcp.call(3, "locate", json!({"query": "postTitle"}));
-    assert!(text(&r).starts_with("src/post.ts:"), "{r}");
+    assert!(from(&r, &blog).starts_with("src/post.ts:"), "{r}");
     mcp.finish();
     assert_eq!(
         ledger_rows(&home),
@@ -771,6 +973,145 @@ fn a_paused_repo_found_through_the_hooks_answers_as_paused() {
     mcp.finish();
     // As for any paused repo, the call is not one Beacon served: no ledger row.
     assert_eq!(ledger_rows(&home), []);
+}
+
+/// Fourth audit M1: in a session whose folder holds several repos, a read or a search of a
+/// file in one of them, by absolute or relative path, makes Beacon follow that repo, as the
+/// error advises; the hooks find the repo from the path when the folder is in none.
+#[test]
+fn m1_a_read_from_the_parent_folder_makes_beacon_follow_the_repo() {
+    let (dir, repo, home) = setup("m1");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    list(&home, &[(&repo, false), (&blog, false)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-m1"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "postTitle"}));
+    assert!(
+        text(&r).ends_with(
+            "\nRead or search any file in the repo you work in, then call again; Beacon follows \
+             that repo."
+        ),
+        "{r}"
+    );
+    // The advice, followed: the built-in Read of a file in the blog by its absolute path.
+    let post_ts = blog.join("src/post.ts");
+    saw_from(&home, "s-m1", &dir, &post_ts.to_string_lossy(), None);
+    let r = mcp.call(3, "locate", json!({"query": "postTitle"}));
+    assert!(from(&r, &blog).starts_with("src/post.ts:"), "{r}");
+    // A path relative to the folder.
+    saw_from(&home, "s-m1", &dir, "repo/src/cart.ts", None);
+    let r = mcp.call(4, "locate", json!({"query": "total"}));
+    assert!(from(&r, &repo).starts_with("src/cart.ts:"), "{r}");
+    // A search with a path.
+    let grep = json!({"pattern": "postTitle", "path": "blog/src"});
+    post(&home, "s-m1", &dir, "Grep", grep, None);
+    let r = mcp.call(5, "locate", json!({"query": "postTitle"}));
+    assert!(from(&r, &blog).starts_with("src/post.ts:"), "{r}");
+    // A read through the shell.
+    let cat = json!({"command": "cat repo/src/cart.ts"});
+    post(&home, "s-m1", &dir, "Bash", cat, None);
+    let r = mcp.call(6, "locate", json!({"query": "total"}));
+    assert!(from(&r, &repo).starts_with("src/cart.ts:"), "{r}");
+    // A file in the folder but in no repo, and a search without a path, record nothing.
+    std::fs::write(dir.join("notes.txt"), "x\n").unwrap();
+    saw_from(&home, "s-m1", &dir, "notes.txt", None);
+    post(&home, "s-m1", &dir, "Grep", json!({"pattern": "x"}), None);
+    let r = mcp.call(7, "locate", json!({"query": "total"}));
+    assert!(from(&r, &repo).starts_with("src/cart.ts:"), "{r}");
+    mcp.finish();
+}
+
+/// Fourth audit M2: a compact in a session whose folder is in no repo still makes the daemon
+/// forget what `read` served it.
+#[test]
+fn m2_a_compact_in_a_folder_outside_git_forgets_what_read_served() {
+    let (dir, repo, home) = setup("m2");
+    let _guard = Guard(home.clone());
+    list(&home, &[(&repo, false)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-m2"));
+    mcp.initialize();
+    let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
+    let served = format!("src/cart.ts:6-8  [{hash}]\n  total()");
+    let r = mcp.call(2, "read", json!({"target": "src/cart.ts:6-8"}));
+    assert!(from(&r, &repo).starts_with(&served), "{r}");
+    let r = mcp.call(3, "read", json!({"target": "src/cart.ts:6-8"}));
+    assert!(from(&r, &repo).contains("already served"), "{r}");
+    started(&home, "s-m2", &dir, "compact", 4100);
+    let r = mcp.call(4, "read", json!({"target": "src/cart.ts:6-8"}));
+    assert!(from(&r, &repo).starts_with(&served), "{r}");
+    mcp.finish();
+}
+
+/// Fourth audit M3: after `/clear` the hooks get a new session id while the MCP process keeps
+/// its own. The session-start hook links the new id to the session the same Claude Code
+/// process ran before, and the follow takes the new session's rows; another process's clear
+/// in the same folder is not linked.
+#[test]
+fn m3_the_follow_survives_a_clear() {
+    let (dir, repo, home) = setup("m3");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    list(&home, &[(&repo, false), (&blog, false)]);
+    started(&home, "s1", &dir, "startup", 4242);
+    saw_from(
+        &home,
+        "s1",
+        &dir,
+        &repo.join("src/cart.ts").to_string_lossy(),
+        None,
+    );
+    let mut mcp = Mcp::start(&dir, &home, Some("s1"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "postTitle total"}));
+    assert!(from(&r, &repo).starts_with("src/cart.ts:"), "{r}");
+    // The user clears; another Claude Code process clears in the same folder and works in
+    // the blog.
+    started(&home, "s2", &dir, "clear", 4242);
+    started(&home, "t1", &dir, "startup", 5151);
+    started(&home, "t2", &dir, "clear", 5151);
+    let post_ts = blog.join("src/post.ts");
+    saw_from(&home, "t2", &dir, &post_ts.to_string_lossy(), None);
+    let r = mcp.call(3, "locate", json!({"query": "postTitle total"}));
+    assert!(from(&r, &repo).starts_with("src/cart.ts:"), "{r}");
+    // This session, under its new id, moves to the blog.
+    saw_from(&home, "s2", &dir, &post_ts.to_string_lossy(), None);
+    let r = mcp.call(4, "locate", json!({"query": "postTitle total"}));
+    assert!(from(&r, &blog).starts_with("src/post.ts:"), "{r}");
+    mcp.finish();
+}
+
+/// Fourth audit M5: the hooks store the subagent's id, and a subagent working in another
+/// worktree does not take over the main session.
+#[test]
+fn m5_a_subagents_worktree_does_not_take_over_the_main_session() {
+    let (dir, repo, home) = setup("m5");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    saw(&home, "s-m5", &repo, "src/cart.ts");
+    let post_ts = blog.join("src/post.ts");
+    saw_from(
+        &home,
+        "s-m5",
+        &blog,
+        &post_ts.to_string_lossy(),
+        Some("agent-7"),
+    );
+    let conn = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    let agents: Vec<Option<String>> = conn
+        .prepare("SELECT agent FROM touch ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(agents, [None, Some("agent-7".to_string())]);
+    drop(conn);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-m5"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "total"}));
+    assert!(from(&r, &repo).starts_with("src/cart.ts:"), "{r}");
+    mcp.finish();
 }
 
 /// Run with `cargo test --release --test mcp -- --ignored --nocapture`.

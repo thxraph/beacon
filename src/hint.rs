@@ -102,7 +102,19 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let Some(cwd) = params["cwd"].as_str() else {
         bail!("the request has no cwd");
     };
-    let checkout = git::discover_fast(Path::new(cwd))?;
+    let checkout = match git::discover_fast(Path::new(cwd)) {
+        Ok(c) => c,
+        // The session's folder is in no repo: the repo of the file read or the folder searched,
+        // as the post-tool hook finds it (fourth audit M1).
+        Err(e) => {
+            let paths = params["paths"].as_array().into_iter().flatten();
+            std::iter::once(&params["path"])
+                .chain(paths)
+                .filter_map(Value::as_str)
+                .find_map(|p| crate::hook::worktree_of(Path::new(cwd), p))
+                .ok_or(e)?
+        }
+    };
     let session = params["session"].as_str();
     if let Some(line) = ops.refusal(&ops.list()?, &checkout) {
         return Ok(match session {
@@ -200,6 +212,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             action,
             logged,
             Some(text.len()),
+            params["agent"].as_str(),
         )
     });
     Ok(Value::String(text))

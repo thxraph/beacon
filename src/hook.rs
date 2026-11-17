@@ -29,24 +29,74 @@ const ANSWER_MARGIN: Duration = Duration::from_millis(10);
 pub fn session_start(home: &Path, input: &str) -> Option<String> {
     let input: Value = serde_json::from_str(input).ok()?;
     let session = input["session_id"].as_str()?;
-    let c = git::discover_fast(Path::new(input["cwd"].as_str()?)).ok()?;
-    if !served(home, &c) {
-        return None;
-    }
+    let source = input["source"].as_str();
     // After a clear or a compact the session no longer holds what `read` served it. A clear
     // also gives the hook a new session id, while the MCP process keeps its old one, and a
     // later compact keeps the hook's new id; so both forget every session of this worktree.
-    if matches!(input["source"].as_str(), Some("clear" | "compact")) {
-        crate::served::forget_in_daemon(home, session, Some(&c.root));
+    let cleared = matches!(source, Some("clear" | "compact"));
+    let c = match git::discover_fast(Path::new(input["cwd"].as_str()?)) {
+        Ok(c) => c,
+        // A folder in no repo, served through the follow or the guess (decision 0010): no
+        // worktree tells which sessions read through it, so every session is forgotten (M2).
+        Err(_) => {
+            if cleared {
+                crate::served::forget_in_daemon(home, session, None, true);
+            }
+            if source.is_some() && claude_pid().is_some() {
+                let state = State::open(&home.join("state.db")).ok()?;
+                let _ = started(&state, session, source);
+            }
+            return None;
+        }
+    };
+    if !served(home, &c) {
+        return None;
+    }
+    if cleared {
+        crate::served::forget_in_daemon(home, session, Some(&c.root), false);
     }
     let state = State::open(&home.join("state.db")).ok()?;
-    let _ = record(&state, session, &c, "SessionStart", "start", None, None);
+    let _ = started(&state, session, source);
+    let _ = record(
+        &state,
+        session,
+        &c,
+        "SessionStart",
+        "start",
+        None,
+        None,
+        None,
+    );
     let block = note::resume_block(&state, &c, DEFAULT_BUDGET, note::now()).ok()??;
     let out = json!({"hookSpecificOutput": {
         "hookEventName": "SessionStart",
         "additionalContext": block,
     }});
     Some(out.to_string())
+}
+
+/// Records a session's start for the follow across `/clear` (decision 0010, fourth audit M3):
+/// the Claude Code process it runs in (`CLAUDE_PID`, which Claude Code sets for hooks) and,
+/// after a clear, the session that process ran before, whose id its MCP process keeps. Nothing
+/// without `CLAUDE_PID` or a source.
+fn started(state: &State, session: &str, source: Option<&str>) -> Result<()> {
+    let (Some(source), Some(pid)) = (source, claude_pid()) else {
+        return Ok(());
+    };
+    state.conn().pragma_update(None, "synchronous", "NORMAL")?;
+    state.conn().execute(
+        "INSERT INTO session_start(time, session, pid, source, parent)
+         VALUES (?1, ?2, ?3, ?4, CASE WHEN ?4 = 'clear' THEN
+             (SELECT session FROM session_start WHERE pid = ?3 AND session != ?2
+              ORDER BY id DESC LIMIT 1) END)",
+        params![note::now(), session, pid, source],
+    )?;
+    Ok(())
+}
+
+/// The Claude Code process a hook runs for, from `CLAUDE_PID`.
+fn claude_pid() -> Option<i64> {
+    std::env::var("CLAUDE_PID").ok()?.trim().parse().ok()
 }
 
 /// Whether Beacon serves the checkout's repo by the repo list; a list that cannot be read
@@ -78,7 +128,11 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         },
         _ => return None,
     };
-    let c = git::discover_fast(cwd).ok()?;
+    let c = match git::discover_fast(cwd) {
+        Ok(c) => c,
+        // The session's folder is in no repo: the repo of what the tool touched (M1).
+        Err(_) => touched(cwd, tool, ti)?,
+    };
     if !served(home, &c) {
         return None;
     }
@@ -103,7 +157,45 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         }
     };
     let state = State::open(&home.join("state.db")).ok()?;
-    record(&state, session, &c, tool, action, path?.as_deref(), bytes).ok()
+    let agent = v["agent_id"].as_str();
+    record(
+        &state,
+        session,
+        &c,
+        tool,
+        action,
+        path?.as_deref(),
+        bytes,
+        agent,
+    )
+    .ok()
+}
+
+/// For a session whose folder is in no worktree: the worktree of the file or folder the tool
+/// names, absolute or relative to `cwd`; for the shell, of the first word that names one.
+fn touched(cwd: &Path, tool: &str, ti: &Value) -> Option<Checkout> {
+    match tool {
+        "Read" | "Edit" | "Write" => worktree_of(cwd, ti["file_path"].as_str()?),
+        "Grep" | "Glob" => worktree_of(cwd, ti["path"].as_str()?),
+        _ => transcript::first_stage(ti["command"].as_str()?)
+            .iter()
+            .skip(1)
+            .filter(|w| !w.starts_with('-'))
+            .find_map(|w| worktree_of(cwd, w.trim_matches(['"', '\'']))),
+    }
+}
+
+/// The worktree that holds the existing file or folder `raw` (absolute, or relative to `cwd`).
+pub(crate) fn worktree_of(cwd: &Path, raw: &str) -> Option<Checkout> {
+    if raw.is_empty() {
+        return None;
+    }
+    let full = cwd.join(raw);
+    let dir = match std::fs::metadata(&full).ok()?.is_dir() {
+        true => full.as_path(),
+        false => full.parent()?,
+    };
+    git::discover_fast(dir).ok()
 }
 
 /// `raw` (absolute, or relative to `cwd`) as a repo-relative path: `None` when it does not
@@ -252,6 +344,8 @@ fn len(v: &Value) -> Option<usize> {
     v.as_str().map(str::len)
 }
 
+/// Writes one `touch` row; `agent` is the hook input's `agent_id`, `None` for the main agent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     state: &State,
     session: &str,
@@ -260,12 +354,13 @@ pub(crate) fn record(
     action: &str,
     path: Option<&str>,
     bytes: Option<usize>,
+    agent: Option<&str>,
 ) -> Result<()> {
     // A lost row on power failure is acceptable for a log; skipping the sync keeps hooks fast.
     state.conn().pragma_update(None, "synchronous", "NORMAL")?;
     state.conn().execute(
-        "INSERT INTO touch(time, session, repo, worktree, tool, action, path, bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO touch(time, session, repo, worktree, tool, action, path, bytes, agent)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             note::now(),
             session,
@@ -274,23 +369,62 @@ pub(crate) fn record(
             tool,
             action,
             path,
-            bytes.map(|b| b as i64)
+            bytes.map(|b| b as i64),
+            agent
         ],
     )?;
     Ok(())
 }
 
-/// The worktree root the hooks last recorded `session` working in, if any: one row read
-/// through the `touch_session` index.
+/// The most sessions a chain of `/clear`s is followed through.
+const CHAIN: usize = 64;
+
+/// The worktree root the hooks last recorded the main agent of `session` working in, if any.
+/// Subagents' rows are left out (M5): one with worktree isolation works in another checkout.
+/// The rows of a session that a `/clear` started after `session` in the same Claude Code
+/// process count too, the newest session first (M3): the hooks get the new id, while the MCP
+/// process asking keeps `session`. A session followed by two such sessions stops the chain
+/// there, since only one of them can be this MCP process's. Each step reads one row through
+/// an index.
 pub(crate) fn last_worktree(state: &State, session: &str) -> Result<Option<String>> {
-    Ok(state
-        .conn()
-        .query_row(
-            "SELECT worktree FROM touch WHERE session = ?1 ORDER BY id DESC LIMIT 1",
-            [session],
-            |r| r.get(0),
-        )
-        .optional()?)
+    let conn = state.conn();
+    let mut chain = vec![session.to_string()];
+    let mut next = conn.prepare_cached(
+        "SELECT DISTINCT session FROM session_start
+         WHERE parent = ?1 AND source = 'clear' LIMIT 2",
+    )?;
+    while chain.len() < CHAIN {
+        let after: Vec<String> = next
+            .query_map([&chain[chain.len() - 1]], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        match after.as_slice() {
+            [one] if !chain.contains(one) => chain.push(one.clone()),
+            _ => break,
+        }
+    }
+    for s in chain.iter().rev() {
+        let found = conn
+            .query_row(
+                "SELECT worktree FROM touch WHERE session = ?1 AND agent IS NULL
+                 ORDER BY id DESC LIMIT 1",
+                [s],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// The worktree the hooks last saw `session`'s main agent working in (`last_worktree`), while
+/// that folder is still its root.
+pub(crate) fn followed(state: &State, session: &str) -> Option<Checkout> {
+    let root = last_worktree(state, session).ok()??;
+    git::discover_fast(Path::new(&root))
+        .ok()
+        .filter(|c| c.root == root)
 }
 
 /// Rows and known bytes through one route (the built-in tools, or the shell).

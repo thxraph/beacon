@@ -24,6 +24,11 @@ const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 const UNFOLLOWED: &str = "The session's folder is not in a git repo; Beacon follows the repo the \
                           session works in once the session has read, searched or edited a file there.";
 
+/// As `UNFOLLOWED`, for a session the hooks cannot follow: its MCP process has no session id
+/// from Claude Code, so no hook row can name it (M11).
+const UNFOLLOWABLE: &str =
+    "The session's folder is not in a git repo; start the session inside the repo you work in.";
+
 /// The most repos the error for a folder holding several served repos names.
 const NAMED: usize = 8;
 
@@ -259,6 +264,9 @@ impl Ops {
             if let Some(root) = params["worktree"].as_str() {
                 text = format!("{text}; {}", self.served.forget_worktree(root));
             }
+            if params["every"] == true {
+                text = format!("{text}; {}", self.served.forget_every());
+            }
             return Ok(Value::String(text));
         }
         if crate::repo::is_method(method) {
@@ -277,7 +285,7 @@ impl Ops {
             method,
             "locate" | "read" | "note" | "schema" | "impact" | "pack"
         ) {
-            return self.answer(method, params, &mut None, &mut None);
+            return self.answer(method, params, &mut None, &mut None, &mut None);
         }
         let start = Instant::now();
         let session = params["session"].as_str().unwrap_or("cli").to_string();
@@ -288,11 +296,24 @@ impl Ops {
         }
         let mut checkout = None;
         let mut full_bytes = None;
-        let result = self.answer(method, params, &mut checkout, &mut full_bytes);
+        let mut root_line = None;
+        let result = self.answer(
+            method,
+            params,
+            &mut checkout,
+            &mut full_bytes,
+            &mut root_line,
+        );
         // A paused or ignored repo's one-line answer is not a call Beacon served.
         if result.is_ok() && checkout.is_none() {
             return result;
         }
+        // Answered from a repo the session's folder is not in: say which (M4).
+        let result = match (result, root_line) {
+            (Ok(Value::String(text)), Some(line)) => Ok(Value::String(format!("{line}\n{text}"))),
+            (Err(e), Some(line)) => Err(anyhow!("{line}\n{e:#}")),
+            (result, _) => result,
+        };
         let mut lap = crate::trace::Lap::start();
         let served = match &result {
             Ok(v) => v.as_str().unwrap_or_default().to_string(),
@@ -412,68 +433,90 @@ impl Ops {
         f(guard.as_ref().expect("opened above"))
     }
 
-    /// The worktree the hooks last saw `session` working in, while that folder is still its
-    /// root; for a session whose folder is in no worktree (decision 0010).
+    /// The worktree the hooks last saw `session`'s main agent working in, while that folder is
+    /// still its root; for a session whose folder is in no worktree (decision 0010).
     fn followed(&self, session: &str) -> Option<Checkout> {
-        let root = self
-            .with_state(|s| crate::hook::last_worktree(s, session))
-            .ok()??;
-        git::discover_fast(Path::new(&root))
-            .ok()
-            .filter(|c| c.root == root)
+        self.with_state(|s| Ok(crate::hook::followed(s, session)))
+            .ok()?
     }
 
     /// For a session whose folder `cwd` is in no worktree and that the hooks have not followed:
-    /// the repo of the repo list whose main worktree is below `cwd`, when it is the only served
-    /// one there or the only one at all (a paused one, refused as from inside it). Otherwise an
-    /// error: naming the served ones when there are several, else `e` and `UNFOLLOWED`. Linked
-    /// worktrees are not counted (decision 0010).
-    fn below(&self, cwd: &str, e: anyhow::Error) -> Result<Checkout> {
-        // Each main root as the list writes it, and whether its repo is served.
-        let mut roots = Vec::new();
-        if let (Ok(list), Ok(folder)) = (self.list(), git::identity(Path::new(cwd))) {
-            let folder = format!("{}/", profile::same_dir(&folder));
-            for entry in &list.repos {
-                if let Some(root) = crate::repo::main_root(&entry.path.replace('\\', "/"))
-                    && profile::same_dir(&root).starts_with(&folder)
-                    && Path::new(&root).is_dir()
-                {
-                    roots.push((root, list.serves(&entry.path)));
-                }
+    /// the repo of the repo list whose main worktree is below `cwd` (`listed_below`), when it
+    /// is the only served one there or the only one at all (a paused one, refused as from
+    /// inside it), with the folder names of the paused ones passed over. Otherwise an error:
+    /// naming the served ones when there are several, the paused ones when all are paused, else
+    /// `e` and why. `follow` says whether the hooks can follow the session at all: the error
+    /// promises the follow only then (M11).
+    fn below(&self, cwd: &str, e: anyhow::Error, follow: bool) -> Result<(Checkout, Vec<String>)> {
+        let roots = self
+            .list()
+            .map(|l| listed_below(&l, cwd))
+            .unwrap_or_default();
+        let pick = |served: bool| -> Vec<&str> {
+            roots
+                .iter()
+                .filter(|r| r.1 == served)
+                .map(|r| r.0.as_str())
+                .collect()
+        };
+        let (served, paused) = (pick(true), pick(false));
+        let names = |many: &[&str]| {
+            let mut names = many[..many.len().min(NAMED)].join(", ");
+            if many.len() > NAMED {
+                names += &format!(", and {} more", many.len() - NAMED);
             }
-        }
-        let served: Vec<&str> = roots.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+            names
+        };
+        let why = if follow { UNFOLLOWED } else { UNFOLLOWABLE };
         let root = match (served.as_slice(), roots.as_slice()) {
             ([one], _) => *one,
             ([], [(one, _)]) => one.as_str(),
-            ([], _) => bail!("{e:#}\n{UNFOLLOWED}"),
+            ([], []) => bail!("{e:#}\n{why}"),
+            ([], _) => bail!(
+                "not inside a git worktree: {cwd}\nThe folder holds {} repos Beacon tracks, all \
+                 paused: {}",
+                paused.len(),
+                names(&paused)
+            ),
             (many, _) => {
-                let mut names = many[..many.len().min(NAMED)].join(", ");
-                if many.len() > NAMED {
-                    names += &format!(", and {} more", many.len() - NAMED);
-                }
+                let then = if follow {
+                    "Read or search any file in the repo you work in, then call again; Beacon \
+                     follows that repo."
+                } else {
+                    "Start the session inside the repo you work in."
+                };
                 bail!(
                     "not inside a git worktree: {cwd}\nThe folder holds {} repos Beacon tracks: \
-                     {names}\nRead or search any file in the repo you work in, then call again; \
-                     Beacon follows that repo.",
-                    many.len()
+                     {}\n{then}",
+                    many.len(),
+                    names(many)
                 )
             }
         };
-        git::discover_fast(Path::new(root))
+        let checkout = git::discover_fast(Path::new(root))
             .ok()
-            .filter(|c| profile::same_dir(&c.root) == profile::same_dir(root))
-            .ok_or_else(|| anyhow!("{e:#}\n{UNFOLLOWED}"))
+            .filter(|c| git::fold(&c.root) == git::fold(root))
+            .ok_or_else(|| anyhow!("{e:#}\n{why}"))?;
+        let passed = match served.len() {
+            1 => paused
+                .iter()
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok((checkout, passed))
     }
 
-    /// Answers one request; `checkout` is set once the caller's worktree is found, and for
-    /// `read` `full_bytes` to the bytes of the whole files its targets resolved to.
+    /// Answers one request; `checkout` is set once the caller's worktree is found, for `read`
+    /// `full_bytes` to the bytes of the whole files its targets resolved to, and `root_line`
+    /// to the line naming the worktree when it was not found from the caller's folder (M4).
     fn answer(
         &self,
         method: &str,
         params: Value,
         checkout_out: &mut Option<Checkout>,
         full_bytes: &mut Option<u64>,
+        root_line: &mut Option<String>,
     ) -> Result<Value> {
         let Some(cwd) = params["cwd"].as_str() else {
             bail!("the request has no cwd");
@@ -481,18 +524,32 @@ impl Ops {
         let mut lap = crate::trace::Lap::start();
         let found = git::discover_fast(Path::new(cwd));
         lap.lap("discover");
+        // The MCP process sends `follow: false` when Claude Code gave it no session id.
+        let follow = params["follow"] != false;
         let checkout = match (found, params["session"].as_str()) {
             (Ok(c), _) => c,
             (Err(e), None) => return Err(e),
             (Err(e), Some(session)) => {
-                let followed = self.followed(session);
+                let followed = if follow { self.followed(session) } else { None };
                 lap.lap("follow");
                 match followed {
-                    Some(c) => c,
+                    Some(c) => {
+                        *root_line = Some(format!("repo root: {}", c.root));
+                        c
+                    }
                     None => {
-                        let below = self.below(cwd, e);
+                        let below = self.below(cwd, e, follow);
                         lap.lap("below");
-                        below?
+                        let (c, paused) = below?;
+                        *root_line = Some(match paused.is_empty() {
+                            true => format!("repo root: {}", c.root),
+                            false => format!(
+                                "repo root: {} (the one active repo here; paused: {})",
+                                c.root,
+                                paused.join(", ")
+                            ),
+                        });
+                        c
                     }
                 }
             }
@@ -875,6 +932,42 @@ impl Inner {
     }
 }
 
+/// The main worktree roots of the listed repos below the folder `cwd`, each with whether its
+/// repo is served (decision 0010). Only main worktrees count, not linked ones. Paths compare
+/// by `git::fold`: on Linux by case too (M12). None when `cwd` is the user's home folder or a
+/// filesystem root (M12): a session started there may work anywhere, and a lone repo far below
+/// says nothing about where.
+pub(crate) fn listed_below(list: &crate::registry::List, cwd: &str) -> Vec<(String, bool)> {
+    let Ok(folder) = git::identity(Path::new(cwd)) else {
+        return Vec::new();
+    };
+    let home = dirs::home_dir().and_then(|h| git::identity(&h).ok());
+    if !may_guess_from(&folder, home.as_deref()) {
+        return Vec::new();
+    }
+    let prefix = format!("{}/", git::fold(folder.trim_end_matches('/')));
+    list.repos
+        .iter()
+        .filter_map(|entry| {
+            let root = crate::repo::main_root(&entry.path.replace('\\', "/"))?;
+            (git::fold(&root).starts_with(&prefix) && Path::new(&root).is_dir())
+                .then(|| (root, list.serves(&entry.path)))
+        })
+        .collect()
+}
+
+/// Whether a repo below `folder` (as `git::identity` writes it) may be guessed: not when it is
+/// `home` or a filesystem root (`/`, `C:/`, `//server/share`).
+fn may_guess_from(folder: &str, home: Option<&str>) -> bool {
+    let f = folder.trim_end_matches('/');
+    let drive = f.len() == 2 && f.as_bytes()[1] == b':';
+    let share = f
+        .strip_prefix("//")
+        .is_some_and(|rest| rest.split('/').filter(|s| !s.is_empty()).count() <= 2);
+    let root = f.is_empty() || drive || share;
+    !root && home.is_none_or(|h| git::fold(h.trim_end_matches('/')) != git::fold(f))
+}
+
 /// How `beacon index` and `beacon status` name an untracked folder the sync left out.
 fn left_out_line(folder: &str) -> String {
     format!(
@@ -896,6 +989,43 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Fourth audit M12: no guess from the home folder or a filesystem root; folders below
+    /// them are fine.
+    #[test]
+    fn m12_no_guess_from_the_home_folder_or_a_filesystem_root() {
+        let home = Some("C:/Users/me");
+        for root in [
+            "/",
+            "C:/",
+            "c:",
+            "//server/share",
+            "//server/share/",
+            "C:/Users/me",
+        ] {
+            assert!(!may_guess_from(root, home), "{root}");
+        }
+        assert!(!may_guess_from("c:/users/ME/", home));
+        assert!(!may_guess_from("/home/me", Some("/home/me")));
+        for below in [
+            "C:/Users/me/ws",
+            "/home/me/ws",
+            "//server/share/ws",
+            "D:/ws",
+        ] {
+            assert!(may_guess_from(below, home), "{below}");
+        }
+        // On Linux a folder that differs in case is another folder.
+        assert!(may_guess_from("/home/Me", Some("/home/me")));
+    }
+
+    /// Fourth audit M12: paths compare by case unless they are Windows paths.
+    #[test]
+    fn m12_paths_compare_by_case_except_windows_ones() {
+        assert_ne!(git::fold("/data/Work/x"), git::fold("/data/work/x"));
+        assert_eq!(git::fold("C:/Work/x"), git::fold("c:/work/X"));
+        assert_eq!(git::fold("//Server/Share"), git::fold("//server/share"));
     }
 
     /// Import graphs share the bound of the symbol graphs, and a prune that removes a worktree

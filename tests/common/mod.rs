@@ -51,14 +51,30 @@ pub const HOOK_WAIT: Option<&str> = Some("10000");
 /// hook waits that many milliseconds for the daemon instead of its 150. Asserts it exited 0
 /// with nothing on stderr.
 pub fn hook(home: &Path, event: &str, stdin: &str, wait: Option<&str>) -> Output {
+    hook_in(home, event, stdin, wait, None)
+}
+
+/// As `hook`, run as a hook of the Claude Code process `pid` (`CLAUDE_PID`); without one, the
+/// variable is cleared, so a run inside Claude Code does not pass on its own.
+pub fn hook_in(
+    home: &Path,
+    event: &str,
+    stdin: &str,
+    wait: Option<&str>,
+    pid: Option<u32>,
+) -> Output {
     let mut cmd = Command::new(exe());
     cmd.args(["hook", event])
         .env("BEACON_HOME", home)
+        .env_remove("CLAUDE_PID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(ms) = wait {
         cmd.env("BEACON_TEST_HOOK_WAIT_MS", ms);
+    }
+    if let Some(pid) = pid {
+        cmd.env("CLAUDE_PID", pid.to_string());
     }
     let mut child = cmd.spawn().unwrap();
     child

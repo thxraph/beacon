@@ -78,6 +78,19 @@ ALTER TABLE ledger ADD COLUMN full_bytes INTEGER;
     "
 CREATE INDEX touch_session ON touch(session);
 ",
+    "
+ALTER TABLE touch ADD COLUMN agent TEXT;
+CREATE TABLE session_start(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time INTEGER NOT NULL,
+    session TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    parent TEXT
+);
+CREATE INDEX session_start_pid ON session_start(pid);
+CREATE INDEX session_start_parent ON session_start(parent);
+",
 ];
 
 pub struct State {
@@ -464,7 +477,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let ids: Vec<i64> = state
             .conn
             .prepare("SELECT id FROM ledger ORDER BY id")
@@ -524,7 +537,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let rows: i64 = state
             .conn
             .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
@@ -562,7 +575,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 6);
+        assert_eq!(count("PRAGMA user_version"), 7);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(
             count("SELECT COUNT(*) FROM note WHERE text = 'next: tests'"),
@@ -603,7 +616,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 6);
+        assert_eq!(count("PRAGMA user_version"), 7);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM note WHERE text = 'keep it'"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM touch WHERE path = 'a.ts'"), 1);
@@ -638,7 +651,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 6);
+        assert_eq!(count("PRAGMA user_version"), 7);
         assert_eq!(
             count("SELECT COUNT(*) FROM ledger WHERE full_bytes IS NULL"),
             1
@@ -684,7 +697,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 6);
+        assert_eq!(count("PRAGMA user_version"), 7);
         assert_eq!(count("SELECT COUNT(*) FROM touch"), 4);
         let last = |s: &str| crate::hook::last_worktree(&state, s).unwrap();
         assert_eq!(last("s1").as_deref(), Some("/c"));
@@ -695,7 +708,8 @@ mod tests {
             .conn
             .prepare(
                 "EXPLAIN QUERY PLAN
-                 SELECT worktree FROM touch WHERE session = 's1' ORDER BY id DESC LIMIT 1",
+                 SELECT worktree FROM touch WHERE session = 's1' AND agent IS NULL
+                 ORDER BY id DESC LIMIT 1",
             )
             .unwrap()
             .query_map([], |r| r.get(3))
@@ -704,6 +718,81 @@ mod tests {
             .unwrap();
         assert!(plan.iter().any(|p| p.contains("touch_session")), "{plan:?}");
         assert!(!plan.iter().any(|p| p.contains("TEMP B-TREE")), "{plan:?}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Step 7 (fourth audit M3, M5): `touch.agent` and `session_start`. The follow takes the
+    /// main agent's rows only, and the rows of the sessions a `/clear` started after it in the
+    /// same Claude Code process, newest first.
+    #[test]
+    fn step_7_follows_the_main_agent_and_sessions_after_a_clear() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-v6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        let v6 = Connection::open(&path).unwrap();
+        for step in &STEPS[..6] {
+            v6.execute_batch(step).unwrap();
+        }
+        v6.pragma_update(None, "user_version", 6).unwrap();
+        v6.execute(
+            "INSERT INTO touch(time, session, repo, worktree, tool, action)
+             VALUES (1, 'old', '/r/.git', '/old', 'Read', 'read')",
+            [],
+        )
+        .unwrap();
+        drop(v6);
+
+        let state = State::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("PRAGMA user_version"), 7);
+        let last = |s: &str| crate::hook::last_worktree(&state, s).unwrap();
+        // A row written before the step counts as the main agent's.
+        assert_eq!(last("old").as_deref(), Some("/old"));
+        let touch = |session: &str, worktree: &str, agent: Option<&str>| {
+            state
+                .conn
+                .execute(
+                    "INSERT INTO touch(time, session, repo, worktree, tool, action, agent)
+                     VALUES (1, ?1, '/r/.git', ?2, 'Read', 'read', ?3)",
+                    params![session, worktree, agent],
+                )
+                .unwrap();
+        };
+        let start = |session: &str, pid: i64, source: &str, parent: Option<&str>| {
+            state
+                .conn
+                .execute(
+                    "INSERT INTO session_start(time, session, pid, source, parent)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    params![session, pid, source, parent],
+                )
+                .unwrap();
+        };
+        // M5: a subagent's newer row does not take over the main agent's.
+        touch("s1", "/main", None);
+        touch("s1", "/isolated", Some("agent-1"));
+        assert_eq!(last("s1").as_deref(), Some("/main"));
+        // M3: after a clear, the new session's rows win; before it has any, the old ones.
+        start("s1", 7, "startup", None);
+        start("s2", 7, "clear", Some("s1"));
+        assert_eq!(last("s1").as_deref(), Some("/main"));
+        touch("s2", "/after", None);
+        assert_eq!(last("s1").as_deref(), Some("/after"));
+        start("s3", 7, "clear", Some("s2"));
+        touch("s3", "/third", None);
+        assert_eq!(last("s1").as_deref(), Some("/third"));
+        // The new session itself does not look back.
+        assert_eq!(last("s2").as_deref(), Some("/third"));
+        assert_eq!(last("s3").as_deref(), Some("/third"));
+        // Two sessions after one: which is this MCP process's cannot be told; stop before.
+        start("t1", 9, "startup", None);
+        touch("t1", "/t", None);
+        start("t2", 9, "clear", Some("t1"));
+        start("u2", 9, "clear", Some("t1"));
+        touch("t2", "/t2", None);
+        assert_eq!(last("t1").as_deref(), Some("/t"));
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -633,6 +633,48 @@ fn pre_tool_notes_a_whole_read_of_a_large_code_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Fourth audit M1: a session whose folder is in no repo gets the note beside a whole read or a
+/// search of a file in a repo below it, and the logged row names that repo and, M5, the
+/// subagent that asked.
+#[test]
+fn m1_pre_tool_from_a_folder_outside_git_uses_the_repo_of_the_path() {
+    let (dir, repo, home) = pre_setup("pre-parent");
+    let _guard = common::Guard(home.clone());
+    let big = s(&repo.join("packages/users/src/big.ts"));
+    let read = json!({"file_path": big});
+    let note = note_of(pre(
+        &home,
+        &pre_input("p1", Some("agent-3"), &dir, "Read", read),
+    ));
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has 600 lines.")),
+        "{note:?}"
+    );
+    let grep = json!({"pattern": "formatRow", "path": s(&repo.join("packages"))});
+    let note = note_of(pre(&home, &pre_input("p2", None, &dir, "Grep", grep)));
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.starts_with("Beacon knows formatRow:")),
+        "{note:?}"
+    );
+    let conn = Connection::open(home.join("state.db")).unwrap();
+    let logged: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT worktree, agent FROM touch WHERE action = 'hint' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let root = discover(&repo).unwrap().root;
+    assert_eq!(
+        logged,
+        [(root.clone(), Some("agent-3".to_string())), (root, None)]
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn pre_tool_notes_are_capped_per_session_and_agent() {
     let (dir, repo, home) = pre_setup("pre-limits");

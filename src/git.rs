@@ -70,6 +70,19 @@ pub fn identity(path: &Path) -> Result<String> {
     Ok(s.replace('\\', "/"))
 }
 
+/// `path` (with `/`) as two paths are compared: in lower case when it starts with a drive
+/// letter or is a UNC path (`//server/...`), the Windows forms, whose names ignore case; as it
+/// is otherwise, since Linux names do not.
+pub fn fold(path: &str) -> String {
+    let b = path.as_bytes();
+    let drive = b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
+    if drive || path.starts_with("//") {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
 /// The checkout's current branch name, or `detached:<root>` when HEAD is detached.
 pub fn branch(c: &Checkout) -> Result<String> {
     Ok(match open(c)?.head_name()? {

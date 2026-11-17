@@ -30,12 +30,15 @@ struct View<'a> {
     worktree: i64,
     files: store::SharedFiles,
     reader: Reader,
+    /// The worktree's root, for targets given as absolute paths.
+    root: String,
 }
 
 fn open<'a>(store: &'a Store, checkout: &Checkout) -> Result<View<'a>> {
     let worktree = worktree(store, checkout)?;
     Ok(View {
         store,
+        root: checkout.root.clone(),
         worktree,
         files: store::files_shared(store, worktree)?,
         reader: SharedReader::open(checkout)?.reader(),
@@ -183,6 +186,21 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
 
     let listed = |path: &str| v.files.iter().any(|f| f.path == path);
 
+    // An absolute path inside the worktree, as the built-in tools write paths, is read as its
+    // repo-relative path (fourth audit M8).
+    let rel;
+    let t = match relative(&v.root, &t.target)? {
+        Some(target) => {
+            rel = Target {
+                target,
+                symbol: t.symbol.clone(),
+                budget: t.budget,
+            };
+            &rel
+        }
+        None => t,
+    };
+
     // `path#symbol`, as task packs write it, unless the whole target names a file.
     let split;
     let t = if t.symbol.is_none()
@@ -231,14 +249,14 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
                 return Err(e);
             }
             let folder = format!("{path}/");
-            if !listed(path) && v.files.iter().any(|f| f.path.starts_with(&folder)) {
+            if listed(path) {
+                whole(path)
+            } else if let Some(p) = line(&t.target)? {
+                p
+            } else if v.files.iter().any(|f| f.path.starts_with(&folder)) {
                 bail!("{path} is a folder, not a file");
-            }
-            Pointer {
-                path: path.to_string(),
-                start: 1,
-                end: usize::MAX,
-                hash: None,
+            } else {
+                whole(path)
             }
         }
     };
@@ -253,6 +271,68 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
             load(v, f, start, end, "  (moved)", None, budget)
         }
         _ => load(v, f, p.start, p.end, "", None, budget),
+    }
+}
+
+/// The pointer to the whole file `path`, `path:1-<last line>`.
+fn whole(path: &str) -> Pointer {
+    Pointer {
+        path: path.to_string(),
+        start: 1,
+        end: usize::MAX,
+        hash: None,
+    }
+}
+
+/// `target` with the worktree `root` taken off when it starts with an absolute path (`/...`,
+/// `C:/...`, `\` or `/` alike) inside the worktree; `None` when it does not start with an
+/// absolute path; an error when that path lies outside the worktree. Drive-letter and UNC
+/// paths compare ignoring case (`git::fold`).
+fn relative(root: &str, target: &str) -> Result<Option<String>> {
+    let t = target.trim().replace('\\', "/");
+    let b = t.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+    if !drive && !t.starts_with('/') {
+        return Ok(None);
+    }
+    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let n = prefix.len();
+    if t.len() > n
+        && t.is_char_boundary(n)
+        && crate::git::fold(&t[..n]) == crate::git::fold(&prefix)
+    {
+        return Ok(Some(t[n..].to_string()));
+    }
+    if crate::git::fold(t.trim_end_matches('/')) == crate::git::fold(&prefix[..n - 1]) {
+        bail!("{t} is the worktree's root folder, not a file");
+    }
+    bail!("{t} is outside this worktree ({root})")
+}
+
+/// `path:N` (as `grep -n` and editors name a line) as the pointer `path:N-N` (fourth audit
+/// M7); for another target ending in `:` and only digits or `-` (`path:10-`, `path:`), an
+/// error naming the forms `read` takes; `None` for anything else.
+fn line(target: &str) -> Result<Option<Pointer>> {
+    let location = target.trim().split("  ").next().unwrap_or("");
+    let location = location.split(" [").next().unwrap_or("").trim();
+    let Some((path, range)) = location.rsplit_once(':') else {
+        return Ok(None);
+    };
+    if path.is_empty() || !range.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        return Ok(None);
+    }
+    match range.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(Some(Pointer {
+            path: pointer::normalize(path),
+            start: n,
+            end: n,
+            hash: None,
+        })),
+        _ => bail!(
+            "not a pointer or a file: {:?}; read takes path:start-end, path:line, a path or \
+             path#symbol",
+            target.trim()
+        ),
     }
 }
 
@@ -373,16 +453,25 @@ fn load(
             bail!("{} changed since the last refresh; try again", f.path);
         }
     };
+    // A plain path, read whole: only a text file (M10), and an empty one is no error (M9).
+    let whole = start == 1 && end == usize::MAX;
+    if whole && bytes[..bytes.len().min(8192)].contains(&0) {
+        bail!("{} is not a text file (it holds NUL bytes)", f.path);
+    }
+    if whole && std::str::from_utf8(&bytes).is_err() {
+        bail!("{} is not a text file (it is not UTF-8)", f.path);
+    }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let count = text.lines().count();
-    if start > count {
+    let empty = whole && count == 0;
+    if start > count && !empty {
         bail!("{} has only {count} lines", f.path);
     }
     Ok(Resolved {
         file: f.clone(),
         start,
         end: end.min(count),
-        note,
+        note: if empty { "  (empty file)" } else { note },
         more,
         budget,
         text,

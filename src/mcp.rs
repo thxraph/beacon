@@ -127,24 +127,39 @@ fn initialize(requested: Option<&str>, served: bool) -> Value {
     out
 }
 
-/// Whether Beacon serves the repo of `cwd` by the repo list, read once at start. A folder
-/// outside git, or a list that cannot be read, counts as served: the daemon reports those, and
-/// for a folder outside git finds the repo per call from the hooks' rows for the session.
-fn serves(home: &Path, cwd: &str) -> bool {
+/// Whether Beacon serves the repo of `cwd` by the repo list, read once at start; a list that
+/// cannot be read counts as served, and the daemon reports it. A folder outside git is served
+/// only when the daemon could answer from it (decision 0010, fourth audit M6): a served listed
+/// repo lies below it, or the hooks already followed `session` (an id Claude Code gave).
+fn serves(home: &Path, cwd: &str, session: Option<&str>) -> bool {
+    let list = crate::registry::load(home);
     let Ok(c) = crate::git::discover_fast(Path::new(cwd)) else {
-        return true;
+        let Ok(list) = list else {
+            return true;
+        };
+        let below = crate::ops::listed_below(&list, cwd);
+        return below.iter().any(|(_, served)| *served)
+            || session.is_some_and(|s| {
+                crate::state::State::open_read_only(&home.join("state.db"))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|state| crate::hook::followed(&state, s).is_some())
+            });
     };
-    crate::registry::load(home).map_or(true, |l| l.serves(&c.common_dir))
+    list.map_or(true, |l| l.serves(&c.common_dir))
 }
 
-/// The session id: Claude Code's `CLAUDE_CODE_SESSION_ID` if set, else 16 hex characters
-/// from a randomly keyed hash of the pid and the time.
+/// The session id Claude Code gave in `CLAUDE_CODE_SESSION_ID`, if any.
+fn given_session_id() -> Option<String> {
+    std::env::var("CLAUDE_CODE_SESSION_ID")
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+/// A session id when Claude Code gave none: 16 hex characters from a randomly keyed hash of
+/// the pid and the time.
 fn session_id() -> String {
-    if let Ok(id) = std::env::var("CLAUDE_CODE_SESSION_ID")
-        && !id.trim().is_empty()
-    {
-        return id.trim().to_string();
-    }
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u32(std::process::id());
     h.write_u128(
@@ -171,6 +186,8 @@ struct Server {
     home: PathBuf,
     cwd: String,
     session: String,
+    /// Whether Claude Code gave the session id, so that the hooks' rows can name it.
+    given: bool,
     client: Option<Client>,
     /// Whether the session's repo is served; when not, no instructions and no tools.
     served: bool,
@@ -181,11 +198,13 @@ pub fn serve(home: PathBuf) -> Result<()> {
     // Before an upgrade can replace the executable (see `own_exe`).
     let _ = crate::client::own_exe();
     let cwd = cwd()?;
+    let given = given_session_id();
     let mut server = Server {
-        served: serves(&home, &cwd),
+        served: serves(&home, &cwd, given.as_deref()),
         home,
         cwd,
-        session: session_id(),
+        session: given.clone().unwrap_or_else(session_id),
+        given: given.is_some(),
         client: None,
     };
     let mut input = std::io::stdin().lock();
@@ -292,6 +311,9 @@ impl Server {
     fn forward(&mut self, method: &str, mut params: Value) -> Result<String> {
         params["cwd"] = json!(self.cwd);
         params["session"] = json!(self.session);
+        if !self.given {
+            params["follow"] = json!(false);
+        }
         let reused = self.client.is_some();
         let result = self.connected()?.call(method, params.clone());
         let result = match result {
