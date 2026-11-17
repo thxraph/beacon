@@ -123,7 +123,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
 - `src/misses.rs`: `beacon misses`: from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON.
 - `src/report.rs`: Markdown table, number and byte-size formatting, the ISO time, percentile helpers and the JSON accessors shared by the reports and `beacon stats`.
-- `src/rules.rs`: the rules the pre-tool hook and `beacon misses` share: what counts as a search for one plain name and as a whole read of one file, the options that take a value per search command, and the limits (name length, 16 KB, 5 definitions).
+- `src/rules.rs`: the rules the hooks and `beacon misses` share: what counts as a search for one plain name and as a whole read of one file, the options that take a value per search command, shell words with their `cd` targets, Git Bash paths, and the limits (name length, 16 KB, 5 definitions).
 - `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
 - `src/home.rs`: Beacon's state folder: `BEACON_HOME` (an absolute path, else an error) or `~/.beacon`.
 - `src/ipc.rs`: the daemon's local socket name per Beacon home, and listen and connect through `interprocess`.
