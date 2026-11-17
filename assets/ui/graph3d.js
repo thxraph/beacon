@@ -126,12 +126,16 @@ window.beaconGraph3d = (function () {
     gridF: HEAD + FOG + 'in float vA; in float vZ; uniform float uFade; uniform vec3 uCol; out vec4 o;' +
       'void main() { float a = vA * (1.0 - fogAt(vZ) * 0.9) * uFade; o = vec4(uCol * a, a); }',
     // Groups: a translucent shell, brightest at its outline, drawn in front of what it holds:
-    // placed and sized at its centre's depth (as picking and the names take it), with only its
-    // depth value that of its near side.
+    // a disc through its centre facing the eye, as wide as the cone from the eye that touches the
+    // sphere, so its edge is the sphere's true outline in perspective (what picking takes, see
+    // `shellRim`; G8 of the fourth audit), with only its depth value that of its near side. From
+    // inside the sphere, where it has no outline, the disc reaches 76 degrees around the centre.
     shellV: HEAD + 'layout(location=0) in vec2 aQ; layout(location=1) in vec4 aPos; layout(location=2) in vec3 aCol; layout(location=3) in float aState;' +
       'uniform mat4 uView, uProj; out vec2 vQ; out vec3 vCol; out float vZ; out float vS;' +
       'void main() { vec4 c = uView * vec4(aPos.xyz, 1.0); vQ = aQ; vCol = aCol; vZ = -c.z; vS = aState;' +
-      ' vec4 p = uProj * vec4(c.xy + aQ * aPos.w, c.z, 1.0); vec4 f = uProj * vec4(0.0, 0.0, min(c.z + aPos.w * 0.98, -1e-3), 1.0);' +
+      ' float D = max(length(c.xyz), 1e-6); vec3 n = c.xyz / D, u = vec3(n.z, 0.0, -n.x); u = length(u) < 1e-4 ? vec3(1.0, 0.0, 0.0) : normalize(u);' +
+      ' float t = D * min(aPos.w / sqrt(max(D * D - aPos.w * aPos.w, 1e-6)), 4.0);' +
+      ' vec4 p = uProj * vec4(c.xyz + (aQ.x * u + aQ.y * cross(n, u)) * t, 1.0); vec4 f = uProj * vec4(0.0, 0.0, min(c.z + aPos.w * 0.98, -1e-3), 1.0);' +
       ' p.z = f.z / f.w * p.w; gl_Position = p; }',
     shellF: HEAD + FOG + 'in vec2 vQ; in vec3 vCol; in float vZ; in float vS; uniform float uFade, uMix; out vec4 o;' +
       'void main() { float d2 = dot(vQ, vQ); if (d2 > 1.0) discard; float nz = sqrt(1.0 - d2);' +
@@ -328,8 +332,9 @@ window.beaconGraph3d = (function () {
 
   // ---- a view: one scene on the shared canvas ----
   // opts: {label, nodes, edges, groups, marks, loops, chart, labels, angle, fit, edgeMode,
-  // stepChooses, edgeQuiet, stats, onChoice, onClear, onLost, onSlow}. `onSlow(on)` hears when the
-  // scene goes still because frames come too slowly, and when Turn undoes it. `onChoice(i)` hears every change of
+  // stepChooses, edgeQuiet, stats, onChoice, onClear, onLost, onSlow, inset}. `onSlow(on)` hears when the
+  // scene goes still because frames come too slowly, and when Turn undoes it. `inset()` gives the
+  // CSS pixels at the top of the canvas that the page covers, which the fits keep clear. `onChoice(i)` hears every change of
   // the chosen node (-1: none). `fit` lists the nodes the opening view frames
   // (default all); `edgeQuiet` (0 to 1) draws unlit edges quieter; `stats` is handed back by
   // inspect(). `loops` are closed lines through [x, y, z] points (orbits); `chart: false`
@@ -542,10 +547,14 @@ window.beaconGraph3d = (function () {
       .concat(opts.fit ? [] : groups.map((g) => [g.x, g.y, g.z, g.r]), opts.fit ? [] : marks.map((k) => [k.x, k.y, k.z, 0]));
     if (!framed.length) framed.push([mid[0], mid[1], mid[2], 10]);
     // The camera (target and distance) at which the framed points fill the canvas seen from
-    // (yaw, pitch), less a margin for labels: the projected extent is centred, not the box.
+    // (yaw, pitch), less a margin for labels and what the page lays over the top (`inset`): the
+    // projected extent is centred in what is left, not the box. In view units, the extent may
+    // reach `up` above the middle of the canvas and `down` below it.
     function fitView(yaw, pitch) {
       const cy = Math.cos(yaw), sy = Math.sin(yaw), sp = Math.sin(pitch), cp = Math.cos(pitch);
-      const tx = TAN * W / H * Math.max(0.3, 1 - 2 * 70 / W), ty = TAN * Math.max(0.3, 1 - 2 * 28 / H);
+      const top = opts.inset ? Math.min(opts.inset(), H / 2) : 0;
+      const tx = TAN * W / H * Math.max(0.3, 1 - 2 * 70 / W), down = TAN * Math.max(0.3, 1 - 2 * 28 / H);
+      const up = Math.max(0.3 * TAN, down - 2 * TAN * top / H), ym = (up - down) / 2;
       const pts = framed.map(([x, y, z, s]) => {
         const qx = x - mid[0], qy = y - mid[1], qz = z - mid[2];
         return [cy * qx - sy * qz, -sp * sy * qx + cp * qy - sp * cy * qz, cp * sy * qx + sp * qy + cp * cy * qz, s];
@@ -553,14 +562,14 @@ window.beaconGraph3d = (function () {
       let a = 0, b = 0, d = 10;
       for (let it = 0; it < 4; it++) {
         d = 10;
-        for (const [px, py, pz, s] of pts) d = Math.max(d, (Math.abs(px - a) + s) / tx + pz + s, (Math.abs(py - b) + s) / ty + pz + s);
+        for (const [px, py, pz, s] of pts) d = Math.max(d, (Math.abs(px - a) + s) / tx + pz + s, (py - b + s) / up + pz + s, (b - py + s) / down + pz + s);
         let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
         for (const [px, py, pz, s] of pts) {
           const k = 1 / Math.max(1e-3, d - pz);
           x0 = Math.min(x0, (px - a - s) * k); x1 = Math.max(x1, (px - a + s) * k);
           y0 = Math.min(y0, (py - b - s) * k); y1 = Math.max(y1, (py - b + s) * k);
         }
-        a += (x0 + x1) / 2 * d; b += (y0 + y1) / 2 * d;
+        a += (x0 + x1) / 2 * d; b += ((y0 + y1) / 2 - ym) * d;
       }
       const t = [mid[0] + cy * a - sp * sy * b, mid[1] + cp * b, mid[2] - sy * a - sp * cy * b];
       return { t: t, d: d * 1.02 };
@@ -604,6 +613,29 @@ window.beaconGraph3d = (function () {
       return [(cx / w * 0.5 + 0.5) * W, (0.5 - cy / w * 0.5) * H, w];
     }
     const pxPerUnit = (w) => H / 2 / TAN / w;
+    const toView = (x, y, z) => [0, 1, 2].map((k) => V[k] * x + V[4 + k] * y + V[8 + k] * z + V[12 + k]);
+    // The angular size (radius over distance) of a group whose shell, as drawn, holds the canvas
+    // point (x, y), else Infinity: the ray through the point passes within its radius of its
+    // centre, in front of the eye (the shell's outline is the sphere's true outline).
+    function shellAt(g, x, y) {
+      const c = toView(g.x, g.y, g.z), X = (2 * x / W - 1) * TAN * W / H, Y = (1 - 2 * y / H) * TAN;
+      const along = c[0] * X + c[1] * Y - c[2], D2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+      return along > 0 && D2 - along * along / (X * X + Y * Y + 1) <= g.r * g.r ? g.r / Math.sqrt(D2) : Infinity;
+    }
+    // The shell's outline as the shader draws it (the rim of its disc), `k` points on the canvas;
+    // null when part of it is behind the eye. For inspect().
+    function shellRim(g, k) {
+      const c = toView(g.x, g.y, g.z), D = Math.max(Math.hypot(c[0], c[1], c[2]), 1e-6), n = c.map((q) => q / D);
+      const l = Math.hypot(n[2], n[0]), u = l < 1e-4 ? [1, 0, 0] : [n[2] / l, 0, -n[0] / l];
+      const v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+      const t = D * Math.min(g.r / Math.sqrt(Math.max(D * D - g.r * g.r, 1e-6)), 4), out = [];
+      for (let j = 0; j < k; j++) {
+        const a = j / k * 2 * Math.PI, q = [0, 1, 2].map((m) => c[m] + (Math.cos(a) * u[m] + Math.sin(a) * v[m]) * t);
+        if (q[2] > -1e-3) return null;
+        out.push([(P[0] * q[0] / -q[2] * 0.5 + 0.5) * W, (0.5 - P[5] * q[1] / -q[2] * 0.5) * H]);
+      }
+      return out;
+    }
     const fogNear = () => cam.d - rad * 0.35, fogFar = () => cam.d + rad * 1.5;
     const fogAt = (z) => { const f = clamp((z - fogNear()) / (fogFar() - fogNear()), 0, 1); return f * f * (3 - 2 * f); };
 
@@ -808,10 +840,8 @@ window.beaconGraph3d = (function () {
       let size = Infinity;
       groups.forEach((g) => {
         if (g.hub === undefined || !nodes[g.hub].title) return;
-        const p = project(g.x, g.y, g.z);
-        if (!p) return;
-        const pr = g.r * pxPerUnit(p[2]);
-        if (Math.hypot(p[0] - x, p[1] - y) <= pr && pr < size) { size = pr; best = g.hub; }
+        const s = shellAt(g, x, y);
+        if (s < size) { size = s; best = g.hub; }
       });
       return best;
     }
@@ -1252,7 +1282,13 @@ window.beaconGraph3d = (function () {
             const p = style[i * S + 3] > 0 ? project(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]) : null;
             return { label: d.label || null, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null, r: p ? style[i * S + 3] * pxPerUnit(p[2]) : 0 };
           }),
-          groups: groups.map((g) => { const p = project(g.x, g.y, g.z); return { label: g.label || null, hub: g.hub === undefined ? null : g.hub, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null, r: p ? g.r * pxPerUnit(p[2]) : 0 }; }),
+          // A group's outline: 48 points of the shell's drawn edge (null when part is behind the
+          // eye), and `r` the furthest of them from its projected centre.
+          groups: groups.map((g) => {
+            const p = project(g.x, g.y, g.z), rim = p ? shellRim(g, 48) : null;
+            return { label: g.label || null, hub: g.hub === undefined ? null : g.hub, x: p ? b.left + p[0] : null, y: p ? b.top + p[1] : null,
+              r: rim ? Math.max(...rim.map((q) => Math.hypot(q[0] - p[0], q[1] - p[1]))) : 0, outline: rim ? rim.map((q) => [b.left + q[0], b.top + q[1]]) : null };
+          }),
           labels: labelHits.map(([q, i]) => ({ node: i, x: b.left + (q[0] + q[2]) / 2, y: b.top + (q[1] + q[3]) / 2 })),
           lit: lit ? lit.length : 0, ring: nodes.map((d, i) => style[i * S + 5]).filter((x) => x > 0).length, edgesShown: estate.filter((x) => x > 0.5).length };
       },
