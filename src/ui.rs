@@ -56,30 +56,62 @@ pub fn resume(ops: &Arc<Ops>) {
     }
 }
 
+/// The ports a new address is picked from: below the dynamic ranges Windows (49152 and up,
+/// where Hyper-V and WSL reserve blocks at boot) and Linux (32768 and up) hand out.
+pub const PORTS: std::ops::RangeInclusive<u16> = 20000..=32767;
+
+/// A listener on a random free port of `PORTS` (50 tries), else on one the system picks. A
+/// port where something answers is skipped: on Windows binding `127.0.0.1` beside another
+/// program's `0.0.0.0` on the same port succeeds and would take that program's local traffic.
+fn listen_new() -> Result<Server> {
+    let span = u32::from(PORTS.end() - PORTS.start()) + 1;
+    for _ in 0..50 {
+        let n = getrandom::u32().map_err(|e| anyhow!("no random port: {e}"))?;
+        let port = PORTS.start() + (n % span) as u16;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+            .is_ok()
+        {
+            continue;
+        }
+        if let Ok(server) = Server::http(addr) {
+            return Ok(server);
+        }
+    }
+    Server::http("127.0.0.1:0").map_err(|e| anyhow!("cannot listen: {e}"))
+}
+
+/// A new token: 32 bytes from the system's random source, in hex.
+fn new_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("no random token: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The page's address, starting the listener the first time: `http://127.0.0.1:<port>/?t=<token>`.
-/// The port and token are the remembered ones when there are; a remembered port taken by
-/// something else is replaced by one the system picks.
+/// The port and token are the remembered ones when there are. A remembered port taken by
+/// something else is replaced by a new port with a new token (S1, fourth audit): whatever holds
+/// the old port may have been sent the old token by a bookmark or an open tab, so the old token
+/// must not open the page at its new address.
 pub fn start(ops: &Arc<Ops>) -> Result<String> {
     let mut guard = ops.ui.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(url) = guard.as_ref() {
         return Ok(url.clone());
     }
     let log = ops.home().join("daemon.log");
-    let any = || Server::http("127.0.0.1:0").map_err(|e| anyhow!("cannot listen: {e}"));
     let saved = recall(ops.home());
     let (server, token) = match &saved {
         Some((port, token)) => match Server::http(("127.0.0.1", *port)) {
             Ok(server) => (server, token.clone()),
             Err(e) => {
-                crate::daemon::write_log(&log, &format!("ui port {port} is not free: {e}"));
-                (any()?, token.clone())
+                crate::daemon::write_log(
+                    &log,
+                    &format!("ui port {port} is not free: {e}; moving the page with a new token"),
+                );
+                (listen_new()?, new_token()?)
             }
         },
-        None => {
-            let mut bytes = [0u8; 32];
-            getrandom::fill(&mut bytes).map_err(|e| anyhow!("no random token: {e}"))?;
-            (any()?, bytes.iter().map(|b| format!("{b:02x}")).collect())
-        }
+        None => (listen_new()?, new_token()?),
     };
     let port = server
         .server_addr()
