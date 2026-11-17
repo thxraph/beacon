@@ -368,6 +368,7 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
         // The same content as three.rs: one distinct content.
         ("src/copy.rs", "fn three() {}\n"),
         ("tools/run.py", "def run():\n    pass\n"),
+        ("web/index.php", "<?php\nfunction index() {}\n"),
         // A test file without an extension: indexed, stored with no language.
         ("tests/runner", "run all\n"),
     ] {
@@ -380,7 +381,7 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
     ops.handle("index", json!({"cwd": repo.to_string_lossy()}))
         .unwrap();
     let v = ops.handle("stats.overview", json!({})).unwrap();
-    assert_eq!(v["totals"]["indexed"], json!(13), "{v}");
+    assert_eq!(v["totals"]["indexed"], json!(14), "{v}");
     assert_eq!(
         v["languages"],
         json!([
@@ -389,6 +390,7 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
             {"name": "JavaScript", "extensions": ["js", "jsx", "mjs", "cjs"], "reads": "symbols, imports, uses", "contents": 1},
             {"name": "Rust", "extensions": ["rs"], "reads": "symbols", "contents": 3},
             {"name": "Python", "extensions": ["py", "pyi"], "reads": "symbols", "contents": 1},
+            {"name": "PHP", "extensions": ["php"], "reads": "symbols", "contents": 1},
             {"name": "Shell", "extensions": ["sh", "bash"], "reads": "functions", "contents": 2},
             {"name": "SQL", "extensions": ["sql"], "reads": "CREATE statements", "contents": 1},
             {"name": "Markdown", "extensions": ["md", "mdx", "markdown"], "reads": "sections by heading", "contents": 1},
@@ -414,6 +416,7 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
         "| Shell | sh bash | functions | 2 |",
         "| Markdown | md mdx markdown | sections by heading | 1 |",
         "| Python | py pyi | symbols | 1 |",
+        "| PHP | php | symbols | 1 |",
     ] {
         assert!(text.contains(line), "{line}: {text}");
     }

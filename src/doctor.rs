@@ -122,6 +122,11 @@ fn check_grammars(r: &mut Report) {
         ),
         ("Rust", "doctor.rs", "pub fn probe() -> u32 {\n    1\n}\n"),
         ("Python", "doctor.py", "def probe():\n    return 1\n"),
+        (
+            "PHP",
+            "doctor.php",
+            "<?php\nfunction probe() {\n    return 1;\n}\n",
+        ),
         ("Shell", "doctor.sh", "probe() {\n  echo 1\n}\n"),
         ("SQL", "doctor.sql", "CREATE TABLE probe (id integer);\n"),
     ] {

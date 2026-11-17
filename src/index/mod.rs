@@ -2,6 +2,7 @@
 //! worktree that the store has not indexed yet.
 
 pub mod md;
+mod php;
 mod python;
 mod rust;
 mod shell;
@@ -76,6 +77,7 @@ enum Grammar {
     Rust,
     Shell,
     Python,
+    Php,
     Sql,
     /// Sections by heading (`md::sections`), no tree-sitter grammar.
     Markdown,
@@ -139,6 +141,13 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("python"),
         reads: "symbols",
         grammar: Grammar::Python,
+    },
+    Language {
+        name: "PHP",
+        extensions: &["php"],
+        stored: Some("php"),
+        reads: "symbols",
+        grammar: Grammar::Php,
     },
     Language {
         name: "Shell",
@@ -207,6 +216,8 @@ impl Extractor {
             Grammar::Rust => tree_sitter_rust::LANGUAGE.into(),
             Grammar::Shell => tree_sitter_bash::LANGUAGE.into(),
             Grammar::Python => tree_sitter_python::LANGUAGE.into(),
+            // HTML around `<?php` blocks is text; the PHP-only grammar has no HTML.
+            Grammar::Php => tree_sitter_php::LANGUAGE_PHP.into(),
             Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Grammar::Markdown => return Extracted::default(),
         };
@@ -227,6 +238,10 @@ impl Extractor {
             },
             Grammar::Python => Extracted {
                 symbols: python::symbols(&tree, src),
+                ..Extracted::default()
+            },
+            Grammar::Php => Extracted {
+                symbols: php::symbols(&tree, src),
                 ..Extracted::default()
             },
             Grammar::Sql => Extracted {
@@ -665,6 +680,11 @@ mod tests {
             assert_eq!(lang(path), "shell", "{path}");
             assert_eq!(grammar(path), Some(Grammar::Shell), "{path}");
             assert!(!is_ts_js(path), "{path}");
+        }
+        // PHP, whose contents were stored as `php` with no symbols before its row.
+        for path in ["a.php", "b/A.PHP"] {
+            assert_eq!(lang(path), "php", "{path}");
+            assert_eq!(grammar(path), Some(Grammar::Php), "{path}");
         }
     }
 }

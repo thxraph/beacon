@@ -643,6 +643,7 @@ fn doctor_checks() {
         "ok  the TSX grammar parses",
         "ok  the Rust grammar parses",
         "ok  the Python grammar parses",
+        "ok  the PHP grammar parses",
         "ok  the Shell grammar parses",
         "ok  the SQL grammar parses",
         "ok  3 modules (manifest)",

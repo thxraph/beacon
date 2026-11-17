@@ -18,6 +18,8 @@ const CODE_EXTS: &[&str] = &[
 ];
 
 pub fn classify(path: &str) -> FileKind {
+    // PHPUnit's `FooTest.php`, told by its case from `latest.php`.
+    let phpunit = path.ends_with("Test.php");
     let path = path.to_lowercase().replace('\\', "/");
     let segments: Vec<&str> = path.split('/').collect();
     let (dirs, name) = segments.split_at(segments.len() - 1);
@@ -33,7 +35,7 @@ pub fn classify(path: &str) -> FileKind {
         || in_dir(GENERATED_DIRS)
     {
         FileKind::Generated
-    } else if name.contains(".test.") || name.contains(".spec.") || in_dir(TEST_DIRS) {
+    } else if name.contains(".test.") || name.contains(".spec.") || phpunit || in_dir(TEST_DIRS) {
         FileKind::Test
     } else if ext == "md" || ext == "mdx" || ext == "markdown" {
         FileKind::Docs
@@ -61,5 +63,13 @@ mod tests {
         assert_eq!(classify("web/node_modules/x/index.js"), FileKind::Generated);
         assert_eq!(classify("Cargo.lock"), FileKind::Generated);
         assert_eq!(classify("assets/logo.png"), FileKind::Other);
+    }
+
+    #[test]
+    fn classify_php() {
+        assert_eq!(classify("src/Billing/Invoice.php"), FileKind::Code);
+        assert_eq!(classify("src/Billing/InvoiceTest.php"), FileKind::Test);
+        assert_eq!(classify("tests/Feature/CheckoutCase.php"), FileKind::Test);
+        assert_eq!(classify("src/latest.php"), FileKind::Code);
     }
 }

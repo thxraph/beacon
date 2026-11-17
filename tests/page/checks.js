@@ -701,7 +701,7 @@ module.exports = [
       await x.open('#overview');
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Languages')`);
       let s = await langs();
-      ok(s.rows.map((r) => r[0]).join(',') === 'TypeScript,TSX,JavaScript,Rust,Python,Shell,SQL,Markdown', 'the eight languages in order: ' + s.rows.map((r) => r[0]).join(','));
+      ok(s.rows.map((r) => r[0]).join(',') === 'TypeScript,TSX,JavaScript,Rust,Python,PHP,Shell,SQL,Markdown', 'the nine languages in order: ' + s.rows.map((r) => r[0]).join(','));
       const ts = s.rows[0];
       ok(ts[1] === 'ts mts cts' && ts[2] === 'symbols, imports, uses' && Number(ts[3].replace(/,/g, '')) > 0 && s.mono, 'the TypeScript row, extensions in mono: ' + ts.join(' | '));
       const md = s.rows.find((r) => r[0] === 'Markdown');

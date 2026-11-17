@@ -59,5 +59,6 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0037](decisions/0037-python-symbols.md) | Python files get symbols only (functions, classes, methods), no imports or uses; the index format goes to 8 so every index rebuilds once |
 | [0038](decisions/0038-shell-symbols.md) | Shell scripts (`.sh`, `.bash`) get their function definitions as symbols, and nothing else |
 | [0039](decisions/0039-daemon-outlives-sessions-and-stable-page.md) | On Windows a daemon whose caller's job refuses breakaway is started through WMI, outside every job; the page's port and token are remembered in `ui.json` and served again at every daemon start |
+| [0040](decisions/0040-php-symbols.md) | PHP files get symbols only (functions, classes, interfaces, traits, enums, methods), no imports or uses; namespaces are not parents; the index format goes to 9 so every index rebuilds once |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->

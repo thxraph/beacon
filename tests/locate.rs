@@ -1535,3 +1535,25 @@ fn a_python_function_and_method_are_located_and_read() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_php_method_is_located_and_read() {
+    let cart = "<?php\n\nnamespace Shop;\n\nclass Cart\n{\n    /** Adds one item. */\n    public function addItem(string $sku): void\n    {\n        $this->items[] = $sku;\n    }\n}\n";
+    let (dir, repo) = setup("php", &[("src/Cart.php", cart)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h = hash7(&repo, "src/Cart.php");
+    assert_eq!(
+        first_line(&find(&store, &c, "addItem")),
+        format!(
+            "src/Cart.php:8-11  public function Cart.addItem(string $sku): void  # Adds one item.  [{h}]"
+        )
+    );
+    assert_eq!(
+        read_target(&store, &c, "src/Cart.php#Cart.addItem").unwrap(),
+        format!(
+            "src/Cart.php:8-11  [{h}]\n    public function addItem(string $sku): void\n    {{\n        $this->items[] = $sku;\n    }}"
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

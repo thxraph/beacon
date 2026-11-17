@@ -638,6 +638,232 @@ fn python_stub_symbols() {
 }
 
 #[test]
+fn php_symbols() {
+    let invoice = Some("Invoice");
+    // The namespace is neither a symbol nor a parent; the closure in `format_amount`, the
+    // anonymous class in `legacy`, constants, properties and enum cases are not symbols.
+    let want = vec![
+        row(
+            "function",
+            "format_amount",
+            None,
+            "function format_amount(int $cents): string",
+            (14, 20),
+            true,
+            Some("Formats an amount for display."),
+        ),
+        // Inside a top-level `if`.
+        row(
+            "function",
+            "legacy_total",
+            None,
+            "function legacy_total(array $items): int",
+            (23, 26),
+            true,
+            None,
+        ),
+        row(
+            "interface",
+            "Payable",
+            None,
+            "interface Payable",
+            (29, 33),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "amountDue",
+            Some("Payable"),
+            "public function amountDue(): int",
+            (32, 32),
+            true,
+            Some("The amount due, in cents."),
+        ),
+        row("trait", "Logs", None, "trait Logs", (35, 41), true, None),
+        row(
+            "method",
+            "log",
+            Some("Logs"),
+            "protected function log(string $line): void",
+            (37, 40),
+            false,
+            None,
+        ),
+        // Its lines start at its attribute, its signature after it; a `/* */` is no doc.
+        row(
+            "class",
+            "Invoice",
+            None,
+            "abstract class Invoice implements Payable",
+            (44, 87),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "__construct",
+            invoice,
+            "public function __construct(private string $number)",
+            (52, 54),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "addLine",
+            invoice,
+            "public function addLine(int $cents): void",
+            (59, 62),
+            true,
+            Some("Adds one line to the invoice."),
+        ),
+        row(
+            "method",
+            "check",
+            invoice,
+            "protected function check(): bool",
+            (64, 67),
+            false,
+            None,
+        ),
+        row(
+            "method",
+            "reset",
+            invoice,
+            "private function reset(): void",
+            (69, 72),
+            false,
+            None,
+        ),
+        row(
+            "method",
+            "draft",
+            invoice,
+            "public static function draft(): static",
+            (74, 77),
+            true,
+            None,
+        ),
+        // No modifier: public.
+        row(
+            "method",
+            "legacy",
+            invoice,
+            "function legacy()",
+            (79, 84),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "amountDue",
+            invoice,
+            "abstract public function amountDue(): int",
+            (86, 86),
+            true,
+            None,
+        ),
+        // After inline HTML.
+        row(
+            "enum",
+            "Status",
+            None,
+            "enum Status: string",
+            (92, 101),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "label",
+            Some("Status"),
+            "public function label(): string",
+            (97, 100),
+            true,
+            None,
+        ),
+        // A syntax error: the parser closes the parameters at the `{`, and what follows stands.
+        row(
+            "function",
+            "broken",
+            None,
+            "function broken($a",
+            (103, 105),
+            true,
+            None,
+        ),
+        row(
+            "class",
+            "Receipt",
+            None,
+            "final class Receipt",
+            (107, 113),
+            true,
+            None,
+        ),
+        row(
+            "method",
+            "print",
+            Some("Receipt"),
+            "public function print(): string",
+            (109, 112),
+            true,
+            None,
+        ),
+    ];
+    assert_eq!(
+        symbols("src/Billing/sample.php", &fixture("sample.php")),
+        want
+    );
+}
+
+#[test]
+fn php_template_symbols() {
+    // A template: HTML first, PHP blocks inside it.
+    let src = "<!DOCTYPE html>\n<html>\n<?php function title(): string { return 'Shop'; } ?>\n<head><title><?= title() ?></title></head>\n<?php\nclass View\n{\n    public function render(): void {}\n}\n?>\n</html>\n";
+    let want = vec![
+        row(
+            "function",
+            "title",
+            None,
+            "function title(): string",
+            (3, 3),
+            true,
+            None,
+        ),
+        row("class", "View", None, "class View", (6, 9), true, None),
+        row(
+            "method",
+            "render",
+            Some("View"),
+            "public function render(): void",
+            (8, 8),
+            true,
+            None,
+        ),
+    ];
+    assert_eq!(symbols("templates/page.PHP", src.as_bytes()), want);
+
+    // Braced namespaces: walked, and still not a parent.
+    let src =
+        "<?php\nnamespace App\\One {\n    function one() {}\n}\nnamespace {\n    class Two {}\n}\n";
+    let want = vec![
+        row(
+            "function",
+            "one",
+            None,
+            "function one()",
+            (3, 3),
+            true,
+            None,
+        ),
+        row("class", "Two", None, "class Two", (6, 6), true, None),
+    ];
+    assert_eq!(symbols("src/ns.php", src.as_bytes()), want);
+}
+
+#[test]
 fn rust_symbols() {
     let (jar, st, tests) = (Some("Jar"), Some("Storable"), Some("tests"));
     let want = vec![
