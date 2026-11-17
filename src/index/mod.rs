@@ -4,12 +4,14 @@
 pub mod md;
 mod python;
 mod rust;
+mod rust_uses;
 mod shell;
 mod sql;
 mod ts;
 pub mod uses;
 
 use crate::git::{Checkout, Hash, SharedReader};
+use crate::imports::Imports;
 use crate::store::{DERIVED_DELETES, EXCLUDED, INDEXED, NOT_INDEXED, SKIPPED, Store, kind_name};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
@@ -51,7 +53,8 @@ pub struct Symbol {
 pub struct Extracted {
     pub symbols: Vec<Symbol>,
     pub imports: Vec<String>,
-    /// TypeScript and JavaScript only: import bindings, exports and what each symbol uses.
+    /// For a language with imports (`Language::imports`): import bindings, exports, what each
+    /// symbol uses and which symbols are test code.
     pub uses: uses::Uses,
 }
 
@@ -92,6 +95,9 @@ pub struct Language {
     /// What Beacon reads from its files.
     pub reads: &'static str,
     grammar: Grammar,
+    /// Whether its files have import edges and a `uses` row, and how their specifiers resolve
+    /// (`imports`, decision 0041).
+    pub imports: Option<Imports>,
 }
 
 impl Language {
@@ -111,6 +117,7 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("typescript"),
         reads: "symbols, imports, uses",
         grammar: Grammar::TypeScript,
+        imports: Some(Imports::TypeScript),
     },
     Language {
         name: "TSX",
@@ -118,6 +125,7 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("tsx"),
         reads: "symbols, imports, uses",
         grammar: Grammar::Tsx,
+        imports: Some(Imports::TypeScript),
     },
     Language {
         name: "JavaScript",
@@ -125,13 +133,15 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("javascript"),
         reads: "symbols, imports, uses",
         grammar: Grammar::Tsx,
+        imports: Some(Imports::TypeScript),
     },
     Language {
         name: "Rust",
         extensions: &["rs"],
         stored: Some("rust"),
-        reads: "symbols",
+        reads: "symbols, imports, uses",
         grammar: Grammar::Rust,
+        imports: Some(Imports::Rust),
     },
     Language {
         name: "Python",
@@ -139,6 +149,7 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("python"),
         reads: "symbols",
         grammar: Grammar::Python,
+        imports: None,
     },
     Language {
         name: "Shell",
@@ -146,6 +157,7 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("shell"),
         reads: "functions",
         grammar: Grammar::Shell,
+        imports: None,
     },
     Language {
         name: "SQL",
@@ -153,6 +165,7 @@ pub const LANGUAGES: &[Language] = &[
         stored: Some("sql"),
         reads: "CREATE statements",
         grammar: Grammar::Sql,
+        imports: None,
     },
     Language {
         name: "Markdown",
@@ -160,6 +173,7 @@ pub const LANGUAGES: &[Language] = &[
         stored: None,
         reads: "sections by heading",
         grammar: Grammar::Markdown,
+        imports: None,
     },
 ];
 
@@ -175,9 +189,15 @@ fn grammar(path: &str) -> Option<Grammar> {
     language(path).map(|l| l.grammar)
 }
 
-/// Whether `path` is TypeScript or JavaScript by its extension, as the indexer reads it.
-pub(crate) fn is_ts_js(path: &str) -> bool {
-    matches!(grammar(path), Some(Grammar::TypeScript | Grammar::Tsx))
+/// The language with imports of `path`, by its extension (`imports::of`). Allocates nothing:
+/// the import graph asks once per import edge.
+pub(crate) fn imports_of(path: &str) -> Option<Imports> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let (_, ext) = name.rsplit_once('.')?;
+    LANGUAGES
+        .iter()
+        .find(|l| l.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+        .and_then(|l| l.imports)
 }
 
 fn extension(path: &str) -> String {
@@ -217,10 +237,7 @@ impl Extractor {
             return Extracted::default();
         };
         match g {
-            Grammar::Rust => Extracted {
-                symbols: rust::symbols(&tree, src),
-                ..Extracted::default()
-            },
+            Grammar::Rust => rust_uses::extract(&tree, src),
             Grammar::Shell => Extracted {
                 symbols: shell::symbols(&tree, src),
                 ..Extracted::default()
@@ -664,7 +681,7 @@ mod tests {
         for path in ["a.sh", "b/a.bash"] {
             assert_eq!(lang(path), "shell", "{path}");
             assert_eq!(grammar(path), Some(Grammar::Shell), "{path}");
-            assert!(!is_ts_js(path), "{path}");
+            assert_eq!(imports_of(path), None, "{path}");
         }
     }
 }

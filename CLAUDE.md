@@ -95,7 +95,7 @@ Read the doc that matches the task before changing code:
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page link |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page link, 0041 imports and uses for more languages |
 
 ## Session handoff
 
@@ -142,6 +142,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
 - `src/index/rust.rs`: symbols for Rust items, inline modules' items and `impl` and `trait` items.
+- `src/index/rust_uses.rs`: a Rust blob's imports and uses: `use` trees, `mod name;`, paths written in items, `pub use` exports, what each item refers to, `#[cfg(test)]` items.
 - `src/index/shell.rs`: symbols for shell scripts (`.sh`, `.bash`): function definitions.
 - `src/index/python.rs`: symbols for Python: functions, classes, methods and nested classes.
 - `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief.
@@ -177,9 +178,10 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters.
 - `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), the importers and tests of a file, and the users and tests of a symbol.
+- `src/imports/mod.rs`: the languages with imports and uses (`Imports`) and the per-language resolver the import graph calls (decision 0041); `imports/ts.rs` (workspace packages, tsconfig aliases, then `impact::resolve`) and `imports/rust.rs` (module paths through the file layout, crate roots and the Cargo workspace).
 - `src/impact/changed.rs`: `impact --changed`: the symbols the working tree changed, added or removed against `HEAD`, their users, and the tests to run.
 - `src/tsconfig.rs`: the `paths` and `baseUrl` of the view's `tsconfig.json` and `jsconfig.json` files (with `extends`), and the specifiers they resolve for the import graph.
-- `src/index/uses.rs`: a TS/JS blob's import bindings, exports and what each symbol uses, and their one-row encoding.
+- `src/index/uses.rs`: a blob's import bindings, exports, what each symbol uses and its test-code symbols, and their one-row encoding (the same forms for every language with imports).
 - `src/symgraph.rs`: the symbol graph of a worktree's view, resolved through bindings and re-exports, and the cache that keeps the graphs of four worktrees.
 - `src/graph.rs`: the `graph.*` daemon methods behind `beacon graph` and the page's graph, and their text.
 - `tests/graph.rs`: resolution, the graph following edits and worktrees, the cache, each `graph.*` method, the CLI, and the build, `graph.map` and `impact --changed` timings (ignored).
@@ -198,6 +200,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests (`uses.ts`, `uses.tsx`: every binding, export and use form).
 - `tests/fixtures/sample.rs`: the synthetic Rust sample for the Rust golden test (every item kind, `impl`, `trait`, nested modules).
+- `tests/fixtures/uses.rs`: the synthetic Rust module of the Rust imports and uses golden test (every `use` form, `mod`, `extern crate`, paths, macros, `#[cfg(test)]`).
+- `tests/rust_imports.rs`: Rust imports and uses on synthetic Cargo workspaces: resolution, the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, a pack, TypeScript beside Rust.
 - `tests/fixtures/sample.sh`: the synthetic shell script of the Shell golden test (both definition forms, docs, heredoc, `case`, nested functions).
 - `tests/fixtures/sample.py`: the synthetic Python sample for the Python golden test.
 - `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
