@@ -128,7 +128,8 @@ fn initialize(requested: Option<&str>, served: bool) -> Value {
 }
 
 /// Whether Beacon serves the repo of `cwd` by the repo list, read once at start. A folder
-/// outside git, or a list that cannot be read, counts as served: the daemon reports those.
+/// outside git, or a list that cannot be read, counts as served: the daemon reports those, and
+/// for a folder outside git finds the repo per call from the hooks' rows for the session.
 fn serves(home: &Path, cwd: &str) -> bool {
     let Ok(c) = crate::git::discover_fast(Path::new(cwd)) else {
         return true;

@@ -23,7 +23,7 @@ For a paused or ignored repo:
 - `locate`, `read`, `pack`, `schema`, `impact`, `note` and `index` answer one line, not an error, and write no ledger row. Paused: ``Beacon is paused for this repository; run `beacon repo resume <name>` to use it again``. Ignored: ``Beacon does not track this repository; run `beacon repo add` in it to track it``.
 - `beacon status` still works; its `state:` line says `active`, `paused`, `unlisted (tracked on use)` or `unlisted (ignored)`.
 - The two hooks do nothing.
-- `beacon serve --mcp` sends no routing rule and an empty tool list, so the session does not carry Beacon at all. The MCP process reads the list when it starts: a pause or resume takes effect for sessions started afterwards.
+- `beacon serve --mcp` sends no routing rule and an empty tool list, so the session does not carry Beacon at all. The MCP process reads the list when it starts: a pause or resume takes effect for sessions started afterwards. A session started in a folder that is in no repo gets the rule and the tools, since its repo is found per call ([architecture.md](architecture.md#the-mcp-process)); a call that lands on a paused or ignored repo answers its one line.
 - `beacon doctor` prints one line with the state.
 
 Paths in the list are compared like a profile's `[repo] path`: `/` or `\`, a trailing `/` and case do not matter. Beacon edits the file keeping its comments and order, and replaces it atomically. The daemon reads it again when its size or modification time changes, so a hand edit counts on the next call.

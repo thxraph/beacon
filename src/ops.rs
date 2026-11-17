@@ -5,7 +5,7 @@ use crate::git::{self, Checkout};
 use crate::profile::{self, Repo, Stamp};
 use crate::state::{Call, State};
 use crate::store::{self, Store};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -18,6 +18,11 @@ const REFRESH_MS: u64 = 2000;
 
 /// The automatic refresh prunes the store at most this often.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// The second line of the error a session gets when its folder is in no worktree and the
+/// hooks have not seen it in one.
+const UNFOLLOWED: &str = "The session's folder is not in a git repo; Beacon follows the repo the \
+                          session works in once the session has read, searched or edited a file there.";
 
 pub struct Ops {
     home: PathBuf,
@@ -404,6 +409,17 @@ impl Ops {
         f(guard.as_ref().expect("opened above"))
     }
 
+    /// The worktree the hooks last saw `session` working in, while that folder is still its
+    /// root; for a session whose folder is in no worktree (decision 0010).
+    fn followed(&self, session: &str) -> Option<Checkout> {
+        let root = self
+            .with_state(|s| crate::hook::last_worktree(s, session))
+            .ok()??;
+        git::discover_fast(Path::new(&root))
+            .ok()
+            .filter(|c| c.root == root)
+    }
+
     /// Answers one request; `checkout` is set once the caller's worktree is found, and for
     /// `read` `full_bytes` to the bytes of the whole files its targets resolved to.
     fn answer(
@@ -417,8 +433,17 @@ impl Ops {
             bail!("the request has no cwd");
         };
         let mut lap = crate::trace::Lap::start();
-        let checkout = git::discover_fast(Path::new(cwd))?;
+        let found = git::discover_fast(Path::new(cwd));
         lap.lap("discover");
+        let checkout = match (found, params["session"].as_str()) {
+            (Ok(c), _) => c,
+            (Err(e), None) => return Err(e),
+            (Err(e), Some(session)) => {
+                let followed = self.followed(session);
+                lap.lap("follow");
+                followed.ok_or_else(|| anyhow!("{e:#}\n{UNFOLLOWED}"))?
+            }
+        };
         let list = self.list()?;
         if method != "status"
             && let Some(line) = self.refusal(&list, &checkout)

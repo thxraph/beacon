@@ -13,7 +13,7 @@ use crate::rules;
 use crate::state::State;
 use crate::transcript::{self, Category};
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -278,6 +278,19 @@ pub(crate) fn record(
         ],
     )?;
     Ok(())
+}
+
+/// The worktree root the hooks last recorded `session` working in, if any: one row read
+/// through the `touch_session` index.
+pub(crate) fn last_worktree(state: &State, session: &str) -> Result<Option<String>> {
+    Ok(state
+        .conn()
+        .query_row(
+            "SELECT worktree FROM touch WHERE session = ?1 ORDER BY id DESC LIMIT 1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// Rows and known bytes through one route (the built-in tools, or the shell).

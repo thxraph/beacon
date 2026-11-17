@@ -75,6 +75,9 @@ CREATE TABLE task_pack_item(
     "
 ALTER TABLE ledger ADD COLUMN full_bytes INTEGER;
 ",
+    "
+CREATE INDEX touch_session ON touch(session);
+",
 ];
 
 pub struct State {
@@ -461,7 +464,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let ids: Vec<i64> = state
             .conn
             .prepare("SELECT id FROM ledger ORDER BY id")
@@ -521,7 +524,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let rows: i64 = state
             .conn
             .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
@@ -559,7 +562,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 5);
+        assert_eq!(count("PRAGMA user_version"), 6);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(
             count("SELECT COUNT(*) FROM note WHERE text = 'next: tests'"),
@@ -600,7 +603,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 5);
+        assert_eq!(count("PRAGMA user_version"), 6);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM note WHERE text = 'keep it'"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM touch WHERE path = 'a.ts'"), 1);
@@ -635,7 +638,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 5);
+        assert_eq!(count("PRAGMA user_version"), 6);
         assert_eq!(
             count("SELECT COUNT(*) FROM ledger WHERE full_bytes IS NULL"),
             1
@@ -653,6 +656,54 @@ mod tests {
             ),
             "{report}"
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_6_indexes_touch_by_session_for_the_latest_worktree() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-v5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        // A file as a version-5 build left it.
+        let v5 = Connection::open(&path).unwrap();
+        for step in &STEPS[..5] {
+            v5.execute_batch(step).unwrap();
+        }
+        v5.pragma_update(None, "user_version", 5).unwrap();
+        for (session, worktree) in [("s1", "/a"), ("s2", "/b"), ("s1", "/c"), ("s2", "/a")] {
+            v5.execute(
+                "INSERT INTO touch(time, session, repo, worktree, tool, action)
+                 VALUES (1, ?1, '/r/.git', ?2, 'Read', 'read')",
+                [session, worktree],
+            )
+            .unwrap();
+        }
+        drop(v5);
+
+        let state = State::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("PRAGMA user_version"), 6);
+        assert_eq!(count("SELECT COUNT(*) FROM touch"), 4);
+        let last = |s: &str| crate::hook::last_worktree(&state, s).unwrap();
+        assert_eq!(last("s1").as_deref(), Some("/c"));
+        assert_eq!(last("s2").as_deref(), Some("/a"));
+        assert_eq!(last("s3"), None);
+        // One row read through the index, newest first, without a sort.
+        let plan: Vec<String> = state
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT worktree FROM touch WHERE session = 's1' ORDER BY id DESC LIMIT 1",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(plan.iter().any(|p| p.contains("touch_session")), "{plan:?}");
+        assert!(!plan.iter().any(|p| p.contains("TEMP B-TREE")), "{plan:?}");
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

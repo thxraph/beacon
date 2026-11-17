@@ -429,6 +429,201 @@ fn ledger_without_a_state_file_and_serve_without_mcp() {
     assert!(!home.join("state.db").exists());
 }
 
+const POST: &str =
+    "/** A post's title. */\nexport function postTitle(): string {\n  return 'hello';\n}\n";
+
+/// A second repo, `blog/`, beside `repo/` in `dir`, with its own synthetic file committed.
+fn blog(dir: &Path) -> PathBuf {
+    let blog = dir.join("blog");
+    common::init(&blog);
+    common::write(&blog, "src/post.ts", POST);
+    git(&blog, &["add", "."]);
+    git(&blog, &["commit", "-q", "-m", "one"]);
+    blog
+}
+
+/// Runs the real post-tool hook as Claude Code does after `session` read `file` in `repo`.
+fn saw(home: &Path, session: &str, repo: &Path, file: &str) {
+    let input = json!({"session_id": session, "cwd": repo.to_string_lossy(),
+        "hook_event_name": "PostToolUse", "tool_name": "Read",
+        "tool_input": {"file_path": repo.join(file).to_string_lossy()},
+        "tool_response": {}});
+    common::hook(home, "post-tool", &input.to_string(), None);
+}
+
+/// The ledger's rows in order: (session, tool, repo, worktree).
+type Row = (String, String, Option<String>, Option<String>);
+
+fn ledger_rows(home: &Path) -> Vec<Row> {
+    let conn = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    conn.prepare("SELECT session, tool, repo, worktree FROM ledger ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// The ledger row a call from `session` to `tool` answered from `repo` gets.
+fn row(session: &str, tool: &str, repo: &Path) -> Row {
+    (
+        session.into(),
+        tool.into(),
+        Some(beacon::git::identity(&repo.join(".git")).unwrap()),
+        Some(beacon::git::identity(repo).unwrap()),
+    )
+}
+
+/// A session started in a folder that is not a repo (as in a folder holding several repos)
+/// works in the repo below that its hooks saw it in.
+#[test]
+fn a_session_outside_git_answers_from_the_repo_its_hooks_saw() {
+    let (dir, repo, home) = setup("follow");
+    let _guard = Guard(home.clone());
+    saw(&home, "s-follow", &repo, "src/cart.ts");
+    let mut mcp = Mcp::start(&dir, &home, Some("s-follow"));
+    // The repo is known only per call, so the rule and the tools are offered.
+    let init = mcp.initialize();
+    assert!(init["result"]["instructions"].is_string(), "{init}");
+    let list = mcp.request(2, "tools/list", json!({}));
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+
+    let found = mcp.call(3, "locate", json!({"query": "total"}));
+    assert_eq!(found.get("isError"), None, "{found}");
+    let pointer = text(&found).lines().next().unwrap().to_string();
+    let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
+    assert_eq!(
+        pointer,
+        format!("src/cart.ts:6-8  Cart.total(): number  # Sum of the items.  [{hash}]")
+    );
+    let source = mcp.call(4, "read", json!({"target": pointer}));
+    assert_eq!(source.get("isError"), None, "{source}");
+    assert!(text(&source).starts_with(&format!("src/cart.ts:6-8  [{hash}]\n  total()")));
+    let saved = mcp.call(
+        5,
+        "note",
+        json!({"kind": "decision", "text": "Carts sum lazily."}),
+    );
+    assert_eq!(text(&saved), "saved decision #1", "{saved}");
+    mcp.finish();
+
+    assert_eq!(
+        ledger_rows(&home),
+        [
+            row("s-follow", "locate", &repo),
+            row("s-follow", "read", &repo),
+            row("s-follow", "note", &repo),
+        ]
+    );
+    // The note went to the repo's branch.
+    let listed = beacon(&repo, &home, &["note", "--list"]);
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("Carts sum lazily."),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn each_session_outside_git_gets_the_repo_its_own_hooks_saw() {
+    let (dir, repo, home) = setup("sessions");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    saw(&home, "s-cart", &repo, "src/cart.ts");
+    saw(&home, "s-blog", &blog, "src/post.ts");
+    let mut cart = Mcp::start(&dir, &home, Some("s-cart"));
+    let mut posts = Mcp::start(&dir, &home, Some("s-blog"));
+    cart.initialize();
+    posts.initialize();
+    let r = cart.call(2, "locate", json!({"query": "Cart"}));
+    assert!(text(&r).starts_with("src/cart.ts:"), "{r}");
+    let r = posts.call(2, "locate", json!({"query": "postTitle"}));
+    assert!(text(&r).starts_with("src/post.ts:"), "{r}");
+    // Each call follows the session's latest hook row: the cart session moved to the blog.
+    saw(&home, "s-cart", &blog, "src/post.ts");
+    let r = cart.call(3, "locate", json!({"query": "postTitle"}));
+    assert!(text(&r).starts_with("src/post.ts:"), "{r}");
+    cart.finish();
+    posts.finish();
+    assert_eq!(
+        ledger_rows(&home),
+        [
+            row("s-cart", "locate", &repo),
+            row("s-blog", "locate", &blog),
+            row("s-cart", "locate", &blog),
+        ]
+    );
+}
+
+#[test]
+fn a_session_outside_git_without_a_hook_row_gets_a_clear_error() {
+    let (dir, repo, home) = setup("unfollowed");
+    let _guard = Guard(home.clone());
+    // The hooks saw this session in a folder that has since moved away.
+    saw(&home, "s-gone", &repo, "src/cart.ts");
+    std::fs::rename(&repo, dir.join("moved")).unwrap();
+    for session in [Some("s-none"), None, Some("s-gone")] {
+        let mut mcp = Mcp::start(&dir, &home, session);
+        mcp.initialize();
+        let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+        assert_eq!(r["isError"], true, "{r}");
+        let t = text(&r);
+        assert!(t.starts_with("not inside a git worktree: "), "{t}");
+        let second = t.lines().nth(1).unwrap_or_default();
+        assert_eq!(
+            second,
+            "The session's folder is not in a git repo; Beacon follows the repo the session \
+             works in once the session has read, searched or edited a file there.",
+            "{t}"
+        );
+        assert_eq!(t.lines().count(), 2, "{t}");
+        mcp.finish();
+    }
+}
+
+/// Subagents share the session id, so the latest hook row may be another worktree's: a session
+/// in a repo keeps answering from it.
+#[test]
+fn a_session_inside_a_repo_keeps_it_whatever_its_hooks_saw() {
+    let (dir, repo, home) = setup("inside");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    saw(&home, "s-inside", &blog, "src/post.ts");
+    let mut mcp = Mcp::start(&repo, &home, Some("s-inside"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert!(text(&r).starts_with("src/cart.ts:"), "{r}");
+    let r = mcp.call(3, "locate", json!({"query": "postTitle"}));
+    assert!(!text(&r).contains("src/post.ts"), "{r}");
+    mcp.finish();
+    assert_eq!(
+        ledger_rows(&home),
+        [
+            row("s-inside", "locate", &repo),
+            row("s-inside", "locate", &repo),
+        ]
+    );
+}
+
+#[test]
+fn a_paused_repo_found_through_the_hooks_answers_as_paused() {
+    let (dir, repo, home) = setup("paused");
+    let _guard = Guard(home.clone());
+    saw(&home, "s-paused", &repo, "src/cart.ts");
+    let out = beacon(&repo, &home, &["repo", "pause", "."]);
+    assert!(out.status.success(), "{out:?}");
+    let mut mcp = Mcp::start(&dir, &home, Some("s-paused"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert_eq!(
+        text(&r),
+        "Beacon is paused for this repository; run `beacon repo resume repo` to use it again"
+    );
+    mcp.finish();
+    // As for any paused repo, the call is not one Beacon served: no ledger row.
+    assert_eq!(ledger_rows(&home), []);
+}
+
 /// Run with `cargo test --release --test mcp -- --ignored --nocapture`.
 #[test]
 #[ignore]
