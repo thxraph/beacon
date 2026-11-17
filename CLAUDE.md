@@ -90,7 +90,7 @@ Read the doc that matches the task before changing code:
 | [docs/handoff.md](docs/handoff.md) | Starting any session (current state, next steps, open questions) |
 | [docs/build-plan.md](docs/build-plan.md) | Choosing what to build next, or finishing a wave (update its status) |
 | [docs/architecture.md](docs/architecture.md) | Changing a module, the transcript rules, or what is stored where |
-| [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, running the checks on Linux, or running the page checks (`tests/page/`) |
+| [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, running the checks on Linux, running the page checks (`tests/page/`), or cleaning up what a run left (where temporary things go and who removes them) |
 | [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |

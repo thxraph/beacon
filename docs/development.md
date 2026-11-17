@@ -27,6 +27,20 @@ cargo test
 
 One test: `cargo test <test name>`. One test file: `cargo test --test cli`.
 
+## Cleaning up
+
+Whoever creates something temporary for the work removes it when that work is done, on this machine and on linuxbox, on failure as on success (the rule is in the user's global `CLAUDE.md`; it applies to the main session and every builder and reviewer). Before a session or a subagent reports back, it checks that nothing it started still runs and nothing it made is left, and says what it removed. Where Beacon's work creates temporary things:
+
+| Where | What | Removed by |
+| --- | --- | --- |
+| This machine, `%TEMP%\beacon-*` | the tests' throwaway repos and homes, page-check homes, Edge profiles | the run that made them (the page runner does it on every exit; the Rust tests do not yet, see the handoff); delete leftovers when no test runs |
+| This machine, a scratch `BEACON_HOME` | any manual run of a build that is not the installed one | whoever started it: `beacon daemon --stop` with that home, then delete the folder |
+| This machine, `.claude/worktrees/<name>` and its branch | a builder's or reviewer's worktree | the builder or reviewer when it is done (`git worktree remove`), the main session after merging (`git branch -d`) |
+| This machine, `target/audit*` | reviewers' reports and scripts | the main session once the audit's findings are fixed and recorded in the decisions |
+| This machine, `~/.cargo/bin/beacon.old*.exe` | the previous build kept at an install, because a running MCP process may hold it | the next install deletes every one no process holds |
+
+Daemons: a daemon started from a shell inside a job now outlives that shell (decision 0039), so every test, check and manual run stops the daemons it started; check by executable path that none of your build is left.
+
 ## Measuring speed
 
 Start the daemon with `BEACON_TRACE=1` in its environment (stop a running one first with `beacon daemon --stop`; the next command starts it with the caller's environment). Each request then appends a `trace` line to `<home>/daemon.log` with the milliseconds of each phase; [architecture.md](architecture.md#the-daemon) lists the names.
