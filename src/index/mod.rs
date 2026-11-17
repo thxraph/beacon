@@ -248,25 +248,31 @@ impl Extractor {
         let Some(tree) = self.parser.parse(src, None) else {
             return Extracted::default();
         };
+        // A panic in one file's extraction leaves that content without symbols and rows, and
+        // the rest of the worktree indexed (fifth audit U2); the panic hook still reports it.
+        contained(|| Self::from_tree(g, &tree, src))
+    }
+
+    fn from_tree(g: Grammar, tree: &tree_sitter::Tree, src: &[u8]) -> Extracted {
         match g {
-            Grammar::Rust => rust_uses::extract(&tree, src),
+            Grammar::Rust => rust_uses::extract(tree, src),
             Grammar::Shell => Extracted {
-                symbols: shell::symbols(&tree, src),
+                symbols: shell::symbols(tree, src),
                 ..Extracted::default()
             },
             Grammar::Python => Extracted {
-                symbols: python::symbols(&tree, src),
+                symbols: python::symbols(tree, src),
                 ..Extracted::default()
             },
             Grammar::Php => Extracted {
-                symbols: php::symbols(&tree, src),
+                symbols: php::symbols(tree, src),
                 ..Extracted::default()
             },
             Grammar::Sql => Extracted {
-                symbols: sql::symbols(&tree, src),
+                symbols: sql::symbols(tree, src),
                 ..Extracted::default()
             },
-            _ => ts::extract(&tree, src),
+            _ => ts::extract(tree, src),
         }
     }
 }
@@ -626,6 +632,11 @@ fn write(
     Ok(())
 }
 
+/// What `extract` gives, or nothing when it panics.
+fn contained<T: Default>(extract: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(extract)).unwrap_or_default()
+}
+
 /// Whitespace collapsed to single spaces, at most 200 characters.
 fn tidy(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -645,6 +656,14 @@ fn node_text(src: &[u8], node: tree_sitter::Node) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fifth audit U2: a panic while extracting one file gives that file nothing, not a failure.
+    #[test]
+    fn a_panic_in_extraction_is_contained() {
+        let got: Extracted = contained(|| panic!("a broken extractor"));
+        assert!(got.symbols.is_empty() && got.imports.is_empty());
+        assert_eq!(contained(|| 7), 7);
+    }
 
     #[test]
     fn every_extension_is_stored_under_its_language_and_in_one_row() {

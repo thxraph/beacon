@@ -10,9 +10,13 @@ use tree_sitter::{Node, Tree};
 enum Holder {
     /// The file, or the inline module of that name.
     Module(Option<String>),
-    /// An `impl` block: the implemented type's last path segment, and whether it implements a
-    /// trait.
-    Impl { ty: String, of_trait: bool },
+    /// An `impl` block: the implemented type's last path segment, whether it implements a
+    /// trait, and whether the block is test code (`#[cfg(test)] impl`).
+    Impl {
+        ty: String,
+        of_trait: bool,
+        test: bool,
+    },
     /// A `trait` block: its name and whether the trait is exported.
     Trait { name: String, exported: bool },
 }
@@ -78,7 +82,11 @@ fn item<'t>(
             let of_trait = node.child_by_field_name("trait").is_some();
             return Some((
                 node.child_by_field_name("body")?,
-                Holder::Impl { ty, of_trait },
+                Holder::Impl {
+                    ty,
+                    of_trait,
+                    test: above.cfg_test,
+                },
             ));
         }
         _ => return None,
@@ -95,7 +103,11 @@ fn item<'t>(
         Holder::Impl { ty, .. } => Some(ty.clone()),
         Holder::Trait { name, .. } => Some(name.clone()),
     };
-    if above.cfg_test {
+    // A `#[test]` function, or an item of a `#[cfg(test)] impl` (fifth audit U4).
+    let test = above.cfg_test
+        || (above.test_fn && kind == "function")
+        || matches!(holder, Holder::Impl { test: true, .. });
+    if test {
         out.tests.push(out.symbols.len() as u32);
     }
     out.nodes.push(node.id());
@@ -217,12 +229,74 @@ struct Above {
     doc: Option<String>,
     /// Whether one attribute is `#[macro_export]`, with or without arguments.
     macro_export: bool,
-    /// Whether one attribute is `#[cfg(test)]`.
+    /// Whether one attribute makes the item test code: a `cfg` whose predicate holds `test`
+    /// outside a `not(…)` (`#[cfg(test)]`, `#[cfg(all(test, …))]`, `#[cfg(any(test, …))]`).
     cfg_test: bool,
+    /// Whether one attribute is a test function's: its path ends in `test` (`#[test]`,
+    /// `#[tokio::test]`).
+    test_fn: bool,
 }
 
-/// The run of attributes and outer doc comments, each on the line just above the next, that
-/// ends on the line above `node`, from `before`, the nodes before it in its list. Not through
+/// The attribute of an `attribute_item`, and its path's text.
+fn attribute<'t>(item: Node<'t>, src: &[u8]) -> Option<(Node<'t>, String)> {
+    let attr = item.named_child(0)?;
+    let path = attr.named_child(0)?;
+    Some((attr, node_text(src, path)))
+}
+
+/// Whether the `cfg` predicate `text` (its parentheses included) can only hold under test:
+/// `test` alone or inside `all(…)` or `any(…)`, never inside `not(…)`.
+fn cfg_has_test(text: &str) -> bool {
+    // Per open parenthesis, whether the text outside it was inside a `not(…)`; a string is
+    // skipped.
+    let mut stack: Vec<bool> = Vec::new();
+    let mut word = String::new();
+    let mut found = false;
+    let mut chars = text.chars();
+    let mut negated = false;
+    while let Some(c) = chars.next() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        let w = std::mem::take(&mut word);
+        match c {
+            '"' => {
+                // Up to the closing quote, escapes skipped.
+                while let Some(s) = chars.next() {
+                    match s {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '(' => {
+                stack.push(negated);
+                negated = negated || w == "not";
+            }
+            ')' => {
+                if w == "test" && !negated && !stack.is_empty() {
+                    found = true;
+                }
+                negated = stack.pop().unwrap_or(false);
+            }
+            _ => {
+                if w == "test" && !negated && !stack.is_empty() {
+                    found = true;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What the attributes and outer doc comments above `node` say, from `before`, the nodes before
+/// it in its list. The lines, the doc and `#[macro_export]` come from the run of them each on
+/// the line just above the next (or on the item's own line); test code from every attribute
+/// above it, with comments or blank lines between them (fifth audit U4). Not through
 /// `prev_sibling`: tree-sitter finds a node's parent from the root, so each call costs the
 /// node's depth and deeply nested modules took quadratic time (fourth audit L3).
 fn above(before: &[Node], node: Node, src: &[u8]) -> Above {
@@ -231,11 +305,29 @@ fn above(before: &[Node], node: Node, src: &[u8]) -> Above {
         doc: None,
         macro_export: false,
         cfg_test: false,
+        test_fn: false,
     };
+    for &prev in before.iter().rev() {
+        match prev.kind() {
+            "attribute_item" => {
+                let Some((attr, path)) = attribute(prev, src) else {
+                    continue;
+                };
+                if path == "cfg"
+                    && let Some(args) = attr.child_by_field_name("arguments")
+                {
+                    found.cfg_test |= cfg_has_test(&node_text(src, args));
+                }
+                found.test_fn |= path == "test" || path.ends_with("::test");
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+    }
     let mut docs = Vec::new();
     let mut next = node;
     for &prev in before.iter().rev() {
-        if last_row(prev) + 1 != next.start_position().row {
+        if last_row(prev) + 1 < next.start_position().row {
             break;
         }
         match prev.kind() {
@@ -243,11 +335,8 @@ fn above(before: &[Node], node: Node, src: &[u8]) -> Above {
                 found.start_row = Some(prev.start_position().row);
                 // The attribute's path, so `#[macro_export(local_inner_macros)]` counts too
                 // (fourth audit L5).
-                found.macro_export |= prev
-                    .named_child(0)
-                    .and_then(|a| a.named_child(0))
-                    .is_some_and(|path| node_text(src, path) == "macro_export");
-                found.cfg_test |= tidy(&node_text(src, prev)) == "#[cfg(test)]";
+                found.macro_export |=
+                    attribute(prev, src).is_some_and(|(_, p)| p == "macro_export");
             }
             "line_comment" | "block_comment" if prev.child_by_field_name("outer").is_some() => {
                 docs.extend(prev.child_by_field_name("doc"));

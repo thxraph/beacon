@@ -20,6 +20,28 @@ const PRELUDE: [&str; 12] = [
     "Box", "Clone", "Default", "Err", "None", "Ok", "Option", "Result", "Self", "Some", "String",
     "Vec",
 ];
+/// Most segments of a path, or of a `use` tree from its root to a leaf, read; a longer one is
+/// left out, and inline modules nested deeper are taken for the one at this depth. Real paths
+/// have a handful; without a bound a generated 8,000-deep `use` tree cost quadratic time and
+/// storage (fifth audit U7).
+const MAX_SEGMENTS: usize = 32;
+/// Nodes that bound where a name declared inside them is seen: a block, a function, a closure,
+/// a match arm, and the expressions whose patterns bind for their body (`if let`, `while let`,
+/// `for`).
+const SCOPES: [&str; 7] = [
+    "block",
+    "function_item",
+    "closure_expression",
+    "match_arm",
+    "if_expression",
+    "while_expression",
+    "for_expression",
+];
+/// Attributes whose arguments name no item: lints (`clippy::…` is no module path), `cfg`
+/// predicates and docs.
+const PLAIN_ATTRIBUTES: [&str; 8] = [
+    "allow", "warn", "deny", "forbid", "expect", "cfg", "doc", "must_use",
+];
 /// Item kinds whose `name` is a declaration, not a use.
 const ITEMS: [&str; 13] = [
     "function_item",
@@ -51,6 +73,7 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         aliases: aliases(tree.root_node(), src),
         uses: Uses::default(),
         imports: Vec::new(),
+        edges: HashSet::new(),
         refs: Vec::new(),
         declared: HashMap::new(),
         glob: false,
@@ -103,6 +126,19 @@ struct Cx {
     in_body: bool,
     /// In a pattern: a name is declared, not used.
     pattern: bool,
+    /// The bytes of the innermost scope (`SCOPES`) it is in.
+    scope: (usize, usize),
+    /// In a pattern, the bytes where the names it declares are seen.
+    sees: (usize, usize),
+}
+
+/// A name declared inside a symbol: the bytes where it hides a use of that name, and whether it
+/// also hides a path's first segment (a type parameter or a nested item can head a path; a
+/// local variable never does).
+struct Declared {
+    from: usize,
+    to: usize,
+    heads: bool,
 }
 
 struct Walk<'s> {
@@ -113,9 +149,13 @@ struct Walk<'s> {
     aliases: HashMap<String, String>,
     uses: Uses,
     imports: Vec<String>,
-    refs: Vec<(Option<u32>, Ref)>,
-    /// Per owner, the names declared inside it.
-    declared: HashMap<Option<u32>, HashSet<String>>,
+    /// `imports`, to add each once without a scan.
+    edges: HashSet<String>,
+    /// Each reference with its owner and the byte it starts at.
+    refs: Vec<(Option<u32>, usize, Ref)>,
+    /// Per owner and name, where the name is declared inside it (fifth audit U1: a declaration
+    /// hides only the plain uses after it in its scope, never a path's head).
+    declared: HashMap<Option<u32>, HashMap<String, Vec<Declared>>>,
     /// Whether a glob import other than of the file's own module could give any name.
     glob: bool,
 }
@@ -138,11 +178,15 @@ fn kids<'t>(node: Node<'t>) -> Vec<(Option<&'t str>, Node<'t>)> {
 }
 
 /// The segments of a plain path (`a::b::C`, `crate::x`, `::k::y`, a lone name), or `None` for
-/// anything else (generic arguments, `<T as Trait>::x`). A loop: paths can nest deep.
+/// anything else (generic arguments, `<T as Trait>::x`); none at all for a path longer than
+/// `MAX_SEGMENTS`, which is left out. A loop: paths can nest deep.
 fn segments(node: Node, src: &[u8]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut n = node;
     loop {
+        if out.len() > MAX_SEGMENTS {
+            return Some(Vec::new());
+        }
         match n.kind() {
             "scoped_identifier" | "scoped_type_identifier" => {
                 out.push(node_text(src, n.child_by_field_name("name")?));
@@ -197,7 +241,7 @@ fn normalize(segs: Vec<String>, mods: &[String]) -> Vec<String> {
 /// The index of the segment a path names its item by: the first after its root that starts
 /// with an uppercase letter, else the last.
 fn item_at(segs: &[String]) -> usize {
-    let root = match segs[0].as_str() {
+    let root = match segs.first().map_or("", String::as_str) {
         "" => 2,
         _ => segs
             .iter()
@@ -208,7 +252,7 @@ fn item_at(segs: &[String]) -> usize {
         .enumerate()
         .skip(root)
         .find(|(_, s)| s.starts_with(|c: char| c.is_ascii_uppercase()))
-        .map_or(segs.len() - 1, |(i, _)| i)
+        .map_or(segs.len().saturating_sub(1), |(i, _)| i)
 }
 
 impl Walk<'_> {
@@ -216,19 +260,34 @@ impl Walk<'_> {
         node_text(self.src, node)
     }
 
-    fn declare(&mut self, owner: Option<u32>, name: String) {
-        self.declared.entry(owner).or_default().insert(name);
+    /// `name` declared inside `owner`, hiding its uses in the bytes `seen` (and a path's head
+    /// with `heads`).
+    fn declare(&mut self, owner: Option<u32>, name: String, seen: (usize, usize), heads: bool) {
+        self.declared
+            .entry(owner)
+            .or_default()
+            .entry(name)
+            .or_default()
+            .push(Declared {
+                from: seen.0,
+                to: seen.1,
+                heads,
+            });
     }
 
     fn edge(&mut self, spec: &str) {
-        if !self.imports.iter().any(|i| i == spec) {
+        if self.edges.insert(spec.to_string()) {
             self.imports.push(spec.to_string());
         }
     }
 
     /// `segs` with an `extern crate` alias of its first segment replaced; `None` for a path of
-    /// the standard crates.
+    /// the standard crates, and for a degenerate one (`::` alone, from `use ::{*};`: fifth audit
+    /// U2).
     fn unalias(&self, mut segs: Vec<String>) -> Option<Vec<String>> {
+        if segs.is_empty() || (segs[0].is_empty() && segs.len() < 2) {
+            return None;
+        }
         if let Some(real) = self.aliases.get(&segs[0]) {
             if real == "self" {
                 segs[0] = "crate".to_string();
@@ -251,6 +310,8 @@ impl Walk<'_> {
             mods: Rc::new(Vec::new()),
             in_body: false,
             pattern: false,
+            scope: (0, usize::MAX),
+            sees: (0, 0),
         };
         let mut stack: Vec<(Node, Cx)> = vec![(root, top)];
         while let Some((node, mut cx)) = stack.pop() {
@@ -259,9 +320,9 @@ impl Walk<'_> {
             }
             let kind = node.kind();
             match kind {
+                "attribute_item" => self.attribute(node, &cx, &mut stack),
                 "line_comment"
                 | "block_comment"
-                | "attribute_item"
                 | "inner_attribute_item"
                 | "string_literal"
                 | "raw_string_literal"
@@ -302,7 +363,7 @@ impl Walk<'_> {
                 }
                 "identifier" | "shorthand_field_identifier" if cx.pattern => {
                     let name = self.text(node);
-                    self.declare(cx.owner, name);
+                    self.declare(cx.owner, name, cx.sees, false);
                 }
                 "identifier"
                 | "type_identifier"
@@ -322,7 +383,11 @@ impl Walk<'_> {
                         cx.in_body = true;
                     }
                     let mut inner = cx.clone();
+                    if SCOPES.contains(&kind) {
+                        inner.scope = (node.start_byte(), node.end_byte());
+                    }
                     if kind == "mod_item"
+                        && cx.mods.len() < MAX_SEGMENTS
                         && let Some(name) = node.child_by_field_name("name")
                     {
                         let mut mods = (*cx.mods).clone();
@@ -346,24 +411,46 @@ impl Walk<'_> {
                         let mut c = inner.clone();
                         match (kind, field) {
                             (_, Some("name")) if ITEMS.contains(&kind) => {
+                                // An item nested in a body is seen all through its block.
                                 if !symbol && kind != "enum_variant" {
                                     let name = self.text(child);
-                                    self.declare(cx.owner, name);
+                                    self.declare(cx.owner, name, cx.scope, true);
                                 }
                                 continue;
                             }
                             (_, Some("type_parameters")) => continue,
+                            // Where a pattern's names are seen: after the `let`, the parameter or
+                            // the `if let` condition to the end of the scope holding it; in a
+                            // `for` body; after a match arm's pattern to the arm's end.
                             (
-                                "let_declaration" | "parameter" | "for_expression" | "match_arm"
-                                | "let_condition",
+                                "let_declaration" | "parameter" | "let_condition",
                                 Some("pattern"),
-                            )
-                            | ("field_pattern", Some("pattern")) => c.pattern = true,
+                            ) => {
+                                c.pattern = true;
+                                c.sees = (node.end_byte(), inner.scope.1);
+                            }
+                            ("for_expression", Some("pattern")) => {
+                                c.pattern = true;
+                                let from = node
+                                    .child_by_field_name("body")
+                                    .map_or(node.end_byte(), |b| b.start_byte());
+                                c.sees = (from, node.end_byte());
+                            }
+                            ("match_arm", Some("pattern")) => {
+                                c.pattern = true;
+                                c.sees = (child.end_byte(), node.end_byte());
+                            }
+                            // A match arm's guard is an expression.
+                            ("match_pattern", Some("condition")) => c.pattern = false,
+                            ("field_pattern", Some("pattern")) => c.pattern = true,
                             ("tuple_struct_pattern" | "struct_pattern", Some("type")) => {
                                 c.pattern = false
                             }
                             ("field_pattern", Some("name")) => {}
-                            ("closure_parameters", _) => c.pattern = child.kind() != "parameter",
+                            ("closure_parameters", _) => {
+                                c.pattern = child.kind() != "parameter";
+                                c.sees = (node.end_byte(), inner.scope.1);
+                            }
                             (
                                 "let_declaration" | "parameter" | "for_expression" | "match_arm"
                                 | "let_condition",
@@ -379,7 +466,7 @@ impl Walk<'_> {
                             for (_, item) in kids(child) {
                                 if let Some(&k) = self.owners.get(&item.id()) {
                                     for g in &generics {
-                                        self.declare(Some(k), g.clone());
+                                        self.declare(Some(k), g.clone(), (0, usize::MAX), true);
                                     }
                                 }
                             }
@@ -417,13 +504,15 @@ impl Walk<'_> {
             }
         }
         for n in &names {
-            self.declare(owner, n.clone());
+            self.declare(owner, n.clone(), (0, usize::MAX), true);
         }
         let cx = Cx {
             owner,
             mods: Rc::new(Vec::new()),
             in_body: false,
             pattern: false,
+            scope: (0, usize::MAX),
+            sees: (0, 0),
         };
         for n in rest {
             self.walk_with(n, &cx);
@@ -461,15 +550,21 @@ impl Walk<'_> {
         let Some(segs) = segments(node, self.src) else {
             return false;
         };
-        self.path(segs, cx);
+        self.path(segs, node.start_byte(), cx);
         true
     }
 
-    fn path(&mut self, segs: Vec<String>, cx: &Cx) {
+    /// A reference to the path `segs` written at byte `at`; nothing for no segment or more than
+    /// `MAX_SEGMENTS`.
+    fn path(&mut self, segs: Vec<String>, at: usize, cx: &Cx) {
+        if segs.is_empty() || segs.len() > MAX_SEGMENTS {
+            return;
+        }
         if segs.len() == 1 {
             if !matches!(segs[0].as_str(), "self" | "crate" | "super" | "Self") {
                 self.refs.push((
                     cx.owner,
+                    at,
                     Ref::Name(segs.into_iter().next().unwrap_or_default()),
                 ));
             }
@@ -480,7 +575,28 @@ impl Walk<'_> {
             "crate" | "self" | "super" | "" => Ref::Rooted(normalize(segs, &cx.mods)),
             _ => Ref::Path(segs),
         };
-        self.refs.push((cx.owner, r));
+        self.refs.push((cx.owner, at, r));
+    }
+
+    /// An outer attribute: the paths in its arguments (`#[arg(default_value_t =
+    /// crate::budget::DEFAULT_BUDGET)]`) and its value are uses of `cx`'s owner (fifth audit U5),
+    /// except a lint's, a `cfg`'s or a doc's. A string's text is not read.
+    fn attribute<'t>(&mut self, node: Node<'t>, cx: &Cx, stack: &mut Vec<(Node<'t>, Cx)>) {
+        let Some(attr) = node.named_child(0) else {
+            return;
+        };
+        let Some(path) = attr.named_child(0) else {
+            return;
+        };
+        if PLAIN_ATTRIBUTES.contains(&self.text(path).as_str()) {
+            return;
+        }
+        if let Some(args) = attr.child_by_field_name("arguments") {
+            self.tokens(args, cx);
+        }
+        if let Some(value) = attr.child_by_field_name("value") {
+            stack.push((value, cx.clone()));
+        }
     }
 
     /// The names and paths in a macro's arguments: a name or path not after a `.`.
@@ -507,11 +623,13 @@ impl Walk<'_> {
                 let mut segs = vec![self.text(k)];
                 let mut j = i + 1;
                 while j + 1 < all.len() && all[j].kind() == "::" && path_part(&all[j + 1]) {
-                    segs.push(self.text(all[j + 1]));
+                    if segs.len() <= MAX_SEGMENTS {
+                        segs.push(self.text(all[j + 1]));
+                    }
                     j += 2;
                 }
                 if !after_dot {
-                    self.path(segs, cx);
+                    self.path(segs, k.start_byte(), cx);
                 }
                 i = j;
             }
@@ -533,7 +651,14 @@ impl Walk<'_> {
             let joined = |p: &[String], tail: Option<Node>| -> Option<Vec<String>> {
                 let mut segs = p.to_vec();
                 if let Some(t) = tail {
-                    segs.extend(segments(t, self.src)?);
+                    let more = segments(t, self.src)?;
+                    if more.is_empty() {
+                        return None;
+                    }
+                    segs.extend(more);
+                }
+                if segs.len() > MAX_SEGMENTS {
+                    return None;
                 }
                 if segs.len() > 1 && segs.last().is_some_and(|s| s == "self") {
                     segs.pop();
@@ -545,10 +670,14 @@ impl Walk<'_> {
                     let mut p = prefix.clone();
                     match n.child_by_field_name("path") {
                         Some(path) => match segments(path, self.src) {
-                            Some(s) => p.extend(s),
-                            None => continue,
+                            Some(s) if !s.is_empty() => p.extend(s),
+                            _ => continue,
                         },
                         None => p.push(String::new()),
+                    }
+                    // A group nested past the bound is left out (fifth audit U7).
+                    if p.len() > MAX_SEGMENTS {
+                        continue;
                     }
                     if let Some(list) = n.child_by_field_name("list") {
                         todo.push((list, p));
@@ -689,10 +818,29 @@ impl Walk<'_> {
             .filter(|b| b.local != "*")
             .map(|b| b.local.clone())
             .collect();
+        // The file-level bindings' names, so that each path gets its binding once.
+        let mut by_spec: HashSet<String> = self
+            .uses
+            .bindings
+            .iter()
+            .filter(|b| b.owner.is_none())
+            .map(|b| b.local.clone())
+            .collect();
         let refs = std::mem::take(&mut self.refs);
+        let declared = std::mem::take(&mut self.declared);
         let mut out: Vec<Use> = Vec::new();
-        for (owner, r) in refs {
-            let declared = |n: &str| self.declared.get(&owner).is_some_and(|d| d.contains(n));
+        for (owner, at, r) in refs {
+            // Whether a declaration inside the owner hides the name written at `at`; a path's
+            // head only one that can head a path.
+            let hidden = |n: &str, head: bool| {
+                declared
+                    .get(&owner)
+                    .and_then(|d| d.get(n))
+                    .is_some_and(|list| {
+                        list.iter()
+                            .any(|d| (d.heads || !head) && d.from <= at && at < d.to)
+                    })
+            };
             let known = |n: &str| bound.contains(n) || items.contains(n);
             let open = |n: &str| self.glob && !PRELUDE.contains(&n);
             let segs = match r {
@@ -701,7 +849,7 @@ impl Walk<'_> {
                         let s = &self.symbols[k as usize];
                         s.name == n && s.kind != "method" && !bound.contains(&n)
                     });
-                    if !declared(&n) && !itself && (known(&n) || open(&n)) {
+                    if !hidden(&n, false) && !itself && (known(&n) || open(&n)) {
                         out.push(Use {
                             owner,
                             name: n,
@@ -711,7 +859,7 @@ impl Walk<'_> {
                     continue;
                 }
                 Ref::Path(segs) => {
-                    if declared(&segs[0]) {
+                    if hidden(&segs[0], true) {
                         continue;
                     }
                     let lower = segs[0].starts_with(|c: char| !c.is_ascii_uppercase());
@@ -743,12 +891,7 @@ impl Walk<'_> {
             };
             let at = item_at(&segs);
             let spec = segs[..=at].join("::");
-            if !self
-                .uses
-                .bindings
-                .iter()
-                .any(|b| b.owner.is_none() && b.local == spec)
-            {
+            if by_spec.insert(spec.clone()) {
                 self.bind(segs[..=at].to_vec(), spec.clone(), None);
             }
             out.push(Use {

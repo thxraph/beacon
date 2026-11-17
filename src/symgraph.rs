@@ -65,6 +65,9 @@ pub struct SymbolGraph {
     /// The line ranges of test code in files that are not test files (`Uses::tests`), as
     /// (file, start, end), in file then line order.
     test_code: Vec<(u32, usize, usize)>,
+    /// Per file, whether all of it is test code although it is no test file: the file of a
+    /// `#[cfg(test)] mod tests;`, and the modules it declares (fifth audit U3).
+    test_module: Vec<bool>,
 }
 
 impl SymbolGraph {
@@ -120,7 +123,7 @@ impl SymbolGraph {
     /// (Rust's `#[cfg(test)] mod tests`).
     pub fn is_test_node(&self, id: u32) -> bool {
         let n = self.node(id);
-        if self.files[n.file].is_test() {
+        if self.is_test_file(n.file) {
             return true;
         }
         let Some(k) = n.symbol else {
@@ -130,6 +133,17 @@ impl SymbolGraph {
         self.test_ranges(n.file)
             .iter()
             .any(|&(_, a, b)| (a..=b).contains(&line))
+    }
+
+    /// Whether all of the file is test code: a test file, or a module declared under
+    /// `#[cfg(test)]` (`mod tests;`) and the modules it declares.
+    pub fn is_test_file(&self, file: usize) -> bool {
+        self.files[file].is_test() || self.test_module.get(file).copied().unwrap_or(false)
+    }
+
+    /// Whether a file that is not all test code holds some (Rust's `#[cfg(test)] mod tests`).
+    pub fn has_test_code(&self, file: usize) -> bool {
+        !self.is_test_file(file) && !self.test_ranges(file).is_empty()
     }
 
     fn test_ranges(&self, file: usize) -> &[(u32, usize, usize)] {
@@ -154,6 +168,7 @@ impl SymbolGraph {
                 + self.in_at.capacity()
                 + self.inn.capacity())
             + self.test_code.capacity() * std::mem::size_of::<(u32, usize, usize)>()
+            + self.test_module.capacity()
     }
 
     /// Bytes of the symbols the graph shares with the store's memory, estimated.
@@ -268,6 +283,7 @@ impl SymbolGraph {
             at: g.files.iter().map(|f| graph.path_index(&f.path)).collect(),
             file_at,
         };
+        let test_module = test_modules(&data);
         let mut state = State {
             memo: vec![HashMap::new(); g.files.len()],
             targets: vec![None; g.files.len()],
@@ -358,6 +374,10 @@ impl SymbolGraph {
             }
         }
         drop(data);
+        let (test_module, declarations) = test_module;
+        g.test_module = test_module;
+        g.test_code
+            .retain(|&(f, start, _)| !declarations.contains(&(f, start)));
         edges.sort_unstable();
         edges.dedup();
         let n = g.node_count();
@@ -366,6 +386,54 @@ impl SymbolGraph {
         (g.in_at, g.inn) = offsets(n, edges.iter().map(|&(a, b)| (b, a)));
         Ok(g)
     }
+}
+
+/// Per file, whether a `#[cfg(test)]` module declaration (`mod tests;`, a test symbol of kind
+/// `module` whose name a file-level `self::…::<name>` binding names) makes all of it test code,
+/// and so the modules it declares in turn. Also those declarations, as (file, first line): they
+/// hold no test code themselves.
+fn test_modules(data: &Data) -> (Vec<bool>, Vec<(u32, usize)>) {
+    let g = data.graph;
+    let mut marked = vec![false; g.files.len()];
+    // The files declared by `f`'s bindings named `name` (any name with `None`).
+    let declared = |f: usize, name: Option<&str>| -> Vec<usize> {
+        let u = data.uses[f];
+        u.bindings
+            .iter()
+            .filter(|b| b.owner.is_none())
+            .filter(|b| {
+                let (local, spec) = (u.str(b.local), u.str(b.spec));
+                name.is_none_or(|n| n == local)
+                    && spec.starts_with("self::")
+                    && spec.rsplit("::").next() == Some(local)
+            })
+            .filter_map(|b| data.resolve_whole(f, u.str(b.spec)))
+            .filter(|&(h, whole)| whole && h != f)
+            .map(|(h, _)| h)
+            .collect()
+    };
+    let mut todo: Vec<usize> = Vec::new();
+    let mut declarations = Vec::new();
+    for (f, file) in g.files.iter().enumerate() {
+        for &k in &data.uses[f].tests {
+            if let Some((_, _, s)) = file.symbols.get(k as usize)
+                && s.kind == "module"
+            {
+                let files = declared(f, Some(&s.name));
+                if !files.is_empty() {
+                    declarations.push((f as u32, s.start));
+                }
+                todo.extend(files);
+            }
+        }
+    }
+    while let Some(h) = todo.pop() {
+        if !marked[h] && !g.files[h].is_test() {
+            marked[h] = true;
+            todo.extend(declared(h, None));
+        }
+    }
+    (marked, declarations)
 }
 
 /// The offsets and targets of `edges`, sorted by source, for `n` nodes.

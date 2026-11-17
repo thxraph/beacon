@@ -1825,8 +1825,8 @@ fn rust_imports_and_uses_of_every_form() {
             used(Some(14), "run", None),
         ]
     );
-    // `#[cfg(test)] mod tests` is test code.
-    assert_eq!(u.tests, [13]);
+    // `#[cfg(test)] mod tests` is test code, and so is its `#[test]` function.
+    assert_eq!(u.tests, [13, 14]);
 }
 
 #[test]
@@ -1879,6 +1879,272 @@ fn rust_nested_deeper_than_the_stack_does_not_overflow_it() {
     for src in [path, parens, tokens] {
         let got = Extractor::default().extract("deep.rs", src.as_bytes());
         assert!(got.symbols.iter().any(|s| s.name == "after"));
+    }
+}
+
+/// The uses of the top-level symbol `name`, as (name, member).
+fn uses_of(got: &index::Extracted, name: &str) -> Vec<(String, Option<String>)> {
+    let k = got
+        .symbols
+        .iter()
+        .position(|s| s.name == name && s.parent.is_none())
+        .expect(name) as u32;
+    got.uses
+        .uses
+        .iter()
+        .filter(|u| u.owner == Some(k))
+        .map(|u| (u.name.clone(), u.member.clone()))
+        .collect()
+}
+
+fn named(name: &str, member: Option<&str>) -> (String, Option<String>) {
+    (name.to_string(), member.map(str::to_string))
+}
+
+/// Fifth audit U1: a local name hides only the plain uses written after it in its scope, and
+/// never a path's first segment, which in Rust is never a local variable.
+#[test]
+fn rust_locals_hide_only_later_plain_names_in_their_scope_u1() {
+    let src = "use crate::budget;
+use crate::store;
+use crate::budget::tokens;
+
+pub struct Store;
+
+fn helper() -> usize { 1 }
+
+fn param(budget: usize) -> usize {
+    budget::tokens(\"x\") + budget
+}
+
+fn let_same() {
+    let tokens = tokens(\"a\");
+}
+
+fn later() {
+    let a = helper();
+    let helper = 3;
+}
+
+fn closure() {
+    let g = |tokens: usize| tokens + 1;
+    g(tokens(\"q\"));
+}
+
+fn local_shadows_module(store: &Store) {
+    store::open();
+}
+
+fn inner_block() {
+    {
+        let helper = 1;
+    }
+    helper();
+}
+
+fn hidden() {
+    let helper = 1;
+    helper;
+}
+
+fn arm(x: Option<usize>) {
+    match x {
+        Some(tokens) => tokens,
+        None => tokens(\"n\"),
+    };
+}
+
+fn generic<T: Default>() -> T {
+    T::default()
+}
+
+fn guard(x: Option<usize>) {
+    match x {
+        Some(n) if helper() > n => {}
+        _ => {}
+    }
+}
+";
+    let got = Extractor::default().extract("src/a.rs", src.as_bytes());
+    // The parameter `budget` hides the bare `budget`, not the path `budget::tokens`.
+    assert_eq!(
+        uses_of(&got, "param"),
+        [
+            named("budget", Some("tokens")),
+            named("budget::tokens", None)
+        ]
+    );
+    // `let tokens = tokens(…)`: the call is before the name is declared.
+    assert_eq!(uses_of(&got, "let_same"), [named("tokens", None)]);
+    assert_eq!(uses_of(&got, "later"), [named("helper", None)]);
+    // The closure's parameter is seen inside the closure only.
+    assert_eq!(uses_of(&got, "closure"), [named("tokens", None)]);
+    assert_eq!(
+        uses_of(&got, "local_shadows_module"),
+        [
+            named("Store", None),
+            named("store", Some("open")),
+            named("store::open", None)
+        ]
+    );
+    // A `let` in an inner block is not seen after it.
+    assert_eq!(uses_of(&got, "inner_block"), [named("helper", None)]);
+    assert!(uses_of(&got, "hidden").is_empty());
+    // A match arm's binding is seen in its arm only.
+    assert_eq!(uses_of(&got, "arm"), [named("tokens", None)]);
+    // A type parameter still hides a path headed by it.
+    assert!(uses_of(&got, "generic").is_empty());
+    // A match arm's guard is an expression, not a pattern.
+    assert_eq!(uses_of(&got, "guard"), [named("helper", None)]);
+}
+
+/// Fifth audit U2: degenerate `use` trees (2015-edition or mid-edit) are ignored, not a panic.
+#[test]
+fn rust_degenerate_use_trees_are_ignored_u2() {
+    for src in [
+        "use ::{*};\npub fn after() {}\n",
+        "use ::{self as x};\npub fn after() {}\n",
+        "use ::{self};\npub fn after() {}\n",
+        "use ::{{*}, {self as y}};\npub fn after() {}\n",
+        "use {self as z};\npub fn after() {}\n",
+        "pub fn after() { use ::{*}; }\n",
+    ] {
+        let got = Extractor::default().extract("src/a.rs", src.as_bytes());
+        assert!(got.symbols.iter().any(|s| s.name == "after"), "{src}");
+    }
+}
+
+/// Fifth audit U4: test code is told by the attribute's meaning, wherever it is written.
+#[test]
+fn rust_test_code_is_read_from_the_attribute_u4() {
+    let src = "#[cfg( test )]
+mod spaced {}
+
+#[cfg(all(test, feature = \"x\"))]
+mod all_of {}
+
+#[cfg(any(test, feature = \"y\"))]
+mod any_of {}
+
+#[cfg(test)] mod same_line {}
+
+#[cfg(test)]
+
+mod after_blank {}
+
+#[cfg(test)]
+// a comment
+mod after_comment {}
+
+pub struct Thing;
+
+#[cfg(test)]
+impl Thing {
+    pub fn test_helper() {}
+}
+
+#[test]
+fn bare_test() {}
+
+#[tokio::test(flavor = \"multi_thread\")]
+async fn async_test() {}
+
+#[cfg(not(test))]
+mod not_test {}
+
+#[cfg(feature = \"test\")]
+mod feature_named_test {}
+
+pub fn plain() {}
+";
+    let got = Extractor::default().extract("src/a.rs", src.as_bytes());
+    let tests: Vec<&str> = got
+        .uses
+        .tests
+        .iter()
+        .map(|&k| got.symbols[k as usize].name.as_str())
+        .collect();
+    assert_eq!(
+        tests,
+        [
+            "spaced",
+            "all_of",
+            "any_of",
+            "same_line",
+            "after_blank",
+            "after_comment",
+            "test_helper",
+            "bare_test",
+            "async_test",
+        ]
+    );
+}
+
+/// Fifth audit U5: paths in an attribute's arguments are uses; a lint's are not.
+#[test]
+fn rust_paths_in_attributes_are_uses_u5() {
+    let src = "use crate::kinds::Kind;
+
+#[derive(Kind)]
+pub struct Cli {
+    #[arg(long, default_value_t = crate::budget::DEFAULT_BUDGET)]
+    pub budget: usize,
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn f() {}
+";
+    let got = Extractor::default().extract("src/cli.rs", src.as_bytes());
+    assert_eq!(
+        got.imports,
+        ["crate::kinds::Kind", "crate::budget::DEFAULT_BUDGET"]
+    );
+    let file: Vec<&str> = got
+        .uses
+        .uses
+        .iter()
+        .filter(|u| u.owner.is_none())
+        .map(|u| u.name.as_str())
+        .collect();
+    assert_eq!(file, ["Kind"]);
+    assert_eq!(
+        uses_of(&got, "Cli"),
+        [named("crate::budget::DEFAULT_BUDGET", None)]
+    );
+}
+
+/// Fifth audit U7: a deep `use` tree, a deep path and deep inline modules cost time and storage
+/// bounded by the depth, not its square.
+#[test]
+fn rust_deep_use_trees_and_paths_are_bounded_u7() {
+    let depth = 8_000;
+    let tree = format!(
+        "use crate::a::{{{}c{}}};\npub fn after() {{}}\n",
+        "b, a::{".repeat(depth),
+        "}".repeat(depth)
+    );
+    let path = format!(
+        "pub fn f() {{ crate::{}x(); }}\npub fn after() {{}}\n",
+        "a::".repeat(depth)
+    );
+    let mods = format!(
+        "{}pub fn inner() {{ self::x(); }}{}\npub fn after() {{}}\n",
+        "mod a { ".repeat(depth),
+        " }".repeat(depth)
+    );
+    for src in [tree, path, mods] {
+        let start = std::time::Instant::now();
+        let got = Extractor::default().extract("src/deep.rs", src.as_bytes());
+        assert!(got.symbols.iter().any(|s| s.name == "after"));
+        let stored: usize = got.imports.iter().map(String::len).sum::<usize>()
+            + got
+                .uses
+                .bindings
+                .iter()
+                .map(|b| b.spec.len() + b.local.len())
+                .sum::<usize>();
+        assert!(stored < 100_000, "{stored} bytes of specifiers");
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 }
 

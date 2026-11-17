@@ -7,7 +7,7 @@ mod rust;
 mod ts;
 
 use crate::git::Checkout;
-use crate::store::File;
+use crate::store::{File, Store};
 use anyhow::Result;
 use std::collections::HashSet;
 
@@ -24,7 +24,19 @@ impl Imports {
     /// with the items of the file's inline modules (Rust: the compiler checked visibility), or
     /// only exported top-level symbols (TypeScript).
     pub fn reaches_private(self) -> bool {
-        self == Imports::Rust
+        match self {
+            Imports::TypeScript => false,
+            Imports::Rust => true,
+        }
+    }
+
+    /// Whether a file that is not a test file may hold test code (its `uses` row's `tests`:
+    /// Rust's `#[cfg(test)]` items), so that `impact` looks for it.
+    pub fn has_test_code(self) -> bool {
+        match self {
+            Imports::TypeScript => false,
+            Imports::Rust => true,
+        }
     }
 
     /// The first line of `impact <symbol>`: what the answer is based on and what it cannot see.
@@ -53,11 +65,18 @@ pub struct Context {
 }
 
 impl Context {
-    /// Reads the view's `files` (in path order); `paths` are the paths specifiers may name.
-    pub fn read(checkout: &Checkout, files: &[File], paths: &HashSet<&str>) -> Result<Context> {
+    /// Reads the view's `files` (in path order); `paths` are the paths specifiers may name (a
+    /// deleted file among them, for `impact --changed`). A language reads nothing in a view
+    /// without its files.
+    pub fn read(
+        store: &Store,
+        checkout: &Checkout,
+        files: &[File],
+        paths: &HashSet<&str>,
+    ) -> Result<Context> {
         Ok(Context {
             ts: ts::Context::read(checkout, files, paths)?,
-            rust: rust::Crates::read(checkout, files)?,
+            rust: rust::Crates::read(store, checkout, files, paths)?,
         })
     }
 
@@ -89,9 +108,12 @@ impl Resolver<'_> {
         paths: &HashSet<&'a str>,
         buf: &mut String,
     ) -> Option<(&'a str, bool)> {
+        // No fallback arm: a language added to `Imports` without its arm here does not compile
+        // (fifth audit R6). A file of no language with imports has no import edges; it is
+        // answered as TypeScript's, as before.
         match of(from) {
             Some(Imports::Rust) => self.rust.resolve(from, spec, paths),
-            _ => self
+            Some(Imports::TypeScript) | None => self
                 .ts
                 .resolve(at, from, spec, paths, buf)
                 .map(|p| (p, false)),

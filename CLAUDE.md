@@ -186,7 +186,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/symgraph.rs`: the symbol graph of a worktree's view, resolved through bindings and re-exports, and the cache that keeps the graphs of four worktrees.
 - `src/graph.rs`: the `graph.*` daemon methods behind `beacon graph` and the page's graph, and their text.
 - `tests/graph.rs`: resolution, the graph following edits and worktrees, the cache, each `graph.*` method, the CLI, and the build, `graph.map` and `impact --changed` timings (ignored).
-- `tests/impact.rs`: specifier resolution, tsconfig path aliases, impact for files and symbols, the budget cut, `impact --changed`, and the CLI.
+- `tests/impact.rs`: specifier resolution, tsconfig path aliases, impact for files and symbols, the budget cut, `impact --changed`, the CLI, and a small TypeScript repo's answers pinned whole.
 - `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
 - `tests/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
@@ -202,7 +202,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests (`uses.ts`, `uses.tsx`: every binding, export and use form).
 - `tests/fixtures/sample.rs`: the synthetic Rust sample for the Rust golden test (every item kind, `impl`, `trait`, nested modules).
 - `tests/fixtures/uses.rs`: the synthetic Rust module of the Rust imports and uses golden test (every `use` form, `mod`, `extern crate`, paths, macros, `#[cfg(test)]`).
-- `tests/rust_imports.rs`: Rust imports and uses on synthetic Cargo workspaces: resolution, the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, a pack, TypeScript beside Rust.
+- `tests/rust_imports.rs`: Rust imports and uses on synthetic Cargo workspaces: resolution, the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, a pack, TypeScript beside Rust (a name both define, the `run:` line), and the fifth audit's cases.
 - `tests/fixtures/sample.sh`: the synthetic shell script of the Shell golden test (both definition forms, docs, heredoc, `case`, nested functions).
 - `tests/fixtures/sample.py`: the synthetic Python sample for the Python golden test.
 - `tests/fixtures/sample.php`: the synthetic PHP sample for the PHP golden test (inline HTML, namespace, every class-like, each visibility, a closure, an anonymous class, a syntax error).

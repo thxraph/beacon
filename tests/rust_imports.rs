@@ -387,12 +387,14 @@ tests to run (2):
 run: cargo test"
     );
     let h = &git(&repo, &["hash-object", "crates/core/src/budget.rs"])[..7];
+    // `budget.rs` has a test user and other users: only `core.rs` counts as a test file (fifth
+    // audit R3).
     assert_eq!(
         ask(&store, &c, &r, &graph, "tokens"),
         format!(
             "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates
 crates/core/src/budget.rs:2-4  pub fn tokens(text: &str) -> usize  # Estimated tokens.  [{h}]
-5 uses in 4 files, 2 of them tests:
+5 uses in 4 files, 1 of them tests:
   crates/app/src/cli.rs:3-6  start
   crates/core/src/budget.rs:6-9  cut
   crates/core/src/store/mod.rs:8-11  Store.open
@@ -433,7 +435,7 @@ fn impact_of_a_rust_edit() {
         format!(
             "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed
 crates/core/src/budget.rs:2-4  pub fn tokens(text: &str) -> usize  # Estimated tokens.  [{h}]
-changed, 5 uses in 4 files, 2 of them tests:
+changed, 5 uses in 4 files, 1 of them tests:
   crates/app/src/cli.rs:3-6  start
   crates/core/src/budget.rs:6-9  cut
   crates/core/src/store/mod.rs:8-11  Store.open
@@ -579,4 +581,348 @@ fn typescript_and_rust_in_one_repo_each_resolve_their_own() {
         ask(&store, &c, &r, &graph, "format").starts_with("from resolved imports and re-exports;")
     );
     assert!(ask(&store, &c, &r, &graph, "cut").starts_with("from resolved use paths,"));
+}
+
+// --- Fifth audit ---
+
+/// `impact` through the in-process daemon handler.
+fn impact_of(ops: &Ops, root: &Path, target: &str) -> String {
+    let params = json!({"cwd": root.to_string_lossy(), "target": target});
+    ops.handle("impact", params)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+const RUST_SEEN: &str = "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates";
+
+/// Fifth audit U3: the file of a `#[cfg(test)] mod tests;` is test code: its items are test
+/// users and it is among the tests to run.
+#[test]
+fn a_cfg_test_module_in_its_own_file_is_test_code_u3() {
+    let (_dir, repo, home) = setup(
+        "test_module",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub mod store;\n"),
+            (
+                "src/store.rs",
+                "pub fn open() -> usize {\n    1\n}\n\n#[cfg(test)]\nmod tests;\n",
+            ),
+            (
+                "src/store/tests.rs",
+                "use super::*;\n\n#[test]\nfn opens() {\n    assert_eq!(open(), 1);\n}\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let h = &git(&repo, &["hash-object", "src/store.rs"])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "open"),
+        format!(
+            "{RUST_SEEN}
+src/store.rs:1-3  pub fn open() -> usize  [{h}]
+1 use in 1 file, 1 of them tests:
+  src/store/tests.rs:3-6  opens
+tests to run (1):
+  src/store/tests.rs  uses it"
+        )
+    );
+    assert_eq!(
+        impact_of(&ops, &repo, "src/store.rs"),
+        "src/store.rs
+imported by 2 files, 1 of them tests:
+  src/lib.rs
+  src/store/tests.rs
+tests to run (1):
+  src/store/tests.rs  imports it"
+    );
+}
+
+/// Fifth audit U6: in a package with a library and a binary, `crate::` in a module of the
+/// binary's `mod` tree is the binary's root.
+#[test]
+fn crate_in_a_module_of_the_binary_is_the_binary_root_u6() {
+    let (_dir, repo, home) = setup(
+        "binary_root",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("src/lib.rs", "pub mod shared;\n\npub fn lib_fn() {}\n"),
+            ("src/shared.rs", "pub fn s() {\n    crate::lib_fn();\n}\n"),
+            (
+                "src/main.rs",
+                "mod cli;\n\npub struct Args;\n\nfn main() {\n    cli::run(Args);\n}\n",
+            ),
+            (
+                "src/cli.rs",
+                "use crate::Args;\n\npub fn run(a: Args) {\n    let _ = a;\n}\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(graph.imports("src/cli.rs"), ["src/main.rs"]);
+    assert_eq!(
+        users(&sg, "src/main.rs", None, "Args"),
+        ["src/cli.rs#run", "src/main.rs#main"]
+    );
+    // The library's own modules still have the library as their root.
+    assert_eq!(
+        users(&sg, "src/lib.rs", None, "lib_fn"),
+        ["src/shared.rs#s"]
+    );
+}
+
+/// Fifth audit U8: a library whose `[lib] path` is outside `src/` is the crate root of the
+/// files of its folder.
+#[test]
+fn a_library_path_outside_src_is_a_crate_root_u8() {
+    let (_dir, repo, home) = setup(
+        "lib_path",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"kit\"\n\n[lib]\npath = \"lib/root.rs\"\n",
+            ),
+            ("lib/root.rs", "pub mod helpers;\n\npub fn root_fn() {}\n"),
+            ("lib/helpers.rs", "pub fn h() {\n    crate::root_fn();\n}\n"),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        users(&sg, "lib/root.rs", None, "root_fn"),
+        ["lib/helpers.rs#h"]
+    );
+}
+
+/// Fifth audit U9: `*` in a workspace's `members` does not cross a `/`, as in Cargo.
+#[test]
+fn a_members_glob_does_not_reach_a_nested_package_u9() {
+    let (_dir, repo, home) = setup(
+        "members_glob",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("crates/a/src/lib.rs", "pub fn top() {}\n"),
+            ("crates/a/fuzz/Cargo.toml", "[package]\nname = \"fuzz\"\n"),
+            (
+                "crates/a/fuzz/src/main.rs",
+                "fn main() {\n    a::top();\n}\n",
+            ),
+            ("crates/b/Cargo.toml", "[package]\nname = \"b\"\n"),
+            ("crates/b/src/main.rs", "fn main() {\n    a::top();\n}\n"),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, _sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        graph.imports("crates/b/src/main.rs"),
+        ["crates/a/src/lib.rs"]
+    );
+    assert!(graph.imports("crates/a/fuzz/src/main.rs").is_empty());
+}
+
+/// Fifth audit U10: `tests/common/mod.rs` is a module of the integration tests, no test to
+/// run; its uses still count as tests.
+#[test]
+fn a_tests_folder_module_is_no_test_to_run_u10() {
+    let (_dir, repo, home) = setup(
+        "tests_common",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub fn tokens() -> usize {\n    1\n}\n"),
+            (
+                "tests/common/mod.rs",
+                "pub fn setup() -> usize {\n    kit::tokens()\n}\n",
+            ),
+            (
+                "tests/it.rs",
+                "mod common;\n\n#[test]\nfn t() {\n    common::setup();\n}\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let h = &git(&repo, &["hash-object", "src/lib.rs"])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "tokens"),
+        format!(
+            "{RUST_SEEN}
+src/lib.rs:1-3  pub fn tokens() -> usize  [{h}]
+1 use in 1 file, 1 of them tests:
+  tests/common/mod.rs:1-3  setup
+tests to run (1):
+  tests/it.rs  imports a user"
+        )
+    );
+}
+
+/// Fifth audit R1: a deleted library root still has the files that imported it.
+#[test]
+fn a_deleted_crate_root_names_its_importers_r1() {
+    let (_dir, repo, home) = setup(
+        "deleted_root",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("src/lib.rs", "pub mod a;\n\npub fn top() {}\n"),
+            ("src/a.rs", "pub fn f() {}\n"),
+            (
+                "src/main.rs",
+                "use app::top;\n\nfn main() {\n    top();\n    app::a::f();\n}\n",
+            ),
+            (
+                "tests/t.rs",
+                "use app::top;\n\n#[test]\nfn t() {\n    top();\n}\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    assert!(
+        impact_of(&ops, &repo, "src/lib.rs")
+            .contains("imported by 2 files, 1 of them tests:\n  src/main.rs\n  tests/t.rs\n")
+    );
+    git(&repo, &["rm", "-q", "src/lib.rs"]);
+    let got = changed(&ops, &repo);
+    assert!(
+        got.contains(
+            "src/lib.rs\ndeleted, imported by 2 files, 1 of them tests:\n  src/main.rs\n  tests/t.rs\n"
+        ),
+        "{got}"
+    );
+    assert!(got.contains("\n  tests/t.rs  imports it"), "{got}");
+}
+
+/// Fifth audit R4: the own inline tests of an importer or a user are among the tests, in
+/// `impact` and in `impact --changed`.
+#[test]
+fn inline_tests_of_a_user_are_among_the_tests_r4() {
+    let (_dir, repo, home) = setup(
+        "user_inline",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/main.rs",
+                "mod util;\n\nfn render() -> usize {\n    util::run()\n}\n\nfn main() {\n    render();\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(super::render(), 1);\n    }\n}\n",
+            ),
+            ("src/util.rs", "pub fn run() -> usize {\n    1\n}\n"),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let h = &git(&repo, &["hash-object", "src/util.rs"])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "run"),
+        format!(
+            "{RUST_SEEN}
+src/util.rs:1-3  pub fn run() -> usize  [{h}]
+1 use in 1 file:
+  src/main.rs:3-5  render
+tests to run (1):
+  src/main.rs  inline tests of a user"
+        )
+    );
+    assert_eq!(
+        impact_of(&ops, &repo, "src/util.rs"),
+        "src/util.rs
+imported by 1 file:
+  src/main.rs
+tests to run (1):
+  src/main.rs  inline tests of an importer"
+    );
+    std::fs::remove_file(repo.join("src/util.rs")).unwrap();
+    let got = changed(&ops, &repo);
+    assert!(
+        got.ends_with("tests to run (1):\n  src/main.rs  inline tests of an importer"),
+        "{got}"
+    );
+}
+
+/// Fifth audit R2, R5, R7: TypeScript and Rust in one repo with a TypeScript test command: a
+/// name both define gets the first line of each language, the `run:` line never hands a `.rs`
+/// file to the TypeScript runner, and `impact --changed` answers for both.
+#[test]
+fn typescript_and_rust_together_name_run_line_and_change_r2_r5_r7() {
+    let mut files = workspace();
+    files.push((
+        "web/src/tokens.ts",
+        "export function tokens(s: string): number {\n  return s.length;\n}\n",
+    ));
+    files.push((
+        "web/src/tokens.test.ts",
+        "import { tokens } from './tokens';\ntest('t', () => tokens('a'));\n",
+    ));
+    let (_dir, repo, home) = setup("mixed_run", &files);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest run {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let rs = &git(&repo, &["hash-object", "crates/core/src/budget.rs"])[..7];
+    let ts = &git(&repo, &["hash-object", "web/src/tokens.ts"])[..7];
+    const TS_SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
+    assert_eq!(
+        impact_of(&ops, &repo, "tokens"),
+        format!(
+            "{RUST_SEEN}
+{TS_SEEN}
+crates/core/src/budget.rs:2-4  pub fn tokens(text: &str) -> usize  # Estimated tokens.  [{rs}]
+5 uses in 4 files, 1 of them tests:
+  crates/app/src/cli.rs:3-6  start
+  crates/core/src/budget.rs:6-9  cut
+  crates/core/src/store/mod.rs:8-11  Store.open
+  crates/core/src/budget.rs:15-18  tests.counts
+  crates/core/tests/core.rs:6-12  opens
+tests to run (2):
+  crates/core/src/budget.rs  inline tests
+  crates/core/tests/core.rs  uses it
+web/src/tokens.ts:1-3  function tokens(s: string): number  [{ts}]
+1 use in 1 file, 1 of them tests:
+  web/src/tokens.test.ts
+tests to run (1):
+  web/src/tokens.test.ts  same name
+run: vitest run web/src/tokens.test.ts
+run the Rust tests: cargo test budget::; cargo test --test core"
+        )
+    );
+    // Only Rust tests: no TypeScript command at all.
+    let file = impact_of(&ops, &repo, "crates/core/src/budget.rs");
+    assert!(
+        file.ends_with("\nrun the Rust tests: cargo test budget::; cargo test --test core"),
+        "{file}"
+    );
+    write(
+        &repo,
+        "crates/core/src/budget.rs",
+        &BUDGET.replace("text.len() / 4", "text.len() / 3"),
+    );
+    write(
+        &repo,
+        "web/src/tokens.ts",
+        "export function tokens(s: string): number {\n  return s.length + 1;\n}\n",
+    );
+    let got = changed(&ops, &repo);
+    assert!(
+        got.starts_with("2 files changed against HEAD: 2 symbols changed, 0 added, 0 removed\n"),
+        "{got}"
+    );
+    assert!(
+        got.contains("\nchanged, 5 uses in 4 files, 1 of them tests:\n"),
+        "{got}"
+    );
+    assert!(
+        got.contains("\nchanged, 1 use in 1 file, 1 of them tests:\n  web/src/tokens.test.ts\n"),
+        "{got}"
+    );
+    assert!(
+        got.ends_with(
+            "tests to run (3):
+  crates/core/src/budget.rs  inline tests
+  crates/core/tests/core.rs  uses it
+  web/src/tokens.test.ts  same name
+run: vitest run web/src/tokens.test.ts
+run the Rust tests: cargo test budget::; cargo test --test core"
+        ),
+        "{got}"
+    );
 }

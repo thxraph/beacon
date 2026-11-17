@@ -6,10 +6,10 @@
 use crate::git::{Checkout, SharedReader};
 use crate::impact::{dir_of, normalize_into};
 use crate::locate::file_text;
-use crate::store::File;
+use crate::store::{File, Store};
 use anyhow::Result;
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::collections::HashSet;
+use globset::{GlobSet, GlobSetBuilder};
+use std::collections::{HashMap, HashSet};
 
 /// A folder whose `Cargo.toml` has `[package]`.
 struct Package {
@@ -17,7 +17,8 @@ struct Package {
     dir: String,
     /// Its library's crate name: `[lib] name`, else `[package] name`, `-` written `_`.
     name: String,
-    /// Its library's root file (`[lib] path`, else `src/lib.rs`), when the view has it.
+    /// Its library's root file (`[lib] path`, else `src/lib.rs`), when the paths specifiers may
+    /// name have it (a deleted one too: fifth audit R1).
     lib: Option<String>,
     /// Its workspace: packages of one workspace share it, a package of none has its own.
     workspace: usize,
@@ -27,6 +28,9 @@ struct Package {
 #[derive(Default)]
 pub(super) struct Crates {
     packages: Vec<Package>,
+    /// The files under a package's `src/` that the `mod` tree of its `src/main.rs` reaches and
+    /// that of its library does not: their crate root is `src/main.rs` (fifth audit U6).
+    binary: HashSet<String>,
 }
 
 /// A `[workspace]`: its folder, its members and its excluded folders, relative to it.
@@ -36,12 +40,13 @@ struct Workspace {
     exclude: GlobSet,
 }
 
-/// The patterns of a string array, `./` and a trailing `/` left out.
+/// The patterns of a string array, `./` and a trailing `/` left out; `*` does not cross a `/`,
+/// as in Cargo and in the profile (fifth audit U9).
 fn globs(value: Option<&toml::Value>) -> GlobSet {
     let mut set = GlobSetBuilder::new();
     for p in value.and_then(|v| v.as_array()).into_iter().flatten() {
         if let Some(p) = p.as_str()
-            && let Ok(g) = Glob::new(p.trim_start_matches("./").trim_end_matches('/'))
+            && let Ok(g) = crate::profile::glob(p.trim_start_matches("./").trim_end_matches('/'))
         {
             set.add(g);
         }
@@ -72,16 +77,21 @@ fn child<'a>(dir: &str, name: &str, paths: &HashSet<&'a str>) -> Option<&'a str>
 impl Crates {
     /// The packages of the view's `Cargo.toml` files that parse, each in the workspace of the
     /// nearest `[workspace]` at or above it that lists it in `members` (or is its own folder).
-    /// Nothing is read when the view has no `.rs` file.
-    pub(super) fn read(checkout: &Checkout, files: &[File]) -> Result<Crates> {
+    /// Files are looked up in `paths`, which may hold deleted ones. Nothing is read when there
+    /// is no `.rs` file.
+    pub(super) fn read(
+        store: &Store,
+        checkout: &Checkout,
+        files: &[File],
+        paths: &HashSet<&str>,
+    ) -> Result<Crates> {
         let manifests: Vec<&File> = files
             .iter()
             .filter(|f| f.path == "Cargo.toml" || f.path.ends_with("/Cargo.toml"))
             .collect();
-        if manifests.is_empty() || !files.iter().any(|f| f.path.ends_with(".rs")) {
+        if manifests.is_empty() || !paths.iter().any(|p| p.ends_with(".rs")) {
             return Ok(Crates::default());
         }
-        let paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
         let reader = SharedReader::open(checkout)?.reader();
         let mut workspaces: Vec<Workspace> = Vec::new();
         let mut packages: Vec<Package> = Vec::new();
@@ -140,7 +150,70 @@ impl Crates {
                 None => alone + i,
             };
         }
-        Ok(Crates { packages })
+        let mut crates = Crates {
+            packages,
+            binary: HashSet::new(),
+        };
+        crates.binary = crates.binary_modules(store, files, paths)?;
+        Ok(crates)
+    }
+
+    /// For each package with both a library and `src/main.rs`, the files the `mod` tree of
+    /// `src/main.rs` reaches and the library's does not. A file's child modules are the files
+    /// its `self::…` specifiers reach (`mod x;` is `self::x`), read from its import edges.
+    fn binary_modules(
+        &self,
+        store: &Store,
+        files: &[File],
+        paths: &HashSet<&str>,
+    ) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        let roots: Vec<(String, String)> = self
+            .packages
+            .iter()
+            .filter_map(|p| {
+                let main = join(&p.dir, "src/main.rs")?;
+                let lib = p.lib.clone()?;
+                paths.contains(main.as_str()).then_some((main, lib))
+            })
+            .collect();
+        if roots.is_empty() {
+            return Ok(out);
+        }
+        let blobs: HashMap<&str, i64> =
+            files.iter().map(|f| (f.path.as_str(), f.blob_id)).collect();
+        let mut stmt = store
+            .conn
+            .prepare_cached("SELECT target FROM import_edge WHERE blob_id = ?1")?;
+        let mut tree = |root: &str| -> Result<HashSet<String>> {
+            let mut seen: HashSet<String> = HashSet::from([root.to_string()]);
+            let mut todo = vec![root.to_string()];
+            while let Some(from) = todo.pop() {
+                let Some(&blob) = blobs.get(from.as_str()) else {
+                    continue;
+                };
+                let specs: Vec<String> = stmt
+                    .query_map([blob], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for spec in specs.iter().filter(|s| s.starts_with("self::")) {
+                    if let Some((file, _)) = self.resolve(&from, spec, paths)
+                        && seen.insert(file.to_string())
+                    {
+                        todo.push(file.to_string());
+                    }
+                }
+            }
+            Ok(seen)
+        };
+        for (main, lib) in roots {
+            let binary = tree(&main)?;
+            if binary.len() == 1 {
+                continue;
+            }
+            let library = tree(&lib)?;
+            out.extend(binary.into_iter().filter(|f| !library.contains(f)));
+        }
+        Ok(out)
     }
 
     /// The package holding `path`: the one with the longest folder above it.
@@ -187,12 +260,19 @@ impl Crates {
             ["src", "bin", d, ..] => at(format!("src/bin/{d}/main.rs")),
             ["tests" | "examples" | "benches", _] => this,
             [top @ ("tests" | "examples" | "benches"), d, ..] => at(format!("{top}/{d}/main.rs")),
+            ["src", ..] if self.binary.contains(path) => at("src/main.rs".to_string()),
             ["src", ..] => pkg
                 .lib
                 .as_deref()
                 .and_then(|l| paths.get(l).copied())
                 .or_else(|| at("src/main.rs".to_string())),
-            _ => None,
+            // A library whose `[lib] path` is outside `src/`: the files of its folder (fifth
+            // audit U8).
+            _ => pkg
+                .lib
+                .as_deref()
+                .filter(|l| within(path, dir_of(l)).is_some_and(|r| !r.is_empty()))
+                .and_then(|l| paths.get(l).copied()),
         }
     }
 

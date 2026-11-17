@@ -7,14 +7,12 @@ pub(crate) use changed::against_head;
 
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::imports::Imports;
-use crate::index::uses::Row;
 use crate::locate::{file_text, worktree};
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
 use crate::symgraph::SymbolGraph;
 use anyhow::Result;
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -217,7 +215,7 @@ fn each_resolved(
         .map(|(i, f)| (f.blob_id, i as u32))
         .collect();
     by_blob.sort_unstable();
-    let context = crate::imports::Context::read(checkout, files, paths)?;
+    let context = crate::imports::Context::read(store, checkout, files, paths)?;
     let resolver = context.resolver(files);
     let mut stmt = store.conn.prepare(
         "SELECT blob_id, target FROM import_edge WHERE blob_id IN
@@ -472,13 +470,21 @@ pub fn impact_with(
         return changed::changed(store, checkout, repo, graph, symbols, budget);
     }
     let files = store::files_shared(store, worktree(store, checkout)?)?;
-    let is_test = |p: &str| is_test_in(&files, p);
     let raw = t.target.trim();
     let path = target_path(raw);
+    let target = file_in(&files, &path);
+    // The symbol graph: for a symbol, and for a file of a language whose files may hold test
+    // code, which only the graph tells (Rust's test modules and inline tests).
+    let sg = match target {
+        Some(f) if !test_code_language(&f.path) => None,
+        _ => Some(symbols()?),
+    };
+    let is_test = |p: &str| is_test_in(&files, p) || test_file_in(sg.as_deref(), p);
+    let inline_of = |p: &str| inline_in(sg.as_deref(), p);
 
     let mut first = String::new();
     let mut sections = Vec::new();
-    if let Some(f) = file_in(&files, &path) {
+    if target.is_some() {
         let direct = graph.importers(&path);
         sections.push(section(
             file_head(repo, &path),
@@ -486,12 +492,12 @@ pub fn impact_with(
             direct,
             &files,
             graph,
-            &is_test,
-            has_test_code(store, f)?,
+            (&is_test, &inline_of),
+            inline_of(&path),
         ));
     } else {
-        let sg = symbols()?;
-        let (found, resolved) = named(&sg, raw);
+        let sg = sg.as_deref().expect("built for a symbol");
+        let (found, resolved) = named(sg, raw);
         // One section per defining file, for its first symbol of the name.
         let mut seen = HashSet::new();
         let definers: Vec<u32> = found
@@ -502,13 +508,23 @@ pub fn impact_with(
             return Ok(format!("no file or symbol matches {raw}"));
         }
         let name = raw.rsplit_once('.').map_or(raw, |(_, n)| n);
-        // What the first defining file's language sees; a file with no imports (SQL) is
-        // answered as TypeScript's is.
-        let seen = crate::imports::of(&sg.files()[sg.node(definers[0]).file].path)
-            .unwrap_or(Imports::TypeScript)
-            .seen();
+        // What the language of each defining file shown sees, one line each in their order
+        // (fifth audit R5); a file with no imports (SQL) is answered as TypeScript's is.
+        let mut langs: Vec<Imports> = Vec::new();
+        for &id in definers.iter().take(MAX_DEFINERS) {
+            let l = crate::imports::of(&sg.files()[sg.node(id).file].path)
+                .unwrap_or(Imports::TypeScript);
+            if !langs.contains(&l) {
+                langs.push(l);
+            }
+        }
+        let seen = langs
+            .iter()
+            .map(|l| l.seen())
+            .collect::<Vec<_>>()
+            .join("\n");
         first = if resolved {
-            seen.to_string()
+            seen
         } else {
             format!("approximate: users of its class that mention {name}; {seen}")
         };
@@ -521,7 +537,13 @@ pub fn impact_with(
         let mut texts = Texts::default();
         for &id in definers.iter().take(MAX_DEFINERS) {
             sections.push(node_section(
-                checkout, &files, graph, &sg, &is_test, id, &mut texts,
+                checkout,
+                &files,
+                graph,
+                sg,
+                (&is_test, &inline_of),
+                id,
+                &mut texts,
             )?);
         }
     }
@@ -594,30 +616,39 @@ fn file_in<'f>(files: &'f [File], path: &str) -> Option<&'f File> {
         .map(|i| &files[i])
 }
 
-/// Whether the file holds test code although it is no test file: its `uses` row's `tests`
-/// (Rust's `#[cfg(test)] mod tests`).
-pub(crate) fn has_test_code(store: &Store, f: &File) -> Result<bool> {
-    if f.kind == "test" || crate::imports::of(&f.path).is_none() {
-        return Ok(false);
-    }
-    let data: Option<Vec<u8>> = store
-        .conn
-        .query_row(
-            "SELECT data FROM uses WHERE blob_id = ?1",
-            [f.blob_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(match data {
-        Some(d) => !Row::decode(&d)?.tests.is_empty(),
-        None => false,
-    })
-}
-
 /// Whether the view's file at `path` is a test; `files` are in path order.
 fn is_test_in(files: &[File], path: &str) -> bool {
     file_in(files, path).is_some_and(|f| f.kind == "test")
 }
+
+/// Whether files of `path`'s language may hold test code although they are no test files.
+fn test_code_language(path: &str) -> bool {
+    crate::imports::of(path).is_some_and(Imports::has_test_code)
+}
+
+/// Whether the symbol graph `sg` has all of the file at `path` as test code (a Rust module
+/// declared under `#[cfg(test)]`: fifth audit U3).
+fn test_file_in(sg: Option<&SymbolGraph>, path: &str) -> bool {
+    sg.is_some_and(|g| g.file_of(path).is_some_and(|i| g.is_test_file(i)))
+}
+
+/// Whether the symbol graph `sg` has some test code in the file at `path`, which is not all
+/// test code (Rust's inline `#[cfg(test)] mod tests`).
+fn inline_in(sg: Option<&SymbolGraph>, path: &str) -> bool {
+    sg.is_some_and(|g| g.file_of(path).is_some_and(|i| g.has_test_code(i)))
+}
+
+/// Whether a test file is one to run: not the `mod.rs` of a folder under `tests/`, which is a
+/// module of the integration tests that declare it (`tests/common/mod.rs`), no test target of
+/// its own (fifth audit U10).
+fn runnable(path: &str) -> bool {
+    let mut back = path.rsplit('/');
+    !(back.next() == Some("mod.rs") && back.nth(1) == Some("tests"))
+}
+
+/// How `impact` tells test code: whether a file is all test code, and whether a file that is
+/// not holds some (inline tests).
+type TestCode<'a> = (&'a dyn Fn(&str) -> bool, &'a dyn Fn(&str) -> bool);
 
 /// A file's head line: its path, with its module when it has one.
 fn file_head(repo: &Repo, path: &str) -> String {
@@ -656,17 +687,66 @@ fn tests_block<S: AsRef<str>>(tests: &[(S, &str)]) -> Vec<String> {
 }
 
 /// The `run:` line: the profile's test command with `{files}` replaced by the first
-/// `MAX_TESTS` of `tests`; none without a command or without tests.
+/// `MAX_TESTS` of `tests`; none without a command or without tests. A Rust test file goes into
+/// the command only when it is Cargo's and runs every test (no `{files}`, which Cargo would take
+/// for a test name filter); else the Rust tests are named on a line of their own as the
+/// `cargo test` each needs (fifth audit R2).
 fn run_line(repo: &Repo, tests: &[&str]) -> Option<String> {
     let cmd = repo.profile.as_ref()?.profile.tests.command.as_deref()?;
     if tests.is_empty() {
         return None;
     }
-    let chosen: Vec<&str> = tests.iter().take(MAX_TESTS).copied().collect();
-    Some(format!(
-        "run: {}",
-        cmd.replace("{files}", &chosen.join(" "))
-    ))
+    let cargo = cmd.split_whitespace().next() == Some("cargo") && !cmd.contains("{files}");
+    let (rust, other): (Vec<&str>, Vec<&str>) = tests
+        .iter()
+        .partition(|p| crate::imports::of(p) == Some(Imports::Rust));
+    let line = |tests: &[&str]| {
+        let chosen: Vec<&str> = tests.iter().take(MAX_TESTS).copied().collect();
+        format!("run: {}", cmd.replace("{files}", &chosen.join(" ")))
+    };
+    if rust.is_empty() || cargo {
+        return Some(line(tests));
+    }
+    let mut out = Vec::new();
+    if !other.is_empty() {
+        out.push(line(&other));
+    }
+    let mut commands: Vec<String> = Vec::new();
+    for p in rust.iter().take(MAX_TESTS) {
+        let c = cargo_test(p);
+        if !commands.contains(&c) {
+            commands.push(c);
+        }
+    }
+    out.push(format!("run the Rust tests: {}", commands.join("; ")));
+    Some(out.join("\n"))
+}
+
+/// The `cargo test` that runs the tests of the Rust file `path`: `--test <name>` for an
+/// integration test (`tests/<name>.rs`, `tests/<name>/main.rs`), else a filter by its module
+/// path under `src/` (`src/store/mod.rs`: `store::`), else every test.
+fn cargo_test(path: &str) -> String {
+    let segs: Vec<&str> = path.split('/').collect();
+    if let Some(at) = segs.iter().rposition(|s| *s == "tests") {
+        match &segs[at + 1..] {
+            [file] => return format!("cargo test --test {}", file.trim_end_matches(".rs")),
+            [dir, "main.rs"] => return format!("cargo test --test {dir}"),
+            _ => {}
+        }
+    }
+    if let Some(at) = segs.iter().rposition(|s| *s == "src") {
+        let mut module: Vec<&str> = segs[at + 1..].to_vec();
+        if let Some(last) = module.pop() {
+            match last.trim_end_matches(".rs") {
+                "mod" | "lib" | "main" => {}
+                stem => module.push(stem),
+            }
+        }
+        if !module.is_empty() && module[0] != "bin" {
+            return format!("cargo test {}::", module.join("::"));
+        }
+    }
+    "cargo test".to_string()
 }
 
 /// The bytes of `  … N more` and its newline; none for nothing left out.
@@ -728,16 +808,18 @@ fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
 
 /// The tests of the file `path`, given `direct`, the files that import or use it: the file
 /// itself when it holds test code (`inline`, `inline tests`), test files beside it by name
-/// (`same name`), the test files among `direct` (`why.0`), test files importing one of
-/// `direct` (`why.1`); in that order, each group by path, without repeats.
+/// (`same name`), the test files among `direct` (`why.0`), the files among `direct` that hold
+/// inline tests (`why.1`), test files importing one of `direct` (`why.2`); in that order, each
+/// group by path, without repeats, and without a test file that is no test target
+/// (`runnable`).
 fn tests_of(
     path: &str,
     inline: bool,
     direct: &[&str],
     files: &[File],
     graph: &Graph,
-    is_test: &dyn Fn(&str) -> bool,
-    why: (&'static str, &'static str),
+    (is_test, inline_of): TestCode,
+    why: (&'static str, &'static str, &'static str),
 ) -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = Vec::new();
     if inline {
@@ -745,15 +827,23 @@ fn tests_of(
     }
     let mut seen: HashSet<&str> = HashSet::from([path]);
     for p in same_name_tests(path, files) {
-        if seen.insert(p) {
+        if runnable(p) && seen.insert(p) {
             out.push((p.to_string(), "same name"));
         }
     }
     let mut first: Vec<&str> = direct.iter().copied().filter(|p| is_test(p)).collect();
     first.sort_unstable();
     for p in first {
-        if seen.insert(p) {
+        if runnable(p) && seen.insert(p) {
             out.push((p.to_string(), why.0));
+        }
+    }
+    // An importer's or user's own inline tests (fifth audit R4).
+    let mut inline: Vec<&str> = direct.iter().copied().filter(|p| inline_of(p)).collect();
+    inline.sort_unstable();
+    for p in inline {
+        if seen.insert(p) {
+            out.push((p.to_string(), why.1));
         }
     }
     let second: BTreeSet<&str> = direct
@@ -762,8 +852,8 @@ fn tests_of(
         .filter(|p| is_test(p))
         .collect();
     for p in second {
-        if seen.insert(p) {
-            out.push((p.to_string(), why.1));
+        if runnable(p) && seen.insert(p) {
+            out.push((p.to_string(), why.2));
         }
     }
     out
@@ -777,18 +867,22 @@ fn section(
     direct: Vec<&str>,
     files: &[File],
     graph: &Graph,
-    is_test: &dyn Fn(&str) -> bool,
+    test_code: TestCode,
     inline: bool,
 ) -> Section {
-    let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| is_test(p));
+    let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| test_code.0(p));
     let out = tests_of(
         path,
         inline,
         &direct,
         files,
         graph,
-        is_test,
-        ("imports it", "imports an importer"),
+        test_code,
+        (
+            "imports it",
+            "inline tests of an importer",
+            "imports an importer",
+        ),
     );
     let nothing = direct.is_empty() && out.is_empty();
     let count = match direct.len() {
@@ -829,7 +923,7 @@ fn node_section(
     files: &[File],
     graph: &Graph,
     sg: &SymbolGraph,
-    is_test: &dyn Fn(&str) -> bool,
+    test_code: TestCode,
     id: u32,
     texts: &mut Texts,
 ) -> Result<Section> {
@@ -878,7 +972,7 @@ fn node_section(
         });
     }
     Ok(symbol_section(
-        head, &gf.path, files, graph, sg, is_test, users,
+        head, &gf.path, files, graph, sg, test_code, users,
     ))
 }
 
@@ -891,7 +985,7 @@ fn symbol_section(
     files: &[File],
     graph: &Graph,
     sg: &SymbolGraph,
-    is_test: &dyn Fn(&str) -> bool,
+    (is_test, inline_of): TestCode,
     users: Vec<u32>,
 ) -> Section {
     let mut users: Vec<(bool, &str, usize, String)> = users
@@ -923,10 +1017,15 @@ fn symbol_section(
         &user_files,
         files,
         graph,
-        &is_test,
-        ("uses it", "imports a user"),
+        (&is_test, inline_of),
+        ("uses it", "inline tests of a user", "imports a user"),
     );
-    let test_files = test_files.len();
+    // A file counts among the tests only when all its users are test code; a file with test
+    // and other users is not a test file (fifth audit R3).
+    let test_files = test_files
+        .iter()
+        .filter(|&&f| users.iter().all(|u| u.1 != f || u.0))
+        .count();
     let nothing = users.is_empty() && out.is_empty();
     let count = match users.len() {
         _ if nothing => "nothing uses it and no test covers it".to_string(),
