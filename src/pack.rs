@@ -3,6 +3,7 @@
 
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::impact;
+use crate::imports::Imports;
 use crate::locate::file_text;
 use crate::modules::{MANIFEST, Module, parse_ts, read_manifest};
 use crate::note::{self, Note};
@@ -766,11 +767,14 @@ fn needs_section(ctx: &Ctx, m: &Module) -> Option<String> {
 }
 
 /// `tests:`: the module's test files by member folder, single-file members by their folder,
-/// and the profile's test command over those folders.
+/// and the profile's test command over those folders (Rust's tests as `impact` runs them).
 fn tests_section(ctx: &Ctx, m: &Module, mine: &[usize]) -> Option<String> {
     let folders: Vec<&String> = m.members.iter().filter(|d| d.ends_with('/')).collect();
     let mut in_folders = vec![0; folders.len()];
     let mut elsewhere: BTreeMap<&str, usize> = BTreeMap::new();
+    // Rust test files by path, and the groups holding other tests (fifth audit V8).
+    let mut rust: Vec<&str> = Vec::new();
+    let mut others: HashSet<&str> = HashSet::new();
     let mut total = 0;
     for &i in mine {
         let f = &ctx.files[i];
@@ -778,17 +782,26 @@ fn tests_section(ctx: &Ctx, m: &Module, mine: &[usize]) -> Option<String> {
             continue;
         }
         total += 1;
-        match folders
+        let group = match folders
             .iter()
             .enumerate()
             .filter(|(_, d)| f.path.starts_with(d.as_str()))
             .max_by_key(|(_, d)| d.len())
         {
-            Some((k, _)) => in_folders[k] += 1,
+            Some((k, d)) => {
+                in_folders[k] += 1;
+                d.as_str()
+            }
             None => {
                 let dir = &f.path[..f.path.rfind('/').map_or(0, |i| i + 1)];
                 *elsewhere.entry(dir).or_default() += 1;
+                dir
             }
+        };
+        if crate::imports::of(&f.path) == Some(Imports::Rust) {
+            rust.push(&f.path);
+        } else {
+            others.insert(group);
         }
     }
     if total == 0 {
@@ -812,17 +825,20 @@ fn tests_section(ctx: &Ctx, m: &Module, mine: &[usize]) -> Option<String> {
         .as_ref()
         .and_then(|l| l.profile.tests.command.as_deref());
     if let Some(command) = command {
-        let folders: Vec<&str> = groups
+        // The folders of the tests that are not Rust's, then the Rust test files, which Cargo
+        // takes as `--test <name>` or a module filter, never as a folder (`impact::run_lines`).
+        let mut tests: Vec<&str> = groups
             .iter()
+            .filter(|(d, _)| others.contains(d))
             .map(|(d, _)| match d.trim_end_matches('/') {
                 "" => ".",
                 d => d,
             })
             .collect();
-        out.push_str(&format!(
-            "\n  run: {}",
-            command.replace("{files}", &folders.join(" "))
-        ));
+        tests.extend(rust);
+        for line in impact::run_lines(command, &tests, &ctx.files) {
+            out.push_str(&format!("\n  {line}"));
+        }
     }
     Some(out)
 }

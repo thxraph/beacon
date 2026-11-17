@@ -126,6 +126,7 @@ pub fn run(
             env!("CARGO_PKG_VERSION")
         ),
     );
+    crate::index::log_panics_to(state.log.clone());
     listening();
 
     loop {
