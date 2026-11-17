@@ -270,13 +270,15 @@ pub(crate) fn named(store: &Store, f: &File, name: &str) -> Result<Vec<Named>> {
             })
             .collect());
     }
-    let (parent, base) = match name.rsplit_once('.') {
-        Some((p, n)) => (Some(p), n),
-        None => (None, name),
-    };
+    // The whole name (a Shell function may be named `foo.bar`: fourth audit L8), or
+    // `Parent.member`.
+    let split = name.rsplit_once('.');
     Ok(store::symbols_of(store, f.blob_id)?
         .into_iter()
-        .filter(|s| s.name == base && (parent.is_none() || s.parent.as_deref() == parent))
+        .filter(|s| {
+            s.name == name
+                || split.is_some_and(|(p, n)| s.name == n && s.parent.as_deref() == Some(p))
+        })
         .map(|s| Named {
             start: s.start,
             end: s.end,

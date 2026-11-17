@@ -7,6 +7,7 @@ How work is done in this repo.
 - All work happens on `dev`. `main` is left alone until told otherwise.
 - Each wave of work gets its own branch off `dev`, named `wave/<number>-<short-name>`, in its own git worktree under `.claude/worktrees/` (ignored by git).
 - A wave branch is merged into `dev` only after it passes the checks on both systems. Nothing is pushed to `origin` unless asked.
+- **`SCHEMA_VERSION` across parallel branches.** When branches made in parallel each bump `SCHEMA_VERSION` (in `src/store/mod.rs`), the merge that brings in the second and each later one sets it once more, past every value any of the branches used, even when the text merges without a conflict. An index built by a build of one branch alone carries that branch's value; if the merged build kept the same number, that index would never rebuild and would keep the contents the other branches' changes parse differently. On 2026-11-16 the Shell, Rust and Python branches each went from 7 to 8 and merged still at 8 (fourth audit L9).
 
 ## Who does what
 

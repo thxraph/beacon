@@ -863,6 +863,73 @@ fn php_template_symbols() {
     assert_eq!(symbols("src/ns.php", src.as_bytes()), want);
 }
 
+/// Fourth audit L2: a comment between the attributes and the declaration is not part of the
+/// signature, and a `/** */` block there is the doc, as one above the attributes is.
+#[test]
+fn php_comments_between_attributes_and_the_declaration() {
+    let src = "<?php
+#[Attribute]
+/**
+ * Doc between attribute and class.
+ */
+final class Invoice
+{
+    #[Route('/x')]
+    /**
+     * Doc after attribute.
+     */
+    public function action() {}
+
+    /** Doc above attribute. */
+    #[Route('/y')]
+    public function other() {}
+}
+
+#[A]
+// plain comment
+function fb() {}
+";
+    let want = vec![
+        row(
+            "class",
+            "Invoice",
+            None,
+            "final class Invoice",
+            (2, 17),
+            true,
+            Some("Doc between attribute and class."),
+        ),
+        row(
+            "method",
+            "action",
+            Some("Invoice"),
+            "public function action()",
+            (8, 12),
+            true,
+            Some("Doc after attribute."),
+        ),
+        row(
+            "method",
+            "other",
+            Some("Invoice"),
+            "public function other()",
+            (15, 16),
+            true,
+            Some("Doc above attribute."),
+        ),
+        row(
+            "function",
+            "fb",
+            None,
+            "function fb()",
+            (19, 21),
+            true,
+            None,
+        ),
+    ];
+    assert_eq!(symbols("src/Invoice.php", src.as_bytes()), want);
+}
+
 #[test]
 fn rust_symbols() {
     let (jar, st, tests) = (Some("Jar"), Some("Storable"), Some("tests"));
@@ -1097,6 +1164,89 @@ fn after() {}
             ),
         ]
     );
+}
+
+/// Fourth audit L7: an item's lines start at its first attribute, whatever the order of its
+/// attributes and doc comments; a doc comment above the first attribute is left out, one between
+/// the attributes and the item is inside the range (the range is one run of lines).
+#[test]
+fn rust_lines_start_at_the_first_attribute_whatever_the_doc_s_place() {
+    let src = "/// Doc first.
+#[derive(Debug)]
+struct Before;
+
+#[derive(Debug)]
+/// Doc after.
+struct After;
+
+/// Doc only.
+struct Plain;
+";
+    let rows = symbols("a.rs", src.as_bytes());
+    let lines: Vec<(&str, usize, usize, Option<&str>)> = rows
+        .iter()
+        .map(|r| (r.1.as_str(), r.4, r.5, r.7.as_deref()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("Before", 2, 3, Some("Doc first.")),
+            ("After", 5, 7, Some("Doc after.")),
+            ("Plain", 10, 10, Some("Doc only.")),
+        ]
+    );
+}
+
+/// Fourth audit L5: `#[macro_export]` with arguments exports the macro too.
+#[test]
+fn rust_macro_export_with_arguments_is_exported() {
+    let src = "#[macro_export(local_inner_macros)]
+macro_rules! with_args { () => {} }
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! plain { () => {} }
+
+#[macro_exported]
+macro_rules! other { () => {} }
+
+macro_rules! private { () => {} }
+";
+    let exported: Vec<(String, bool)> = symbols("m.rs", src.as_bytes())
+        .into_iter()
+        .map(|r| (r.1, r.6))
+        .collect();
+    assert_eq!(
+        exported,
+        [
+            ("with_args".to_string(), true),
+            ("plain".to_string(), true),
+            ("other".to_string(), false),
+            ("private".to_string(), false),
+        ]
+    );
+}
+
+/// Fourth audit L3: the attributes and doc comments above each item are found without walking
+/// back from the root per item, so 4,000 nested modules (10.6 s in a release build before) take
+/// milliseconds. The bound is loose: a debug build on a busy machine.
+#[test]
+fn deeply_nested_rust_modules_are_extracted_in_linear_time() {
+    let depth = 4_000;
+    let mut src = String::new();
+    for _ in 0..depth {
+        src.push_str("/// A level.\n#[cfg(all())]\nmod a {\n");
+    }
+    for _ in 0..depth {
+        src.push_str("}\n");
+    }
+    let started = std::time::Instant::now();
+    let rows = symbols("deep.rs", src.as_bytes());
+    let took = started.elapsed();
+    assert_eq!(rows.len(), depth);
+    assert!(rows.iter().all(|r| r.7.as_deref() == Some("A level.")));
+    assert_eq!((rows[1].4, rows[1].3.as_str()), (5, "mod a"));
+    assert!(took.as_secs() < 2, "{depth} nested modules took {took:?}");
 }
 
 #[test]

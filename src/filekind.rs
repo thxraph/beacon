@@ -27,7 +27,9 @@ pub fn classify(path: &str) -> FileKind {
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
     let in_dir = |list: &[&str]| dirs.iter().any(|d| list.contains(d));
 
-    if segments.iter().any(|s| s.starts_with("migration")) {
+    // A `migration` or `migrations` folder (Django, Laravel, Flyway, sea-orm, plain SQL); a
+    // file or folder whose name only starts with `migration` is not one (fourth audit L11).
+    if in_dir(&["migration", "migrations"]) {
         FileKind::Migration
     } else if name.contains(".min.")
         || ext == "lock"
@@ -35,7 +37,12 @@ pub fn classify(path: &str) -> FileKind {
         || in_dir(GENERATED_DIRS)
     {
         FileKind::Generated
-    } else if name.contains(".test.") || name.contains(".spec.") || phpunit || in_dir(TEST_DIRS) {
+    } else if name.contains(".test.")
+        || name.contains(".spec.")
+        || phpunit
+        || pytest(name)
+        || in_dir(TEST_DIRS)
+    {
         FileKind::Test
     } else if ext == "md" || ext == "mdx" || ext == "markdown" {
         FileKind::Docs
@@ -46,6 +53,14 @@ pub fn classify(path: &str) -> FileKind {
     } else {
         FileKind::Other
     }
+}
+
+/// pytest's file names, wherever they sit: `test_*.py`, `*_test.py`, `conftest.py` (fourth
+/// audit L11).
+fn pytest(name: &str) -> bool {
+    name.strip_suffix(".py").is_some_and(|stem| {
+        stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest"
+    })
 }
 
 #[cfg(test)]
@@ -71,5 +86,45 @@ mod tests {
         assert_eq!(classify("src/Billing/InvoiceTest.php"), FileKind::Test);
         assert_eq!(classify("tests/Feature/CheckoutCase.php"), FileKind::Test);
         assert_eq!(classify("src/latest.php"), FileKind::Code);
+    }
+
+    /// Fourth audit L11: only a `migration` or `migrations` folder makes a migration; a file or
+    /// folder whose name merely starts with `migration` is classed by the other rules.
+    #[test]
+    fn classify_migrations() {
+        for path in [
+            "db/migrations/001_init.sql",
+            "app/migrations/0001_initial.py",
+            "database/migrations/2024_01_01_create_users.php",
+            "migration/src/m20240101_create_post.rs",
+            "src/main/resources/db/migration/V1__init.sql",
+            "Migrations/001.sql",
+        ] {
+            assert_eq!(classify(path), FileKind::Migration, "{path}");
+        }
+        for path in [
+            "src/migration.rs",
+            "src/migrations.rs",
+            "src/migration_runner/mod.rs",
+            "migrations.py",
+        ] {
+            assert_eq!(classify(path), FileKind::Code, "{path}");
+        }
+    }
+
+    /// Fourth audit L11: pytest's file names are tests wherever they sit.
+    #[test]
+    fn classify_pytest_files() {
+        for path in [
+            "src/test_utils.py",
+            "pkg/models_test.py",
+            "conftest.py",
+            "pkg/sub/conftest.py",
+        ] {
+            assert_eq!(classify(path), FileKind::Test, "{path}");
+        }
+        for path in ["src/testing.py", "src/latest.py", "src/test_utils.rs"] {
+            assert_eq!(classify(path), FileKind::Code, "{path}");
+        }
     }
 }

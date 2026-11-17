@@ -29,3 +29,8 @@
 - The one-time rebuild costs a cold index of every repo at the first call after the upgrade.
 - `beacon doctor` checks the PHP grammar like the others.
 - The release binary grew from 33,318,400 to 34,409,984 bytes on Windows (+1.1 MB for the PHP grammar).
+
+## Changes
+
+- **2026-11-17 (fourth audit L2):** a comment between the attributes and the declaration (`#[Route('/x')]`, then `/** … */` or `// …`, then `public function action()`) was read as the start of the signature, and a docblock there was lost. The signature now starts at the first token after the attributes that is not a comment, and the doc is the first text line of the `/** */` block above the attributes, else of one between them and the declaration. `SCHEMA_VERSION` goes from 9 to 10 (with the Rust and `filekind` changes of the same audit), so every index is rebuilt once.
+- **2026-11-17 (fourth audit, left):** L12, the `*Test.php` rule being a case-sensitive suffix (`FooTest.PHP` stays code, a production class named `SpeedTest.php` becomes a test), stays as decided above: the case keeps `latest.php` code, and PHPUnit's convention is the suffix.

@@ -20,15 +20,20 @@ pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Vec<Symbol> {
     let mut out = Vec::new();
     // Items still to look at, the next one last: an explicit stack, since modules can nest
     // deeper than a thread's stack.
-    let mut todo: Vec<(Node, Holder)> = items(tree.root_node())
+    let mut todo: Vec<(Node, Holder, Above)> = items(tree.root_node(), src)
         .into_iter()
         .rev()
-        .map(|n| (n, Holder::Module(None)))
+        .map(|(n, a)| (n, Holder::Module(None), a))
         .collect();
-    while let Some((node, holder)) = todo.pop() {
-        let inner = item(node, &holder, src, &mut out);
+    while let Some((node, holder, above)) = todo.pop() {
+        let inner = item(node, &holder, above, src, &mut out);
         if let Some((body, h)) = inner {
-            todo.extend(items(body).into_iter().rev().map(|n| (n, h.clone())));
+            todo.extend(
+                items(body, src)
+                    .into_iter()
+                    .rev()
+                    .map(|(n, a)| (n, h.clone(), a)),
+            );
         }
     }
     out
@@ -39,6 +44,7 @@ pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Vec<Symbol> {
 fn item<'t>(
     node: Node<'t>,
     holder: &Holder,
+    above: Above,
     src: &[u8],
     out: &mut Vec<Symbol>,
 ) -> Option<(Node<'t>, Holder)> {
@@ -65,7 +71,6 @@ fn item<'t>(
         _ => return None,
     };
     let name = node_text(src, node.child_by_field_name("name")?);
-    let above = above(node, src);
     let exported = match holder {
         Holder::Impl { of_trait: true, .. } => true,
         Holder::Trait { exported, .. } => *exported,
@@ -95,10 +100,26 @@ fn item<'t>(
     }
 }
 
-/// The named children of an item list (the file, or a `{ … }` body), those inside an error
-/// node (at any depth) included. A cursor walk: error nodes can nest deeper than a thread's
-/// stack.
-fn items(list: Node) -> Vec<Node> {
+/// The items of an item list (the file, or a `{ … }` body), those inside an error node (at any
+/// depth) included, each with what the attributes and doc comments above it say; those are not
+/// items themselves.
+fn items<'t>(list: Node<'t>, src: &[u8]) -> Vec<(Node<'t>, Above)> {
+    let named = named_children(list);
+    let mut out = Vec::new();
+    for (i, &node) in named.iter().enumerate() {
+        if !matches!(
+            node.kind(),
+            "attribute_item" | "line_comment" | "block_comment"
+        ) {
+            out.push((node, above(&named[..i], node, src)));
+        }
+    }
+    out
+}
+
+/// The named children of `list`, those inside an error node (at any depth) included. A cursor
+/// walk: error nodes can nest deeper than a thread's stack.
+fn named_children(list: Node) -> Vec<Node> {
     let mut out = Vec::new();
     let mut cursor = list.walk();
     if !cursor.goto_first_child() {
@@ -177,13 +198,15 @@ struct Above {
     start_row: Option<usize>,
     /// The first text line of the outer doc comments (`///`, `/** */`).
     doc: Option<String>,
-    /// Whether one attribute is `#[macro_export]`.
+    /// Whether one attribute is `#[macro_export]`, with or without arguments.
     macro_export: bool,
 }
 
 /// The run of attributes and outer doc comments, each on the line just above the next, that
-/// ends on the line above `node`.
-fn above(node: Node, src: &[u8]) -> Above {
+/// ends on the line above `node`, from `before`, the nodes before it in its list. Not through
+/// `prev_sibling`: tree-sitter finds a node's parent from the root, so each call costs the
+/// node's depth and deeply nested modules took quadratic time (fourth audit L3).
+fn above(before: &[Node], node: Node, src: &[u8]) -> Above {
     let mut found = Above {
         start_row: None,
         doc: None,
@@ -191,14 +214,19 @@ fn above(node: Node, src: &[u8]) -> Above {
     };
     let mut docs = Vec::new();
     let mut next = node;
-    while let Some(prev) = next.prev_sibling() {
+    for &prev in before.iter().rev() {
         if last_row(prev) + 1 != next.start_position().row {
             break;
         }
         match prev.kind() {
             "attribute_item" => {
                 found.start_row = Some(prev.start_position().row);
-                found.macro_export |= tidy(&node_text(src, prev)) == "#[macro_export]";
+                // The attribute's path, so `#[macro_export(local_inner_macros)]` counts too
+                // (fourth audit L5).
+                found.macro_export |= prev
+                    .named_child(0)
+                    .and_then(|a| a.named_child(0))
+                    .is_some_and(|path| node_text(src, path) == "macro_export");
             }
             "line_comment" | "block_comment" if prev.child_by_field_name("outer").is_some() => {
                 docs.extend(prev.child_by_field_name("doc"));

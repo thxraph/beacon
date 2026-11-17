@@ -1536,6 +1536,39 @@ fn a_python_function_and_method_are_located_and_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Fourth audit L8: a Shell function whose name holds a `.` is read by its whole name, and
+/// `Class.method` still names a method.
+#[test]
+fn a_dotted_shell_function_and_a_class_method_are_read_by_name() {
+    let script = "#!/bin/bash\nfoo.bar() {\n  echo dotted\n}\nbar() {\n  echo plain\n}\n";
+    let py = "class Runner:\n    def bar(self):\n        return 1\n\ndef bar():\n    return 2\n";
+    let (dir, repo) = setup(
+        "dotted",
+        &[("scripts/dots.sh", script), ("tools/run.py", py)],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let (s, p) = (
+        hash7(&repo, "scripts/dots.sh"),
+        hash7(&repo, "tools/run.py"),
+    );
+    assert_eq!(
+        read_target(&store, &c, "scripts/dots.sh#foo.bar").unwrap(),
+        format!("scripts/dots.sh:2-4  [{s}]\nfoo.bar() {{\n  echo dotted\n}}")
+    );
+    assert_eq!(
+        read_target(&store, &c, "tools/run.py#Runner.bar").unwrap(),
+        format!("tools/run.py:2-3  [{p}]\n    def bar(self):\n        return 1")
+    );
+    assert!(
+        read_target(&store, &c, "scripts/dots.sh#foo.baz")
+            .unwrap_err()
+            .to_string()
+            .contains("no symbol named foo.baz")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_php_method_is_located_and_read() {
     let cart = "<?php\n\nnamespace Shop;\n\nclass Cart\n{\n    /** Adds one item. */\n    public function addItem(string $sku): void\n    {\n        $this->items[] = $sku;\n    }\n}\n";

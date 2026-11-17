@@ -31,3 +31,7 @@ Wave 1.2 had to decide which file contents get symbols and search rows, how sear
 - Substring search is case-insensitive and answers in a few milliseconds on that index; an exact symbol lookup is under a millisecond.
 - The SQL grammar parses plpgsql function bodies as plain SQL, so they contain error nodes, but the function itself and the statements after it are still found. `CREATE INDEX` without a name gives no symbol.
 - Nothing ever deletes rows for contents no worktree uses any more. A cleanup pass is still to be written.
+
+## Changes
+
+- **2026-11-17 (fourth audit L11):** Two `filekind` rules. A path was a migration when any of its segments, the file name included, started with `migration`, so `src/migration.rs` or `src/migrations.rs` was never indexed; now only a folder named `migration` or `migrations` makes one (Django's `app/migrations/`, Laravel's `database/migrations/`, Flyway's `db/migration/`, sea-orm's `migration/` and plain `db/migrations/` stay migrations). And pytest's `test_*.py`, `*_test.py` and `conftest.py` are tests wherever they sit, as PHPUnit's `*Test.php` became with decision [0040](0040-php-symbols.md); before, only those under a `tests/` folder were. `SCHEMA_VERSION` goes from 9 to 10 (with the PHP and Rust changes of the same audit), so every index is rebuilt once and blobs skipped or kinded under the old rules are classed again.
