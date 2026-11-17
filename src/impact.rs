@@ -297,11 +297,11 @@ pub(crate) fn normalize_into(dir: &str, rel: &str, buf: &mut String) -> Option<(
 }
 
 /// The file of the view a specifier written in `from` names: a relative path, tried as
-/// written, with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a
-/// folder's index; or a workspace package name for its entry file, or a sub-path of one for the
-/// file it names inside the package's folder, else inside its `src/` folder (an `exports` map
-/// pointing at built files), tried the same way, else for the entry file. Anything else is not
-/// resolved. `buf` is scratch space.
+/// written, with `.js`/`.jsx` replaced by `.ts`/`.tsx` (`.mjs`/`.cjs` by `.mts`/`.cts`), with
+/// an extension added, or as a folder's index; or a workspace package name for its entry file,
+/// or a sub-path of one for the file it names inside the package's folder, else inside its
+/// `src/` folder (an `exports` map pointing at built files), tried the same way, else for the
+/// entry file. Anything else is not resolved. `buf` is scratch space.
 pub fn resolve<'a>(
     from: &str,
     spec: &str,
@@ -332,7 +332,8 @@ pub fn resolve<'a>(
 const ENTRY_FILES: [&str; 4] = ["src/index.ts", "src/index.tsx", "index.ts", "index.js"];
 
 /// The file of `paths` the relative path `rel` names from the folder `dir`, tried as written,
-/// with `.js`/`.jsx` replaced by `.ts`/`.tsx`, with an extension added, or as a folder's index.
+/// with `.js`/`.jsx` replaced by `.ts`/`.tsx` (`.mjs`/`.cjs` by `.mts`/`.cts`), with an
+/// extension added, or as a folder's index.
 pub(crate) fn file_at<'a>(
     dir: &str,
     rel: &str,
@@ -349,10 +350,16 @@ pub(crate) fn file_at<'a>(
     if let Some(hit) = try_with(buf, base, "") {
         return Some(hit);
     }
-    for js in [".js", ".jsx"] {
+    // `.mjs` and `.cjs` name `.mts` and `.cts` files (fourth audit L1).
+    for (js, tss) in [
+        (".js", &[".ts", ".tsx"][..]),
+        (".jsx", &[".ts", ".tsx"]),
+        (".mjs", &[".mts"]),
+        (".cjs", &[".cts"]),
+    ] {
         if buf.ends_with(js) {
             let stem = base - js.len();
-            for ts in [".ts", ".tsx"] {
+            for ts in tss {
                 if let Some(hit) = try_with(buf, stem, ts) {
                     return Some(hit);
                 }

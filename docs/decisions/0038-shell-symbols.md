@@ -22,3 +22,7 @@ monorepo holds 80 `.sh` scripts, and sessions there read them. Until now Beacon 
 - `impact` and the graph show a shell function with no users and its file with no imports.
 - The rebuild costs one cold index per repo on the first call after the upgrade.
 - The release binary grew from 30,178,816 to 31,516,160 bytes on Windows (1.3 MB for the bash grammar).
+
+## Changes
+
+- **2026-11-17 (fourth audit L8):** `read path#foo.bar` finds a function named `foo.bar`, a name Bash allows and some Bash libraries use. `read` split a name on its last `.` into a parent and a member, and shell functions have no parent; it now takes a symbol whose whole name is the given name, or else a member of that parent, so `Class.method` works for the other languages as before (no symbol of theirs has a `.` in its name).

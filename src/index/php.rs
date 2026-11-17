@@ -67,13 +67,10 @@ fn push_children<'t>(
     stack.extend(children.into_iter().rev().map(|c| (c, parent.clone())));
 }
 
-/// From the first token after the attributes to the body's `{`, or to the end without the
-/// final `;` (an abstract or interface method).
+/// From the first token after the attributes (and any comment after them) to the body's `{`,
+/// or to the end without the final `;` (an abstract or interface method).
 fn signature(node: Node, src: &[u8]) -> String {
-    let start = node
-        .child_by_field_name("attributes")
-        .and_then(|a| a.next_sibling())
-        .map_or(node.start_byte(), |n| n.start_byte());
+    let start = after_attributes(node).map_or(node.start_byte(), |(first, _)| first.start_byte());
     let end = node
         .child_by_field_name("body")
         .map_or(node.end_byte(), |b| b.start_byte());
@@ -92,8 +89,33 @@ fn is_public(node: Node, src: &[u8]) -> bool {
     })
 }
 
-/// The first text line of the `/** … */` block that ends on the line above `node`.
+/// The declaration's first token after its attributes and the comments that follow them, and
+/// the last of those comments; `None` without attributes. The comments are not the signature's
+/// (fourth audit L2).
+fn after_attributes(node: Node) -> Option<(Node, Option<Node>)> {
+    let attributes = node.child_by_field_name("attributes")?;
+    let mut cursor = node.walk();
+    let mut comment = None;
+    for c in node
+        .children(&mut cursor)
+        .skip_while(|c| *c != attributes)
+        .skip(1)
+    {
+        if c.kind() != "comment" {
+            return Some((c, comment));
+        }
+        comment = Some(c);
+    }
+    None
+}
+
+/// The first text line of the `/** … */` block that ends on the line above `node`, else of one
+/// between its attributes and the declaration (fourth audit L2).
 fn doc(node: Node, src: &[u8]) -> Option<String> {
+    above(node, src).or_else(|| docblock(after_attributes(node)?.1?, src))
+}
+
+fn above(node: Node, src: &[u8]) -> Option<String> {
     let comment = node.prev_sibling()?;
     if comment.kind() != "comment"
         || comment.end_position().row + 1 != node.start_position().row
@@ -103,6 +125,11 @@ fn doc(node: Node, src: &[u8]) -> Option<String> {
     {
         return None;
     }
+    docblock(comment, src)
+}
+
+/// The first text line of `comment` when it is a `/** … */` block.
+fn docblock(comment: Node, src: &[u8]) -> Option<String> {
     let text = node_text(src, comment);
     text.strip_prefix("/**")?
         .trim_end_matches("*/")

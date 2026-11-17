@@ -188,6 +188,45 @@ fn resolution_of_each_specifier_form() {
     assert_eq!(r("src/a.ts", "./missing"), None);
 }
 
+/// Fourth audit L1: under `moduleResolution: node16` an `.mts` file is imported as `.mjs` and
+/// a `.cts` file as `.cjs`, as a `.ts` file is imported as `.js`.
+#[test]
+fn mjs_and_cjs_specifiers_resolve_to_mts_and_cts_files() {
+    let paths: HashSet<&str> = ["src/b.mts", "src/c.cts", "src/plain.mjs"]
+        .into_iter()
+        .collect();
+    let entries = HashMap::new();
+    let r = |spec: &str| {
+        resolve("src/a.mts", spec, &paths, &entries, &mut String::new()).map(str::to_string)
+    };
+    assert_eq!(r("./b.mjs").as_deref(), Some("src/b.mts"));
+    assert_eq!(r("./c.cjs").as_deref(), Some("src/c.cts"));
+    assert_eq!(r("./b.mts").as_deref(), Some("src/b.mts"));
+    assert_eq!(r("./plain.mjs").as_deref(), Some("src/plain.mjs"));
+    assert_eq!(r("./c.mjs"), None);
+
+    // Through the graph: the importer is seen.
+    let (_dir, repo, home) = setup(
+        "mts",
+        &[
+            ("src/b.mts", UTIL),
+            (
+                "src/a.mts",
+                "import { helper } from './b.mjs';\nexport const a = helper();\n",
+            ),
+            ("src/c.cts", UTIL),
+            (
+                "src/d.cts",
+                "import { helper } from './c.cjs';\nexport const d = helper();\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_, _, graph) = refresh(&mut store, &home, &repo);
+    assert_eq!(graph.importers("src/b.mts"), ["src/a.mts"]);
+    assert_eq!(graph.importers("src/c.cts"), ["src/d.cts"]);
+}
+
 #[test]
 fn a_sub_path_of_a_workspace_package_resolves_inside_its_folder() {
     let paths: HashSet<&str> = [
