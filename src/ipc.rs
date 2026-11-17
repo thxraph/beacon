@@ -61,7 +61,7 @@ pub fn check_peer(conn: &Stream) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        use interprocess::local_socket::traits::Stream as _;
+        use interprocess::local_socket::traits::StreamCommon as _;
         // SAFETY: `geteuid` cannot fail and touches no memory.
         let own = unsafe { libc::geteuid() };
         match conn.peer_creds().map(|c| c.euid()) {
