@@ -1,11 +1,13 @@
-//! What a TypeScript or JavaScript file's symbols use, as written: its import bindings, its
-//! exports that are not a declaration, and per symbol the names it refers to. Stored as one
-//! compact row per blob (`uses`), read whole to build the symbol graph. See decision 0031.
+//! What a file's symbols use, as written: its import bindings, its exports that are not a
+//! declaration, per symbol the names it refers to, and which symbols are test code. Stored as
+//! one compact row per blob (`uses`), read whole to build the symbol graph. The forms are the
+//! same for every language with imports (decisions 0031 and 0041).
 
 use anyhow::{Result, bail};
 
 /// `import d from 's'` is (`d`, `default`, `s`); `import { b as c }` is (`c`, `b`, `s`);
-/// `import * as ns` is (`ns`, `*`, `s`).
+/// `import * as ns` is (`ns`, `*`, `s`). A local name `*` is a glob import (Rust's
+/// `use a::*`): a name nothing else gives is looked up in the file it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub local: String,
@@ -39,14 +41,20 @@ pub struct Uses {
     pub bindings: Vec<Binding>,
     pub exports: Vec<Export>,
     pub uses: Vec<Use>,
+    /// The symbols (by position) whose lines are test code in a file that is not a test file:
+    /// Rust's `#[cfg(test)]` items.
+    pub tests: Vec<u32>,
 }
 
 /// The first byte of an encoded row.
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 impl Uses {
     pub fn is_empty(&self) -> bool {
-        self.bindings.is_empty() && self.exports.is_empty() && self.uses.is_empty()
+        self.bindings.is_empty()
+            && self.exports.is_empty()
+            && self.uses.is_empty()
+            && self.tests.is_empty()
     }
 
     /// The compact form: a version byte, a string table, then each list as indexes into it,
@@ -85,6 +93,10 @@ impl Uses {
             varint(&mut out, u.owner.map_or(0, |o| u64::from(o) + 1));
             varint(&mut out, at(&u.name));
             varint(&mut out, u.member.as_deref().map_or(0, |s| at(s) + 1));
+        }
+        varint(&mut out, self.tests.len() as u64);
+        for &t in &self.tests {
+            varint(&mut out, u64::from(t));
         }
         out
     }
@@ -144,6 +156,7 @@ impl Uses {
                     member: u.member.map(s),
                 })
                 .collect(),
+            tests: row.tests,
         })
     }
 }
@@ -158,6 +171,7 @@ pub struct Row {
     pub bindings: Vec<RowBinding>,
     pub exports: Vec<RowExport>,
     pub uses: Vec<RowUse>,
+    pub tests: Vec<u32>,
 }
 
 /// A `Binding` by string indexes.
@@ -245,6 +259,13 @@ impl Row {
                 name: s(r.num()?)?,
                 member: opt(r.num()?)?,
             });
+        }
+        for _ in 0..r.count()? {
+            let t = r.num()?;
+            let Ok(t) = u32::try_from(t) else {
+                bail!("a stored uses row holds a number that is too large");
+            };
+            row.tests.push(t);
         }
         Ok(row)
     }
@@ -335,6 +356,7 @@ mod tests {
                     member: Some("b".into()),
                 },
             ],
+            tests: vec![4, 300],
         };
         let bytes = u.encode();
         assert_eq!(Uses::decode(&bytes).unwrap(), u);

@@ -1447,3 +1447,144 @@ fn a_matched_pattern_without_a_file_does_not_go_on_to_base_url() {
     // `other` matches no pattern and still resolves under `baseUrl`.
     assert_eq!(graph.imports("main.ts"), ["other.ts"]);
 }
+
+// --- TypeScript answers pinned ---
+
+/// Fifth audit R7: whole answers for a small TypeScript repo (a file, a function through a
+/// barrel, a method, `graph.symbol` and `impact --changed`), pinned. The repo also holds a
+/// `Cargo.toml` and a Rust file, so Rust's context is read beside TypeScript's. The same
+/// expectations pass on `dev` before Rust had imports and uses.
+#[test]
+fn typescript_answers_are_pinned_r7() {
+    let (_dir, repo, home) = setup(
+        "pinned",
+        &[
+            ("Cargo.toml", "[package]\nname = \"side\"\n"),
+            ("src/lib.rs", "pub fn side() {}\n"),
+            (
+                "web/src/money.ts",
+                "export function format(x: number): string {\n  return String(x);\n}\nexport const ZERO = 0;\n",
+            ),
+            (
+                "web/src/index.ts",
+                "export * from './money';\nexport { format as fmt } from './money';\n",
+            ),
+            (
+                "web/src/cart.ts",
+                "import { fmt, ZERO } from './index';\nexport class Cart {\n  total(): string {\n    return fmt(ZERO);\n  }\n}\n",
+            ),
+            (
+                "web/src/money.test.ts",
+                "import { format } from './money';\ntest('f', () => format(2));\n",
+            ),
+            (
+                "web/src/cart.spec.ts",
+                "import { Cart } from './cart';\ntest('c', () => new Cart().total());\n",
+            ),
+        ],
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest run {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let ask = |target: &str| -> String {
+        let params = json!({"cwd": repo.to_string_lossy(), "target": target});
+        ops.handle("impact", params)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    const SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
+    assert_eq!(
+        ask("web/src/money.ts"),
+        "web/src/money.ts
+imported by 2 files, 1 of them tests:
+  web/src/index.ts
+  web/src/money.test.ts
+tests to run (1):
+  web/src/money.test.ts  same name
+run: vitest run web/src/money.test.ts"
+    );
+    assert_eq!(
+        ask("format"),
+        format!(
+            "{SEEN}
+web/src/money.ts:1-3  function format(x: number): string  [d52c590]
+2 uses in 2 files, 1 of them tests:
+  web/src/cart.ts:3-5  Cart.total
+  web/src/money.test.ts
+tests to run (2):
+  web/src/money.test.ts  same name
+  web/src/cart.spec.ts  imports a user
+run: vitest run web/src/money.test.ts web/src/cart.spec.ts"
+        )
+    );
+    assert_eq!(
+        ask("Cart.total"),
+        format!(
+            "approximate: users of its class that mention total; {SEEN}
+web/src/cart.ts:3-5  Cart.total(): string  [e8b2be1]
+1 use in 1 file, 1 of them tests:
+  web/src/cart.spec.ts
+tests to run (1):
+  web/src/cart.spec.ts  same name
+run: vitest run web/src/cart.spec.ts"
+        )
+    );
+    assert_eq!(
+        ask("ZERO"),
+        format!(
+            "{SEEN}
+web/src/money.ts:4-4  const ZERO = 0;  [d52c590]
+1 use in 1 file:
+  web/src/cart.ts:3-5  Cart.total
+tests to run (2):
+  web/src/money.test.ts  same name
+  web/src/cart.spec.ts  imports a user
+run: vitest run web/src/money.test.ts web/src/cart.spec.ts"
+        )
+    );
+    let symbol = ops
+        .handle(
+            "graph.symbol",
+            json!({"cwd": repo.to_string_lossy(), "target": "format"}),
+        )
+        .unwrap();
+    let pointers = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["pointer"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        pointers(&symbol["used_by"]),
+        [
+            "web/src/cart.ts:3-5  Cart.total(): string  [e8b2be1]",
+            "web/src/money.test.ts"
+        ]
+    );
+    assert!(pointers(&symbol["uses"]).is_empty());
+    write(
+        &repo,
+        "web/src/money.ts",
+        "export function format(x: number): string {\n  return String(x * 2);\n}\nexport const ZERO = 0;\nexport function round(x: number): number {\n  return x;\n}\n",
+    );
+    assert_eq!(
+        changed(&ops, &repo, None),
+        "1 file changed against HEAD: 1 symbol changed, 1 added, 0 removed
+web/src/money.ts:1-3  function format(x: number): string  [47b0d87]
+changed, 2 uses in 2 files, 1 of them tests:
+  web/src/cart.ts:3-5  Cart.total
+  web/src/money.test.ts
+web/src/money.ts:5-7  function round(x: number): number  [47b0d87]
+added, nothing uses it
+tests to run (2):
+  web/src/money.test.ts  same name
+  web/src/cart.spec.ts  imports a user
+run: vitest run web/src/money.test.ts web/src/cart.spec.ts"
+    );
+}

@@ -2,11 +2,12 @@
 //! the tests to run. See docs/decisions/0032-impact-of-the-uncommitted-change.md.
 
 use super::{
-    Graph, Section, Texts, file_head, importers_of_gone, is_test_in, label, lines_of, marker,
-    node_section, push_cut, run_line, section, tests_block,
+    Graph, Section, Texts, file_head, importers_of_gone, inline_in, is_test_in, label, lines_of,
+    marker, node_section, push_cut, run_line, section, test_code_language, test_file_in,
+    tests_block,
 };
 use crate::git::{self, Checkout, Hash, SharedReader};
-use crate::index::{Extractor, MAX_SIZE, Symbol, is_ts_js};
+use crate::index::{Extractor, MAX_SIZE, Symbol};
 use crate::locate::{file_text_in, worktree};
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
@@ -110,7 +111,6 @@ pub(super) fn changed(
         return Ok("nothing changed against HEAD".to_string());
     }
 
-    let is_test = |p: &str| is_test_in(&files, p);
     let reader = SharedReader::open(checkout)?.reader();
     let mut worktree_files = None;
     let mut extractor = Extractor::default();
@@ -133,7 +133,7 @@ pub(super) fn changed(
         if now.is_some() && kind == "test" {
             changed_tests.push(path);
         }
-        if !(is_ts_js(path) && (kind == "code" || kind == "test")) {
+        if !(crate::imports::of(path).is_some() && (kind == "code" || kind == "test")) {
             other.push(path.to_string());
             continue;
         }
@@ -260,6 +260,19 @@ pub(super) fn changed(
     *BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(keep);
     drop(worktree_files);
 
+    // A file answered as a file in a language whose files may hold test code needs the symbol
+    // graph to tell its importers' test modules and inline tests (fifth audit R4, U3).
+    if sg.is_none()
+        && outside
+            .iter()
+            .chain(&deleted)
+            .any(|p| test_code_language(p))
+    {
+        sg = Some(symbols()?);
+    }
+    let is_test = |p: &str| is_test_in(&files, p) || test_file_in(sg.as_deref(), p);
+    let inline_of = |p: &str| inline_in(sg.as_deref(), p);
+
     // One section per changed or added symbol, then per file changed outside its symbols.
     let mut texts = Texts {
         reader: Some(reader),
@@ -273,7 +286,7 @@ pub(super) fn changed(
                 &files,
                 graph,
                 g,
-                &is_test,
+                (&is_test, &inline_of),
                 g.symbol_node(at, k),
                 &mut texts,
             )?;
@@ -283,15 +296,32 @@ pub(super) fn changed(
     }
     symbol_sections.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
     let head = |p: &str| file_head(repo, p);
-    let mut file_sections: Vec<Section> = outside
-        .iter()
-        .map(|&p| section(head(p), p, graph.importers(p), &files, graph, &is_test))
-        .collect();
+    let mut file_sections: Vec<Section> = Vec::new();
+    for &p in &outside {
+        let inline = inline_of(p);
+        file_sections.push(section(
+            head(p),
+            p,
+            graph.importers(p),
+            &files,
+            graph,
+            (&is_test, &inline_of),
+            inline,
+        ));
+    }
     // A deleted file: the files whose imports named it, which will now break, and its tests.
     let mut gone = importers_of_gone(store, checkout, &files, &deleted)?;
     for &p in &deleted {
         let direct = gone.remove(p).unwrap_or_default();
-        let mut s = section(head(p), p, direct, &files, graph, &is_test);
+        let mut s = section(
+            head(p),
+            p,
+            direct,
+            &files,
+            graph,
+            (&is_test, &inline_of),
+            false,
+        );
         s.count = format!("deleted, {}", s.count);
         file_sections.push(s);
     }
