@@ -7,9 +7,11 @@ use tree_sitter::{Node, Tree};
 
 /// Declarations at the file's level, in namespace blocks and in `if` blocks there, and the
 /// methods of the classes, interfaces, traits and enums among them. A walk with its own stack,
-/// in source order; each node carries the name of the class-like whose body holds it.
-pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Vec<Symbol> {
+/// in source order; each node carries the name of the class-like whose body holds it. Beside
+/// each symbol, the id of its node.
+pub(super) fn symbols(tree: &Tree, src: &[u8]) -> (Vec<Symbol>, Vec<usize>) {
     let mut out = Vec::new();
+    let mut nodes = Vec::new();
     let mut stack: Vec<(Node, Option<String>)> = Vec::new();
     push_children(tree.root_node(), &None, &mut stack);
     while let Some((node, parent)) = stack.pop() {
@@ -46,6 +48,7 @@ pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Vec<Symbol> {
             exported: !method || is_public(node, src),
             doc: doc(node, src),
         });
+        nodes.push(node.id());
         if !method
             && kind != "function"
             && let Some(body) = node.child_by_field_name("body")
@@ -53,7 +56,7 @@ pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Vec<Symbol> {
             push_children(body, &Some(name), &mut stack);
         }
     }
-    out
+    (out, nodes)
 }
 
 /// Pushes `node`'s named children so that the first is popped first.

@@ -11,22 +11,31 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     /// Proposes a profile, indexes the repo and installs Beacon's MCP server and hooks into
-    /// Claude Code's user settings
+    /// Claude Code's user settings; offers Beacon's section for the user's CLAUDE.md
     Init {
         /// The Claude Code configuration folder to install into. Default: CLAUDE_CONFIG_DIR, else
         /// ~/.claude (with the MCP server in ~/.claude.json). With this flag both files are
         /// inside the folder: <dir>/settings.json and <dir>/.claude.json
         #[arg(long)]
         claude_dir: Option<PathBuf>,
-        /// Install without asking
+        /// Install the MCP server and hooks without asking (not the CLAUDE.md section: see
+        /// --claude-md); with --uninstall, remove them and the section without asking
         #[arg(long)]
         yes: bool,
-        /// Skip installing the MCP server and hooks
+        /// Skip installing the MCP server, the hooks and the CLAUDE.md section
         #[arg(long, conflicts_with = "uninstall")]
         no_install: bool,
-        /// Remove Beacon's MCP server and hooks; keeps the profile, the index and the notes
+        /// Remove Beacon's MCP server, hooks and CLAUDE.md section; keeps the profile, the index
+        /// and the notes
         #[arg(long)]
         uninstall: bool,
+        /// Add or update Beacon's section in <claude dir>/CLAUDE.md without asking
+        #[arg(long, conflicts_with_all = ["uninstall", "no_install", "no_claude_md"])]
+        claude_md: bool,
+        /// Skip the question about Beacon's section in <claude dir>/CLAUDE.md; with --uninstall,
+        /// leave the section in place
+        #[arg(long)]
+        no_claude_md: bool,
     },
     /// Builds or refreshes the index for the current worktree
     Index,

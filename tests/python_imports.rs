@@ -876,3 +876,53 @@ fn a_python_test_command_takes_the_python_tests() {
     let got = impact_of(&ops, &repo, "src/shop/cart.py");
     assert!(got.ends_with("\nrun: uv run pytest -q"), "{got}");
 }
+
+/// A `conftest.py` holds no tests: pytest is given its folder, whose tests it serves, on the
+/// Python line and in a Python command alike.
+#[test]
+fn a_conftest_is_run_as_its_folder() {
+    let (_dir, repo, home) = setup(
+        "conftest",
+        &[
+            ("app/__init__.py", ""),
+            ("app/db.py", "def connect():\n    return 1\n"),
+            (
+                "tests/conftest.py",
+                "from app.db import connect\n\n\ndef db():\n    return connect()\n",
+            ),
+            (
+                "tests/api/conftest.py",
+                "from app.db import connect\n\n\ndef api_db():\n    return connect()\n",
+            ),
+            ("conftest.py", "import app.db\n"),
+        ],
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest run {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "app/db.py");
+    assert!(
+        got.ends_with(
+            "tests to run (3):
+  conftest.py  imports it
+  tests/api/conftest.py  imports it
+  tests/conftest.py  imports it
+run the Python tests: pytest . tests/api tests"
+        ),
+        "{got}"
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"python -m pytest {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "app/db.py");
+    assert!(
+        got.ends_with("\nrun: python -m pytest . tests/api tests"),
+        "{got}"
+    );
+}

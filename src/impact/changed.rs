@@ -3,7 +3,7 @@
 
 use super::{
     Graph, Section, Texts, file_head, importers_of_gone, inline_in, is_test_in, label, lines_of,
-    marker, node_section, push_cut, run_line, section, test_code_language, test_file_in,
+    marker, node_section, push_cut, run_line, runnable, section, test_code_language, test_file_in,
     tests_block,
 };
 use crate::git::{self, Checkout, Hash, SharedReader};
@@ -332,7 +332,7 @@ pub(super) fn changed(
     let mut seen: HashSet<&str> = HashSet::new();
     let mut tests: Vec<(&str, &str)> = Vec::new();
     for &p in &changed_tests {
-        if seen.insert(p) {
+        if runnable(p, &files) && seen.insert(p) {
             tests.push((p, "changed"));
         }
     }
@@ -363,7 +363,7 @@ pub(super) fn changed(
         tests_block(&tests)
     };
     let paths: Vec<&str> = tests.iter().map(|t| t.0).collect();
-    tail.extend(run_line(repo, &paths));
+    tail.extend(run_line(repo, &paths, &files));
 
     // The first line and the tests are kept; the sections, then the removed and other lines,
     // share what the budget leaves, in that order. The room each cut needs for its `… N more`

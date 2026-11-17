@@ -3,6 +3,7 @@
 
 pub mod md;
 mod php;
+mod php_uses;
 mod python;
 mod python_uses;
 mod rust;
@@ -18,6 +19,10 @@ use crate::store::{DERIVED_DELETES, EXCLUDED, INDEXED, NOT_INDEXED, SKIPPED, Sto
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 use rusqlite::params;
+use std::collections::BTreeSet;
+use std::hash::Hasher;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Files larger than this are skipped.
 pub(crate) const MAX_SIZE: usize = 1024 * 1024;
@@ -158,9 +163,9 @@ pub const LANGUAGES: &[Language] = &[
         name: "PHP",
         extensions: &["php"],
         stored: Some("php"),
-        reads: "symbols",
+        reads: "symbols, imports, uses",
         grammar: Grammar::Php,
-        imports: None,
+        imports: Some(Imports::Php),
     },
     Language {
         name: "Shell",
@@ -250,8 +255,10 @@ impl Extractor {
             return Extracted::default();
         };
         // A panic in one file's extraction leaves that content without symbols and rows, and
-        // the rest of the worktree indexed (fifth audit U2); the panic hook still reports it.
-        contained(|| Self::from_tree(g, &tree, src))
+        // the rest of the worktree indexed (fifth audit U2); the daemon's log says so (V12).
+        contained(PANIC_LOG.get().map(PathBuf::as_path), path, src, || {
+            Self::from_tree(g, &tree, src)
+        })
     }
 
     fn from_tree(g: Grammar, tree: &tree_sitter::Tree, src: &[u8]) -> Extracted {
@@ -262,10 +269,7 @@ impl Extractor {
                 ..Extracted::default()
             },
             Grammar::Python => python_uses::extract(tree, src),
-            Grammar::Php => Extracted {
-                symbols: php::symbols(tree, src),
-                ..Extracted::default()
-            },
+            Grammar::Php => php_uses::extract(tree, src),
             Grammar::Sql => Extracted {
                 symbols: sql::symbols(tree, src),
                 ..Extracted::default()
@@ -630,9 +634,80 @@ fn write(
     Ok(())
 }
 
-/// What `extract` gives, or nothing when it panics.
-fn contained<T: Default>(extract: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(extract)).unwrap_or_default()
+/// Where a contained extraction panic is written: the daemon's `daemon.log`, set when it starts
+/// (`log_panics_to`); nowhere in any other process.
+static PANIC_LOG: OnceLock<PathBuf> = OnceLock::new();
+
+/// Writes each contained extraction panic of this process to `log` (fifth audit V12).
+pub fn log_panics_to(log: PathBuf) {
+    let _ = PANIC_LOG.set(log);
+}
+
+/// What `extract` gives, or nothing when it panics. A panic is written to `log`, when there is
+/// one, as one line with `path` and the panic's message, at most once per content (`src`): the
+/// content keeps no rows and is not extracted again until it changes, so nothing else would
+/// tell why a file has no symbols.
+fn contained<T: Default>(
+    log: Option<&Path>,
+    path: &str,
+    src: &[u8],
+    extract: impl FnOnce() -> T,
+) -> T {
+    /// The contents whose panic was written, by hash.
+    static WRITTEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    let panic = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(extract)) {
+        Ok(got) => return got,
+        Err(panic) => panic,
+    };
+    if let Some(log) = log {
+        let mut h = std::hash::DefaultHasher::new();
+        h.write(src);
+        let first = match WRITTEN.lock() {
+            Ok(mut written) => written.insert(h.finish()),
+            Err(_) => true,
+        };
+        if first {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("a panic without a message");
+            let msg = scrub(msg, &String::from_utf8_lossy(src));
+            crate::daemon::write_log(log, &format!("extraction panicked: {path}: {msg}"));
+        }
+    }
+    T::default()
+}
+
+/// A panic message's first line, at most 300 characters, with each text in backticks or single
+/// quotes that is not a plain Rust path, or that `src` holds, left out (`…`): the standard
+/// library's string-slicing panics quote the string, and no file content goes into the log.
+fn scrub(msg: &str, src: &str) -> String {
+    let line: String = msg.lines().next().unwrap_or("").chars().take(300).collect();
+    let mut out = String::new();
+    let mut rest = line.as_str();
+    while let Some(open) = rest.find(['`', '\'']) {
+        let q = rest[open..].chars().next().unwrap_or('`');
+        out.push_str(&rest[..=open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(q) else {
+            out.push('…');
+            return out;
+        };
+        let quoted = &after[..close];
+        let plain = quoted
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_:<>()&".contains(c));
+        if plain && !quoted.is_empty() && !src.contains(quoted) {
+            out.push_str(quoted);
+        } else {
+            out.push('…');
+        }
+        out.push(q);
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whitespace collapsed to single spaces, at most 200 characters.
@@ -658,9 +733,42 @@ mod tests {
     /// Fifth audit U2: a panic while extracting one file gives that file nothing, not a failure.
     #[test]
     fn a_panic_in_extraction_is_contained() {
-        let got: Extracted = contained(|| panic!("a broken extractor"));
+        let got: Extracted = contained(None, "a.rs", b"x", || panic!("a broken extractor"));
         assert!(got.symbols.is_empty() && got.imports.is_empty());
-        assert_eq!(contained(|| 7), 7);
+        assert_eq!(contained(None, "a.rs", b"x", || 7), 7);
+    }
+
+    /// Fifth audit V12: a contained panic writes one line to the log, with the path and the
+    /// message and no file content, once per content.
+    #[test]
+    fn a_contained_panic_is_logged_once_per_content_v12() {
+        let dir = std::env::temp_dir().join(format!("beacon-panic-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("daemon.log");
+        let _ = std::fs::remove_file(&log);
+        let src = "fn secret_body_v12() { é }";
+        let at = src.find('é').unwrap() + 1;
+        for _ in 0..2 {
+            let _: Extracted = contained(Some(&log), "src/odd.rs", src.as_bytes(), || {
+                panic!(
+                    "byte index {at} is not a char boundary of `{src}` called `Option::unwrap()`"
+                )
+            });
+        }
+        // Another content at the same path is another line.
+        let _: Extracted = contained(Some(&log), "src/odd.rs", b"other", || panic!("plain"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].ends_with(&format!(
+                " extraction panicked: src/odd.rs: byte index {at} is not a char boundary of `…` called `Option::unwrap()`"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("secret_body_v12"), "{text}");
+        assert!(lines[1].ends_with(" extraction panicked: src/odd.rs: plain"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -720,6 +828,7 @@ mod tests {
         for path in ["a.php", "b/A.PHP"] {
             assert_eq!(lang(path), "php", "{path}");
             assert_eq!(grammar(path), Some(Grammar::Php), "{path}");
+            assert_eq!(imports_of(path), Some(Imports::Php), "{path}");
         }
     }
 }

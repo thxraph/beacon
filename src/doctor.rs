@@ -1,7 +1,9 @@
 //! `beacon doctor`: one line per check of the Beacon home, the daemon, the grammars, the repo's
-//! index and profile, and Beacon's entries in Claude Code's user settings. Changes nothing
+//! index and profile, Beacon's entries in Claude Code's user settings and its optional section
+//! in the user's CLAUDE.md. Changes nothing
 //! (apart from starting the daemon). See docs/architecture.md#init-and-doctor.
 
+use crate::claude_md::{self, State};
 use crate::daemon::ExeStamp;
 use crate::settings::{self, Doc, POST_ARGS, PRE_ARGS, SESSION_ARGS};
 use anyhow::Result;
@@ -14,6 +16,11 @@ struct Report {
 impl Report {
     fn ok(&self, what: impl std::fmt::Display) {
         println!("ok  {what}");
+    }
+
+    /// A line about something optional: never a problem.
+    fn note(&self, what: impl std::fmt::Display) {
+        println!("note: {what}");
     }
 
     fn problem(&mut self, what: impl std::fmt::Display, fix: impl std::fmt::Display) {
@@ -40,7 +47,28 @@ pub fn run(claude_dir: Option<&Path>) -> Result<bool> {
     let paths = settings::paths(claude_dir)?;
     check_mcp(&mut r, &paths.mcp);
     check_hooks(&mut r, &paths.settings);
+    check_claude_md(&r, &claude_md::file(&paths.dir));
     Ok(r.problems == 0)
+}
+
+/// Beacon's section in the user's CLAUDE.md is optional (decision 0042), so no state of it is a
+/// problem.
+fn check_claude_md(r: &Report, file: &Path) {
+    let d = file.display();
+    match claude_md::check(file) {
+        Ok(State::Current) => r.ok(format!("Beacon's section in {d} is current")),
+        Ok(State::Older) => r.note(format!(
+            "Beacon's section in {d} is older than this build's text: run beacon init to update it"
+        )),
+        Ok(State::HandWritten) => r.note(format!(
+            "{d} has a section headed like Beacon's without Beacon's markers; beacon init offers \
+             to replace it with the marked one"
+        )),
+        Ok(State::Absent) => r.note(format!(
+            "no Beacon section in {d} (optional; beacon init offers it)"
+        )),
+        Err(e) => r.note(format!("cannot check Beacon's section in {d}: {e:#}")),
+    }
 }
 
 fn check_home(r: &mut Report, home: &Path) -> bool {

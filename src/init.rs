@@ -1,7 +1,8 @@
 //! `beacon init`: proposes and writes a profile for the current repo, indexes it, and installs
-//! Beacon's MCP server and hooks into Claude Code's user settings. See
-//! docs/architecture.md#init-and-doctor.
+//! Beacon's MCP server and hooks into Claude Code's user settings, and, on its own question, its
+//! section in the user's CLAUDE.md (src/claude_md.rs). See docs/architecture.md#init-and-doctor.
 
+use crate::claude_md;
 use crate::git::{self, Checkout, Hash};
 use crate::profile;
 use crate::settings::{self, Doc, Paths};
@@ -16,14 +17,33 @@ pub struct Options {
     pub yes: bool,
     pub no_install: bool,
     pub uninstall: bool,
+    /// Beacon's section in `<claude dir>/CLAUDE.md`: `Some(true)` writes it without the question
+    /// (`--claude-md`), `Some(false)` skips it (`--no-claude-md`), `None` asks.
+    pub claude_md: Option<bool>,
 }
 
 pub fn run(opts: &Options) -> Result<()> {
     let home = crate::home::dir()?;
     let paths = settings::paths(opts.claude_dir.as_deref())?;
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let stdin = std::io::stdin();
+    let claude_md = claude_md::file(&paths.dir);
     if opts.uninstall {
-        return uninstall(&paths, opts.yes);
+        let removed = uninstall(&paths, opts.yes);
+        let section = match opts.claude_md {
+            Some(false) => {
+                println!("left the CLAUDE.md section alone (--no-claude-md)");
+                Ok(())
+            }
+            _ => claude_md::uninstall(
+                &claude_md,
+                opts.yes,
+                &mut stdin.lock(),
+                stdin.is_terminal(),
+                &mut std::io::stdout(),
+            ),
+        };
+        return removed.and(section);
     }
     let cwd = std::env::current_dir()?;
     let checkout = git::discover(&cwd)?;
@@ -39,9 +59,29 @@ pub fn run(opts: &Options) -> Result<()> {
     );
     println!("{}", added["index"].as_str().unwrap_or_default());
     if opts.no_install {
-        println!("skipped installing the MCP server and hooks (--no-install)");
+        println!(
+            "skipped installing the MCP server, the hooks and the CLAUDE.md section (--no-install)"
+        );
     } else {
-        install(&paths, &exe, opts.yes)?;
+        let installed = install(&paths, &exe, opts.yes);
+        let section = match opts.claude_md {
+            Some(false) => {
+                println!("skipped the CLAUDE.md section (--no-claude-md)");
+                Ok(())
+            }
+            mode => claude_md::install(
+                &claude_md,
+                if mode == Some(true) {
+                    claude_md::Mode::Write
+                } else {
+                    claude_md::Mode::Ask
+                },
+                &mut stdin.lock(),
+                stdin.is_terminal(),
+                &mut std::io::stdout(),
+            ),
+        };
+        installed.and(section)?;
     }
     println!("done. Check with: beacon doctor");
     Ok(())

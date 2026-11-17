@@ -6,7 +6,7 @@
 
 use crate::git::{Checkout, Hash};
 use crate::impact::Graph;
-use crate::index::uses::Row;
+use crate::index::uses::{Row, WHOLE_FILE};
 use crate::locate::worktree;
 use crate::store::{self, NamedSymbol, Store, StoredSymbol};
 use anyhow::Result;
@@ -389,8 +389,8 @@ impl SymbolGraph {
 }
 
 /// Per file, whether a `#[cfg(test)]` module declaration (`mod tests;`, a test symbol of kind
-/// `module` whose name a file-level `self::…::<name>` binding names) makes all of it test code,
-/// and so the modules it declares in turn. Also those declarations, as (file, first line): they
+/// `module` whose name a file-level `self::…::<name>` binding names) or its own `#![cfg(test)]`
+/// makes all of it test code, and so the modules it declares in turn. Also those declarations, as (file, first line): they
 /// hold no test code themselves.
 fn test_modules(data: &Data) -> (Vec<bool>, Vec<(u32, usize)>) {
     let g = data.graph;
@@ -415,6 +415,10 @@ fn test_modules(data: &Data) -> (Vec<bool>, Vec<(u32, usize)>) {
     let mut todo: Vec<usize> = Vec::new();
     let mut declarations = Vec::new();
     for (f, file) in g.files.iter().enumerate() {
+        // `#![cfg(test)]`: all of the file (fifth audit V11).
+        if data.uses[f].tests.contains(&WHOLE_FILE) {
+            todo.push(f);
+        }
         for &k in &data.uses[f].tests {
             if let Some((_, _, s)) = file.symbols.get(k as usize)
                 && s.kind == "module"

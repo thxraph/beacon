@@ -971,3 +971,216 @@ tests to run (2):
         )
     );
 }
+
+// --- Fifth audit, second look ---
+
+/// A package whose unit tests live in a `tests` folder under `src/` and whose integration tests
+/// share helpers in `tests/common/`.
+fn unit_and_integration() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+        ("src/lib.rs", "pub mod store;\n"),
+        (
+            "src/store.rs",
+            "pub fn open() -> usize {\n    1\n}\n\n#[cfg(test)]\nmod tests;\n",
+        ),
+        (
+            "src/store/tests/mod.rs",
+            "mod deeper;\n\nuse super::*;\n\n#[test]\nfn opens() {\n    assert_eq!(open(), 1);\n}\n",
+        ),
+        (
+            "src/store/tests/deeper.rs",
+            "use crate::store::open;\n\n#[test]\nfn deep() {\n    assert_eq!(open(), 1);\n}\n",
+        ),
+        (
+            "tests/store.rs",
+            "#[test]\nfn s() {\n    kit::store::open();\n}\n",
+        ),
+        ("tests/common/mod.rs", "pub mod helpers;\n"),
+        (
+            "tests/common/helpers.rs",
+            "pub fn h() -> usize {\n    kit::store::open()\n}\n",
+        ),
+        (
+            "tests/it.rs",
+            "mod common;\n\n#[test]\nfn t() {\n    common::helpers::h();\n}\n",
+        ),
+    ]
+}
+
+/// Fifth audit V1, V2, V7: a `tests` folder under `src/` holds unit-test modules, run by their
+/// module path, not `--test`; a file of `tests/common/` other than a test target is no test to
+/// run; and a test command without `{files}` that is not Cargo's stays beside the Cargo line.
+#[test]
+fn rust_run_line_for_unit_test_folders_helpers_and_other_commands_v1_v2_v7() {
+    let (_dir, repo, home) = setup("run_line", &unit_and_integration());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"vitest run {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "open");
+    // A user, but not a test to run (V2).
+    assert!(
+        got.contains("\n  tests/common/helpers.rs:1-3  h\n"),
+        "{got}"
+    );
+    assert!(!got.contains("\n  tests/common/helpers.rs  "), "{got}");
+    assert!(
+        got.ends_with(
+            "tests to run (4):
+  tests/store.rs  same name
+  src/store/tests/deeper.rs  uses it
+  src/store/tests/mod.rs  uses it
+  tests/it.rs  imports a user
+run the Rust tests: cargo test --test store; cargo test store::tests::; cargo test --test it"
+        ),
+        "{got}"
+    );
+    assert!(!got.contains("cargo test --test mod"), "{got}");
+    assert!(!got.contains("cargo test --test deeper"), "{got}");
+    assert!(!got.contains("cargo test;"), "{got}");
+    assert!(!got.ends_with("cargo test"), "{got}");
+
+    // A command that runs everything and is not Cargo's is kept, the Cargo line after it (V7).
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"just test\"\n",
+    );
+    let got = impact_of(&ops, &repo, "open");
+    assert!(
+        got.ends_with(
+            "\nrun: just test\nrun the Rust tests: cargo test --test store; cargo test store::tests::; cargo test --test it"
+        ),
+        "{got}"
+    );
+    // Cargo's own command runs every test: one line, as before.
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test\"\n",
+    );
+    let got = impact_of(&ops, &repo, "open");
+    assert!(got.ends_with("\nrun: cargo test"), "{got}");
+}
+
+/// Fifth audit V9: `impact` of a `mod name;` declaration is the impact of the module's file.
+#[test]
+fn impact_of_a_mod_declaration_is_its_file_s_v9() {
+    let (_dir, repo, home) = setup("mod_item", &unit_and_integration());
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "store");
+    let file = impact_of(&ops, &repo, "src/store.rs");
+    let h = &git(&repo, &["hash-object", "src/lib.rs"])[..7];
+    // The file's answer after its first line, under the declaration's pointer.
+    let (_, rest) = file.split_once('\n').unwrap();
+    assert_eq!(
+        got,
+        format!(
+            "{RUST_SEEN}\nsrc/lib.rs:1-1  pub mod store  [{h}]\nmodule file src/store.rs\n{rest}"
+        )
+    );
+    assert!(rest.starts_with("imported by "), "{rest}");
+}
+
+/// Fifth audit V3: a deleted `src/main.rs` beside a library still names the files of its `mod`
+/// tree that imported it.
+#[test]
+fn a_deleted_binary_root_names_its_importers_v3() {
+    let (_dir, repo, home) = setup(
+        "deleted_main",
+        &[
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("app/src/lib.rs", "pub mod shared;\n\npub fn lib_fn() {}\n"),
+            ("app/src/shared.rs", "pub fn s() {}\n"),
+            (
+                "app/src/main.rs",
+                "mod cli;\nmod shared;\n\npub struct Args;\n\nfn main() {\n    cli::run();\n    app::lib_fn();\n}\n",
+            ),
+            (
+                "app/src/cli.rs",
+                "use crate::Args;\n\npub fn run() {\n    let _a = Args;\n    super::Args;\n}\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    assert!(
+        impact_of(&ops, &repo, "app/src/main.rs").contains("imported by 1 file:\n  app/src/cli.rs"),
+    );
+    git(&repo, &["rm", "-q", "app/src/main.rs"]);
+    let got = changed(&ops, &repo);
+    assert!(
+        got.contains("app/src/main.rs\ndeleted, imported by 1 file:\n  app/src/cli.rs"),
+        "{got}"
+    );
+}
+
+/// Fifth audit V8: a module's pack never hands a Rust test folder to a command: Cargo's with
+/// `{files}` and any other get the Cargo line `impact` gives.
+#[test]
+fn a_pack_runs_rust_tests_as_cargo_does_v8() {
+    let (_dir, repo, home) = setup("pack_run", &workspace());
+    let ops = Ops::open(&home).unwrap();
+    let modules = "[modules]\nadapter = \"directory\"\nroots = [\"crates/*\"]\n\n";
+    for (command, run) in [
+        (
+            "cargo test {files}",
+            "\n  run the Rust tests: cargo test --test core",
+        ),
+        (
+            "vitest run {files}",
+            "\n  run the Rust tests: cargo test --test core",
+        ),
+        (
+            "just test",
+            "\n  run: just test\n  run the Rust tests: cargo test --test core",
+        ),
+        ("cargo test", "\n  run: cargo test"),
+    ] {
+        write(
+            &home,
+            "profiles/repo.toml",
+            &format!("{modules}[tests]\ncommand = \"{command}\"\n"),
+        );
+        let pack = method(&ops, &repo, "pack", json!({"name": "core"}));
+        let pack = pack.as_str().unwrap();
+        let tests = pack.split_once("\ntests: ").expect(pack).1;
+        let tests = tests.split("\n\n").next().unwrap();
+        assert!(tests.contains("crates/core/  2 files"), "{pack}");
+        assert!(tests.ends_with(run), "{command}: {pack}");
+        assert!(!tests.contains("crates/core/tests"), "{command}: {pack}");
+    }
+}
+
+/// Fifth audit V11: a file whose top holds `#![cfg(test)]` is test code, though no `#[cfg(test)]`
+/// declares it.
+#[test]
+fn a_cfg_test_file_is_test_code_v11() {
+    let (_dir, repo, home) = setup(
+        "cfg_test_file",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub mod store;\nmod checks;\n"),
+            ("src/store.rs", "pub fn open() -> usize {\n    1\n}\n"),
+            (
+                "src/checks.rs",
+                "#![cfg(test)]\n\nuse crate::store::open;\n\nfn twice() -> usize {\n    open() * 2\n}\n\n#[test]\nfn c() {\n    assert_eq!(twice(), 2);\n}\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let h = &git(&repo, &["hash-object", "src/store.rs"])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "open"),
+        format!(
+            "{RUST_SEEN}
+src/store.rs:1-3  pub fn open() -> usize  [{h}]
+1 use in 1 file, 1 of them tests:
+  src/checks.rs:5-7  twice
+tests to run (1):
+  src/checks.rs  uses it"
+        )
+    );
+}

@@ -3,6 +3,7 @@
 //! symbol graph, `impact` and the `graph.*` answers; what it extracts per blob is its
 //! extractor's (`index::Extracted`). See decision 0041.
 
+mod php;
 mod python;
 mod rust;
 mod ts;
@@ -19,6 +20,7 @@ pub enum Imports {
     TypeScript,
     Rust,
     Python,
+    Php,
 }
 
 impl Imports {
@@ -31,6 +33,8 @@ impl Imports {
             Imports::Rust => true,
             // `from m import _private` is allowed.
             Imports::Python => true,
+            // Every top-level declaration is public; a binding names a class-like or function.
+            Imports::Php => false,
         }
     }
 
@@ -41,6 +45,7 @@ impl Imports {
             Imports::TypeScript => false,
             Imports::Rust => true,
             Imports::Python => false,
+            Imports::Php => false,
         }
     }
 
@@ -56,6 +61,9 @@ impl Imports {
             Imports::Python => {
                 "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances (self.x()), dynamic imports, names in strings, packages outside the repo"
             }
+            Imports::Php => {
+                "from resolved use statements, namespaces, Composer autoload maps and includes; not seen: method calls on objects ($this->m(), $obj->m()), names in strings and docblocks, dynamic includes, vendor packages"
+            }
         }
     }
 }
@@ -66,12 +74,13 @@ pub fn of(path: &str) -> Option<Imports> {
 }
 
 /// What each language reads from the whole view to resolve specifiers: TypeScript's workspace
-/// packages and tsconfig aliases, Rust's crates, Python's package roots. Read once per import
-/// graph.
+/// packages and tsconfig aliases, Rust's crates, Python's package roots, PHP's Composer autoload
+/// maps and declared names. Read once per import graph.
 pub struct Context {
     ts: ts::Context,
     rust: rust::Crates,
     python: python::Packages,
+    php: php::Autoload,
 }
 
 impl Context {
@@ -88,6 +97,7 @@ impl Context {
             ts: ts::Context::read(checkout, files, paths)?,
             rust: rust::Crates::read(store, checkout, files, paths)?,
             python: python::Packages::read(checkout, files, paths)?,
+            php: php::Autoload::read(store, checkout, files, paths)?,
         })
     }
 
@@ -97,6 +107,7 @@ impl Context {
             ts: self.ts.resolver(files),
             rust: &self.rust,
             python: &self.python,
+            php: &self.php,
         }
     }
 }
@@ -106,6 +117,7 @@ pub struct Resolver<'c> {
     ts: ts::Resolver<'c>,
     rust: &'c rust::Crates,
     python: &'c python::Packages,
+    php: &'c php::Autoload,
 }
 
 impl Resolver<'_> {
@@ -128,6 +140,7 @@ impl Resolver<'_> {
         match of(from) {
             Some(Imports::Rust) => self.rust.resolve(from, spec, paths),
             Some(Imports::Python) => self.python.resolve(from, spec, paths),
+            Some(Imports::Php) => self.php.resolve(from, spec, paths, buf),
             Some(Imports::TypeScript) | None => self
                 .ts
                 .resolve(at, from, spec, paths, buf)

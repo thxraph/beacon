@@ -27,6 +27,8 @@ pub(super) struct Found {
     pub nodes: Vec<usize>,
     /// The symbols (by position) under `#[cfg(test)]`.
     pub tests: Vec<u32>,
+    /// Whether all of the file is test code: `#![cfg(test)]` at its top (fifth audit V11).
+    pub whole_file: bool,
 }
 
 pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Found {
@@ -34,6 +36,15 @@ pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Found {
         symbols: Vec::new(),
         nodes: Vec::new(),
         tests: Vec::new(),
+        whole_file: named_children(tree.root_node()).iter().any(|&n| {
+            n.kind() == "inner_attribute_item"
+                && attribute(n, src).is_some_and(|(attr, path)| {
+                    path == "cfg"
+                        && attr
+                            .child_by_field_name("arguments")
+                            .is_some_and(|a| cfg_has_test(&node_text(src, a)))
+                })
+        }),
     };
     // Items still to look at, the next one last: an explicit stack, since modules can nest
     // deeper than a thread's stack.
@@ -232,8 +243,8 @@ struct Above {
     /// Whether one attribute makes the item test code: a `cfg` whose predicate holds `test`
     /// outside a `not(…)` (`#[cfg(test)]`, `#[cfg(all(test, …))]`, `#[cfg(any(test, …))]`).
     cfg_test: bool,
-    /// Whether one attribute is a test function's: its path ends in `test` (`#[test]`,
-    /// `#[tokio::test]`).
+    /// Whether one attribute is a test function's: its path's last segment is `test`,
+    /// `rstest` or `test_case` (`#[test]`, `#[tokio::test]`, `#[rstest]`, `#[test_case(1)]`).
     test_fn: bool,
 }
 
@@ -244,8 +255,9 @@ fn attribute<'t>(item: Node<'t>, src: &[u8]) -> Option<(Node<'t>, String)> {
     Some((attr, node_text(src, path)))
 }
 
-/// Whether the `cfg` predicate `text` (its parentheses included) can only hold under test:
-/// `test` alone or inside `all(…)` or `any(…)`, never inside `not(…)`.
+/// Whether the `cfg` predicate `text` (its parentheses included) holds `test` outside a
+/// `not(…)`: alone or inside `all(…)` or `any(…)`. `any(test, feature = "x")` counts, although
+/// it also holds outside tests (fifth audit V11).
 fn cfg_has_test(text: &str) -> bool {
     // Per open parenthesis, whether the text outside it was inside a `not(…)`; a string is
     // skipped.
@@ -318,7 +330,10 @@ fn above(before: &[Node], node: Node, src: &[u8]) -> Above {
                 {
                     found.cfg_test |= cfg_has_test(&node_text(src, args));
                 }
-                found.test_fn |= path == "test" || path.ends_with("::test");
+                found.test_fn |= matches!(
+                    path.rsplit("::").next(),
+                    Some("test" | "rstest" | "test_case")
+                );
             }
             "line_comment" | "block_comment" => {}
             _ => break,
