@@ -174,7 +174,12 @@ pub struct Resolved {
 fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
     let store = v.store;
     let budget = t.budget.unwrap_or(repo.budget());
+    // `.` and `..` parts are resolved inside the worktree (second look F5).
     let find = |path: &str| -> Result<&File> {
+        let Some(path) = tidy(path) else {
+            bail!("{path} is outside this worktree ({})", v.root);
+        };
+        let path = path.as_str();
         if repo.never_indexed(path) {
             bail!("{path} is excluded by the profile");
         }
@@ -184,7 +189,7 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
             .ok_or_else(|| anyhow!("{path} is not a file in this worktree"))
     };
 
-    let listed = |path: &str| v.files.iter().any(|f| f.path == path);
+    let listed = |path: &str| tidy(path).is_some_and(|p| v.files.iter().any(|f| f.path == p));
 
     // An absolute path inside the worktree, as the built-in tools write paths, is read as its
     // repo-relative path (fourth audit M8).
@@ -244,6 +249,7 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
         // A plain path: the pointer to its whole file, `path:1-<last line>`.
         Err(e) => {
             let path = pointer::normalize(&t.target);
+            let path = tidy(&path).unwrap_or(path);
             let path = path.trim_end_matches('/');
             if path.is_empty() {
                 return Err(e);
@@ -284,29 +290,117 @@ fn whole(path: &str) -> Pointer {
     }
 }
 
-/// `target` with the worktree `root` taken off when it starts with an absolute path (`/...`,
-/// `C:/...`, `\` or `/` alike) inside the worktree; `None` when it does not start with an
-/// absolute path; an error when that path lies outside the worktree. Drive-letter and UNC
-/// paths compare ignoring case (`git::fold`).
+/// `target` with the worktree `root` taken off when it starts with an absolute path inside the
+/// worktree (`absolute_form`); `None` when it does not start with an absolute path; an error
+/// when that path lies outside the worktree. Drive-letter and UNC paths compare ignoring case
+/// (`git::fold`). A path outside by its text that exists on a drive is compared again as the
+/// system resolves it (an 8.3 short name, a junction: second look F5); a share is not, since
+/// resolving it can wait on the network.
 fn relative(root: &str, target: &str) -> Result<Option<String>> {
-    let t = target.trim().replace('\\', "/");
+    let t = target.trim();
+    let (loc, rest) = t.split_at(t.find("  ").unwrap_or(t.len()));
+    let Some(abs) = absolute_form(root, loc) else {
+        return Ok(None);
+    };
+    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let n = prefix.len();
+    let within = |p: &str| {
+        (p.len() > n
+            && p.is_char_boundary(n)
+            && crate::git::fold(&p[..n]) == crate::git::fold(&prefix))
+        .then(|| format!("{}{rest}", &p[n..]))
+    };
+    if let Some(rel) = within(&abs) {
+        return Ok(Some(rel));
+    }
+    let drive = abs.as_bytes().get(1) == Some(&b':');
+    if let Some(rel) = drive.then(|| real(&abs)).flatten().and_then(|r| within(&r)) {
+        return Ok(Some(rel));
+    }
+    if crate::git::fold(abs.trim_end_matches('/')) == crate::git::fold(&prefix[..n - 1]) {
+        bail!("{abs} is the worktree's root folder, not a file");
+    }
+    bail!("{abs} is outside this worktree ({root})")
+}
+
+/// `loc` as an absolute path with `/` and its `.` and `..` resolved, when it is one (`/...`,
+/// `C:/...`, either slash), read as Windows and Git Bash write paths (second look F5): without
+/// a verbatim or device prefix (`//?/`, `//./`; `//?/UNC/host/share` is `//host/share`), this
+/// machine's administrative share (`//localhost/c$/`, `//127.0.0.1/c$/`) as `c:/`, and a Git
+/// Bash path `/c/...` as `c:/...` when `root` has a drive letter (`rules::absolute`, as the
+/// hooks read it).
+fn absolute_form(root: &str, loc: &str) -> Option<String> {
+    let t = loc.replace('\\', "/");
+    let t = if let Some(unc) = t.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else if let Some(rest) = t.strip_prefix("//?/").or_else(|| t.strip_prefix("//./")) {
+        rest.to_string()
+    } else {
+        t
+    };
+    let mut parts = t.strip_prefix("//").map(|r| r.splitn(3, '/'));
+    let share = parts
+        .as_mut()
+        .and_then(|p| Some((p.next()?, p.next()?, p.next().unwrap_or_default())));
+    let t = match share {
+        Some((host, share, rest))
+            if ["localhost", "127.0.0.1"]
+                .iter()
+                .any(|h| host.eq_ignore_ascii_case(h))
+                && share.len() == 2
+                && share.as_bytes()[0].is_ascii_alphabetic()
+                && share.ends_with('$') =>
+        {
+            format!("{}:/{rest}", &share[..1])
+        }
+        _ => t.clone(),
+    };
     let b = t.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
     if !drive && !t.starts_with('/') {
-        return Ok(None);
+        return None;
     }
-    let prefix = format!("{}/", root.trim_end_matches('/'));
-    let n = prefix.len();
-    if t.len() > n
-        && t.is_char_boundary(n)
-        && crate::git::fold(&t[..n]) == crate::git::fold(&prefix)
-    {
-        return Ok(Some(t[n..].to_string()));
+    let t = crate::rules::absolute(root, &t);
+    Some(tidy(&t).unwrap_or(t))
+}
+
+/// The path the system resolves `abs` to (`git::identity`), a trailing `:line`, `:start-end`
+/// or `:line:column` kept; `None` when it does not exist.
+fn real(abs: &str) -> Option<String> {
+    if let Ok(p) = crate::git::identity(std::path::Path::new(abs)) {
+        return Some(p);
     }
-    if crate::git::fold(t.trim_end_matches('/')) == crate::git::fold(&prefix[..n - 1]) {
-        bail!("{t} is the worktree's root folder, not a file");
+    let (cut, _) = abs.char_indices().skip(2).find(|&(i, c)| {
+        c == ':'
+            && abs[i..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b':')
+    })?;
+    let path = crate::git::identity(std::path::Path::new(&abs[..cut])).ok()?;
+    Some(format!("{path}{}", &abs[cut..]))
+}
+
+/// `path` (with `/`) with its `.` and `..` parts resolved and empty parts dropped; `None` when
+/// a `..` climbs above its start.
+fn tidy(path: &str) -> Option<String> {
+    let lead = if path.starts_with("//") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
     }
-    bail!("{t} is outside this worktree ({root})")
+    Some(format!("{lead}{}", parts.join("/")))
 }
 
 /// `path:N` (as `grep -n` and editors name a line) as the pointer `path:N-N` (fourth audit
@@ -317,6 +411,12 @@ fn line(target: &str) -> Result<Option<Pointer>> {
     let location = location.split(" [").next().unwrap_or("").trim();
     let Some((path, range)) = location.rsplit_once(':') else {
         return Ok(None);
+    };
+    // `path:L:C`, a line and a column as compilers print them, is line L (second look F5).
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (path, range) = match path.rsplit_once(':') {
+        Some((p, l)) if !p.is_empty() && digits(l) && digits(range) => (p, l),
+        _ => (path, range),
     };
     if path.is_empty() || !range.chars().all(|c| c.is_ascii_digit() || c == '-') {
         return Ok(None);
@@ -455,13 +555,12 @@ fn load(
             bail!("{} changed since the last refresh; try again", f.path);
         }
     };
-    // A plain path, read whole: only a text file (M10), and an empty one is no error (M9).
+    // A plain path, read whole: not a file with NUL bytes (M10), and an empty one is no error
+    // (M9). Text that is not UTF-8 is served with its odd bytes replaced, as by pointer (second
+    // look F5).
     let whole = start == 1 && end == usize::MAX;
     if whole && bytes[..bytes.len().min(8192)].contains(&0) {
         bail!("{} is not a text file (it holds NUL bytes)", f.path);
-    }
-    if whole && std::str::from_utf8(&bytes).is_err() {
-        bail!("{} is not a text file (it is not UTF-8)", f.path);
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let count = text.lines().count();

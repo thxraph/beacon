@@ -105,8 +105,20 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let checkout = match git::discover_fast(Path::new(cwd)) {
         Ok(c) => c,
         // The session's folder is in no repo: the repo of the file read or the folder searched,
-        // as the post-tool hook finds it (fourth audit M1).
+        // as the post-tool hook finds it (fourth audit M1). Only when the session has Beacon's
+        // tools, by the rule its MCP process applied at start (M6): a note naming tools the
+        // session was not given would point at nothing (second look F1).
         Err(e) => {
+            if let Some(session) = params["session"].as_str() {
+                let pid = params["pid"].as_i64();
+                let followed = || {
+                    ops.with_state(|s| Ok(crate::hook::followed_at_start(s, session, pid)))
+                        .unwrap_or(false)
+                };
+                if !crate::ops::offers_tools(&ops.list()?, cwd, followed) {
+                    return Ok(Value::Null);
+                }
+            }
             let paths = params["paths"].as_array().into_iter().flatten();
             std::iter::once(&params["path"])
                 .chain(paths)

@@ -49,12 +49,18 @@ fn stop(home: &Path) {
     if let Some(pid) = ping["pid"].as_u64() {
         let pid = pid as u32;
         if pid != std::process::id() {
-            assert!(wait_for(|| !is_alive(pid)), "daemon {pid} did not exit");
+            let gone = wait_for(|| !is_alive(pid));
+            // A second panic while the test unwinds would abort the binary and leave the
+            // other tests' daemons running.
+            assert!(
+                gone || std::thread::panicking(),
+                "daemon {pid} did not exit"
+            );
         }
     }
 }
 
-/// Stops the home's daemon when dropped.
+/// Stops the home's daemon when dropped, also when the test panicked.
 struct Guard(PathBuf);
 
 impl Drop for Guard {

@@ -23,6 +23,26 @@ const fullState = `(() => { const r = (s) => { const n = document.querySelector(
 const hits = (sel, text) => `(() => { const n = [...document.querySelectorAll(${JSON.stringify(sel)})].find((q) => ${JSON.stringify(text)} === null || q.textContent === ${JSON.stringify(text)});
   if (!n) return 'no ' + ${JSON.stringify(sel)}; const b = n.getBoundingClientRect(), e = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
   return n.contains(e) ? true : 'covered by ' + (e ? e.tagName + '.' + e.className : 'nothing'); })()`;
+// Where the closed polygon `pts` ([x, y] points) crosses the row y: the leftmost and rightmost.
+const across = (pts, y) => {
+  const xs = [];
+  pts.forEach((a, i) => { const b = pts[(i + 1) % pts.length]; if ((a[1] > y) !== (b[1] > y)) xs.push(a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])); });
+  return [Math.min(...xs), Math.max(...xs)];
+};
+// Whether the point (x, y) is inside the closed polygon `pts`.
+const within = (pts, x, y) => {
+  let inside = false;
+  pts.forEach((a, i) => { const b = pts[(i + 1) % pts.length]; if ((a[1] > y) !== (b[1] > y) && x < a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])) inside = !inside; });
+  return inside;
+};
+// The lowest bottom of what the full window lays over the top of the drawing.
+const overBottom = `Math.max(0, ...[...document.querySelectorAll('.gtop, .gtop + p, .goverlay, .gcanvas:not(.is3d) .g3d-note')].map((n) => n.getBoundingClientRect()).filter((r) => r.height).map((r) => r.bottom))`;
+// A press and release of the left button at the middle of the bar button with that text.
+const press = async (p, text) => {
+  const [cx, cy] = await p.eval(`(() => { const r = [...document.querySelectorAll('.gbar button')].find((q) => q.textContent === ${JSON.stringify(text)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+  await p.mouse('mousePressed', cx, cy, { button: 'left', clickCount: 1 });
+  await p.mouse('mouseReleased', cx, cy, { button: 'left', clickCount: 1 });
+};
 // Counts the frames on which the header showed, from now until __watchStop().
 const watchHeader = `(() => { let on = true; window.__shown = 0; window.__sampled = 0; window.__watchStop = () => { on = false; return { shown: __shown, sampled: __sampled }; };
   const tick = () => { if (!on) return; const e = document.elementFromPoint(innerWidth - 30, 12); if (e && e.closest('header')) __shown++; __sampled++; requestAnimationFrame(tick); };
@@ -505,9 +525,9 @@ module.exports = [
     },
   },
   {
-    // A group's shell is drawn where its centre and radius project, as picking and the names take
-    // it: on the row through its centre the outline is at x - r and x + r. (The shader once drew
-    // the shell nearer the camera, so larger and pushed away from the middle of the view.)
+    // A group's shell is drawn where inspect() says its outline is, the outline picking takes: on
+    // the row through its centre, at the outline's crossings. (The shader once drew the shell
+    // nearer the camera, so larger and pushed away from the middle of the view.)
     name: 'shell outline',
     async run(p, x, h) {
       await x.open('#overview');
@@ -539,8 +559,9 @@ module.exports = [
         }
         return ends.map((e) => e.sort((a, b) => a - b)[2]);
       })()`);
-      ok(Math.abs(left - (s.x - s.r)) <= 3 && Math.abs(right - (s.x + s.r)) <= 3,
-        'a shell is drawn around its centre: outline at ' + left + ' and ' + right + ' px, centre ' + s.x.toFixed(0) + ', radius ' + s.r.toFixed(0));
+      const [eL, eR] = across(s.outline, s.y);
+      ok(Math.abs(left - eL) <= 3 && Math.abs(right - eR) <= 3,
+        'a shell is drawn where inspect() puts its outline: drawn at ' + left + ' and ' + right + ' px, outline at ' + eL.toFixed(0) + ' and ' + eR.toFixed(0) + ', centre ' + s.x.toFixed(0));
     },
   },
   {
@@ -567,6 +588,21 @@ module.exports = [
         ok(hit === true, 'in the full window nothing lies over ' + sel + (text ? ' ' + text : '') + (hit === true ? '' : ': ' + hit));
       }
       ok(await scroll() === 0 && await page() !== page0, 'in the full window the page does not scroll: ' + await page());
+      // G2 of the fourth audit: the covered header is out of the tab order.
+      await p.eval(`document.getElementById('graph-repo').focus()`);
+      await p.key('Tab', 8);
+      const back = await p.eval(`(() => { const a = document.activeElement; return (a && a.closest('header') ? 'header ' : '') + (a ? a.tagName + '.' + a.className : 'nothing'); })()`);
+      ok(await p.eval(`document.querySelector('body > header').inert`) && !/^header/.test(back), 'Shift+Tab from the repo picker does not reach the covered header: focus on ' + back);
+      // G3 of the fourth audit: with the lists closed the overlays' status line is still rendered,
+      // so it is announced.
+      await x.focusCanvas();
+      await p.key(']');
+      await sleep(500);
+      await x.click('.goverlay button', 'Impact');
+      await sleep(300);
+      const said = await p.eval(`(() => { const s = document.querySelector('.gstatus'); return { text: s.textContent, shown: s.checkVisibility(), lists: !!s.closest('.gside') }; })()`);
+      ok(/^Impact: /.test(said.text) && said.shown && !said.lists, 'the overlays\' status line is rendered with the lists closed: ' + JSON.stringify(said));
+      await x.click('.goverlay button', 'Impact');
       // A move by the address, with its answer held so the loading line shows meanwhile.
       await p.eval(watchHeader);
       await p.eval(`window.__hold['graph.modules'] = []`);
@@ -608,21 +644,31 @@ module.exports = [
       s = await st();
       ok(s.full === 'true' && s.lists === 'true' && s.box === s.vp, 'the lists stay open across a move: ' + JSON.stringify(s));
       await x.click('.gbar button', 'Lists');
-      // F in the drawing toggles; F in the search box is typed.
+      // F in the drawing toggles, held down only once (G6 of the fourth audit: a press and three
+      // repeats); F in the search box is typed.
       await x.focusCanvas();
-      await p.key('f');
+      const F = { key: 'f', code: 'KeyF', windowsVirtualKeyCode: 70 };
+      for (let i = 0; i < 4; i++) await p.send('Input.dispatchKeyEvent', Object.assign({ type: 'keyDown', text: 'f', autoRepeat: i > 0 }, F));
+      await p.send('Input.dispatchKeyEvent', Object.assign({ type: 'keyUp' }, F));
       await sleep(400);
       const off = await st();
       await p.key('f');
       await sleep(400);
       s = await st();
-      ok(off.full === 'false' && off.header && s.full === 'true' && s.box === s.vp && s.backing === s.want, 'F in the drawing: Full ' + off.full + ' then ' + s.full + ', backing ' + s.backing);
+      ok(off.full === 'false' && off.header && s.full === 'true' && s.box === s.vp && s.backing === s.want, 'F held in the drawing, then F: Full ' + off.full + ' then ' + s.full + ', backing ' + s.backing);
       await p.eval(`document.getElementById('graph-find').focus()`);
       await p.key('f');
       await sleep(400);
       s = await st();
       ok(s.full === 'true' && await p.eval(`document.getElementById('graph-find').value`) === 'f', 'F typed in the search box stays in it: Full ' + s.full);
       await p.eval(`(() => { const i = document.getElementById('graph-find'); i.value = ''; i.dispatchEvent(new Event('input')); i.blur(); })()`);
+      // G9 of the fourth audit: F on a control inside the drawing box (Fit, in the bar) reaches the
+      // key handler, so only its test of the target keeps the window.
+      await p.eval(`[...document.querySelectorAll('.gbar button')].find((q) => q.textContent === 'Fit').focus()`);
+      await p.key('f');
+      await sleep(400);
+      s = await st();
+      ok(s.full === 'true', 'F on the Fit button leaves the full window on: Full ' + s.full);
       // Escape clears a choice and stays in the full window.
       await x.focusCanvas();
       await p.key(']');
@@ -644,7 +690,7 @@ module.exports = [
       await p.eval(`location.hash = '#overview'`);
       await sleep(800);
       const left = await page();
-      ok(await p.eval(`!!document.elementFromPoint(innerWidth - 30, 12).closest('header')`) && left === page0, 'to Overview: the header shows, the page scrolls as before (' + left + ')');
+      ok(await p.eval(`!!document.elementFromPoint(innerWidth - 30, 12).closest('header') && !document.querySelector('body > header').inert`) && left === page0, 'to Overview: the header shows and is not inert, the page scrolls as before (' + left + ')');
       await x.to('#graph?repo=' + R);
       await x.settle();
       s = await st();
@@ -688,6 +734,150 @@ module.exports = [
       s = await st();
       const shown = await p.eval(hits('.gwide p', null));
       ok(s.full === null && s.header && shown === true && await p.eval(`document.documentElement.className`) === '', 'a level with nothing to draw ends the full window: ' + JSON.stringify(s) + ', its sentence ' + (shown === true ? 'shown' : shown));
+    },
+  },
+  {
+    // G7 of the fourth audit: in the full window the fit keeps the drawing clear of the top row
+    // and what sits under it, in 3D (at 1000 by 560 px) and in 2D (at 640 by 700 px, where the
+    // module graph once had its top node under it).
+    name: 'full window fit',
+    opts: { width: 1000, height: 560 },
+    async run(p, x, h) {
+      await x.open('#graph?repo=' + h.repo('big') + '&level=modules');
+      await x.settle();
+      await x.click('.gbar button', 'Full');
+      await sleep(600);
+      await x.settle();
+      const top3 = await p.eval(`Math.min(...beaconGraph3d.inspect().nodes.filter((n) => n.x !== null && n.r > 0).map((n) => n.y - n.r))`), over3 = await p.eval(overBottom);
+      ok(over3 > 40 && top3 >= over3 - 2, '3D: the highest node reaches ' + top3.toFixed(0) + ' px, the top row and what is under it ' + over3.toFixed(0) + ' px');
+      await x.click('.gbar button', '2D');
+      await p.waitFor(`document.querySelectorAll('.gsvg .node').length > 0`, 5000);
+      const was = await p.eval(`document.querySelector('.gsvg > g').getAttribute('transform')`);
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 640, height: 700, deviceScaleFactor: 1, mobile: false });
+      await p.waitFor(`document.querySelector('.gsvg > g').getAttribute('transform') !== ${JSON.stringify(was)}`, 5000);
+      await sleep(300);
+      const top2 = await p.eval(`Math.min(...[...document.querySelectorAll('.gsvg .node .shape')].map((n) => n.getBoundingClientRect().top))`), over2 = await p.eval(overBottom);
+      ok(over2 > 40 && top2 >= over2 - 2, '2D: the highest node reaches ' + top2.toFixed(0) + ' px, the top row and what is under it ' + over2.toFixed(0) + ' px');
+      await x.click('.gbar button', 'Fit');
+      await sleep(300);
+      const fit2 = await p.eval(`Math.min(...[...document.querySelectorAll('.gsvg .node .shape')].map((n) => n.getBoundingClientRect().top))`);
+      ok(Math.abs(fit2 - top2) < 1, '2D: Fit gives the same view: ' + fit2.toFixed(0) + ' px');
+      await x.click('.gbar button', '3D');
+    },
+  },
+  {
+    // G1, G4, G5 and G10 of the fourth audit: the full window with the lists open at 640, 600, 400
+    // and 320 px (a phone, a high zoom). The bar stays on screen with nothing over it, the lists
+    // are readable, the breadcrumb never breaks inside a part, and the 3D note (as a slow browser
+    // gets it) keeps its width clear of the bar. At 320 px a real click on Lists closes them and
+    // one on Full gives the page back.
+    name: 'full window small',
+    opts: { width: 640, height: 700 },
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=file&target=' + encodeURIComponent('src/modules/core/index.ts'));
+      await x.settle();
+      await x.click('.gbar button', 'Full');
+      await sleep(300);
+      await x.click('.gbar button', 'Lists');
+      await p.eval(`document.querySelector('.g3d-note').textContent = '3D draws slowly in this browser, so the scene stays still until you move it (Turn starts it again). The 2D button shows the flat drawing.'`);
+      const look = `(() => { const W = innerWidth, H = innerHeight, box = (n) => n.getBoundingClientRect();
+        const free = (n) => { const b = box(n), e = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return n.contains(e); };
+        const seen = (b) => b.left >= 0 && b.top >= 0 && b.right <= W && b.bottom <= H;
+        const meet = (a, b) => a.top < b.bottom && b.top < a.bottom && a.left < b.right && b.left < a.right;
+        const bar = [...document.querySelectorAll('.gbar button')].filter((q) => q.getClientRects().length);
+        const side = document.querySelector('.gside'), h2 = side.querySelector('h2'), top = document.querySelector('.gtop');
+        const note = document.querySelector('.g3d-note'), nb = box(note);
+        return { bar: bar.length, badBar: bar.filter((q) => !seen(box(q)) || !free(q)).map((q) => q.textContent), lists: seen(box(side)) && free(h2),
+          find: free(document.getElementById('graph-find')), picker: free(document.getElementById('graph-repo')),
+          crumbs: [...document.querySelectorAll('.gcrumbs a')].filter((a) => a.getClientRects().length > 1 || !free(a)).map((a) => a.textContent), over: top.scrollWidth - top.clientWidth,
+          note: [nb.left, nb.top, nb.width, nb.height].map(Math.round).join(','), noteOk: seen(nb) && free(note) && note.scrollHeight <= note.clientHeight + 1 && nb.width >= Math.min(300, W - 16) && !bar.some((q) => meet(box(q), nb)) }; })()`;
+      for (const W of [640, 600, 400, 320]) {
+        await p.send('Emulation.setDeviceMetricsOverride', { width: W, height: 700, deviceScaleFactor: 1, mobile: false });
+        await sleep(500);
+        const s = await p.eval(look);
+        ok(s.bar >= 7 && !s.badBar.length, W + ' px, lists open: every bar button on screen and free' + (s.badBar.length ? ', not: ' + s.badBar.join(' ') : ''));
+        ok(s.lists && s.find && s.picker && !s.crumbs.length && s.over <= 0, W + ' px, lists open: the lists, the picker, the search box and the breadcrumb readable: ' + JSON.stringify(s));
+        ok(s.noteOk, W + ' px, lists open: the 3D note is clear of the bar and wide enough: ' + s.note);
+      }
+      // The search results hang over the lists.
+      await p.eval(`(() => { const i = document.getElementById('graph-find'); i.focus(); i.value = 'core'; i.dispatchEvent(new Event('input')); })()`);
+      await p.waitFor(`(() => { const r = document.getElementById('graph-results'); return !r.hidden && !r.classList.contains('stale') && !!r.querySelector('button'); })()`, 10000);
+      const result = await p.eval(hits('#graph-results button', null));
+      ok(result === true, '320 px, lists open: nothing lies over the search results' + (result === true ? '' : ': ' + result));
+      await p.eval(`(() => { const i = document.getElementById('graph-find'); i.value = ''; i.dispatchEvent(new Event('input')); i.blur(); })()`);
+      await press(p, 'Lists');
+      await sleep(300);
+      let st = await p.eval(fullState);
+      ok(st.lists === 'false' && await p.eval(`!document.querySelector('.gside').getClientRects().length`), '320 px: a click on Lists closes the lists: ' + st.lists);
+      await press(p, 'Lists');
+      await sleep(300);
+      await press(p, 'Full');
+      await sleep(500);
+      st = await p.eval(fullState);
+      ok(st.full === 'false' && await p.eval(`!document.documentElement.classList.contains('gfull')`), '320 px, lists open: a click on Full gives the page back: ' + st.full);
+    },
+  },
+  {
+    // G8 of the fourth audit: close up, a shell's outline is the sphere's true outline in
+    // perspective, so the files inside it stay inside it on the screen. (It was drawn with the
+    // radius at its centre's depth, which a file near the rim crosses once the camera is nearer
+    // than about twice the radius.) The `shell outline` check holds the drawing to the outline.
+    name: 'shell close up',
+    async run(p, x, h) {
+      await x.open('#overview');
+      await sleep(500);
+      await p.eval(`window.__stub['graph.map'] = () => ({ worktree: 'w', modules: [{ name: 'm0', kind: null, files: 80, symbols: 80 }], edges: [], unassigned: 0,
+        files: Array.from({ length: 80 }, (_, i) => ({ path: 'm0/f' + i + '.ts', module: 0, kind: 'code', symbols: 1, in: 0, out: 0 })), links: [], more: 0 })`);
+      await x.to('#graph?repo=' + h.repo('small'));
+      await x.settle();
+      await x.click('.gbar button', 'Pause');
+      await x.focusCanvas();
+      const at = () => p.eval(`(() => { const s = beaconGraph3d.inspect(); return { d: s.distance, g: s.groups[0], h: document.querySelector('canvas.g3d').clientHeight,
+        files: s.nodes.filter((n) => n.x !== null).map((n) => [n.x, n.y]) }; })()`);
+      let s = await at();
+      // The sphere's radius from the angle its outline spans at the opening view (field of view 40 degrees).
+      const R = s.d * Math.sin(Math.atan(s.g.r / (s.h / 2) * Math.tan(20 * Math.PI / 180)));
+      const steps = [];
+      for (let i = 0; i < 12; i++) {
+        await p.key('+');
+        await sleep(250);
+        s = await at();
+        if (!s.g.outline || s.d < R * 1.15) break;
+        steps.push((s.d / R).toFixed(2) + ':' + s.files.filter(([fx, fy]) => !within(s.g.outline, fx, fy)).length);
+      }
+      ok(s.files.length === 80 && steps.length > 2 && Number(steps[steps.length - 1].split(':')[0]) < 1.5 && steps.every((t) => t.endsWith(':0')),
+        'zooming in to the shell, every file stays inside its outline (distance in radii : files outside): ' + steps.join(' '));
+    },
+  },
+  {
+    // G11 of the fourth audit: on the symbol level a file shell holding two symbols has them
+    // around its middle (they sat 0.31 of its radius to a side). A real answer, its users replaced
+    // by two symbols of one file.
+    name: 'symbol shell',
+    async run(p, x, h) {
+      const R = h.repo('big'), tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
+      await x.open('#overview');
+      await sleep(500);
+      const target = await p.eval(`(async () => {
+        const call = (m, b) => fetch('/api/' + m, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: JSON.stringify(b) }).then((r) => r.json()).then((j) => j.result);
+        const repo = ${JSON.stringify(decodeURIComponent(R))}, found = await call('graph.find', { repo: repo, query: 'core', limit: 10 });
+        for (const f of found.symbols) {
+          const v = await call('graph.symbol', { repo: repo, target: f.target }), u = v.used_by[0] || v.uses[0];
+          if (!v.symbol || !u) continue;
+          v.used_by = [u, Object.assign({}, u, { name: u.name + '_2', target: u.target + '_2' })];
+          v.used_by_total = 2; v.uses = []; v.uses_total = 0;
+          window.__stub['graph.symbol'] = () => v;
+          return f.target;
+        }
+        return null; })()`);
+      ok(!!target, 'a symbol with a user to stub from: ' + target);
+      await x.to('#graph?repo=' + R + '&level=symbol&target=' + encodeURIComponent(target));
+      await x.settle();
+      const s = await p.eval(`(() => { const s = beaconGraph3d.inspect(); return { g: s.groups, n: s.nodes.slice(1, 3) }; })()`);
+      const g = s.g[0], mx = (s.n[0].x + s.n[1].x) / 2, my = (s.n[0].y + s.n[1].y) / 2, off = Math.hypot(mx - g.x, my - g.y);
+      ok(s.g.length === 1 && off <= 0.04 * g.r && s.n.every((n) => within(g.outline, n.x, n.y)),
+        'two symbols of one file sit around the middle of its shell: ' + off.toFixed(1) + ' px from it, outline ' + g.r.toFixed(0) + ' px');
     },
   },
   {

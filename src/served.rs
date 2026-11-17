@@ -96,15 +96,6 @@ impl Served {
         format!("forgot {} sessions of {root}", before - sessions.len())
     }
 
-    /// Drops every session: a clear or compact in a session whose folder is in no worktree
-    /// gives no worktree to find its MCP process's session by.
-    pub fn forget_every(&self) -> String {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let before = sessions.len();
-        sessions.clear();
-        format!("forgot every session ({before})")
-    }
-
     /// The daemon's `read`: per target the source, or one line when `session` was already sent
     /// all of it from the same blob; with the bytes of the whole files the targets resolved to.
     /// `again` and the `cli` session always get the source.
@@ -139,13 +130,16 @@ impl Served {
     }
 }
 
-/// Asks the home's daemon, if one is running, to forget `session`, with `worktree` every
-/// session reading from it, and with `every` every session; never starts one and ignores every
-/// failure. Gives up after half a second: a hook runs synchronously and must not wait on a busy
-/// or stopping daemon (the request is left to a thread that ends with the process).
-pub fn forget_in_daemon(home: &Path, session: &str, worktree: Option<&str>, every: bool) {
+/// Asks the home's daemon, if one is running, to forget each of `sessions` (at least one), and
+/// with `worktree` every session reading from it; never starts one and ignores every failure.
+/// Gives up after half a second: a hook runs synchronously and must not wait on a busy or
+/// stopping daemon (the request is left to a thread that ends with the process).
+pub fn forget_in_daemon(home: &Path, sessions: &[String], worktree: Option<&str>) {
+    let Some((session, also)) = sessions.split_first() else {
+        return;
+    };
     let home = home.to_path_buf();
-    let params = json!({ "session": session, "worktree": worktree, "every": every });
+    let params = json!({ "session": session, "also": also, "worktree": worktree });
     let (done, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if let Ok(Some(mut c)) = Client::connect_existing(&home) {
