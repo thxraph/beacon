@@ -786,9 +786,52 @@ fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
+/// The test files named after `path` by its language's convention, by path. `files` are in
+/// path order. TypeScript (and a file of no language with imports): beside it, whose name
+/// starts with its name minus the last extension and a `.`. Rust: its package's integration
+/// test of the same name (fifth audit R6).
+fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
+    match crate::imports::of(path) {
+        Some(Imports::Rust) => rust_same_name_tests(path, files),
+        Some(Imports::TypeScript) | None => beside_by_name(path, files),
+    }
+}
+
+/// For a Rust file under a package's `src/`, the package's `tests/<stem>.rs` and
+/// `tests/<stem>/main.rs` (`src/cli.rs` has `tests/cli.rs`; `src/store/mod.rs` has
+/// `tests/store.rs`); none for a crate root.
+fn rust_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
+    let (package, rest) = match path.rfind("/src/") {
+        Some(i) => (&path[..=i], &path[i + 5..]),
+        None => match path.strip_prefix("src/") {
+            Some(rest) => ("", rest),
+            None => return Vec::new(),
+        },
+    };
+    let (dir, name) = rest.rsplit_once('/').unwrap_or(("", rest));
+    let stem = match name.strip_suffix(".rs") {
+        Some("mod") => dir.rsplit('/').next().unwrap_or(""),
+        Some("lib" | "main") if dir.is_empty() => return Vec::new(),
+        Some(stem) => stem,
+        None => return Vec::new(),
+    };
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    [
+        format!("{package}tests/{stem}.rs"),
+        format!("{package}tests/{stem}/main.rs"),
+    ]
+    .iter()
+    .filter_map(|p| file_in(files, p))
+    .filter(|f| f.kind == "test")
+    .map(|f| f.path.as_str())
+    .collect()
+}
+
 /// Test files beside `path` whose name starts with its name minus the last extension and a
 /// `.`, by path. `files` are in path order.
-fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
+fn beside_by_name<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     // `user.service.ts` has `user.service.spec.ts`, not `user.controller.spec.ts`.
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
@@ -807,11 +850,11 @@ fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
 }
 
 /// The tests of the file `path`, given `direct`, the files that import or use it: the file
-/// itself when it holds test code (`inline`, `inline tests`), test files beside it by name
+/// itself when it holds test code (`inline`, `inline tests`), test files named after it
 /// (`same name`), the test files among `direct` (`why.0`), the files among `direct` that hold
-/// inline tests (`why.1`), test files importing one of `direct` (`why.2`); in that order, each
-/// group by path, without repeats, and without a test file that is no test target
-/// (`runnable`).
+/// inline tests (`why.1`), the Rust integration tests named after a Rust file among `direct`
+/// (`why.2`), test files importing one of `direct` (`why.3`); in that order, each group by
+/// path, without repeats, and without a test file that is no test target (`runnable`).
 fn tests_of(
     path: &str,
     inline: bool,
@@ -819,7 +862,7 @@ fn tests_of(
     files: &[File],
     graph: &Graph,
     (is_test, inline_of): TestCode,
-    why: (&'static str, &'static str, &'static str),
+    why: (&'static str, &'static str, &'static str, &'static str),
 ) -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = Vec::new();
     if inline {
@@ -846,6 +889,19 @@ fn tests_of(
             out.push((p.to_string(), why.1));
         }
     }
+    // A Rust importer's or user's integration test by name (`tests/cli.rs` for `src/cli.rs`),
+    // which runs the code through the binary rather than importing it. Rust's alone: a
+    // TypeScript test beside an importer imports it, and its answers stay as they were.
+    let named: BTreeSet<&str> = direct
+        .iter()
+        .filter(|d| crate::imports::of(d) == Some(Imports::Rust))
+        .flat_map(|d| same_name_tests(d, files))
+        .collect();
+    for p in named {
+        if runnable(p) && seen.insert(p) {
+            out.push((p.to_string(), why.2));
+        }
+    }
     let second: BTreeSet<&str> = direct
         .iter()
         .flat_map(|d| graph.importers(d))
@@ -853,7 +909,7 @@ fn tests_of(
         .collect();
     for p in second {
         if runnable(p) && seen.insert(p) {
-            out.push((p.to_string(), why.2));
+            out.push((p.to_string(), why.3));
         }
     }
     out
@@ -881,6 +937,7 @@ fn section(
         (
             "imports it",
             "inline tests of an importer",
+            "same name as an importer",
             "imports an importer",
         ),
     );
@@ -1018,7 +1075,12 @@ fn symbol_section(
         files,
         graph,
         (&is_test, inline_of),
-        ("uses it", "inline tests of a user", "imports a user"),
+        (
+            "uses it",
+            "inline tests of a user",
+            "same name as a user",
+            "imports a user",
+        ),
     );
     // A file counts among the tests only when all its users are test code; a file with test
     // and other users is not a test file (fifth audit R3).

@@ -926,3 +926,48 @@ run the Rust tests: cargo test budget::; cargo test --test core"
         "{got}"
     );
 }
+
+/// Fifth audit U5 and R6: a path in an attribute makes `src/cli.rs` an importer of
+/// `src/budget.rs`, and a Rust file's integration test is found by name (`tests/cli.rs` runs
+/// `src/cli.rs` through the binary and imports nothing of it).
+#[test]
+fn attribute_paths_and_integration_tests_by_name_u5_r6() {
+    let (_dir, repo, home) = setup(
+        "by_name",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub mod budget;\npub mod cli;\n"),
+            ("src/budget.rs", "pub const DEFAULT: usize = 800;\n"),
+            (
+                "src/cli.rs",
+                "#[derive(Debug)]\npub struct Args {\n    #[arg(default_value_t = crate::budget::DEFAULT)]\n    pub budget: usize,\n}\n",
+            ),
+            ("tests/cli.rs", "#[test]\nfn runs() {}\n"),
+            ("tests/budget.rs", "#[test]\nfn b() {}\n"),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    assert_eq!(
+        impact_of(&ops, &repo, "src/budget.rs"),
+        "src/budget.rs
+imported by 2 files:
+  src/cli.rs
+  src/lib.rs
+tests to run (2):
+  tests/budget.rs  same name
+  tests/cli.rs  same name as an importer"
+    );
+    let h = &git(&repo, &["hash-object", "src/budget.rs"])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "DEFAULT"),
+        format!(
+            "{RUST_SEEN}
+src/budget.rs:1-1  pub const DEFAULT: usize = 800  [{h}]
+1 use in 1 file:
+  src/cli.rs:1-5  Args
+tests to run (2):
+  tests/budget.rs  same name
+  tests/cli.rs  same name as a user"
+        )
+    );
+}
