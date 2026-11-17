@@ -1695,6 +1695,193 @@ fn a_pattern_nested_deeper_than_the_stack_does_not_overflow_it() {
     }
 }
 
+// --- Rust imports and uses ---
+
+#[test]
+fn rust_imports_and_uses_of_every_form() {
+    let got = Extractor::default().extract("src/pantry.rs", &fixture("uses.rs"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("child", None),
+            ("nested", None),
+            ("run", None),
+            ("MAX", None),
+            ("helper", None),
+            ("local_macro", None),
+            ("Holder", None),
+            ("Measure", None),
+            ("size", Some("Measure")),
+            ("size", Some("Holder")),
+            ("inner", None),
+            ("Helper", Some("inner")),
+            ("call", Some("inner")),
+            ("tests", None),
+            ("runs", Some("tests")),
+        ]
+    );
+    // Every specifier once, in the order first written; `std` paths have none, `_` imports
+    // the file only.
+    assert_eq!(
+        got.imports,
+        [
+            "crate::store",
+            "crate::store::Store",
+            "crate::store::sync::Run",
+            "super::budget::tokens",
+            "self::inner::Helper",
+            "crate::kinds::Kind",
+            "crate::kinds::Other",
+            "other_crate::Thing",
+            "::alloc_crate::Pool",
+            "crate::traits::Shape",
+            "self::child",
+            "self::nested",
+            "crate::deep::Tool",
+            "self::helper",
+            "store::files",
+            "crate::budget::cut",
+            "beacon_core::api::call",
+            "self::run",
+        ]
+    );
+    let u = got.uses;
+    assert_eq!(
+        u.bindings,
+        [
+            // `self` in a group is the module; a rename binds the new name; a path is cut after
+            // the item it names.
+            bind("store", "store", "crate::store"),
+            bind("Store", "Store", "crate::store::Store"),
+            bind("Go", "Run", "crate::store::sync::Run"),
+            bind("tokens", "tokens", "super::budget::tokens"),
+            bind("Helper", "Helper", "self::inner::Helper"),
+            bind("Kind", "Kind", "crate::kinds::Kind"),
+            bind("Renamed", "Other", "crate::kinds::Other"),
+            bind("Thing", "Thing", "other_crate::Thing"),
+            // `extern crate alloc_crate as ac`: `ac::` is the crate's.
+            bind("Pool", "Pool", "::alloc_crate::Pool"),
+            // `mod child;` binds the module's file.
+            bind("child", "child", "self::child"),
+            bind("nested", "nested", "self::nested"),
+            // A `use` in a function body binds for that function alone.
+            bind_in(4, "Tool", "Tool", "crate::deep::Tool"),
+            // `super::helper` written in `mod inner` is the file's own module.
+            bind("helper", "helper", "self::helper"),
+            // Paths written in items get a binding named by their specifier, also one whose head
+            // is a bound lowercase name, which may be a crate's.
+            bind("store::files", "files", "store::files"),
+            bind("crate::budget::cut", "cut", "crate::budget::cut"),
+            bind("beacon_core::api::call", "call", "beacon_core::api::call"),
+            bind("self::run", "run", "self::run"),
+        ]
+    );
+    // `pub use` re-exports; a plain `use` does not.
+    assert_eq!(
+        u.exports,
+        [
+            export("Kind", "Kind", Some("crate::kinds::Kind")),
+            export("Renamed", "Other", Some("crate::kinds::Other")),
+        ]
+    );
+    assert_eq!(
+        u.uses,
+        [
+            // `Type::item` and `module::item` keep the member; a macro's arguments count, a
+            // method call on a value (`s.run()`) and the standard library's names do not;
+            // parameters and locals hide nothing here but are never uses.
+            used(Some(2), "Go", Some("start")),
+            used(Some(2), "Kind", Some("A")),
+            used(Some(2), "Kind", Some("B")),
+            used(Some(2), "MAX", None),
+            used(Some(2), "Store", None),
+            used(Some(2), "Store", Some("open")),
+            used(Some(2), "beacon_core::api::call", None),
+            used(Some(2), "crate::budget::cut", None),
+            used(Some(2), "helper", None),
+            used(Some(2), "local_macro", None),
+            used(Some(2), "store", Some("files")),
+            used(Some(2), "store::files", None),
+            used(Some(2), "tokens", None),
+            // A closure parameter's type.
+            used(Some(4), "Renamed", None),
+            used(Some(4), "Tool", Some("make")),
+            // A struct's field types, and the trait of `impl Measure for Holder<T>`, whose header
+            // is the struct's; its own name and type parameter are not uses.
+            used(Some(6), "Measure", None),
+            used(Some(6), "Pool", None),
+            used(Some(6), "Thing", None),
+            // A method uses its own type.
+            used(Some(9), "Holder", None),
+            used(Some(9), "MAX", None),
+            used(Some(12), "helper", None),
+            used(Some(12), "self::run", None),
+            used(Some(14), "MAX", None),
+            used(Some(14), "run", None),
+        ]
+    );
+    // `#[cfg(test)] mod tests` is test code.
+    assert_eq!(u.tests, [13]);
+}
+
+#[test]
+fn rust_glob_imports_keep_the_names_they_may_give() {
+    let src = "use super::*;
+pub use self::parts::*;
+use std::io::*;
+
+pub fn pick(k: Kind) -> usize {
+    helper(Some(1)) + Shape::new().area()
+}
+";
+    let got = Extractor::default().extract("src/a.rs", src.as_bytes());
+    assert_eq!(got.imports, ["super", "self::parts"]);
+    assert_eq!(
+        got.uses.bindings,
+        [bind("*", "*", "super"), bind("*", "*", "self::parts")]
+    );
+    assert_eq!(got.uses.exports, [export("*", "*", Some("self::parts"))]);
+    // With a glob any name may be imported: kept, but for the prelude's.
+    assert_eq!(
+        got.uses.uses,
+        [
+            used(Some(0), "Kind", None),
+            used(Some(0), "Shape", Some("new")),
+            used(Some(0), "helper", None),
+        ]
+    );
+    // `use super::*` inside `mod tests` is the file's own module: no binding.
+    let src = "fn a() {}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    fn t() { a(); }\n}\n";
+    let got = Extractor::default().extract("src/a.rs", src.as_bytes());
+    assert!(got.uses.bindings.is_empty());
+    assert_eq!(got.uses.uses, [used(Some(2), "a", None)]);
+}
+
+#[test]
+fn rust_nested_deeper_than_the_stack_does_not_overflow_it() {
+    let depth = 30_000;
+    let path = format!("use {}x;\npub fn after() {{}}\n", "a::".repeat(depth));
+    let parens = format!(
+        "pub fn f() {{ {}x{} }}\npub fn after() {{}}\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    let tokens = format!(
+        "pub fn f() {{ m!({}x{}); }}\npub fn after() {{}}\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    for src in [path, parens, tokens] {
+        let got = Extractor::default().extract("deep.rs", src.as_bytes());
+        assert!(got.symbols.iter().any(|s| s.name == "after"));
+    }
+}
+
 // --- Indexing throwaway repositories ---
 
 fn hash_object(dir: &Path, file: &str) -> Hash {

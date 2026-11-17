@@ -2,11 +2,11 @@
 //! the tests to run. See docs/decisions/0032-impact-of-the-uncommitted-change.md.
 
 use super::{
-    Graph, Section, Texts, file_head, importers_of_gone, is_test_in, label, lines_of, marker,
-    node_section, push_cut, run_line, section, tests_block,
+    Graph, Section, Texts, file_head, file_in, has_test_code, importers_of_gone, is_test_in, label,
+    lines_of, marker, node_section, push_cut, run_line, section, tests_block,
 };
 use crate::git::{self, Checkout, Hash, SharedReader};
-use crate::index::{Extractor, MAX_SIZE, Symbol, is_ts_js};
+use crate::index::{Extractor, MAX_SIZE, Symbol};
 use crate::locate::{file_text_in, worktree};
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
@@ -133,7 +133,7 @@ pub(super) fn changed(
         if now.is_some() && kind == "test" {
             changed_tests.push(path);
         }
-        if !(is_ts_js(path) && (kind == "code" || kind == "test")) {
+        if !(crate::imports::of(path).is_some() && (kind == "code" || kind == "test")) {
             other.push(path.to_string());
             continue;
         }
@@ -283,15 +283,27 @@ pub(super) fn changed(
     }
     symbol_sections.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
     let head = |p: &str| file_head(repo, p);
-    let mut file_sections: Vec<Section> = outside
-        .iter()
-        .map(|&p| section(head(p), p, graph.importers(p), &files, graph, &is_test))
-        .collect();
+    let mut file_sections: Vec<Section> = Vec::new();
+    for &p in &outside {
+        let inline = match file_in(&files, p) {
+            Some(f) => has_test_code(store, f)?,
+            None => false,
+        };
+        file_sections.push(section(
+            head(p),
+            p,
+            graph.importers(p),
+            &files,
+            graph,
+            &is_test,
+            inline,
+        ));
+    }
     // A deleted file: the files whose imports named it, which will now break, and its tests.
     let mut gone = importers_of_gone(store, checkout, &files, &deleted)?;
     for &p in &deleted {
         let direct = gone.remove(p).unwrap_or_default();
-        let mut s = section(head(p), p, direct, &files, graph, &is_test);
+        let mut s = section(head(p), p, direct, &files, graph, &is_test, false);
         s.count = format!("deleted, {}", s.count);
         file_sections.push(s);
     }

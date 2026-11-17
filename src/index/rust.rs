@@ -1,5 +1,6 @@
 //! Symbols for Rust: the items of the file, of inline modules, and of `impl` and `trait` blocks.
-//! Function bodies are not walked; fields, variants, imports and uses are not read.
+//! Function bodies are not walked; fields and variants are not read. Imports and uses are
+//! `rust_uses`'.
 
 use super::{Symbol, node_text, tidy};
 use tree_sitter::{Node, Tree};
@@ -16,8 +17,20 @@ enum Holder {
     Trait { name: String, exported: bool },
 }
 
-pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Vec<Symbol> {
-    let mut out = Vec::new();
+/// The symbols, and beside each the id of the node it was made from.
+pub(super) struct Found {
+    pub symbols: Vec<Symbol>,
+    pub nodes: Vec<usize>,
+    /// The symbols (by position) under `#[cfg(test)]`.
+    pub tests: Vec<u32>,
+}
+
+pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Found {
+    let mut out = Found {
+        symbols: Vec::new(),
+        nodes: Vec::new(),
+        tests: Vec::new(),
+    };
     // Items still to look at, the next one last: an explicit stack, since modules can nest
     // deeper than a thread's stack.
     let mut todo: Vec<(Node, Holder, Above)> = items(tree.root_node(), src)
@@ -46,7 +59,7 @@ fn item<'t>(
     holder: &Holder,
     above: Above,
     src: &[u8],
-    out: &mut Vec<Symbol>,
+    out: &mut Found,
 ) -> Option<(Node<'t>, Holder)> {
     let in_block = !matches!(holder, Holder::Module(_));
     let kind = match node.kind() {
@@ -82,7 +95,11 @@ fn item<'t>(
         Holder::Impl { ty, .. } => Some(ty.clone()),
         Holder::Trait { name, .. } => Some(name.clone()),
     };
-    out.push(Symbol {
+    if above.cfg_test {
+        out.tests.push(out.symbols.len() as u32);
+    }
+    out.nodes.push(node.id());
+    out.symbols.push(Symbol {
         name: name.clone(),
         kind,
         parent,
@@ -175,7 +192,7 @@ fn is_pub(node: Node, src: &[u8]) -> bool {
 
 /// The type an `impl` is for: its last path segment without generics (`a::B<T>` gives `B`,
 /// `&Foo` gives `Foo`).
-fn last_segment(mut ty: Node, src: &[u8]) -> String {
+pub(super) fn last_segment(mut ty: Node, src: &[u8]) -> String {
     // A loop: `&&&…T` can nest deeper than a thread's stack.
     while matches!(
         ty.kind(),
@@ -200,6 +217,8 @@ struct Above {
     doc: Option<String>,
     /// Whether one attribute is `#[macro_export]`, with or without arguments.
     macro_export: bool,
+    /// Whether one attribute is `#[cfg(test)]`.
+    cfg_test: bool,
 }
 
 /// The run of attributes and outer doc comments, each on the line just above the next, that
@@ -211,6 +230,7 @@ fn above(before: &[Node], node: Node, src: &[u8]) -> Above {
         start_row: None,
         doc: None,
         macro_export: false,
+        cfg_test: false,
     };
     let mut docs = Vec::new();
     let mut next = node;
@@ -227,6 +247,7 @@ fn above(before: &[Node], node: Node, src: &[u8]) -> Above {
                     .named_child(0)
                     .and_then(|a| a.named_child(0))
                     .is_some_and(|path| node_text(src, path) == "macro_export");
+                found.cfg_test |= tidy(&node_text(src, prev)) == "#[cfg(test)]";
             }
             "line_comment" | "block_comment" if prev.child_by_field_name("outer").is_some() => {
                 docs.extend(prev.child_by_field_name("doc"));

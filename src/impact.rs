@@ -6,12 +6,15 @@ mod changed;
 pub(crate) use changed::against_head;
 
 use crate::git::{Checkout, Reader, SharedReader};
+use crate::imports::Imports;
+use crate::index::uses::Row;
 use crate::locate::{file_text, worktree};
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
 use crate::symgraph::SymbolGraph;
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -46,9 +49,13 @@ pub struct Graph {
     /// Each path's specifiers that resolve, by the hash of the text as written (`spec_hash`),
     /// sorted per path, without repeats.
     spec_hashes: Vec<u64>,
-    /// Beside each, the path index it resolves to.
+    /// Beside each, the path index it resolves to, with `WHOLE` set when the specifier names
+    /// that file as a whole (`imports::Resolver::resolve`).
     spec_targets: Vec<u32>,
 }
+
+/// In `Graph::spec_targets`: the specifier names the file as a whole.
+const WHOLE: u32 = 1 << 31;
 
 /// A specifier's hash, the key of `Graph::resolved`. Two specifiers of one file that hash alike
 /// (64 bits) would share an answer.
@@ -73,13 +80,21 @@ impl Graph {
             .collect();
         let mut importers: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
         let mut specs: Vec<Vec<(u64, u32)>> = vec![Vec::new(); files.len()];
-        each_resolved(store, checkout, id, &files, &paths, |from, spec, to| {
-            let at = index[to];
-            specs[from as usize].push((spec_hash(spec), at));
-            if to != files[from as usize].path {
-                importers[at as usize].push(from);
-            }
-        })?;
+        each_resolved(
+            store,
+            checkout,
+            id,
+            &files,
+            &paths,
+            |from, spec, to, whole| {
+                let at = index[to];
+                let target = if whole { at | WHOLE } else { at };
+                specs[from as usize].push((spec_hash(spec), target));
+                if to != files[from as usize].path {
+                    importers[at as usize].push(from);
+                }
+            },
+        )?;
         let mut spec_at = Vec::with_capacity(files.len() + 1);
         let (mut spec_hashes, mut spec_targets) = (Vec::new(), Vec::new());
         for mut list in specs {
@@ -136,11 +151,18 @@ impl Graph {
     /// built (`resolve`), as a path index. `None` for a specifier that resolves to nothing or
     /// that the file's import edges do not hold.
     pub fn resolved(&self, from: usize, spec: &str) -> Option<usize> {
+        self.resolved_whole(from, spec).map(|(at, _)| at)
+    }
+
+    /// `resolved`, and whether the specifier names the file as a whole (a Rust path naming a
+    /// module's file), so that a binding of it is a namespace.
+    pub fn resolved_whole(&self, from: usize, spec: &str) -> Option<(usize, bool)> {
         let range = self.spec_at[from] as usize..self.spec_at[from + 1] as usize;
         let i = self.spec_hashes[range.clone()]
             .binary_search(&spec_hash(spec))
             .ok()?;
-        Some(self.spec_targets[range.start + i] as usize)
+        let t = self.spec_targets[range.start + i];
+        Some(((t & !WHOLE) as usize, t & WHOLE != 0))
     }
 
     /// The files `path` imports, sorted.
@@ -177,17 +199,17 @@ impl Graph {
     }
 }
 
-/// Calls `hit(from, specifier, to)` for each import edge of the view's `files` (in path order)
-/// that resolves to a path of `paths`, `from` being the importing file's index in `files`: the
-/// tsconfig aliases of the importing file first, then `resolve`. `paths` may hold paths that
-/// `files` does not (a deleted file, to find what imported it).
+/// Calls `hit(from, specifier, to, whole)` for each import edge of the view's `files` (in path
+/// order) that resolves to a path of `paths`, `from` being the importing file's index in
+/// `files`, by the resolver of the importing file's language (`imports`). `paths` may hold
+/// paths that `files` does not (a deleted file, to find what imported it).
 fn each_resolved(
     store: &Store,
     checkout: &Checkout,
     id: i64,
     files: &[File],
     paths: &HashSet<&str>,
-    mut hit: impl FnMut(u32, &str, &str),
+    mut hit: impl FnMut(u32, &str, &str, bool),
 ) -> Result<()> {
     let mut by_blob: Vec<(i64, u32)> = files
         .iter()
@@ -195,24 +217,8 @@ fn each_resolved(
         .map(|(i, f)| (f.blob_id, i as u32))
         .collect();
     by_blob.sort_unstable();
-    let entries: HashMap<String, String> = crate::modules::workspace_packages(checkout, files)?
-        .into_iter()
-        .filter_map(|(name, dir)| {
-            ENTRY_FILES
-                .iter()
-                .map(|e| format!("{dir}/{e}"))
-                .find(|p| paths.contains(p.as_str()))
-                .map(|p| (name, p))
-        })
-        .collect();
-    // Per file, the tsconfig or jsconfig that applies to it, when any sets `paths` or
-    // `baseUrl`.
-    let aliases = crate::tsconfig::Aliases::read(checkout, files)?;
-    let configs: Vec<Option<&crate::tsconfig::Config>> = if aliases.is_empty() {
-        Vec::new()
-    } else {
-        files.iter().map(|f| aliases.nearest(&f.path)).collect()
-    };
+    let context = crate::imports::Context::read(checkout, files, paths)?;
+    let resolver = context.resolver(files);
     let mut stmt = store.conn.prepare(
         "SELECT blob_id, target FROM import_edge WHERE blob_id IN
              (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
@@ -224,13 +230,9 @@ fn each_resolved(
         let first = by_blob.partition_point(|(b, _)| *b < blob);
         for &(_, from) in by_blob[first..].iter().take_while(|(b, _)| *b == blob) {
             let path = files[from as usize].path.as_str();
-            let aliased = configs
-                .get(from as usize)
-                .copied()
-                .flatten()
-                .and_then(|c| c.resolve(&spec, paths, &mut buf));
-            if let Some(to) = aliased.or_else(|| resolve(path, &spec, paths, &entries, &mut buf)) {
-                hit(from, &spec, to);
+            if let Some((to, whole)) = resolver.resolve(from as usize, path, &spec, paths, &mut buf)
+            {
+                hit(from, &spec, to, whole);
             }
         }
     }
@@ -253,7 +255,7 @@ fn importers_of_gone<'f>(
     let mut paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     paths.extend(gone.iter().copied());
     let id = worktree(store, checkout)?;
-    each_resolved(store, checkout, id, files, &paths, |from, _, to| {
+    each_resolved(store, checkout, id, files, &paths, |from, _, to, _| {
         if gone.contains(&to) {
             out.entry(to.to_string())
                 .or_default()
@@ -329,7 +331,7 @@ pub fn resolve<'a>(
 }
 
 /// A workspace package's entry file, the first of these its folder holds.
-const ENTRY_FILES: [&str; 4] = ["src/index.ts", "src/index.tsx", "index.ts", "index.js"];
+pub(crate) const ENTRY_FILES: [&str; 4] = ["src/index.ts", "src/index.tsx", "index.ts", "index.js"];
 
 /// The file of `paths` the relative path `rel` names from the folder `dir`, tried as written,
 /// with `.js`/`.jsx` replaced by `.ts`/`.tsx` (`.mjs`/`.cjs` by `.mts`/`.cts`), with an
@@ -404,9 +406,6 @@ struct Section {
     tests: Vec<(String, &'static str)>,
 }
 
-/// What a symbol answer is based on and what it cannot see.
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
-
 pub fn impact(
     store: &Store,
     checkout: &Checkout,
@@ -479,7 +478,7 @@ pub fn impact_with(
 
     let mut first = String::new();
     let mut sections = Vec::new();
-    if file_in(&files, &path).is_some() {
+    if let Some(f) = file_in(&files, &path) {
         let direct = graph.importers(&path);
         sections.push(section(
             file_head(repo, &path),
@@ -488,6 +487,7 @@ pub fn impact_with(
             &files,
             graph,
             &is_test,
+            has_test_code(store, f)?,
         ));
     } else {
         let sg = symbols()?;
@@ -502,10 +502,15 @@ pub fn impact_with(
             return Ok(format!("no file or symbol matches {raw}"));
         }
         let name = raw.rsplit_once('.').map_or(raw, |(_, n)| n);
+        // What the first defining file's language sees; a file with no imports (SQL) is
+        // answered as TypeScript's is.
+        let seen = crate::imports::of(&sg.files()[sg.node(definers[0]).file].path)
+            .unwrap_or(Imports::TypeScript)
+            .seen();
         first = if resolved {
-            RESOLVED.to_string()
+            seen.to_string()
         } else {
-            format!("approximate: users of its class that mention {name}; {RESOLVED}")
+            format!("approximate: users of its class that mention {name}; {seen}")
         };
         if definers.len() > MAX_DEFINERS {
             first.push_str(&format!(
@@ -587,6 +592,26 @@ fn file_in<'f>(files: &'f [File], path: &str) -> Option<&'f File> {
         .binary_search_by(|f| f.path.as_str().cmp(path))
         .ok()
         .map(|i| &files[i])
+}
+
+/// Whether the file holds test code although it is no test file: its `uses` row's `tests`
+/// (Rust's `#[cfg(test)] mod tests`).
+pub(crate) fn has_test_code(store: &Store, f: &File) -> Result<bool> {
+    if f.kind == "test" || crate::imports::of(&f.path).is_none() {
+        return Ok(false);
+    }
+    let data: Option<Vec<u8>> = store
+        .conn
+        .query_row(
+            "SELECT data FROM uses WHERE blob_id = ?1",
+            [f.blob_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match data {
+        Some(d) => !Row::decode(&d)?.tests.is_empty(),
+        None => false,
+    })
 }
 
 /// Whether the view's file at `path` is a test; `files` are in path order.
@@ -701,11 +726,13 @@ fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
         .collect()
 }
 
-/// The tests of the file `path`, given `direct`, the files that import or use it: test files
-/// beside it by name (`same name`), the test files among `direct` (`why.0`), test files
-/// importing one of `direct` (`why.1`); in that order, each group by path, without repeats.
+/// The tests of the file `path`, given `direct`, the files that import or use it: the file
+/// itself when it holds test code (`inline`, `inline tests`), test files beside it by name
+/// (`same name`), the test files among `direct` (`why.0`), test files importing one of
+/// `direct` (`why.1`); in that order, each group by path, without repeats.
 fn tests_of(
     path: &str,
+    inline: bool,
     direct: &[&str],
     files: &[File],
     graph: &Graph,
@@ -713,6 +740,9 @@ fn tests_of(
     why: (&'static str, &'static str),
 ) -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = Vec::new();
+    if inline {
+        out.push((path.to_string(), "inline tests"));
+    }
     let mut seen: HashSet<&str> = HashSet::from([path]);
     for p in same_name_tests(path, files) {
         if seen.insert(p) {
@@ -739,7 +769,8 @@ fn tests_of(
     out
 }
 
-/// The importers and tests of one file, given `direct`, the files that import it.
+/// The importers and tests of one file, given `direct`, the files that import it, and whether
+/// it holds test code itself (`inline`).
 fn section(
     head: String,
     path: &str,
@@ -747,10 +778,12 @@ fn section(
     files: &[File],
     graph: &Graph,
     is_test: &dyn Fn(&str) -> bool,
+    inline: bool,
 ) -> Section {
     let (tests, code): (Vec<&str>, Vec<&str>) = direct.iter().partition(|p| is_test(p));
     let out = tests_of(
         path,
+        inline,
         &direct,
         files,
         graph,
@@ -849,8 +882,9 @@ fn node_section(
     ))
 }
 
-/// The users and tests of one symbol defined in `path`. Users: non-test ones first, then tests,
-/// each by path then line, a file-level use as the path alone.
+/// The users and tests of one symbol defined in `path`. Users: non-test ones first, then tests
+/// (of test files, or test code in another file), each by path then line, a file-level use as
+/// the path alone.
 fn symbol_section(
     head: String,
     path: &str,
@@ -862,15 +896,15 @@ fn symbol_section(
 ) -> Section {
     let mut users: Vec<(bool, &str, usize, String)> = users
         .into_iter()
-        .map(|u| {
-            let u = sg.node(u);
+        .map(|id| {
+            let u = sg.node(id);
             let f = &sg.files()[u.file];
             match u.symbol {
                 Some(k) => {
                     let s = f.symbol(k);
                     let label = label(&s.name, s.parent.as_deref());
                     let line = format!("{}:{}-{}  {label}", f.path, s.start, s.end);
-                    (f.is_test(), f.path.as_str(), s.start, line)
+                    (sg.is_test_node(id), f.path.as_str(), s.start, line)
                 }
                 None => (f.is_test(), f.path.as_str(), 0, f.path.clone()),
             }
@@ -878,21 +912,21 @@ fn symbol_section(
         .collect();
     users.sort();
     let mut user_files: Vec<&str> = users.iter().map(|u| u.1).collect();
+    user_files.sort_unstable();
     user_files.dedup();
-    let test_files = users
-        .iter()
-        .filter(|u| u.0)
-        .map(|u| u.1)
-        .collect::<BTreeSet<_>>()
-        .len();
+    let test_files: BTreeSet<&str> = users.iter().filter(|u| u.0).map(|u| u.1).collect();
+    // A file whose test code uses it is among its tests; the defining file's own, first.
+    let is_test = |p: &str| is_test(p) || test_files.contains(p);
     let out = tests_of(
         path,
+        test_files.contains(path) && !is_test_in(files, path),
         &user_files,
         files,
         graph,
-        is_test,
+        &is_test,
         ("uses it", "imports a user"),
     );
+    let test_files = test_files.len();
     let nothing = users.is_empty() && out.is_empty();
     let count = match users.len() {
         _ if nothing => "nothing uses it and no test covers it".to_string(),

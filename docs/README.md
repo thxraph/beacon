@@ -60,5 +60,6 @@ A new decision starts from [0000-template.md](decisions/0000-template.md) and ta
 | [0038](decisions/0038-shell-symbols.md) | Shell scripts (`.sh`, `.bash`) get their function definitions as symbols, and nothing else |
 | [0039](decisions/0039-daemon-outlives-sessions-and-stable-page.md) | On Windows a daemon whose caller's job refuses breakaway is started through WMI, outside every job; the page's port and token are remembered in `ui.json` and served again at every daemon start |
 | [0040](decisions/0040-php-symbols.md) | PHP files get symbols only (functions, classes, interfaces, traits, enums, methods), no imports or uses; namespaces are not parents; the index format goes to 9 so every index rebuilds once |
+| [0041](decisions/0041-imports-and-uses-for-more-languages.md) | Imports and uses go through one layer per language (`src/imports/`): the contract a language fills; Rust's `use` paths, modules, re-exports, uses and `#[cfg(test)]` code, resolved through the file layout, the crate roots and the Cargo workspace |
 
 <!-- Add a row here for each new document, and link it from CLAUDE.md -->
