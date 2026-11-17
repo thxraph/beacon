@@ -103,47 +103,74 @@ fn install_step(
     let lines = lines(text);
     let nl = newline(text);
     let d = file.display();
-    let (new, question, done) = match find(text, &lines)? {
+    let n = block("\n").lines().count();
+    let found = find(text, &lines)?;
+    if let Found::Marked(s, e) = found
+        && inner(text, &lines, s, e) == SECTION
+    {
+        writeln!(
+            out,
+            "CLAUDE.md: Beacon's section in {d} is current; unchanged"
+        )?;
+        return Ok(());
+    }
+    let (asks, flag) = match mode {
+        Mode::Ask => ("asks to edit", ""),
+        Mode::Write => ("edits", " (--claude-md)"),
+    };
+    writeln!(
+        out,
+        "Beacon {asks} your user-level Claude Code instructions{flag}: {d}\n\
+         Claude Code reads this file at the start of every session, in every project.\n"
+    )?;
+    let (new, question, done) = match found {
         Found::Marked(s, e) => {
-            let old = inner(text, &lines, s, e);
-            if old == SECTION {
-                writeln!(
-                    out,
-                    "CLAUDE.md: Beacon's section in {d} is current; unchanged"
-                )?;
-                return Ok(());
-            }
             writeln!(
                 out,
-                "CLAUDE.md: {d} holds Beacon's section (lines {}-{}) from another build; this \
-                 build's text differs in these lines:",
+                "What changes: lines {}-{} hold Beacon's section from another build. The lines \
+                 between\n{START} and {END} are replaced by this build's text;\nthese lines \
+                 differ (- old, + new):",
                 s + 1,
                 e + 1
             )?;
-            for line in diff(&old, SECTION) {
+            for line in diff(&inner(text, &lines, s, e), SECTION) {
                 writeln!(out, "  {line}")?;
             }
+            writeln!(
+                out,
+                "Nothing else in the file is touched.\n\n\
+                 What you gain: the section matches what this build's tools do.\n"
+            )?;
             (
                 splice(text, lines[s].start, lines[e].end, &block(nl)),
-                format!("Update Beacon's section in {d}?"),
+                format!("May Beacon update its section in {d}?"),
                 format!("updated Beacon's section in {d}"),
             )
         }
         Found::Hand(a, b) => {
             writeln!(
                 out,
-                "CLAUDE.md: {d} has a section headed \"{}\" without Beacon's markers (lines \
-                 {}-{}), likely a copy written by hand. Beacon can replace it with its own \
-                 section between markers, which beacon init keeps up to date and beacon init \
-                 --uninstall removes:\n\n{}\n",
-                heading(),
+                "What changes: lines {}-{}, the section headed \"{}\"\nwithout Beacon's markers \
+                 (likely a copy written by hand), are replaced by Beacon's\nsection of {n} lines \
+                 between {START} and {END}, so that\n`beacon init` can update it later and \
+                 `beacon init --uninstall` can remove it.\nNothing else in the file is \
+                 touched.\n\n\
+                 What you gain: the section matches what this build's tools do, and stays in \
+                 step with\nBeacon from now on; a copy without markers is found by neither \
+                 updates nor uninstall.\n\n\
+                 The section:\n{}\n",
                 a + 1,
                 b + 1,
+                heading(),
                 block("\n")
             )?;
             (
                 splice(text, lines[a].start, lines[b].end, &block(nl)),
-                format!("Replace lines {}-{} of {d} with it?", a + 1, b + 1),
+                format!(
+                    "May Beacon replace lines {}-{} of {d} with this section?",
+                    a + 1,
+                    b + 1
+                ),
                 format!(
                     "replaced the hand-written section (lines {}-{}) of {d} with Beacon's \
                      marked section",
@@ -153,12 +180,27 @@ fn install_step(
             )
         }
         Found::Absent => {
+            let (what, rest) = match original {
+                Some(_) => (
+                    format!("one section of {n} lines is added at the end of the file"),
+                    "Nothing else in the file is touched.",
+                ),
+                None => (
+                    format!("the file is created with one section of {n} lines"),
+                    "There is no other content.",
+                ),
+            };
             writeln!(
                 out,
-                "CLAUDE.md: Claude Code reads {d} at the start of every session, in every \
-                 project. Beacon can add this section to it, telling sessions and their \
-                 subagents to find and open code with Beacon's tools (beacon init --uninstall \
-                 removes it):\n\n{}\n",
+                "What changes: {what}, between\n{START} and {END}. {rest}\n\
+                 `beacon init` updates that section when Beacon's text changes; `beacon init \
+                 --uninstall`\nremoves exactly that section.\n\n\
+                 What you gain: the section tells sessions and their subagents to find and open \
+                 code\nwith Beacon's locate and read instead of grep, shell reads and whole-file \
+                 reads.\nBeacon's own instructions, sent with its tools, are easily overlooked; \
+                 your CLAUDE.md\ncarries more weight, so sessions use Beacon more and read the \
+                 parts of files they need\ninstead of whole files.\n\n\
+                 The section:\n{}\n",
                 block("\n")
             )?;
             let mut new = text.to_string();
@@ -174,7 +216,7 @@ fn install_step(
                 Some(_) => format!("appended Beacon's section to {d}"),
                 None => format!("created {d} with Beacon's section"),
             };
-            (new, format!("Add this section to {d}?"), done)
+            (new, format!("May Beacon add this section to {d}?"), done)
         }
     };
     if mode == Mode::Ask && !ask(out, input, interactive, &question, false)? {
