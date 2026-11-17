@@ -3,6 +3,7 @@
 
 pub mod md;
 mod php;
+mod php_uses;
 mod python;
 mod rust;
 mod rust_uses;
@@ -161,9 +162,9 @@ pub const LANGUAGES: &[Language] = &[
         name: "PHP",
         extensions: &["php"],
         stored: Some("php"),
-        reads: "symbols",
+        reads: "symbols, imports, uses",
         grammar: Grammar::Php,
-        imports: None,
+        imports: Some(Imports::Php),
     },
     Language {
         name: "Shell",
@@ -270,10 +271,7 @@ impl Extractor {
                 symbols: python::symbols(tree, src),
                 ..Extracted::default()
             },
-            Grammar::Php => Extracted {
-                symbols: php::symbols(tree, src),
-                ..Extracted::default()
-            },
+            Grammar::Php => php_uses::extract(tree, src),
             Grammar::Sql => Extracted {
                 symbols: sql::symbols(tree, src),
                 ..Extracted::default()
@@ -832,6 +830,7 @@ mod tests {
         for path in ["a.php", "b/A.PHP"] {
             assert_eq!(lang(path), "php", "{path}");
             assert_eq!(grammar(path), Some(Grammar::Php), "{path}");
+            assert_eq!(imports_of(path), Some(Imports::Php), "{path}");
         }
     }
 }
