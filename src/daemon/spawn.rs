@@ -38,12 +38,15 @@ fn start(home: &Path, exe: &Path) -> std::io::Result<u32> {
 ///
 /// A caller inside a job object (an agent session, a terminal) would take the daemon with it
 /// when the job closes. The daemon leaves the job when the job allows breakaway; when it does
-/// not, WMI creates the daemon, outside every job of the caller; only if WMI fails too is it
-/// started inside the caller's job.
+/// not (access denied), WMI creates the daemon, outside every job of the caller; only if WMI
+/// fails too, or takes longer than `WMI_WAIT`, is it started inside the caller's job.
+///
+/// For tests only (docs/development.md): `BEACON_TEST_WMI=fail` makes the WMI call fail with an
+/// error COM describes, `BEACON_TEST_WMI=late` gives it no time at all.
 #[cfg(windows)]
 fn start(home: &Path, exe: &Path) -> std::io::Result<u32> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
         CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
@@ -93,7 +96,19 @@ fn start(home: &Path, exe: &Path) -> std::io::Result<u32> {
     };
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     if !create(flags | CREATE_BREAKAWAY_FROM_JOB, &mut info) {
-        match wmi::create(&command, &cwd, &vars) {
+        // A job that refuses breakaway answers access denied; any other failure (a missing
+        // executable) would fail the same way through WMI, only seconds later (S4).
+        let refused = std::io::Error::last_os_error();
+        if refused.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+            return Err(refused);
+        }
+        let test = std::env::var("BEACON_TEST_WMI").unwrap_or_default();
+        let wait = if test == "late" {
+            std::time::Duration::ZERO
+        } else {
+            WMI_WAIT
+        };
+        match wmi::create(&command, &cwd, &vars, wait, test == "fail") {
             Ok(pid) => return Ok(pid),
             Err(e) => crate::daemon::write_log(
                 &home.join("daemon.log"),
@@ -114,12 +129,19 @@ fn start(home: &Path, exe: &Path) -> std::io::Result<u32> {
     Ok(info.dwProcessId)
 }
 
+/// How long the client waits for WMI to start the daemon before starting it inside its job. A
+/// cold WMI call has taken up to 7.5 s; a warm one about 90 ms.
+#[cfg(windows)]
+const WMI_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The daemon started by WMI's `Win32_Process.Create`: the WMI provider host creates it as the
 /// caller's user, in none of the caller's jobs, inheriting none of its handles, with exactly
 /// the environment it is given.
 #[cfg(windows)]
 mod wmi {
     use std::mem::ManuallyDrop;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
@@ -142,27 +164,77 @@ mod wmi {
     const SW_HIDE: i32 = 0;
     const E_FAIL: HRESULT = HRESULT(0x8000_4005_u32 as i32);
 
-    /// Runs `command` in `cwd` (NUL-terminated) with the environment `vars` (`NAME=value`)
-    /// and returns its pid. COM is used on a thread of its own, so the caller's thread keeps
-    /// whatever COM state it has.
-    pub fn create(command: &str, cwd: &[u16], vars: &[Vec<u16>]) -> Result<u32> {
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                // SAFETY: COM is initialised on this thread before any call and uninitialised
-                // after every COM object made here was dropped.
-                unsafe {
-                    CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-                    let pid = run(command, cwd, vars);
-                    CoUninitialize();
-                    pid
-                }
-            })
-            .join()
-            .unwrap_or_else(|_| Err(Error::new(E_FAIL, "the WMI thread panicked")))
-        })
+    /// Why WMI did not start the daemon, as plain data: a `windows::core::Error` can hold the
+    /// thread's COM error object (WMI sets one on failure), which must not be used or released
+    /// once that thread has uninitialised COM, nor on another thread (S2, fourth audit).
+    pub struct Failure {
+        code: HRESULT,
+        message: String,
     }
 
-    unsafe fn run(command: &str, cwd: &[u16], vars: &[Vec<u16>]) -> Result<u32> {
+    impl From<Error> for Failure {
+        fn from(e: Error) -> Failure {
+            Failure {
+                code: e.code(),
+                message: e.message(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for Failure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let code = self.code.0 as u32;
+            match self.message.trim() {
+                "" => write!(f, "{code:#010x}"),
+                msg => write!(f, "{msg}, {code:#010x}"),
+            }
+        }
+    }
+
+    /// Runs `command` in `cwd` (NUL-terminated) with the environment `vars` (`NAME=value`)
+    /// and returns its pid. COM is used on a thread of its own, so the caller's thread keeps
+    /// whatever COM state it has. Past `wait` the call is given up and its thread left to
+    /// finish alone (S4, fourth audit): if it does start a daemon after all, that daemon finds
+    /// the name taken and exits. `fail` (tests only) names a class that does not exist.
+    pub fn create(
+        command: &str,
+        cwd: &[u16],
+        vars: &[Vec<u16>],
+        wait: Duration,
+        fail: bool,
+    ) -> std::result::Result<u32, Failure> {
+        let (tx, rx) = mpsc::channel();
+        let (command, cwd, vars) = (command.to_owned(), cwd.to_vec(), vars.to_vec());
+        std::thread::spawn(move || {
+            // SAFETY: COM is initialised on this thread before any call and uninitialised
+            // after every COM object and error made here was dropped: `run`'s error is turned
+            // into plain data before `CoUninitialize`.
+            let pid = unsafe {
+                match CoInitializeEx(None, COINIT_MULTITHREADED).ok() {
+                    Err(e) => Err(Failure::from(e)),
+                    Ok(()) => {
+                        let pid = run(&command, &cwd, &vars, fail).map_err(Failure::from);
+                        CoUninitialize();
+                        pid
+                    }
+                }
+            };
+            let _ = tx.send(pid);
+        });
+        match rx.recv_timeout(wait) {
+            Ok(pid) => pid,
+            Err(RecvTimeoutError::Timeout) => Err(Failure {
+                code: E_FAIL,
+                message: format!("WMI did not answer within {wait:?}"),
+            }),
+            Err(RecvTimeoutError::Disconnected) => Err(Failure {
+                code: E_FAIL,
+                message: "the WMI thread panicked".into(),
+            }),
+        }
+    }
+
+    unsafe fn run(command: &str, cwd: &[u16], vars: &[Vec<u16>], fail: bool) -> Result<u32> {
         unsafe {
             let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
             let empty = BSTR::new();
@@ -217,8 +289,13 @@ mod wmi {
             )?;
 
             let mut output = None;
+            let class = if fail {
+                "Beacon_NoSuchClass"
+            } else {
+                "Win32_Process"
+            };
             services.ExecMethod(
-                &BSTR::from("Win32_Process"),
+                &BSTR::from(class),
                 &BSTR::from("Create"),
                 WBEM_FLAG_RETURN_WBEM_COMPLETE,
                 None,

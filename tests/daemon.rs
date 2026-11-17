@@ -354,67 +354,155 @@ fn a_daemon_started_by_a_short_lived_client_is_detached() {
     );
 }
 
-/// A client inside a job that refuses breakaway and kills its processes when closed (as a
-/// Claude Code session launched by another app is) starts a daemon that outlives the job.
+/// A daemon_client in a new job that refuses breakaway and kills its processes when closed (as
+/// a Claude Code session launched by another app is), told to start the home's daemon, with
+/// `BEACON_TEST_WMI` set to `wmi` when given. The client stays until the job is closed.
+#[cfg(windows)]
+struct InJob {
+    job: windows_sys::Win32::Foundation::HANDLE,
+    helper: std::process::Child,
+    stdin: std::process::ChildStdin,
+}
+
+#[cfg(windows)]
+impl InJob {
+    /// The job, and the pid of the daemon the client reached.
+    fn start(home: &Path, wmi: Option<&str>) -> (InJob, u32) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // SAFETY: the job handle is checked, the limits struct outlives the call, and the
+        // handle is closed once, in `close`.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        assert!(!job.is_null());
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        assert_ne!(set, 0);
+        let mut cmd = Command::new(daemon_client());
+        cmd.arg(exe())
+            .arg("--wait")
+            .env("BEACON_HOME", home)
+            .env_remove("BEACON_TEST_WMI")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if let Some(wmi) = wmi {
+            cmd.env("BEACON_TEST_WMI", wmi);
+        }
+        let mut helper = cmd.spawn().unwrap();
+        assert_ne!(
+            unsafe { AssignProcessToJobObject(job, helper.as_raw_handle()) },
+            0
+        );
+        let mut stdin = helper.stdin.take().unwrap();
+        stdin.write_all(b"go\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(helper.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let Ok(pid) = line.trim().parse() else {
+            let _ = helper.kill();
+            panic!("the client printed {line:?} and exited {:?}", helper.wait());
+        };
+        (InJob { job, helper, stdin }, pid)
+    }
+
+    /// Closes the job and waits for the client to die with it.
+    fn close(mut self) {
+        // SAFETY: the handle was made in `start` and is closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.job) };
+        assert!(
+            wait_for(|| self.helper.try_wait().unwrap().is_some()),
+            "closing the job did not kill the helper"
+        );
+        drop(self.stdin);
+    }
+}
+
+/// A client inside a job that refuses breakaway and kills its processes when closed starts a
+/// daemon that outlives the job.
 #[cfg(windows)]
 #[test]
 fn a_daemon_started_inside_a_job_that_refuses_breakaway_outlives_it() {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-
     let home = fresh_home("job");
     let _guard = Guard(home.clone());
-    // SAFETY: the job handle is checked, the limits struct outlives the call, and the handle
-    // is closed once.
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    assert!(!job.is_null());
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let set = unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    };
-    assert_ne!(set, 0);
-    let mut helper = Command::new(daemon_client())
-        .arg(exe())
-        .arg("--wait")
-        .env("BEACON_HOME", &home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    assert_ne!(
-        unsafe { AssignProcessToJobObject(job, helper.as_raw_handle()) },
-        0
-    );
-    let mut stdin = helper.stdin.take().unwrap();
-    stdin.write_all(b"go\n").unwrap();
-    let mut line = String::new();
-    BufReader::new(helper.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let pid: u32 = line.trim().parse().unwrap_or_else(|_| panic!("{line:?}"));
-    unsafe { CloseHandle(job) };
-    assert!(
-        wait_for(|| helper.try_wait().unwrap().is_some()),
-        "closing the job did not kill the helper"
-    );
-    drop(stdin);
+    let (job, pid) = InJob::start(&home, None);
+    job.close();
     std::thread::sleep(Duration::from_millis(200));
     assert!(is_alive(pid), "the daemon died with the job");
     let mut client = Client::connect_existing(&home)
         .unwrap()
         .expect("the daemon died with the job");
     assert_eq!(pid_of(&mut client), pid);
+}
+
+/// S2 and S8 (fourth audit): when WMI fails with an error COM describes (forced by
+/// `BEACON_TEST_WMI=fail`, which names a class that does not exist), the client does not crash:
+/// it logs the fallback line and starts the daemon inside its job, which then dies with it.
+#[cfg(windows)]
+#[test]
+fn a_failing_wmi_call_falls_back_to_a_daemon_inside_the_job() {
+    let home = fresh_home("job-wmi-fail");
+    let _guard = Guard(home.clone());
+    let (job, pid) = InJob::start(&home, Some("fail"));
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("cannot start the daemon outside the caller's job (")
+            && log.contains("); starting it inside"),
+        "{log}"
+    );
+    assert!(is_alive(pid));
+    job.close();
+    assert!(
+        wait_for(|| !is_alive(pid)),
+        "the fallback daemon was not inside the job"
+    );
+}
+
+/// S4 (fourth audit): a WMI call past its time limit (no time at all with
+/// `BEACON_TEST_WMI=late`) is given up and the daemon is started inside the job. When the
+/// abandoned WMI call starts a second daemon later, the single-instance lock holds: one daemon
+/// runs, the other exits "already running", whichever came first.
+#[cfg(windows)]
+#[test]
+fn a_late_wmi_start_after_the_fallback_leaves_one_daemon() {
+    let home = fresh_home("job-wmi-late");
+    let _guard = Guard(home.clone());
+    let (job, pid) = InJob::start(&home, Some("late"));
+    let log = || std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !log().contains("already running") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = log();
+    assert!(log.contains("WMI did not answer within"), "{log}");
+    assert!(log.contains("a Beacon daemon is already running"), "{log}");
+    assert_eq!(log.matches(" start pid ").count(), 1, "{log}");
+    let mut client = Client::connect_existing(&home).unwrap().unwrap();
+    assert_eq!(pid_of(&mut client), pid);
+    drop(client);
+    job.close();
+}
+
+/// S4 (fourth audit): a start that fails for another reason than a job refusing breakaway, here
+/// a missing executable, fails without trying WMI.
+#[test]
+fn a_missing_executable_fails_without_trying_wmi() {
+    let home = fresh_home("missing-exe");
+    let exe = home.join("no-such-beacon.exe");
+    assert!(beacon::daemon::spawn::spawn_detached(&home, &exe).is_err());
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default();
+    assert!(!log.contains("outside the caller's job"), "{log}");
 }
 
 /// Starts `beacon daemon` for `home` as a child of the test, with `test.sleep` enabled, and
