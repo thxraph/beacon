@@ -680,7 +680,7 @@ fn left_out_reason() -> String {
 }
 
 /// The main worktree's root of a non-bare repo: the folder holding `.git`.
-fn main_root(common_dir: &str) -> Option<String> {
+pub(crate) fn main_root(common_dir: &str) -> Option<String> {
     common_dir
         .trim_end_matches('/')
         .strip_suffix("/.git")

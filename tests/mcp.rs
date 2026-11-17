@@ -608,6 +608,127 @@ fn a_session_outside_git_without_a_hook_row_gets_a_clear_error() {
     }
 }
 
+/// Writes the home's repo list: each repo by its common dir, paused or not.
+fn list(home: &Path, repos: &[(&Path, bool)]) {
+    let mut text = String::new();
+    for (repo, paused) in repos {
+        let dir = beacon::git::identity(&repo.join(".git")).unwrap();
+        text += &format!("[[repo]]\npath = \"{dir}\"\npaused = {paused}\n");
+    }
+    std::fs::create_dir_all(home).unwrap();
+    std::fs::write(home.join("repos.toml"), text).unwrap();
+}
+
+/// The first call of a session started in a folder holding one listed repo, before any hook
+/// ran, answers from that repo.
+#[test]
+fn a_session_outside_git_with_one_listed_repo_below_answers_at_once() {
+    let (dir, repo, home) = setup("one-listed");
+    let _guard = Guard(home.clone());
+    list(&home, &[(&repo, false)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-one"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "total"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert!(text(&r).starts_with("src/cart.ts:6-8  Cart.total()"), "{r}");
+    mcp.finish();
+    assert_eq!(ledger_rows(&home), [row("s-one", "locate", &repo)]);
+}
+
+#[test]
+fn a_session_outside_git_with_several_listed_repos_below_is_told_which() {
+    let (dir, repo, home) = setup("two-listed");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    list(&home, &[(&repo, false), (&blog, false)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-two"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert_eq!(r["isError"], true, "{r}");
+    let lines: Vec<&str> = text(&r).lines().collect();
+    assert_eq!(lines.len(), 3, "{r}");
+    assert!(lines[0].starts_with("not inside a git worktree: "), "{r}");
+    assert_eq!(
+        lines[1],
+        format!(
+            "The folder holds 2 repos Beacon tracks: {}, {}",
+            beacon::git::identity(&repo).unwrap(),
+            beacon::git::identity(&blog).unwrap()
+        )
+    );
+    assert_eq!(
+        lines[2],
+        "Read or search any file in the repo you work in, then call again; Beacon follows that repo."
+    );
+    mcp.finish();
+}
+
+/// A listed repo beside the folder, not below it, is not guessed, even when its path starts
+/// with the folder's.
+#[test]
+fn a_session_outside_git_ignores_a_listed_repo_outside_its_folder() {
+    let (dir, repo, home) = setup("outside");
+    let _guard = Guard(home.clone());
+    list(&home, &[(&repo, false)]);
+    let folder = dir.join("rep");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut mcp = Mcp::start(&folder, &home, Some("s-outside"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert_eq!(r["isError"], true, "{r}");
+    let t = text(&r);
+    assert!(t.starts_with("not inside a git worktree: "), "{t}");
+    assert!(t.ends_with(&format!("\n{}", unfollowed())), "{t}");
+    mcp.finish();
+}
+
+fn unfollowed() -> &'static str {
+    "The session's folder is not in a git repo; Beacon follows the repo the session works in \
+     once the session has read, searched or edited a file there."
+}
+
+#[test]
+fn a_session_outside_git_whose_only_listed_repo_below_is_paused_is_told_so() {
+    let (dir, repo, home) = setup("paused-below");
+    let _guard = Guard(home.clone());
+    list(&home, &[(&repo, true)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-paused"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "Cart"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert!(
+        text(&r).starts_with("Beacon is paused for this repository; run `beacon repo resume "),
+        "{r}"
+    );
+    mcp.finish();
+}
+
+/// The repo the hooks saw wins over the one the list would suggest.
+#[test]
+fn a_session_outside_git_follows_its_hooks_before_the_repo_list() {
+    let (dir, repo, home) = setup("hook-wins");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    list(&home, &[(&repo, false), (&blog, false)]);
+    saw(&home, "s-wins", &blog, "src/post.ts");
+    let mut mcp = Mcp::start(&dir, &home, Some("s-wins"));
+    mcp.initialize();
+    let r = mcp.call(2, "locate", json!({"query": "postTitle"}));
+    assert!(text(&r).starts_with("src/post.ts:"), "{r}");
+    // With only the cart listed, the hooks' blog still answers.
+    list(&home, &[(&repo, false)]);
+    let r = mcp.call(3, "locate", json!({"query": "postTitle"}));
+    assert!(text(&r).starts_with("src/post.ts:"), "{r}");
+    mcp.finish();
+    assert_eq!(
+        ledger_rows(&home),
+        [
+            row("s-wins", "locate", &blog),
+            row("s-wins", "locate", &blog)
+        ]
+    );
+}
+
 /// Subagents share the session id, so the latest hook row may be another worktree's: a session
 /// in a repo keeps answering from it.
 #[test]
