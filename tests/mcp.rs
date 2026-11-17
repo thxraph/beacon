@@ -851,16 +851,16 @@ fn a_replaced_executable_does_not_break_the_mcp_process() {
     std::fs::create_dir_all(&bin).unwrap();
     let copy = bin.join(format!("beacon{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(exe(), &copy).unwrap();
-    let mut child = Command::new(&copy)
-        .args(["serve", "--mcp"])
-        .current_dir(&repo)
-        .env("BEACON_HOME", &home)
-        .env_remove("CLAUDE_PROJECT_DIR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = common::spawn_copy(
+        Command::new(&copy)
+            .args(["serve", "--mcp"])
+            .current_dir(&repo)
+            .env("BEACON_HOME", &home)
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
     let mut mcp = Mcp {
         stdin: child.stdin.take().unwrap(),
         stdout: BufReader::new(child.stdout.take().unwrap()),
