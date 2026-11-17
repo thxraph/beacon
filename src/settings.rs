@@ -148,20 +148,7 @@ impl Doc {
     /// temp file beside the real file (through a symlink) with its permissions, then renames
     /// it over, so a kill never leaves a truncated file.
     pub fn save(&self) -> Result<()> {
-        let is_link = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_symlink());
-        let target = if is_link {
-            std::fs::canonicalize(&self.path)?
-        } else {
-            self.path.clone()
-        };
-        let now = match std::fs::read(&target) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => bail!("cannot read it again: {e}"),
-        };
-        if now != self.original {
-            bail!("it changed since Beacon read it; nothing written, run the command again");
-        }
+        let target = unchanged_target(&self.path, self.original.as_deref())?;
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -173,20 +160,7 @@ impl Doc {
                 None => std::fs::write(&backup, "{}\n")?,
             }
         }
-        let mut tmp = target.as_os_str().to_owned();
-        tmp.push(format!(".beacon-{}.tmp", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-        let written = std::fs::write(&tmp, self.render()?)
-            .and_then(|()| match std::fs::metadata(&target) {
-                Ok(m) => std::fs::set_permissions(&tmp, m.permissions()),
-                Err(_) => Ok(()),
-            })
-            .and_then(|()| std::fs::rename(&tmp, &target));
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        Ok(())
+        replace(&target, &self.render()?)
     }
 
     /// The backup's object, if there is a backup that parses.
@@ -197,6 +171,48 @@ impl Doc {
             _ => None,
         }
     }
+}
+
+/// The file a write to `path` goes to (through a symlink, the file it points at), after checking
+/// that it still holds `original` (`None`: it did not exist).
+pub fn unchanged_target(path: &Path, original: Option<&[u8]>) -> Result<PathBuf> {
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    let target = if is_link {
+        std::fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let now = match std::fs::read(&target) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => bail!("cannot read it again: {e}"),
+    };
+    if now.as_deref() != original {
+        bail!("it changed since Beacon read it; nothing written, run the command again");
+    }
+    Ok(target)
+}
+
+/// Writes `bytes` to a temp file beside `target` with `target`'s permissions, then renames it
+/// over `target`, so a kill never leaves a truncated file. Creates the folder if needed.
+pub fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(format!(".beacon-{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::write(&tmp, bytes)
+        .and_then(|()| match std::fs::metadata(target) {
+            Ok(m) => std::fs::set_permissions(&tmp, m.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&tmp, target));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 pub fn backup_path(file: &Path) -> PathBuf {
