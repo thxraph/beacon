@@ -42,9 +42,13 @@ pub struct Uses {
     pub exports: Vec<Export>,
     pub uses: Vec<Use>,
     /// The symbols (by position) whose lines are test code in a file that is not a test file:
-    /// Rust's `#[cfg(test)]` items.
+    /// Rust's `#[cfg(test)]` items; `WHOLE_FILE` for all of the file.
     pub tests: Vec<u32>,
 }
+
+/// In `Uses::tests`: all of the file is test code (Rust's `#![cfg(test)]`), as the file a
+/// `#[cfg(test)] mod tests;` names is.
+pub const WHOLE_FILE: u32 = u32::MAX;
 
 /// The first byte of an encoded row.
 const VERSION: u8 = 3;

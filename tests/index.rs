@@ -1998,6 +1998,82 @@ fn guard(x: Option<usize>) {
     assert_eq!(uses_of(&got, "guard"), [named("helper", None)]);
 }
 
+/// Fifth audit V4, V5, V10: an `if let` binds for its block and the later conditions of its
+/// chain, not its `else`; a match arm's bindings are seen in its guard; an item of an `impl`
+/// inside a body hides no plain name around it.
+#[test]
+fn rust_if_let_else_guards_and_local_impls_scope_v4_v5_v10() {
+    let src = "fn tokens(s: &str) -> usize { s.len() }
+
+fn helper(n: usize) -> usize { n }
+
+fn else_branch(x: Option<usize>) -> usize {
+    if let Some(tokens) = x { tokens } else { tokens(\"else\") }
+}
+
+fn else_if(x: Option<usize>, y: Option<usize>) -> usize {
+    if let Some(helper) = x { helper } else if let Some(v) = y { v } else { helper(9) }
+}
+
+fn chain(x: Option<usize>, y: Option<usize>) -> usize {
+    if let Some(a) = x && let Some(tokens) = y { a + tokens } else { tokens(\"z\") }
+}
+
+fn chain_hidden(x: Option<usize>, y: Option<usize>) -> usize {
+    if let Some(helper) = x && let Some(b) = y.map(|v| v + helper) { b } else { 0 }
+}
+
+fn guard(x: Option<usize>) -> usize {
+    match x {
+        Some(helper) if helper > 0 => 1,
+        _ => 0,
+    }
+}
+
+fn local_impl() -> usize {
+    struct L;
+    impl L {
+        fn helper(&self) -> usize { 2 }
+    }
+    L.helper() + helper(1)
+}
+";
+    let got = Extractor::default().extract("src/a.rs", src.as_bytes());
+    assert_eq!(uses_of(&got, "else_branch"), [named("tokens", None)]);
+    assert_eq!(uses_of(&got, "else_if"), [named("helper", None)]);
+    assert_eq!(uses_of(&got, "chain"), [named("tokens", None)]);
+    // A binding is seen by the later conditions of its chain.
+    assert!(uses_of(&got, "chain_hidden").is_empty());
+    assert!(uses_of(&got, "guard").is_empty());
+    assert_eq!(uses_of(&got, "local_impl"), [named("helper", None)]);
+}
+
+/// Fifth audit V11: `#[rstest]` and `#[test_case(…)]` functions are test code, and a file
+/// whose top holds `#![cfg(test)]` is all test code (`WHOLE_FILE`).
+#[test]
+fn rust_rstest_test_case_and_a_cfg_test_file_v11() {
+    let src = "#[rstest]
+fn with_fixture() {}
+
+#[test_case(1)]
+#[test_case(2)]
+fn cases(n: usize) {}
+
+#[rstest::rstest]
+fn qualified() {}
+
+fn plain() {}
+";
+    let got = Extractor::default().extract("src/a.rs", src.as_bytes());
+    assert_eq!(got.uses.tests, [0, 1, 2]);
+    let src = "#![cfg(test)]\n\nuse super::*;\n\nfn helper() {}\n";
+    let got = Extractor::default().extract("src/a/tests.rs", src.as_bytes());
+    assert_eq!(got.uses.tests, [index::uses::WHOLE_FILE]);
+    let src = "#![cfg(not(test))]\n\nfn helper() {}\n";
+    let got = Extractor::default().extract("src/a.rs", src.as_bytes());
+    assert!(got.uses.tests.is_empty());
+}
+
 /// Fifth audit U2: degenerate `use` trees (2015-edition or mid-edit) are ignored, not a panic.
 #[test]
 fn rust_degenerate_use_trees_are_ignored_u2() {
@@ -2099,17 +2175,47 @@ pub fn f() {}
         got.imports,
         ["crate::kinds::Kind", "crate::budget::DEFAULT_BUDGET"]
     );
-    let file: Vec<&str> = got
-        .uses
-        .uses
-        .iter()
-        .filter(|u| u.owner.is_none())
-        .map(|u| u.name.as_str())
-        .collect();
-    assert_eq!(file, ["Kind"]);
+    // The attribute's uses are the item's it is on, not the file's (fifth audit V6).
+    assert!(got.uses.uses.iter().all(|u| u.owner.is_some()));
     assert_eq!(
         uses_of(&got, "Cli"),
-        [named("crate::budget::DEFAULT_BUDGET", None)]
+        [
+            named("Kind", None),
+            named("crate::budget::DEFAULT_BUDGET", None)
+        ]
+    );
+}
+
+/// Fifth audit V6: an attribute's paths are uses of the item it is on; a single word in its
+/// arguments is a use only through an explicit `use`, never through a glob or as an item.
+#[test]
+fn rust_attributes_belong_to_their_item_and_words_are_no_uses_v6() {
+    let src = "use crate::*;
+use crate::kinds::Kind;
+
+fn long() {}
+
+#[my_attr(value = crate::parse_n)]
+pub fn attributed() {}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Kind)]
+pub struct Opts {
+    #[serde(skip)]
+    #[arg(long, value_parser = crate::parse_n)]
+    pub n: usize,
+}
+";
+    let got = Extractor::default().extract("src/attrs.rs", src.as_bytes());
+    assert!(
+        got.uses.uses.iter().all(|u| u.owner.is_some()),
+        "{:?}",
+        got.uses.uses
+    );
+    assert_eq!(uses_of(&got, "attributed"), [named("crate::parse_n", None)]);
+    assert_eq!(
+        uses_of(&got, "Opts"),
+        [named("Kind", None), named("crate::parse_n", None)]
     );
 }
 

@@ -160,7 +160,8 @@ impl Crates {
 
     /// For each package with both a library and `src/main.rs`, the files the `mod` tree of
     /// `src/main.rs` reaches and the library's does not. A file's child modules are the files
-    /// its `self::…` specifiers reach (`mod x;` is `self::x`), read from its import edges.
+    /// its `self::…` specifiers reach (`mod x;` is `self::x`), read from its import edges; for a
+    /// deleted `src/main.rs`, every file under `src/` but `src/bin/`.
     fn binary_modules(
         &self,
         store: &Store,
@@ -206,7 +207,23 @@ impl Crates {
             Ok(seen)
         };
         for (main, lib) in roots {
-            let binary = tree(&main)?;
+            let binary = if blobs.contains_key(main.as_str()) {
+                tree(&main)?
+            } else {
+                // A deleted `src/main.rs` (in `paths`, gone from the view) has no import edges
+                // to read: every file under its `src/` but `src/bin/` is taken for its tree, and
+                // the library's tree is taken out below (fifth audit V3).
+                let src = format!("{}/", dir_of(&main));
+                paths
+                    .iter()
+                    .filter(|p| {
+                        p.ends_with(".rs")
+                            && p.strip_prefix(src.as_str())
+                                .is_some_and(|r| !r.starts_with("bin/"))
+                    })
+                    .map(|p| p.to_string())
+                    .collect()
+            };
             if binary.len() == 1 {
                 continue;
             }

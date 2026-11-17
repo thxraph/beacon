@@ -81,6 +81,9 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
     w.walk(tree.root_node());
     let mut uses = w.finish();
     uses.tests = found.tests;
+    if found.whole_file {
+        uses.tests.push(super::uses::WHOLE_FILE);
+    }
     let imports = std::mem::take(&mut w.imports);
     Extracted {
         symbols: found.symbols,
@@ -114,6 +117,10 @@ enum Ref {
     /// A path from `crate`, `self`, `super` or `::`, relative ones rewritten from the file's
     /// module: its segments.
     Rooted(Vec<String>),
+    /// A single word in an attribute's arguments (`long`, `skip`, `test`): a use only when an
+    /// explicit binding gives it (`#[derive(Kind)]` after `use a::Kind`), never through a glob
+    /// or as an item of the file (fifth audit V6).
+    Bound(String),
 }
 
 /// Where a node sits.
@@ -130,6 +137,11 @@ struct Cx {
     scope: (usize, usize),
     /// In a pattern, the bytes where the names it declares are seen.
     sees: (usize, usize),
+    /// Whether it is the body of an `impl`, `trait` or inline `mod`.
+    items_body: bool,
+    /// Whether it is an item directly in such a body: not seen by its plain name around it
+    /// (fifth audit V10).
+    in_items: bool,
 }
 
 /// A name declared inside a symbol: the bytes where it hides a use of that name, and whether it
@@ -312,6 +324,8 @@ impl Walk<'_> {
             pattern: false,
             scope: (0, usize::MAX),
             sees: (0, 0),
+            items_body: false,
+            in_items: false,
         };
         let mut stack: Vec<(Node, Cx)> = vec![(root, top)];
         while let Some((node, mut cx)) = stack.pop() {
@@ -358,7 +372,7 @@ impl Walk<'_> {
                         .filter(|n| n.kind() == "token_tree")
                         .collect();
                     for t in trees {
-                        self.tokens(t, &cx);
+                        self.tokens(t, &cx, false);
                     }
                 }
                 "identifier" | "shorthand_field_identifier" if cx.pattern => {
@@ -383,8 +397,16 @@ impl Walk<'_> {
                         cx.in_body = true;
                     }
                     let mut inner = cx.clone();
+                    inner.in_items = kind == "declaration_list" && cx.items_body;
+                    inner.items_body = false;
                     if SCOPES.contains(&kind) {
-                        inner.scope = (node.start_byte(), node.end_byte());
+                        // An `if let` binds for its block (and the later conditions of a let
+                        // chain), not for its `else` (fifth audit V4).
+                        let end = match node.child_by_field_name("consequence") {
+                            Some(block) if kind == "if_expression" => block.end_byte(),
+                            _ => node.end_byte(),
+                        };
+                        inner.scope = (node.start_byte(), end);
                     }
                     if kind == "mod_item"
                         && cx.mods.len() < MAX_SEGMENTS
@@ -407,12 +429,25 @@ impl Walk<'_> {
                         }
                     }
                     let generics = self.generics(node, inner.owner);
+                    // The symbol of the item after each child, for an attribute's paths.
+                    let mut next_item: Option<u32> = None;
                     for (field, child) in children.into_iter().rev() {
                         let mut c = inner.clone();
+                        c.items_body = field == Some("body")
+                            && matches!(kind, "impl_item" | "trait_item" | "mod_item");
+                        match child.kind() {
+                            // The paths in an outer attribute are uses of the item it is on,
+                            // its sibling in the tree (fifth audit V6).
+                            "attribute_item" => c.owner = next_item.or(c.owner),
+                            "line_comment" | "block_comment" => {}
+                            _ => next_item = self.owners.get(&child.id()).copied(),
+                        }
                         match (kind, field) {
                             (_, Some("name")) if ITEMS.contains(&kind) => {
-                                // An item nested in a body is seen all through its block.
-                                if !symbol && kind != "enum_variant" {
+                                // An item nested in a body is seen all through its block; one
+                                // in an `impl`, `trait` or `mod` body there is not seen by its
+                                // plain name (fifth audit V10).
+                                if !symbol && kind != "enum_variant" && !cx.in_items {
                                     let name = self.text(child);
                                     self.declare(cx.owner, name, cx.scope, true);
                                 }
@@ -420,8 +455,9 @@ impl Walk<'_> {
                             }
                             (_, Some("type_parameters")) => continue,
                             // Where a pattern's names are seen: after the `let`, the parameter or
-                            // the `if let` condition to the end of the scope holding it; in a
-                            // `for` body; after a match arm's pattern to the arm's end.
+                            // the `if let` condition to the end of the scope holding it (an `if
+                            // let`'s block); in a `for` body; from a match arm's guard, else
+                            // after its pattern, to the arm's end.
                             (
                                 "let_declaration" | "parameter" | "let_condition",
                                 Some("pattern"),
@@ -438,7 +474,11 @@ impl Walk<'_> {
                             }
                             ("match_arm", Some("pattern")) => {
                                 c.pattern = true;
-                                c.sees = (child.end_byte(), node.end_byte());
+                                // The guard sees the arm's bindings (fifth audit V5).
+                                let from = child
+                                    .child_by_field_name("condition")
+                                    .map_or(child.end_byte(), |g| g.start_byte());
+                                c.sees = (from, node.end_byte());
                             }
                             // A match arm's guard is an expression.
                             ("match_pattern", Some("condition")) => c.pattern = false,
@@ -513,6 +553,8 @@ impl Walk<'_> {
             pattern: false,
             scope: (0, usize::MAX),
             sees: (0, 0),
+            items_body: false,
+            in_items: false,
         };
         for n in rest {
             self.walk_with(n, &cx);
@@ -579,8 +621,9 @@ impl Walk<'_> {
     }
 
     /// An outer attribute: the paths in its arguments (`#[arg(default_value_t =
-    /// crate::budget::DEFAULT_BUDGET)]`) and its value are uses of `cx`'s owner (fifth audit U5),
-    /// except a lint's, a `cfg`'s or a doc's. A string's text is not read.
+    /// crate::budget::DEFAULT_BUDGET)]`) and its value are uses of `cx`'s owner, the item it is
+    /// on (fifth audit U5, V6), except a lint's, a `cfg`'s or a doc's; a single word in the
+    /// arguments only through an explicit binding (`Ref::Bound`). A string's text is not read.
     fn attribute<'t>(&mut self, node: Node<'t>, cx: &Cx, stack: &mut Vec<(Node<'t>, Cx)>) {
         let Some(attr) = node.named_child(0) else {
             return;
@@ -592,15 +635,16 @@ impl Walk<'_> {
             return;
         }
         if let Some(args) = attr.child_by_field_name("arguments") {
-            self.tokens(args, cx);
+            self.tokens(args, cx, true);
         }
         if let Some(value) = attr.child_by_field_name("value") {
             stack.push((value, cx.clone()));
         }
     }
 
-    /// The names and paths in a macro's arguments: a name or path not after a `.`.
-    fn tokens(&mut self, tree: Node, cx: &Cx) {
+    /// The names and paths in a macro's arguments: a name or path not after a `.`. In an
+    /// attribute's (`attribute`), a single word is a `Ref::Bound`.
+    fn tokens(&mut self, tree: Node, cx: &Cx, attribute: bool) {
         let mut todo = vec![tree];
         while let Some(t) = todo.pop() {
             let mut c = t.walk();
@@ -628,7 +672,10 @@ impl Walk<'_> {
                     }
                     j += 2;
                 }
-                if !after_dot {
+                if !after_dot && attribute && segs.len() == 1 && k.kind() == "identifier" {
+                    let word = segs.into_iter().next().unwrap_or_default();
+                    self.refs.push((cx.owner, k.start_byte(), Ref::Bound(word)));
+                } else if !after_dot {
                     self.path(segs, k.start_byte(), cx);
                 }
                 i = j;
@@ -843,8 +890,13 @@ impl Walk<'_> {
             };
             let known = |n: &str| bound.contains(n) || items.contains(n);
             let open = |n: &str| self.glob && !PRELUDE.contains(&n);
+            if let Ref::Bound(n) = &r
+                && !bound.contains(n)
+            {
+                continue;
+            }
             let segs = match r {
-                Ref::Name(n) => {
+                Ref::Name(n) | Ref::Bound(n) => {
                     let itself = owner.is_some_and(|k| {
                         let s = &self.symbols[k as usize];
                         s.name == n && s.kind != "method" && !bound.contains(&n)
