@@ -3,6 +3,7 @@
 //! symbol graph, `impact` and the `graph.*` answers; what it extracts per blob is its
 //! extractor's (`index::Extracted`). See decision 0041.
 
+mod python;
 mod rust;
 mod ts;
 
@@ -17,6 +18,7 @@ use std::collections::HashSet;
 pub enum Imports {
     TypeScript,
     Rust,
+    Python,
 }
 
 impl Imports {
@@ -27,6 +29,8 @@ impl Imports {
         match self {
             Imports::TypeScript => false,
             Imports::Rust => true,
+            // `from m import _private` is allowed.
+            Imports::Python => true,
         }
     }
 
@@ -36,6 +40,7 @@ impl Imports {
         match self {
             Imports::TypeScript => false,
             Imports::Rust => true,
+            Imports::Python => false,
         }
     }
 
@@ -48,6 +53,9 @@ impl Imports {
             Imports::Rust => {
                 "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates"
             }
+            Imports::Python => {
+                "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances (self.x()), dynamic imports, names in strings, packages outside the repo"
+            }
         }
     }
 }
@@ -58,10 +66,12 @@ pub fn of(path: &str) -> Option<Imports> {
 }
 
 /// What each language reads from the whole view to resolve specifiers: TypeScript's workspace
-/// packages and tsconfig aliases, Rust's crates. Read once per import graph.
+/// packages and tsconfig aliases, Rust's crates, Python's package roots. Read once per import
+/// graph.
 pub struct Context {
     ts: ts::Context,
     rust: rust::Crates,
+    python: python::Packages,
 }
 
 impl Context {
@@ -77,6 +87,7 @@ impl Context {
         Ok(Context {
             ts: ts::Context::read(checkout, files, paths)?,
             rust: rust::Crates::read(store, checkout, files, paths)?,
+            python: python::Packages::read(checkout, files, paths)?,
         })
     }
 
@@ -85,6 +96,7 @@ impl Context {
         Resolver {
             ts: self.ts.resolver(files),
             rust: &self.rust,
+            python: &self.python,
         }
     }
 }
@@ -93,12 +105,14 @@ impl Context {
 pub struct Resolver<'c> {
     ts: ts::Resolver<'c>,
     rust: &'c rust::Crates,
+    python: &'c python::Packages,
 }
 
 impl Resolver<'_> {
     /// The file of `paths` that `spec`, written in the file `from` (at index `at` of the files),
-    /// names, and whether the specifier names that file as a whole (a Rust module path naming a
-    /// module's file, as against an item inside it), so that a binding of it is a namespace.
+    /// names, and whether the specifier names that file as a whole (a Rust or Python module path
+    /// naming a module's file, as against an item inside it), so that a binding of it is a
+    /// namespace.
     /// `None`: it names no file of the view. `buf` is scratch space.
     pub fn resolve<'a>(
         &'a self,
@@ -113,6 +127,7 @@ impl Resolver<'_> {
         // answered as TypeScript's, as before.
         match of(from) {
             Some(Imports::Rust) => self.rust.resolve(from, spec, paths),
+            Some(Imports::Python) => self.python.resolve(from, spec, paths),
             Some(Imports::TypeScript) | None => self
                 .ts
                 .resolve(at, from, spec, paths, buf)

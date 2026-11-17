@@ -389,7 +389,7 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
             {"name": "TSX", "extensions": ["tsx"], "reads": "symbols, imports, uses", "contents": 1},
             {"name": "JavaScript", "extensions": ["js", "jsx", "mjs", "cjs"], "reads": "symbols, imports, uses", "contents": 1},
             {"name": "Rust", "extensions": ["rs"], "reads": "symbols, imports, uses", "contents": 3},
-            {"name": "Python", "extensions": ["py", "pyi"], "reads": "symbols", "contents": 1},
+            {"name": "Python", "extensions": ["py", "pyi"], "reads": "symbols, imports, uses", "contents": 1},
             {"name": "PHP", "extensions": ["php"], "reads": "symbols", "contents": 1},
             {"name": "Shell", "extensions": ["sh", "bash"], "reads": "functions", "contents": 2},
             {"name": "SQL", "extensions": ["sql"], "reads": "CREATE statements", "contents": 1},
@@ -415,7 +415,7 @@ fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() 
         "| Rust | rs | symbols, imports, uses | 3 |",
         "| Shell | sh bash | functions | 2 |",
         "| Markdown | md mdx markdown | sections by heading | 1 |",
-        "| Python | py pyi | symbols | 1 |",
+        "| Python | py pyi | symbols, imports, uses | 1 |",
         "| PHP | php | symbols | 1 |",
     ] {
         assert!(text.contains(line), "{line}: {text}");

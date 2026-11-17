@@ -6,10 +6,18 @@ use tree_sitter::{Node, Tree};
 /// The enclosing class of a node being walked: its name and whether it is exported.
 type Class = Option<(String, bool)>;
 
+/// A file's symbols, with the id of each one's node (the decorated definition holding it, if
+/// any).
+#[derive(Default)]
+pub(super) struct Found {
+    pub symbols: Vec<Symbol>,
+    pub nodes: Vec<usize>,
+}
+
 /// Definitions at module level and in class bodies, also under `if`, `try` and `with` blocks
 /// there; function bodies are not walked. A walk with its own stack, in source order.
-pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Vec<Symbol> {
-    let mut out = Vec::new();
+pub(super) fn symbols(tree: &Tree, src: &[u8]) -> Found {
+    let mut out = Found::default();
     let mut stack: Vec<(Node, Class)> = Vec::new();
     push_children(tree.root_node(), &None, &mut stack);
     while let Some((node, class)) = stack.pop() {
@@ -52,7 +60,7 @@ fn definition<'t>(
     outer: Node<'t>,
     class: &Class,
     src: &[u8],
-    out: &mut Vec<Symbol>,
+    out: &mut Found,
     stack: &mut Vec<(Node<'t>, Class)>,
 ) {
     let Some(name) = def.child_by_field_name("name").map(|n| node_text(src, n)) else {
@@ -66,7 +74,8 @@ fn definition<'t>(
         Some((_, class_exported)) => ("method", *class_exported && (public || name == "__init__")),
         None => ("function", public),
     };
-    out.push(Symbol {
+    out.nodes.push(outer.id());
+    out.symbols.push(Symbol {
         name: name.clone(),
         kind,
         parent: class.as_ref().map(|c| c.0.clone()),

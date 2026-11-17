@@ -690,36 +690,57 @@ fn tests_block<S: AsRef<str>>(tests: &[(S, &str)]) -> Vec<String> {
 /// `MAX_TESTS` of `tests`; none without a command or without tests. A Rust test file goes into
 /// the command only when it is Cargo's and runs every test (no `{files}`, which Cargo would take
 /// for a test name filter); else the Rust tests are named on a line of their own as the
-/// `cargo test` each needs (fifth audit R2).
+/// `cargo test` each needs (fifth audit R2). A Python test file goes into the command only when
+/// it is Python's (`python_command`); else on a line of its own, `pytest <files>`.
 fn run_line(repo: &Repo, tests: &[&str]) -> Option<String> {
     let cmd = repo.profile.as_ref()?.profile.tests.command.as_deref()?;
     if tests.is_empty() {
         return None;
     }
     let cargo = cmd.split_whitespace().next() == Some("cargo") && !cmd.contains("{files}");
-    let (rust, other): (Vec<&str>, Vec<&str>) = tests
-        .iter()
-        .partition(|p| crate::imports::of(p) == Some(Imports::Rust));
-    let line = |tests: &[&str]| {
-        let chosen: Vec<&str> = tests.iter().take(MAX_TESTS).copied().collect();
-        format!("run: {}", cmd.replace("{files}", &chosen.join(" ")))
-    };
-    if rust.is_empty() || cargo {
-        return Some(line(tests));
-    }
-    let mut out = Vec::new();
-    if !other.is_empty() {
-        out.push(line(&other));
-    }
-    let mut commands: Vec<String> = Vec::new();
-    for p in rust.iter().take(MAX_TESTS) {
-        let c = cargo_test(p);
-        if !commands.contains(&c) {
-            commands.push(c);
+    let python = python_command(cmd);
+    let (mut rust, mut py, mut other): (Vec<&str>, Vec<&str>, Vec<&str>) = Default::default();
+    for &p in tests {
+        match crate::imports::of(p) {
+            Some(Imports::Rust) if !cargo => rust.push(p),
+            Some(Imports::Python) if !python => py.push(p),
+            _ => other.push(p),
         }
     }
-    out.push(format!("run the Rust tests: {}", commands.join("; ")));
+    let first = |tests: &[&str]| -> String {
+        let chosen: Vec<&str> = tests.iter().take(MAX_TESTS).copied().collect();
+        chosen.join(" ")
+    };
+    let mut out = Vec::new();
+    if !other.is_empty() {
+        out.push(format!("run: {}", cmd.replace("{files}", &first(&other))));
+    }
+    if !rust.is_empty() {
+        let mut commands: Vec<String> = Vec::new();
+        for p in rust.iter().take(MAX_TESTS) {
+            let c = cargo_test(p);
+            if !commands.contains(&c) {
+                commands.push(c);
+            }
+        }
+        out.push(format!("run the Rust tests: {}", commands.join("; ")));
+    }
+    if !py.is_empty() {
+        out.push(format!("run the Python tests: pytest {}", first(&py)));
+    }
     Some(out.join("\n"))
+}
+
+/// Whether a test command runs Python's tests: it calls `pytest` (`uv run pytest`,
+/// `python -m pytest`), or it starts with a Python interpreter.
+fn python_command(cmd: &str) -> bool {
+    let mut words = cmd.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let name = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
+    name(first).starts_with("python")
+        || std::iter::once(first)
+            .chain(words)
+            .any(|w| matches!(name(w).as_str(), "pytest" | "py.test"))
 }
 
 /// The `cargo test` that runs the tests of the Rust file `path`: `--test <name>` for an
@@ -789,12 +810,65 @@ fn mentions(text: &str, name: &str) -> bool {
 /// The test files named after `path` by its language's convention, by path. `files` are in
 /// path order. TypeScript (and a file of no language with imports): beside it, whose name
 /// starts with its name minus the last extension and a `.`. Rust: its package's integration
-/// test of the same name (fifth audit R6).
+/// test of the same name (fifth audit R6). Python: pytest's `test_<stem>.py` and
+/// `<stem>_test.py`, beside it or in a `tests/` folder.
 fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     match crate::imports::of(path) {
         Some(Imports::Rust) => rust_same_name_tests(path, files),
+        Some(Imports::Python) => python_same_name_tests(path, files),
         Some(Imports::TypeScript) | None => beside_by_name(path, files),
     }
+}
+
+/// For a Python file `<dir>/<stem>.py` (a package's `__init__.py`: the package's name), the
+/// test files `test_<stem>.py` and `<stem>_test.py` beside it, or in a `tests` or `test` folder
+/// of any folder above it, directly or under the end of the path from there to the file
+/// (`src/shop/money.py` has `tests/test_money.py` and `tests/shop/test_money.py`), by path.
+fn python_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let Some(stem) = name
+        .strip_suffix(".py")
+        .or_else(|| name.strip_suffix(".pyi"))
+    else {
+        return Vec::new();
+    };
+    let stem = match stem {
+        "__init__" => dir.rsplit('/').next().unwrap_or(""),
+        s => s,
+    };
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let names = [format!("test_{stem}.py"), format!("{stem}_test.py")];
+    let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    let mut wanted: Vec<String> = Vec::new();
+    let under = |folder: &str, name: &str| match folder {
+        "" => name.to_string(),
+        f => format!("{f}/{name}"),
+    };
+    for n in &names {
+        wanted.push(under(dir, n));
+        // Each folder above the file (`segs[..a]`), and from there each end of the rest.
+        for a in 0..=segs.len() {
+            for t in ["tests", "test"] {
+                for s in a..=segs.len() {
+                    let mut folder: Vec<&str> = segs[..a].to_vec();
+                    folder.push(t);
+                    folder.extend(&segs[s..]);
+                    wanted.push(under(&folder.join("/"), n));
+                }
+            }
+        }
+    }
+    let mut out: Vec<&str> = wanted
+        .iter()
+        .filter_map(|p| file_in(files, p))
+        .filter(|f| f.kind == "test" && f.path != path)
+        .map(|f| f.path.as_str())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// For a Rust file under a package's `src/`, the package's `tests/<stem>.rs` and
