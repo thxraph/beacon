@@ -119,10 +119,7 @@ pub fn start(ops: &Arc<Ops>) -> Result<String> {
         .context("the listener has no port")?
         .port();
     if saved.as_ref() != Some(&(port, token.clone())) {
-        let text = json!({"port": port, "token": token}).to_string();
-        if let Err(e) = crate::desktop::write_private(&remembered(ops.home()), text.as_bytes()) {
-            crate::daemon::write_log(&log, &format!("error: cannot remember the ui address: {e}"));
-        }
+        remember(ops.home(), &log, port, &token);
     }
     let url = format!("http://127.0.0.1:{port}/?t={token}");
     let listener = Arc::new(Listener {
@@ -139,6 +136,29 @@ pub fn start(ops: &Arc<Ops>) -> Result<String> {
     crate::daemon::write_log(&log, &format!("ui listening on 127.0.0.1:{port}"));
     *guard = Some(url.clone());
     Ok(url)
+}
+
+/// Writes the page's port and token to `ui.json`. When that fails, the file is deleted: after
+/// a move it still holds the old port and token, which the next daemon start would serve again
+/// once the old port is free (second look F6). Both are logged.
+fn remember(home: &Path, log: &Path, port: u16, token: &str) {
+    let path = remembered(home);
+    let text = json!({"port": port, "token": token}).to_string();
+    let Err(e) = crate::desktop::write_private(&path, text.as_bytes()) else {
+        return;
+    };
+    let then = match std::fs::remove_file(&path) {
+        Ok(()) => "deleted the old one; `beacon ui` writes it again".to_string(),
+        Err(r) if r.kind() == std::io::ErrorKind::NotFound => "none was remembered".to_string(),
+        Err(r) => format!(
+            "cannot delete the old one either ({r}); delete {} by hand",
+            path.display()
+        ),
+    };
+    crate::daemon::write_log(
+        log,
+        &format!("error: cannot remember the ui address: {e}; {then}"),
+    );
 }
 
 struct Listener {

@@ -886,3 +886,41 @@ fn folder_buttons_exclude_exactly_a_folder_with_glob_characters_in_its_name() {
         );
     }
 }
+
+/// Second look F6: when `ui.json` cannot be rewritten after the page moved, it is deleted, so
+/// the next start does not serve the old port and token again once the old port is free.
+#[test]
+fn f6_a_failed_write_after_a_move_keeps_no_old_address() {
+    let (_dir, home) = folder("ui", "f6");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    let file = beacon::ui::remembered(&home);
+    let kept = home.join("ui.json.kept");
+    common::stop(&home);
+    // A daemon started without the page, so its pid names the temporary file it will write.
+    std::fs::rename(&file, &kept).unwrap();
+    start_plainly(&home);
+    let pid = beacon::client::Client::connect_existing(&home)
+        .unwrap()
+        .unwrap()
+        .call("ping", Value::Null)
+        .unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    std::fs::rename(&kept, &file).unwrap();
+    std::fs::create_dir(home.join(format!("ui.json.{pid}.tmp"))).unwrap();
+    let squatter = std::net::TcpListener::bind(("127.0.0.1", page.port)).unwrap();
+    let moved = open(&home);
+    assert_ne!(moved.port, page.port);
+    assert!(!file.exists(), "F6: the old address is still remembered");
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("error: cannot remember the ui address: ")
+            && log.contains("; deleted the old one; `beacon ui` writes it again"),
+        "{log}"
+    );
+    drop(squatter);
+    common::stop(&home);
+    start_plainly(&home);
+    assert_eq!(page_served(page.port, &page.token), None);
+}

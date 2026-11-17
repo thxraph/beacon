@@ -1704,11 +1704,80 @@ fn m9_m10_empty_and_binary_files_by_plain_path() {
         read_target(&store, &c, "bin.dat").unwrap_err().to_string(),
         "bin.dat is not a text file (it holds NUL bytes)"
     );
+    // Second look F5: text that is not UTF-8 is served by plain path as by pointer.
     assert_eq!(
-        read_target(&store, &c, "latin.txt")
-            .unwrap_err()
-            .to_string(),
-        "latin.txt is not a text file (it is not UTF-8)"
+        read_target(&store, &c, "latin.txt").unwrap(),
+        read_target(&store, &c, "latin.txt:1-1").unwrap()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Second look F5: `read` takes the absolute forms Windows and Git Bash write (`\\?\C:\...`,
+/// `\\?\UNC\localhost\c$\...`, `\\localhost\c$\...`, an 8.3 short name, `/c/...`), resolves `.`
+/// and `..` inside the worktree, and reads `path:L:C` (line and column) as line L.
+#[test]
+fn f5_read_takes_windows_and_git_bash_forms_dots_and_columns() {
+    let (dir, repo) = setup("f5", &[("src/cart.ts", CART)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let read = |t: &str| read_target(&store, &c, t).map_err(|e| e.to_string());
+    let whole = read("src/cart.ts").unwrap();
+    let line = read("src/cart.ts:2-2").unwrap();
+    let root = c.root.clone();
+    for t in [
+        "src/../src/cart.ts".to_string(),
+        "./src/./cart.ts".to_string(),
+        format!("{root}/src/../src/cart.ts"),
+        format!("{root}/./src//cart.ts"),
+    ] {
+        assert_eq!(read(&t), Ok(whole.clone()), "{t}");
+    }
+    for t in [
+        "src/cart.ts:2:5".to_string(),
+        "src/../src/cart.ts:2".to_string(),
+        format!("{root}/src/cart.ts:2:17"),
+    ] {
+        assert_eq!(read(&t), Ok(line.clone()), "{t}");
+    }
+    assert_eq!(
+        read("../other.ts"),
+        Err(format!("../other.ts is outside this worktree ({root})"))
+    );
+    let parent = root.rsplit_once('/').unwrap().0;
+    assert_eq!(
+        read(&format!("{root}/../other.ts")),
+        Err(format!(
+            "{parent}/other.ts is outside this worktree ({root})"
+        ))
+    );
+    if root.as_bytes()[1] == b':' {
+        let win = root.replace('/', "\\");
+        let (drive, rest) = (&root[..1], &win[3..]);
+        for t in [
+            format!(r"\\?\{win}\src\cart.ts"),
+            format!(r"\\?\UNC\localhost\{drive}$\{rest}\src\cart.ts"),
+            format!(r"\\localhost\{drive}$\{rest}\src\cart.ts"),
+            format!(r"\\127.0.0.1\{drive}$\{rest}\src\cart.ts"),
+            format!("/{}/{}/src/cart.ts", drive.to_lowercase(), &root[3..]),
+        ] {
+            assert_eq!(read(&t), Ok(whole.clone()), "{t}");
+        }
+        assert_eq!(
+            read(&format!(r"\\?\{win}\src\cart.ts:2-2")),
+            Ok(line.clone())
+        );
+        // An 8.3 short name, where the volume makes them.
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "for", "%I", "in", "(.)", "do", "@echo", "%~sI"])
+            .current_dir(repo.join("src"))
+            .output()
+            .unwrap();
+        let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if short.contains('~') {
+            let t = format!(r"{short}\cart.ts");
+            assert_eq!(read(&t), Ok(whole.clone()), "{t}");
+            assert_eq!(read(&format!("{t}:2:5")), Ok(line.clone()), "{t}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

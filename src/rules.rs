@@ -178,6 +178,59 @@ fn cd_targets(prefix: &str) -> Vec<&str> {
         .collect()
 }
 
+/// What a shell command line names, for the post-tool hook: the folders its `cd`-like segments
+/// before the command that counts (`transcript::first_stage`) move to, in order, and that
+/// command's arguments; each word split as a shell does, on whitespace outside quotes, with
+/// the quotes taken off (second look F2).
+pub fn shell_args(cmd: &str) -> (Vec<String>, Vec<String>) {
+    let words = transcript::first_stage(cmd);
+    let (Some(first), Some(last)) = (words.first(), words.last()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let start = first.as_ptr() as usize - cmd.as_ptr() as usize;
+    let end = last.as_ptr() as usize - cmd.as_ptr() as usize + last.len();
+    let cd = cmd[..start]
+        .split(['\n', ';', '&', '|'])
+        .filter_map(|seg| {
+            let mut words = shell_words(seg).into_iter();
+            let lead = words.next()?;
+            ["cd", "pushd", "Set-Location"]
+                .iter()
+                .any(|c| lead.eq_ignore_ascii_case(c))
+                .then(|| words.next().unwrap_or_else(|| "~".to_string()))
+        })
+        .collect();
+    let args = shell_words(&cmd[start..end]).into_iter().skip(1).collect();
+    (cd, args)
+}
+
+/// The words of `text` as a shell splits them: on whitespace outside quotes, each without its
+/// quotes. A backslash is a character like any other (Windows paths).
+fn shell_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut quoted = false;
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => (quote, quoted) = (Some(c), true),
+            None if c.is_whitespace() => {
+                if quoted || !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                quoted = false;
+            }
+            None => word.push(c),
+        }
+    }
+    if quoted || !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
 /// The command's name: the first word without its folder, lower-cased, without `.exe`.
 fn command_name(words: &[&str]) -> String {
     let lead = transcript::leading(words);
@@ -430,5 +483,26 @@ mod tests {
         assert_eq!(absolute("d:/r", "/d/r/x.ts"), "d:/r/x.ts");
         assert_eq!(absolute("/home/u/r", "/d/r/x.ts"), "/d/r/x.ts");
         assert_eq!(absolute("d:/r", r"\\host\share\x.ts"), "//host/share/x.ts");
+    }
+
+    /// Second look F2: the post-tool hook sees `cd <dir> &&`, `cd <dir>;` and quoted paths.
+    #[test]
+    fn f2_shell_args_take_cd_and_quotes() {
+        let s = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            shell_args("cd /ws/a && grep -rn helper src"),
+            (s(&["/ws/a"]), s(&["-rn", "helper", "src"]))
+        );
+        assert_eq!(
+            shell_args("cd 'C:/My Dir/a'; cat \"src/a b.ts\""),
+            (s(&["C:/My Dir/a"]), s(&["src/a b.ts"]))
+        );
+        assert_eq!(
+            shell_args(r"Get-Content -Path 'C:\x y\a.ts'"),
+            (s(&[]), s(&["-Path", r"C:\x y\a.ts"]))
+        );
+        assert_eq!(shell_args("cd && cat a.ts"), (s(&["~"]), s(&["a.ts"])));
+        assert_eq!(shell_args("cd x"), (s(&[]), s(&[])));
+        assert_eq!(shell_words("a '' \"b c\"d"), s(&["a", "", "b cd"]));
     }
 }

@@ -38,14 +38,34 @@ function args(argv) {
   return a;
 }
 
+// What `prepare` made, each with its clean-up: stop the home's daemon, remove the folder. A daemon
+// started outside the caller's job outlives this script, so every way out runs them: the normal
+// end, `process.exit`, an uncaught exception or rejection, Ctrl-C and the other signals.
+const cleanups = new Set();
+process.on('exit', () => { for (const c of [...cleanups]) c(); });
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'].concat(process.platform === 'win32' ? ['SIGBREAK'] : [])) {
+  process.on(sig, () => { console.error('stopped by ' + sig); process.exit(130); });
+}
+process.on('uncaughtException', (e) => { console.error(e); process.exit(1); });
+process.on('unhandledRejection', (e) => { console.error(e); process.exit(1); });
+
 // A scratch home under the system temp folder (or `a.home`) with the repos `names`, each tracked
-// and indexed, and the page's address. `stop()` stops the daemon and removes what it made.
+// and indexed, and the page's address. `stop()` stops the daemon and removes what it made; it
+// also runs by itself however the process ends.
 function prepare(a, names) {
   const keep = !!a.home;
   const root = keep ? a.home : fs.mkdtempSync(path.join(os.tmpdir(), 'beacon-page-'));
   const home = path.join(root, 'home');
   const env = Object.assign({}, process.env, { BEACON_HOME: home });
   const beacon = (...argv) => execFileSync(a.beacon, argv, { env, cwd: root, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 }).toString();
+  const stop = () => {
+    if (!cleanups.delete(stop)) return;
+    try { beacon('daemon', '--stop'); } catch (e) { /* not running */ }
+    try {
+      if (!keep) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+    } catch (e) { console.error('cannot remove ' + root + ': ' + e.message); }
+  };
+  cleanups.add(stop);
   fs.mkdirSync(path.join(home, 'profiles'), { recursive: true });
   const repoDir = (name) => path.join(root, 'repos', name);
   for (const name of names) {
@@ -64,10 +84,7 @@ function prepare(a, names) {
     // The repo's address in the page: its common git dir with `/`.
     repo: (name) => encodeURIComponent(repoDir(name).split(path.sep).join('/') + '/.git'),
     dir: repoDir,
-    stop() {
-      try { beacon('daemon', '--stop'); } catch (e) { /* not running */ }
-      if (!keep) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
-    },
+    stop,
   };
 }
 

@@ -22,7 +22,8 @@ const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// The second line of the error a session gets when its folder is in no worktree and the
 /// hooks have not seen it in one.
 const UNFOLLOWED: &str = "The session's folder is not in a git repo; Beacon follows the repo the \
-                          session works in once the session has read, searched or edited a file there.";
+                          session works in once the session has read or edited a file there, or \
+                          searched with a path inside it.";
 
 /// As `UNFOLLOWED`, for a session the hooks cannot follow: its MCP process has no session id
 /// from Claude Code, so no hook row can name it (M11).
@@ -264,8 +265,10 @@ impl Ops {
             if let Some(root) = params["worktree"].as_str() {
                 text = format!("{text}; {}", self.served.forget_worktree(root));
             }
-            if params["every"] == true {
-                text = format!("{text}; {}", self.served.forget_every());
+            for also in params["also"].as_array().into_iter().flatten() {
+                if let Some(s) = also.as_str() {
+                    text = format!("{text}; {}", self.served.forget(s));
+                }
             }
             return Ok(Value::String(text));
         }
@@ -480,8 +483,8 @@ impl Ops {
             ),
             (many, _) => {
                 let then = if follow {
-                    "Read or search any file in the repo you work in, then call again; Beacon \
-                     follows that repo."
+                    "Read a file of the repo you work in, or search with a path inside it, then \
+                     call again; Beacon follows that repo."
                 } else {
                     "Start the session inside the repo you work in."
                 };
@@ -930,6 +933,19 @@ impl Inner {
         }
         Ok(out)
     }
+}
+
+/// Whether a session whose folder `cwd` is in no worktree has Beacon's tools (decision 0010,
+/// fourth audit M6): a served listed repo lies below `cwd`, or `followed` says the hooks had
+/// followed the session when its MCP process started. The MCP process decides it once at its
+/// start; the pre-tool hook speaks in such a folder only under the same rule (second look F1),
+/// and a clear or compact there forgets only then (F3).
+pub(crate) fn offers_tools(
+    list: &crate::registry::List,
+    cwd: &str,
+    followed: impl FnOnce() -> bool,
+) -> bool {
+    listed_below(list, cwd).iter().any(|(_, served)| *served) || followed()
 }
 
 /// The main worktree roots of the listed repos below the folder `cwd`, each with whether its

@@ -15,7 +15,7 @@ use crate::transcript::{self, Category};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long `pre_tool` waits for the daemon's answer before giving up.
@@ -34,17 +34,29 @@ pub fn session_start(home: &Path, input: &str) -> Option<String> {
     // also gives the hook a new session id, while the MCP process keeps its old one, and a
     // later compact keeps the hook's new id; so both forget every session of this worktree.
     let cleared = matches!(source, Some("clear" | "compact"));
-    let c = match git::discover_fast(Path::new(input["cwd"].as_str()?)) {
+    let cwd = input["cwd"].as_str()?;
+    let c = match git::discover_fast(Path::new(cwd)) {
         Ok(c) => c,
-        // A folder in no repo, served through the follow or the guess (decision 0010): no
-        // worktree tells which sessions read through it, so every session is forgotten (M2).
+        // A folder in no repo, served through the follow or the guess (decision 0010, M2): no
+        // worktree tells which sessions read through it. The MCP process keeps the id of the
+        // session its `/clear` chain began with, so this session and those before it in the
+        // chain are forgotten (second look F3), and only when Beacon serves the session there.
         Err(_) => {
-            if cleared {
-                crate::served::forget_in_daemon(home, session, None, true);
+            if !cleared && (source.is_none() || claude_pid().is_none()) {
+                return None;
             }
-            if source.is_some() && claude_pid().is_some() {
-                let state = State::open(&home.join("state.db")).ok()?;
-                let _ = started(&state, session, source);
+            let state = State::open(&home.join("state.db")).ok()?;
+            let _ = started(&state, session, source);
+            if cleared {
+                let chain = cleared_before(&state, session);
+                let served = crate::registry::load(home).map_or(true, |list| {
+                    crate::ops::offers_tools(&list, cwd, || {
+                        chain.iter().any(|s| followed(&state, s).is_some())
+                    })
+                });
+                if served {
+                    crate::served::forget_in_daemon(home, &chain, None);
+                }
             }
             return None;
         }
@@ -53,7 +65,7 @@ pub fn session_start(home: &Path, input: &str) -> Option<String> {
         return None;
     }
     if cleared {
-        crate::served::forget_in_daemon(home, session, Some(&c.root), false);
+        crate::served::forget_in_daemon(home, &[session.to_string()], Some(&c.root));
     }
     let state = State::open(&home.join("state.db")).ok()?;
     let _ = started(&state, session, source);
@@ -94,6 +106,31 @@ fn started(state: &State, session: &str, source: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `session` and the sessions before it in its `/clear` chain (each the `parent` of its
+/// `clear` row), newest first, at most `CHAIN`. The last is the id the MCP process kept.
+fn cleared_before(state: &State, session: &str) -> Vec<String> {
+    let mut chain = vec![session.to_string()];
+    while chain.len() < CHAIN {
+        let parent: Option<String> = state
+            .conn()
+            .query_row(
+                "SELECT parent FROM session_start
+                 WHERE session = ?1 AND source = 'clear' AND parent IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                [&chain[chain.len() - 1]],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match parent {
+            Some(p) if !chain.contains(&p) => chain.push(p),
+            _ => break,
+        }
+    }
+    chain
+}
+
 /// The Claude Code process a hook runs for, from `CLAUDE_PID`.
 fn claude_pid() -> Option<i64> {
     std::env::var("CLAUDE_PID").ok()?.trim().parse().ok()
@@ -128,33 +165,36 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         },
         _ => return None,
     };
+    // A shell command's arguments, taken from the folder its `cd`-like segments moved to
+    // (second look F2); whether it moved.
+    let shell = matches!(tool, "Bash" | "PowerShell").then(|| {
+        let (moved, args) = rules::shell_args(ti["command"].as_str().unwrap_or_default());
+        let base = moved.iter().fold(cwd.to_path_buf(), |b, d| place(&b, d));
+        (base, !moved.is_empty(), args)
+    });
     let c = match git::discover_fast(cwd) {
         Ok(c) => c,
         // The session's folder is in no repo: the repo of what the tool touched (M1).
-        Err(_) => touched(cwd, tool, ti)?,
+        Err(_) => touched(cwd, tool, ti, shell.as_ref())?,
     };
     if !served(home, &c) {
         return None;
     }
     let given = |raw: Option<&str>| raw.map(|p| inside(&c, cwd, p));
-    let (path, bytes) = match tool {
+    let (path, bytes) = match (tool, &shell) {
         // `tool_response.file.content` is what Claude Code sends but the docs do not describe.
-        "Read" => (
+        ("Read", _) => (
             given(ti["file_path"].as_str())?,
             len(&tr["file"]["content"]),
         ),
-        "Grep" | "Glob" => (given(ti["path"].as_str()).unwrap_or(Some(None)), None),
-        "Edit" => (given(ti["file_path"].as_str())?, len(&ti["new_string"])),
-        "Write" => (given(ti["file_path"].as_str())?, len(&ti["content"])),
-        _ => {
-            let words = transcript::first_stage(ti["command"].as_str()?);
-            let path = words
-                .iter()
-                .skip(1)
-                .filter(|w| !w.starts_with('-'))
-                .find_map(|w| inside(&c, cwd, w.trim_matches(['"', '\''])).flatten());
+        ("Grep" | "Glob", _) => (given(ti["path"].as_str()).unwrap_or(Some(None)), None),
+        ("Edit", _) => (given(ti["file_path"].as_str())?, len(&ti["new_string"])),
+        ("Write", _) => (given(ti["file_path"].as_str())?, len(&ti["content"])),
+        (_, Some((base, _, args))) => {
+            let path = arguments(args).find_map(|w| inside(&c, base, w).flatten());
             (Some(path), len(&tr["stdout"]))
         }
+        _ => return None,
     };
     let state = State::open(&home.join("state.db")).ok()?;
     let agent = v["agent_id"].as_str();
@@ -172,39 +212,70 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
 }
 
 /// For a session whose folder is in no worktree: the worktree of the file or folder the tool
-/// names, absolute or relative to `cwd`; for the shell, of the first word that names one.
-fn touched(cwd: &Path, tool: &str, ti: &Value) -> Option<Checkout> {
-    match tool {
-        "Read" | "Edit" | "Write" => worktree_of(cwd, ti["file_path"].as_str()?),
-        "Grep" | "Glob" => worktree_of(cwd, ti["path"].as_str()?),
-        _ => transcript::first_stage(ti["command"].as_str()?)
-            .iter()
-            .skip(1)
-            .filter(|w| !w.starts_with('-'))
-            .find_map(|w| worktree_of(cwd, w.trim_matches(['"', '\'']))),
+/// names (`place`); for the shell, of the folder its `cd` moved to, else of the first argument
+/// that names one, taken from that folder (second look F2). Grep and Glob without a path name
+/// nothing.
+fn touched(
+    cwd: &Path,
+    tool: &str,
+    ti: &Value,
+    shell: Option<&(PathBuf, bool, Vec<String>)>,
+) -> Option<Checkout> {
+    match (tool, shell) {
+        ("Read" | "Edit" | "Write", _) => worktree_of(cwd, ti["file_path"].as_str()?),
+        ("Grep" | "Glob", _) => worktree_of(cwd, ti["path"].as_str()?),
+        (_, Some((base, moved, args))) => moved
+            .then(|| worktree_at(base))
+            .flatten()
+            .or_else(|| arguments(args).find_map(|w| worktree_of(base, w))),
+        _ => None,
     }
 }
 
-/// The worktree that holds the existing file or folder `raw` (absolute, or relative to `cwd`).
+/// A shell command's arguments that may name a file or folder: not options, not empty.
+fn arguments(args: &[String]) -> impl Iterator<Item = &str> {
+    args.iter()
+        .map(String::as_str)
+        .filter(|w| !w.is_empty() && !w.starts_with('-'))
+}
+
+/// `raw` as an absolute path: `~` and `~/...` from the user's home folder, a Git Bash path
+/// `/c/...` as `c:/...` when `cwd` has a drive letter (`rules::absolute`, as the pre-tool hook
+/// reads it), a relative one from `cwd` (second look F2).
+fn place(cwd: &Path, raw: &str) -> PathBuf {
+    let home = (raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\"))
+        .then(dirs::home_dir)
+        .flatten();
+    match home {
+        Some(h) => h.join(raw[1..].trim_start_matches(['/', '\\'])),
+        None => PathBuf::from(rules::absolute(&cwd.to_string_lossy(), raw)),
+    }
+}
+
+/// The worktree that holds the existing file or folder `raw` (`place`).
 pub(crate) fn worktree_of(cwd: &Path, raw: &str) -> Option<Checkout> {
     if raw.is_empty() {
         return None;
     }
-    let full = cwd.join(raw);
-    let dir = match std::fs::metadata(&full).ok()?.is_dir() {
-        true => full.as_path(),
+    worktree_at(&place(cwd, raw))
+}
+
+/// The worktree that holds the existing file or folder `full`.
+fn worktree_at(full: &Path) -> Option<Checkout> {
+    let dir = match std::fs::metadata(full).ok()?.is_dir() {
+        true => full,
         false => full.parent()?,
     };
     git::discover_fast(dir).ok()
 }
 
-/// `raw` (absolute, or relative to `cwd`) as a repo-relative path: `None` when it does not
-/// exist or is outside the worktree, `Some(None)` for the worktree root itself.
+/// `raw` (`place`) as a repo-relative path: `None` when it does not exist or is outside the
+/// worktree, `Some(None)` for the worktree root itself.
 pub(crate) fn inside(c: &Checkout, cwd: &Path, raw: &str) -> Option<Option<String>> {
     if raw.is_empty() {
         return None;
     }
-    let full = git::identity(&cwd.join(raw)).ok()?;
+    let full = git::identity(&place(cwd, raw)).ok()?;
     if full == c.root {
         return Some(None);
     }
@@ -245,6 +316,7 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     params["session"] = json!(v["session_id"].as_str()?);
     params["agent"] = v["agent_id"].clone();
     params["tool"] = json!(tool);
+    params["pid"] = json!(claude_pid());
     let brief = matches!(tool, "Agent" | "Task");
     let method = if brief { "brief" } else { "hint" };
     let answer = ask_daemon(home, method, params, large, started)?;
@@ -425,6 +497,38 @@ pub(crate) fn followed(state: &State, session: &str) -> Option<Checkout> {
     git::discover_fast(Path::new(&root))
         .ok()
         .filter(|c| c.root == root)
+}
+
+/// Whether the MCP process of the Claude Code process `pid`, whose hooks now run as `session`,
+/// found the session followed when it started (`mcp::serves`, M6), as far as the hooks can
+/// tell (second look F1). A session `pid` started afresh, itself or through the `/clear`s that
+/// led to it, gave its MCP process a new id that no hook row could name yet: no, whatever the
+/// hooks have recorded since. Otherwise (a resumed session) the follow as it is now. Without
+/// `pid` this cannot be told: no.
+pub(crate) fn followed_at_start(state: &State, session: &str, pid: Option<i64>) -> bool {
+    let Some(pid) = pid else {
+        return false;
+    };
+    let mut s = session.to_string();
+    for _ in 0..CHAIN {
+        let first = state
+            .conn()
+            .query_row(
+                "SELECT source, parent FROM session_start
+                 WHERE session = ?1 AND pid = ?2 AND source IN ('startup', 'clear')
+                 ORDER BY id LIMIT 1",
+                params![s, pid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional();
+        match first {
+            Ok(Some((source, _))) if source == "startup" => return false,
+            Ok(Some((_, Some(parent)))) => s = parent,
+            Ok(_) => break,
+            Err(_) => return false,
+        }
+    }
+    followed(state, session).is_some()
 }
 
 /// Rows and known bytes through one route (the built-in tools, or the shell).
