@@ -708,3 +708,46 @@ fn daemon_stop_returns_once_the_process_is_gone() {
     held.join().unwrap();
     daemon.wait().unwrap();
 }
+
+/// S3 (fourth audit): the abstract socket on Linux has no access rules, so any local user can
+/// connect; the daemon closes another user's connection unanswered and logs it, and keeps
+/// serving its own user. Another uid can only be faked as root (as on linuxbox): one thread
+/// switches itself to `nobody` with the raw `setresuid` system call, which, unlike libc's
+/// wrapper, changes that thread only. Run as another user, only the same-user half runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_users_connection_is_refused() {
+    use interprocess::local_socket::traits::Stream as _;
+    use interprocess::local_socket::{GenericNamespaced, Stream, ToNsName};
+
+    let home = fresh_home("peer");
+    let _guard = Guard(home.clone());
+    let mut own = Client::connect_exe(&home, exe()).unwrap();
+    let pid = pid_of(&mut own);
+    // SAFETY: `geteuid` cannot fail and touches no memory.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("not root: another uid cannot be faked, only the same user was checked");
+        return;
+    }
+    let name = beacon::ipc::socket_name(&home);
+    let answer = std::thread::spawn(move || {
+        // SAFETY: the raw system call changes this thread's credentials only.
+        let set = unsafe { libc::syscall(libc::SYS_setresuid, 65534, 65534, 65534) };
+        assert_eq!(set, 0, "setresuid: {}", std::io::Error::last_os_error());
+        let mut conn = Stream::connect(name.to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+        // The daemon may have closed the connection before the request is written.
+        let _ = conn.write_all(b"{\"id\":1,\"method\":\"ui\"}\n");
+        let mut line = String::new();
+        let _ = BufReader::new(conn).read_line(&mut line);
+        line
+    })
+    .join()
+    .unwrap();
+    assert_eq!(answer, "", "another user got an answer");
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("refused a connection from uid 65534; the daemon runs as uid 0"),
+        "{log}"
+    );
+    assert_eq!(pid_of(&mut own), pid);
+}

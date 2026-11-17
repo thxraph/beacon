@@ -105,6 +105,7 @@ dependencies = [
  "gix",
  "globset",
  "interprocess",
+ "libc",
  "rayon",
  "rusqlite",
  "serde",
@@ -120,6 +121,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-sequel",
  "tree-sitter-typescript",
+ "widestring",
  "windows",
  "windows-sys",
 ]

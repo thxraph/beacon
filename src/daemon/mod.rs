@@ -135,6 +135,11 @@ pub fn run(
         }
         match conn {
             Ok(conn) => {
+                // Another user's connection is closed unanswered (S3, fourth audit).
+                if let Err(who) = crate::ipc::check_peer(&conn) {
+                    write_log(&state.log, &format!("refused a connection {who}"));
+                    continue;
+                }
                 let state = Arc::clone(&state);
                 std::thread::spawn(move || serve(&state, conn));
             }

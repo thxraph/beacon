@@ -27,19 +27,50 @@ fn name(home: &Path) -> io::Result<Name<'static>> {
 }
 
 /// Binds the home's name. Fails with `AddrInUse` when it is already bound: that is the
-/// single-instance lock.
+/// single-instance lock. On Windows the pipe allows the user and the system only; the default
+/// access list also lets every user, and anonymous callers, open it for reading.
 pub fn listen(home: &Path) -> io::Result<Listener> {
-    ListenerOptions::new()
-        .name(name(home)?)
-        .create_sync()
-        .map_err(|e| {
-            // Windows refuses a second first-instance pipe of the same name with access denied.
-            if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied {
-                io::Error::new(io::ErrorKind::AddrInUse, e)
-            } else {
-                e
-            }
-        })
+    let options = ListenerOptions::new().name(name(home)?);
+    #[cfg(windows)]
+    let options = {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+        let sddl = format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", crate::desktop::user_sid()?);
+        let sddl = widestring::U16CString::from_str(sddl).map_err(io::Error::other)?;
+        options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?)
+    };
+    options.create_sync().map_err(|e| {
+        // Windows refuses a second first-instance pipe of the same name with access denied.
+        if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied {
+            io::Error::new(io::ErrorKind::AddrInUse, e)
+        } else {
+            e
+        }
+    })
+}
+
+/// Whether an accepted connection comes from this user; `Err` says who it came from. On Linux
+/// the abstract socket has no access rules, so any local user can connect: the peer's
+/// effective uid (`SO_PEERCRED`, taken at connect) must be this process's (S3, fourth audit).
+/// On Windows the pipe's access list (`listen`) already admits this user and the system only.
+pub fn check_peer(conn: &Stream) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = conn;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use interprocess::local_socket::traits::Stream as _;
+        // SAFETY: `geteuid` cannot fail and touches no memory.
+        let own = unsafe { libc::geteuid() };
+        match conn.peer_creds().map(|c| c.euid()) {
+            Ok(Some(uid)) if uid == own => Ok(()),
+            Ok(Some(uid)) => Err(format!("from uid {uid}; the daemon runs as uid {own}")),
+            Ok(None) => Err("whose uid is unknown".into()),
+            Err(e) => Err(format!("whose credentials cannot be read: {e}")),
+        }
+    }
 }
 
 /// Connects to the home's daemon. Fails at once when nothing is listening; retries for up to
