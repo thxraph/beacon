@@ -189,6 +189,97 @@ fn ui_no_open_prints_an_address_that_serves_the_page() {
     assert_eq!((again.port, again.token), (page.port, page.token));
 }
 
+/// Starts the home's daemon the way any client does (not through `beacon ui`).
+fn start_plainly(home: &Path) {
+    let mut c = beacon::client::Client::connect_exe(home, exe()).unwrap();
+    c.call("ping", Value::Null).unwrap();
+}
+
+/// GET `/` with `token`: whether the page was served (true), refused (false), or nothing
+/// listens on the port (None).
+fn page_served(port: u16, token: &str) -> Option<bool> {
+    TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let host = format!("127.0.0.1:{port}");
+    let r = send(
+        port,
+        "GET",
+        &format!("/?t={token}"),
+        &[("Host", &host)],
+        b"",
+    );
+    Some(r.status == 200)
+}
+
+#[test]
+fn the_page_keeps_its_address_across_daemon_restarts() {
+    let (_dir, home) = folder("ui", "stable");
+    let _guard = Guard(home.clone());
+    // A daemon nobody asked for the page serves none and remembers none.
+    start_plainly(&home);
+    assert!(!beacon::ui::remembered(&home).exists());
+    let page = open(&home);
+    let log = || std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(!log().contains(&page.token), "the token is in the log");
+
+    // Stopped, then started by a plain client: the same address works, the old token too.
+    common::stop(&home);
+    assert_eq!(page_served(page.port, &page.token), None);
+    start_plainly(&home);
+    assert_eq!(page_served(page.port, &page.token), Some(true));
+    assert_eq!(page_served(page.port, &"0".repeat(64)), Some(false));
+    assert!(page.api("repo.list", json!({}))["repos"].is_array());
+    let r = send(
+        page.port,
+        "POST",
+        "/api/repo.list",
+        &[
+            ("Host", &page.host()),
+            ("Content-Type", "application/json"),
+            ("X-Beacon-Token", &"0".repeat(64)),
+        ],
+        b"{}",
+    );
+    assert_eq!(r.status, 403, "{}", r.body);
+    let again = open(&home);
+    assert_eq!((again.port, &again.token), (page.port, &page.token));
+    assert!(!log().contains(&page.token), "the token is in the log");
+
+    // Deleting the remembered file stops serving the page from the next start on.
+    std::fs::remove_file(beacon::ui::remembered(&home)).unwrap();
+    common::stop(&home);
+    start_plainly(&home);
+    assert_eq!(page_served(page.port, &page.token), None);
+}
+
+#[test]
+fn a_taken_port_is_replaced_and_the_new_one_remembered() {
+    let (_dir, home) = folder("ui", "taken");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    common::stop(&home);
+    let squatter = std::net::TcpListener::bind(("127.0.0.1", page.port)).unwrap();
+    start_plainly(&home);
+    let moved = open(&home);
+    assert_ne!(moved.port, page.port);
+    assert_eq!(moved.token, page.token);
+    assert_eq!(page_served(moved.port, &moved.token), Some(true));
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(
+        log.contains(&format!("ui port {} is not free", page.port)),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("ui listening on 127.0.0.1:{}", moved.port)),
+        "{log}"
+    );
+
+    // The new port is the one remembered: the next start serves it although the old is free.
+    drop(squatter);
+    common::stop(&home);
+    start_plainly(&home);
+    assert_eq!(page_served(moved.port, &moved.token), Some(true));
+}
+
 /// Owned request headers.
 type Headers<'a> = Vec<(&'a str, String)>;
 

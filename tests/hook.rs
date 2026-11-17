@@ -727,12 +727,17 @@ fn pre_tool_gives_up_on_a_daemon_that_does_not_answer() {
     std::fs::create_dir_all(&home).unwrap();
     let h = home.clone();
     let thread = std::thread::spawn(move || {
-        beacon::daemon::run(&h, Default::default(), |method, _| {
-            if method == "hint" {
-                std::thread::sleep(std::time::Duration::from_secs(8));
-            }
-            Ok(json!("a late note"))
-        })
+        beacon::daemon::run(
+            &h,
+            Default::default(),
+            |method, _| {
+                if method == "hint" {
+                    std::thread::sleep(std::time::Duration::from_secs(8));
+                }
+                Ok(json!("a late note"))
+            },
+            || {},
+        )
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while Client::connect_existing(&home).unwrap().is_none() {
