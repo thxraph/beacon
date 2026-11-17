@@ -748,7 +748,8 @@ fn a_session_outside_git_with_several_listed_repos_below_is_told_which() {
     );
     assert_eq!(
         lines[2],
-        "Read or search any file in the repo you work in, then call again; Beacon follows that repo."
+        "Read a file of the repo you work in, or search with a path inside it, then call again; \
+         Beacon follows that repo."
     );
     mcp.finish();
 }
@@ -818,7 +819,7 @@ fn m6_a_folder_outside_git_gets_tools_only_when_beacon_can_answer_there() {
 
 fn unfollowed() -> &'static str {
     "The session's folder is not in a git repo; Beacon follows the repo the session works in \
-     once the session has read, searched or edited a file there."
+     once the session has read or edited a file there, or searched with a path inside it."
 }
 
 /// A folder whose only listed repo below is paused is served as the paused repo is: no rule
@@ -989,8 +990,8 @@ fn m1_a_read_from_the_parent_folder_makes_beacon_follow_the_repo() {
     let r = mcp.call(2, "locate", json!({"query": "postTitle"}));
     assert!(
         text(&r).ends_with(
-            "\nRead or search any file in the repo you work in, then call again; Beacon follows \
-             that repo."
+            "\nRead a file of the repo you work in, or search with a path inside it, then call \
+             again; Beacon follows that repo."
         ),
         "{r}"
     );
@@ -1041,6 +1042,49 @@ fn m2_a_compact_in_a_folder_outside_git_forgets_what_read_served() {
     let r = mcp.call(4, "read", json!({"target": "src/cart.ts:6-8"}));
     assert!(from(&r, &repo).starts_with(&served), "{r}");
     mcp.finish();
+}
+
+/// Second look F3: a clear or compact in a session whose folder is in no repo forgets only that
+/// session and the sessions its `/clear` chain links to, never another session's ranges, and
+/// nothing at all where Beacon does not serve the session (no served repo below, no follow).
+#[test]
+fn f3_a_clear_outside_git_forgets_only_its_own_chain() {
+    let (dir, repo, home) = setup("f3");
+    let _guard = Guard(home.clone());
+    list(&home, &[(&repo, false)]);
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
+    let served = format!("src/cart.ts:6-8  [{hash}]\n  total()");
+    let target = json!({"target": "src/cart.ts:6-8"});
+    // Session `x` works inside the repo and was served the range.
+    let mut x = Mcp::start(&repo, &home, Some("x"));
+    x.initialize();
+    assert!(text(&x.call(2, "read", target.clone())).starts_with(&served));
+    let x_kept = |x: &mut Mcp, id: u64| {
+        let r = x.call(id, "read", target.clone());
+        assert!(text(&r).contains("already served"), "{r}");
+    };
+    x_kept(&mut x, 3);
+    // A compact in a folder Beacon does not serve, of another session and of `x` itself.
+    started(&home, "y", &empty, "compact", 501);
+    x_kept(&mut x, 4);
+    started(&home, "x", &empty, "compact", 502);
+    x_kept(&mut x, 5);
+    // A session in the folder above the repo, cleared: it and the session before it are
+    // forgotten, `x` is not.
+    started(&home, "s1", &dir, "startup", 77);
+    let mut s1 = Mcp::start(&dir, &home, Some("s1"));
+    s1.initialize();
+    assert!(from(&s1.call(2, "read", target.clone()), &repo).starts_with(&served));
+    let r = s1.call(3, "read", target.clone());
+    assert!(from(&r, &repo).contains("already served"), "{r}");
+    started(&home, "s2", &dir, "clear", 77);
+    let r = s1.call(4, "read", target.clone());
+    assert!(from(&r, &repo).starts_with(&served), "{r}");
+    x_kept(&mut x, 6);
+    s1.finish();
+    x.finish();
 }
 
 /// Fourth audit M3: after `/clear` the hooks get a new session id while the MCP process keeps

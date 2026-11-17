@@ -176,6 +176,101 @@ fn session_start_prints_nothing_without_a_handoff_or_a_repo_or_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Second look F2: from a folder in no repo, the post-tool hook finds the repo of `cd <repo> &&
+/// ...` and `cd <repo>; ...` (the rest taken from there), of quoted paths with spaces, of
+/// `~/...` (the user's home folder), and on Windows of Git Bash's `/c/...`. A Grep or Glob
+/// without a path names nothing and writes no row.
+#[test]
+fn f2_post_tool_outside_git_follows_cd_quotes_home_and_git_bash_paths() {
+    let (dir, repo, home) = setup("f2");
+    let spaced = dir.join("my repo");
+    common::init(&spaced);
+    common::write(&spaced, "src/a b.ts", CONTENT);
+    git(&spaced, &["add", "."]);
+    git(&spaced, &["commit", "-q", "-m", "one"]);
+    // `~` is the user's home folder: on Linux `HOME`, set here to the test's folder; on Windows
+    // the profile folder, which holds the temp folder on most machines.
+    let user_home = if cfg!(windows) {
+        dirs::home_dir().unwrap()
+    } else {
+        dir.clone()
+    };
+    let bash = |cmd: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
+            .args(["hook", "post-tool"])
+            .env("BEACON_HOME", &home)
+            .env("HOME", &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = post_input(
+            "f2",
+            &dir,
+            "Bash",
+            json!({ "command": cmd }),
+            json!({"stdout": ""}),
+        );
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    };
+    let (sp, rp) = (s(&spaced), s(&repo));
+    bash(&format!("cd \"{sp}\" && grep -rn FILE_CONTENT src"));
+    bash(&format!("cd '{sp}'; cat \"src/a b.ts\""));
+    bash(&format!("cat \"{sp}/src/a b.ts\""));
+    let mut want = vec![
+        (discover(&spaced).unwrap().root, Some("src".to_string())),
+        (
+            discover(&spaced).unwrap().root,
+            Some("src/a b.ts".to_string()),
+        ),
+        (
+            discover(&spaced).unwrap().root,
+            Some("src/a b.ts".to_string()),
+        ),
+    ];
+    let app = Some("src/app.ts".to_string());
+    if let Ok(rel) = repo.strip_prefix(&user_home) {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        bash(&format!("cat ~/{rel}/src/app.ts"));
+        want.push((discover(&repo).unwrap().root, app.clone()));
+    }
+    if cfg!(windows) {
+        let unix = rp.replace('\\', "/");
+        let git_bash = format!("/{}{}", unix[..1].to_lowercase(), &unix[2..]);
+        bash(&format!("head -5 {git_bash}/src/app.ts"));
+        want.push((discover(&repo).unwrap().root, app));
+    }
+    for tool in ["Grep", "Glob"] {
+        let input = json!({"pattern": "FILE_CONTENT"});
+        let out = hook(
+            &home,
+            "post-tool",
+            &post_input("f2", &dir, tool, input, json!({})),
+        );
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
+    let conn = Connection::open(home.join("state.db")).unwrap();
+    let got: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT worktree, path FROM touch ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(got, want);
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn post_tool_records_paths_and_sizes_only() {
     let (dir, repo, home) = setup("post");
@@ -672,6 +767,71 @@ fn m1_pre_tool_from_a_folder_outside_git_uses_the_repo_of_the_path() {
         [(root.clone(), Some("agent-3".to_string())), (root, None)]
     );
     drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Second look F1: a session whose folder is in no repo and has no served repo below gets no
+/// tools from its MCP process, so the pre-tool hook names none: no note beside a search or a
+/// whole read in a repo elsewhere, also once the hooks followed the session there and after a
+/// `/clear`, and no brief. A session the hooks followed before its process started (a resumed
+/// one, which has no start row in that process) has the tools, and gets the note.
+#[test]
+fn f1_pre_tool_names_no_tools_where_the_session_has_none() {
+    let (dir, repo, home) = pre_setup("pre-f1");
+    let _guard = common::Guard(home.clone());
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let pid = 4321;
+    let run = |event: &str, input: String| {
+        common::hook_in(&home, event, &input, common::HOOK_WAIT, Some(pid))
+    };
+    let ask = |session: &str, tool: &str, input: &Value| {
+        let out = run(
+            "pre-tool",
+            pre_input(session, None, &empty, tool, input.clone()),
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        (!text.is_empty()).then(|| serde_json::from_str::<Value>(&text).unwrap())
+    };
+    let start = |session: &str, source: &str| {
+        let input = json!({"session_id": session, "cwd": s(&empty),
+            "hook_event_name": "SessionStart", "source": source});
+        run("session-start", input.to_string());
+    };
+    let grep = json!({"pattern": "formatRow", "path": s(&repo.join("packages"))});
+    let big = json!({"file_path": s(&repo.join("packages/users/src/big.ts"))});
+    let prompt = format!(
+        "Look at `formatRow` in {}",
+        s(&repo.join("packages/users/src/service.ts"))
+    );
+    let agent = json!({"prompt": prompt, "description": "Look"});
+    start("f1", "startup");
+    assert_eq!(ask("f1", "Grep", &grep), None);
+    assert_eq!(ask("f1", "Read", &big), None);
+    // The hooks follow the session into the repo; its MCP process still has no tools.
+    run(
+        "post-tool",
+        post_input("f1", &empty, "Read", big.clone(), json!({})),
+    );
+    assert_eq!(ask("f1", "Grep", &grep), None);
+    assert_eq!(ask("f1", "Agent", &agent), None);
+    start("f1-cleared", "clear");
+    run(
+        "post-tool",
+        post_input("f1-cleared", &empty, "Read", big.clone(), json!({})),
+    );
+    assert_eq!(ask("f1-cleared", "Grep", &grep), None);
+    // A resumed session the hooks had followed before.
+    run(
+        "post-tool",
+        post_input("r1", &empty, "Read", big.clone(), json!({})),
+    );
+    let note = note_of(ask("r1", "Grep", &grep));
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.starts_with("Beacon knows formatRow:")),
+        "{note:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

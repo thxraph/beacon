@@ -137,14 +137,14 @@ fn serves(home: &Path, cwd: &str, session: Option<&str>) -> bool {
         let Ok(list) = list else {
             return true;
         };
-        let below = crate::ops::listed_below(&list, cwd);
-        return below.iter().any(|(_, served)| *served)
-            || session.is_some_and(|s| {
+        return crate::ops::offers_tools(&list, cwd, || {
+            session.is_some_and(|s| {
                 crate::state::State::open_read_only(&home.join("state.db"))
                     .ok()
                     .flatten()
                     .is_some_and(|state| crate::hook::followed(&state, s).is_some())
-            });
+            })
+        });
     };
     list.map_or(true, |l| l.serves(&c.common_dir))
 }

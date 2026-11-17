@@ -150,26 +150,37 @@ pub fn stdout(out: &Output) -> String {
 
 /// Stops the home's daemon, if any, and asserts its process exits within ten seconds.
 pub fn stop(home: &Path) {
-    let Ok(Some(mut c)) = Client::connect_existing(home) else {
-        return;
-    };
-    let Ok(ping) = c.call("ping", Value::Null) else {
-        return;
-    };
+    if let Some(pid) = shut_down(home) {
+        panic!("daemon {pid} did not exit");
+    }
+}
+
+/// Asks the home's daemon, if one answers, to shut down, and waits up to ten seconds for its
+/// process to exit; its pid when it is still running then. Never panics.
+fn shut_down(home: &Path) -> Option<u32> {
+    let mut c = Client::connect_existing(home).ok()??;
+    let ping = c.call("ping", Value::Null).ok()?;
     let _ = c.call("shutdown", Value::Null);
-    let pid = ping["pid"].as_u64().unwrap() as u32;
+    let pid = ping["pid"].as_u64()? as u32;
     let deadline = Instant::now() + Duration::from_secs(10);
     while is_alive(pid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!is_alive(pid), "daemon {pid} did not exit");
+    is_alive(pid).then_some(pid)
 }
 
-/// Stops the home's daemon when dropped and asserts its process exited.
+/// Stops the home's daemon when dropped and asserts its process exited. When the test is
+/// already panicking it only stops it: a second panic would abort the test binary, and every
+/// other test's daemon with no guard run would be left behind (a daemon started outside the
+/// caller's job outlives the test run).
 pub struct Guard(pub PathBuf);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        stop(&self.0);
+        if std::thread::panicking() {
+            let _ = shut_down(&self.0);
+        } else {
+            stop(&self.0);
+        }
     }
 }
