@@ -15,6 +15,24 @@ pub fn exe() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_beacon"))
 }
 
+/// Spawns `cmd`, whose program is a copy of the binary a test has just written. On Linux a
+/// process another test thread forks in the meantime briefly holds the copy's write handle,
+/// and exec then fails with "Text file busy"; that passes within milliseconds, so retry.
+pub fn spawn_copy(cmd: &mut Command) -> std::process::Child {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => return r.unwrap(),
+        }
+    }
+}
+
 /// Runs the built binary in `dir` with the Beacon home `home`.
 pub fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(exe())

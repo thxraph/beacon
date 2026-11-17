@@ -486,16 +486,16 @@ fn a_replaced_daemon_has_exited_before_the_new_one_starts() {
         .unwrap()
         .set_modified(day_ago)
         .unwrap();
-    let mut old = Command::new(&old_exe)
-        .arg("daemon")
-        .current_dir(&home)
-        .env("BEACON_HOME", &home)
-        .env("BEACON_TEST_SLEEP", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut old = common::spawn_copy(
+        Command::new(&old_exe)
+            .arg("daemon")
+            .current_dir(&home)
+            .env("BEACON_HOME", &home)
+            .env("BEACON_TEST_SLEEP", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     assert!(wait_for(|| Client::connect_existing(&home)
         .unwrap()
         .is_some()));

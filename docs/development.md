@@ -49,6 +49,7 @@ Use `--release`: a debug build's times say little about the daemon users run.
 - Shell commands used in tests must exist on both systems.
 - To hold a request in a real daemon (a stopping daemon finishing a request, a page request during a shutdown), start it with `BEACON_TEST_SLEEP` set: its method `test.sleep` with `{"ms": N}` sleeps N milliseconds. Without the variable the method does not exist.
 - `BEACON_TEST_HOOK_WAIT_MS` (tests only, not a setting): how long `beacon hook pre-tool` waits for the daemon, in milliseconds, instead of its fixed 150 ms. Tests that assert a note or a brief set it long (`common::HOOK_WAIT`, 10 s), so a machine busy with other builds does not make the hook give up; the tests of giving up run without it.
+- A test that copies the binary and runs the copy starts it through `common::spawn_copy`: on Linux a process another test thread forks at that moment briefly holds the copy's write handle, and the start fails with "Text file busy" (seen on 2026-11-17 in about half the full runs); the helper retries for up to 5 s.
 - Windows quirk: removing a worktree whose folder is the current directory of a running shell fails with "Permission denied". Leave the folder before removing it.
 
 ## The page in headless Edge
