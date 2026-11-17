@@ -171,7 +171,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
 - `src/locate.rs`: ranked pointers for a query from one worktree's view, cut to the budget.
 - `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines.
-- `src/read.rs`: the source lines for one or several pointers or symbols, following stale pointers to the moved symbol.
+- `src/read.rs`: the source lines for one or several pointers, paths or symbols, following stale pointers to the moved symbol.
 - `src/served.rs`: session dedup: the line ranges `read` sent each session, in the daemon's memory, and `forget`.
 - `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, each worktree's profile and modules kept in memory, and the ledger row per call.
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
