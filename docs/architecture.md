@@ -580,9 +580,10 @@ Runs inside a git worktree and prints one or more lines per step.
    - `[exclude]`: always `never_index = [".env*", "**/.env*", "**/*.pem", "**/secrets/**"]` and `search = ["**/*.min.*"]`.
 2. **Index.** The daemon's `index` method for the worktree; its summary lines are printed.
 3. **Agent integration**, skipped with one line under `--no-install`. A line says the routing rule needs nothing installed: it is the MCP server's `instructions` (decision 0010).
-4. `done. Check with: beacon doctor`.
+4. **The CLAUDE.md section** (`src/claude_md.rs`, decision [0042](decisions/0042-offer-the-claude-md-section.md)), skipped under `--no-install` and `--no-claude-md`; see [below](#the-claudemd-section).
+5. `done. Check with: beacon doctor`.
 
-`beacon init --uninstall` runs only the install step in reverse, and works outside a repo.
+`beacon init --uninstall` runs only the install step and the CLAUDE.md step in reverse, and works outside a repo.
 
 ### The Claude Code files
 
@@ -616,6 +617,16 @@ The hooks use the exec form (`command` plus `args`) so that a Windows path with 
 
 Claude Code itself rewrites `.claude.json` while it runs; install with no session open.
 
+### The CLAUDE.md section
+
+`assets/claude-md-section.md` (embedded with `include_str!`) is the text: Beacon's `locate` and `read` are the required way to find and open code when its tools are there, for subagents too. Its file is `<claude dir>/CLAUDE.md` (`~/.claude/CLAUDE.md` by default, inside `--claude-dir` or `CLAUDE_CONFIG_DIR` when given), which Claude Code reads in every session of every project. Installed, it sits between the lines `<!-- beacon:start -->` and `<!-- beacon:end -->`. No other command and no daemon path writes the file.
+
+- **Found** by the first line that is `<!-- beacon:start -->` and the first `<!-- beacon:end -->` after it; a start without an end is a `PROBLEM` and the file is left alone. Without markers, a line equal to the section's heading (outside fenced code) is a hand-written copy, running to its last non-blank line before the next `# ` heading outside fenced code.
+- **Asked separately**, after the settings question, default No: it prints the file, why, and the whole marked text, then `Add this section to <file>? [y/N]`. Only `y` or `yes` (any case) writes; without a terminal nothing is asked or written. `--yes` does not answer it; `--claude-md` writes without it.
+- **What a yes writes:** a missing file is created holding the block; otherwise the block is appended after one blank line (a final line ending is added first if missing). Markers with another text: the lines that differ are printed (`- ` old, `+ ` new, after the common first and last lines) and `Update Beacon's section in <file>? [y/N]` replaces what lies from the start marker to the end marker. Markers with this build's text: `is current; unchanged`, no question. A hand-written copy: its line range is printed with the marked text and `Replace lines A-B of <file> with it? [y/N]`; `--claude-md` replaces it and says so; it is never appended beside.
+- **Writing** keeps every byte outside the replaced range and writes the block with the file's line ending (that of its first line). The file is read again before the write and not written if it changed meanwhile; the write goes through `settings::replace`: a temp file beside it (following a symlink) with its permissions, renamed over it.
+- **Uninstall** prints the block's lines and asks `Remove Beacon's section from <file>? [Y/n]` (default Yes: it removes only what Beacon added); `--yes` removes without asking, `--no-claude-md` leaves it, no terminal removes nothing. It removes the lines from the start marker through the end marker, and the blank line before them when the block ends the file (the one an append added). A file that held only the block is left empty. A hand-written copy is never touched.
+
 ### `beacon doctor`
 
 Prints `ok  <what>` or `PROBLEM  <what>: <how to fix>` per check (plus `note:` lines that are not problems), and exits 1 if any check failed, else 0. It changes nothing apart from starting the daemon, and takes `--claude-dir` like `init`.
@@ -626,6 +637,7 @@ Prints `ok  <what>` or `PROBLEM  <what>: <how to fix>` per check (plus `note:` l
 - Inside a git worktree, from the daemon's `status` and `profile::find`: whether it was ever indexed and how many contents are not yet indexed (with a note per untracked folder the last sync left out); the profile that applies (`no profile` is a problem), that it parses, its adapter and module count (zero modules with an adapter is a problem), and that `[schema] source`, when named, is a file of the worktree. Outside one these are skipped with one line.
 - `mcpServers.beacon` exists, is a Beacon entry (runs `beacon` with exactly `serve --mcp`), and its command is an existing file; a note when it is not this executable.
 - A Beacon `SessionStart` handler exists and its matcher does not let `resume` through; a Beacon `PostToolUse` handler exists with `"async": true`; exactly one Beacon `PreToolUse` handler exists and its group is the one `init` writes (matcher `Bash|PowerShell|Grep|Read|Agent|Task`, not `async`, `timeout` 5), so `doctor` says ok exactly when `init` would leave it alone, and names what differs (installed twice, in the background, the timeout, the matcher); every Beacon handler's executable is an existing file.
+- Beacon's CLAUDE.md section, never a problem since it is optional: `ok` when it is between the markers with this build's text; a `note:` when its text is older (run `beacon init` to update it), when only a hand-written copy without markers is there, when there is none, or when the file cannot be read.
 
 ## What comes next (from the spec)
 

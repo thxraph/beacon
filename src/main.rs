@@ -42,12 +42,15 @@ fn main() {
             yes,
             no_install,
             uninstall,
+            claude_md,
+            no_claude_md,
         } => {
             let opts = beacon::init::Options {
                 claude_dir,
                 yes,
                 no_install,
                 uninstall,
+                claude_md: (claude_md || no_claude_md).then_some(claude_md),
             };
             exit_on_error("init", beacon::init::run(&opts))
         }

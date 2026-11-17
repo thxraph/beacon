@@ -4,6 +4,7 @@
 
 mod common;
 
+use beacon::claude_md::{self, END, Mode, SECTION, START};
 use beacon::git::{Checkout, discover};
 use beacon::init::profile_step;
 use beacon::note::{self, Kind};
@@ -1156,5 +1157,325 @@ fn install_then_uninstall_in_an_empty_folder_leaves_nothing() {
     for file in ["settings.json", ".claude.json"] {
         assert_eq!(read_json(&claude.join(file)), json!({}), "{file}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- Beacon's section in CLAUDE.md (decision 0042) ---
+
+/// The marked block as `init` writes it, with `nl` line endings and no final line ending.
+fn block(nl: &str) -> String {
+    let mut s = format!("{START}{nl}");
+    for line in SECTION.lines() {
+        s.push_str(line);
+        s.push_str(nl);
+    }
+    s.push_str(END);
+    s
+}
+
+fn read_text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// Runs the install step with `answer` typed at a terminal; returns what it printed.
+fn section(file: &Path, mode: Mode, answer: &str) -> String {
+    let mut out = Vec::new();
+    claude_md::install(file, mode, &mut answer.as_bytes(), true, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// Runs the uninstall step with `answer` typed at a terminal; returns what it printed.
+fn unsection(file: &Path, yes: bool, answer: &str) -> String {
+    let mut out = Vec::new();
+    claude_md::uninstall(file, yes, &mut answer.as_bytes(), true, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+const MINE: &str = "# My rules\n\nUse tabs.\n";
+
+/// A copy of the section written by hand, without markers, with a fenced `#` line inside.
+const HAND: &str = "# Finding and opening code: use Beacon\n\n- **Find with `locate`**.\n\n```sh\n# a comment, not a heading\ngrep x\n```\n";
+
+#[test]
+fn the_claude_md_question_defaults_to_no_and_y_appends() {
+    let dir = folder("md-ask");
+    let file = dir.join("claude").join("CLAUDE.md");
+    // No file: Enter, `n`, anything else and no answer at all write nothing.
+    for answer in ["\n", "n\n", "sure\n", ""] {
+        let said = section(&file, Mode::Ask, answer);
+        assert!(said.contains(SECTION), "{said}");
+        assert!(said.contains(START) && said.contains(END), "{said}");
+        assert!(
+            said.contains(&format!("Add this section to {}? [y/N]", file.display())),
+            "{said}"
+        );
+        assert!(said.contains("beacon init --claude-md"), "{said}");
+        assert!(!file.exists(), "{answer:?}");
+    }
+    // `y` creates the file (and its folder) with the block only.
+    let said = section(&file, Mode::Ask, "y\n");
+    assert!(
+        said.contains(&format!("created {}", file.display())),
+        "{said}"
+    );
+    assert_eq!(read_text(&file), format!("{}\n", block("\n")));
+    // In an existing file: appended after one blank line, the rest kept.
+    std::fs::write(&file, MINE).unwrap();
+    let said = section(&file, Mode::Ask, "yes\n");
+    assert!(said.contains("appended Beacon's section"), "{said}");
+    assert_eq!(read_text(&file), format!("{MINE}\n{}\n", block("\n")));
+    // A file without a final line ending gets one, then the blank line.
+    std::fs::write(&file, "# My rules").unwrap();
+    section(&file, Mode::Ask, "Y\n");
+    assert_eq!(read_text(&file), format!("# My rules\n\n{}\n", block("\n")));
+    // Without a terminal nothing is read or written.
+    std::fs::write(&file, MINE).unwrap();
+    let mut out = Vec::new();
+    claude_md::install(&file, Mode::Ask, &mut "y\n".as_bytes(), false, &mut out).unwrap();
+    assert_eq!(read_text(&file), MINE);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_claude_md_section_is_updated_between_its_markers_or_left_unchanged() {
+    let dir = folder("md-update");
+    let file = dir.join("CLAUDE.md");
+    let before = "# Mine\n\nA.\n\n";
+    let after = "\n\n# After\n\nB.\n";
+    let old = format!("{START}\n# Finding and opening code: use Beacon\n\nAn older text.\n{END}");
+    let text = format!("{before}{old}{after}");
+    std::fs::write(&file, &text).unwrap();
+    // Asked, and No: nothing changes; the summary names the lines that differ.
+    let said = section(&file, Mode::Ask, "\n");
+    assert!(said.contains("  - An older text."), "{said}");
+    assert!(said.contains("  + - **Find with `locate`**"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "Update Beacon's section in {}? [y/N]",
+            file.display()
+        )),
+        "{said}"
+    );
+    assert_eq!(read_text(&file), text);
+    // `y`: replaced between the markers, the rest byte for byte.
+    let said = section(&file, Mode::Ask, "y\n");
+    assert!(said.contains("updated Beacon's section"), "{said}");
+    assert_eq!(read_text(&file), format!("{before}{}{after}", block("\n")));
+    // Again: unchanged, nothing asked, nothing written.
+    let bytes = std::fs::read(&file).unwrap();
+    let said = section(&file, Mode::Ask, "");
+    assert!(said.contains("is current; unchanged"), "{said}");
+    assert!(!said.contains("[y/N]"), "{said}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    // `--claude-md` updates without the question.
+    std::fs::write(&file, &text).unwrap();
+    let said = section(&file, Mode::Write, "");
+    assert!(!said.contains("[y/N]"), "{said}");
+    assert!(said.contains("updated Beacon's section"), "{said}");
+    assert_eq!(read_text(&file), format!("{before}{}{after}", block("\n")));
+    // A start marker without an end marker is reported and left alone.
+    let broken = format!("{before}{START}\nhalf\n");
+    std::fs::write(&file, &broken).unwrap();
+    let mut out = Vec::new();
+    let r = claude_md::install(&file, Mode::Write, &mut "".as_bytes(), true, &mut out);
+    assert!(r.is_err());
+    assert!(String::from_utf8(out).unwrap().contains("PROBLEM"));
+    assert_eq!(read_text(&file), broken);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_hand_written_copy_is_replaced_only_on_consent() {
+    let dir = folder("md-hand");
+    let file = dir.join("CLAUDE.md");
+    let before = "# Mine\n\nA.\n\n";
+    let after = "\n# After\n\nB.\n";
+    let text = format!("{before}{HAND}{after}");
+    let replaced = format!("{before}{}\n{after}", block("\n"));
+    std::fs::write(&file, &text).unwrap();
+    // No: nothing written, and no second copy appended.
+    let said = section(&file, Mode::Ask, "\n");
+    assert!(
+        said.contains("without Beacon's markers (lines 5-12)"),
+        "{said}"
+    );
+    assert!(said.contains(SECTION), "{said}");
+    assert!(
+        said.contains(&format!(
+            "Replace lines 5-12 of {} with it? [y/N]",
+            file.display()
+        )),
+        "{said}"
+    );
+    assert_eq!(read_text(&file), text);
+    // `y`: the copy (up to the next heading, past the fenced `#` line) becomes the block.
+    let said = section(&file, Mode::Ask, "y\n");
+    assert!(said.contains("replaced the hand-written section"), "{said}");
+    assert_eq!(read_text(&file), replaced);
+    // `--claude-md`: replaced without the question, and said so.
+    std::fs::write(&file, &text).unwrap();
+    let said = section(&file, Mode::Write, "");
+    assert!(!said.contains("[y/N]"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "replaced the hand-written section (lines 5-12) of {} with Beacon's marked section",
+            file.display()
+        )),
+        "{said}"
+    );
+    assert_eq!(read_text(&file), replaced);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uninstall_removes_only_the_marked_block() {
+    let dir = folder("md-uninstall");
+    let file = dir.join("CLAUDE.md");
+    // Appended, then removed on Enter (the default is Yes): the file is back byte for byte.
+    std::fs::write(&file, MINE).unwrap();
+    section(&file, Mode::Write, "");
+    let said = unsection(&file, false, "\n");
+    assert!(
+        said.contains(&format!(
+            "Remove Beacon's section from {}? [Y/n]",
+            file.display()
+        )),
+        "{said}"
+    );
+    assert!(said.contains("removed Beacon's section"), "{said}");
+    assert_eq!(read_text(&file), MINE);
+    // In the middle, with a hand-written copy after it: `n` keeps it, `--yes` removes only the
+    // block's lines.
+    let text = format!("# Mine\n\n{}\n\n{HAND}", block("\n"));
+    std::fs::write(&file, &text).unwrap();
+    unsection(&file, false, "n\n");
+    assert_eq!(read_text(&file), text);
+    let said = unsection(&file, true, "");
+    assert!(!said.contains("[Y/n]"), "{said}");
+    assert_eq!(read_text(&file), format!("# Mine\n\n\n{HAND}"));
+    // The hand-written copy is never removed.
+    let said = unsection(&file, true, "");
+    assert!(said.contains("no Beacon section"), "{said}");
+    assert!(said.contains("left alone"), "{said}");
+    assert_eq!(read_text(&file), format!("# Mine\n\n\n{HAND}"));
+    // Without a terminal and without --yes nothing is removed.
+    std::fs::write(&file, &text).unwrap();
+    let mut out = Vec::new();
+    claude_md::uninstall(&file, false, &mut "y\n".as_bytes(), false, &mut out).unwrap();
+    assert_eq!(read_text(&file), text);
+    // A file that held only the block is left empty; a missing file stays missing.
+    std::fs::remove_file(&file).unwrap();
+    section(&file, Mode::Write, "");
+    unsection(&file, true, "");
+    assert_eq!(read_text(&file), "");
+    std::fs::remove_file(&file).unwrap();
+    unsection(&file, true, "");
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_claude_md_section_keeps_the_files_line_endings() {
+    let dir = folder("md-crlf");
+    let file = dir.join("CLAUDE.md");
+    let mine = "# My rules\r\n\r\nUse tabs.\r\n";
+    std::fs::write(&file, mine).unwrap();
+    section(&file, Mode::Write, "");
+    assert_eq!(read_text(&file), format!("{mine}\r\n{}\r\n", block("\r\n")));
+    // An update between CRLF markers keeps CRLF.
+    let old =
+        format!("{mine}\r\n{START}\r\n# Finding and opening code: use Beacon\r\nOld.\r\n{END}\r\n");
+    std::fs::write(&file, &old).unwrap();
+    let said = section(&file, Mode::Write, "");
+    assert!(said.contains("updated Beacon's section"), "{said}");
+    assert_eq!(read_text(&file), format!("{mine}\r\n{}\r\n", block("\r\n")));
+    // Current in CRLF is current.
+    let said = section(&file, Mode::Ask, "");
+    assert!(said.contains("unchanged"), "{said}");
+    assert_eq!(
+        claude_md::state(&read_text(&file)).unwrap(),
+        claude_md::State::Current
+    );
+    unsection(&file, true, "");
+    assert_eq!(read_text(&file), mine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_writes_claude_md_only_with_its_flag_and_doctor_reports_it() {
+    let dir = folder("md-init");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    let file = claude.join("CLAUDE.md");
+    // `--yes` installs the settings and shows the section, but does not write it.
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(said.contains(SECTION), "{said}");
+    assert!(said.contains("beacon init --claude-md"), "{said}");
+    assert!(claude.join("settings.json").is_file());
+    assert!(!file.exists());
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(passed, "{said}");
+    assert!(
+        said.contains(&format!("note: no Beacon section in {}", file.display())),
+        "{said}"
+    );
+    // `--no-claude-md` skips the question; `--no-install` skips it too.
+    for args in [
+        &["init", "--yes", "--no-claude-md"][..],
+        &["init", "--no-install"],
+    ] {
+        let said = ok(beacon(&repo, &home, &claude, args));
+        assert!(!said.contains(SECTION), "{said}");
+        assert!(!file.exists());
+    }
+    // `--claude-md` writes it without a question (the settings question still goes unanswered).
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--claude-md"]));
+    assert!(
+        said.contains(&format!("created {}", file.display())),
+        "{said}"
+    );
+    assert_eq!(read_text(&file), format!("{}\n", block("\n")));
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(passed, "{said}");
+    assert!(
+        said.contains(&format!(
+            "ok  Beacon's section in {} is current",
+            file.display()
+        )),
+        "{said}"
+    );
+    // An older text: still not a problem, and doctor says how to update it.
+    let older = read_text(&file).replace("Do not give up on Beacon for that.", "Older.");
+    std::fs::write(&file, &older).unwrap();
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(passed, "{said}");
+    assert!(
+        said.contains("is older than this build's text: run beacon init to update it"),
+        "{said}"
+    );
+    // A hand-written copy: doctor says init offers to replace it.
+    std::fs::write(&file, HAND).unwrap();
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(passed, "{said}");
+    assert!(said.contains("without Beacon's markers"), "{said}");
+    // Uninstall: `--no-claude-md` leaves the section, `--yes` removes it.
+    std::fs::write(&file, &older).unwrap();
+    ok(beacon(
+        &repo,
+        &home,
+        &claude,
+        &["init", "--uninstall", "--yes", "--no-claude-md"],
+    ));
+    assert_eq!(read_text(&file), older);
+    let said = ok(beacon(
+        &repo,
+        &home,
+        &claude,
+        &["init", "--uninstall", "--yes"],
+    ));
+    assert!(said.contains("removed Beacon's section"), "{said}");
+    assert_eq!(read_text(&file), "");
     let _ = std::fs::remove_dir_all(&dir);
 }
