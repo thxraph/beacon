@@ -251,18 +251,51 @@ fn the_page_keeps_its_address_across_daemon_restarts() {
     assert_eq!(page_served(page.port, &page.token), None);
 }
 
+/// The port and token in `ui.json`.
+fn remembered(home: &Path) -> (u16, String) {
+    let v: Value =
+        serde_json::from_slice(&std::fs::read(beacon::ui::remembered(home)).unwrap()).unwrap();
+    (
+        v["port"].as_u64().unwrap() as u16,
+        v["token"].as_str().unwrap().to_string(),
+    )
+}
+
+/// S1 (fourth audit): a moved page gets a new token, so whatever took the old port, and was
+/// sent the old token by a bookmark or an open tab, holds a dead one. S7: new ports come from
+/// `ui::PORTS`, below the dynamic port ranges.
 #[test]
 fn a_taken_port_is_replaced_and_the_new_one_remembered() {
     let (_dir, home) = folder("ui", "taken");
     let _guard = Guard(home.clone());
     let page = open(&home);
+    assert!(beacon::ui::PORTS.contains(&page.port), "S7: {}", page.port);
     common::stop(&home);
     let squatter = std::net::TcpListener::bind(("127.0.0.1", page.port)).unwrap();
     start_plainly(&home);
     let moved = open(&home);
     assert_ne!(moved.port, page.port);
-    assert_eq!(moved.token, page.token);
+    assert!(
+        beacon::ui::PORTS.contains(&moved.port),
+        "S7: {}",
+        moved.port
+    );
+    assert_ne!(moved.token, page.token, "S1: the token outlived its port");
+    assert_eq!(remembered(&home), (moved.port, moved.token.clone()));
     assert_eq!(page_served(moved.port, &moved.token), Some(true));
+    assert_eq!(page_served(moved.port, &page.token), Some(false));
+    let r = send(
+        moved.port,
+        "POST",
+        "/api/fs.list",
+        &[
+            ("Host", &moved.host()),
+            ("Content-Type", "application/json"),
+            ("X-Beacon-Token", &page.token),
+        ],
+        b"{}",
+    );
+    assert_eq!(r.status, 403, "S1: {}", r.body);
     let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
     assert!(
         log.contains(&format!("ui port {} is not free", page.port)),
@@ -278,6 +311,74 @@ fn a_taken_port_is_replaced_and_the_new_one_remembered() {
     common::stop(&home);
     start_plainly(&home);
     assert_eq!(page_served(moved.port, &moved.token), Some(true));
+    assert_eq!(page_served(moved.port, &page.token), Some(false));
+}
+
+/// S5 (fourth audit): on Windows `ui.json` has an access list of its own allowing the user and
+/// the system only, inheriting nothing from its folder (which outside the user's profile can
+/// allow every user). Read with `icacls /save`, which writes it as SDDL.
+#[cfg(windows)]
+#[test]
+fn the_remembered_address_allows_the_user_and_the_system_only() {
+    let (dir, home) = folder("ui", "acl");
+    let _guard = Guard(home.clone());
+    open(&home);
+    let saved = dir.join("acl.txt");
+    let out = Command::new("icacls")
+        .arg(beacon::ui::remembered(&home))
+        .arg("/save")
+        .arg(&saved)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let raw = std::fs::read(&saved).unwrap();
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let sddl = text.lines().nth(1).unwrap_or_default().trim();
+    let who = Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    let who = String::from_utf8_lossy(&who.stdout);
+    let sid = who.trim().rsplit(',').next().unwrap().trim_matches('"');
+    assert!(sid.starts_with("S-1-"), "{who}");
+    let (flags, aces) = sddl.split_once('(').expect(&text);
+    assert!(flags.starts_with("D:P"), "not protected: {sddl}");
+    let mut aces: Vec<&str> = aces.trim_end_matches(')').split(")(").collect();
+    aces.sort();
+    let user = format!("A;;FA;;;{sid}");
+    let mut want = vec!["A;;FA;;;SY", user.as_str()];
+    want.sort();
+    assert_eq!(aces, want, "{sddl}");
+}
+
+/// S8 (fourth audit): a `ui.json` that does not parse, or holds port 0 or a token that is not
+/// 64 hex characters, counts as absent: the page gets a new port and token, written over it.
+#[test]
+fn a_malformed_remembered_address_is_treated_as_absent() {
+    let (_dir, home) = folder("ui", "malformed");
+    let _guard = Guard(home.clone());
+    let hex = "ab".repeat(32);
+    for text in [
+        "not json".to_string(),
+        json!({"port": 0, "token": hex}).to_string(),
+        json!({"port": 27000, "token": "xyz"}).to_string(),
+        json!({"port": 27000, "token": "g".repeat(64)}).to_string(),
+    ] {
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(beacon::ui::remembered(&home), &text).unwrap();
+        start_plainly(&home);
+        let page = open(&home);
+        assert_ne!(page.token, hex, "{text}");
+        assert_eq!(remembered(&home), (page.port, page.token.clone()), "{text}");
+        assert_eq!(page_served(page.port, &page.token), Some(true), "{text}");
+        common::stop(&home);
+    }
 }
 
 /// Owned request headers.
