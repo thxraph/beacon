@@ -323,15 +323,22 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
         // For tests only: with BEACON_TEST_SLEEP set, `test.sleep` holds a request `ms` long.
         let sleep = std::env::var_os("BEACON_TEST_SLEEP").is_some();
         let gate = std::sync::Arc::clone(&ops.gate);
-        return beacon::daemon::run(&home, gate, move |method, params| match method {
-            "ui" => beacon::ui::start(&ops).map(|url| json!({ "url": url })),
-            "test.sleep" if sleep => {
-                let ms = params["ms"].as_u64().unwrap_or_default();
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                Ok(json!(null))
-            }
-            _ => ops.handle(method, params),
-        });
+        // Once `beacon ui` was run for this home, every start serves the page again.
+        let page = std::sync::Arc::clone(&ops);
+        return beacon::daemon::run(
+            &home,
+            gate,
+            move |method, params| match method {
+                "ui" => beacon::ui::start(&ops).map(|url| json!({ "url": url })),
+                "test.sleep" if sleep => {
+                    let ms = params["ms"].as_u64().unwrap_or_default();
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    Ok(json!(null))
+                }
+                _ => ops.handle(method, params),
+            },
+            move || beacon::ui::resume(&page),
+        );
     }
     match beacon::client::Client::connect_existing(&home)? {
         Some(mut c) => {

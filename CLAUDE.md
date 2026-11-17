@@ -95,7 +95,7 @@ Read the doc that matches the task before changing code:
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page link |
 
 ## Session handoff
 
@@ -128,10 +128,10 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/home.rs`: Beacon's state folder: `BEACON_HOME` (an absolute path, else an error) or `~/.beacon`.
 - `src/ipc.rs`: the daemon's local socket name per Beacon home, and listen and connect through `interprocess`.
 - `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
-- `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process.
+- `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process; on Windows outside the caller's job (breakaway, else through WMI), inside it only when both fail.
 - `src/trace.rs`: the daemon's per-request timing lines (`BEACON_TRACE=1`).
 - `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first.
-- `examples/daemon_client.rs`: a short-lived client that `tests/daemon.rs` runs.
+- `examples/daemon_client.rs`: a short-lived client that `tests/daemon.rs` runs; with `--wait`, it waits on stdin before and after, so a test can put it in a job.
 - `tests/daemon.rs`: daemon lifecycle, protocol and client tests.
 - `src/git.rs`: finds a worktree and reads its index entries, working-tree changes and blobs through `gix`, read-only.
 - `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view).
@@ -153,14 +153,14 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/registry.rs`: `<home>/repos.toml`, the list of tracked repos: states, the unlisted policy, comment-keeping atomic writes.
 - `src/repo.rs`: the `repo.*` daemon methods behind `beacon repo` and the page, and their text for the command line.
 - `tests/repo.rs`: paused and ignored repos through the daemon, hooks and MCP; each `beacon repo` subcommand; caches after forget and remove.
-- `src/ui.rs`: `beacon ui`: the daemon's HTTP listener, its access rules, the page's API (`daemon`, `fs.list`).
+- `src/ui.rs`: `beacon ui`: the daemon's HTTP listener, its access rules, the page's API (`daemon`, `fs.list`), and the port and token remembered in `<home>/ui.json` and served again at every daemon start.
 - `src/stats.rs`: the `stats.*` daemon methods behind `beacon stats` and the page's statistics tabs, and their text.
 - `tests/stats.rs`: the `stats.*` methods against synthetic `state.db` rows, an index, baseline reports and bench results; `beacon stats`.
-- `src/desktop.rs`: opens the default browser and lists Windows drives (OS-specific).
+- `src/desktop.rs`: opens the default browser, lists Windows drives, and writes a file readable by the user only (OS-specific).
 - `assets/ui/`: the page: `index.html`, `app.css`, `app.js`, `favicon.svg`, embedded in the binary.
 - `assets/ui/graph.js`: the page's Graph tab: the `graph.*` answers drawn as SVG (layered module graph, a module's files in groups packed to the canvas, three-column file and symbol views) beside lists, each level's 3D scene with the `2D | 3D` switch, the repo map (3D only) and its impact and changed overlays.
 - `assets/ui/graph3d.js`: the Graph tab's 3D renderer in hand-written WebGL2: draws a scene it is handed (spheres, curved edges with pulses, shells, rings, labels), restyles it, orbit, zoom, picking of nodes, shells and names, the keyboard; knows nothing of the levels.
-- `tests/ui.rs`: the page and API over raw HTTP: access rules, headers, one full flow, `beacon ui --no-open`.
+- `tests/ui.rs`: the page and API over raw HTTP: access rules, headers, one full flow, `beacon ui --no-open`, the address kept across daemon restarts.
 - `tests/page/`: the page checks in headless Edge (Node 22, not `cargo test`): `run.js` (the runner), `checks.js`, `lib.js` (scratch home, driver), `gen.js` (synthetic repos), `speed/` (figures only).
 - `tests/init.rs`: profile proposals, install, update, uninstall and `doctor`, against temp homes and temp Claude folders.
 - `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.

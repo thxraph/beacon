@@ -30,21 +30,68 @@ const FORBIDDEN_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta chars
 prints. Run <code>beacon ui</code> to open it.</p></main><script src=\"/app.js\"></script>\
 </body></html>";
 
+/// The file in the home that remembers the page's port and token once `beacon ui` was run, so
+/// every later daemon start serves the page at the same address. It holds a secret.
+pub fn remembered(home: &Path) -> PathBuf {
+    home.join("ui.json")
+}
+
+/// The remembered port and token, if the file exists and holds both.
+fn recall(home: &Path) -> Option<(u16, String)> {
+    let v: Value = serde_json::from_slice(&std::fs::read(remembered(home)).ok()?).ok()?;
+    let port = u16::try_from(v["port"].as_u64()?)
+        .ok()
+        .filter(|&p| p != 0)?;
+    let token = v["token"].as_str()?;
+    let hex = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
+    hex.then(|| (port, token.to_string()))
+}
+
+/// At daemon start: serves the page again if `beacon ui` was run for this home before.
+pub fn resume(ops: &Arc<Ops>) {
+    if remembered(ops.home()).exists()
+        && let Err(e) = start(ops)
+    {
+        crate::daemon::write_log(&ops.home().join("daemon.log"), &format!("error: ui: {e:#}"));
+    }
+}
+
 /// The page's address, starting the listener the first time: `http://127.0.0.1:<port>/?t=<token>`.
+/// The port and token are the remembered ones when there are; a remembered port taken by
+/// something else is replaced by one the system picks.
 pub fn start(ops: &Arc<Ops>) -> Result<String> {
     let mut guard = ops.ui.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(url) = guard.as_ref() {
         return Ok(url.clone());
     }
-    let server = Server::http("127.0.0.1:0").map_err(|e| anyhow!("cannot listen: {e}"))?;
+    let log = ops.home().join("daemon.log");
+    let any = || Server::http("127.0.0.1:0").map_err(|e| anyhow!("cannot listen: {e}"));
+    let saved = recall(ops.home());
+    let (server, token) = match &saved {
+        Some((port, token)) => match Server::http(("127.0.0.1", *port)) {
+            Ok(server) => (server, token.clone()),
+            Err(e) => {
+                crate::daemon::write_log(&log, &format!("ui port {port} is not free: {e}"));
+                (any()?, token.clone())
+            }
+        },
+        None => {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).map_err(|e| anyhow!("no random token: {e}"))?;
+            (any()?, bytes.iter().map(|b| format!("{b:02x}")).collect())
+        }
+    };
     let port = server
         .server_addr()
         .to_ip()
         .context("the listener has no port")?
         .port();
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow!("no random token: {e}"))?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if saved.as_ref() != Some(&(port, token.clone())) {
+        let text = json!({"port": port, "token": token}).to_string();
+        if let Err(e) = crate::desktop::write_private(&remembered(ops.home()), text.as_bytes()) {
+            crate::daemon::write_log(&log, &format!("error: cannot remember the ui address: {e}"));
+        }
+    }
     let url = format!("http://127.0.0.1:{port}/?t={token}");
     let listener = Arc::new(Listener {
         ops: Arc::clone(ops),
@@ -57,10 +104,7 @@ pub fn start(ops: &Arc<Ops>) -> Result<String> {
             std::thread::spawn(move || listener.serve(req));
         }
     });
-    crate::daemon::write_log(
-        &ops.home().join("daemon.log"),
-        &format!("ui listening on 127.0.0.1:{port}"),
-    );
+    crate::daemon::write_log(&log, &format!("ui listening on 127.0.0.1:{port}"));
     *guard = Some(url.clone());
     Ok(url)
 }

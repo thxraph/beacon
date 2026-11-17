@@ -196,12 +196,17 @@ impl InProcess {
         let home = fresh_home(name);
         let h = home.clone();
         let thread = std::thread::spawn(move || {
-            beacon::daemon::run(&h, Default::default(), |method, params| match method {
-                "echo" => Ok(params),
-                "fail" => anyhow::bail!("it failed"),
-                "boom" => panic!("handler blew up"),
-                _ => anyhow::bail!("unknown method {method}"),
-            })
+            beacon::daemon::run(
+                &h,
+                Default::default(),
+                |method, params| match method {
+                    "echo" => Ok(params),
+                    "fail" => anyhow::bail!("it failed"),
+                    "boom" => panic!("handler blew up"),
+                    _ => anyhow::bail!("unknown method {method}"),
+                },
+                || {},
+            )
         });
         assert!(wait_for(|| Client::connect_existing(&home)
             .unwrap()
@@ -347,6 +352,69 @@ fn a_daemon_started_by_a_short_lived_client_is_detached() {
         pid_of(&mut Client::connect_existing(&home).unwrap().unwrap()),
         pid
     );
+}
+
+/// A client inside a job that refuses breakaway and kills its processes when closed (as a
+/// Claude Code session launched by another app is) starts a daemon that outlives the job.
+#[cfg(windows)]
+#[test]
+fn a_daemon_started_inside_a_job_that_refuses_breakaway_outlives_it() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let home = fresh_home("job");
+    let _guard = Guard(home.clone());
+    // SAFETY: the job handle is checked, the limits struct outlives the call, and the handle
+    // is closed once.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    assert!(!job.is_null());
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let set = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    assert_ne!(set, 0);
+    let mut helper = Command::new(daemon_client())
+        .arg(exe())
+        .arg("--wait")
+        .env("BEACON_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_ne!(
+        unsafe { AssignProcessToJobObject(job, helper.as_raw_handle()) },
+        0
+    );
+    let mut stdin = helper.stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(helper.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let pid: u32 = line.trim().parse().unwrap_or_else(|_| panic!("{line:?}"));
+    unsafe { CloseHandle(job) };
+    assert!(
+        wait_for(|| helper.try_wait().unwrap().is_some()),
+        "closing the job did not kill the helper"
+    );
+    drop(stdin);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(is_alive(pid), "the daemon died with the job");
+    let mut client = Client::connect_existing(&home)
+        .unwrap()
+        .expect("the daemon died with the job");
+    assert_eq!(pid_of(&mut client), pid);
 }
 
 /// Starts `beacon daemon` for `home` as a child of the test, with `test.sleep` enabled, and

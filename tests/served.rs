@@ -525,12 +525,17 @@ fn the_session_start_hook_never_waits_on_the_daemon() {
     // A daemon that does not answer `forget`.
     let h = home.clone();
     let thread = std::thread::spawn(move || {
-        beacon::daemon::run(&h, Default::default(), |method, _| {
-            if method == "forget" {
-                std::thread::sleep(Duration::from_secs(5));
-            }
-            Ok(Value::Null)
-        })
+        beacon::daemon::run(
+            &h,
+            Default::default(),
+            |method, _| {
+                if method == "forget" {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                Ok(Value::Null)
+            },
+            || {},
+        )
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     while Client::connect_existing(&home).unwrap().is_none() {

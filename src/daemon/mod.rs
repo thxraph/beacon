@@ -88,10 +88,13 @@ struct State {
 
 /// Binds the home's socket and serves connections, one thread each, until a `shutdown`
 /// request. Methods other than `ping` and `shutdown` go to `handler`, through `gate`.
+/// `listening` runs once the socket is bound, before the first connection is accepted, so a
+/// daemon that lost the race for the name never runs it.
 pub fn run(
     home: &Path,
     gate: Arc<Gate>,
     handler: impl Fn(&str, Value) -> Result<Value> + Send + Sync + 'static,
+    listening: impl FnOnce(),
 ) -> Result<()> {
     std::fs::create_dir_all(home).with_context(|| format!("{}", home.display()))?;
     let log = home.join("daemon.log");
@@ -123,6 +126,7 @@ pub fn run(
             env!("CARGO_PKG_VERSION")
         ),
     );
+    listening();
 
     loop {
         let conn = listener.accept();

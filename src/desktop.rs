@@ -1,9 +1,9 @@
-//! The two OS-specific pieces of `beacon ui`: opening an address in the default browser, and
-//! the folders the page's folder browser starts from (the home folder and, on Windows, the
-//! drives).
+//! The OS-specific pieces of `beacon ui`: opening an address in the default browser, the
+//! folders the page's folder browser starts from (the home folder and, on Windows, the
+//! drives), and writing the file that remembers the page's token readable by the user only.
 
 use anyhow::{Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Starts the default browser on `url` without waiting for it.
@@ -45,4 +45,27 @@ pub fn roots() -> Vec<PathBuf> {
         out.push(PathBuf::from("/"));
     }
     out
+}
+
+/// Replaces `path` with `bytes` through a temporary file beside it. On Linux the file is
+/// readable and writable by the user only (mode 600); on Windows it takes the folder's access
+/// rules, which under the user's profile are the user's, the administrators' and the system's.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(name);
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
