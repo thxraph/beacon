@@ -1065,6 +1065,111 @@ fn several_targets_in_order_with_a_failing_one_and_path_hash_symbol() {
 }
 
 #[test]
+fn a_plain_path_reads_as_the_pointer_to_its_whole_file() {
+    let big = big();
+    let (dir, repo) = setup(
+        "plain_path",
+        &[
+            ("src/cart.ts", CART),
+            ("src/big.ts", &big),
+            ("src/c#.ts", "export const sharp = 1;\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let whole_pointer = |path: &str, text: &str| format!("{path}:1-{}", text.lines().count());
+    let cart = read_target(&store, &c, &whole_pointer("src/cart.ts", CART)).unwrap();
+    assert_eq!(read_target(&store, &c, "src/cart.ts").unwrap(), cart);
+    assert_eq!(read_target(&store, &c, "./src/cart.ts").unwrap(), cart);
+    assert_eq!(read_target(&store, &c, "src\\cart.ts").unwrap(), cart);
+
+    // A file over the budget is cut exactly as its whole-file pointer is.
+    let cut = read_target(&store, &c, &whole_pointer("src/big.ts", &big)).unwrap();
+    assert!(cut.contains("more lines (read src/big.ts:"), "{cut}");
+    assert_eq!(read_target(&store, &c, "src/big.ts").unwrap(), cut);
+
+    // A whole target naming a file is a path, `#` and all; otherwise `#` splits off a symbol.
+    let sharp = read_target(&store, &c, "src/c#.ts").unwrap();
+    assert!(sharp.starts_with("src/c#.ts:1-1  ["), "{sharp}");
+    let total = read_target(&store, &c, "src/cart.ts:8-10").unwrap();
+    assert_eq!(
+        read_target(&store, &c, "src/cart.ts#Cart.total").unwrap(),
+        total
+    );
+
+    // A missing path and a folder are one line naming the path.
+    for (target, error) in [
+        (
+            "src/nowhere.ts",
+            "src/nowhere.ts is not a file in this worktree",
+        ),
+        ("src", "src is a folder, not a file"),
+        ("src/", "src is a folder, not a file"),
+    ] {
+        assert_eq!(
+            read_target(&store, &c, target).unwrap_err().to_string(),
+            error
+        );
+    }
+
+    // In `targets`, beside a pointer; each file's bytes counted once.
+    let req = Request {
+        target: Some("src/cart.ts".into()),
+        targets: Some(vec!["src/cart.ts:8-10".into(), "src/nowhere.ts".into()]),
+        ..Request::default()
+    };
+    assert_eq!(
+        read_req(&store, &c, req.clone()),
+        format!("{cart}\n\n{total}\n\nsrc/nowhere.ts is not a file in this worktree")
+    );
+    let (_, bytes) = read_many(&store, &c, &Repo::default(), &req, |r| r.render().0).unwrap();
+    assert_eq!(bytes, CART.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_plain_path_with_a_colon_is_a_path_unless_it_parses_as_a_pointer() {
+    // Windows cannot hold `:` in a file name: the files live only in git's index, kept out of
+    // the working tree with skip-worktree, and are served from their blobs.
+    let (dir, repo) = setup("colon_path", &[("src/cart.ts", CART)]);
+    let blob = dir.join("blob.txt");
+    std::fs::write(&blob, "one\ntwo\n").unwrap();
+    let h = git(&repo, &["hash-object", "-w", blob.to_str().unwrap()]);
+    let no_ntfs = ["-c", "core.protectNTFS=false"];
+    for name in ["docs/a:b.txt", "docs/x:1-2"] {
+        let info = format!("100644,{h},{name}");
+        git(
+            &repo,
+            &[
+                &no_ntfs[..],
+                &["update-index", "--add", "--cacheinfo", &info],
+            ]
+            .concat(),
+        );
+        git(
+            &repo,
+            &[&no_ntfs[..], &["update-index", "--skip-worktree", name]].concat(),
+        );
+    }
+    git(&repo, &["commit", "-q", "-m", "colons"]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h7 = &h[..7];
+    assert_eq!(
+        read_target(&store, &c, "docs/a:b.txt").unwrap(),
+        format!("docs/a:b.txt:1-2  [{h7}]\none\ntwo")
+    );
+    // `path:start-end` is always a pointer: this one names lines 1-2 of `docs/x`.
+    assert_eq!(
+        read_target(&store, &c, "docs/x:1-2")
+            .unwrap_err()
+            .to_string(),
+        "docs/x is not a file in this worktree"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_default_budget_grows_with_the_targets_up_to_four_times() {
     let big = big();
     let (dir, repo) = setup(

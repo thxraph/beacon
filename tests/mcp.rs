@@ -329,6 +329,34 @@ fn read_with_several_targets_through_the_mcp_process() {
 }
 
 #[test]
+fn read_of_plain_paths_through_the_mcp_process() {
+    let (_dir, repo, home) = setup("plain_path");
+    let _guard = Guard(home.clone());
+    let mut mcp = Mcp::start(&repo, &home, Some("test-plain-path"));
+    mcp.initialize();
+    let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
+    let whole = format!("src/cart.ts:1-9  [{hash}]\n{}", CART.trim_end());
+    let r = mcp.call(2, "read", json!({"target": "src/cart.ts"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert_eq!(text(&r), whole);
+    let r = mcp.call(
+        3,
+        "read",
+        json!({"targets": ["src/cart.ts:2-2", "src/cart.ts", "src"], "again": true}),
+    );
+    assert_eq!(
+        text(&r),
+        format!(
+            "src/cart.ts:2-2  [{hash}]\nexport class Cart {{\n\n{whole}\n\nsrc is a folder, not a file"
+        )
+    );
+    let r = mcp.call(4, "read", json!({"target": "src/gone.ts"}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(text(&r), "src/gone.ts is not a file in this worktree");
+    mcp.finish();
+}
+
+#[test]
 fn impact_through_the_mcp_process() {
     let (_dir, repo, home) = setup("impact");
     let _guard = Guard(home.clone());

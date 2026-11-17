@@ -9,7 +9,8 @@ use crate::store::{self, File, Store};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-/// A pointer line or `path:start-end[ [hash]]`; or, with `symbol`, a path.
+/// A pointer line or `path:start-end[ [hash]]`; a path, read whole; `path#symbol`; or, with
+/// `symbol`, a path.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Target {
     pub target: String,
@@ -180,9 +181,15 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
             .ok_or_else(|| anyhow!("{path} is not a file in this worktree"))
     };
 
-    // `path#symbol`, as task packs write it.
+    let listed = |path: &str| v.files.iter().any(|f| f.path == path);
+
+    // `path#symbol`, as task packs write it, unless the whole target names a file.
     let split;
-    let t = if t.symbol.is_none() && t.target.contains('#') && pointer::parse(&t.target).is_err() {
+    let t = if t.symbol.is_none()
+        && t.target.contains('#')
+        && pointer::parse(&t.target).is_err()
+        && !listed(&pointer::normalize(&t.target))
+    {
         let item = crate::taskpack::Item::parse(&t.target)?;
         split = Target {
             target: item.path,
@@ -214,7 +221,27 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
         return load(v, f, s.start, s.end, "", more, budget);
     }
 
-    let p = pointer::parse(&t.target)?;
+    let p = match pointer::parse(&t.target) {
+        Ok(p) => p,
+        // A plain path: the pointer to its whole file, `path:1-<last line>`.
+        Err(e) => {
+            let path = pointer::normalize(&t.target);
+            let path = path.trim_end_matches('/');
+            if path.is_empty() {
+                return Err(e);
+            }
+            let folder = format!("{path}/");
+            if !listed(path) && v.files.iter().any(|f| f.path.starts_with(&folder)) {
+                bail!("{path} is a folder, not a file");
+            }
+            Pointer {
+                path: path.to_string(),
+                start: 1,
+                end: usize::MAX,
+                hash: None,
+            }
+        }
+    };
     let f = find(&p.path)?;
     match &p.hash {
         Some(h) if !pointer::hex(&f.hash).starts_with(h.as_str()) => {

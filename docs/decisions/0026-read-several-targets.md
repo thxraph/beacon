@@ -25,3 +25,7 @@ We also had no figure for what `read` served compared with reading the same file
 - `full_bytes` is a comparison, not a measured saving. It says what reading the same files whole would have cost. It does not say the agent would have done that: it might have read a range, or nothing. It is worded that way in the report.
 - The `…` lines are not counted against the budget, as with every other cut, so an answer can pass the budget by those lines.
 - Rows written before step 5 have no figure, so the line covers only calls made since.
+
+## Changes
+
+- **2026-11-17:** A target can be a plain path of a file in the view, in `target`, in `targets` and on the command line. The tool definition already said "Pointer, path or path#symbol", but a path was refused with `not a pointer: ... (expected path:start-end)`, and real agents gave up on Beacon for the shell after it. A plain path is turned into the pointer `path:1-<last line>` and goes through the same resolution, so the header, budget cut, session dedup and `full_bytes` are those of that pointer. Order of parsing: a pointer if `pointer::parse` accepts it (so `x:1-2` is always lines 1-2 of `x`); a path if the whole target names a file in the view (so a file named with `#` or `:` is read whole); `path#symbol` if it holds `#`; else a path, with `<path> is a folder, not a file` for a folder and `<path> is not a file in this worktree` for anything else not in the view. Paths are normalised as everywhere else (`\` to `/`, a leading `./` dropped); a trailing `/` is dropped too.

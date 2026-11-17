@@ -387,6 +387,25 @@ fn read_sections_by_pointer_and_name() {
 }
 
 #[test]
+fn a_markdown_file_by_plain_path_reads_whole_and_path_hash_section_still_works() {
+    let (dir, repo) = setup("plain_path", &[("docs/guide.md", GUIDE)]);
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let h = hash7(&repo, "docs/guide.md");
+    let whole = format!("docs/guide.md:1-11  [{h}]\n{}", GUIDE.trim_end());
+    assert_eq!(read_target(&store, &c, "docs/guide.md").unwrap(), whole);
+    assert_eq!(
+        read_target(&store, &c, "docs/guide.md:1-11").unwrap(),
+        whole
+    );
+    assert_eq!(
+        read_target(&store, &c, "docs/guide.md#Install").unwrap(),
+        format!("docs/guide.md:5-8  [{h}]\n## Install\n\nRun the installer.\n")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn untracked_and_modified_markdown_use_working_tree_lines() {
     let (dir, repo) = setup("overlay", &[("docs/guide.md", GUIDE)]);
     write(

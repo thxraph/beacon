@@ -78,7 +78,7 @@ pub enum Command {
     },
     /// Returns the source of one or more symbols
     Read {
-        /// A pointer, a path (with a symbol) or path#symbol
+        /// A pointer, a path (read whole, or with a symbol) or path#symbol
         target: String,
         symbol: Option<String>,
         /// A further target, read after the first; repeatable

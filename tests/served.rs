@@ -237,6 +237,61 @@ fn several_targets_get_markers_per_target_and_the_ledger_gets_the_whole_files() 
 }
 
 #[test]
+fn a_plain_path_is_deduplicated_and_counted_as_its_whole_file_pointer() {
+    let (repo, home) = setup("plain_path");
+    let _guard = Guard(home.clone());
+    let mut c = daemon(&repo, &home);
+    let (ha, hb) = (hash7(&repo, "src/a.ts"), hash7(&repo, "src/b.ts"));
+    let source = format!("src/a.ts:1-5  [{ha}]\n{}", ALPHA.trim_end());
+    let path = json!({"target": "src/a.ts"});
+    assert_eq!(read(&mut c, &repo, Some("s1"), path.clone()), source);
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), path.clone()),
+        format!("src/a.ts:1-5  [{ha}]  {MARKER}")
+    );
+    // The whole-file pointer and the plain path are the same read.
+    assert_eq!(
+        read(&mut c, &repo, Some("s1"), json!({"target": "src/a.ts:1-5"})),
+        format!("src/a.ts:1-5  [{ha}]  {MARKER}")
+    );
+    assert_eq!(read(&mut c, &repo, Some("s2"), path), source);
+    let b = read(
+        &mut c,
+        &repo,
+        Some("s2"),
+        json!({"target": "src/b.ts:1-40"}),
+    );
+    assert_eq!(
+        read(
+            &mut c,
+            &repo,
+            Some("s2"),
+            json!({"targets": ["src/a.ts", "src/b.ts"]})
+        ),
+        format!("src/a.ts:1-5  [{ha}]  {MARKER}\n\nsrc/b.ts:1-40  [{hb}]  {MARKER}")
+    );
+
+    // The command line: a plain path as the target and after `--and`.
+    let out = beacon(&repo, &home, &["read", "src/a.ts", "--and", "src/b.ts"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{source}\n\n{b}\n")
+    );
+
+    // The ledger's whole-file bytes, as for pointers.
+    let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    let bytes: Vec<i64> = db
+        .prepare("SELECT full_bytes FROM ledger WHERE tool = 'read' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let (la, lb) = (ALPHA.len() as i64, beta().len() as i64);
+    assert_eq!(bytes, [la, la, la, la, lb, la + lb, la + lb]);
+}
+
+#[test]
 fn sessions_are_separate_and_the_cli_is_never_deduplicated() {
     let (repo, home) = setup("sessions");
     let _guard = Guard(home.clone());
