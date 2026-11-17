@@ -24,6 +24,9 @@ const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 const UNFOLLOWED: &str = "The session's folder is not in a git repo; Beacon follows the repo the \
                           session works in once the session has read, searched or edited a file there.";
 
+/// The most repos the error for a folder holding several served repos names.
+const NAMED: usize = 8;
+
 pub struct Ops {
     home: PathBuf,
     /// Opened on the first request, so a daemon that lost the race to bind its socket never
@@ -420,6 +423,49 @@ impl Ops {
             .filter(|c| c.root == root)
     }
 
+    /// For a session whose folder `cwd` is in no worktree and that the hooks have not followed:
+    /// the repo of the repo list whose main worktree is below `cwd`, when it is the only served
+    /// one there or the only one at all (a paused one, refused as from inside it). Otherwise an
+    /// error: naming the served ones when there are several, else `e` and `UNFOLLOWED`. Linked
+    /// worktrees are not counted (decision 0010).
+    fn below(&self, cwd: &str, e: anyhow::Error) -> Result<Checkout> {
+        // Each main root as the list writes it, and whether its repo is served.
+        let mut roots = Vec::new();
+        if let (Ok(list), Ok(folder)) = (self.list(), git::identity(Path::new(cwd))) {
+            let folder = format!("{}/", profile::same_dir(&folder));
+            for entry in &list.repos {
+                if let Some(root) = crate::repo::main_root(&entry.path.replace('\\', "/"))
+                    && profile::same_dir(&root).starts_with(&folder)
+                    && Path::new(&root).is_dir()
+                {
+                    roots.push((root, list.serves(&entry.path)));
+                }
+            }
+        }
+        let served: Vec<&str> = roots.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+        let root = match (served.as_slice(), roots.as_slice()) {
+            ([one], _) => *one,
+            ([], [(one, _)]) => one.as_str(),
+            ([], _) => bail!("{e:#}\n{UNFOLLOWED}"),
+            (many, _) => {
+                let mut names = many[..many.len().min(NAMED)].join(", ");
+                if many.len() > NAMED {
+                    names += &format!(", and {} more", many.len() - NAMED);
+                }
+                bail!(
+                    "not inside a git worktree: {cwd}\nThe folder holds {} repos Beacon tracks: \
+                     {names}\nRead or search any file in the repo you work in, then call again; \
+                     Beacon follows that repo.",
+                    many.len()
+                )
+            }
+        };
+        git::discover_fast(Path::new(root))
+            .ok()
+            .filter(|c| profile::same_dir(&c.root) == profile::same_dir(root))
+            .ok_or_else(|| anyhow!("{e:#}\n{UNFOLLOWED}"))
+    }
+
     /// Answers one request; `checkout` is set once the caller's worktree is found, and for
     /// `read` `full_bytes` to the bytes of the whole files its targets resolved to.
     fn answer(
@@ -441,7 +487,14 @@ impl Ops {
             (Err(e), Some(session)) => {
                 let followed = self.followed(session);
                 lap.lap("follow");
-                followed.ok_or_else(|| anyhow!("{e:#}\n{UNFOLLOWED}"))?
+                match followed {
+                    Some(c) => c,
+                    None => {
+                        let below = self.below(cwd, e);
+                        lap.lap("below");
+                        below?
+                    }
+                }
             }
         };
         let list = self.list()?;
