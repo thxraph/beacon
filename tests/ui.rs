@@ -314,6 +314,47 @@ fn a_taken_port_is_replaced_and_the_new_one_remembered() {
     assert_eq!(page_served(moved.port, &page.token), Some(false));
 }
 
+/// S5 (fourth audit): on Windows `ui.json` has an access list of its own allowing the user and
+/// the system only, inheriting nothing from its folder (which outside the user's profile can
+/// allow every user). Read with `icacls /save`, which writes it as SDDL.
+#[cfg(windows)]
+#[test]
+fn the_remembered_address_allows_the_user_and_the_system_only() {
+    let (dir, home) = folder("ui", "acl");
+    let _guard = Guard(home.clone());
+    open(&home);
+    let saved = dir.join("acl.txt");
+    let out = Command::new("icacls")
+        .arg(beacon::ui::remembered(&home))
+        .arg("/save")
+        .arg(&saved)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let raw = std::fs::read(&saved).unwrap();
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let sddl = text.lines().nth(1).unwrap_or_default().trim();
+    let who = Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    let who = String::from_utf8_lossy(&who.stdout);
+    let sid = who.trim().rsplit(',').next().unwrap().trim_matches('"');
+    assert!(sid.starts_with("S-1-"), "{who}");
+    let (flags, aces) = sddl.split_once('(').expect(&text);
+    assert!(flags.starts_with("D:P"), "not protected: {sddl}");
+    let mut aces: Vec<&str> = aces.trim_end_matches(')').split(")(").collect();
+    aces.sort();
+    let user = format!("A;;FA;;;{sid}");
+    let mut want = vec!["A;;FA;;;SY", user.as_str()];
+    want.sort();
+    assert_eq!(aces, want, "{sddl}");
+}
+
 /// S8 (fourth audit): a `ui.json` that does not parse, or holds port 0 or a token that is not
 /// 64 hex characters, counts as absent: the page gets a new port and token, written over it.
 #[test]
