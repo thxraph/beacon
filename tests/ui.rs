@@ -333,8 +333,10 @@ fn the_remembered_address_allows_the_user_and_the_system_only() {
     assert!(out.status.success(), "{out:?}");
     let raw = std::fs::read(&saved).unwrap();
     let units: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     let text = String::from_utf16_lossy(&units);
     let sddl = text.lines().nth(1).unwrap_or_default().trim();
