@@ -907,4 +907,96 @@ module.exports = [
       ok(s.foot === 'Text only (lines found by locate, no symbols): py 1,690 · go 3 · … 2 more', 'the text-only line: ' + s.foot);
     },
   },
+  {
+    // Decision 0043: opened from another computer (here: through this machine's LAN address, which
+    // the daemon sees as a peer on the LAN) the page is read-only: it says so once, draws no
+    // control that changes something or browses folders, and the Activity and Graph tabs (the
+    // map, the levels, the Impact and Changed overlays, 2D) draw without an error or a refused
+    // call. Without a LAN address the daemon's read-only flag is forced in the page instead.
+    name: 'read-only from the LAN',
+    async run(p, x, h) {
+      const ip = await lanAddress();
+      if (!ip) {
+        console.log('# no LAN address on this machine: the read-only flag is forced in the page');
+        await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__stub.daemon = () => ({ version: '-', pid: 0, uptime_seconds: 0, home: '-', read_only: true, machine: 'this machine' })` });
+      }
+      const base = ip ? h.url.replace('127.0.0.1', ip) : h.url;
+      const R = h.repo('big');
+      const WRITE = ['Add folder', 'Check folder', 'Track', 'Pause', 'Resume', 'Remove', 'Sync now', 'Forget', 'Leave out of search', 'Never index', 'Include again', 'Add pattern'];
+      const writes = () => p.eval(`[...document.querySelectorAll('button, input[type=radio]')].map((b) => b.textContent || b.type).filter((t) => ${JSON.stringify(WRITE.concat(['radio']))}.includes(t))`);
+      const heading = (t) => `[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === ${JSON.stringify(t)})`;
+      const errors = () => p.eval(`[...document.querySelectorAll('p.error')].map((e) => e.textContent).filter(Boolean)`);
+      const to = async (hash, ready) => { await p.eval('location.hash = ' + JSON.stringify(hash)); await p.waitFor(ready, 60000); };
+
+      await p.go(base + '#repos');
+      await p.waitFor(`!!document.querySelector('main table tbody tr')`);
+      const said = await p.eval(`document.getElementById('access').textContent`);
+      ok(/^Read-only: open the page on .+ to change things\.$/.test(said), 'the header says it once: ' + said);
+      let w = await writes();
+      ok(!w.length, 'Repos: no control that changes something' + (w.length ? ': ' + w.join(', ') : ''));
+      await x.click('main table button.link', 'big');
+      await p.waitFor(`${heading('Folders')} && !!document.querySelector('.crumbs')`);
+      w = await writes();
+      ok(!w.length && !(await p.eval(heading('Patterns'))), 'a repo: no Sync now, Forget, folder buttons or Patterns' + (w.length ? ': ' + w.join(', ') : ''));
+      await to('#settings', heading('Unlisted repos'));
+      w = await writes();
+      ok(!w.length, 'Settings: the policy as a sentence, no choice' + (w.length ? ': ' + w.join(', ') : ''));
+
+      // Activity: every period and the repo filter.
+      await to('#activity', heading('Per tool'));
+      for (const label of ['Today', '30 days', 'All', '7 days']) {
+        await x.click('.seg button', label);
+        await p.waitFor(`(() => { const b = [...document.querySelectorAll('.seg button')].find((q) => q.textContent === ${JSON.stringify(label)}); return b && b.getAttribute('aria-pressed') === 'true'; })() && ${heading('Per tool')}`);
+      }
+      await p.eval(`(() => { const s = document.getElementById('activity-repo'); s.value = s.options[1].value; s.dispatchEvent(new Event('change')); })()`);
+      await p.waitFor(`document.getElementById('activity-repo').value !== '' && ${heading('Per tool')}`);
+      let e = await errors();
+      ok(!e.length, 'Activity draws for each period and a repo' + (e.length ? ': ' + e.join(' | ') : ''));
+
+      // Graph: the map with Changed (a changed file) and Impact, each level, and 2D.
+      const f = path.join(h.dir('big'), 'src/modules/core/hooks/hooks1.ts'), orig = fs.readFileSync(f);
+      fs.appendFileSync(f, '\nexport const touched = 1;\n');
+      try {
+        await p.eval(`location.hash = '#graph?repo=${R}'`);
+        await x.settle();
+        await x.click('.goverlay button', 'Changed');
+        await p.waitFor(`[...document.querySelectorAll('.gside h2')].some((h) => /^Changed \\(\\d+\\)/.test(h.textContent))`);
+        await x.click('.gside button.link', 'core');
+        await sleep(300);
+        await x.click('.goverlay button', 'Impact');
+        await sleep(300);
+        ok((await x.inspect('s.lit')) > 0, 'the map: Changed and Impact drawn, lit ' + await x.inspect('s.lit'));
+      } finally { fs.writeFileSync(f, orig); }
+      for (const rest of ['&level=modules', '&level=module&target=core', '&level=file&target=' + encodeURIComponent('src/modules/core/index.ts'), '&level=symbol&target=core_model21']) {
+        await x.to('#graph?repo=' + R + rest);
+        await x.settle();
+      }
+      await x.click('.gbar button', '2D');
+      await p.waitFor(`!!document.querySelector('.gcanvas:not(.is3d) .gsvg')`);
+      await x.click('.gbar button', '3D');
+      await x.settle();
+      e = await errors();
+      ok(!e.length, 'Graph: the map, every level and 2D drawn' + (e.length ? ': ' + e.join(' | ') : ''));
+
+      // This machine keeps every control, and the header offers the LAN address.
+      await p.go(h.url + '#repos');
+      await p.waitFor(`!!document.querySelector('main table tbody tr')`);
+      const access = await p.eval(`document.getElementById('access').textContent`);
+      ok((await writes()).includes('Add folder') && (ip ? access.startsWith('On the LAN, read-only: http://' + ip + ':') && !/t=/.test(access) : access === ''),
+        'this machine: Add folder, and the LAN address without its token: ' + access);
+    },
+  },
 ];
+
+// The machine's LAN address as the daemon finds it (the source of its route out), or null.
+function lanAddress() {
+  return new Promise((res) => {
+    const s = require('dgram').createSocket('udp4');
+    s.on('error', () => { s.close(); res(null); });
+    s.connect(9, '192.0.2.1', (err) => {
+      const a = err ? null : s.address().address;
+      s.close();
+      res(a && !/^(127\.|169\.254\.|0\.)/.test(a) ? a : null);
+    });
+  });
+}

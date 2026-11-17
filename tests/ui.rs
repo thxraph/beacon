@@ -6,7 +6,7 @@ mod common;
 use common::{Guard, exe, folder, git, init, write};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -40,7 +40,9 @@ fn open(home: &Path) -> Page {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // The first line is the address on this machine; a second one the address on the LAN.
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let url = text.lines().next().unwrap_or_default().trim().to_string();
     let rest = url.strip_prefix("http://127.0.0.1:").expect(&url);
     let (port, token) = rest.split_once("/?t=").expect(&url);
     assert_eq!(token.len(), 64, "{url}");
@@ -73,7 +75,27 @@ impl Resp {
 
 /// Sends one HTTP/1.1 request, with `headers` as given (Host included), and reads the reply.
 fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    send_to(
+        IpAddr::from([127, 0, 0, 1]),
+        port,
+        method,
+        path,
+        headers,
+        body,
+    )
+}
+
+/// `send` to the address `ip` of this machine: from a LAN address, the daemon sees a peer on
+/// the LAN.
+fn send_to(
+    ip: IpAddr,
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Resp {
+    let mut s = TcpStream::connect((ip, port)).unwrap();
     let mut head = format!("{method} {path} HTTP/1.1\r\n");
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -302,7 +324,7 @@ fn a_taken_port_is_replaced_and_the_new_one_remembered() {
         "{log}"
     );
     assert!(
-        log.contains(&format!("ui listening on 127.0.0.1:{}", moved.port)),
+        log.contains(&format!("ui listening on 0.0.0.0:{}", moved.port)),
         "{log}"
     );
 
@@ -923,4 +945,301 @@ fn f6_a_failed_write_after_a_move_keeps_no_old_address() {
     common::stop(&home);
     start_plainly(&home);
     assert_eq!(page_served(page.port, &page.token), None);
+}
+
+/// The machine's LAN address, or `None` with the reason printed: the LAN parts of a test are
+/// then skipped (a machine with no route out has no LAN address to send from).
+fn lan_or_skip(what: &str) -> Option<IpAddr> {
+    let ip = beacon::ui::lan_address().map(IpAddr::V4);
+    if ip.is_none() {
+        println!("skipped {what}: this machine has no LAN address (no route out)");
+    }
+    ip
+}
+
+/// Parameters that make each read-only method answer for the repo `common`.
+fn read_only_params(method: &str, common: &str) -> Value {
+    match method {
+        "daemon" | "repo.list" | "stats.overview" | "stats.baseline" | "stats.bench"
+        | "stats.misses" => json!({}),
+        "repo.worktrees" | "repo.folders" | "graph.modules" | "graph.map" | "graph.changed" => {
+            json!({ "repo": common })
+        }
+        "stats.activity" => json!({"days": 7, "repo": common}),
+        "graph.module" => json!({"repo": common, "module": "src"}),
+        "graph.file" => json!({"repo": common, "path": "src/cart.ts"}),
+        "graph.symbol" => json!({"repo": common, "target": "cartTotal"}),
+        "graph.find" => json!({"repo": common, "query": "cart"}),
+        _ => panic!("give {method} its parameters in read_only_params"),
+    }
+}
+
+/// Decision 0043: a request from another computer (here: from this machine's own LAN address,
+/// which the daemon sees as a peer on the LAN) gets the page and the read-only methods with the
+/// token, 403 on `fs.list` and every method that changes something, 403 without the token and
+/// with a `Host` that is not this machine's; this machine keeps every method.
+#[test]
+fn a_peer_on_the_lan_gets_the_page_read_only() {
+    let (dir, home) = folder("ui", "lan");
+    let _guard = Guard(home.clone());
+    let shop = repo(&dir, "shop");
+    let page = open(&home);
+    let common = page.api("repo.add", json!({"path": shop.to_string_lossy()}))["repo"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // This machine: full rights, told so, and given the LAN address to share.
+    let d = page.api("daemon", json!({}));
+    assert_eq!(d["read_only"], json!(false), "{d}");
+    let Some(ip) = lan_or_skip("the LAN requests") else {
+        return;
+    };
+    assert_eq!(
+        d["lan"],
+        json!(format!("http://{ip}:{}/?t={}", page.port, page.token)),
+        "{d}"
+    );
+    let host = format!("{ip}:{}", page.port);
+    let headers = |host: &str, token: &str| -> Vec<(String, String)> {
+        vec![
+            ("Host".into(), host.into()),
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Beacon-Token".into(), token.into()),
+        ]
+    };
+    let call = |method: &str, headers: &[(String, String)], params: &Value| {
+        let h: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        send_to(
+            ip,
+            page.port,
+            "POST",
+            &format!("/api/{method}"),
+            &h,
+            params.to_string().as_bytes(),
+        )
+    };
+    let good = headers(&host, &page.token);
+
+    // The page and its files, with the token.
+    let get = |path: &str, host: &str| send_to(ip, page.port, "GET", path, &[("Host", host)], b"");
+    let r = get(&format!("/?t={}", page.token), &host);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("<main id=\"app\""));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(get("/app.js", &host).status, 200);
+    assert_eq!(get("/", &host).status, 403);
+
+    // Every read-only method answers; `daemon` says read-only and gives no address.
+    for method in beacon::ui::READ_ONLY_METHODS {
+        let r = call(method, &good, &read_only_params(method, &common));
+        assert_eq!(r.status, 200, "{method}: {}", r.body);
+        if *method != "graph.module" {
+            assert_eq!(r.json()["ok"], json!(true), "{method}: {}", r.body);
+        }
+    }
+    let d = call("daemon", &good, &json!({})).json()["result"].clone();
+    assert_eq!(d["read_only"], json!(true), "{d}");
+    assert!(d.get("lan").is_none(), "{d}");
+    let list = call("repo.list", &good, &json!({})).json()["result"].clone();
+    assert_eq!(list["repos"][0]["state"], json!("active"), "{list}");
+
+    // Every other method: 403, and nothing changed.
+    let root = shop.to_string_lossy().to_string();
+    for method in beacon::ui::LOCAL_ONLY_METHODS {
+        let params = json!({"repo": common, "path": root, "root": root, "policy": "ignore"});
+        let r = call(method, &good, &params);
+        assert_eq!(r.status, 403, "{method}: {}", r.body);
+        assert_eq!(r.json()["ok"], json!(false), "{method}");
+    }
+    let after = page.api("repo.list", json!({}));
+    assert_eq!(after["repos"][0]["state"], json!("active"), "{after}");
+    assert_eq!(after["unlisted"], json!("track"), "{after}");
+
+    // A read-only method by a path or a worktree root: refused, not a probe of the disk.
+    for params in [
+        json!({ "repo": root }),
+        json!({"repo": dir.join("nothing").to_string_lossy()}),
+        json!({ "worktree": root }),
+    ] {
+        let r = call("graph.modules", &good, &params);
+        assert_eq!(r.status, 403, "{params}: {}", r.body);
+    }
+
+    // Without the token, with a wrong one, or with a Host that is not this machine's on the LAN.
+    let wrong = "0".repeat(64);
+    let cases = [
+        ("no token", headers(&host, "")),
+        ("wrong token", headers(&host, &wrong)),
+        ("loopback host", headers(&page.host(), &page.token)),
+        (
+            "localhost",
+            headers(&format!("localhost:{}", page.port), &page.token),
+        ),
+        (
+            "rebound host",
+            headers(&format!("attacker.test:{}", page.port), &page.token),
+        ),
+        ("wrong port", headers(&format!("{ip}:1"), &page.token)),
+    ];
+    for (what, h) in &cases {
+        let r = call("repo.list", h, &json!({}));
+        assert_eq!(r.status, 403, "{what}: {}", r.body);
+    }
+    assert_eq!(
+        get(&format!("/?t={}", page.token), "evil.example").status,
+        403
+    );
+    // The machine's name is this machine's too.
+    if let Some(name) = beacon::desktop::host_name() {
+        let r = call(
+            "repo.list",
+            &headers(&format!("{name}:{}", page.port), &page.token),
+            &json!({}),
+        );
+        assert_eq!(r.status, 200, "{name}: {}", r.body);
+    }
+    // A foreign Origin is refused from the LAN as from this machine.
+    let mut h = good.clone();
+    h.push(("Origin".into(), "http://evil.example".into()));
+    assert_eq!(call("repo.list", &h, &json!({})).status, 403);
+    let mut h = good.clone();
+    h.push(("Origin".into(), format!("http://{host}")));
+    assert_eq!(call("repo.list", &h, &json!({})).status, 200);
+
+    // This machine keeps every method.
+    let paused = page.api("repo.pause", json!({ "repo": common }));
+    assert_eq!(paused["state"], json!("paused"));
+}
+
+/// Deny by default: every method `/api/` answers is either read-only (open to the LAN) or
+/// local-only, never both and never neither, so a method added later must be placed by hand.
+#[test]
+fn every_api_method_is_read_only_or_local_only() {
+    let all = beacon::ui::api_methods();
+    for m in &all {
+        let ro = beacon::ui::READ_ONLY_METHODS.contains(m);
+        let local = beacon::ui::LOCAL_ONLY_METHODS.contains(m);
+        assert!(ro != local, "{m}: read-only {ro}, local-only {local}");
+    }
+    for m in beacon::ui::READ_ONLY_METHODS
+        .iter()
+        .chain(beacon::ui::LOCAL_ONLY_METHODS)
+    {
+        assert!(all.contains(m), "{m} is not an API method");
+    }
+}
+
+/// Decision 0043's limits: headers over `HEAD_LIMIT` get 431; a request not sent in time is
+/// closed; a LAN peer gets at most `PEER_CONNECTIONS` connections at once, while this machine's
+/// are not counted.
+#[test]
+fn the_listener_limits_headers_time_and_connections() {
+    let (_dir, home) = folder("ui", "limits");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    let big = "x".repeat(beacon::ui::HEAD_LIMIT);
+    let r = send(
+        page.port,
+        "GET",
+        "/app.js",
+        &[("Host", &page.host()), ("X-Big", &big)],
+        b"",
+    );
+    assert_eq!(r.status, 431, "{}", r.body);
+
+    // Half a request, then nothing: closed once its time is up.
+    let mut slow = TcpStream::connect(("127.0.0.1", page.port)).unwrap();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: ").unwrap();
+    slow.set_read_timeout(Some(beacon::ui::REQUEST_TIME * 3))
+        .unwrap();
+    let t = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let _ = slow.read_to_end(&mut buf);
+    let took = t.elapsed();
+    assert!(
+        took >= beacon::ui::REQUEST_TIME - std::time::Duration::from_secs(1)
+            && took < beacon::ui::REQUEST_TIME * 2,
+        "closed after {took:?}"
+    );
+    assert!(buf.is_empty(), "{}", String::from_utf8_lossy(&buf));
+
+    let Some(ip) = lan_or_skip("the connection limit") else {
+        return;
+    };
+    let idle: Vec<TcpStream> = (0..beacon::ui::PEER_CONNECTIONS)
+        .map(|_| TcpStream::connect((ip, page.port)).unwrap())
+        .collect();
+    // One more from the same peer is closed at once, unanswered.
+    let started = std::time::Instant::now();
+    let refused = loop {
+        let mut extra = TcpStream::connect((ip, page.port)).unwrap();
+        extra
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let _ = extra.write_all(b"GET /app.js HTTP/1.1\r\n\r\n");
+        let mut buf = [0u8; 16];
+        match extra.read(&mut buf) {
+            Ok(0) => break true,
+            Err(e)
+                if e.kind() != std::io::ErrorKind::WouldBlock
+                    && e.kind() != std::io::ErrorKind::TimedOut =>
+            {
+                break true;
+            }
+            _ if started.elapsed() > std::time::Duration::from_secs(5) => break false,
+            _ => {}
+        }
+    };
+    assert!(refused, "a connection over the limit was kept open");
+    // This machine is not counted.
+    assert_eq!(page.get("/app.js").status, 200);
+    drop(idle);
+    let host = format!("{ip}:{}", page.port);
+    let back = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut s = TcpStream::connect((ip, page.port)).unwrap();
+        let req = format!("GET /app.js HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let mut buf = Vec::new();
+        s.write_all(req.as_bytes()).is_ok()
+            && s.read_to_end(&mut buf).is_ok()
+            && buf.starts_with(b"HTTP/1.1 200")
+    });
+    assert!(back, "the LAN peer's connections were not given back");
+}
+/// Decision 0043: `beacon doctor` says whether the page answers on the LAN address, and never
+/// counts it as a problem, since other computers cannot be tried from here.
+#[test]
+fn doctor_says_whether_the_page_answers_on_the_lan() {
+    let (dir, home) = folder("ui", "doctor");
+    let _guard = Guard(home.clone());
+    let doctor = || {
+        let out = Command::new(exe())
+            .args(["doctor", "--claude-dir"])
+            .arg(dir.join("claude"))
+            .current_dir(&dir)
+            .env("BEACON_HOME", &home)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    std::fs::create_dir_all(&home).unwrap();
+    let said = doctor();
+    assert!(said.contains("note: the page is not served"), "{said}");
+    let page = open(&home);
+    let said = doctor();
+    match lan_or_skip("the LAN line") {
+        Some(ip) => {
+            let line = format!("note: the page answers on http://{ip}:{}/", page.port);
+            assert!(said.contains(&line), "{said}");
+        }
+        None => assert!(said.contains("no LAN address"), "{said}"),
+    }
+    assert!(
+        !said.contains(&page.token),
+        "the token is in doctor's output"
+    );
+    assert!(!said.contains("PROBLEM  the page"), "{said}");
 }

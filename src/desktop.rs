@@ -1,10 +1,115 @@
 //! The OS-specific pieces of `beacon ui`: opening an address in the default browser, the
 //! folders the page's folder browser starts from (the home folder and, on Windows, the
-//! drives), and writing the file that remembers the page's token readable by the user only.
+//! drives), writing the file that remembers the page's token readable by the user only, the
+//! page's listener on every IPv4 address that nothing else can share, the machine's name, and
+//! the firewall rule `beacon doctor` looks for.
 
 use anyhow::{Result, bail};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// A listener on `0.0.0.0:port` that no other program can share, on any address of that port:
+/// on Linux the system refuses a second listener on a port already listened on, on any address;
+/// on Windows it allows one on `127.0.0.1` or a LAN address beside a `0.0.0.0` one, and that more
+/// specific listener would take the page's traffic and its token, so the socket is bound with
+/// `SO_EXCLUSIVEADDRUSE`, which refuses such a listener in either order.
+#[cfg(not(windows))]
+pub fn listen_exclusive(port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind(("0.0.0.0", port))
+}
+
+/// See the other `listen_exclusive`.
+#[cfg(windows)]
+pub fn listen_exclusive(port: u16) -> std::io::Result<TcpListener> {
+    use std::os::windows::io::FromRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_TCP, SO_EXCLUSIVEADDRUSE, SOCK_STREAM,
+        SOCKADDR, SOCKADDR_IN, SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT,
+        WSA_FLAG_OVERLAPPED, WSADATA, WSAGetLastError, WSASocketW, WSAStartup, bind, closesocket,
+        listen, setsockopt,
+    };
+    let fail = || std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+    // SAFETY: `WSAStartup` is counted per call and harmless to repeat (std makes the same call
+    // before its first socket); the socket is checked, closed once on failure, and handed to
+    // `TcpListener` only once it listens; every pointer is to a local that outlives its call.
+    unsafe {
+        let mut data: WSADATA = std::mem::zeroed();
+        let e = WSAStartup(0x202, &mut data);
+        if e != 0 {
+            return Err(std::io::Error::from_raw_os_error(e));
+        }
+        let s = WSASocketW(
+            i32::from(AF_INET),
+            SOCK_STREAM,
+            IPPROTO_TCP,
+            std::ptr::null(),
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        );
+        if s == INVALID_SOCKET {
+            return Err(fail());
+        }
+        let on: i32 = 1;
+        let addr = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: port.to_be(),
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 { S_addr: 0 },
+            },
+            sin_zero: [0; 8],
+        };
+        let failed = setsockopt(
+            s,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&on as *const i32).cast(),
+            size_of::<i32>() as i32,
+        ) == SOCKET_ERROR
+            || bind(
+                s,
+                (&addr as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                size_of::<SOCKADDR_IN>() as i32,
+            ) == SOCKET_ERROR
+            || listen(s, 128) == SOCKET_ERROR;
+        if failed {
+            let err = fail();
+            closesocket(s);
+            return Err(err);
+        }
+        Ok(TcpListener::from_raw_socket(s as u64))
+    }
+}
+
+/// The machine's name, as other computers on the LAN may call it: `COMPUTERNAME` on Windows,
+/// the kernel's host name on Linux.
+pub fn host_name() -> Option<String> {
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(windows))]
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// Windows: the text of the inbound firewall rule named `name` (`netsh advfirewall firewall
+/// show rule`, `verbose`), `Ok(None)` when there is none; an error when `netsh` cannot be run.
+/// Elsewhere there is no firewall Beacon knows how to ask.
+pub fn firewall_rule(name: &str) -> Result<Option<String>> {
+    if !cfg!(windows) {
+        bail!("no firewall to ask on this system");
+    }
+    let out = Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule"])
+        .arg(format!("name={name}"))
+        .args(["dir=in", "verbose"])
+        .stdin(Stdio::null())
+        .output()?;
+    // `netsh` exits with 1 when no rule matches; its text is in the system's language.
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+}
 
 /// Starts the default browser on `url` without waiting for it.
 pub fn open(url: &str) -> Result<()> {

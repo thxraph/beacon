@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-const METHODS: &[&str] = &[
+/// The daemon methods of this module.
+pub const METHODS: &[&str] = &[
     "stats.overview",
     "stats.activity",
     "stats.baseline",
