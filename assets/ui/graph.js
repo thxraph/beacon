@@ -63,20 +63,21 @@ window.beaconGraph = function (h) {
     }
     // `top`: fit the width only (at most 1:1) and show the top, for the tall three-column levels;
     // else the whole drawing, centred, its larger side `fill` of the canvas.
-    // The Fit button repeats the opening fit of the level.
+    // The Fit button repeats the opening fit of the level. Both keep clear of what the full
+    // window lays over the top of the drawing (`overTop`).
     let fill = 0.9, topMode = false;
     function fit(top, share) {
-      const [W, H] = size();
+      const [W, H0] = size(), off = Math.min(overTop(svg), H0 / 2), H = H0 - off;
       if (share) fill = share;
       topMode = top;
       if (top) {
         k = Math.min(1, (W - 32) / bounds.w);
         tx = (W - bounds.w * k) / 2 - bounds.x * k;
-        ty = 16 - bounds.y * k;
+        ty = off + 16 - bounds.y * k;
       } else {
         k = Math.min(1.5, fill * W / bounds.w, fill * H / bounds.h);
         tx = (W - bounds.w * k) / 2 - bounds.x * k;
-        ty = (H - bounds.h * k) / 2 - bounds.y * k;
+        ty = off + (H - bounds.h * k) / 2 - bounds.y * k;
       }
       apply();
     }
@@ -603,13 +604,28 @@ window.beaconGraph = function (h) {
   // The full window: the drawing covers the browser window and the lists come over its right
   // edge on demand (app.css, `html.gfull`, `html.glists`). The classes stay on <html> while
   // `view()` rebuilds the body, so a move never paints the normal layout in between. In memory
-  // only: a reload, or leaving the tab, ends it.
+  // only: a reload, or leaving the tab, ends it. The header it covers is inert meanwhile, so Tab
+  // does not reach its hidden links (G2 of the fourth audit).
   let full = false, lists = false;
   function setFull(on) {
     full = on;
     lists = false;
     document.documentElement.classList.toggle('gfull', on);
     document.documentElement.classList.remove('glists');
+    document.querySelector('body > header').inert = on;
+  }
+  // In the full window the top row, the loading line and the overlay buttons (or the 2D note)
+  // lie over the top of the drawing: how far down from the top of `node` they reach, which the
+  // 2D and 3D fits keep clear (G7 of the fourth audit). 0 in the normal layout.
+  function overTop(node) {
+    if (!full) return 0;
+    const top = node.getBoundingClientRect().top;
+    let y = 0;
+    for (const n of app.querySelectorAll('.gtop, .gtop + p, .goverlay, .gcanvas:not(.is3d) .g3d-note')) {
+      const r = n.getBoundingClientRect();
+      if (r.height) y = Math.max(y, r.bottom - top);
+    }
+    return y;
   }
   window.addEventListener('hashchange', () => { const hash = location.hash; if (full && hash !== '#graph' && !hash.startsWith('#graph?')) setFull(false); });
 
@@ -808,8 +824,9 @@ window.beaconGraph = function (h) {
     const toggle = () => { setFull(!full); pressed(); };
     bFull.addEventListener('click', toggle);
     bLists.addEventListener('click', () => { lists = !lists; document.documentElement.classList.toggle('glists', lists); pressed(); });
+    // A held F toggles once (G6 of the fourth audit).
     box.addEventListener('keydown', (e) => {
-      if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.altKey && !e.metaKey && e.target.closest('canvas.g3d, .gsvg')) { e.preventDefault(); toggle(); }
+      if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.altKey && !e.metaKey && e.target.closest('canvas.g3d, .gsvg')) { e.preventDefault(); if (!e.repeat) toggle(); }
     });
     pressed();
     box.append(note, el('div', { class: 'gbar' }, slot, bLists, el('div', { class: 'seg', role: 'group', 'aria-label': 'Drawing' }, b2, b3), bFull));
@@ -829,7 +846,7 @@ window.beaconGraph = function (h) {
           return Object.assign({}, d, { choose: choose, open: d.open === d.choose ? choose : run(d.open) });
         });
         view = G3.view(Object.assign({}, built.scene, { nodes: nodes, onLost: () => (o && o.flip ? o.flip() : show(false, 'lost')),
-          onSlow: (on) => { note.textContent = on ? SLOW : ''; } }));
+          onSlow: (on) => { note.textContent = on ? SLOW : ''; }, inset: () => overTop(box) }));
         if (view) {
           box.prepend(view.node);
           slot.replaceChildren(view.tools);
@@ -1472,9 +1489,11 @@ window.beaconGraph = function (h) {
     }
     // The Impact panel follows every choice; the Changed panel only what changed (the answer,
     // its error, or the button), so a choice does not rebuild a list of every changed file.
-    // A status line (not shown) announces what the overlays found.
+    // A status line (not shown) announces what the overlays found; it lives in the drawing box,
+    // which the full window keeps rendered when the lists are closed (G3 of the fourth audit).
     const status = el('p', { class: 'gstatus', role: 'status' }), impactBox = el('div'), changedBox = el('div');
-    k.box.replaceChildren(status, impactBox, changedBox);
+    k.canvas.append(status);
+    k.box.replaceChildren(impactBox, changedBox);
     let changedFrom;
     function panels() {
       const { reach, starts } = last, say = [];
@@ -1965,6 +1984,8 @@ window.beaconGraph = function (h) {
         const grp = files[g], many = grp.nodes.length > 1;
         const gr = size[g];
         const spots = many ? G3.sphere(grp.nodes.length, gr, p) : [p];
+        // Their middle at the shell's: two symbols would sit to a side (G11 of the fourth audit).
+        if (many) for (let d = 0; d < 3; d++) { const off = mean(spots.map((q) => q[d])) - p[d]; spots.forEach((q) => { q[d] -= off; }); }
         if (many) groups.push({ x: p[0], y: p[1], z: p[2], r: gr + 10, color: STEEL, label: clip(base(grp.path), 28) });
         grp.nodes.forEach((x, j) => {
           const i = nodes.length, go = () => ctx.go('symbol', x.target);
