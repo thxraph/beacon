@@ -1200,13 +1200,27 @@ const HAND: &str = "# Finding and opening code: use Beacon\n\n- **Find with `loc
 fn the_claude_md_question_defaults_to_no_and_y_appends() {
     let dir = folder("md-ask");
     let file = dir.join("claude").join("CLAUDE.md");
+    // The block's line count, markers included.
+    let n = SECTION.lines().count() + 2;
     // No file: Enter, `n`, anything else and no answer at all write nothing.
     for answer in ["\n", "n\n", "sure\n", ""] {
         let said = section(&file, Mode::Ask, answer);
         assert!(said.contains(SECTION), "{said}");
         assert!(said.contains(START) && said.contains(END), "{said}");
+        assert!(said.contains("What changes"), "{said}");
+        assert!(said.contains("What you gain"), "{said}");
         assert!(
-            said.contains(&format!("Add this section to {}? [y/N]", file.display())),
+            said.contains(&format!(
+                "the file is created with one section of {n} lines"
+            )),
+            "{said}"
+        );
+        assert!(said.contains("There is no other content."), "{said}");
+        assert!(
+            said.contains(&format!(
+                "May Beacon add this section to {}? [y/N]",
+                file.display()
+            )),
             "{said}"
         );
         assert!(said.contains("beacon init --claude-md"), "{said}");
@@ -1222,6 +1236,16 @@ fn the_claude_md_question_defaults_to_no_and_y_appends() {
     // In an existing file: appended after one blank line, the rest kept.
     std::fs::write(&file, MINE).unwrap();
     let said = section(&file, Mode::Ask, "yes\n");
+    assert!(
+        said.contains(&format!(
+            "one section of {n} lines is added at the end of the file"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("Nothing else in the file is touched."),
+        "{said}"
+    );
     assert!(said.contains("appended Beacon's section"), "{said}");
     assert_eq!(read_text(&file), format!("{MINE}\n{}\n", block("\n")));
     // A file without a final line ending gets one, then the blank line.
@@ -1251,7 +1275,7 @@ fn the_claude_md_section_is_updated_between_its_markers_or_left_unchanged() {
     assert!(said.contains("  + - **Find with `locate`**"), "{said}");
     assert!(
         said.contains(&format!(
-            "Update Beacon's section in {}? [y/N]",
+            "May Beacon update its section in {}? [y/N]",
             file.display()
         )),
         "{said}"
@@ -1295,14 +1319,11 @@ fn a_hand_written_copy_is_replaced_only_on_consent() {
     std::fs::write(&file, &text).unwrap();
     // No: nothing written, and no second copy appended.
     let said = section(&file, Mode::Ask, "\n");
-    assert!(
-        said.contains("without Beacon's markers (lines 5-12)"),
-        "{said}"
-    );
+    assert!(said.contains("What changes: lines 5-12"), "{said}");
     assert!(said.contains(SECTION), "{said}");
     assert!(
         said.contains(&format!(
-            "Replace lines 5-12 of {} with it? [y/N]",
+            "May Beacon replace lines 5-12 of {} with this section? [y/N]",
             file.display()
         )),
         "{said}"
