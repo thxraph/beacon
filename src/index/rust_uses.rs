@@ -721,7 +721,12 @@ impl Walk<'_> {
                             name: segs[0].clone(),
                             member: Some(segs[1].clone()),
                         });
-                        continue;
+                        // A lowercase name the file knows may also be a crate's or a module's
+                        // (`beacon::` beside a helper `fn beacon`): the path gets its own binding
+                        // too, and the one that resolves wins.
+                        if !lower {
+                            continue;
+                        }
                     }
                     if !lower {
                         continue;

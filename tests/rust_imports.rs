@@ -331,6 +331,39 @@ fn uses_resolve_through_use_paths_modules_and_re_exports() {
     assert!(!sg.is_test_node(node(&sg, budget, None, "cut")));
 }
 
+#[test]
+fn a_crate_path_beside_a_function_of_the_same_name() {
+    let (_dir, repo, home) = setup(
+        "same_name",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub mod budget;\n"),
+            ("src/budget.rs", "pub fn tokens() -> usize {\n    1\n}\n"),
+            ("tests/common/mod.rs", "pub fn kit() {}\n"),
+            (
+                "tests/b.rs",
+                "fn kit() {}\n\n#[test]\nfn u() {\n    kit();\n    kit::budget::tokens();\n}\n",
+            ),
+            (
+                "tests/a.rs",
+                "mod common;\n\nuse common::kit;\n\n#[test]\nfn t() {\n    kit();\n    assert_eq!(kit::budget::tokens(), 1);\n}\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    // `kit` is the helper when called, the crate when it heads a path.
+    assert_eq!(
+        used(&sg, "tests/a.rs", None, "t"),
+        ["src/budget.rs#tokens", "tests/common/mod.rs#kit"]
+    );
+    // The same with a function of the file itself.
+    assert_eq!(
+        used(&sg, "tests/b.rs", None, "u"),
+        ["src/budget.rs#tokens", "tests/b.rs#kit"]
+    );
+}
+
 // --- impact ---
 
 #[test]

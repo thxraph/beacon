@@ -1368,6 +1368,7 @@ fn rust_imports_and_uses_of_every_form() {
             "self::nested",
             "crate::deep::Tool",
             "self::helper",
+            "store::files",
             "crate::budget::cut",
             "beacon_core::api::call",
             "self::run",
@@ -1396,7 +1397,9 @@ fn rust_imports_and_uses_of_every_form() {
             bind_in(4, "Tool", "Tool", "crate::deep::Tool"),
             // `super::helper` written in `mod inner` is the file's own module.
             bind("helper", "helper", "self::helper"),
-            // Paths written in items get a binding named by their specifier.
+            // Paths written in items get a binding named by their specifier, also one whose head
+            // is a bound lowercase name, which may be a crate's.
+            bind("store::files", "files", "store::files"),
             bind("crate::budget::cut", "cut", "crate::budget::cut"),
             bind("beacon_core::api::call", "call", "beacon_core::api::call"),
             bind("self::run", "run", "self::run"),
@@ -1427,6 +1430,7 @@ fn rust_imports_and_uses_of_every_form() {
             used(Some(2), "helper", None),
             used(Some(2), "local_macro", None),
             used(Some(2), "store", Some("files")),
+            used(Some(2), "store::files", None),
             used(Some(2), "tokens", None),
             // A closure parameter's type.
             used(Some(4), "Renamed", None),

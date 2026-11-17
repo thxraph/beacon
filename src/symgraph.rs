@@ -132,11 +132,6 @@ impl SymbolGraph {
             .any(|&(_, a, b)| (a..=b).contains(&line))
     }
 
-    /// Whether the file holds test code although it is no test file.
-    pub fn has_test_code(&self, file: usize) -> bool {
-        !self.test_ranges(file).is_empty()
-    }
-
     fn test_ranges(&self, file: usize) -> &[(u32, usize, usize)] {
         let f = file as u32;
         let a = self.test_code.partition_point(|t| t.0 < f);
@@ -230,7 +225,7 @@ impl SymbolGraph {
         };
         let no_uses = Row::default();
         for (i, f) in g.files.iter().enumerate() {
-            if let Some(row) = rows.get(&f.blob) {
+            if let Some(row) = rows.get(&f.blob).filter(|r| !r.tests.is_empty()) {
                 for &k in &row.tests {
                     if let Some((_, _, s)) = f.symbols.get(k as usize) {
                         g.test_code.push((i as u32, s.start, s.end));
@@ -239,6 +234,11 @@ impl SymbolGraph {
             }
         }
         g.test_code.sort_unstable();
+        let every: Vec<bool> = g
+            .files
+            .iter()
+            .map(|f| crate::imports::of(&f.path).is_some_and(|l| l.reaches_private()))
+            .collect();
         let mut file_at = vec![NO_FILE; graph.path_count()];
         for (i, f) in g.files.iter().enumerate() {
             if let Some(at) = graph.path_index(&f.path) {
@@ -252,8 +252,18 @@ impl SymbolGraph {
                 .iter()
                 .map(|f| rows.get(&f.blob).unwrap_or(&no_uses))
                 .collect(),
-            tops: g.files.iter().map(|f| names(f, false)).collect(),
-            exported: g.files.iter().map(|f| names(f, true)).collect(),
+            tops: g
+                .files
+                .iter()
+                .zip(&every)
+                .map(|(f, &e)| names(f, false, e))
+                .collect(),
+            exported: g
+                .files
+                .iter()
+                .zip(&every)
+                .map(|(f, &e)| names(f, true, e))
+                .collect(),
             imports: graph,
             at: g.files.iter().map(|f| graph.path_index(&f.path)).collect(),
             file_at,
@@ -320,18 +330,25 @@ impl SymbolGraph {
                         ),
                         None => Some(g.file_node(h)),
                     },
+                    // A function has no members: `f::x` through a binding that reached one
+                    // names something else (a crate or module of that name).
+                    Some(&(Some(reached), _, _))
+                        if us.member.is_some() && data.is_function(reached) =>
+                    {
+                        None
+                    }
                     Some(&(Some(reached), _, _)) => Some(reached),
                     // No binding, or one to no file of the graph (an external package, JSON):
                     // the file's own top-level symbol of that name, else what a glob import of
                     // the symbol or the file offers.
-                    _ => top(&data.tops[f], u.str(us.name))
-                        .map(|k| g.symbol_node(f, k))
-                        .or_else(|| {
-                            globs
-                                .iter()
-                                .filter(|(o, _)| o.is_none() || *o == us.owner)
-                                .find_map(|&(_, h)| data.find_top(&mut state, h, u.str(us.name)))
-                        }),
+                    _ => match top(&data.tops[f], u.str(us.name)) {
+                        Some(k) => Some(g.symbol_node(f, k)),
+                        None if globs.is_empty() => None,
+                        None => globs
+                            .iter()
+                            .filter(|(o, _)| o.is_none() || *o == us.owner)
+                            .find_map(|&(_, h)| data.find_top(&mut state, h, u.str(us.name))),
+                    },
                 };
                 if let Some(to) = to
                     && to != from
@@ -367,33 +384,37 @@ fn offsets(n: usize, edges: impl Iterator<Item = (u32, u32)>) -> (Vec<u32>, Vec<
 }
 
 /// The file's top-level symbols (exported ones only with `exported`) by name, sorted, the first
-/// of each name kept. For a language whose bindings reach every item (`reaches_private`), its
-/// top-level items whatever their visibility, then the items of its inline modules.
-fn names(f: &GraphFile, exported: bool) -> Vec<(&str, usize)> {
-    let every = crate::imports::of(&f.path).is_some_and(|l| l.reaches_private());
-    let modules: Vec<&str> = if every {
-        f.symbols()
-            .filter(|s| s.kind == "module")
-            .map(|s| s.name.as_str())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // (name, in an inline module, position)
-    let mut out: Vec<(&str, bool, usize)> = f
+/// of each name kept. For a file of a language whose bindings reach every item (`every`,
+/// `Imports::reaches_private`), its top-level items whatever their visibility, then the items
+/// of its inline modules.
+fn names(f: &GraphFile, exported: bool, every: bool) -> Vec<(&str, usize)> {
+    let mut out: Vec<(&str, usize)> = f
         .symbols()
         .enumerate()
-        .filter_map(|(k, s)| match &s.parent {
-            None if s.exported || !exported || every => Some((s.name.as_str(), false, k)),
-            Some(p) if every && s.kind != "method" && modules.contains(&p.as_str()) => {
-                Some((s.name.as_str(), true, k))
-            }
-            _ => None,
-        })
+        .filter(|(_, s)| s.parent.is_none() && (s.exported || !exported || every))
+        .map(|(k, s)| (s.name.as_str(), k))
         .collect();
-    out.sort_unstable();
-    out.dedup_by_key(|(name, _, _)| *name);
-    out.into_iter().map(|(name, _, k)| (name, k)).collect()
+    if every {
+        let modules: Vec<&str> = f
+            .symbols()
+            .filter(|s| s.kind == "module")
+            .map(|s| s.name.as_str())
+            .collect();
+        out.extend(
+            f.symbols()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.kind != "method" && s.parent.as_deref().is_some_and(|p| modules.contains(&p))
+                })
+                .map(|(k, s)| (s.name.as_str(), k)),
+        );
+        // Stable: top-level items stay before inline modules' of the same name.
+        out.sort_by_key(|&(name, _)| name);
+    } else {
+        out.sort_by_key(|&(name, k)| (name, k));
+    }
+    out.dedup_by_key(|(name, _)| *name);
+    out
 }
 
 fn top(names: &[(&str, usize)], name: &str) -> Option<usize> {
@@ -446,6 +467,13 @@ struct State<'a> {
 }
 
 impl<'a> Data<'a> {
+    /// Whether the node is a function symbol.
+    fn is_function(&self, id: u32) -> bool {
+        let n = self.graph.node(id);
+        n.symbol
+            .is_some_and(|k| self.graph.files[n.file].symbol(k).kind == "function")
+    }
+
     /// The graph file a specifier written in `from` names, as the import graph resolved it, and
     /// whether it names it as a whole.
     fn resolve_whole(&self, from: usize, spec: &str) -> Option<(usize, bool)> {
