@@ -86,6 +86,9 @@ pub(super) struct Packages {
     /// symbols and the names of the files it glob-imports): `pkg.name` is that, not the
     /// submodule (sixth audit P1, X7).
     bound: HashMap<String, HashSet<String>>,
+    /// Every name of `bound`: an `import a.b` statement whose last name no package binds needs
+    /// no edge of its own, the binding's edge names the same file.
+    bound_any: HashSet<String>,
 }
 
 /// What a project's build configs declare.
@@ -433,6 +436,7 @@ impl Packages {
         // the roots above.
         let globs = bound(store, files, &mut out.bound)?;
         out.globbed(store, files, paths, globs)?;
+        out.bound_any = out.bound.values().flatten().cloned().collect();
         Ok(out)
     }
 
@@ -605,7 +609,14 @@ impl Packages {
         paths: &HashSet<&'a str>,
     ) -> Option<(&'a str, bool)> {
         let (spec, statement) = match spec.strip_prefix(STATEMENT) {
-            Some(path) => (path, true),
+            Some(path)
+                if self
+                    .bound_any
+                    .contains(path.rsplit('.').next().unwrap_or(path)) =>
+            {
+                (path, true)
+            }
+            Some(_) => return None,
             None => (spec, false),
         };
         let dots = spec.bytes().take_while(|&b| b == b'.').count();
