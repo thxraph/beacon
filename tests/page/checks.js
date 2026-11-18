@@ -971,6 +971,13 @@ module.exports = [
         await x.to('#graph?repo=' + R + rest);
         await x.settle();
       }
+      // N1 (sixth audit): the symbol's card holds no source text from the LAN: its kind and
+      // name in place of the signature, and the pointer line without it.
+      if (ip) {
+        const sym = await p.eval(`(() => { const c = document.querySelector('.gpointer code'), s = document.querySelector('.gsig'); return { pointer: c && c.textContent, sig: s && s.textContent }; })()`);
+        ok(/^\S+:\d+-\d+  core_model21  \[[0-9a-f]{7}\]$/.test(sym.pointer || '') && /^\w+ core_model21$/.test(sym.sig || ''),
+          'the symbol from the LAN: kind, name and place only: ' + JSON.stringify(sym));
+      }
       await x.click('.gbar button', '2D');
       await p.waitFor(`!!document.querySelector('.gcanvas:not(.is3d) .gsvg')`);
       await x.click('.gbar button', '3D');

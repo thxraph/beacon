@@ -1,9 +1,9 @@
 //! The OS-specific pieces of `beacon ui`: opening an address in the default browser, the
 //! folders the page's folder browser starts from (the home folder and, on Windows, the
 //! drives), writing the file that remembers the page's token readable by the user only, the
-//! page's listener on every IPv4 address that nothing else can share, the machine's name, and
-//! the firewall rule `beacon doctor` looks for; and, for `beacon init`'s CLAUDE.md step, a
-//! file's hard-link count.
+//! page's listener on every address (IPv6 and IPv4) that nothing else can share, the machine's
+//! name, and the firewall rules `beacon doctor` reads; and, for `beacon init`'s CLAUDE.md step,
+//! a file's hard-link count.
 
 use anyhow::{Result, bail};
 use std::net::TcpListener;
@@ -25,25 +25,81 @@ pub fn hard_links(meta: &std::fs::Metadata) -> u64 {
     }
 }
 
-/// A listener on `0.0.0.0:port` that no other program can share, on any address of that port:
-/// on Linux the system refuses a second listener on a port already listened on, on any address;
-/// on Windows it allows one on `127.0.0.1` or a LAN address beside a `0.0.0.0` one, and that more
-/// specific listener would take the page's traffic and its token, so the socket is bound with
-/// `SO_EXCLUSIVEADDRUSE`, which refuses such a listener in either order.
+/// A listener on `port` of every address, IPv6 and IPv4, that no other program can share
+/// (sixth audit N2): one dual-stack socket on `[::]` (`IPV6_V6ONLY` off), so IPv4 peers arrive
+/// as `::ffff:a.b.c.d`. A program listening on any address of the port, IPv4
+/// or IPv6, makes the bind fail, and none can bind one after Beacon: on Linux the system refuses
+/// a second listener on a port a socket listens on (std's `SO_REUSEADDR` does not lift that); on
+/// Windows the socket has `SO_EXCLUSIVEADDRUSE`, without which a listener on `127.0.0.1`, a LAN
+/// address or `[::1]` beside the wildcard one would take that address's traffic and the token.
+/// Only where the system has no IPv6 at all (the socket cannot be created) is the listener on
+/// `0.0.0.0` alone.
 #[cfg(not(windows))]
 pub fn listen_exclusive(port: u16) -> std::io::Result<TcpListener> {
-    TcpListener::bind(("0.0.0.0", port))
+    use std::os::fd::FromRawFd;
+    let fail = std::io::Error::last_os_error;
+    // SAFETY: the socket is checked, closed once on failure, and handed to `TcpListener` only
+    // once it listens; every pointer is to a local that outlives its call.
+    unsafe {
+        let s = libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if s < 0 {
+            let err = fail();
+            if err.raw_os_error() == Some(libc::EAFNOSUPPORT) {
+                return TcpListener::bind(("0.0.0.0", port));
+            }
+            return Err(err);
+        }
+        let set = |level, name, value: libc::c_int| {
+            libc::setsockopt(
+                s,
+                level,
+                name,
+                (&value as *const libc::c_int).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0
+        };
+        let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+        addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        addr.sin6_port = port.to_be();
+        // `SO_REUSEADDR` as std sets it: a restart binds again beside connections in TIME_WAIT.
+        let ok = set(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0)
+            && set(libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)
+            && libc::bind(
+                s,
+                (&addr as *const libc::sockaddr_in6).cast(),
+                size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            ) == 0
+            && libc::listen(s, 128) == 0;
+        if !ok {
+            let err = fail();
+            libc::close(s);
+            return Err(err);
+        }
+        Ok(TcpListener::from_raw_fd(s))
+    }
 }
 
 /// See the other `listen_exclusive`.
 #[cfg(windows)]
 pub fn listen_exclusive(port: u16) -> std::io::Result<TcpListener> {
+    use windows_sys::Win32::Networking::WinSock::{WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT};
+    match listen_exclusive_on(port, true) {
+        Err(e) if matches!(e.raw_os_error(), Some(WSAEAFNOSUPPORT | WSAEPROTONOSUPPORT)) => {
+            listen_exclusive_on(port, false)
+        }
+        r => r,
+    }
+}
+
+/// An exclusive listener on `[::]:port` (dual-stack) when `v6`, else on `0.0.0.0:port`.
+#[cfg(windows)]
+fn listen_exclusive_on(port: u16, v6: bool) -> std::io::Result<TcpListener> {
     use std::os::windows::io::FromRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_TCP, SO_EXCLUSIVEADDRUSE, SOCK_STREAM,
-        SOCKADDR, SOCKADDR_IN, SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT,
-        WSA_FLAG_OVERLAPPED, WSADATA, WSAGetLastError, WSASocketW, WSAStartup, bind, closesocket,
-        listen, setsockopt,
+        AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY,
+        SO_EXCLUSIVEADDRUSE, SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ERROR,
+        SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSAGetLastError,
+        WSASocketW, WSAStartup, bind, closesocket, listen, setsockopt,
     };
     let fail = || std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
     // SAFETY: `WSAStartup` is counted per call and harmless to repeat (std makes the same call
@@ -55,8 +111,9 @@ pub fn listen_exclusive(port: u16) -> std::io::Result<TcpListener> {
         if e != 0 {
             return Err(std::io::Error::from_raw_os_error(e));
         }
+        let family = if v6 { AF_INET6 } else { AF_INET };
         let s = WSASocketW(
-            i32::from(AF_INET),
+            i32::from(family),
             SOCK_STREAM,
             IPPROTO_TCP,
             std::ptr::null(),
@@ -66,29 +123,38 @@ pub fn listen_exclusive(port: u16) -> std::io::Result<TcpListener> {
         if s == INVALID_SOCKET {
             return Err(fail());
         }
-        let on: i32 = 1;
-        let addr = SOCKADDR_IN {
-            sin_family: AF_INET,
-            sin_port: port.to_be(),
-            sin_addr: IN_ADDR {
-                S_un: IN_ADDR_0 { S_addr: 0 },
-            },
-            sin_zero: [0; 8],
-        };
-        let failed = setsockopt(
-            s,
-            SOL_SOCKET,
-            SO_EXCLUSIVEADDRUSE,
-            (&on as *const i32).cast(),
-            size_of::<i32>() as i32,
-        ) == SOCKET_ERROR
-            || bind(
+        let set = |level, name, value: i32| {
+            setsockopt(
                 s,
-                (&addr as *const SOCKADDR_IN).cast::<SOCKADDR>(),
-                size_of::<SOCKADDR_IN>() as i32,
-            ) == SOCKET_ERROR
-            || listen(s, 128) == SOCKET_ERROR;
-        if failed {
+                level,
+                name,
+                (&value as *const i32).cast(),
+                size_of::<i32>() as i32,
+            ) != SOCKET_ERROR
+        };
+        // Both addresses all zeros: the wildcard.
+        let mut v4: SOCKADDR_IN = std::mem::zeroed();
+        v4.sin_family = AF_INET;
+        v4.sin_port = port.to_be();
+        let mut v6addr: SOCKADDR_IN6 = std::mem::zeroed();
+        v6addr.sin6_family = AF_INET6;
+        v6addr.sin6_port = port.to_be();
+        let (addr, len) = if v6 {
+            (
+                (&v6addr as *const SOCKADDR_IN6).cast::<SOCKADDR>(),
+                size_of::<SOCKADDR_IN6>(),
+            )
+        } else {
+            (
+                (&v4 as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                size_of::<SOCKADDR_IN>(),
+            )
+        };
+        let ok = (!v6 || set(IPPROTO_IPV6, IPV6_V6ONLY, 0))
+            && set(SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)
+            && bind(s, addr, len as i32) != SOCKET_ERROR
+            && listen(s, 128) != SOCKET_ERROR;
+        if !ok {
             let err = fail();
             closesocket(s);
             return Err(err);
@@ -107,24 +173,38 @@ pub fn host_name() -> Option<String> {
     name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
 }
 
-/// Windows: the text of the inbound firewall rule named `name` (`netsh advfirewall firewall
-/// show rule`, `verbose`), `Ok(None)` when there is none; an error when `netsh` cannot be run.
-/// Elsewhere there is no firewall Beacon knows how to ask.
-pub fn firewall_rule(name: &str) -> Result<Option<String>> {
+/// Windows: the text of every inbound firewall rule (`netsh advfirewall firewall show rule
+/// name=all dir=in verbose`) and of the profiles in use (`netsh advfirewall show
+/// currentprofile`), for `doctor::firewall_note`; an error when `netsh` cannot be run or fails.
+/// The arguments are constant: nothing from outside goes into the commands. Elsewhere there is
+/// no firewall Beacon knows how to ask.
+pub fn firewall_rules() -> Result<(String, String)> {
     if !cfg!(windows) {
         bail!("no firewall to ask on this system");
     }
-    let out = Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule"])
-        .arg(format!("name={name}"))
-        .args(["dir=in", "verbose"])
-        .stdin(Stdio::null())
-        .output()?;
-    // `netsh` exits with 1 when no rule matches; its text is in the system's language.
-    Ok(out
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+    let run = |args: &[&str]| -> Result<String> {
+        let out = Command::new("netsh")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            bail!("netsh exited with {}", out.status);
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    Ok((
+        run(&[
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            "name=all",
+            "dir=in",
+            "verbose",
+        ])?,
+        run(&["advfirewall", "show", "currentprofile"])?,
+    ))
 }
 
 /// Starts the default browser on `url` without waiting for it.
