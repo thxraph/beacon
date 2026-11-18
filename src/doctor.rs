@@ -63,7 +63,8 @@ fn check_claude_md(r: &Report, file: &Path) {
         )),
         Ok(State::HandWritten) => r.note(format!(
             "{d} has a section headed like Beacon's without Beacon's markers; beacon init offers \
-             to replace it with the marked one"
+             to replace it with the marked one, or to add the marked one at the end when it \
+             holds text that is not Beacon's"
         )),
         Ok(State::Absent) => r.note(format!(
             "no Beacon section in {d} (optional; beacon init offers it)"

@@ -2,12 +2,28 @@
 //! folders the page's folder browser starts from (the home folder and, on Windows, the
 //! drives), writing the file that remembers the page's token readable by the user only, the
 //! page's listener on every IPv4 address that nothing else can share, the machine's name, and
-//! the firewall rule `beacon doctor` looks for.
+//! the firewall rule `beacon doctor` looks for; and, for `beacon init`'s CLAUDE.md step, a
+//! file's hard-link count.
 
 use anyhow::{Result, bail};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// How many names (hard links) the file of `meta` has. On Linux the system says; Windows
+/// behaviour is left as it was, so there it is 1.
+pub fn hard_links(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        1
+    }
+}
 
 /// A listener on `0.0.0.0:port` that no other program can share, on any address of that port:
 /// on Linux the system refuses a second listener on a port already listened on, on any address;

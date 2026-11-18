@@ -5,6 +5,7 @@
 
 use crate::settings;
 use anyhow::{Result, anyhow, bail};
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,7 @@ pub fn file(dir: &Path) -> PathBuf {
 /// The file's state; a missing file is `Absent`.
 pub fn check(file: &Path) -> Result<State> {
     match load(file)? {
-        Some(text) => state(&text),
+        Some(loaded) => state(&loaded.text),
         None => Ok(State::Absent),
     }
 }
@@ -51,14 +52,15 @@ pub fn state(text: &str) -> Result<State> {
     Ok(match find(text, &lines)? {
         Found::Marked(s, e) if inner(text, &lines, s, e) == SECTION => State::Current,
         Found::Marked(..) => State::Older,
-        Found::Hand(..) => State::HandWritten,
+        Found::Hand(..) | Found::Mixed(..) => State::HandWritten,
         Found::Absent => State::Absent,
     })
 }
 
 /// `beacon init`'s step: adds the section, updates it between its markers, or replaces a
 /// hand-written copy, after showing what it would do and asking (`Mode::Ask`, default No; only
-/// at a terminal) or without asking (`Mode::Write`). Prints what it did.
+/// at a terminal) or without asking (`Mode::Write`). Prints what it did. A file Beacon cannot
+/// edit (not UTF-8 or UTF-16 text, a start marker without an end) is a note, not an error.
 pub fn install(
     file: &Path,
     mode: Mode,
@@ -91,6 +93,32 @@ fn problem(file: &Path, done: Result<()>, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// The file's text and where the section is in it; `Err` is a note saying why the file is left
+/// alone.
+fn open(file: &Path) -> Result<(Option<Loaded>, Vec<Line>, Found)> {
+    let loaded = load(file)?;
+    let text = loaded.as_ref().map_or("", |l| l.text.as_str());
+    let lines = lines(text);
+    let found = find(text, &lines)?;
+    Ok((loaded, lines, found))
+}
+
+fn left_alone(file: &Path, why: anyhow::Error, out: &mut dyn Write) -> Result<()> {
+    writeln!(
+        out,
+        "note: CLAUDE.md: {} is left alone, nothing written: {why:#}",
+        file.display()
+    )?;
+    Ok(())
+}
+
+/// What the add question says a user gains.
+const GAIN: &str = "What you gain: the section tells sessions and their subagents to find and open \
+                    code\nwith Beacon's locate and read instead of grep, shell reads and \
+                    whole-file reads.\nBeacon's own instructions, sent with its tools, are \
+                    easily overlooked; your CLAUDE.md\ncarries more weight, so sessions use \
+                    Beacon more and read the parts of files they need\ninstead of whole files.";
+
 fn install_step(
     file: &Path,
     mode: Mode,
@@ -98,13 +126,14 @@ fn install_step(
     interactive: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let original = load(file)?;
-    let text = original.as_deref().unwrap_or_default();
-    let lines = lines(text);
+    let (original, lines, found) = match open(file) {
+        Ok(x) => x,
+        Err(e) => return left_alone(file, e, out),
+    };
+    let text = original.as_ref().map_or("", |l| l.text.as_str());
     let nl = newline(text);
     let d = file.display();
     let n = block("\n").lines().count();
-    let found = find(text, &lines)?;
     if let Found::Marked(s, e) = found
         && inner(text, &lines, s, e) == SECTION
     {
@@ -123,6 +152,7 @@ fn install_step(
         "Beacon {asks} your user-level Claude Code instructions{flag}: {d}\n\
          Claude Code reads this file at the start of every session, in every project.\n"
     )?;
+    let content = |i: usize| &text[lines[i].start..lines[i].end];
     let (new, question, done) = match found {
         Found::Marked(s, e) => {
             writeln!(
@@ -151,23 +181,30 @@ fn install_step(
             writeln!(
                 out,
                 "What changes: lines {}-{}, the section headed \"{}\"\nwithout Beacon's markers \
-                 (likely a copy written by hand), are replaced by Beacon's\nsection of {n} lines \
-                 between {START} and {END}, so that\n`beacon init` can update it later and \
-                 `beacon init --uninstall` can remove it.\nNothing else in the file is \
-                 touched.\n\n\
+                 (likely a copy written by hand), hold only lines of Beacon's\nsection text. \
+                 These lines are removed:",
+                a + 1,
+                b + 1,
+                heading(),
+            )?;
+            for i in a..=b {
+                writeln!(out, "{}", format!("  - {}", content(i)).trim_end())?;
+            }
+            writeln!(
+                out,
+                "and Beacon's section of {n} lines between {START} and {END}\ntakes their \
+                 place, so that `beacon init` can update it later and\n`beacon init \
+                 --uninstall` can remove it. Nothing else in the file is touched.\n\n\
                  What you gain: the section matches what this build's tools do, and stays in \
                  step with\nBeacon from now on; a copy without markers is found by neither \
                  updates nor uninstall.\n\n\
                  The section:\n{}\n",
-                a + 1,
-                b + 1,
-                heading(),
                 block("\n")
             )?;
             (
                 splice(text, lines[a].start, lines[b].end, &block(nl)),
                 format!(
-                    "May Beacon replace lines {}-{} of {d} with this section?",
+                    "May Beacon replace lines {}-{} of {d}, listed above, with this section?",
                     a + 1,
                     b + 1
                 ),
@@ -179,44 +216,78 @@ fn install_step(
                 ),
             )
         }
+        Found::Mixed(a, b, j) => {
+            writeln!(
+                out,
+                "What changes: lines {}-{} are a section headed \"{}\"\nwithout Beacon's \
+                 markers, but they also hold text that is not Beacon's: line {} reads:\n  {}\n\
+                 Beacon does not replace them and removes nothing you wrote. Instead, one \
+                 section of {n} lines\nis added at the end of the file, between\n{START} and \
+                 {END}{}.\nNothing else in the file is touched: lines {}-{} stay as they are; \
+                 delete the old copy\nby hand if you no longer want it. `beacon init` updates \
+                 the added section when Beacon's\ntext changes; `beacon init --uninstall` \
+                 removes exactly that section.\n\n{GAIN}\n\n\
+                 The section:\n{}\n",
+                a + 1,
+                b + 1,
+                heading(),
+                j + 1,
+                content(j),
+                append_how(text),
+                a + 1,
+                b + 1,
+                block("\n")
+            )?;
+            (
+                appended(text, nl),
+                format!(
+                    "May Beacon add this section at the end of {d}, leaving lines {}-{} as they \
+                     are?",
+                    a + 1,
+                    b + 1
+                ),
+                format!(
+                    "appended Beacon's section to {d}; lines {}-{} are as they were",
+                    a + 1,
+                    b + 1
+                ),
+            )
+        }
         Found::Absent => {
             let (what, rest) = match original {
                 Some(_) => (
-                    format!("one section of {n} lines is added at the end of the file"),
+                    format!(
+                        "one section of {n} lines is added at the end of the file, between\n\
+                         {START} and {END}{}.",
+                        append_how(text)
+                    ),
                     "Nothing else in the file is touched.",
                 ),
                 None => (
-                    format!("the file is created with one section of {n} lines"),
+                    format!(
+                        "the file is created with one section of {n} lines, between\n{START} \
+                         and {END}."
+                    ),
                     "There is no other content.",
                 ),
             };
             writeln!(
                 out,
-                "What changes: {what}, between\n{START} and {END}. {rest}\n\
+                "What changes: {what} {rest}\n\
                  `beacon init` updates that section when Beacon's text changes; `beacon init \
-                 --uninstall`\nremoves exactly that section.\n\n\
-                 What you gain: the section tells sessions and their subagents to find and open \
-                 code\nwith Beacon's locate and read instead of grep, shell reads and whole-file \
-                 reads.\nBeacon's own instructions, sent with its tools, are easily overlooked; \
-                 your CLAUDE.md\ncarries more weight, so sessions use Beacon more and read the \
-                 parts of files they need\ninstead of whole files.\n\n\
+                 --uninstall`\nremoves exactly that section.\n\n{GAIN}\n\n\
                  The section:\n{}\n",
                 block("\n")
             )?;
-            let mut new = text.to_string();
-            if !new.is_empty() {
-                if !new.ends_with('\n') {
-                    new.push_str(nl);
-                }
-                new.push_str(nl);
-            }
-            new.push_str(&block(nl));
-            new.push_str(nl);
             let done = match original {
                 Some(_) => format!("appended Beacon's section to {d}"),
                 None => format!("created {d} with Beacon's section"),
             };
-            (new, format!("May Beacon add this section to {d}?"), done)
+            (
+                appended(text, nl),
+                format!("May Beacon add this section to {d}?"),
+                done,
+            )
         }
     };
     if mode == Mode::Ask && !ask(out, input, interactive, &question, false)? {
@@ -226,9 +297,35 @@ fn install_step(
         )?;
         return Ok(());
     }
-    write(file, original.as_deref(), &new)?;
+    write(file, original.as_ref(), &new)?;
     writeln!(out, "{done}")?;
     Ok(())
+}
+
+/// `text` with the block appended: after one blank line, and after a line ending for a last
+/// line without one; an empty text becomes the block alone.
+fn appended(text: &str, nl: &str) -> String {
+    let mut new = text.to_string();
+    if !new.is_empty() {
+        if !new.ends_with('\n') {
+            new.push_str(nl);
+        }
+        new.push_str(nl);
+    }
+    new.push_str(&block(nl));
+    new.push_str(nl);
+    new
+}
+
+/// What else `appended` adds to `text`, for `What changes:`.
+fn append_how(text: &str) -> &'static str {
+    if text.is_empty() {
+        ""
+    } else if text.ends_with('\n') {
+        ", after one blank line"
+    } else {
+        ", after one blank line;\nthe file's last line has no line ending, so one is added to it"
+    }
 }
 
 fn uninstall_step(
@@ -239,17 +336,21 @@ fn uninstall_step(
     out: &mut dyn Write,
 ) -> Result<()> {
     let d = file.display();
-    let Some(text) = load(file)? else {
+    let (loaded, lines, found) = match open(file) {
+        Ok(x) => x,
+        Err(e) => return left_alone(file, e, out),
+    };
+    let Some(loaded) = loaded else {
         writeln!(
             out,
             "CLAUDE.md: no Beacon section in {d}; nothing to remove"
         )?;
         return Ok(());
     };
-    let lines = lines(&text);
-    let (s, e) = match find(&text, &lines)? {
+    let text = &loaded.text;
+    let (s, e) = match found {
         Found::Marked(s, e) => (s, e),
-        Found::Hand(..) => {
+        Found::Hand(..) | Found::Mixed(..) => {
             writeln!(
                 out,
                 "CLAUDE.md: no Beacon section in {d}; the section headed \"{}\" there has no \
@@ -266,13 +367,29 @@ fn uninstall_step(
             return Ok(());
         }
     };
+    // The blank line `init` put before a section it appended at the end goes with it.
+    let to = lines[e].next;
+    let first = if to == text.len() && s >= 2 && lines[s - 1].start == lines[s - 1].end {
+        s - 1
+    } else {
+        s
+    };
     writeln!(
         out,
-        "CLAUDE.md: Beacon's section is lines {}-{} of {d}, from {START} to {END}; removing it \
-         leaves the rest of the file as it is.",
+        "CLAUDE.md: Beacon's section is lines {}-{} of {d}, from {START} to {END}.\nRemoving it \
+         deletes lines {}-{}, listed here, and nothing else in the file:",
         s + 1,
+        e + 1,
+        first + 1,
         e + 1
     )?;
+    for l in &lines[first..=e] {
+        writeln!(
+            out,
+            "{}",
+            format!("  - {}", &text[l.start..l.end]).trim_end()
+        )?;
+    }
     let question = format!("Remove Beacon's section from {d}?");
     if !yes && !ask(out, input, interactive, &question, true)? {
         writeln!(
@@ -282,13 +399,8 @@ fn uninstall_step(
         )?;
         return Ok(());
     }
-    let mut from = lines[s].start;
-    let to = lines[e].next;
-    // The blank line `init` put before a section it appended at the end goes with it.
-    if to == text.len() && s >= 2 && lines[s - 1].start == lines[s - 1].end {
-        from = lines[s - 1].start;
-    }
-    write(file, Some(&text), &splice(&text, from, to, ""))?;
+    let new = splice(text, lines[first].start, to, "");
+    write(file, Some(&loaded), &new)?;
     writeln!(
         out,
         "removed Beacon's section (lines {}-{}) from {d}",
@@ -315,26 +427,116 @@ fn ask(
         writeln!(out)?;
         return Ok(false);
     }
-    let answer = answer.trim().to_ascii_lowercase();
-    Ok(matches!(answer.as_str(), "y" | "yes") || (default_yes && answer.is_empty()))
+    Ok(crate::init::is_yes(&answer) || (default_yes && answer.trim().is_empty()))
 }
 
-/// The file's text; `None` when it does not exist.
-fn load(file: &Path) -> Result<Option<String>> {
-    match std::fs::read(file) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| anyhow!("it is not UTF-8 text; left alone")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+/// How a file's text is stored; a write keeps it.
+#[derive(Clone, Copy)]
+enum Encoding {
+    Utf8,
+    /// UTF-8 after a byte order mark.
+    Utf8Bom,
+    /// UTF-16 after its byte order mark, little-endian or big-endian.
+    Utf16Le,
+    Utf16Be,
+}
+
+/// A file as read: its bytes, how they are stored, and its text without a byte order mark.
+struct Loaded {
+    bytes: Vec<u8>,
+    encoding: Encoding,
+    text: String,
+}
+
+/// The file's text; `None` when it does not exist. `Err` says why Beacon leaves it alone.
+fn load(file: &Path) -> Result<Option<Loaded>> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => bail!("cannot read it: {e}"),
+    };
+    let utf16 = |be: bool| {
+        let (pairs, rest) = bytes[2..].as_chunks::<2>();
+        let units: Vec<u16> = pairs
+            .iter()
+            .map(|&c| {
+                if be {
+                    u16::from_be_bytes(c)
+                } else {
+                    u16::from_le_bytes(c)
+                }
+            })
+            .collect();
+        rest.is_empty()
+            .then(|| String::from_utf16(&units).ok())
+            .flatten()
+            .ok_or_else(|| anyhow!("it starts like UTF-16 text but is not valid UTF-16"))
+    };
+    let utf8 = |b: &[u8]| {
+        String::from_utf8(b.to_vec()).map_err(|_| {
+            anyhow!(
+                "it is not UTF-8 text, nor UTF-16 with a byte order mark; save it as UTF-8 to \
+                 let Beacon edit it"
+            )
+        })
+    };
+    let (encoding, text) = match bytes.as_slice() {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => (Encoding::Utf8Bom, utf8(rest)?),
+        [0xFF, 0xFE, ..] => (Encoding::Utf16Le, utf16(false)?),
+        [0xFE, 0xFF, ..] => (Encoding::Utf16Be, utf16(true)?),
+        _ => (Encoding::Utf8, utf8(&bytes)?),
+    };
+    // UTF-16 without a byte order mark reads as UTF-8 with a NUL beside every ASCII letter.
+    if text.contains('\0') {
+        bail!(
+            "it holds NUL characters (UTF-16 without a byte order mark, or not text); save it as \
+             UTF-8 to let Beacon edit it"
+        );
+    }
+    Ok(Some(Loaded {
+        bytes,
+        encoding,
+        text,
+    }))
+}
+
+/// `text` stored as `encoding`, with its byte order mark.
+fn encode(encoding: Encoding, text: &str) -> Vec<u8> {
+    let units = |be: bool| -> Vec<u8> {
+        let bom: u16 = 0xFEFF;
+        std::iter::once(bom)
+            .chain(text.encode_utf16())
+            .flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() })
+            .collect()
+    };
+    match encoding {
+        Encoding::Utf8 => text.as_bytes().to_vec(),
+        Encoding::Utf8Bom => [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
+        Encoding::Utf16Le => units(false),
+        Encoding::Utf16Be => units(true),
     }
 }
 
-/// Writes `text` over `file` as settings files are written (through a symlink, a temp file and
-/// a rename), refusing when the file no longer holds `original`, as read before the question.
-fn write(file: &Path, original: Option<&str>, text: &str) -> Result<()> {
-    let target = settings::unchanged_target(file, original.map(str::as_bytes))?;
-    settings::replace(&target, text.as_bytes())
+/// Writes `text` over `file`, stored as the file was, as settings files are written (through a
+/// symlink, a temp file and a rename). Refuses when the file no longer holds `original`, as read
+/// before the question; when it is read-only; or when it has other hard links, which a write
+/// through a new file would cut off.
+fn write(file: &Path, original: Option<&Loaded>, text: &str) -> Result<()> {
+    let target = settings::unchanged_target(file, original.map(|l| l.bytes.as_slice()))?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        if meta.permissions().readonly() {
+            bail!("it is read-only; nothing written (make it writable and run the command again)");
+        }
+        let links = crate::desktop::hard_links(&meta);
+        if links > 1 {
+            bail!(
+                "it has {links} hard links, and writing it through a new file would cut it off \
+                 from the others; nothing written"
+            );
+        }
+    }
+    let encoding = original.map_or(Encoding::Utf8, |l| l.encoding);
+    settings::replace(&target, &encode(encoding, text))
 }
 
 /// One line of a text: where it starts, where its content ends (before `\r\n` or `\n`), and
@@ -371,9 +573,14 @@ fn lines(text: &str) -> Vec<Line> {
 enum Found {
     /// The start marker's line and the end marker's line.
     Marked(usize, usize),
-    /// A section with the section's heading and no markers: its heading and its last non-blank
-    /// line before the next heading of its level.
+    /// A copy without markers: the section's heading and the lines after it that are lines of
+    /// the section (up to its last non-blank one), with nothing else before the next `#`
+    /// heading.
     Hand(usize, usize),
+    /// The section's heading without markers, with other text before the next `#` heading:
+    /// the heading, the last non-blank line before that heading, and the first line that is
+    /// not the section's.
+    Mixed(usize, usize, usize),
     Absent,
 }
 
@@ -382,34 +589,96 @@ fn heading() -> &'static str {
     SECTION.lines().next().unwrap_or_default()
 }
 
+/// A line with its whitespace runs made one space and its ends trimmed.
+fn normal(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A line without its indentation of up to three spaces; `None` when it is indented more (a
+/// tab counts as more).
+fn unindented(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(' ');
+    (line.len() - rest.len() <= 3 && !rest.starts_with('\t')).then_some(rest)
+}
+
+/// A `#` heading (level 1) outside code.
+fn is_h1(line: &str) -> bool {
+    unindented(line)
+        .and_then(|r| r.strip_prefix('#'))
+        .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))
+}
+
+/// For each line, whether Markdown hides it from the file's structure: a line of fenced code
+/// (the fences included) or a line after the first of a multi-line HTML comment.
+fn hidden(text: &str, lines: &[Line]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(lines.len());
+    // The open fence's character and length.
+    let mut fence: Option<(char, usize)> = None;
+    let mut comment = false;
+    for l in lines {
+        let c = &text[l.start..l.end];
+        let r = unindented(c);
+        let run = |r: &str, ch: char| r.len() - r.trim_start_matches(ch).len();
+        if comment {
+            out.push(true);
+            comment = !c.contains("-->");
+        } else if let Some((ch, n)) = fence {
+            out.push(true);
+            if let Some(r) = r
+                && run(r, ch) >= n
+                && r.trim_start_matches(ch).trim().is_empty()
+            {
+                fence = None;
+            }
+        } else if let Some(r) = r
+            && let Some(ch) = r.chars().next().filter(|&ch| ch == '`' || ch == '~')
+            && run(r, ch) >= 3
+            && !(ch == '`' && r[run(r, ch)..].contains('`'))
+        {
+            out.push(true);
+            fence = Some((ch, run(r, ch)));
+        } else {
+            out.push(false);
+            comment = r.is_some_and(|r| r.starts_with("<!--") && !r[4..].contains("-->"));
+        }
+    }
+    out
+}
+
 fn find(text: &str, lines: &[Line]) -> Result<Found> {
     let content = |i: usize| &text[lines[i].start..lines[i].end];
-    if let Some(s) = (0..lines.len()).find(|&i| content(i).trim() == START) {
-        let Some(e) = (s + 1..lines.len()).find(|&i| content(i).trim() == END) else {
-            bail!("it has {START} without {END} after it; left alone, fix it by hand");
+    // Markers and headings inside fenced code or a comment (an example, say) are not the file's.
+    let hidden = hidden(text, lines);
+    let marker = |i: usize, m: &str| !hidden[i] && content(i).trim() == m;
+    if let Some(s) = (0..lines.len()).find(|&i| marker(i, START)) {
+        let Some(e) = (s + 1..lines.len()).find(|&i| marker(i, END)) else {
+            bail!("it has {START} without {END} after it; fix it by hand");
         };
         return Ok(Found::Marked(s, e));
     }
-    // Headings inside fenced code (a shell comment, say) are not headings.
-    let mut fenced = false;
-    let mut found: Option<(usize, usize)> = None;
-    for i in 0..lines.len() {
-        let c = content(i);
-        let fence = c.trim_start().starts_with("```") || c.trim_start().starts_with("~~~");
-        let is_heading = !fenced && !fence && c.starts_with("# ");
-        if fence {
-            fenced = !fenced;
-        }
-        match &mut found {
-            None if is_heading && c.trim_end() == heading() => found = Some((i, i)),
-            Some(_) if is_heading => break,
-            Some((_, last)) if !c.trim().is_empty() => *last = i,
-            _ => {}
-        }
-    }
-    Ok(match found {
-        Some((a, b)) => Found::Hand(a, b),
-        None => Found::Absent,
+    let Some(a) = (0..lines.len()).find(|&i| {
+        !hidden[i] && unindented(content(i)).is_some() && normal(content(i)) == heading()
+    }) else {
+        return Ok(Found::Absent);
+    };
+    // The copy: the heading and the lines after it that are the section's (blank ones too),
+    // up to the first that is not; it may hold nothing else before the next `#` heading.
+    let end = (a + 1..lines.len())
+        .find(|&i| !hidden[i] && is_h1(content(i)))
+        .unwrap_or(lines.len());
+    let own: HashSet<String> = SECTION.lines().map(normal).collect();
+    let copy = (a + 1..end)
+        .find(|&i| !own.contains(&normal(content(i))))
+        .unwrap_or(end);
+    let last = |to: usize| {
+        (a..to)
+            .rev()
+            .find(|&i| !content(i).trim().is_empty())
+            .unwrap_or(a)
+    };
+    Ok(match (copy..end).find(|&i| !content(i).trim().is_empty()) {
+        None => Found::Hand(a, last(copy)),
+        Some(j) => Found::Mixed(a, last(end), j),
     })
 }
 

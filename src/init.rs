@@ -578,7 +578,7 @@ fn apply(
         let mut answer = String::new();
         let stdin = std::io::stdin();
         let asked = stdin.is_terminal() && stdin.lock().read_line(&mut answer)? > 0;
-        if !asked || !matches!(answer.trim(), "y" | "Y" | "yes") {
+        if !asked || !is_yes(&answer) {
             println!("\nnothing changed. To do it without the question, run: {again}");
             return finish(errors);
         }
@@ -612,6 +612,11 @@ fn apply(
         }
     }
     finish(errors)
+}
+
+/// Whether an answer to one of `init`'s questions is a yes: `y` or `yes`, in any case.
+pub fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn finish(errors: usize) -> Result<()> {
