@@ -508,8 +508,26 @@ impl Packages {
     }
 }
 
+/// Whether the export `name` of the `__init__.py` of the folder `dir`, imported as `target`
+/// from `spec`, binds the package's own submodule of that name (`from . import name`, `from
+/// pkg import name`): that is the submodule, which the walk reaches as a whole.
+fn own_submodule(dir: &str, name: &str, target: &str, spec: &str) -> bool {
+    let Some(before) = spec.strip_suffix(name).filter(|_| target == name) else {
+        return false;
+    };
+    if before == "." {
+        return true;
+    }
+    let Some(package) = before.strip_suffix('.').filter(|p| !p.starts_with('.')) else {
+        return false;
+    };
+    let dotted = dir.replace('/', ".");
+    dotted == package || dotted.ends_with(&format!(".{package}"))
+}
+
 /// Per package folder, the names its `__init__.py` (or `.pyi`) binds: the names of its
-/// file-level imports (its exports with a specifier) and its top-level symbols.
+/// file-level imports (its exports with a specifier) but those of its own submodules, and its
+/// top-level symbols.
 fn bound(store: &Store, files: &[File]) -> Result<HashMap<String, HashSet<String>>> {
     let mut by_blob: HashMap<i64, Vec<&str>> = HashMap::new();
     for f in files {
@@ -526,26 +544,37 @@ fn bound(store: &Store, files: &[File]) -> Result<HashMap<String, HashSet<String
         .conn
         .prepare_cached("SELECT name FROM symbol WHERE blob_id = ?1 AND parent IS NULL")?;
     for (blob, dirs) in by_blob {
-        let mut names: HashSet<String> = HashSet::new();
+        // (name, imported name, specifier) of each file-level import.
+        let mut imports: Vec<(String, String, String)> = Vec::new();
         for data in uses.query_map([blob], |r| r.get::<_, Vec<u8>>(0))? {
             if let Ok(row) = Row::decode(&data?) {
-                names.extend(
-                    row.exports
-                        .iter()
-                        .filter(|e| e.spec.is_some())
-                        .map(|e| row.str(e.name).to_string())
-                        .filter(|n| n != "*"),
-                );
+                imports.extend(row.exports.iter().filter_map(|e| {
+                    let spec = row.str(e.spec?);
+                    let name = row.str(e.name);
+                    (name != "*").then(|| {
+                        (
+                            name.to_string(),
+                            row.str(e.target).to_string(),
+                            spec.to_string(),
+                        )
+                    })
+                }));
             }
         }
+        let mut symbols_of: Vec<String> = Vec::new();
         for name in symbols.query_map([blob], |r| r.get::<_, String>(0))? {
-            names.insert(name?);
-        }
-        if names.is_empty() {
-            continue;
+            symbols_of.push(name?);
         }
         for dir in dirs {
-            out.insert(dir.to_string(), names.clone());
+            let names: HashSet<String> = imports
+                .iter()
+                .filter(|(n, t, s)| !own_submodule(dir, n, t, s))
+                .map(|(n, _, _)| n.clone())
+                .chain(symbols_of.iter().cloned())
+                .collect();
+            if !names.is_empty() {
+                out.insert(dir.to_string(), names);
+            }
         }
     }
     Ok(out)

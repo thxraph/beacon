@@ -938,9 +938,14 @@ fn a_name_the_package_binds_wins_over_its_submodule_p1() {
         &[
             (
                 "pkg/__init__.py",
-                "from .foo import foo\nfrom .version import version\n",
+                "from .foo import foo\nfrom .version import version\nfrom . import util\n",
             ),
             ("pkg/foo.py", "def foo():\n    return 1\n"),
+            ("pkg/util.py", "def helper():\n    return 1\n"),
+            (
+                "tools.py",
+                "from pkg import util\n\n\ndef use():\n    return util.helper()\n",
+            ),
             ("pkg/version.py", "def version():\n    return '1'\n"),
             (
                 "pkg/other.py",
@@ -961,8 +966,11 @@ fn a_name_the_package_binds_wins_over_its_submodule_p1() {
     // The package's own `from .foo import foo` still names the module.
     assert_eq!(
         graph.imports("pkg/__init__.py"),
-        ["pkg/foo.py", "pkg/version.py"]
+        ["pkg/foo.py", "pkg/util.py", "pkg/version.py"]
     );
+    // A name the package binds to its own submodule (`from . import util`) is the submodule.
+    assert_eq!(graph.imports("tools.py"), ["pkg/util.py"]);
+    assert_eq!(users(&sg, "pkg/util.py", None, "helper"), ["tools.py#use"]);
     assert_eq!(graph.imports("main.py"), ["pkg/__init__.py"]);
     assert_eq!(
         users(&sg, "pkg/foo.py", None, "foo"),
