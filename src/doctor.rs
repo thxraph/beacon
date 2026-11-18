@@ -36,6 +36,7 @@ pub fn run(claude_dir: Option<&Path>) -> Result<bool> {
     let home_ok = check_home(&mut r, &home);
     if home_ok {
         check_daemon(&mut r, &home);
+        check_page(&r, &home);
     }
     check_grammars(&mut r);
     let cwd = std::env::current_dir()?;
@@ -133,6 +134,50 @@ fn check_daemon(r: &mut Report, home: &Path) {
             }
         }
     }
+}
+
+/// Whether the page answers on the machine's LAN address, and on Windows whether the firewall
+/// rule docs/ui.md gives allows its port. Other computers cannot be tried from here, so none of
+/// it is a problem: the LAN is optional (decision 0043).
+fn check_page(r: &Report, home: &Path) {
+    let Some(port) = crate::ui::remembered_port(home) else {
+        r.note("the page is not served (beacon ui starts it)");
+        return;
+    };
+    let Some(ip) = crate::ui::lan_address() else {
+        r.note("this machine has no LAN address: the page is reachable from this machine only");
+        return;
+    };
+    let addr = format!("http://{ip}:{port}/");
+    let wait = std::time::Duration::from_secs(2);
+    if std::net::TcpStream::connect_timeout(&(ip, port).into(), wait).is_err() {
+        r.note(format!("the page does not answer on {addr} (yet)"));
+        return;
+    }
+    let rule = crate::ui::FIREWALL_RULE;
+    let names_port = |text: &str| {
+        text.split(|c: char| !c.is_ascii_digit())
+            .any(|t| t == port.to_string())
+    };
+    r.note(match crate::desktop::firewall_rule(rule) {
+        Ok(Some(text)) if names_port(&text) => format!(
+            "the page answers on {addr}, read-only for other computers; the firewall rule \
+             {rule:?} allows its port, so they get in unless another rule blocks Beacon"
+        ),
+        Ok(Some(_)) => format!(
+            "the page answers on {addr} from this machine, but the firewall rule {rule:?} is not \
+             for port {port}: other computers are probably blocked; docs/ui.md has the commands"
+        ),
+        Ok(None) => format!(
+            "the page answers on {addr} from this machine, but Windows Defender Firewall has no \
+             rule {rule:?}: other computers are probably dropped; docs/ui.md has the command to \
+             run as administrator"
+        ),
+        Err(_) => format!(
+            "the page answers on {addr} from this machine, read-only for other computers; \
+             whether a firewall lets them in cannot be told from here"
+        ),
+    });
 }
 
 fn check_grammars(r: &mut Report) {

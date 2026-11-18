@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const METHODS: &[&str] = &[
+/// The daemon methods of this module.
+pub const METHODS: &[&str] = &[
     "repo.list",
     "repo.add",
     "repo.remove",
@@ -80,6 +81,23 @@ pub(crate) fn main_checkout(ops: &Ops, cwd: Option<&str>, arg: &str) -> Result<C
         };
         let dir = cx.resolve(arg)?;
         cx.checkout_of(&dir)
+    })
+}
+
+/// Whether `arg` is the name or common dir of a repo Beacon knows (listed, or in the index),
+/// never taking it as a path: what a request from another computer may name (decision 0043).
+pub(crate) fn names_known(ops: &Ops, arg: &str) -> Result<bool> {
+    ops.with_inner(|inner| {
+        let cx = Cx {
+            ops,
+            home: ops.home(),
+            cwd: None,
+            inner,
+        };
+        let known = cx.known(&ops.list()?)?;
+        Ok(known
+            .iter()
+            .any(|dir| same_dir(dir) == same_dir(arg) || cx.name_of(dir) == arg))
     })
 }
 

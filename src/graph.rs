@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-const METHODS: &[&str] = &[
+/// The daemon methods of this module.
+pub const METHODS: &[&str] = &[
     "graph.modules",
     "graph.module",
     "graph.file",

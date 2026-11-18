@@ -117,7 +117,30 @@
     route();
   });
 
+  // Opened from another computer on the LAN, the page is read-only (decision 0043): the daemon
+  // refuses every method that changes something, and the views draw no control for one.
+  let readOnly = false;
+
   // ---- header ----
+  // The line under the header: read-only from another computer, or on this machine the page's
+  // address on the LAN with a button that copies it, token included.
+  function access(daemon) {
+    const line = document.getElementById('access');
+    if (daemon.read_only) {
+      line.replaceChildren('Read-only: open the page on ' + (daemon.machine || 'the machine Beacon runs on') + ' to change things.');
+    } else if (daemon.lan) {
+      if (line.dataset.lan === daemon.lan) return;
+      line.dataset.lan = daemon.lan;
+      const copy = el('button', { type: 'button', class: 'link', text: 'Copy link' });
+      copy.addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText(daemon.lan); copy.textContent = 'Copied'; } catch (e) { copy.textContent = 'Cannot copy'; }
+      });
+      line.replaceChildren('On the LAN, read-only: ', el('span', { class: 'mono', text: daemon.lan.replace(/\?.*$/, '') }), ' ', copy);
+    } else {
+      line.replaceChildren();
+    }
+    line.hidden = !line.childNodes.length;
+  }
   async function header() {
     try {
       const daemon = await api('daemon');
@@ -126,6 +149,7 @@
       document.getElementById('daemon-state').textContent = 'Daemon running';
       document.getElementById('daemon-info').textContent =
         'pid ' + daemon.pid + ' · up ' + uptime(daemon.uptime_seconds) + ' · ' + daemon.home;
+      access(daemon);
     } catch (e) {
       document.getElementById('daemon-dot').className = 'dot down';
       document.getElementById('daemon-state').textContent = 'Daemon not reachable';
@@ -246,7 +270,7 @@
     const box = errorBox();
     const body = el('div', { class: 'scroll' });
     const add = el('button', { type: 'button', class: 'primary', text: 'Add folder', onclick: addFolder });
-    app.replaceChildren(panel('Repos', el('div', { class: 'end' }, add), box, body));
+    app.replaceChildren(panel('Repos', readOnly ? null : el('div', { class: 'end' }, add), box, body));
     await attempt(box, async () => {
       const list = await api('repo.list');
       if (!mine()) return;
@@ -275,7 +299,7 @@
             el('td', { class: 'num', text: num(r.files) }),
             el('td', { class: 'num', text: num(r.symbols) }),
             el('td', { class: 'secondary', text: when(r.last_call) }),
-            el('td', {}, el('div', { class: 'actions' }, pause,
+            el('td', {}, readOnly ? null : el('div', { class: 'actions' }, pause,
               el('button', { type: 'button', text: 'Remove', onclick: () => removeRepo(r) }))));
         }))));
       body.append(el('p', { class: 'panel-foot', text: 'Unlisted repos are ' +
@@ -288,7 +312,8 @@
     const box = errorBox();
     app.replaceChildren(el('p', {}, el('a', { href: '#repos', text: 'Repos' })), box);
     await attempt(box, async () => {
-      const [list, ex] = await Promise.all([api('repo.list'), api('repo.exclude', { repo: dir })]);
+      // Read-only: no repo.exclude (it also edits), so no profile text and no patterns.
+      const [list, ex] = await Promise.all([api('repo.list'), readOnly ? null : api('repo.exclude', { repo: dir })]);
       if (!mine()) return;
       const r = list.repos.find((x) => x.repo === dir);
       if (!r) throw new Error('Beacon does not know ' + dir + ' any more.');
@@ -303,9 +328,9 @@
               el('div', {}, el('dt', { class: 'label', text: 'Files' }), el('dd', { text: num(r.files) })),
               el('div', {}, el('dt', { class: 'label', text: 'Symbols' }), el('dd', { text: num(r.symbols) })),
               el('div', {}, el('dt', { class: 'label', text: 'Last call' }), el('dd', { class: 'small', text: when(r.last_call) }))),
-            el('p', { class: 'secondary' }, 'Profile: ', el('span', { class: 'path', text: ex.profile || 'none' })),
-            ex.text ? el('pre', { class: 'text', text: ex.text }) : null)),
-        worktrees, folders, patternsPanel(r, ex));
+            el('p', { class: 'secondary' }, 'Profile: ', el('span', { class: 'path', text: (ex ? ex.profile : r.profile) || 'none' })),
+            ex && ex.text ? el('pre', { class: 'text', text: ex.text }) : null)),
+        worktrees, folders, ex ? patternsPanel(r, ex) : null);
     });
   }
 
@@ -326,11 +351,11 @@
       return el('tr', {},
         el('th', { scope: 'row' }, el('span', { class: 'path', text: t.root }),
           t.exists ? null : el('div', {}, badge('folder missing', 'missing')),
-          t.left_out.map((f) => el('div', { class: 'small secondary', text: 'left out ' + f + '/: more than ' + ex.left_out_limit + ' untracked files' }))),
+          t.left_out.map((f) => el('div', { class: 'small secondary', text: 'left out ' + f + '/: ' + (ex ? 'more than ' + ex.left_out_limit : 'too many') + ' untracked files' }))),
         el('td', { class: 'num', text: num(t.tracked) }),
         el('td', { class: 'num', text: num(t.uncommitted) }),
         el('td', { class: 'secondary', text: when(t.last_call) }),
-        el('td', {}, el('div', { class: 'actions' }, t.exists ? sync : null, forget)));
+        el('td', {}, readOnly ? null : el('div', { class: 'actions' }, t.exists ? sync : null, forget)));
     });
     return panel('Worktrees', null, box,
       el('div', { class: 'scroll' }, el('table', {},
@@ -358,8 +383,8 @@
         const edit = (params) => editExclude(box, r, params);
         const rows = f.folders.map((d) => {
           const pattern = d.pattern;
-          const listed = ex.search.includes(pattern) || ex.never_index.includes(pattern);
-          const buttons = d.state === 'left-out' ? [] : [
+          const listed = !!ex && (ex.search.includes(pattern) || ex.never_index.includes(pattern));
+          const buttons = readOnly || d.state === 'left-out' ? [] : [
             d.state !== 'search-excluded' && d.state !== 'never-indexed'
               ? el('button', { type: 'button', text: 'Leave out of search', onclick: () => edit({ search: [pattern] }) }) : null,
             d.state !== 'never-indexed'
@@ -371,7 +396,7 @@
               ? el('button', { type: 'button', class: 'link', text: d.name + '/', onclick: () => show(d.path) })
               : el('span', { class: 'mono', text: d.name + '/' }),
             d.reason ? el('div', { class: 'small secondary', text: d.reason }) : null,
-            !listed && (d.state === 'search-excluded' || d.state === 'never-indexed')
+            ex && !listed && (d.state === 'search-excluded' || d.state === 'never-indexed')
               ? el('div', { class: 'small muted', text: 'left out by another pattern (see Patterns)' }) : null),
             el('td', { class: 'num', text: num(d.files) }),
             el('td', {}, badge(d.state)),
@@ -418,6 +443,16 @@
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
+      if (readOnly) {
+        // repo.unlisted also sets the policy, so the read-only page reads it from repo.list.
+        const list = await api('repo.list');
+        if (!mine()) return;
+        app.append(panel('Unlisted repos', null, el('div', { class: 'panel-body' },
+          el('p', { text: list.unlisted === 'track'
+            ? 'Beacon tracks a repo that is not in the list the first time a session in it calls Beacon.'
+            : 'Beacon ignores a repo that is not in the list.' }))));
+        return;
+      }
       const u = await api('repo.unlisted');
       if (!mine()) return;
       const choice = (value, title, text) => el('div', { class: 'choice' },
@@ -837,6 +872,10 @@
     else if (tab === 'benchmark') viewBenchmark();
     else viewOverview();
   }
-  window.addEventListener('hashchange', route);
-  route();
+  // The views need to know whether the page is read-only before they draw their controls.
+  const ready = token ? api('daemon').then((d) => { readOnly = !!d.read_only; }, () => {}) : Promise.resolve();
+  ready.then(() => {
+    window.addEventListener('hashchange', route);
+    route();
+  });
 })();

@@ -332,7 +332,8 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
             &home,
             gate,
             move |method, params| match method {
-                "ui" => beacon::ui::start(&ops).map(|url| json!({ "url": url })),
+                "ui" => beacon::ui::start(&ops)
+                    .map(|url| json!({ "url": url, "lan": beacon::ui::lan_url(&url) })),
                 "test.sleep" if sleep => {
                     let ms = params["ms"].as_u64().unwrap_or_default();
                     std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -461,11 +462,12 @@ fn graph(which: GraphCommand, json: bool) -> anyhow::Result<()> {
 /// Asks the daemon for the page's address, prints it and opens it unless `no_open`.
 fn ui(no_open: bool) -> anyhow::Result<()> {
     let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;
-    let url = client.call("ui", serde_json::Value::Null)?["url"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let answer = client.call("ui", serde_json::Value::Null)?;
+    let url = answer["url"].as_str().unwrap_or_default().to_string();
     println!("{url}");
+    if let Some(lan) = answer["lan"].as_str() {
+        println!("on the LAN, read-only: {lan}");
+    }
     if !no_open && let Err(e) = beacon::desktop::open(&url) {
         eprintln!("beacon ui: could not open the browser ({e:#}); open the address above");
     }
