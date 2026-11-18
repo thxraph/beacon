@@ -1,16 +1,26 @@
 # Beacon
 
-Beacon is a local context server that tells a coding agent where to look in a large repository. Instead of searching and reading whole files, the agent asks Beacon and gets back a few one-line pointers, a table's shape, or a module's ready-made context, each cut to a token budget.
+Beacon is a local context server that tells a coding agent where to look in a large repository. Instead of searching and reading whole files, the agent asks Beacon and gets back a few one-line pointers, the exact lines it needs, a table's shape, a module's ready-made context, or who uses a symbol and which tests to run, each cut to a token budget.
 
 It is one Rust binary: the command line tool, a background daemon that owns the index, and the MCP server that Claude Code talks to. It runs on Windows and Linux, and keeps everything it knows under `~/.beacon/`; it never writes into the repositories it indexes.
 
 ## Status
 
-Every command and tool in the spec is built and tested on both systems. It has been tried, reading only, on two real TypeScript repositories (about 10,000 and 4,000 tracked files), and in two short real Claude Code sessions.
+Every command and tool in the spec is built and tested on both systems, and Beacon is in daily use with Claude Code on nine repositories (TypeScript, Rust, Python and PHP; the largest about 10,000 tracked files). Each wave of work goes through independent review before it is installed; the reviews and what they changed are recorded in [docs/decisions/](docs/decisions/).
 
-What is not known yet: whether whole tasks get cheaper. No on/off comparison has been run, and Beacon has not been used in day-to-day sessions. Current state, open questions and next steps are in [docs/handoff.md](docs/handoff.md).
+What its use shows so far (from the session logs and `beacon stats`): sessions call it (about 2,600 calls in the first two days), `read` sends about a quarter of what reading the whole files would, and sessions that use it run about 30% fewer searches per turn. What is not known: whether whole tasks get cheaper or faster; no on/off comparison has been run ([decision 0009](docs/decisions/0009-no-comparisons-build-to-the-end.md); `beacon bench` can run one). Current state, open questions and next steps are in [docs/handoff.md](docs/handoff.md).
 
-Languages indexed today: TypeScript, TSX, JavaScript, Rust (symbols only), shell (functions), SQL, and Markdown for docs.
+| Language | What Beacon reads |
+| --- | --- |
+| TypeScript, TSX, JavaScript | symbols, imports, uses |
+| Rust | symbols, imports, uses (crate layout, Cargo workspaces) |
+| Python | symbols, imports, uses (package roots, `pyproject.toml`, workspaces) |
+| PHP | symbols, imports, uses (Composer autoload maps) |
+| Shell | functions |
+| SQL | `CREATE` statements, and the schema dump `schema` reads |
+| Markdown | sections by heading, for `locate --kind docs` |
+
+Other text files are found by `locate`'s text search.
 
 ## What the agent gets
 
@@ -19,7 +29,7 @@ Six MCP tools. Each has the same command on the command line, so you can see exa
 | Tool | Answers |
 | --- | --- |
 | `locate` | "Where is X" and "how does X work": ranked pointers to symbols, tests or doc sections |
-| `read` | The source of symbols, from several pointers in one call, or a path and a name |
+| `read` | The lines of pointers, several in one call; a whole file by path; a symbol by `path#name` |
 | `pack` | A module's context: its files, public surface, what it needs, its tests, recorded decisions. `--card` gives just the public surface |
 | `schema` | A table's columns, keys, indexes and references, from the repo's schema dump |
 | `impact` | The files that import a file, or the symbols and files that use a symbol, and the tests to run for it; with `--changed`, the same for every symbol the uncommitted change touched |
@@ -33,16 +43,28 @@ src/cart/total.ts:12-48  function cartTotal(items: Item[]): Money  # Sums a cart
 
 The last part is the hash of the file content the pointer was built from, so a stale line number is noticed and followed or refused, never served against changed code.
 
+Beside the tools, three Claude Code hooks hand a session the branch's handoff note at start, add a short note when a session greps for a name Beacon knows or reads a whole large file, and give a subagent's prompt the pointers for the names it mentions.
+
+## Install
+
+You need Rust (1.85 or newer, through rustup) and a C compiler: the Visual Studio Build Tools with "Desktop development with C++" on Windows, `build-essential` (or your distribution's `gcc`) on Linux. Then, in a checkout of this repository:
+
+```
+cargo install --path .    # builds and copies beacon to ~/.cargo/bin
+```
+
+Step by step for each system, updating, and removing it: [docs/install.md](docs/install.md#1-build-and-install).
+
 ## Quick start
 
 ```
-cargo build --release
 cd path/to/your/repo
 beacon init          # proposes a profile, indexes, and asks before touching Claude Code's settings
 beacon doctor        # checks everything is in place
+beacon ui            # the page: repos, statistics, the graph
 ```
 
-`beacon init` asks before it writes anything into Claude Code's settings, backs the files up first, and `beacon init --uninstall` takes its entries out again. To see what it would do without touching your real settings, read [docs/install.md](docs/install.md) first: it shows how to run it against a throwaway folder.
+`beacon init` asks before it writes anything into Claude Code's settings, backs the files up first, and `beacon init --uninstall` takes its entries out again. It then offers, as a separate question that says exactly what changes, a short section for your own `~/.claude/CLAUDE.md` that tells sessions to use Beacon; it writes nothing there unless you answer yes. To see what `init` would do without touching your real settings, [docs/install.md](docs/install.md#2-try-it-against-a-throwaway-folder-first) shows how to run it against a throwaway folder.
 
 Then try it by hand:
 
@@ -63,7 +85,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | --- | --- |
 | `beacon init`, `beacon doctor` | Set a repo up; check the setup |
 | `beacon repo list`, `add`, `remove`, `pause`, `resume`, ... | The repos Beacon tracks: add, remove, pause and resume them, see their worktrees, edit what is left out |
-| `beacon ui` | Opens a page in the browser that does what `beacon repo` does |
+| `beacon ui` | Opens the page: repos, statistics, the Graph tab. Other computers on the local network can open it read-only, with the same link ([docs/ui.md](docs/ui.md#on-the-lan)) |
 | `beacon index`, `beacon status` | Refresh the index for the current worktree; show what it holds |
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
 | `beacon brief <text>` | What the pre-tool hook appends to a subagent's prompt that says this: the files and symbols it names that Beacon knows |
@@ -73,30 +95,33 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | `beacon stats overview\|activity\|baseline\|bench\|misses [--days N] [--repo R] [--json]` | The figures behind the page's statistics tabs: what Beacon holds, how it was used, the newest baseline, benchmark and misses reports |
 | `beacon misses [--days N] [--repo R] [--logs <dir>]` | From the session logs: searches for names Beacon knows, whole reads of large indexed files, repeat reads, `locate` answers not followed, and how much sessions in tracked repos used Beacon |
 | `beacon baseline`, `beacon bench` | Measure where tokens go in existing session logs; run a task set with the tool off and on |
+| `beacon daemon --stop` | Stops the daemon (the next call starts it again) |
 | `beacon serve --mcp`, `beacon hook ...` | What Claude Code starts; not for use by hand |
 
 ## How it works
 
-- **Index by content.** Symbols, search text and doc sections are stored once per git blob hash, so any number of worktrees and branches share one index and a new worktree costs only what differs.
+- **Index by content.** Symbols, imports, uses, search text and doc sections are stored once per git blob hash, so any number of worktrees and branches share one index and a new worktree costs only what differs.
 - **A view per worktree.** Git's index plus the worktree's uncommitted files. The daemon refreshes it before answering, so pointers match the files the agent will open.
+- **Graphs per worktree.** From the stored imports and uses, the daemon resolves an import graph and a symbol graph per language (TypeScript paths and workspaces, Rust crates, Python packages, Composer maps); `impact`, `pack` and the Graph tab answer from them.
 - **A profile per repo** (`~/.beacon/profiles/<repo>.toml`) says how the repo divides into modules, where its schema dump is, how tests are run and what to leave out. `beacon init` proposes one. See [docs/profile.md](docs/profile.md).
 - **A list of repos** (`~/.beacon/repos.toml`). A repo can be paused, and unlisted repos can be ignored; Beacon then does nothing there. `beacon repo` and the page from `beacon ui` manage it. See [docs/ui.md](docs/ui.md).
 - **Hard budgets.** Every answer is cut to a token budget (800 by default) and says how much was left out.
-- **Session features.** A handoff note is handed to the next session on the same branch; a repeated `read` of unchanged code is answered with one line.
+- **Session features.** A handoff note is handed to the next session on the same branch; a repeated `read` of unchanged code is answered with one line; a session started in a folder above its repo is followed into the repo it works in.
+- **One daemon per user**, started on demand, outliving the sessions that started it; one thread per connection, the heavy work (indexing, text search, git status) spread over every core, index access one request at a time.
 
 ## Documentation
 
 | Doc | For |
 | --- | --- |
-| [docs/install.md](docs/install.md) | Setting Beacon up for a repo, and removing it |
+| [docs/install.md](docs/install.md) | Building and installing on Windows and Linux, setting Beacon up for a repo, updating and removing it |
 | [docs/profile.md](docs/profile.md) | The profile file, key by key |
-| [docs/ui.md](docs/ui.md) | The repo list, `beacon repo` and the page from `beacon ui` |
+| [docs/ui.md](docs/ui.md) | The repo list, `beacon repo`, the page from `beacon ui` and who may use it (this machine; the LAN read-only) |
 | [docs/architecture.md](docs/architecture.md) | How each part works and what is stored where |
 | [docs/benchmark.md](docs/benchmark.md) | The baseline report and the benchmark harness |
 | [docs/handoff.md](docs/handoff.md) | Current state, next steps, open questions |
 | [docs/build-plan.md](docs/build-plan.md) | What was built, in what order, and how each piece was checked |
 | [docs/decisions/](docs/decisions/) | Why things are the way they are, one record per decision |
-| [docs/development.md](docs/development.md) | How work is done in this repo |
+| [docs/development.md](docs/development.md) | How work is done in this repo: branches, checks on both systems, the page checks, cleaning up |
 
 The behaviour is specified in the doc "Beacon spec v1".
 

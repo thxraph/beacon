@@ -158,7 +158,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/registry.rs`: `<home>/repos.toml`, the list of tracked repos: states, the unlisted policy, comment-keeping atomic writes.
 - `src/repo.rs`: the `repo.*` daemon methods behind `beacon repo` and the page, and their text for the command line.
 - `tests/repo.rs`: paused and ignored repos through the daemon, hooks and MCP; each `beacon repo` subcommand; caches after forget and remove.
-- `src/ui.rs`: `beacon ui`: the daemon's own HTTP listener on every IPv4 address (one request per connection; header, time and LAN connection limits), its access rules, the read-only method list for the LAN, the page's API (`daemon`, `fs.list`), and the port and token remembered in `<home>/ui.json` and served again at every daemon start.
+- `src/ui.rs`: `beacon ui`: the daemon's own HTTP listener on every address, IPv6 and IPv4 (one request per connection; header, time and LAN connection limits), its access rules, the read-only method list for the LAN, the page's API (`daemon`, `fs.list`), and the port and token remembered in `<home>/ui.json` and served again at every daemon start.
 - `src/stats.rs`: the `stats.*` daemon methods behind `beacon stats` and the page's statistics tabs, and their text.
 - `tests/stats.rs`: the `stats.*` methods against synthetic `state.db` rows, an index, baseline reports and bench results; `beacon stats`.
 - `src/desktop.rs`: opens the default browser, lists Windows drives, writes a file readable by the user only, binds the page's listener exclusively, the machine's name, its interfaces' addresses and prefixes, the firewall rule `doctor` looks for, and a file's hard-link count (OS-specific).

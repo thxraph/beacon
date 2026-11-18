@@ -2,21 +2,73 @@
 
 How to go from nothing to a repo whose Claude Code sessions use Beacon, how to check it, and how to remove it. What `init` writes, exactly, is in [architecture.md](architecture.md#init-and-doctor).
 
-## 1. Build
+## 1. Build and install
 
-```
+Beacon is one program, `beacon` (`beacon.exe` on Windows), built from this repository with Cargo. It is the command line tool, the daemon and the MCP server at once. Install it into Cargo's bin folder (`~/.cargo/bin`, which `rustup` puts on the `PATH`): `beacon init` writes the absolute path of the program it runs from into Claude Code's settings, so the program must stay where it is, and a copy outside the build folder lets you rebuild while Claude Code sessions are using the installed one.
+
+### What you need
+
+- **Rust 1.85 or newer** (the crate uses the 2024 edition), through [rustup](https://rustup.rs). Beacon is checked with Rust 1.99 on Windows and 1.100 on Linux.
+- **A C compiler.** SQLite (bundled) and the tree-sitter grammars are compiled from C during the build. Nothing else needs to be installed: no SQLite, no git library, no Node.js (Node and Edge are only for the page checks in `tests/page/`, see [development.md](development.md)).
+- **git**, to get the source. Beacon itself reads repositories through a Rust library and does not run `git`.
+
+### Windows
+
+1. Install the C compiler: the **Visual Studio Build Tools** with the workload **Desktop development with C++** (the MSVC compiler and the Windows SDK). A full Visual Studio with that workload works too.
+2. Install Rust: download and run `rustup-init.exe` from https://rustup.rs and accept the default toolchain (`stable-x86_64-pc-windows-msvc`). Open a new terminal so `cargo` is on the `PATH`.
+3. Build and install, in PowerShell:
+
+   ```powershell
+   git clone <the Beacon repository> beacon
+   cd beacon
+   cargo install --path .
+   beacon doctor
+   ```
+
+   The program is now `%USERPROFILE%\.cargo\bin\beacon.exe`.
+
+**Updating on Windows.** A running program cannot be replaced, and every open Claude Code session that uses Beacon runs `beacon serve --mcp` from the installed file. So stop the daemon, move the old file aside, then install:
+
+```powershell
+cd beacon; git pull
 cargo build --release
+beacon daemon --stop
+$b = "$env:USERPROFILE\.cargo\bin"
+Rename-Item "$b\beacon.exe" "beacon.old.exe"     # allowed while sessions still run it
+Copy-Item target\release\beacon.exe "$b\beacon.exe"
+beacon ui --no-open                              # starts the new daemon and its page
 ```
 
-The binary is `target/release/beacon` (`beacon.exe` on Windows). `init` writes the absolute path of the binary you run it from into Claude Code's settings, so run it from where the binary will stay; after moving or rebuilding it elsewhere, run `beacon init` again and it updates the path.
+Delete `beacon.old.exe` once the sessions that started before the update have ended (Windows refuses while one still runs it; if one already exists, delete it or pick another name). Clients compare the program file's stamp, so running sessions switch to the new daemon on their next call. Each update may change the index format; the index then rebuilds itself on the next call in each repo (`beacon repo sync <folder>` does it now).
 
-The commands below write `beacon`; that only works when the binary is on your `PATH` (`beacon: command not found` otherwise). Either call it by its full path, or install a copy into Cargo's bin folder, which `rustup` has already put on the `PATH`:
+**The firewall.** The page that `beacon ui` serves also answers other computers on the local network, read-only. Windows Defender Firewall drops them until a rule allows the port; [ui.md](ui.md#on-the-lan) has the command to run as administrator. Nothing else needs a rule: the daemon's own connection is a local named pipe.
 
-```
-cargo install --path .    # in the Beacon checkout; copies the binary to ~/.cargo/bin
-```
+### Linux
 
-A copy outside the build folder is the better choice once Claude Code uses Beacon: sessions then run the installed copy, so a later `cargo build --release` in the checkout is not blocked by them (Windows cannot replace a running program). To update the copy, close the Claude Code sessions that use it, run `beacon daemon --stop`, then `cargo install --path .` again; a daemon started from an older build is replaced on the next call.
+1. Install the C compiler: on Debian or Ubuntu `sudo apt install build-essential`, on Fedora `sudo dnf install gcc`, on Arch `sudo pacman -S base-devel`.
+2. Install Rust:
+
+   ```sh
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   . "$HOME/.cargo/env"
+   ```
+
+3. Build and install:
+
+   ```sh
+   git clone <the Beacon repository> beacon
+   cd beacon
+   cargo install --path .
+   beacon doctor
+   ```
+
+   The program is now `~/.cargo/bin/beacon`.
+
+**Updating on Linux.** Linux can replace a running program, so `git pull`, `beacon daemon --stop` and `cargo install --path .` are enough; open sessions keep the old file until they end, and their next call starts the new daemon. The page: with no firewall in the way it answers other computers on the private network read-only (only private addresses and this machine's own links count as the LAN, so a machine with a public address does not serve it to the internet); with `ufw`, `sudo ufw allow <port>/tcp` opens the port `beacon ui` prints.
+
+### Without installing
+
+`cargo build --release` alone gives `target/release/beacon` (`beacon.exe` on Windows). It works, called by its full path, but then `init` registers that path: a later build in the checkout replaces the program sessions are running (on Windows the build fails while one runs it), and moving the checkout breaks the registration until `beacon init` is run again.
 
 ## 2. Try it against a throwaway folder first
 
@@ -77,3 +129,5 @@ beacon init --uninstall
 ```
 
 It asks the same question (or use `--yes`) and removes exactly Beacon's MCP server and its three hooks, leaving every other entry. Then, if your `CLAUDE.md` holds Beacon's section, it prints the line numbers and each line it would remove (`- ` lines, from `<!-- beacon:start -->` to `<!-- beacon:end -->`, with the blank line before them when it goes too) and asks `Remove Beacon's section from <file>? [Y/n]` (Enter removes it; `--yes` removes it without asking; `--no-claude-md` leaves it). It removes only those lines (and the blank line `init` put before them when they end the file), never anything outside the markers; a copy without markers is yours and stays. It keeps the profile, the index and the notes; delete `~/.beacon` by hand to remove those. The `.beacon-backup` files hold your settings as they were before the first change (`{}` for a file `init` created); there is no backup of `CLAUDE.md`. Containers Beacon created (`mcpServers`, `hooks` and an event list) are removed when they are left empty; so after an install into a folder with no settings and an uninstall, both files hold `{}`.
+
+To remove the program as well, after `beacon init --uninstall`: `beacon daemon --stop`, then `cargo uninstall beacon` (on Windows, close the Claude Code sessions still running it first, and delete any `beacon.old*.exe` left in `%USERPROFILE%\.cargo\bin`), then delete `~/.beacon` for the index, the notes, the profiles and the page's `ui.json`. On Windows, remove the firewall rule if you added one: `Remove-NetFirewallRule -DisplayName "Beacon page"` (as administrator).

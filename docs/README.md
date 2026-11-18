@@ -5,11 +5,11 @@
 | [handoff.md](handoff.md) | Running session log: current state, next steps, open questions. Read it first. |
 | [build-plan.md](build-plan.md) | The milestones M0 to M5 and the work added after them, split into waves, with what each wave builds, how it is checked and where it stands |
 | [architecture.md](architecture.md) | How Beacon is built: the modules that exist today, the data they read and write, and what the spec adds next |
-| [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions |
+| [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions, where runs leave temporary things and who removes them |
 | [benchmark.md](benchmark.md) | The baseline report and the benchmark: suite layout, the monorepo suite, how a task is written and validated, what a run costs |
 | [profile.md](profile.md) | The per-repo profile file: its keys, where it is looked up, and the three module adapters |
 | [ui.md](ui.md) | The repo list (active, paused, unlisted), `beacon repo`, and the page from `beacon ui` with its access rules |
-| [install.md](install.md) | Setting Beacon up for a repo: build, `beacon init`, what it asks, `beacon doctor`, how to remove it |
+| [install.md](install.md) | Building and installing on Windows and Linux (what you need, updating), setting Beacon up for a repo with `beacon init` and what it asks, `beacon doctor`, how to remove it |
 | [decisions/](decisions/) | Decision records, one file per decision (below) |
 
 The behaviour Beacon is meant to have is specified outside this repo, in the doc "Beacon spec v1". The docs here cover what has been built and decided since.
