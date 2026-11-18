@@ -926,3 +926,91 @@ run the Python tests: pytest . tests/api tests"
         "{got}"
     );
 }
+
+// --- Timing ---
+
+/// Builds the import graph and the symbol graph of a generated Python repo of 10,000 files in
+/// the sixth audit's shape: 100 packages of 95 modules, each with `import os`, an `import
+/// pkg.mod`, a `from pkg import mod`, a relative `from .m import x as y`, an aliased import, a
+/// glob in one of ten, five functions with chains, comprehensions and loops, and two classes;
+/// 499 tests and a `conftest.py`. Run with `cargo test --release --test python_imports
+/// python_graph_build_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn python_graph_build_timing() {
+    let (_dir, repo, home) = setup("timing", &[("tests/conftest.py", "import os\n")]);
+    for p in 0..100 {
+        write(&repo, &format!("pkg{p}/__init__.py"), "");
+        for m in 0..95 {
+            let i = p * 95 + m;
+            let (q, n) = ((i * 7 + 13) % 100, (i * 11 + 5) % 95);
+            let (r, o) = ((i * 3 + 41) % 100, (i * 13 + 1) % 95);
+            let mut text = format!(
+                "import os\nimport pkg{q}.mod{n}\nfrom pkg{r} import mod{o}\nfrom .mod{} import func1 as helper\nimport pkg{r}.mod{o} as alias\n",
+                (m + 1) % 95
+            );
+            if i % 10 == 0 {
+                text.push_str(&format!("from .mod{} import *\n", (m + 2) % 95));
+            }
+            for k in 0..5 {
+                text.push_str(&format!(
+                    "\n\ndef func{k}(x):\n    total = 0\n    for y in [v * 2 for v in range(x)]:\n        total += pkg{q}.mod{n}.func{k}(y) + mod{o}.func{k}(y)\n    return helper(total) + alias.func{k}(total) + len(os.sep)\n"
+                ));
+            }
+            text.push_str(&format!(
+                "\n\nclass Class0:\n    def run(self):\n        return func0(1)\n\n\nclass Class1(Class0):\n    def go(self):\n        return [helper(z) for z in range({m})]\n"
+            ));
+            write(&repo, &format!("pkg{p}/mod{m}.py"), &text);
+        }
+    }
+    for t in 0..499 {
+        write(
+            &repo,
+            &format!("tests/test_{t}.py"),
+            &format!(
+                "from pkg{}.mod{} import func0\n\n\ndef test_it():\n    assert func0(1) >= 0\n",
+                t % 100,
+                t % 95
+            ),
+        );
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    graph_timings(&repo, &home);
+}
+
+/// Indexes the repo, then prints the median of five import graph builds and five symbol graph
+/// builds.
+fn graph_timings(repo: &Path, home: &Path) {
+    let mut store = open(home);
+    let c = git::discover(repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    let start = std::time::Instant::now();
+    let stats = beacon::index::index_worktree(&mut store, &c).unwrap();
+    println!(
+        "indexed {} contents, {} import edges in {:.0} ms",
+        stats.indexed,
+        stats.import_edges,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    let median = |f: &mut dyn FnMut()| {
+        let mut times: Vec<f64> = (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                f();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        (times[2], times[0], times[4])
+    };
+    let (m, lo, hi) = median(&mut || {
+        Graph::build(&store, &c).unwrap();
+    });
+    println!("import graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
+    let graph = Graph::build(&store, &c).unwrap();
+    let (m, lo, hi) = median(&mut || {
+        SymbolGraph::build(&store, &c, &graph).unwrap();
+    });
+    println!("symbol graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
+}

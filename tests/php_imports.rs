@@ -1053,3 +1053,116 @@ fn php_graph_build_timing() {
     });
     println!("symbol graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
 }
+
+/// The sixth audit's H3 shape: 10,000 class files in 100 namespaces under PSR-4, each with ten
+/// `use` lines and six methods with typed parameters, a global helper and constant, `PHP_EOL`,
+/// `E_ALL`, `instanceof`, `throw new \RuntimeException`, static calls, and five built-in calls
+/// per method (30 distinct per file). Run with `cargo test --release --test php_imports
+/// php_realistic_graph_build_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn php_realistic_graph_build_timing() {
+    const BUILTINS: [&str; 30] = [
+        "count",
+        "strlen",
+        "array_map",
+        "array_filter",
+        "array_keys",
+        "array_values",
+        "in_array",
+        "implode",
+        "explode",
+        "str_replace",
+        "sprintf",
+        "trim",
+        "strtolower",
+        "strtoupper",
+        "substr",
+        "strpos",
+        "json_encode",
+        "json_decode",
+        "is_array",
+        "is_string",
+        "is_null",
+        "array_merge",
+        "array_key_exists",
+        "max",
+        "min",
+        "intval",
+        "round",
+        "sort",
+        "usort",
+        "ucfirst",
+    ];
+    let (_dir, repo, home) = setup(
+        "timing_real",
+        &[(
+            "composer.json",
+            r#"{"autoload": {"psr-4": {"App\\": "src/"}, "files": ["src/helpers.php"]}}"#,
+        )],
+    );
+    write(
+        &repo,
+        "src/helpers.php",
+        "<?php\n\ndefine('APP_LIMIT', 10);\n\nfunction money(int $x): int\n{\n    return $x;\n}\n",
+    );
+    write(
+        &repo,
+        "src/Support/Collection.php",
+        "<?php\n\nnamespace App\Support;\n\nclass Collection\n{\n    public static function make(array $a): self\n    {\n        return new self();\n    }\n}\n",
+    );
+    for i in 0..10_000 {
+        let mut text = format!("<?php\n\nnamespace App\D{};\n\n", i / 100);
+        for k in 1..=9 {
+            let j = (i * 7 + k * 131) % 10_000;
+            text.push_str(&format!("use App\D{}\C{j} as A{k};\n", j / 100));
+        }
+        text.push_str(&format!("use App\Support\Collection;\n\nclass C{i}\n{{\n"));
+        for m in 0..6 {
+            let calls: Vec<String> = BUILTINS[m * 5..m * 5 + 5]
+                .iter()
+                .map(|f| format!("{f}($a)"))
+                .collect();
+            text.push_str(&format!(
+                "    public function m{m}(A1 $a, ?A2 $b, int $n): A3\n    {{\n        if ($b instanceof A4) {{\n            throw new \RuntimeException('x' . PHP_EOL);\n        }}\n        error_reporting(E_ALL);\n        $x = money($n) + APP_LIMIT;\n        $y = [{}];\n        return A5::make(A6::KIND, new A7(), Collection::make([]));\n    }}\n\n",
+                calls.join(", ")
+            ));
+        }
+        text.push_str("}\n");
+        write(&repo, &format!("src/D{}/C{i}.php", i / 100), &text);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    let mut store = open(&home);
+    let c = git::discover(&repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    let start = std::time::Instant::now();
+    let stats = beacon::index::index_worktree(&mut store, &c).unwrap();
+    println!(
+        "indexed {} contents, {} import edges in {:.0} ms",
+        stats.indexed,
+        stats.import_edges,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    let median = |f: &mut dyn FnMut()| {
+        let mut times: Vec<f64> = (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                f();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        (times[2], times[0], times[4])
+    };
+    let (m, lo, hi) = median(&mut || {
+        Graph::build(&store, &c).unwrap();
+    });
+    println!("import graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
+    let graph = Graph::build(&store, &c).unwrap();
+    assert_eq!(graph.importers("src/helpers.php").len(), 10_000);
+    let (m, lo, hi) = median(&mut || {
+        SymbolGraph::build(&store, &c, &graph).unwrap();
+    });
+    println!("symbol graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
+}
