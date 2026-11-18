@@ -8,6 +8,7 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | --- | --- |
 | `src/cli.rs` | The clap command definitions. Every tool an agent will get also has a command here. |
 | `src/main.rs` | Dispatch of every command. |
+| `src/lib.rs` | The library crate's module list; `src/main.rs` and the tests use Beacon through it. |
 | `src/filekind.rs` | Classifies a path as code, test, docs, config, migration, generated or other, from the path alone. A file under a `migration` or `migrations` folder is a migration (a file or folder whose name only starts with `migration`, such as `src/migration.rs`, is not); a file under a `tests`, `test` or `__tests__` folder, or named `*.test.*`, `*.spec.*`, PHPUnit's `*Test.php`, or pytest's `test_*.py`, `*_test.py` or `conftest.py`, or Django's `tests.py`, is a test. |
 | `src/transcript.rs` | Summarises one Claude Code session transcript (JSONL) into token, tool and read figures. |
 | `src/baseline.rs` | Finds transcripts in logs folders, aggregates them and writes the baseline report. |
@@ -17,6 +18,7 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/home.rs` | Beacon's state folder: `BEACON_HOME` if set, else `~/.beacon`. |
 | `src/ipc.rs` | The daemon's local socket: its name for a Beacon home, listen and connect. OS-specific. |
 | `src/daemon/` | The daemon (`mod.rs`): accept loop, protocol, `ping` and `shutdown`, log. `spawn.rs` starts it detached; OS-specific. |
+| `src/trace.rs` | The daemon's per-request timing lines (`BEACON_TRACE=1`). |
 | `src/client.rs` | The client a session uses: connects, starts the daemon on demand, and replaces it when the binary changed. |
 | `src/git.rs` | Finds the worktree for a folder and reads its index entries, working-tree changes and blobs through gix. Never writes to the repo. |
 | `src/store/` | The SQLite index database: schema, open, sync of one worktree's view, and the effective path-to-blob view. |
@@ -24,8 +26,10 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/budget.rs` | The token estimate (bytes divided by four, rounded up) and the default budget of 800. |
 | `src/pointer.rs` | Formats and parses the pointer line. |
 | `src/locate.rs` | `locate`: finds and ranks candidates in one worktree's effective view and cuts them to the budget. |
+| `src/fulltext.rs` | The text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines. |
 | `src/docs.rs` | The docs layer: `locate --kind docs` over Markdown sections, and the section lookups `read` uses. |
 | `src/read.rs` | `read`: the source lines for one or several targets (a pointer, a path read whole, or a path and a symbol name), following a stale pointer to the moved symbol. |
+| `src/served.rs` | Session dedup: the line ranges `read` sent each session, in the daemon's memory, and `forget` (see Session dedup). |
 | `src/ops.rs` | The daemon's handler: `index`, `status`, `locate`, `read`, `pack`, `note`, `schema` and `impact` for the caller's worktree, the refresh window, each worktree's profile, modules, parsed schema and import graph in memory, the symbol graphs of the last four worktrees asked about, and a ledger row per `locate`, `read`, `note`, `schema`, `impact` and `pack`. |
 | `src/schema.rs` | `schema`: the tables of the profile's schema dump, parsed by a statement scanner and kept in the daemon's memory (see Schema). |
 | `src/impact.rs` | `impact`: the import graph built from stored import edges, the importers and tests of a file, and the users and tests of a symbol from the symbol graph; `impact/changed.rs` the symbols the uncommitted change touched against `HEAD`. |
@@ -50,6 +54,7 @@ Beacon is one Rust package that builds one binary, `beacon`. This page describes
 | `src/registry.rs` | `<home>/repos.toml`: the list of tracked repos, their states and the policy for unlisted repos (see The repo list). |
 | `src/repo.rs` | The daemon methods behind `beacon repo` and the page, and the text the commands print. |
 | `src/ui.rs` | `beacon ui`: the daemon's HTTP listener (its own: connections, limits, one request each), its access rules, the read-only methods for the LAN, the page's API (see The page). |
+| `src/run.rs` | `beacon run`: runs a command, logs its full output under `logs/` and prints a view trimmed to the budget (see beacon run). Holds the program lookup and the signal exit status, OS-specific. |
 | `src/stats.rs` | The `stats.*` daemon methods behind `beacon stats` and the page's statistics tabs, and the text the command prints (see Statistics). |
 | `src/desktop.rs` | Opening the default browser, listing Windows drives, the user-only `ui.json` write, the page's exclusive dual-stack listener on `[::]` (IPv6 and IPv4), the machine's name, its interfaces' addresses and on-link prefixes, the firewall rules `doctor` reads, and a file's hard-link count for the CLAUDE.md step. OS-specific. |
 | `examples/fake_agent.rs` | A stand-in for `claude` used by the bench tests. |

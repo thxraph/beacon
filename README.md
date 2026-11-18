@@ -43,14 +43,14 @@ src/cart/total.ts:12-48  function cartTotal(items: Item[]): Money  # Sums a cart
 
 The last part is the hash of the file content the pointer was built from, so a stale line number is noticed and followed or refused, never served against changed code.
 
-Beside the tools, three Claude Code hooks hand a session the branch's handoff note at start, add a short note when a session greps for a name Beacon knows or reads a whole large file, and give a subagent's prompt the pointers for the names it mentions.
+Beside the tools, three Claude Code hooks: one hands a session the branch's handoff note at start; one adds a short note when a session greps for a name Beacon knows or reads a whole large file, and gives a subagent's prompt the pointers for the names it mentions; one logs the path and size of what a session reads, searches and edits.
 
 ## Install
 
-You need Rust (1.85 or newer, through rustup) and a C compiler: the Visual Studio Build Tools with "Desktop development with C++" on Windows, `build-essential` (or your distribution's `gcc`) on Linux. Then, in a checkout of this repository:
+You need Rust (1.90 or newer, through rustup) and a C compiler: the Visual Studio Build Tools with "Desktop development with C++" on Windows, `build-essential` (or your distribution's `gcc`) on Linux. Then, in a checkout of this repository:
 
 ```
-cargo install --path .    # builds and copies beacon to ~/.cargo/bin
+cargo install --locked --path .    # builds and copies beacon to ~/.cargo/bin
 ```
 
 Step by step for each system, updating, and removing it: [docs/install.md](docs/install.md#1-build-and-install).
@@ -85,7 +85,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | --- | --- |
 | `beacon init`, `beacon doctor` | Set a repo up; check the setup |
 | `beacon repo list`, `add`, `remove`, `pause`, `resume`, ... | The repos Beacon tracks: add, remove, pause and resume them, see their worktrees, edit what is left out |
-| `beacon ui` | Opens the page: repos, statistics, the Graph tab. Other computers on the local network can open it read-only, with the same link ([docs/ui.md](docs/ui.md#on-the-lan)) |
+| `beacon ui` | Opens the page: repos, statistics, the Graph tab. Other computers on the local network can open it read-only, with the second link it prints (the LAN address, same token) ([docs/ui.md](docs/ui.md#on-the-lan)) |
 | `beacon index`, `beacon status` | Refresh the index for the current worktree; show what it holds |
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
 | `beacon brief <text>` | What the pre-tool hook appends to a subagent's prompt that says this: the files and symbols it names that Beacon knows |

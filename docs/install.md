@@ -8,9 +8,9 @@ Beacon is one program, `beacon` (`beacon.exe` on Windows), built from this repos
 
 ### What you need
 
-- **Rust 1.85 or newer** (the crate uses the 2024 edition), through [rustup](https://rustup.rs). Beacon is checked with Rust 1.99 on Windows and 1.100 on Linux.
+- **Rust 1.90 or newer** (the locked dependencies require it; rustup's current stable is enough), through [rustup](https://rustup.rs). Beacon is checked with Rust 1.99 on Windows and 1.100 on Linux; nothing older is tested.
 - **A C compiler.** SQLite (bundled) and the tree-sitter grammars are compiled from C during the build. Nothing else needs to be installed: no SQLite, no git library, no Node.js (Node and Edge are only for the page checks in `tests/page/`, see [development.md](development.md)).
-- **git**, to get the source. Beacon itself reads repositories through a Rust library and does not run `git`.
+- **git**, to get the source. Beacon reads repositories through a Rust library; only `beacon bench` runs `git`.
 
 ### Windows
 
@@ -21,11 +21,11 @@ Beacon is one program, `beacon` (`beacon.exe` on Windows), built from this repos
    ```powershell
    git clone <the Beacon repository> beacon
    cd beacon
-   cargo install --path .
-   beacon doctor
+   cargo install --locked --path .
+   beacon --help      # the program is on the PATH; beacon doctor comes after init (section 4)
    ```
 
-   The program is now `%USERPROFILE%\.cargo\bin\beacon.exe`.
+   `--locked` builds the dependency versions in `Cargo.lock`, the ones the checks ran with (without it Cargo picks newer ones). The program is now `%USERPROFILE%\.cargo\bin\beacon.exe`.
 
 **Updating on Windows.** A running program cannot be replaced, and every open Claude Code session that uses Beacon runs `beacon serve --mcp` from the installed file. So stop the daemon, move the old file aside, then install:
 
@@ -58,13 +58,13 @@ Delete `beacon.old.exe` once the sessions that started before the update have en
    ```sh
    git clone <the Beacon repository> beacon
    cd beacon
-   cargo install --path .
-   beacon doctor
+   cargo install --locked --path .
+   beacon --help      # the program is on the PATH; beacon doctor comes after init (section 4)
    ```
 
    The program is now `~/.cargo/bin/beacon`.
 
-**Updating on Linux.** Linux can replace a running program, so `git pull`, `beacon daemon --stop` and `cargo install --path .` are enough; open sessions keep the old file until they end, and their next call starts the new daemon. The page: with no firewall in the way it answers other computers on the private network read-only (only private addresses and this machine's own links count as the LAN, so a machine with a public address does not serve it to the internet); with `ufw`, `sudo ufw allow <port>/tcp` opens the port `beacon ui` prints.
+**Updating on Linux.** Linux can replace a running program, so `git pull`, `beacon daemon --stop` and `cargo install --locked --path .` are enough; open sessions keep the old file until they end, and their next call starts the new daemon. The page: with no firewall in the way it answers other computers on the private network read-only (only private addresses and this machine's own links count as the LAN, so a machine with a public address does not serve it to the internet); with `ufw`, `sudo ufw allow <port>/tcp` opens the port `beacon ui` prints.
 
 ### Without installing
 
@@ -130,4 +130,4 @@ beacon init --uninstall
 
 It asks the same question (or use `--yes`) and removes exactly Beacon's MCP server and its three hooks, leaving every other entry. Then, if your `CLAUDE.md` holds Beacon's section, it prints the line numbers and each line it would remove (`- ` lines, from `<!-- beacon:start -->` to `<!-- beacon:end -->`, with the blank line before them when it goes too) and asks `Remove Beacon's section from <file>? [Y/n]` (Enter removes it; `--yes` removes it without asking; `--no-claude-md` leaves it). It removes only those lines (and the blank line `init` put before them when they end the file), never anything outside the markers; a copy without markers is yours and stays. It keeps the profile, the index and the notes; delete `~/.beacon` by hand to remove those. The `.beacon-backup` files hold your settings as they were before the first change (`{}` for a file `init` created); there is no backup of `CLAUDE.md`. Containers Beacon created (`mcpServers`, `hooks` and an event list) are removed when they are left empty; so after an install into a folder with no settings and an uninstall, both files hold `{}`.
 
-To remove the program as well, after `beacon init --uninstall`: `beacon daemon --stop`, then `cargo uninstall beacon` (on Windows, close the Claude Code sessions still running it first, and delete any `beacon.old*.exe` left in `%USERPROFILE%\.cargo\bin`), then delete `~/.beacon` for the index, the notes, the profiles and the page's `ui.json`. On Windows, remove the firewall rule if you added one: `Remove-NetFirewallRule -DisplayName "Beacon page"` (as administrator).
+To remove the program as well: close every Claude Code session first (on both systems; an open one starts the daemon again on its next call), run `beacon init --uninstall`, then `beacon daemon --stop`, then `cargo uninstall beacon` (on Windows also delete any `beacon.old*.exe` left in `%USERPROFILE%\.cargo\bin`). Then delete `~/.beacon` (the index, the notes, the ledger, the profiles, the logs and reports, any bench suite and the page's `ui.json`) and, if you no longer want them, `~/.claude.json.beacon-backup` and `~/.claude/settings.json.beacon-backup`. On Windows, remove the firewall rule if you added one: `Remove-NetFirewallRule -DisplayName "Beacon page"` (as administrator).
