@@ -154,30 +154,161 @@ fn check_page(r: &Report, home: &Path) {
         r.note(format!("the page does not answer on {addr} (yet)"));
         return;
     }
-    let rule = crate::ui::FIREWALL_RULE;
-    let names_port = |text: &str| {
-        text.split(|c: char| !c.is_ascii_digit())
-            .any(|t| t == port.to_string())
-    };
-    r.note(match crate::desktop::firewall_rule(rule) {
-        Ok(Some(text)) if names_port(&text) => format!(
-            "the page answers on {addr}, read-only for other computers; the firewall rule \
-             {rule:?} allows its port, so they get in unless another rule blocks Beacon"
-        ),
-        Ok(Some(_)) => format!(
-            "the page answers on {addr} from this machine, but the firewall rule {rule:?} is not \
-             for port {port}: other computers are probably blocked; docs/ui.md has the commands"
-        ),
-        Ok(None) => format!(
-            "the page answers on {addr} from this machine, but Windows Defender Firewall has no \
-             rule {rule:?}: other computers are probably dropped; docs/ui.md has the command to \
-             run as administrator"
-        ),
+    let exe = std::env::current_exe().unwrap_or_default();
+    r.note(match crate::desktop::firewall_rules() {
+        Ok((rules, profiles)) => firewall_note(&addr, port, &exe, &rules, &profiles),
         Err(_) => format!(
             "the page answers on {addr} from this machine, read-only for other computers; \
              whether a firewall lets them in cannot be told from here"
         ),
     });
+}
+
+/// The inbound rules of `netsh advfirewall firewall show rule name=all dir=in verbose`, each
+/// as its `Field: value` lines (a `Rule Name:` line starts the next rule).
+fn netsh_rules(text: &str) -> Vec<Vec<(&str, &str)>> {
+    let mut rules: Vec<Vec<(&str, &str)>> = Vec::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key == "Rule Name" {
+            rules.push(Vec::new());
+        }
+        if let Some(rule) = rules.last_mut() {
+            rule.push((key, value));
+        }
+    }
+    rules
+}
+
+/// The value of `key` in one rule of `netsh_rules`, empty when the rule has none.
+fn get<'a>(rule: &[(&'a str, &'a str)], key: &str) -> &'a str {
+    rule.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|&(_, v)| v)
+        .unwrap_or("")
+}
+
+/// Whether a firewall port list (`Any`, `29033`, `29000-29999`, `80,443`) contains `port`.
+fn ports_contain(spec: &str, port: u16) -> bool {
+    spec.split(',').map(str::trim).any(|p| {
+        p.eq_ignore_ascii_case("any")
+            || match p.split_once('-') {
+                Some((a, b)) => matches!(
+                    (a.trim().parse::<u16>(), b.trim().parse::<u16>()),
+                    (Ok(a), Ok(b)) if (a..=b).contains(&port)
+                ),
+                None => p.parse() == Ok(port),
+            }
+    })
+}
+
+/// `beacon doctor`'s note on the Windows firewall (sixth audit N6), from `netsh`'s text: whether
+/// the rule docs/ui.md gives (`ui::FIREWALL_RULE`) is enabled, inbound, Allow, for TCP, for a
+/// local port list containing `port`, for any program or `exe`, and for every profile in use
+/// (`profiles`: `netsh advfirewall show currentprofile`); and every enabled inbound Block rule
+/// for `exe` or the port, which wins over any Allow rule. `netsh` writes in the system's
+/// language; a text with no English `Rule Name:` lines cannot be read and says so.
+pub fn firewall_note(addr: &str, port: u16, exe: &Path, rules: &str, profiles: &str) -> String {
+    let name = crate::ui::FIREWALL_RULE;
+    let rules = netsh_rules(rules);
+    let here =
+        format!("the page answers on {addr} from this machine, read-only for other computers");
+    if rules.is_empty() {
+        return format!(
+            "{here}; netsh's list of firewall rules could not be read (not in English?), so \
+             whether other computers get in cannot be told from here"
+        );
+    }
+    // The profiles in use: `Private Profile Settings:` and the like.
+    let in_use: Vec<String> = profiles
+        .lines()
+        .filter_map(|l| l.trim().strip_suffix("Profile Settings:"))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let exe_text = exe.to_string_lossy().replace('/', "\\");
+    let is =
+        |rule: &[(&str, &str)], key: &str, want: &str| get(rule, key).eq_ignore_ascii_case(want);
+    let any_or =
+        |v: &str, want: &str| v.eq_ignore_ascii_case("any") || v.eq_ignore_ascii_case(want);
+    let program = |rule: &[(&str, &str)]| {
+        let p = get(rule, "Program");
+        p.is_empty() || any_or(&p.replace('/', "\\"), &exe_text)
+    };
+    let for_profile = |rule: &[(&str, &str)], profile: &str| {
+        get(rule, "Profiles")
+            .split(',')
+            .any(|p| any_or(p.trim(), profile))
+    };
+    let applies = |rule: &[(&str, &str)]| {
+        is(rule, "Enabled", "Yes")
+            && is(rule, "Direction", "In")
+            && any_or(get(rule, "Protocol"), "TCP")
+            && program(rule)
+            && ports_contain(get(rule, "LocalPort"), port)
+            && (in_use.is_empty() || in_use.iter().any(|p| for_profile(rule, p)))
+    };
+    let blocks: Vec<String> = rules
+        .iter()
+        .filter(|r| is(r, "Action", "Block") && applies(r))
+        .map(|r| format!("{:?}", get(r, "Rule Name")))
+        .collect();
+    if !blocks.is_empty() {
+        return format!(
+            "{here}, but the firewall rule {} blocks it, and a Block rule wins over any Allow \
+             rule: other computers are dropped; docs/ui.md says how to find and remove it",
+            blocks.join(", ")
+        );
+    }
+    let page: Vec<&Vec<(&str, &str)>> = rules
+        .iter()
+        .filter(|r| get(r, "Rule Name") == name)
+        .collect();
+    if page.is_empty() {
+        return format!(
+            "{here}, but Windows Defender Firewall has no rule {name:?}: other computers are \
+             probably dropped; docs/ui.md has the command to run as administrator"
+        );
+    }
+    let allows = |r: &[(&str, &str)]| is(r, "Action", "Allow") && any_or(get(r, "Protocol"), "TCP");
+    let good: Vec<&&Vec<(&str, &str)>> = page.iter().filter(|r| allows(r) && applies(r)).collect();
+    let missing: Vec<&String> = in_use
+        .iter()
+        .filter(|p| !good.iter().any(|r| for_profile(r, p)))
+        .collect();
+    if !good.is_empty() && missing.is_empty() {
+        return format!(
+            "{here}; the firewall rule {name:?} allows its port, so they get in unless a rule \
+             outside Windows Defender Firewall blocks them"
+        );
+    }
+    let why = if !good.is_empty() {
+        let names: Vec<&str> = missing.iter().map(|p| p.as_str()).collect();
+        format!(
+            "is not for the {} network profile in use",
+            names.join(" and ")
+        )
+    } else {
+        let r = page[0];
+        if !is(r, "Enabled", "Yes") {
+            "is disabled".to_string()
+        } else if !is(r, "Direction", "In") || !allows(r) {
+            "is not an inbound Allow rule for TCP".to_string()
+        } else if !ports_contain(get(r, "LocalPort"), port) {
+            format!("is not for port {port}")
+        } else if !program(r) {
+            "is for another program".to_string()
+        } else {
+            "is not for the network profile in use".to_string()
+        }
+    };
+    format!(
+        "{here}, but the firewall rule {name:?} {why}: other computers are probably dropped; \
+         docs/ui.md has the commands"
+    )
 }
 
 fn check_grammars(r: &mut Report) {

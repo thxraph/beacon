@@ -323,8 +323,10 @@ fn a_taken_port_is_replaced_and_the_new_one_remembered() {
         log.contains(&format!("ui port {} is not free", page.port)),
         "{log}"
     );
+    // N2 (sixth audit): on `[::]` (IPv6 and IPv4), or `0.0.0.0` where there is no IPv6.
     assert!(
-        log.contains(&format!("ui listening on 0.0.0.0:{}", moved.port)),
+        log.contains(&format!("ui listening on [::]:{}", moved.port))
+            || log.contains(&format!("ui listening on 0.0.0.0:{}", moved.port)),
         "{log}"
     );
 
@@ -1046,13 +1048,27 @@ fn a_peer_on_the_lan_gets_the_page_read_only() {
     let list = call("repo.list", &good, &json!({})).json()["result"].clone();
     assert_eq!(list["repos"][0]["state"], json!("active"), "{list}");
 
-    // Every other method: 403, and nothing changed.
+    // Every other method: 403 from the method gate itself, and nothing changed. N3 (sixth
+    // audit): the parameters pass the LAN's parameter check (a known repo by name, no `root` or
+    // `worktree`), so only the gate stands between them and the method.
     let root = shop.to_string_lossy().to_string();
     for method in beacon::ui::LOCAL_ONLY_METHODS {
-        let params = json!({"repo": common, "path": root, "root": root, "policy": "ignore"});
+        let params = match *method {
+            "fs.list" => json!({ "path": root }),
+            "repo.add" => json!({ "path": root }),
+            "repo.unlisted" => json!({"policy": "ignore"}),
+            "repo.exclude" => json!({"repo": common, "never": ["src/**"]}),
+            _ => json!({ "repo": common }),
+        };
         let r = call(method, &good, &params);
         assert_eq!(r.status, 403, "{method}: {}", r.body);
-        assert_eq!(r.json()["ok"], json!(false), "{method}");
+        let v = r.json();
+        assert_eq!(v["ok"], json!(false), "{method}");
+        let why = v["error"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("read-only from another computer"),
+            "{method}: {why}"
+        );
     }
     let after = page.api("repo.list", json!({}));
     assert_eq!(after["repos"][0]["state"], json!("active"), "{after}");
@@ -1244,10 +1260,12 @@ fn doctor_says_whether_the_page_answers_on_the_lan() {
     assert!(!said.contains("PROBLEM  the page"), "{said}");
 }
 
-/// Decision 0043: the page's listener on `0.0.0.0` shares its port with nothing, so no program
-/// started later can take this machine's or the LAN's traffic (and the token bookmarks send) by
-/// binding the same port on a more specific address (Windows allows that without
-/// `SO_EXCLUSIVEADDRUSE`).
+/// Decision 0043: the page's listener shares its port with nothing, so no program started later
+/// can take this machine's or the LAN's traffic (and the token bookmarks send) by binding the
+/// same port on a more specific address (Windows allows that without `SO_EXCLUSIVEADDRUSE`).
+/// N2 (sixth audit): on IPv6 too, `[::]` (on Windows a v6-only socket, as the audit's squatter)
+/// and `[::1]`, where `localhost` resolves first; and `localhost` reaches Beacon on every address
+/// it resolves to, as this machine.
 #[test]
 fn no_other_program_can_take_the_pages_port() {
     let (_dir, home) = folder("ui", "exclusive");
@@ -1255,6 +1273,16 @@ fn no_other_program_can_take_the_pages_port() {
     let page = open(&home);
     let mut addrs = vec![IpAddr::from([127, 0, 0, 1]), IpAddr::from([0, 0, 0, 0])];
     addrs.extend(lan_or_skip("the LAN address"));
+    // Where this machine has no IPv6, nothing can listen there to begin with.
+    let v6 = std::net::TcpListener::bind(("::1", 0)).is_ok();
+    if v6 {
+        addrs.extend([
+            IpAddr::from([0u16, 0, 0, 0, 0, 0, 0, 0]),
+            IpAddr::from([0u16, 0, 0, 0, 0, 0, 0, 1]),
+        ]);
+    } else {
+        println!("skipped the IPv6 addresses: this machine has no IPv6");
+    }
     for ip in addrs {
         assert!(
             std::net::TcpListener::bind((ip, page.port)).is_err(),
@@ -1263,4 +1291,465 @@ fn no_other_program_can_take_the_pages_port() {
         );
     }
     assert_eq!(page.get("/app.js").status, 200);
+    let host = format!("localhost:{}", page.port);
+    let resolved: Vec<std::net::SocketAddr> =
+        std::net::ToSocketAddrs::to_socket_addrs(&("localhost", page.port))
+            .unwrap()
+            .collect();
+    assert!(!resolved.is_empty());
+    for addr in resolved {
+        let r = send_to(
+            addr.ip(),
+            page.port,
+            "POST",
+            "/api/daemon",
+            &[
+                ("Host", &host),
+                ("Content-Type", "application/json"),
+                ("X-Beacon-Token", &page.token),
+            ],
+            b"{}",
+        );
+        assert_eq!(r.status, 200, "{addr}: {}", r.body);
+        assert_eq!(r.json()["result"]["read_only"], json!(false), "{addr}");
+    }
+}
+
+/// N2 (sixth audit): a program already listening on the page's port on IPv6 only (here
+/// `[::1]`) makes the daemon move the page to a new port with a new token, as one on IPv4 does.
+#[test]
+fn n2_a_port_taken_on_ipv6_moves_the_page() {
+    let (_dir, home) = folder("ui", "taken6");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    common::stop(&home);
+    let Ok(squatter) = std::net::TcpListener::bind(("::1", page.port)) else {
+        println!("skipped: this machine has no IPv6");
+        return;
+    };
+    start_plainly(&home);
+    let moved = open(&home);
+    assert_ne!(moved.port, page.port);
+    assert_ne!(moved.token, page.token);
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(
+        log.contains(&format!("ui port {} is not free", page.port)),
+        "{log}"
+    );
+    drop(squatter);
+}
+
+/// N1 (sixth audit): a LAN peer gets no source text. A constant's value, a default argument and
+/// a doc comment carry a marker; every read-only method a LAN peer may call, asked about that
+/// file and its symbols, answers without it, signatures as `kind name` and pointer lines as
+/// `path:start-end  name  [hash7]`. This machine still gets the signatures.
+#[test]
+fn n1_a_lan_peer_gets_no_source_text() {
+    const MARK: &str = "SECRET_MARKER_VALUE";
+    let (dir, home) = folder("ui", "nosource");
+    let _guard = Guard(home.clone());
+    let repo = dir.join("vault");
+    write(
+        &repo,
+        "src/secret.ts",
+        &format!(
+            "/** {MARK} doc */\nexport const key = \"{MARK}\";\n\
+             export function keyed(a = \"{MARK}\") {{\n  return a;\n}}\n\
+             export class Keys {{\n  keyOf(x = \"{MARK}\") {{\n    return x;\n  }}\n}}\n"
+        ),
+    );
+    write(
+        &repo,
+        "src/use.ts",
+        "import { key, keyed } from \"./secret\";\nexport const both = keyed(key);\n",
+    );
+    write(
+        &repo,
+        "src/lib.rs",
+        &format!("/// {MARK}\npub const KEY: &str = \"{MARK}\";\n"),
+    );
+    init(&repo);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let page = open(&home);
+    let common = page.api("repo.add", json!({"path": repo.to_string_lossy()}))["repo"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The calls a LAN peer may make about the file and its symbols.
+    let mut calls: Vec<(&str, Value)> = vec![
+        ("graph.find", json!({"repo": common, "query": "key"})),
+        ("graph.find", json!({"repo": common, "query": "KEY"})),
+        (
+            "graph.file",
+            json!({"repo": common, "path": "src/secret.ts"}),
+        ),
+        ("graph.file", json!({"repo": common, "path": "src/lib.rs"})),
+        ("graph.symbol", json!({"repo": common, "target": "key"})),
+        ("graph.symbol", json!({"repo": common, "target": "keyed"})),
+        (
+            "graph.symbol",
+            json!({"repo": common, "target": "Keys.keyOf"}),
+        ),
+        ("graph.symbol", json!({"repo": common, "target": "KEY"})),
+    ];
+    for method in beacon::ui::READ_ONLY_METHODS {
+        calls.push((method, read_only_params(method, &common)));
+    }
+    // This machine sees the value in the signatures: the marker is there to be found.
+    let local = page.api("graph.find", json!({"repo": common, "query": "key"}));
+    assert!(local.to_string().contains(MARK), "{local}");
+
+    let Some(ip) = lan_or_skip("the LAN requests") else {
+        return;
+    };
+    let host = format!("{ip}:{}", page.port);
+    let lan = |method: &str, params: &Value| {
+        send_to(
+            ip,
+            page.port,
+            "POST",
+            &format!("/api/{method}"),
+            &[
+                ("Host", &host),
+                ("Content-Type", "application/json"),
+                ("X-Beacon-Token", &page.token),
+            ],
+            params.to_string().as_bytes(),
+        )
+    };
+    for (method, params) in &calls {
+        let r = lan(method, params);
+        assert_eq!(r.status, 200, "{method} {params}: {}", r.body);
+        assert!(!r.body.contains(MARK), "{method} {params}: {}", r.body);
+    }
+    let found = lan("graph.find", &calls[0].1).json()["result"].clone();
+    let key = found["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == json!("key"))
+        .unwrap_or_else(|| panic!("{found}"))
+        .clone();
+    assert_eq!(
+        key["signature"],
+        json!(format!("{} key", key["kind"].as_str().unwrap())),
+        "{key}"
+    );
+    let file = lan("graph.file", &calls[2].1).json()["result"].clone();
+    let hash7 = &file["hash"].as_str().unwrap()[..7];
+    let symbols = file["symbols"].as_array().unwrap();
+    assert!(symbols.len() >= 3, "{file}");
+    for s in symbols {
+        let name = s["name"].as_str().unwrap();
+        let label = match s["parent"].as_str() {
+            Some(p) => format!("{p}.{name}"),
+            None => name.to_string(),
+        };
+        let want = format!(
+            "src/secret.ts:{}-{}  {label}  [{hash7}]",
+            s["start"], s["end"]
+        );
+        assert_eq!(s["pointer"], json!(want), "{s}");
+    }
+}
+
+/// N5 (sixth audit): only private addresses count as the LAN; loopback is this machine, and any
+/// other peer (a public address) is refused. The machine's own LAN address, when it has one, is
+/// private.
+#[test]
+fn n5_only_private_addresses_count_as_the_lan() {
+    let lan = [
+        "10.1.2.3",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.255",
+        "169.254.1.1",
+        "fc00::1",
+        "fdae:12cc::1",
+        "fe80::1",
+        "febf::1",
+        "::ffff:10.0.0.1",
+        "::ffff:192.168.0.1",
+    ];
+    let not = [
+        "8.8.8.8",
+        "11.0.0.1",
+        "172.15.255.255",
+        "172.32.0.1",
+        "192.169.0.1",
+        "100.63.255.255",
+        "100.128.0.1",
+        "127.0.0.1",
+        "0.0.0.0",
+        "::1",
+        "::",
+        "2001:db8::1",
+        "2606:4700::1",
+        "fec0::1",
+        "::ffff:8.8.8.8",
+        "::ffff:127.0.0.1",
+    ];
+    for a in lan {
+        assert!(beacon::ui::on_lan(a.parse().unwrap()), "{a} is on the LAN");
+    }
+    for a in not {
+        assert!(!beacon::ui::on_lan(a.parse().unwrap()), "{a} is not");
+    }
+    if let Some(ip) = beacon::ui::lan_address() {
+        assert!(beacon::ui::on_lan(IpAddr::V4(ip)), "{ip}");
+    }
+}
+
+/// Sends `raw` as it is to the page and returns the answer's status, 0 when the connection was
+/// closed unanswered.
+fn raw_status(port: u16, raw: &[u8]) -> u16 {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(beacon::ui::REQUEST_TIME * 2))
+        .unwrap();
+    s.write_all(raw).unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf)
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
+}
+
+/// N7 (sixth audit): strict request parsing. `Content-Length` is digits only and comes once;
+/// the version is `HTTP/1.0` or `HTTP/1.1`; a header name is a token and a value holds no
+/// control byte but tab; `Origin` and `X-Beacon-Token` come once.
+#[test]
+fn n7_requests_are_parsed_strictly() {
+    let (_dir, home) = folder("ui", "strict");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    let req = |version: &str, extra: &str, length: &str| -> Vec<u8> {
+        format!(
+            "POST /api/repo.list {version}\r\nHost: {}\r\nContent-Type: application/json\r\n\
+             X-Beacon-Token: {}\r\n{extra}Content-Length: {length}\r\n\r\n{{}}",
+            page.host(),
+            page.token
+        )
+        .into_bytes()
+    };
+    assert_eq!(raw_status(page.port, &req("HTTP/1.1", "", "2")), 200);
+    assert_eq!(raw_status(page.port, &req("HTTP/1.0", "", "2")), 200);
+    assert_eq!(
+        raw_status(page.port, &req("HTTP/1.1", "X-A: a\tb\r\n", "2")),
+        200
+    );
+    let two_tokens = format!("X-Beacon-Token: {}\r\n", page.token);
+    let two_origins = format!("Origin: http://{0}\r\nOrigin: http://{0}\r\n", page.host());
+    let cases = [
+        ("a sign", req("HTTP/1.1", "", "+2")),
+        ("a space inside", req("HTTP/1.1", "", "0 2")),
+        ("a list", req("HTTP/1.1", "", "2, 2")),
+        ("two lengths", req("HTTP/1.1", "Content-Length: 2\r\n", "2")),
+        (
+            "two lengths, the second long",
+            req("HTTP/1.1", "Content-Length: 2\r\n", "50"),
+        ),
+        ("HTTP/1.9x", req("HTTP/1.9x", "", "2")),
+        ("HTTP/1.2", req("HTTP/1.2", "", "2")),
+        ("NUL in a value", req("HTTP/1.1", "X-A: a\0b\r\n", "2")),
+        ("NUL in a name", req("HTTP/1.1", "X-\0A: b\r\n", "2")),
+        ("DEL in a value", req("HTTP/1.1", "X-A: a\x7fb\r\n", "2")),
+        (
+            "a bare LF in a value",
+            req("HTTP/1.1", "X-A: a\nb\r\n", "2"),
+        ),
+        ("a name not a token", req("HTTP/1.1", "X(A): b\r\n", "2")),
+        ("two tokens", req("HTTP/1.1", &two_tokens, "2")),
+        ("two origins", req("HTTP/1.1", &two_origins, "2")),
+    ];
+    for (what, raw) in &cases {
+        let t = std::time::Instant::now();
+        assert_eq!(raw_status(page.port, raw), 400, "{what}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{what}: answered after {:?}",
+            t.elapsed()
+        );
+    }
+}
+
+/// One rule as `netsh advfirewall firewall show rule ... verbose` prints it.
+fn netsh_rule(fields: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (k, v) in fields {
+        out.push_str(&format!("{:<38}{v}\r\n", format!("{k}:")));
+        if *k == "Rule Name" {
+            out.push_str(&format!("{}\r\n", "-".repeat(70)));
+        }
+    }
+    out.push_str("\r\n");
+    out
+}
+
+/// N6 (sixth audit): doctor reads the firewall rule properly: enabled, inbound, Allow, TCP, a
+/// local port list holding the page's port (a range too), any program or Beacon's, and every
+/// profile in use; any Block rule for Beacon's program or the port is named. Synthetic `netsh`
+/// text; the old check took any run of digits equal to the port anywhere in the text.
+#[test]
+fn n6_doctor_reads_the_firewall_rule_properly() {
+    let port = 29033u16;
+    let exe = Path::new("C:\\tools\\beacon.exe");
+    let addr = "http://10.0.0.5:29033/";
+    let page = |changes: &[(&'static str, &'static str)]| -> String {
+        let mut fields: Vec<(&str, &str)> = vec![
+            ("Rule Name", "Beacon page"),
+            ("Description", ""),
+            ("Enabled", "Yes"),
+            ("Direction", "In"),
+            ("Profiles", "Private"),
+            ("Grouping", ""),
+            ("LocalIP", "Any"),
+            ("RemoteIP", "Any"),
+            ("Protocol", "TCP"),
+            ("LocalPort", "29033"),
+            ("RemotePort", "Any"),
+            ("Edge traversal", "No"),
+            ("InterfaceTypes", "Any"),
+            ("Security", "NotRequired"),
+            ("Rule source", "Local Setting"),
+            ("Action", "Allow"),
+        ];
+        for &(k, v) in changes {
+            match fields.iter_mut().find(|(f, _)| *f == k) {
+                Some(f) => f.1 = v,
+                None => fields.push((k, v)),
+            }
+        }
+        netsh_rule(&fields)
+    };
+    let other = netsh_rule(&[
+        ("Rule Name", "Something else"),
+        ("Enabled", "Yes"),
+        ("Direction", "In"),
+        ("Profiles", "Domain,Private,Public"),
+        ("Protocol", "TCP"),
+        ("LocalPort", "Any"),
+        ("Program", "C:\\other\\app.exe"),
+        ("Action", "Block"),
+    ]);
+    let beacon_block = netsh_rule(&[
+        ("Rule Name", "beacon.exe"),
+        ("Enabled", "Yes"),
+        ("Direction", "In"),
+        ("Profiles", "Private"),
+        ("Protocol", "TCP"),
+        ("LocalPort", "Any"),
+        ("Program", "C:\\tools\\beacon.exe"),
+        ("Action", "Block"),
+    ]);
+    let private = "\r\nPrivate Profile Settings: \r\n----------\r\nState    ON\r\nOk.\r\n";
+    let both = "\r\nPrivate Profile Settings: \r\nState ON\r\n\r\n\
+                Public Profile Settings: \r\nState ON\r\nOk.\r\n";
+    let note = |rules: &str, profiles: &str| {
+        let text = format!("\r\n{other}{rules}Ok.\r\n");
+        beacon::doctor::firewall_note(addr, port, exe, &text, profiles)
+    };
+    let allows = "the firewall rule \"Beacon page\" allows its port";
+    let not_port = "is not for port 29033";
+    let cases = [
+        ("the docs' rule", page(&[]), private, allows),
+        (
+            "a range",
+            page(&[("LocalPort", "29000-29999")]),
+            private,
+            allows,
+        ),
+        (
+            "a list",
+            page(&[("LocalPort", "80,29033")]),
+            private,
+            allows,
+        ),
+        (
+            "every profile",
+            page(&[("Profiles", "Domain,Private,Public")]),
+            both,
+            allows,
+        ),
+        (
+            "Beacon's program",
+            page(&[("Program", "C:\\tools\\beacon.exe")]),
+            private,
+            allows,
+        ),
+        (
+            "disabled",
+            page(&[("Enabled", "No")]),
+            private,
+            "is disabled",
+        ),
+        (
+            "the port only in the description",
+            page(&[("Description", "port 29033"), ("LocalPort", "29034")]),
+            private,
+            not_port,
+        ),
+        (
+            "a range without it",
+            page(&[("LocalPort", "29000-29032")]),
+            private,
+            not_port,
+        ),
+        (
+            "UDP",
+            page(&[("Protocol", "UDP")]),
+            private,
+            "is not an inbound Allow rule for TCP",
+        ),
+        (
+            "another program",
+            page(&[("Program", "C:\\other\\app.exe")]),
+            private,
+            "is for another program",
+        ),
+        (
+            "another profile",
+            page(&[("Profiles", "Public")]),
+            private,
+            "is not for the network profile in use",
+        ),
+        (
+            "one of two profiles",
+            page(&[]),
+            both,
+            "is not for the public network profile in use",
+        ),
+        (
+            "a Block rule",
+            page(&[("Action", "Block")]),
+            private,
+            "the firewall rule \"Beacon page\" blocks it",
+        ),
+        (
+            "the prompt's Block rule for Beacon",
+            page(&[]) + &beacon_block,
+            private,
+            "the firewall rule \"beacon.exe\" blocks it",
+        ),
+        (
+            "no rule",
+            String::new(),
+            private,
+            "has no rule \"Beacon page\"",
+        ),
+    ];
+    for (what, rules, profiles, want) in &cases {
+        let said = note(rules, profiles);
+        let start = format!("the page answers on {addr}");
+        assert!(said.starts_with(&start), "{what}: {said}");
+        assert!(said.contains(want), "{what}: {said}");
+    }
+    // `netsh` in another language: nothing to read, and it says so.
+    let localized = "\r\nRegelname:   Beacon page\r\nOK.\r\n";
+    let said = beacon::doctor::firewall_note(addr, port, exe, localized, private);
+    assert!(said.contains("could not be read"), "{said}");
 }
