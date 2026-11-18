@@ -946,7 +946,7 @@ fn python_graph_build_timing() {
             let (q, n) = ((i * 7 + 13) % 100, (i * 11 + 5) % 95);
             let (r, o) = ((i * 3 + 41) % 100, (i * 13 + 1) % 95);
             let mut text = format!(
-                "import os\nimport pkg{q}.mod{n}\nfrom pkg{r} import mod{o}\nfrom .mod{} import func1 as helper\nimport pkg{r}.mod{o} as alias\n",
+                "\"\"\"Module {i}.\"\"\"\nimport os\nimport pkg{q}.mod{n}\nfrom pkg{r} import mod{o}\nfrom .mod{} import func1 as helper\nimport pkg{r}.mod{o} as alias\n",
                 (m + 1) % 95
             );
             if i % 10 == 0 {

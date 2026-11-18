@@ -1109,22 +1109,22 @@ fn php_realistic_graph_build_timing() {
     write(
         &repo,
         "src/Support/Collection.php",
-        "<?php\n\nnamespace App\Support;\n\nclass Collection\n{\n    public static function make(array $a): self\n    {\n        return new self();\n    }\n}\n",
+        "<?php\n\nnamespace App\\Support;\n\nclass Collection\n{\n    public static function make(array $a): self\n    {\n        return new self();\n    }\n}\n",
     );
     for i in 0..10_000 {
-        let mut text = format!("<?php\n\nnamespace App\D{};\n\n", i / 100);
+        let mut text = format!("<?php\n\nnamespace App\\D{};\n\n", i / 100);
         for k in 1..=9 {
             let j = (i * 7 + k * 131) % 10_000;
-            text.push_str(&format!("use App\D{}\C{j} as A{k};\n", j / 100));
+            text.push_str(&format!("use App\\D{}\\C{j} as A{k};\n", j / 100));
         }
-        text.push_str(&format!("use App\Support\Collection;\n\nclass C{i}\n{{\n"));
+        text.push_str(&format!("use App\\Support\\Collection;\n\nclass C{i}\n{{\n"));
         for m in 0..6 {
             let calls: Vec<String> = BUILTINS[m * 5..m * 5 + 5]
                 .iter()
                 .map(|f| format!("{f}($a)"))
                 .collect();
             text.push_str(&format!(
-                "    public function m{m}(A1 $a, ?A2 $b, int $n): A3\n    {{\n        if ($b instanceof A4) {{\n            throw new \RuntimeException('x' . PHP_EOL);\n        }}\n        error_reporting(E_ALL);\n        $x = money($n) + APP_LIMIT;\n        $y = [{}];\n        return A5::make(A6::KIND, new A7(), Collection::make([]));\n    }}\n\n",
+                "    public function m{m}(A1 $a, ?A2 $b, int $n): A3\n    {{\n        if ($b instanceof A4) {{\n            throw new \\RuntimeException('x' . PHP_EOL);\n        }}\n        error_reporting(E_ALL);\n        $x = money($n) + APP_LIMIT;\n        $y = [{}];\n        return A5::make(A6::KIND, new A7(), Collection::make([]));\n    }}\n\n",
                 calls.join(", ")
             ));
         }
