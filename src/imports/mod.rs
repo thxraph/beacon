@@ -8,6 +8,8 @@ mod python;
 mod rust;
 mod ts;
 
+pub(crate) use python::STATEMENT as PYTHON_STATEMENT;
+
 use crate::git::Checkout;
 use crate::store::{File, Store};
 use anyhow::Result;

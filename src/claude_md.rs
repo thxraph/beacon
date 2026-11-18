@@ -11,6 +11,14 @@ use std::path::{Path, PathBuf};
 
 /// The section's text, installed between the markers.
 pub const SECTION: &str = include_str!("../assets/claude-md-section.md");
+/// Every text of the section Beacon has shipped or started from, this build's first: a copy
+/// without markers is Beacon's when its lines are all lines of one of them (sixth audit X1).
+/// Add the old text to `assets/claude-md-section-history/` whenever `SECTION` changes.
+pub const WORDINGS: &[&str] = &[
+    SECTION,
+    // The user's hand-written section the asset was made from (decision 0042).
+    include_str!("../assets/claude-md-section-history/2026-11-17-hand-written.md"),
+];
 pub const START: &str = "<!-- beacon:start -->";
 pub const END: &str = "<!-- beacon:end -->";
 
@@ -143,6 +151,17 @@ fn install_step(
         )?;
         return Ok(());
     }
+    // An append at the end of a file that ends inside a fence or a comment would be hidden
+    // there, and found by neither a later `init` nor uninstall (X8).
+    if matches!(found, Found::Absent | Found::Mixed(..))
+        && let (_, Some(what)) = hidden(text, &lines)
+    {
+        let why = anyhow!(
+            "it ends inside {what} that is never closed, so a section added at its end would be \
+             part of it; close it and run the command again"
+        );
+        return left_alone(file, why, out);
+    }
     let (asks, flag) = match mode {
         Mode::Ask => ("asks to edit", ""),
         Mode::Write => ("edits", " (--claude-md)"),
@@ -181,8 +200,8 @@ fn install_step(
             writeln!(
                 out,
                 "What changes: lines {}-{}, the section headed \"{}\"\nwithout Beacon's markers \
-                 (likely a copy written by hand), hold only lines of Beacon's\nsection text. \
-                 These lines are removed:",
+                 (likely a copy written by hand), hold only lines of Beacon's\nsection text \
+                 (this build's or an earlier one). These lines are removed:",
                 a + 1,
                 b + 1,
                 heading(),
@@ -220,7 +239,8 @@ fn install_step(
             writeln!(
                 out,
                 "What changes: lines {}-{} are a section headed \"{}\"\nwithout Beacon's \
-                 markers, but they also hold text that is not Beacon's: line {} reads:\n  {}\n\
+                 markers, but they also hold text that is in none of Beacon's texts of\nthe \
+                 section: line {} reads:\n  {}\n\
                  Beacon does not replace them and removes nothing you wrote. Instead, one \
                  section of {n} lines\nis added at the end of the file, between\n{START} and \
                  {END}{}.\nNothing else in the file is touched: lines {}-{} stay as they are; \
@@ -574,8 +594,8 @@ enum Found {
     /// The start marker's line and the end marker's line.
     Marked(usize, usize),
     /// A copy without markers: the section's heading and the lines after it that are lines of
-    /// the section (up to its last non-blank one), with nothing else before the next `#`
-    /// heading.
+    /// one of its texts (`WORDINGS`; up to its last non-blank one), with nothing else before the
+    /// next `#` heading.
     Hand(usize, usize),
     /// The section's heading without markers, with other text before the next `#` heading:
     /// the heading, the last non-blank line before that heading, and the first line that is
@@ -609,8 +629,9 @@ fn is_h1(line: &str) -> bool {
 }
 
 /// For each line, whether Markdown hides it from the file's structure: a line of fenced code
-/// (the fences included) or a line after the first of a multi-line HTML comment.
-fn hidden(text: &str, lines: &[Line]) -> Vec<bool> {
+/// (the fences included) or a line after the first of a multi-line HTML comment; and what the
+/// text ends inside of, when a fence or a comment is still open at its end.
+fn hidden(text: &str, lines: &[Line]) -> (Vec<bool>, Option<&'static str>) {
     let mut out = Vec::with_capacity(lines.len());
     // The open fence's character and length.
     let mut fence: Option<(char, usize)> = None;
@@ -642,13 +663,20 @@ fn hidden(text: &str, lines: &[Line]) -> Vec<bool> {
             comment = r.is_some_and(|r| r.starts_with("<!--") && !r[4..].contains("-->"));
         }
     }
-    out
+    let open = if fence.is_some() {
+        Some("a fenced code block")
+    } else if comment {
+        Some("an HTML comment")
+    } else {
+        None
+    };
+    (out, open)
 }
 
 fn find(text: &str, lines: &[Line]) -> Result<Found> {
     let content = |i: usize| &text[lines[i].start..lines[i].end];
     // Markers and headings inside fenced code or a comment (an example, say) are not the file's.
-    let hidden = hidden(text, lines);
+    let (hidden, _) = hidden(text, lines);
     let marker = |i: usize, m: &str| !hidden[i] && content(i).trim() == m;
     if let Some(s) = (0..lines.len()).find(|&i| marker(i, START)) {
         let Some(e) = (s + 1..lines.len()).find(|&i| marker(i, END)) else {
@@ -661,15 +689,23 @@ fn find(text: &str, lines: &[Line]) -> Result<Found> {
     }) else {
         return Ok(Found::Absent);
     };
-    // The copy: the heading and the lines after it that are the section's (blank ones too),
-    // up to the first that is not; it may hold nothing else before the next `#` heading.
+    // The copy: the heading and the lines after it that are lines of one text of the section
+    // (blank ones too), up to the first that is not; it may hold nothing else before the next
+    // `#` heading. Each text is tried alone, never lines of two mixed; the one reaching
+    // furthest is the copy's (X1).
     let end = (a + 1..lines.len())
         .find(|&i| !hidden[i] && is_h1(content(i)))
         .unwrap_or(lines.len());
-    let own: HashSet<String> = SECTION.lines().map(normal).collect();
-    let copy = (a + 1..end)
-        .find(|&i| !own.contains(&normal(content(i))))
-        .unwrap_or(end);
+    let copy = WORDINGS
+        .iter()
+        .map(|w| {
+            let own: HashSet<String> = w.lines().map(normal).collect();
+            (a + 1..end)
+                .find(|&i| !own.contains(&normal(content(i))))
+                .unwrap_or(end)
+        })
+        .max()
+        .unwrap_or(a + 1);
     let last = |to: usize| {
         (a..to)
             .rev()

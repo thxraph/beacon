@@ -1106,6 +1106,51 @@ fn laravel_flat_and_symfony_tests_are_found_by_name_h4() {
     }
 }
 
+/// X4: a test in a folder of `tests/` that mirrors another namespace is not that namespace's
+/// same-name test (Symfony's `Entity\User` and `Security\User`); a suite folder and a test
+/// directly in `tests/` still are.
+#[test]
+fn mirrored_test_folders_match_only_their_own_namespace_x4() {
+    let class =
+        |ns: &str, name: &str| format!("<?php\n\nnamespace {ns};\n\nclass {name}\n{{\n}}\n");
+    let files = [
+        ("src/Entity/User.php", class("App\\Entity", "User")),
+        ("src/Security/User.php", class("App\\Security", "User")),
+        (
+            "tests/Entity/UserTest.php",
+            class("App\\Tests\\Entity", "UserTest"),
+        ),
+        ("src/Support/Clock.php", class("App\\Support", "Clock")),
+        ("tests/ClockTest.php", class("App\\Tests", "ClockTest")),
+        (
+            "tests/Unit/Support/ClockTest.php",
+            class("App\\Tests\\Unit\\Support", "ClockTest"),
+        ),
+    ];
+    let mut all: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    all.push((
+        "composer.json",
+        r#"{"autoload": {"psr-4": {"App\\": "src/"}}, "autoload-dev": {"psr-4": {"App\\Tests\\": "tests/"}}}"#,
+    ));
+    let (_dir, repo, home) = setup("x4", &all);
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    let got = ask(&store, &c, &r, &graph, "src/Security/User.php");
+    assert!(!got.contains("tests to run"), "{got}");
+    let got = ask(&store, &c, &r, &graph, "src/Entity/User.php");
+    assert!(
+        got.contains("tests to run (1):\n  tests/Entity/UserTest.php  same name"),
+        "{got}"
+    );
+    let got = ask(&store, &c, &r, &graph, "src/Support/Clock.php");
+    assert!(
+        got.contains(
+            "tests to run (2):\n  tests/ClockTest.php  same name\n  tests/Unit/Support/ClockTest.php  same name"
+        ),
+        "{got}"
+    );
+}
+
 /// H5: in a class body the grammar turns into a syntax error (a typed constant with a keyword
 /// name), a name before `::` is still a use of a class-like, the class's (its method is lost
 /// with the error; `make`, split from `Foo::` into the next error node, is not read).
