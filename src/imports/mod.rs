@@ -15,7 +15,7 @@ use std::collections::HashSet;
 
 /// A language whose files have import edges and a `uses` row, named by its `index::LANGUAGES`
 /// row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Imports {
     TypeScript,
     Rust,
@@ -96,7 +96,7 @@ impl Context {
         Ok(Context {
             ts: ts::Context::read(checkout, files, paths)?,
             rust: rust::Crates::read(store, checkout, files, paths)?,
-            python: python::Packages::read(checkout, files, paths)?,
+            python: python::Packages::read(store, checkout, files, paths)?,
             php: php::Autoload::read(store, checkout, files, paths)?,
         })
     }

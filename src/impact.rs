@@ -585,7 +585,7 @@ pub fn impact_with(
             parts.push((after.join("\n"), Vec::new()));
         }
     }
-    let last = run_line(repo, &run_tests, &files).unwrap_or_default();
+    let last = run_line(checkout, repo, &run_tests, &files).unwrap_or_default();
 
     let fixed_bytes: usize = std::iter::once(&first)
         .chain(parts.iter().map(|(f, _)| f))
@@ -709,121 +709,115 @@ fn tests_block<S: AsRef<str>>(tests: &[(S, &str)]) -> Vec<String> {
 
 /// The `run:` line of `impact`: `run_lines` with the profile's test command; none without a
 /// command or without tests. `files` are in path order.
-fn run_line(repo: &Repo, tests: &[&str], files: &[File]) -> Option<String> {
+fn run_line(checkout: &Checkout, repo: &Repo, tests: &[&str], files: &[File]) -> Option<String> {
     let cmd = repo.profile.as_ref()?.profile.tests.command.as_deref()?;
     if tests.is_empty() {
         return None;
     }
-    let lines = run_lines(cmd, tests, files);
+    let tests: Vec<(&str, Option<Imports>)> =
+        tests.iter().map(|&p| (p, crate::imports::of(p))).collect();
+    let lines = run_lines(checkout, cmd, &tests, files);
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// The lines that run `tests` (test files, or for a module's pack the folders of its tests
-/// that are not Rust's) with the test command `cmd`: `cmd` with `{files}` replaced by the
-/// first `MAX_TESTS`. A Rust test file goes into it only when it is Cargo's and runs every test
-/// (no `{files}`, which Cargo would take for a test name filter); else the Rust tests that are
-/// test targets or modules (`runnable`) are named on a line of their own as the `cargo test`
-/// each needs (fifth audit R2, V8). A command without `{files}` is kept beside that line, since
-/// it may run the Rust tests too (`just test`: fifth audit V7); one with `{files}` is left out
-/// when only Rust tests are left for it. A PHP test file goes into it only when it is a PHP
-/// runner's (`php_runner`); else the PHP tests are named last, on a line of their own for
-/// PHPUnit, and when they are all the tests a command without `{files}` that is not Cargo's is
-/// kept beside it, as for Rust. A Python test file goes into it only when it is Python's
-/// (`python_command`); else the Python tests are named on a line of their own for pytest, before
-/// the PHP tests' line, kept beside such a command in the same way. A `conftest.py` is given to
-/// pytest as its folder, whose tests it serves. `files` are in path order. Shared by `impact`
-/// and `pack`.
-pub(crate) fn run_lines(cmd: &str, tests: &[&str], files: &[File]) -> Vec<String> {
-    let (php_cmd, python) = (php_runner(cmd), python_command(cmd));
-    let (mut php, mut py, mut rest): (Vec<&str>, Vec<String>, Vec<String>) = Default::default();
-    for &p in tests {
-        match crate::imports::of(p) {
-            Some(Imports::Php) if !php_cmd => php.push(p),
-            Some(Imports::Python) if !python => push_new(&mut py, pytest_target(p)),
-            Some(Imports::Python) => push_new(&mut rest, pytest_target(p)),
-            _ => push_new(&mut rest, p.to_string()),
+/// Whose tests a test file or a test command runs: Cargo's, Python's, PHP's, or any other
+/// (TypeScript's and those of languages without imports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Runner {
+    Cargo,
+    Python,
+    Php,
+    Other,
+}
+
+impl Runner {
+    fn of(lang: Option<Imports>) -> Runner {
+        match lang {
+            Some(Imports::Rust) => Runner::Cargo,
+            Some(Imports::Python) => Runner::Python,
+            Some(Imports::Php) => Runner::Php,
+            Some(Imports::TypeScript) | None => Runner::Other,
         }
     }
-    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-    if php.is_empty() && py.is_empty() {
-        return lines_but_php(cmd, &rest, files);
+
+    /// The runner of the test command `cmd`, by its program and words.
+    fn of_command(cmd: &str) -> Runner {
+        if program(cmd) == "cargo" {
+            Runner::Cargo
+        } else if python_command(cmd) {
+            Runner::Python
+        } else if php_runner(cmd) {
+            Runner::Php
+        } else {
+            Runner::Other
+        }
     }
+}
+
+/// The lines that run `tests` (test files, or for a module's pack the folders of its tests
+/// that are not Rust's, each with the language of its tests) with the test command `cmd`, by
+/// one rule for every language (sixth audit P7, H2): a test goes into `cmd` (`{files}` replaced
+/// by the first `MAX_TESTS`) only when it is of the command's runner (`Runner::of_command`:
+/// Cargo, a Python command, a PHP runner, else any other command, which takes TypeScript's and
+/// the tests of languages without imports); the others get a line of their own per runner,
+/// after it, in the order Rust, Python, PHP, other. A Rust test file goes into a Cargo command
+/// only when it runs every test (no `{files}`, which Cargo would take for a test name filter);
+/// else the Rust tests that are test targets or modules (`runnable`) are named as the `cargo
+/// test` each needs (fifth audit R2, V8). With none of its own tests, a command is still shown
+/// when it has no `{files}` and is of no language's runner (`just test`, `make test`), since it
+/// may well run the others (fifth audit V7). A Python test goes to pytest as its target
+/// (`pytest_target`: a `conftest.py` as its folder), to Django's `manage.py test` as a dotted
+/// label; PHP's own line names Pest when the repo has it (`has_pest`), else PHPUnit. `files` are
+/// in path order. Shared by `impact` and `pack`.
+pub(crate) fn run_lines(
+    checkout: &Checkout,
+    cmd: &str,
+    tests: &[(&str, Option<Imports>)],
+    files: &[File],
+) -> Vec<String> {
+    let runner = Runner::of_command(cmd);
     let whole = !cmd.contains("{files}");
-    let mut out = if !rest.is_empty() {
-        lines_but_php(cmd, &rest, files)
-    } else if whole && cmd.split_whitespace().next() != Some("cargo") {
-        vec![format!("run: {cmd}")]
-    } else {
-        Vec::new()
+    let django = cmd
+        .split_whitespace()
+        .find(|w| w.rsplit(['/', '\\']).next() == Some("manage.py"))
+        .map(|w| match dir_of(w).trim_start_matches("./") {
+            "." => String::new(),
+            d => d.to_string(),
+        });
+    // The command's own tests, then the others by runner.
+    let mut own: Vec<String> = Vec::new();
+    let mut rust: Vec<&str> = Vec::new();
+    let (mut py, mut php, mut other): (Vec<String>, Vec<String>, Vec<String>) = Default::default();
+    for &(p, lang) in tests {
+        match Runner::of(lang) {
+            Runner::Cargo if runner == Runner::Cargo && whole => push_new(&mut own, p.into()),
+            Runner::Cargo => rust.push(p),
+            Runner::Python if runner == Runner::Python => {
+                let target = pytest_target(p);
+                let target = match &django {
+                    Some(base) => django_label(&target, base),
+                    None => target,
+                };
+                push_new(&mut own, target);
+            }
+            Runner::Python => push_new(&mut py, pytest_target(p)),
+            Runner::Php if runner == Runner::Php => push_new(&mut own, p.into()),
+            Runner::Php => push_new(&mut php, p.into()),
+            Runner::Other if runner == Runner::Other => push_new(&mut own, p.into()),
+            Runner::Other => push_new(&mut other, p.into()),
+        }
+    }
+    let first = |list: &[String]| -> String {
+        let chosen: Vec<&str> = list.iter().take(MAX_TESTS).map(String::as_str).collect();
+        chosen.join(" ")
     };
-    if !py.is_empty() {
-        let chosen: Vec<&str> = py.iter().take(MAX_TESTS).map(String::as_str).collect();
-        out.push(format!("run the Python tests: pytest {}", chosen.join(" ")));
-    }
-    if !php.is_empty() {
-        let chosen: Vec<&str> = php.iter().take(MAX_TESTS).copied().collect();
-        out.push(format!(
-            "run the PHP tests: vendor/bin/phpunit {}",
-            chosen.join(" ")
-        ));
-    }
-    out
-}
-
-/// Pushes `item` unless `list` holds it.
-fn push_new(list: &mut Vec<String>, item: String) {
-    if !list.contains(&item) {
-        list.push(item);
-    }
-}
-
-/// What pytest is given for the Python test file `path`: the file, or for a `conftest.py`,
-/// which holds no tests of its own, its folder (`.` at the root).
-fn pytest_target(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some((dir, "conftest.py")) => dir.to_string(),
-        None if path == "conftest.py" => ".".to_string(),
-        _ => path.to_string(),
-    }
-}
-
-/// Whether the test command runs PHP tests: its program is PHPUnit, Pest, ParaTest, `php` or
-/// Composer (`composer test`), by its file name.
-fn php_runner(cmd: &str) -> bool {
-    let program = cmd.split_whitespace().next().unwrap_or("");
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let name = name.to_ascii_lowercase();
-    let stem = [".bat", ".phar", ".exe"]
-        .iter()
-        .find_map(|e| name.strip_suffix(e))
-        .unwrap_or(&name);
-    matches!(stem, "phpunit" | "pest" | "paratest" | "php" | "composer")
-}
-
-/// `run_lines` for `tests`, none of them a PHP test left for its own line.
-fn lines_but_php(cmd: &str, tests: &[&str], files: &[File]) -> Vec<String> {
-    let whole = !cmd.contains("{files}");
-    let cargo = cmd.split_whitespace().next() == Some("cargo") && whole;
-    let (rust, other): (Vec<&str>, Vec<&str>) = tests
-        .iter()
-        .partition(|p| crate::imports::of(p) == Some(Imports::Rust));
-    let line = |tests: &[&str]| {
-        let chosen: Vec<&str> = tests.iter().take(MAX_TESTS).copied().collect();
-        format!("run: {}", cmd.replace("{files}", &chosen.join(" ")))
-    };
-    if rust.is_empty() || cargo {
-        return vec![line(tests)];
-    }
     let mut out = Vec::new();
-    if !other.is_empty() || whole {
-        out.push(line(&other));
+    if !own.is_empty() || (whole && runner == Runner::Other) {
+        out.push(format!("run: {}", cmd.replace("{files}", &first(&own))));
     }
     let mut commands: Vec<String> = Vec::new();
     for p in rust.iter().filter(|p| runnable(p, files)).take(MAX_TESTS) {
-        let c = cargo_test(p, files);
-        if !commands.contains(&c) {
-            commands.push(c);
-        }
+        push_new(&mut commands, cargo_test(p, files));
     }
     // A module filter another one holds adds nothing (`store::tests::deeper::` beside
     // `store::tests::`).
@@ -842,19 +836,136 @@ fn lines_but_php(cmd: &str, tests: &[&str], files: &[File]) -> Vec<String> {
     if !commands.is_empty() {
         out.push(format!("run the Rust tests: {}", commands.join("; ")));
     }
+    if !py.is_empty() {
+        out.push(format!("run the Python tests: pytest {}", first(&py)));
+    }
+    if !php.is_empty() {
+        let program = if has_pest(checkout, files) {
+            "vendor/bin/pest"
+        } else {
+            "vendor/bin/phpunit"
+        };
+        out.push(format!("run the PHP tests: {program} {}", first(&php)));
+    }
+    if !other.is_empty() {
+        out.push(format!(
+            "run the other tests with their own runner: {}",
+            first(&other)
+        ));
+    }
     out
 }
 
+/// Pushes `item` unless `list` holds it.
+fn push_new(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+/// Django's dotted test label for the pytest target `target` (a file or a folder), relative to
+/// `base`, the folder of the `manage.py` the command runs (`polls/tests.py`: `polls.tests`).
+fn django_label(target: &str, base: &str) -> String {
+    let rel = match base {
+        "" => target,
+        b => target
+            .strip_prefix(b)
+            .and_then(|r| r.strip_prefix('/'))
+            .unwrap_or(target),
+    };
+    if rel == "." {
+        return rel.to_string();
+    }
+    rel.strip_suffix(".py").unwrap_or(rel).replace('/', ".")
+}
+
+/// The words of a test command after its leading environment assignments (`X=y cmd`).
+fn words(cmd: &str) -> impl Iterator<Item = &str> {
+    cmd.split_whitespace().skip_while(|w| {
+        w.split_once('=')
+            .is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))
+    })
+}
+
+/// The file name of a word, lowercase, without `.bat`, `.phar` or `.exe`.
+fn stem(word: &str) -> String {
+    let name = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    [".bat", ".phar", ".exe"]
+        .iter()
+        .find_map(|e| name.strip_suffix(e))
+        .map_or(name.clone(), str::to_string)
+}
+
+/// The program of a test command (after its environment assignments), as written.
+fn program(cmd: &str) -> &str {
+    words(cmd).next().unwrap_or("")
+}
+
+/// Whether the repo has Pest: `vendor/bin/pest`, or `pestphp/pest` in a `composer.json` outside
+/// `vendor/`. `files` are in path order.
+fn has_pest(checkout: &Checkout, files: &[File]) -> bool {
+    let vendored = |p: &str| p.starts_with("vendor/") || p.contains("/vendor/");
+    if files
+        .iter()
+        .any(|f| f.path == "vendor/bin/pest" || f.path.ends_with("/vendor/bin/pest"))
+    {
+        return true;
+    }
+    let manifests: Vec<&File> = files
+        .iter()
+        .filter(|f| f.path == "composer.json" || f.path.ends_with("/composer.json"))
+        .filter(|f| !vendored(&f.path))
+        .collect();
+    if manifests.is_empty() {
+        return false;
+    }
+    let Ok(shared) = SharedReader::open(checkout) else {
+        return false;
+    };
+    let reader = shared.reader();
+    manifests.iter().any(|f| {
+        file_text(&reader, f)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.contains("\"pestphp/pest\""))
+    })
+}
+
+/// What pytest is given for the Python test file `path`: the file, or for a `conftest.py`,
+/// which holds no tests of its own, its folder (`.` at the root).
+fn pytest_target(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, "conftest.py")) => dir.to_string(),
+        None if path == "conftest.py" => ".".to_string(),
+        _ => path.to_string(),
+    }
+}
+
+/// Whether the test command runs PHP tests: its program (after environment assignments) is
+/// PHPUnit, Pest, ParaTest, `php`, Composer (`composer test`) or Laravel Sail (`sail test`), or
+/// one of its words is PHPUnit, Pest, ParaTest or `artisan` (`docker compose exec app php
+/// artisan test`), by file name (sixth audit H6).
+fn php_runner(cmd: &str) -> bool {
+    matches!(
+        stem(program(cmd)).as_str(),
+        "phpunit" | "pest" | "paratest" | "php" | "composer" | "sail"
+    ) || words(cmd).any(|w| {
+        matches!(
+            stem(w).as_str(),
+            "phpunit" | "pest" | "paratest" | "artisan"
+        )
+    })
+}
+
 /// Whether a test command runs Python's tests: it calls `pytest` (`uv run pytest`,
-/// `python -m pytest`), or it starts with a Python interpreter.
+/// `python -m pytest`) or Django's `manage.py`, or its program is a Python interpreter.
 fn python_command(cmd: &str) -> bool {
-    let mut words = cmd.split_whitespace();
-    let first = words.next().unwrap_or("");
-    let name = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_string();
-    name(first).starts_with("python")
-        || std::iter::once(first)
-            .chain(words)
-            .any(|w| matches!(name(w).as_str(), "pytest" | "py.test"))
+    stem(program(cmd)).starts_with("python")
+        || words(cmd).any(|w| matches!(stem(w).as_str(), "pytest" | "py.test" | "manage.py"))
 }
 
 /// The `cargo test` that runs the tests of the Rust file `path`: `--test <name>` for an
@@ -934,8 +1045,9 @@ fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
 
 /// For a Python file `<dir>/<stem>.py` (a package's `__init__.py`: the package's name), the
 /// test files `test_<stem>.py` and `<stem>_test.py` beside it, or in a `tests` or `test` folder
-/// of any folder above it, directly or under the end of the path from there to the file
-/// (`src/shop/money.py` has `tests/test_money.py` and `tests/shop/test_money.py`), by path.
+/// of any folder above it, directly or under the end of the path from there to the file, or
+/// one suite folder deeper (`src/shop/money.py` has `tests/test_money.py`,
+/// `tests/shop/test_money.py` and `tests/unit/test_money.py`: sixth audit P8), by path.
 fn python_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let Some(stem) = name
@@ -953,31 +1065,36 @@ fn python_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     }
     let names = [format!("test_{stem}.py"), format!("{stem}_test.py")];
     let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-    let mut wanted: Vec<String> = Vec::new();
-    let under = |folder: &str, name: &str| match folder {
-        "" => name.to_string(),
-        f => format!("{f}/{name}"),
-    };
-    for n in &names {
-        wanted.push(under(dir, n));
-        // Each folder above the file (`segs[..a]`), and from there each end of the rest.
-        for a in 0..=segs.len() {
-            for t in ["tests", "test"] {
-                for s in a..=segs.len() {
-                    let mut folder: Vec<&str> = segs[..a].to_vec();
-                    folder.push(t);
-                    folder.extend(&segs[s..]);
-                    wanted.push(under(&folder.join("/"), n));
+    let mut out: Vec<&str> = names
+        .iter()
+        .filter_map(|n| file_in(files, &under(dir, n)))
+        .filter(|f| f.kind == "test" && f.path != path)
+        .map(|f| f.path.as_str())
+        .collect();
+    // Each folder above the file (`segs[..a]`): the test files in its `tests` or `test` folder
+    // whose folders below it are an end of the rest of the path, with or without a suite folder
+    // first.
+    for a in 0..=segs.len() {
+        for t in ["tests", "test"] {
+            let folder = format!("{}/", under(&segs[..a].join("/"), t));
+            let first = files.partition_point(|f| f.path.as_str() < folder.as_str());
+            for f in files[first..]
+                .iter()
+                .take_while(|f| f.path.starts_with(&folder))
+            {
+                let rest = &f.path[folder.len()..];
+                let (between, name) = rest.rsplit_once('/').unwrap_or(("", rest));
+                if f.kind != "test" || !names.iter().any(|n| n == name) {
+                    continue;
+                }
+                let between: Vec<&str> = between.split('/').filter(|s| !s.is_empty()).collect();
+                let tail = &segs[a..];
+                if tail.ends_with(&between) || between.get(1..).is_some_and(|b| tail.ends_with(b)) {
+                    out.push(&f.path);
                 }
             }
         }
     }
-    let mut out: Vec<&str> = wanted
-        .iter()
-        .filter_map(|p| file_in(files, p))
-        .filter(|f| f.kind == "test" && f.path != path)
-        .map(|f| f.path.as_str())
-        .collect();
     out.sort_unstable();
     out.dedup();
     out
@@ -1016,9 +1133,12 @@ fn rust_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
 }
 
 /// For a PHP file `<stem>.php`, the PHPUnit tests `<stem>Test.php` beside it and under the
-/// `tests/` folder of its package, at the same path below it as the file is below its last
-/// `src/`, `app/` or `lib/` folder, or one folder deeper (a suite: `tests/Unit/…`):
-/// `src/Foo/Bar.php` has `tests/Foo/BarTest.php` and `tests/Unit/Foo/BarTest.php`.
+/// `tests/` (or `Tests/`) folder of its package, at the same path below it as the file is below
+/// its last `src/`, `app/` or `lib/` folder, or one folder deeper (a suite: `tests/Unit/…`), or
+/// directly in a suite folder (Laravel's flat `tests/Feature/<stem>Test.php`); and under the
+/// `Tests/` folder of any folder above it, at the path from there (a Symfony bundle's
+/// `Tests/Controller/<stem>Test.php`: sixth audit H4). `src/Foo/Bar.php` has
+/// `tests/Foo/BarTest.php`, `tests/Unit/Foo/BarTest.php` and `tests/Unit/BarTest.php`.
 fn php_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let Some(stem) = name.strip_suffix(".php") else {
@@ -1037,31 +1157,45 @@ fn php_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
         Some(at) => (&segs[..at], &segs[at + 1..]),
         None => (&segs[..0], &segs[..]),
     };
-    let mut wanted = package.to_vec();
-    wanted.push("tests");
-    let tests = format!("{}/", wanted.join("/"));
-    let tail = rel
-        .iter()
-        .copied()
-        .chain(std::iter::once(test.as_str()))
-        .collect::<Vec<_>>()
-        .join("/");
     let mut out: Vec<&str> = Vec::new();
     if let Some(f) = file_in(files, &under(dir, &test)).filter(|f| f.kind == "test") {
         out.push(&f.path);
     }
-    let first = files.partition_point(|f| f.path.as_str() < tests.as_str());
-    for f in files[first..]
-        .iter()
-        .take_while(|f| f.path.starts_with(&tests))
-    {
-        let rest = &f.path[tests.len()..];
-        let suite = rest
-            .strip_suffix(&tail)
-            .is_some_and(|s| s.is_empty() || (s.ends_with('/') && !s[..s.len() - 1].contains('/')));
-        if suite && f.kind == "test" {
-            out.push(&f.path);
+    // The test files under the folder `tests` whose path below it is `tail`, with or without a
+    // suite folder first, or the test file alone in a suite folder.
+    let mut scan = |tests: String, tail: String| {
+        let first = files.partition_point(|f| f.path.as_str() < tests.as_str());
+        for f in files[first..]
+            .iter()
+            .take_while(|f| f.path.starts_with(&tests))
+        {
+            let rest = &f.path[tests.len()..];
+            let one_folder = |s: &str| s.ends_with('/') && !s[..s.len() - 1].contains('/');
+            let found = rest
+                .strip_suffix(&tail)
+                .is_some_and(|s| s.is_empty() || one_folder(s))
+                || rest.strip_suffix(&test).is_some_and(one_folder);
+            if found && f.kind == "test" {
+                out.push(&f.path);
+            }
         }
+    };
+    let tail = |segs: &[&str]| {
+        segs.iter()
+            .copied()
+            .chain(std::iter::once(test.as_str()))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    for folder in ["tests", "Tests"] {
+        let mut wanted = package.to_vec();
+        wanted.push(folder);
+        scan(format!("{}/", wanted.join("/")), tail(rel));
+    }
+    for a in 0..segs.len() {
+        let mut wanted = segs[..a].to_vec();
+        wanted.push("Tests");
+        scan(format!("{}/", wanted.join("/")), tail(&segs[a..]));
     }
     out.sort_unstable();
     out.dedup();

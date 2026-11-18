@@ -43,6 +43,100 @@ const SKIPPED: [&str; 17] = [
     "null",
 ];
 
+/// PHP's built-in functions most code calls, lowercase and sorted (for a binary search): an
+/// unqualified call of one is no use and gives no import edge unless the file declares a
+/// function of that name (sixth audit H3).
+#[rustfmt::skip]
+const BUILTIN_FUNCTIONS: &[&str] = &[
+    "abs", "addcslashes", "addslashes", "array_change_key_case", "array_chunk", "array_column",
+    "array_combine", "array_count_values", "array_diff", "array_diff_assoc", "array_diff_key",
+    "array_fill", "array_fill_keys", "array_filter", "array_flip", "array_intersect",
+    "array_intersect_key", "array_is_list", "array_key_exists", "array_key_first",
+    "array_key_last", "array_keys", "array_map", "array_merge", "array_merge_recursive",
+    "array_pad", "array_pop", "array_product", "array_push", "array_rand", "array_reduce",
+    "array_replace", "array_replace_recursive", "array_reverse", "array_search", "array_shift",
+    "array_slice", "array_splice", "array_sum", "array_udiff", "array_uintersect",
+    "array_unique", "array_unshift", "array_values", "array_walk", "array_walk_recursive",
+    "arsort", "asort", "assert", "base64_decode", "base64_encode", "base_convert", "basename",
+    "bin2hex", "bindec", "boolval", "call_user_func", "call_user_func_array", "ceil",
+    "checkdate", "chop", "chr", "chunk_split", "class_exists", "compact", "constant", "copy",
+    "cos", "count", "crc32", "ctype_alnum", "ctype_alpha", "ctype_digit", "ctype_lower",
+    "ctype_punct", "ctype_space", "ctype_upper", "ctype_xdigit", "current", "date",
+    "date_default_timezone_get", "date_default_timezone_set", "debug_backtrace", "decbin",
+    "dechex", "decoct", "define", "defined", "dirname", "end", "enum_exists", "error_log",
+    "error_reporting", "exp", "explode", "extension_loaded", "extract", "fclose", "feof",
+    "fgetcsv", "fgets", "file", "file_exists", "file_get_contents", "file_put_contents",
+    "filemtime", "filesize", "filter_var", "floatval", "floor", "fmod", "fopen", "fprintf",
+    "fputcsv", "fread", "func_get_args", "func_num_args", "function_exists", "fwrite",
+    "gc_collect_cycles", "get_class", "get_class_methods", "get_debug_type", "get_object_vars",
+    "get_parent_class", "getenv", "gettype", "glob", "gmdate", "hash", "hash_hmac", "header",
+    "headers_sent", "hexdec", "hrtime", "html_entity_decode", "htmlentities",
+    "htmlspecialchars", "htmlspecialchars_decode", "http_build_query", "implode", "in_array",
+    "ini_get", "ini_set", "intdiv", "interface_exists", "intval", "is_a", "is_array", "is_bool",
+    "is_callable", "is_countable", "is_dir", "is_file", "is_finite", "is_float", "is_infinite",
+    "is_int", "is_integer", "is_iterable", "is_nan", "is_null", "is_numeric", "is_object",
+    "is_readable", "is_resource", "is_scalar", "is_string", "is_subclass_of", "is_writable",
+    "iterator_count", "iterator_to_array", "join", "json_decode", "json_encode",
+    "json_last_error", "json_last_error_msg", "json_validate", "key", "key_exists", "krsort",
+    "ksort", "lcfirst", "levenshtein", "log", "ltrim", "max", "mb_convert_case",
+    "mb_convert_encoding", "mb_internal_encoding", "mb_str_pad", "mb_str_split", "mb_strlen",
+    "mb_strpos", "mb_strtolower", "mb_strtoupper", "mb_substr", "md5", "memory_get_usage",
+    "method_exists", "microtime", "min", "mkdir", "mktime", "mt_rand", "mt_srand",
+    "natcasesort", "natsort", "next", "nl2br", "number_format", "ob_end_clean", "ob_get_clean",
+    "ob_start", "octdec", "ord", "parse_str", "parse_url", "password_hash", "password_verify",
+    "pathinfo", "php_sapi_name", "php_uname", "phpversion", "pi", "pow", "preg_grep",
+    "preg_last_error", "preg_match", "preg_match_all", "preg_quote", "preg_replace",
+    "preg_replace_callback", "preg_split", "prev", "print_r", "printf", "property_exists",
+    "putenv", "quotemeta", "rand", "random_bytes", "random_int", "range", "rawurldecode",
+    "rawurlencode", "realpath", "rename", "reset", "restore_error_handler", "rmdir", "round",
+    "rsort", "rtrim", "scandir", "serialize", "session_start", "set_error_handler",
+    "set_exception_handler", "setcookie", "settype", "sha1", "shuffle", "similar_text", "sin",
+    "sizeof", "sleep", "sort", "spl_autoload_register", "spl_object_hash", "spl_object_id",
+    "sprintf", "sqrt", "srand", "sscanf", "str_contains", "str_ends_with", "str_ireplace",
+    "str_pad", "str_repeat", "str_replace", "str_split", "str_starts_with", "str_word_count",
+    "strcasecmp", "strcmp", "strcspn", "strip_tags", "stripcslashes", "stripos", "stripslashes",
+    "strlen", "strncasecmp", "strncmp", "strpbrk", "strpos", "strrchr", "strrev", "strripos",
+    "strrpos", "strspn", "strstr", "strtolower", "strtotime", "strtoupper", "strtr", "strval",
+    "substr", "substr_compare", "substr_count", "substr_replace", "sys_get_temp_dir", "tan",
+    "tempnam", "time", "touch", "trait_exists", "trigger_error", "trim", "uasort", "ucfirst",
+    "ucwords", "uksort", "uniqid", "unlink", "unserialize", "urldecode", "urlencode", "usleep",
+    "usort", "var_dump", "var_export", "version_compare", "vprintf", "vsprintf", "wordwrap",
+];
+
+/// PHP's built-in constants most code reads, sorted: an unqualified one is no use and gives no
+/// import edge (sixth audit H3).
+#[rustfmt::skip]
+const BUILTIN_CONSTANTS: &[&str] = &[
+    "ARRAY_FILTER_USE_BOTH", "ARRAY_FILTER_USE_KEY", "COUNT_NORMAL", "COUNT_RECURSIVE",
+    "DATE_ATOM", "DATE_RFC3339", "DIRECTORY_SEPARATOR", "ENT_COMPAT", "ENT_HTML401",
+    "ENT_HTML5", "ENT_NOQUOTES", "ENT_QUOTES", "ENT_SUBSTITUTE", "E_ALL", "E_COMPILE_ERROR",
+    "E_COMPILE_WARNING", "E_CORE_ERROR", "E_CORE_WARNING", "E_DEPRECATED", "E_ERROR",
+    "E_NOTICE", "E_PARSE", "E_RECOVERABLE_ERROR", "E_STRICT", "E_USER_DEPRECATED",
+    "E_USER_ERROR", "E_USER_NOTICE", "E_USER_WARNING", "E_WARNING", "FILE_APPEND",
+    "FILE_IGNORE_NEW_LINES", "FILE_SKIP_EMPTY_LINES", "FILE_USE_INCLUDE_PATH", "FILTER_DEFAULT",
+    "FILTER_FLAG_ALLOW_FRACTION", "FILTER_NULL_ON_FAILURE", "FILTER_VALIDATE_BOOL",
+    "FILTER_VALIDATE_BOOLEAN", "FILTER_VALIDATE_EMAIL", "FILTER_VALIDATE_FLOAT",
+    "FILTER_VALIDATE_INT", "FILTER_VALIDATE_IP", "FILTER_VALIDATE_URL", "INF",
+    "JSON_BIGINT_AS_STRING", "JSON_ERROR_NONE", "JSON_FORCE_OBJECT", "JSON_HEX_AMP",
+    "JSON_HEX_APOS", "JSON_HEX_QUOT", "JSON_HEX_TAG", "JSON_INVALID_UTF8_IGNORE",
+    "JSON_INVALID_UTF8_SUBSTITUTE", "JSON_NUMERIC_CHECK", "JSON_OBJECT_AS_ARRAY",
+    "JSON_PARTIAL_OUTPUT_ON_ERROR", "JSON_PRESERVE_ZERO_FRACTION", "JSON_PRETTY_PRINT",
+    "JSON_THROW_ON_ERROR", "JSON_UNESCAPED_SLASHES", "JSON_UNESCAPED_UNICODE", "LC_ALL",
+    "LC_NUMERIC", "LOCK_EX", "LOCK_SH", "LOCK_UN", "MB_CASE_LOWER", "MB_CASE_TITLE",
+    "MB_CASE_UPPER", "M_E", "M_PI", "NAN", "PASSWORD_ARGON2I", "PASSWORD_ARGON2ID",
+    "PASSWORD_BCRYPT", "PASSWORD_DEFAULT", "PATH_SEPARATOR", "PHP_BINARY", "PHP_EOL",
+    "PHP_FLOAT_DIG", "PHP_FLOAT_EPSILON", "PHP_FLOAT_MAX", "PHP_FLOAT_MIN", "PHP_INT_MAX",
+    "PHP_INT_MIN", "PHP_INT_SIZE", "PHP_MAJOR_VERSION", "PHP_MAXPATHLEN", "PHP_MINOR_VERSION",
+    "PHP_OS", "PHP_OS_FAMILY", "PHP_RELEASE_VERSION", "PHP_ROUND_HALF_DOWN",
+    "PHP_ROUND_HALF_EVEN", "PHP_ROUND_HALF_ODD", "PHP_ROUND_HALF_UP", "PHP_SAPI",
+    "PHP_URL_HOST", "PHP_URL_PATH", "PHP_URL_PORT", "PHP_URL_QUERY", "PHP_URL_SCHEME",
+    "PHP_VERSION", "PHP_VERSION_ID", "PREG_OFFSET_CAPTURE", "PREG_PATTERN_ORDER",
+    "PREG_SET_ORDER", "PREG_SPLIT_DELIM_CAPTURE", "PREG_SPLIT_NO_EMPTY",
+    "PREG_SPLIT_OFFSET_CAPTURE", "PREG_UNMATCHED_AS_NULL", "SEEK_CUR", "SEEK_END", "SEEK_SET",
+    "SORT_ASC", "SORT_DESC", "SORT_FLAG_CASE", "SORT_NATURAL", "SORT_NUMERIC", "SORT_REGULAR",
+    "SORT_STRING", "STDERR", "STDIN", "STDOUT", "STR_PAD_BOTH", "STR_PAD_LEFT", "STR_PAD_RIGHT",
+];
+
 /// Nodes whose name children are class-likes.
 const CLASS_HOLDERS: [&str; 7] = [
     "named_type",
@@ -72,6 +166,11 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         bound: HashSet::new(),
         declared: HashSet::new(),
         refs: Vec::new(),
+        functions: symbols
+            .iter()
+            .filter(|s| s.kind == "function")
+            .map(|s| s.name.to_ascii_lowercase())
+            .collect(),
     };
     w.walk(tree.root_node());
     let mut refs = std::mem::take(&mut w.refs);
@@ -105,6 +204,8 @@ struct Walk<'s> {
     /// The export names written, each once.
     declared: HashSet<String>,
     refs: Vec<Use>,
+    /// The functions the file declares, lowercase: a built-in's name among them is a use.
+    functions: HashSet<String>,
 }
 
 fn is_name(node: Node) -> bool {
@@ -158,36 +259,51 @@ fn literal(src: &[u8], node: Node) -> Option<String> {
     Some(out)
 }
 
+/// Most folders an include path climbs; one that climbs more gives nothing.
+const MAX_UP: i64 = 32;
+
 /// How many folders above the file's own an expression names: `__DIR__` is 0, `__FILE__` is
-/// -1 (the file), `dirname(x, n)` is `x`'s plus `n` (1 without it). `None` for anything else.
+/// -1 (the file), `dirname(x, n)` is `x`'s plus `n` (1 without it). `None` for anything else,
+/// or above `MAX_UP`. A loop, not a recursion: the nesting is the file's (sixth audit H1).
 fn depth(src: &[u8], node: Node) -> Option<i64> {
-    match node.kind() {
-        "name" => match node_text(src, node).as_str() {
-            "__DIR__" => Some(0),
-            "__FILE__" => Some(-1),
-            _ => None,
-        },
-        "parenthesized_expression" => depth(src, node.named_child(0)?),
-        "function_call_expression" => {
-            let f = node.child_by_field_name("function")?;
-            if !node_text(src, f).eq_ignore_ascii_case("dirname") {
-                return None;
+    let mut node = node;
+    let mut levels: i64 = 0;
+    loop {
+        match node.kind() {
+            "name" => {
+                let base = match node_text(src, node).as_str() {
+                    "__DIR__" => 0,
+                    "__FILE__" => -1,
+                    _ => return None,
+                };
+                return Some(base + levels);
             }
-            let args = node.child_by_field_name("arguments")?;
-            let mut c = args.walk();
-            let values: Vec<Node> = args
-                .named_children(&mut c)
-                .filter(|a| a.kind() == "argument")
-                .filter_map(|a| a.named_child((a.named_child_count() as u32).checked_sub(1)?))
-                .collect();
-            let levels = match values.get(1) {
-                Some(n) if n.kind() == "integer" => node_text(src, *n).parse::<i64>().ok()?,
-                Some(_) => return None,
-                None => 1,
-            };
-            Some(depth(src, *values.first()?)? + levels)
+            "parenthesized_expression" => node = node.named_child(0)?,
+            "function_call_expression" => {
+                let f = node.child_by_field_name("function")?;
+                if !node_text(src, f).eq_ignore_ascii_case("dirname") {
+                    return None;
+                }
+                let args = node.child_by_field_name("arguments")?;
+                let mut c = args.walk();
+                let values: Vec<Node> = args
+                    .named_children(&mut c)
+                    .filter(|a| a.kind() == "argument")
+                    .filter_map(|a| a.named_child((a.named_child_count() as u32).checked_sub(1)?))
+                    .collect();
+                let up = match values.get(1) {
+                    Some(n) if n.kind() == "integer" => node_text(src, *n).parse::<i64>().ok()?,
+                    Some(_) => return None,
+                    None => 1,
+                };
+                if !(1..=MAX_UP).contains(&up) || levels + up > MAX_UP {
+                    return None;
+                }
+                levels += up;
+                node = *values.first()?;
+            }
+            _ => return None,
         }
-        _ => None,
     }
 }
 
@@ -414,13 +530,24 @@ impl Walk<'_> {
                 None => {
                     let error = kind == "ERROR";
                     let mut c = node.walk();
+                    let all: Vec<Node> = node.children(&mut c).collect();
                     let mut list = Vec::new();
-                    for (i, child) in node.children(&mut c).enumerate() {
+                    for (i, &child) in all.iter().enumerate() {
                         let field = node.field_name_for_child(i as u32);
-                        if child.is_named()
-                            && !matches!(field, Some("name" | "alias"))
-                            && !(error && is_name(child))
-                        {
+                        if error && is_name(child) {
+                            // In a syntax error's flat tokens, only a name before `::` or after
+                            // `new` is surely a class-like (sixth audit H5).
+                            let kind_at = |k: usize| all.get(k).map(|n| n.kind());
+                            if kind_at(i + 1) == Some("::") {
+                                let member = all
+                                    .get(i + 2)
+                                    .filter(|n| n.kind() == "name")
+                                    .map(|n| node_text(self.src, *n));
+                                self.reference(child, Space::Class, owner, member);
+                            } else if i > 0 && kind_at(i - 1) == Some("new") {
+                                self.reference(child, Space::Class, owner, None);
+                            }
+                        } else if child.is_named() && !matches!(field, Some("name" | "alias")) {
                             list.push(child);
                         }
                     }
@@ -528,6 +655,23 @@ impl Walk<'_> {
             Space::Function => false,
         };
         if w.is_empty() || w == "\\" || special {
+            return;
+        }
+        // A built-in function or constant, unqualified or global (`count`, `\count`, `PHP_EOL`),
+        // that no `use` imports and the file does not declare: no use, no edge (sixth audit H3).
+        let bare = w.strip_prefix('\\').unwrap_or(&w);
+        let builtin = !bare.contains('\\')
+            && !self.imported.contains_key(&(space, w.clone()))
+            && match space {
+                Space::Class => false,
+                Space::Function => {
+                    let lower = bare.to_ascii_lowercase();
+                    BUILTIN_FUNCTIONS.binary_search(&lower.as_str()).is_ok()
+                        && !self.functions.contains(&lower)
+                }
+                Space::Const => BUILTIN_CONSTANTS.binary_search(&bare).is_ok(),
+            };
+        if builtin {
             return;
         }
         let spec = if let Some(full) = w.strip_prefix('\\') {

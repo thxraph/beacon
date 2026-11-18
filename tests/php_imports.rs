@@ -79,6 +79,8 @@ fn php_imports_and_uses_of_every_form() {
     // Every specifier once, in the order first written: fully qualified class names, functions
     // and constants with their kind, an unqualified function or constant in a namespace with
     // its global fallback, and include paths (`__DIR__` and `dirname(__DIR__)` made relative).
+    // Built-in functions and constants (`define`, `strlen`, `PHP_EOL`) give none (sixth audit
+    // H3).
     assert_eq!(
         got.imports,
         [
@@ -95,7 +97,6 @@ fn php_imports_and_uses_of_every_form() {
             "./helpers.php",
             "../bootstrap.php",
             "config/app.php",
-            "function App\\Billing\\define|define",
             "App\\Billing\\Service",
             "App\\Billing\\Document",
             "App\\Contracts\\Payable",
@@ -106,7 +107,6 @@ fn php_imports_and_uses_of_every_form() {
             "App\\Billing\\Route",
             "App\\Billing\\Money",
             "const App\\Billing\\LIMIT|LIMIT",
-            "function App\\Billing\\strlen|strlen",
             "App\\Billing\\Refund",
             "App\\Errors\\BillingError",
             "App\\Billing\\Status",
@@ -115,7 +115,6 @@ fn php_imports_and_uses_of_every_form() {
             "App\\Billing\\Line",
             "function App\\Support\\round",
             "App\\Billing\\Formatter",
-            "const App\\Billing\\PHP_EOL|PHP_EOL",
             "function App\\Billing\\helper2|helper2",
             "App\\Contracts\\Billable",
             "App\\Billing\\Base",
@@ -138,7 +137,6 @@ fn php_imports_and_uses_of_every_form() {
             bind("Logger", "LoggerInterface", "Psr\\Log\\LoggerInterface"),
             // A name no `use` imports gets a binding named as written: in the file's namespace,
             // through an imported first segment, fully qualified, or `namespace\`.
-            bind("define", "define", "function App\\Billing\\define|define"),
             bind("Service", "Service", "App\\Billing\\Service"),
             bind("Document", "Document", "App\\Billing\\Document"),
             bind("Contracts\\Payable", "Payable", "App\\Contracts\\Payable"),
@@ -153,7 +151,6 @@ fn php_imports_and_uses_of_every_form() {
             bind("Route", "Route", "App\\Billing\\Route"),
             bind("Money", "Money", "App\\Billing\\Money"),
             bind("LIMIT", "LIMIT", "const App\\Billing\\LIMIT|LIMIT"),
-            bind("strlen", "strlen", "function App\\Billing\\strlen|strlen"),
             bind("Refund", "Refund", "App\\Billing\\Refund"),
             bind(
                 "\\App\\Errors\\BillingError",
@@ -175,7 +172,6 @@ fn php_imports_and_uses_of_every_form() {
             ),
             bind("namespace\\Money", "Money", "App\\Billing\\Money"),
             bind("Formatter", "Formatter", "App\\Billing\\Formatter"),
-            bind("PHP_EOL", "PHP_EOL", "const App\\Billing\\PHP_EOL|PHP_EOL"),
             bind(
                 "helper2",
                 "helper2",
@@ -205,7 +201,6 @@ fn php_imports_and_uses_of_every_form() {
     assert_eq!(
         u.uses,
         [
-            used(None, "define", None),
             // A class's attributes, `extends`, `implements`, traits, constants and property
             // types are the class's.
             used(Some(0), "Contracts\\Payable", None),
@@ -239,10 +234,8 @@ fn php_imports_and_uses_of_every_form() {
             used(Some(2), "money", None),
             used(Some(2), "namespace\\Money", None),
             used(Some(2), "stamp", None),
-            used(Some(2), "strlen", None),
             // A named argument's name and `$u::class` are not uses.
             used(Some(3), "Formatter", Some("format")),
-            used(Some(3), "PHP_EOL", None),
             used(Some(3), "User", None),
             used(Some(3), "helper2", None),
             used(Some(4), "Contracts\\Billable", None),
@@ -291,7 +284,6 @@ namespace {
             "lib/boot.php",
             "../shared/util.php",
             "../../top.php",
-            "function function_exists",
             "Person",
             "function label",
             "const VERSION",
@@ -311,7 +303,6 @@ namespace {
         got.uses.uses,
         [
             used(None, "Shop\\Basket", None),
-            used(None, "function_exists", None),
             used(None, "greet", None),
             used(Some(0), "Person", None),
             used(Some(0), "VERSION", None),
@@ -986,6 +977,199 @@ fn the_run_line_hands_php_tests_only_to_a_php_command() {
     );
 }
 
+// --- Sixth audit ---
+
+/// H1: an include path nested deeper than the stack is read with a loop, and one climbing more
+/// than 32 folders gives nothing; the usual forms still resolve.
+#[test]
+fn a_deeply_nested_include_path_does_not_overflow_the_stack_h1() {
+    let n = 20_000;
+    let parens = format!(
+        "<?php\nrequire {}__DIR__{} . '/x.php';\nfunction after() {{}}\n",
+        "(".repeat(n),
+        ")".repeat(n)
+    );
+    let dirnames = format!(
+        "<?php\nrequire {}__DIR__{} . '/x.php';\nfunction after() {{}}\n",
+        "dirname(".repeat(n),
+        ")".repeat(n)
+    );
+    let got = Extractor::default().extract("app/a.php", parens.as_bytes());
+    assert!(got.symbols.iter().any(|s| s.name == "after"));
+    assert_eq!(got.imports, ["./x.php"]);
+    let got = Extractor::default().extract("app/a.php", dirnames.as_bytes());
+    assert!(got.symbols.iter().any(|s| s.name == "after"));
+    assert!(got.imports.is_empty(), "{:?}", got.imports);
+    let src = "<?php\nrequire dirname(__DIR__, 2) . '/x.php';\nrequire ((dirname(dirname(__FILE__)))) . '/y.php';\nrequire dirname(__DIR__, 9223372036854775807) . '/z.php';\nrequire dirname(__DIR__, 33) . '/w.php';\n";
+    let got = Extractor::default().extract("app/a.php", src.as_bytes());
+    assert_eq!(got.imports, ["../../x.php", "../y.php"]);
+}
+
+/// H3: a built-in function or constant (`strlen`, `\in_array`, `PHP_EOL`) is no use and gives
+/// no import edge, unless the file declares a function of that name; other names still do.
+#[test]
+fn php_built_ins_give_no_edges_h3() {
+    let src = "<?php
+namespace App\\Util;
+
+function count(array $a): int
+{
+    return 0;
+}
+
+class C
+{
+    public function m(array $a)
+    {
+        return count($a) + strlen('x') + \\strlen('y') + PHP_EOL + helper() + \\in_array(1, $a) + MY_CONST + E_ALL;
+    }
+}
+";
+    let got = Extractor::default().extract("src/Util/C.php", src.as_bytes());
+    assert_eq!(
+        got.imports,
+        [
+            "function App\\Util\\count|count",
+            "function App\\Util\\helper|helper",
+            "const App\\Util\\MY_CONST|MY_CONST",
+        ]
+    );
+    assert_eq!(
+        got.uses.uses,
+        [
+            used(Some(2), "MY_CONST", None),
+            used(Some(2), "count", None),
+            used(Some(2), "helper", None),
+        ]
+    );
+}
+
+/// H4: Laravel's flat `tests/Feature/<Name>Test.php` and a Symfony bundle's `Tests/` folder are
+/// found by name.
+#[test]
+fn laravel_flat_and_symfony_tests_are_found_by_name_h4() {
+    let (_dir, repo, home) = setup(
+        "h4",
+        &[
+            (
+                "composer.json",
+                r#"{"autoload": {"psr-4": {"App\\": "app/", "Acme\\": "src/Acme/"}}}"#,
+            ),
+            (
+                "app/Http/Controllers/UserController.php",
+                "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass UserController\n{\n}\n",
+            ),
+            (
+                "tests/Feature/UserControllerTest.php",
+                "<?php\n\nnamespace Tests\\Feature;\n\nclass UserControllerTest\n{\n}\n",
+            ),
+            (
+                "src/Acme/BlogBundle/Controller/PostController.php",
+                "<?php\n\nnamespace Acme\\BlogBundle\\Controller;\n\nclass PostController\n{\n}\n",
+            ),
+            (
+                "src/Acme/BlogBundle/Tests/Controller/PostControllerTest.php",
+                "<?php\n\nnamespace Acme\\BlogBundle\\Tests\\Controller;\n\nclass PostControllerTest\n{\n}\n",
+            ),
+            // A bundle without `src/` (its `Tests/` beside `Controller/`).
+            (
+                "bundles/Legacy/Controller/HomeController.php",
+                "<?php\n\nnamespace Legacy\\Controller;\n\nclass HomeController\n{\n}\n",
+            ),
+            (
+                "bundles/Legacy/Tests/Controller/HomeControllerTest.php",
+                "<?php\n\nnamespace Legacy\\Tests\\Controller;\n\nclass HomeControllerTest\n{\n}\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    for (path, test) in [
+        (
+            "app/Http/Controllers/UserController.php",
+            "tests/Feature/UserControllerTest.php",
+        ),
+        (
+            "src/Acme/BlogBundle/Controller/PostController.php",
+            "src/Acme/BlogBundle/Tests/Controller/PostControllerTest.php",
+        ),
+        (
+            "bundles/Legacy/Controller/HomeController.php",
+            "bundles/Legacy/Tests/Controller/HomeControllerTest.php",
+        ),
+    ] {
+        let got = ask(&store, &c, &r, &graph, path);
+        assert!(
+            got.contains(&format!("tests to run (1):\n  {test}  same name")),
+            "{got}"
+        );
+    }
+}
+
+/// H5: in a class body the grammar turns into a syntax error (a typed constant with a keyword
+/// name), a name before `::` is still a use of a class-like, the class's (its method is lost
+/// with the error; `make`, split from `Foo::` into the next error node, is not read).
+#[test]
+fn names_before_a_double_colon_in_a_syntax_error_are_uses_h5() {
+    let src = "<?php\nnamespace App;\nuse App\\Lib\\Foo;\nclass E3 { public const string DEFAULT = Foo::class; public function m(): mixed { return Foo::make(); } }\n";
+    let got = Extractor::default().extract("src/E3.php", src.as_bytes());
+    assert_eq!(got.imports, ["App\\Lib\\Foo"]);
+    assert_eq!(got.uses.uses, [used(Some(0), "Foo", None)]);
+}
+
+/// H6: PHP runners after environment assignments, Laravel Sail and `artisan test` take the PHP
+/// tests; the PHP tests' own line names Pest in a repo that has it.
+#[test]
+fn php_runners_sail_artisan_and_pest_h6() {
+    let (_dir, repo, home) = setup("h6", &app());
+    let ops = Ops::open(&home).unwrap();
+    let ends = |command: &str| {
+        write(
+            &home,
+            "profiles/repo.toml",
+            &format!("[tests]\ncommand = \"{command}\"\n"),
+        );
+        let got = impact_of(&ops, &repo, "src/Billing/Invoice.php");
+        got[got.find("\nrun").expect(&got)..].to_string()
+    };
+    assert_eq!(
+        ends("XDEBUG_MODE=coverage vendor/bin/phpunit {files}"),
+        "\nrun: XDEBUG_MODE=coverage vendor/bin/phpunit tests/Billing/InvoiceTest.php"
+    );
+    assert_eq!(ends("sail test"), "\nrun: sail test");
+    assert_eq!(
+        ends("./vendor/bin/sail artisan test"),
+        "\nrun: ./vendor/bin/sail artisan test"
+    );
+    assert_eq!(
+        ends("docker compose exec app php artisan test"),
+        "\nrun: docker compose exec app php artisan test"
+    );
+    // Without Pest, PHPUnit.
+    assert_eq!(
+        ends("npx vitest run {files}"),
+        "\nrun the PHP tests: vendor/bin/phpunit tests/Billing/InvoiceTest.php"
+    );
+    let mut files = app();
+    let composer = COMPOSER.replace(
+        "\"name\": \"acme/app\",",
+        "\"name\": \"acme/app\",\n    \"require-dev\": {\"pestphp/pest\": \"^2.0\"},",
+    );
+    files[0] = ("composer.json", composer.as_str());
+    let (_dir, repo, home) = setup("h6_pest", &files);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"npx vitest run {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "src/Billing/Invoice.php");
+    assert!(
+        got.ends_with("\nrun the PHP tests: vendor/bin/pest tests/Billing/InvoiceTest.php"),
+        "{got}"
+    );
+}
+
 // --- Timing ---
 
 /// Builds the import graph and the symbol graph of a generated PHP repo of 10,000 class files
@@ -1048,6 +1232,121 @@ fn php_graph_build_timing() {
     println!("import graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
     let graph = Graph::build(&store, &c).unwrap();
     assert_eq!(graph.importers("src/functions.php").len(), 10_000);
+    let (m, lo, hi) = median(&mut || {
+        SymbolGraph::build(&store, &c, &graph).unwrap();
+    });
+    println!("symbol graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
+}
+
+/// The sixth audit's H3 shape: 10,000 class files in 100 namespaces under PSR-4, each with ten
+/// `use` lines and six methods with typed parameters, a global helper and constant, `PHP_EOL`,
+/// `E_ALL`, `instanceof`, `throw new \RuntimeException`, static calls, and five built-in calls
+/// per method (30 distinct per file). Run with `cargo test --release --test php_imports
+/// php_realistic_graph_build_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn php_realistic_graph_build_timing() {
+    const BUILTINS: [&str; 30] = [
+        "count",
+        "strlen",
+        "array_map",
+        "array_filter",
+        "array_keys",
+        "array_values",
+        "in_array",
+        "implode",
+        "explode",
+        "str_replace",
+        "sprintf",
+        "trim",
+        "strtolower",
+        "strtoupper",
+        "substr",
+        "strpos",
+        "json_encode",
+        "json_decode",
+        "is_array",
+        "is_string",
+        "is_null",
+        "array_merge",
+        "array_key_exists",
+        "max",
+        "min",
+        "intval",
+        "round",
+        "sort",
+        "usort",
+        "ucfirst",
+    ];
+    let (_dir, repo, home) = setup(
+        "timing_real",
+        &[(
+            "composer.json",
+            r#"{"autoload": {"psr-4": {"App\\": "src/"}, "files": ["src/helpers.php"]}}"#,
+        )],
+    );
+    write(
+        &repo,
+        "src/helpers.php",
+        "<?php\n\ndefine('APP_LIMIT', 10);\n\nfunction money(int $x): int\n{\n    return $x;\n}\n",
+    );
+    write(
+        &repo,
+        "src/Support/Collection.php",
+        "<?php\n\nnamespace App\\Support;\n\nclass Collection\n{\n    public static function make(array $a): self\n    {\n        return new self();\n    }\n}\n",
+    );
+    for i in 0..10_000 {
+        let mut text = format!("<?php\n\nnamespace App\\D{};\n\n", i / 100);
+        for k in 1..=9 {
+            let j = (i * 7 + k * 131) % 10_000;
+            text.push_str(&format!("use App\\D{}\\C{j} as A{k};\n", j / 100));
+        }
+        text.push_str(&format!(
+            "use App\\Support\\Collection;\n\nclass C{i}\n{{\n"
+        ));
+        for m in 0..6 {
+            let calls: Vec<String> = BUILTINS[m * 5..m * 5 + 5]
+                .iter()
+                .map(|f| format!("{f}($a)"))
+                .collect();
+            text.push_str(&format!(
+                "    public function m{m}(A1 $a, ?A2 $b, int $n): A3\n    {{\n        if ($b instanceof A4) {{\n            throw new \\RuntimeException('x' . PHP_EOL);\n        }}\n        error_reporting(E_ALL);\n        $x = money($n) + APP_LIMIT;\n        $y = [{}];\n        return A5::make(A6::KIND, new A7(), Collection::make([]));\n    }}\n\n",
+                calls.join(", ")
+            ));
+        }
+        text.push_str("}\n");
+        write(&repo, &format!("src/D{}/C{i}.php", i / 100), &text);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    let mut store = open(&home);
+    let c = git::discover(&repo).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    let start = std::time::Instant::now();
+    let stats = beacon::index::index_worktree(&mut store, &c).unwrap();
+    println!(
+        "indexed {} contents, {} import edges in {:.0} ms",
+        stats.indexed,
+        stats.import_edges,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    let median = |f: &mut dyn FnMut()| {
+        let mut times: Vec<f64> = (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                f();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        (times[2], times[0], times[4])
+    };
+    let (m, lo, hi) = median(&mut || {
+        Graph::build(&store, &c).unwrap();
+    });
+    println!("import graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
+    let graph = Graph::build(&store, &c).unwrap();
+    assert_eq!(graph.importers("src/helpers.php").len(), 10_000);
     let (m, lo, hi) = median(&mut || {
         SymbolGraph::build(&store, &c, &graph).unwrap();
     });

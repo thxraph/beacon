@@ -1588,3 +1588,89 @@ tests to run (2):
 run: vitest run web/src/money.test.ts web/src/cart.spec.ts"
     );
 }
+
+/// Sixth audit P7 and H2: the `run:` line keeps each test in its own runner's command, in both
+/// directions, for every pair of Cargo, Python, PHP and the other runners (TypeScript's): a
+/// name each language defines, with a test each, under one command of each kind.
+#[test]
+fn the_run_line_keeps_each_test_in_its_own_runner_p7_h2() {
+    let (_dir, repo, home) = setup(
+        "run_matrix",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub mod tokens;\n"),
+            ("src/tokens.rs", "pub fn tokens() -> usize {\n    1\n}\n"),
+            (
+                "tests/tokens.rs",
+                "#[test]\nfn t() {\n    kit::tokens::tokens();\n}\n",
+            ),
+            (
+                "web/src/tokens.ts",
+                "export function tokens(s: string): number {\n  return s.length;\n}\n",
+            ),
+            (
+                "web/src/tokens.test.ts",
+                "import { tokens } from './tokens';\ntest('t', () => tokens('a'));\n",
+            ),
+            ("py/app/__init__.py", ""),
+            ("py/app/tokens.py", "def tokens(s):\n    return len(s)\n"),
+            (
+                "py/tests/test_tokens.py",
+                "from app.tokens import tokens\n\n\ndef test_tokens():\n    assert tokens(\"a\") == 1\n",
+            ),
+            (
+                "composer.json",
+                r#"{"autoload": {"psr-4": {"App\\": "php/src/"}}}"#,
+            ),
+            (
+                "php/src/Tokens.php",
+                "<?php\n\nnamespace App;\n\nfunction tokens(): int\n{\n    return 1;\n}\n",
+            ),
+            (
+                "php/tests/TokensTest.php",
+                "<?php\n\nnamespace App\\Tests;\n\nuse function App\\tokens;\n\nfinal class TokensTest\n{\n    public function testIt(): void\n    {\n        tokens();\n    }\n}\n",
+            ),
+        ],
+    );
+    let ops = Ops::open(&home).unwrap();
+    let ends = |command: &str| {
+        write(
+            &home,
+            "profiles/repo.toml",
+            &format!("[tests]\ncommand = \"{command}\"\n"),
+        );
+        let params = json!({"cwd": repo.to_string_lossy(), "target": "tokens"});
+        let got = ops
+            .handle("impact", params)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        got[got.find("\nrun").expect(&got) + 1..].to_string()
+    };
+    const RUST: &str = "run the Rust tests: cargo test --test tokens";
+    const PY: &str = "run the Python tests: pytest py/tests/test_tokens.py";
+    const PHP: &str = "run the PHP tests: vendor/bin/phpunit php/tests/TokensTest.php";
+    const TS: &str = "run the other tests with their own runner: web/src/tokens.test.ts";
+    assert_eq!(
+        ends("cargo test"),
+        format!("run: cargo test\n{PY}\n{PHP}\n{TS}")
+    );
+    assert_eq!(
+        ends("pytest {files}"),
+        format!("run: pytest py/tests/test_tokens.py\n{RUST}\n{PHP}\n{TS}")
+    );
+    assert_eq!(
+        ends("vendor/bin/phpunit {files}"),
+        format!("run: vendor/bin/phpunit php/tests/TokensTest.php\n{RUST}\n{PY}\n{TS}")
+    );
+    assert_eq!(
+        ends("npx vitest run {files}"),
+        format!("run: npx vitest run web/src/tokens.test.ts\n{RUST}\n{PY}\n{PHP}")
+    );
+    // A command of no language's runner without `{files}` may run any of them, and is kept.
+    assert_eq!(
+        ends("just test"),
+        format!("run: just test\n{RUST}\n{PY}\n{PHP}")
+    );
+}

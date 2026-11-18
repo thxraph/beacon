@@ -56,10 +56,13 @@ pub fn classify(path: &str) -> FileKind {
 }
 
 /// pytest's file names, wherever they sit: `test_*.py`, `*_test.py`, `conftest.py` (fourth
-/// audit L11).
+/// audit L11); and Django's `tests.py` of an app (sixth audit P3).
 fn pytest(name: &str) -> bool {
     name.strip_suffix(".py").is_some_and(|stem| {
-        stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest"
+        stem.starts_with("test_")
+            || stem.ends_with("_test")
+            || stem == "conftest"
+            || stem == "tests"
     })
 }
 
@@ -124,6 +127,17 @@ mod tests {
             assert_eq!(classify(path), FileKind::Test, "{path}");
         }
         for path in ["src/testing.py", "src/latest.py", "src/test_utils.rs"] {
+            assert_eq!(classify(path), FileKind::Code, "{path}");
+        }
+    }
+
+    /// Sixth audit P3: a Django app's `tests.py` and its `tests/` folder are tests.
+    #[test]
+    fn classify_django_tests_p3() {
+        for path in ["polls/tests.py", "tests.py", "polls/tests/test_models.py"] {
+            assert_eq!(classify(path), FileKind::Test, "{path}");
+        }
+        for path in ["polls/models.py", "polls/testsuite.py"] {
             assert_eq!(classify(path), FileKind::Code, "{path}");
         }
     }
