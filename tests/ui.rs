@@ -1243,3 +1243,24 @@ fn doctor_says_whether_the_page_answers_on_the_lan() {
     );
     assert!(!said.contains("PROBLEM  the page"), "{said}");
 }
+
+/// Decision 0043: the page's listener on `0.0.0.0` shares its port with nothing, so no program
+/// started later can take this machine's or the LAN's traffic (and the token bookmarks send) by
+/// binding the same port on a more specific address (Windows allows that without
+/// `SO_EXCLUSIVEADDRUSE`).
+#[test]
+fn no_other_program_can_take_the_pages_port() {
+    let (_dir, home) = folder("ui", "exclusive");
+    let _guard = Guard(home.clone());
+    let page = open(&home);
+    let mut addrs = vec![IpAddr::from([127, 0, 0, 1]), IpAddr::from([0, 0, 0, 0])];
+    addrs.extend(lan_or_skip("the LAN address"));
+    for ip in addrs {
+        assert!(
+            std::net::TcpListener::bind((ip, page.port)).is_err(),
+            "another listener took {ip}:{}",
+            page.port
+        );
+    }
+    assert_eq!(page.get("/app.js").status, 200);
+}
