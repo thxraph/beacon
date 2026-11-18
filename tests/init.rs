@@ -1813,3 +1813,102 @@ fn c9_a_hard_linked_claude_md_is_refused() {
     assert_eq!(std::fs::metadata(&file).unwrap().nlink(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- Sixth audit, second look (X1, X8) ---
+
+/// X1: the user's real shape, a `# Clean up after yourself` section and then the hand-written
+/// text Beacon's section was made from (an earlier wording), nothing after: a clean replace is
+/// offered, listing the lines it removes, and the result holds one marked section and the
+/// clean-up section as it was. Lines of two wordings mixed are no copy of either.
+#[test]
+fn x1_an_earlier_wording_of_the_section_is_replaced_not_appended() {
+    let dir = folder("md-x1");
+    let file = dir.join("CLAUDE.md");
+    let d = file.display();
+    let older = claude_md::WORDINGS[1];
+    assert_ne!(older, SECTION);
+    let clean = "# Clean up after yourself\n\n- Remove every scratch folder you made.\n- Stop \
+                 every process you started.\n- Say what you removed.\n\n";
+    let text = format!("{clean}{older}");
+    std::fs::write(&file, &text).unwrap();
+    assert_eq!(
+        claude_md::check(&file).unwrap(),
+        claude_md::State::HandWritten
+    );
+    let (a, b) = (7, 6 + older.lines().count());
+    let said = section(&file, Mode::Ask, "\n");
+    assert!(
+        said.contains(&format!(
+            "May Beacon replace lines {a}-{b} of {d}, listed above, with this section? [y/N]"
+        )),
+        "{said}"
+    );
+    for line in older.lines() {
+        assert!(said.contains(format!("  - {line}").trim_end()), "{said}");
+    }
+    assert!(!said.contains("May Beacon add"), "{said}");
+    assert!(!said.contains("Clean up after yourself"), "{said}");
+    assert_eq!(read_text(&file), text);
+    let said = section(&file, Mode::Ask, "y\n");
+    assert!(
+        said.contains(&format!(
+            "replaced the hand-written section (lines {a}-{b})"
+        )),
+        "{said}"
+    );
+    let got = read_text(&file);
+    assert_eq!(got, format!("{clean}{}\n", block("\n")));
+    assert_eq!(got.matches(&format!("{}\n", own(0))).count(), 1);
+    assert_eq!(claude_md::check(&file).unwrap(), claude_md::State::Current);
+    // The earlier wording's `read` line beside this build's last bullet: no wording holds both,
+    // so nothing is replaced and the append is offered, quoting the line.
+    let old_read = older.lines().nth(5).unwrap();
+    assert!(!SECTION.lines().any(|l| l == old_read));
+    let mixed = format!("{clean}{}\n\n{old_read}\n{}\n", own(0), own(8));
+    std::fs::write(&file, &mixed).unwrap();
+    let said = section(&file, Mode::Ask, "\n");
+    assert!(
+        said.contains(&format!("line 10 reads:\n  {}", own(8))),
+        "{said}"
+    );
+    assert!(
+        said.contains("May Beacon add this section at the end"),
+        "{said}"
+    );
+    assert_eq!(read_text(&file), mixed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// X8: a file that ends inside a fence or an HTML comment that is never closed would hide a
+/// section appended at its end: it is left alone with a note, as C2's files are, and nothing is
+/// written on `y` or with `--claude-md` either. A closed fence is no obstacle.
+#[test]
+fn x8_a_claude_md_ending_inside_a_fence_or_comment_is_left_alone() {
+    let dir = folder("md-x8");
+    let file = dir.join("CLAUDE.md");
+    for (text, what) in [
+        ("# Mine\n\n```sh\necho unclosed\n", "a fenced code block"),
+        ("# Mine\n\n<!-- notes\nhalf a comment\n", "an HTML comment"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let said = section(&file, Mode::Write, "");
+        assert!(
+            said.contains(&format!(
+                "note: CLAUDE.md: {} is left alone, nothing written: it ends inside {what}",
+                file.display()
+            )),
+            "{said}"
+        );
+        assert_eq!(read_text(&file), text);
+        section(&file, Mode::Ask, "y\n");
+        assert_eq!(read_text(&file), text);
+        assert!(unsection(&file, true, "").contains("nothing to remove"));
+        assert_eq!(read_text(&file), text);
+    }
+    let closed = "# Mine\n\n```sh\necho closed\n```\n";
+    std::fs::write(&file, closed).unwrap();
+    let said = section(&file, Mode::Write, "");
+    assert!(said.contains("appended Beacon's section"), "{said}");
+    assert_eq!(claude_md::check(&file).unwrap(), claude_md::State::Current);
+    let _ = std::fs::remove_dir_all(&dir);
+}

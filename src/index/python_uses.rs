@@ -6,11 +6,14 @@
 //! `import a.b.c`) gets a binding of its own, named by the chain as written, its specifier cut
 //! after the name it reaches: the first capitalized name after the module part the file
 //! imports, else its last. Every name a file-level import binds is also an export, since another
-//! file may import it from this module.
+//! file may import it from this module. An `import a.b` statement also gives the edge
+//! `import a.b` (`imports::PYTHON_STATEMENT`): the file it loads, which the resolver tells from
+//! what `a.b` names once `a/__init__.py` has run.
 
 use super::python;
 use super::uses::{Binding, Export, Use, Uses};
 use super::{Extracted, Symbol, node_text};
+use crate::imports::PYTHON_STATEMENT as STATEMENT;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
@@ -538,6 +541,9 @@ impl Walk<'_> {
             }
             let spec = path.join(".");
             let last = path[path.len() - 1].clone();
+            // The statement loads the submodule `a/b.py` even when `a/__init__.py` binds `b` to
+            // something else, which the binding's own specifier then names (sixth audit X6).
+            let statement = (path.len() > 1).then(|| format!("{STATEMENT}{spec}"));
             self.modules.insert(path.clone());
             match alias {
                 Some(alias) => {
@@ -550,6 +556,9 @@ impl Walk<'_> {
                         .or_insert_with(|| vec![path[0].clone()]);
                     self.bind(spec.clone(), last, spec, owner);
                 }
+            }
+            if let Some(statement) = statement {
+                self.edge(&statement);
             }
         }
     }

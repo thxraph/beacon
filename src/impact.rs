@@ -777,13 +777,7 @@ pub(crate) fn run_lines(
 ) -> Vec<String> {
     let runner = Runner::of_command(cmd);
     let whole = !cmd.contains("{files}");
-    let django = cmd
-        .split_whitespace()
-        .find(|w| w.rsplit(['/', '\\']).next() == Some("manage.py"))
-        .map(|w| match dir_of(w).trim_start_matches("./") {
-            "." => String::new(),
-            d => d.to_string(),
-        });
+    let django = manage_py_folder(cmd);
     // The command's own tests, then the others by runner.
     let mut own: Vec<String> = Vec::new();
     let mut rust: Vec<&str> = Vec::new();
@@ -861,6 +855,27 @@ fn push_new(list: &mut Vec<String>, item: String) {
     if !list.contains(&item) {
         list.push(item);
     }
+}
+
+/// The repo folder of the `manage.py` a test command runs, after the `cd <dir>` words before it
+/// (`cd backend && python manage.py test`: `backend`, sixth audit X9); `None` without one. A `cd`
+/// to an absolute path is not followed.
+fn manage_py_folder(cmd: &str) -> Option<String> {
+    let mut cwd = String::new();
+    let mut buf = String::new();
+    let mut words = cmd.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "cd" {
+            if let Some(d) = words.next().filter(|d| !d.starts_with(['/', '\\', '~']))
+                && normalize_into(&cwd, d, &mut buf).is_some()
+            {
+                cwd = buf.clone();
+            }
+        } else if w.rsplit(['/', '\\']).next() == Some("manage.py") {
+            return normalize_into(&cwd, dir_of(w), &mut buf).map(|()| buf);
+        }
+    }
+    None
 }
 
 /// Django's dotted test label for the pytest target `target` (a file or a folder), relative to
@@ -1046,8 +1061,9 @@ fn same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
 /// For a Python file `<dir>/<stem>.py` (a package's `__init__.py`: the package's name), the
 /// test files `test_<stem>.py` and `<stem>_test.py` beside it, or in a `tests` or `test` folder
 /// of any folder above it, directly or under the end of the path from there to the file, or
-/// one suite folder deeper (`src/shop/money.py` has `tests/test_money.py`,
-/// `tests/shop/test_money.py` and `tests/unit/test_money.py`: sixth audit P8), by path.
+/// one suite folder (`is_suite`) deeper (`src/shop/money.py` has `tests/test_money.py`,
+/// `tests/shop/test_money.py` and `tests/unit/test_money.py`: sixth audit P8; not
+/// `tests/orders/test_money.py`: X4), by path.
 fn python_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let Some(stem) = name
@@ -1089,7 +1105,9 @@ fn python_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
                 }
                 let between: Vec<&str> = between.split('/').filter(|s| !s.is_empty()).collect();
                 let tail = &segs[a..];
-                if tail.ends_with(&between) || between.get(1..).is_some_and(|b| tail.ends_with(b)) {
+                // A folder mirroring another package is no suite folder (sixth audit X4).
+                let suite = between.first().is_some_and(|s| is_suite(s));
+                if tail.ends_with(&between) || (suite && tail.ends_with(&between[1..])) {
                     out.push(&f.path);
                 }
             }
@@ -1134,11 +1152,12 @@ fn rust_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
 
 /// For a PHP file `<stem>.php`, the PHPUnit tests `<stem>Test.php` beside it and under the
 /// `tests/` (or `Tests/`) folder of its package, at the same path below it as the file is below
-/// its last `src/`, `app/` or `lib/` folder, or one folder deeper (a suite: `tests/Unit/…`), or
-/// directly in a suite folder (Laravel's flat `tests/Feature/<stem>Test.php`); and under the
-/// `Tests/` folder of any folder above it, at the path from there (a Symfony bundle's
-/// `Tests/Controller/<stem>Test.php`: sixth audit H4). `src/Foo/Bar.php` has
-/// `tests/Foo/BarTest.php`, `tests/Unit/Foo/BarTest.php` and `tests/Unit/BarTest.php`.
+/// its last `src/`, `app/` or `lib/` folder, or one suite folder (`is_suite`) deeper
+/// (`tests/Unit/…`), or directly in the tests folder or a suite folder (Laravel's flat
+/// `tests/Feature/<stem>Test.php`); and under the `Tests/` folder of any folder above it, at
+/// the path from there (a Symfony bundle's `Tests/Controller/<stem>Test.php`: sixth audit H4).
+/// `src/Foo/Bar.php` has `tests/Foo/BarTest.php`, `tests/Unit/Foo/BarTest.php`,
+/// `tests/Unit/BarTest.php` and `tests/BarTest.php`, not `tests/Baz/BarTest.php` (X4).
 fn php_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let Some(stem) = name.strip_suffix(".php") else {
@@ -1170,11 +1189,18 @@ fn php_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
             .take_while(|f| f.path.starts_with(&tests))
         {
             let rest = &f.path[tests.len()..];
-            let one_folder = |s: &str| s.ends_with('/') && !s[..s.len() - 1].contains('/');
+            // A suite folder (`Unit/`, `Feature/`), not one mirroring another namespace
+            // (sixth audit X4).
+            let suite = |s: &str| {
+                s.strip_suffix('/')
+                    .is_some_and(|s| !s.contains('/') && is_suite(s))
+            };
             let found = rest
                 .strip_suffix(&tail)
-                .is_some_and(|s| s.is_empty() || one_folder(s))
-                || rest.strip_suffix(&test).is_some_and(one_folder);
+                .is_some_and(|s| s.is_empty() || suite(s))
+                || rest
+                    .strip_suffix(&test)
+                    .is_some_and(|s| s.is_empty() || suite(s));
             if found && f.kind == "test" {
                 out.push(&f.path);
             }
@@ -1200,6 +1226,14 @@ fn php_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Whether a folder under `tests/` names a suite (`unit`, `Feature`, ...), any case, rather
+/// than a package or namespace the tests mirror.
+fn is_suite(folder: &str) -> bool {
+    ["unit", "integration", "functional", "feature", "e2e"]
+        .iter()
+        .any(|s| folder.eq_ignore_ascii_case(s))
 }
 
 /// `dir/name`, or `name` at the root.

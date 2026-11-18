@@ -172,13 +172,16 @@ fn python_imports_and_uses_of_every_form() {
     );
     // Every specifier once, in the order first written: a module path, relative ones with their
     // dots, a `from` import's specifier through each name it imports, the chains written on a
-    // module an `import` bound; `__future__` has none.
+    // module an `import` bound; `__future__` has none. An `import a.b` statement also gives
+    // `import a.b`, the file it loads (sixth audit X6).
     assert_eq!(
         got.imports,
         [
             "os",
             "pkg.store.files",
+            "import pkg.store.files",
             "pkg.budget",
+            "import pkg.budget",
             ".sibling",
             "..parent_name",
             ".models.Item",
@@ -572,6 +575,7 @@ fn declared_package_roots_resolve() {
                 "from setuptools import setup\n\nsetup(name=\"t\", package_dir={\"\": \"tsrc\"})\n",
             ),
             ("tools/tsrc/tpkg/z.py", "def zed():\n    return 1\n"),
+            ("tools/run.py", "from tpkg.z import zed\n"),
             (
                 "other/setup.py",
                 "from setuptools import setup\n\nsetup(name=\"o\", package_dir=dirs())\n",
@@ -588,17 +592,19 @@ fn declared_package_roots_resolve() {
     let (_c, _r, graph, _sg) = refresh(&mut store, &home, &repo);
     // `package-dir`'s root and named package, poetry's `from`, `setup.cfg`'s and a literal
     // `setup.py` `package_dir`; not one `setup.py` computes, and not a folder nothing declares.
+    // A root another project declares (`tools/setup.py`) is that project's alone (sixth audit
+    // X5).
     assert_eq!(
         graph.imports("main.py"),
         [
             "code/acme/x.py",
             "lib/kit/money.py",
             "pysrc/cfgpkg/y.py",
-            "tools/tsrc/tpkg/z.py",
             "vendor/real/__init__.py",
             "vendor/real/part.py",
         ]
     );
+    assert_eq!(graph.imports("tools/run.py"), ["tools/tsrc/tpkg/z.py"]);
 }
 
 // --- The symbol graph ---
@@ -1211,6 +1217,334 @@ fn smaller_python_gaps_p8() {
         ),
         "{got}"
     );
+}
+
+// --- Sixth audit, second look ---
+
+/// X2: a script in a folder with no `__init__.py` under `src/` imports the modules beside it
+/// (Python puts the script's folder on the path), a test its helper beside it, and a script
+/// deeper down the modules of a folder above it, up to the repo root.
+#[test]
+fn a_script_under_src_resolves_its_siblings_and_parent_folders_x2() {
+    let (_dir, repo, home) = setup(
+        "x2",
+        &[
+            ("src/emailservice/requirements.txt", "grpcio\n"),
+            (
+                "src/emailservice/email_server.py",
+                "import demo_pb2\nfrom logger import get_logger\n\n\ndef serve():\n    get_logger()\n    return demo_pb2.Reply()\n",
+            ),
+            ("src/emailservice/demo_pb2.py", "class Reply:\n    pass\n"),
+            (
+                "src/emailservice/logger.py",
+                "def get_logger():\n    return 1\n",
+            ),
+            ("src/pkg/__init__.py", ""),
+            ("src/pkg/tests/helpers.py", "def make():\n    return 1\n"),
+            (
+                "src/pkg/tests/test_it.py",
+                "from helpers import make\n\n\ndef test_it():\n    assert make() == 1\n",
+            ),
+            ("scripts/common.py", "def shared():\n    return 1\n"),
+            (
+                "scripts/jobs/nightly.py",
+                "from common import shared\n\n\ndef run():\n    return shared()\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        graph.imports("src/emailservice/email_server.py"),
+        ["src/emailservice/demo_pb2.py", "src/emailservice/logger.py"]
+    );
+    assert_eq!(
+        users(&sg, "src/emailservice/logger.py", None, "get_logger"),
+        ["src/emailservice/email_server.py#serve"]
+    );
+    assert_eq!(
+        users(&sg, "src/emailservice/demo_pb2.py", None, "Reply"),
+        ["src/emailservice/email_server.py#serve"]
+    );
+    assert_eq!(
+        graph.imports("src/pkg/tests/test_it.py"),
+        ["src/pkg/tests/helpers.py"]
+    );
+    assert_eq!(
+        users(&sg, "scripts/common.py", None, "shared"),
+        ["scripts/jobs/nightly.py#run"]
+    );
+}
+
+/// X3: a package two levels under `src/` with no build config (`src/<service>/<package>`, run
+/// from `src/<service>`) resolves its own absolute imports.
+#[test]
+fn a_package_under_a_service_folder_in_src_resolves_its_imports_x3() {
+    let (_dir, repo, home) = setup(
+        "x3",
+        &[
+            ("src/backend/requirements.txt", "fastapi\n"),
+            ("src/backend/app/__init__.py", ""),
+            ("src/backend/app/models.py", "class User:\n    pass\n"),
+            (
+                "src/backend/app/main.py",
+                "from app.models import User\n\n\ndef make():\n    return User()\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        graph.imports("src/backend/app/main.py"),
+        ["src/backend/app/models.py"]
+    );
+    assert_eq!(
+        users(&sg, "src/backend/app/models.py", None, "User"),
+        ["src/backend/app/main.py#make"]
+    );
+}
+
+/// X5: one project of a monorepo imports another when a config links them: the members of a uv
+/// workspace and of a Hatch environment's workspace, a poetry path dependency and a uv path
+/// source. A project nothing links stays unresolved, its declared roots included (the second
+/// look's input G), and a standard-library name never reaches a linked project.
+#[test]
+fn linked_projects_resolve_each_others_imports_x5() {
+    let (_dir, repo, home) = setup(
+        "x5",
+        &[
+            // A uv workspace of two hatchling members with `src/` layouts.
+            (
+                "pyproject.toml",
+                "[project]\nname = \"root\"\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+            ),
+            (
+                "packages/a/pyproject.toml",
+                "[project]\nname = \"a\"\n\n[build-system]\nrequires = [\"hatchling\"]\n",
+            ),
+            ("packages/a/src/alpha/__init__.py", ""),
+            (
+                "packages/a/src/alpha/run.py",
+                "import queue\nfrom beta.core import thing\n\n\ndef go():\n    return thing()\n",
+            ),
+            (
+                "packages/b/pyproject.toml",
+                "[project]\nname = \"b\"\n\n[build-system]\nrequires = [\"hatchling\"]\n",
+            ),
+            ("packages/b/src/beta/__init__.py", ""),
+            (
+                "packages/b/src/beta/core.py",
+                "def thing():\n    return 1\n",
+            ),
+            ("packages/b/queue.py", "def put():\n    pass\n"),
+            // A Hatch environment workspace.
+            (
+                "hatch/app/pyproject.toml",
+                "[project]\nname = \"app\"\n\n[tool.hatch.envs.default.workspace]\nmembers = [{ path = \"../lib\" }]\n",
+            ),
+            (
+                "hatch/app/main.py",
+                "from hlib.tools import tool\n\n\ndef main():\n    return tool()\n",
+            ),
+            ("hatch/lib/pyproject.toml", "[project]\nname = \"hlib\"\n"),
+            ("hatch/lib/hlib/__init__.py", ""),
+            ("hatch/lib/hlib/tools.py", "def tool():\n    return 1\n"),
+            // A poetry path dependency and a uv path source.
+            (
+                "poetry/web/pyproject.toml",
+                "[tool.poetry]\nname = \"web\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\ncore = { path = \"../core\", develop = true }\n",
+            ),
+            (
+                "poetry/web/views.py",
+                "from pcore.models import Model\n\n\ndef index():\n    return Model()\n",
+            ),
+            (
+                "poetry/core/pyproject.toml",
+                "[tool.poetry]\nname = \"core\"\n",
+            ),
+            ("poetry/core/pcore/__init__.py", ""),
+            ("poetry/core/pcore/models.py", "class Model:\n    pass\n"),
+            (
+                "uvsrc/cli/pyproject.toml",
+                "[project]\nname = \"cli\"\n\n[tool.uv.sources]\nshared = { path = \"../shared\" }\n",
+            ),
+            (
+                "uvsrc/cli/entry.py",
+                "from shared_lib.text import shout\n\n\ndef entry():\n    return shout()\n",
+            ),
+            (
+                "uvsrc/shared/pyproject.toml",
+                "[project]\nname = \"shared\"\n",
+            ),
+            ("uvsrc/shared/src/shared_lib/__init__.py", ""),
+            (
+                "uvsrc/shared/src/shared_lib/text.py",
+                "def shout():\n    return 1\n",
+            ),
+            // Input G: a sibling that declares a flat root, linked by nothing.
+            ("services/api/pyproject.toml", "[project]\nname = \"api\"\n"),
+            ("services/api/app/__init__.py", ""),
+            (
+                "services/api/app/jobs.py",
+                "import config\n\n\ndef enqueue():\n    return config.load()\n",
+            ),
+            (
+                "services/worker/pyproject.toml",
+                "[project]\nname = \"worker\"\n\n[tool.setuptools.packages.find]\nwhere = [\".\"]\n",
+            ),
+            ("services/worker/config.py", "def load():\n    return 1\n"),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        users(&sg, "packages/b/src/beta/core.py", None, "thing"),
+        ["packages/a/src/alpha/run.py#go"]
+    );
+    assert!(graph.importers("packages/b/queue.py").is_empty());
+    assert_eq!(
+        users(&sg, "hatch/lib/hlib/tools.py", None, "tool"),
+        ["hatch/app/main.py#main"]
+    );
+    assert_eq!(
+        users(&sg, "poetry/core/pcore/models.py", None, "Model"),
+        ["poetry/web/views.py#index"]
+    );
+    assert_eq!(
+        users(&sg, "uvsrc/shared/src/shared_lib/text.py", None, "shout"),
+        ["uvsrc/cli/entry.py#entry"]
+    );
+    // A path dependency links one way.
+    assert!(graph.imports("poetry/core/pcore/models.py").is_empty());
+    assert!(graph.importers("services/worker/config.py").is_empty());
+    assert!(graph.imports("services/api/app/jobs.py").is_empty());
+}
+
+/// X6, X7: the edge of `import pkg.foo` stays on `pkg/foo.py` when `pkg/__init__.py` binds
+/// `foo` (the statement loads the submodule), while `pkg.foo()` is the function; and a name a
+/// glob import in `__init__.py` gives (`from .star import *`) wins over the submodule, as an
+/// explicit one does (P1).
+#[test]
+fn import_statements_and_glob_re_exports_of_a_package_x6_x7() {
+    let (_dir, repo, home) = setup(
+        "x6",
+        &[
+            (
+                "pkg/__init__.py",
+                "from .foo import foo\nfrom .star import *\n",
+            ),
+            ("pkg/foo.py", "def foo():\n    return 1\n"),
+            ("pkg/star.py", "def star():\n    return 1\n"),
+            (
+                "a3.py",
+                "import pkg.foo\n\n\ndef r3():\n    return pkg.foo()\n",
+            ),
+            (
+                "a4.py",
+                "from pkg.foo import foo\n\n\ndef r4():\n    return foo()\n",
+            ),
+            (
+                "a7.py",
+                "from pkg import star\n\n\ndef r7():\n    return star()\n",
+            ),
+            (
+                "a8.py",
+                "import pkg.star\n\n\ndef r8():\n    return pkg.star()\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        graph.importers("pkg/foo.py"),
+        ["a3.py", "a4.py", "pkg/__init__.py"]
+    );
+    assert_eq!(
+        users(&sg, "pkg/foo.py", None, "foo"),
+        ["a3.py#r3", "a4.py#r4"]
+    );
+    assert_eq!(
+        users(&sg, "pkg/star.py", None, "star"),
+        ["a7.py#r7", "a8.py#r8"]
+    );
+    assert_eq!(graph.imports("a7.py"), ["pkg/__init__.py"]);
+    assert_eq!(graph.imports("a8.py"), ["pkg/__init__.py", "pkg/star.py"]);
+}
+
+/// X4: a test in a folder of `tests/` that mirrors another package is not that package's
+/// same-name test: Django's per-app `models.py`; a suite folder (`unit`) and a test directly in
+/// `tests/` still are.
+#[test]
+fn mirrored_test_folders_match_only_their_own_package_x4() {
+    let (_dir, repo, home) = setup(
+        "x4",
+        &[
+            ("app/__init__.py", ""),
+            ("app/users/__init__.py", ""),
+            ("app/users/models.py", "class User:\n    pass\n"),
+            ("app/orders/__init__.py", ""),
+            ("app/orders/models.py", "class Order:\n    pass\n"),
+            ("tests/users/test_models.py", "def test_u():\n    pass\n"),
+            ("tests/orders/test_models.py", "def test_o():\n    pass\n"),
+            (
+                "tests/unit/users/test_models.py",
+                "def test_uu():\n    pass\n",
+            ),
+            ("app/billing.py", "def bill():\n    pass\n"),
+            ("tests/test_billing.py", "def test_b():\n    pass\n"),
+        ],
+    );
+    write(&home, "profiles/repo.toml", PYTEST);
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    let got = ask(&store, &c, &r, &graph, "app/users/models.py");
+    assert!(
+        got.ends_with(
+            "tests to run (2):\n  tests/unit/users/test_models.py  same name\n  tests/users/test_models.py  same name\nrun: pytest tests/unit/users/test_models.py tests/users/test_models.py"
+        ),
+        "{got}"
+    );
+    let got = ask(&store, &c, &r, &graph, "app/billing.py");
+    assert!(
+        got.ends_with("tests to run (1):\n  tests/test_billing.py  same name\nrun: pytest tests/test_billing.py"),
+        "{got}"
+    );
+}
+
+/// X9: Django labels are relative to the folder holding `manage.py` when the command `cd`s to
+/// it first.
+#[test]
+fn manage_py_labels_follow_a_cd_x9() {
+    let (_dir, repo, home) = setup(
+        "x9",
+        &[
+            ("backend/manage.py", "import os\n"),
+            ("backend/polls/__init__.py", ""),
+            ("backend/polls/models.py", "class Question:\n    pass\n"),
+            (
+                "backend/polls/tests.py",
+                "from .models import Question\n\n\ndef test_q():\n    Question()\n",
+            ),
+        ],
+    );
+    for (command, label) in [
+        ("cd backend && python manage.py test {files}", "polls.tests"),
+        ("python backend/manage.py test {files}", "polls.tests"),
+        (
+            "cd backend/polls && python ../manage.py test {files}",
+            "polls.tests",
+        ),
+    ] {
+        write(
+            &home,
+            "profiles/repo.toml",
+            &format!("[tests]\ncommand = \"{command}\"\n"),
+        );
+        let ops = Ops::open(&home).unwrap();
+        let got = impact_of(&ops, &repo, "backend/polls/models.py");
+        let want = command.replace("{files}", label);
+        assert!(got.ends_with(&format!("\nrun: {want}")), "{got}");
+    }
 }
 
 // --- Timing ---
