@@ -111,11 +111,15 @@ fn overview(ops: &Ops) -> Result<Value> {
             gone.push(same_dir(&dir));
         }
         if let Some(e) = r["profile_error"].as_str() {
-            attention.push(concern(
+            let mut c = concern(
                 &dir,
                 &name,
                 format!("The profile of {name} does not parse: {e}"),
-            ));
+            );
+            // Marks the sentence as a profile's error, which `ui::strip_source` replaces for
+            // another computer (second look W1).
+            c["profile_error"] = json!(e);
+            attention.push(c);
         }
         names.insert(same_dir(&dir), name);
     }

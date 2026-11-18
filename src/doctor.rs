@@ -7,6 +7,7 @@ use crate::claude_md::{self, State};
 use crate::daemon::ExeStamp;
 use crate::settings::{self, Doc, POST_ARGS, PRE_ARGS, SESSION_ARGS};
 use anyhow::Result;
+use std::net::IpAddr;
 use std::path::Path;
 
 struct Report {
@@ -157,7 +158,10 @@ fn check_page(r: &Report, home: &Path) {
     }
     let exe = std::env::current_exe().unwrap_or_default();
     r.note(match crate::desktop::firewall_rules() {
-        Ok((rules, profiles)) => firewall_note(&addr, port, &exe, &rules, &profiles),
+        Ok((rules, profiles)) => {
+            let own = crate::desktop::interface_prefixes();
+            firewall_note(ip.into(), port, &exe, &rules, &profiles, &own)
+        }
         Err(_) => format!(
             "the page answers on {addr} from this machine, read-only for other computers; \
              whether a firewall lets them in cannot be told from here"
@@ -206,14 +210,157 @@ fn ports_contain(spec: &str, port: u16) -> bool {
     })
 }
 
+/// How much of the LAN's traffic to the page a firewall rule covers, by its `RemoteIP`,
+/// `LocalIP` and `InterfaceTypes` (second look W5): all of it, some of it, or none; with the
+/// limits that are not `Any` as text (`remote addresses 203.0.113.7/32`).
+#[derive(Debug, PartialEq)]
+enum Reach {
+    All,
+    Some(String),
+    None(String),
+}
+
+/// An address list entry of a rule (`10.0.0.5`, `10.0.0.0/8`, `10.0.0.0/255.0.0.0`,
+/// `10.0.0.1-10.0.0.9`, an IPv6 one) as its first and last address, each as (IPv6, bits); `None`
+/// for a keyword or any other text.
+fn address_span(entry: &str) -> Option<((bool, u128), (bool, u128))> {
+    let bits = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(v4) => (false, u128::from(u32::from(v4))),
+        IpAddr::V6(v6) => (true, v6.to_bits()),
+    };
+    if let Some((a, b)) = entry.split_once('-') {
+        return Some((bits(a.trim().parse().ok()?), bits(b.trim().parse().ok()?)));
+    }
+    let (addr, len) = match entry.split_once('/') {
+        Some((a, m)) => {
+            let a: IpAddr = a.trim().parse().ok()?;
+            let len = match m.trim().parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => match m.trim().parse::<IpAddr>().ok()? {
+                    IpAddr::V4(mask) => u32::from(mask).count_ones(),
+                    IpAddr::V6(mask) => mask.to_bits().count_ones(),
+                },
+            };
+            (a, len)
+        }
+        None => (entry.trim().parse().ok()?, 128),
+    };
+    let (v6, value) = bits(addr);
+    let width = if v6 { 128 } else { 32 };
+    let host = (u128::MAX >> (128 - width))
+        .checked_shr(len.min(width))
+        .unwrap_or(0);
+    Some(((v6, value & !host), (v6, (value & !host) | host)))
+}
+
+/// Whether the entry `entry` of a rule's address list holds any address of the prefix `net`.
+/// `None` when the entry is not an address, subnet or range.
+fn entry_overlaps(entry: &str, (net, len): (IpAddr, u8)) -> Option<bool> {
+    let (lo, hi) = address_span(entry)?;
+    let (first, last) = address_span(&format!("{net}/{len}"))?;
+    Some(lo.0 == first.0 && hi.0 == first.0 && lo.1 <= last.1 && hi.1 >= first.1)
+}
+
+/// How much of the LAN's traffic to the page at `ip` one rule covers (`Reach`); `lan`: the
+/// ranges that count as the LAN (`ui::lan_prefixes`). Remote addresses: `Any` and
+/// `LocalSubnet` cover all of it, `Internet` none, an address, subnet or range some when it
+/// holds a LAN address and none otherwise, another keyword some. Local addresses: `Any` all, a
+/// list holding `ip` some, else none. Interface types: `Any` all, `RemoteAccess` alone none,
+/// else some (which type the LAN uses is not known here).
+fn reach(rule: &[(&str, &str)], ip: IpAddr, lan: &[(IpAddr, u8)]) -> Reach {
+    let any = |v: &str| v.is_empty() || v.eq_ignore_ascii_case("any");
+    let entries = |v: &str| -> Vec<String> {
+        v.split(',')
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect()
+    };
+    // 2: all, 1: some, 0: none.
+    let remote = get(rule, "RemoteIP");
+    let remote_reach = if any(remote) {
+        2
+    } else {
+        let one = |e: &String| {
+            if e.eq_ignore_ascii_case("localsubnet") {
+                2
+            } else if e.eq_ignore_ascii_case("internet") {
+                0
+            } else {
+                match lan
+                    .iter()
+                    .map(|&p| entry_overlaps(e, p))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(hits) => u8::from(hits.contains(&true)),
+                    None => 1,
+                }
+            }
+        };
+        entries(remote).iter().map(one).max().unwrap_or(2)
+    };
+    let local = get(rule, "LocalIP");
+    let local_reach = if any(local) {
+        2
+    } else {
+        let holds = |e: &String| entry_overlaps(e, (ip, if ip.is_ipv4() { 32 } else { 128 }));
+        u8::from(entries(local).iter().any(|e| holds(e) != Some(false)))
+    };
+    let types = get(rule, "InterfaceTypes");
+    let types_reach = if any(types) {
+        2
+    } else {
+        let remote_only = entries(types)
+            .iter()
+            .all(|t| t.eq_ignore_ascii_case("remoteaccess"));
+        u8::from(!remote_only)
+    };
+    let mut limits = Vec::new();
+    for (what, v) in [
+        ("remote addresses", remote),
+        ("local addresses", local),
+        ("interface types", types),
+    ] {
+        if !any(v) {
+            limits.push(format!("{what} {v}"));
+        }
+    }
+    let limits = limits.join(" and ");
+    match remote_reach.min(local_reach).min(types_reach) {
+        0 => Reach::None(limits),
+        1 => Reach::Some(limits),
+        _ if limits.is_empty() => Reach::All,
+        // `LocalSubnet`: the LAN, but worth naming.
+        _ => Reach::Some(limits),
+    }
+}
+
 /// `beacon doctor`'s note on the Windows firewall (sixth audit N6), from `netsh`'s text: whether
 /// the rule docs/ui.md gives (`ui::FIREWALL_RULE`) is enabled, inbound, Allow, for TCP, for a
 /// local port list containing `port`, for any program or `exe`, and for every profile in use
 /// (`profiles`: `netsh advfirewall show currentprofile`); and every enabled inbound Block rule
 /// for `exe` or the port, which wins over any Allow rule. `netsh` writes in the system's
 /// language; a text with no English `Rule Name:` lines cannot be read and says so.
-pub fn firewall_note(addr: &str, port: u16, exe: &Path, rules: &str, profiles: &str) -> String {
+///
+/// Second look W5: a rule counts only for the LAN traffic its remote addresses, local addresses
+/// and interface types cover (`reach`, against the page's LAN address `ip` and this machine's
+/// interface prefixes `own`): a Block rule for outside addresses only does not drop the LAN, an
+/// Allow rule for outside addresses only does not let it in, and a rule covering part of it is
+/// named `limited to …`.
+pub fn firewall_note(
+    ip: IpAddr,
+    port: u16,
+    exe: &Path,
+    rules: &str,
+    profiles: &str,
+    own: &[(IpAddr, u8)],
+) -> String {
     let name = crate::ui::FIREWALL_RULE;
+    let addr = match ip {
+        IpAddr::V4(v4) => format!("http://{v4}:{port}/"),
+        IpAddr::V6(v6) => format!("http://[{v6}]:{port}/"),
+    };
+    let lan = crate::ui::lan_prefixes(own);
+    let reach = |rule: &[(&str, &str)]| reach(rule, ip, &lan);
     let rules = netsh_rules(rules);
     let here =
         format!("the page answers on {addr} from this machine, read-only for other computers");
@@ -252,15 +399,31 @@ pub fn firewall_note(addr: &str, port: u16, exe: &Path, rules: &str, profiles: &
             && ports_contain(get(rule, "LocalPort"), port)
             && (in_use.is_empty() || in_use.iter().any(|p| for_profile(rule, p)))
     };
+    let mut all_dropped = false;
     let blocks: Vec<String> = rules
         .iter()
         .filter(|r| is(r, "Action", "Block") && applies(r))
-        .map(|r| format!("{:?}", get(r, "Rule Name")))
+        .filter_map(|r| {
+            let rule = get(r, "Rule Name");
+            match reach(r) {
+                Reach::All => {
+                    all_dropped = true;
+                    Some(format!("{rule:?}"))
+                }
+                Reach::Some(limits) => Some(format!("{rule:?} (limited to {limits})")),
+                Reach::None(_) => None,
+            }
+        })
         .collect();
     if !blocks.is_empty() {
+        let who = if all_dropped {
+            "other computers are dropped"
+        } else {
+            "the computers it covers are dropped"
+        };
         return format!(
             "{here}, but the firewall rule {} blocks it, and a Block rule wins over any Allow \
-             rule: other computers are dropped; docs/ui.md says how to find and remove it",
+             rule: {who}; docs/ui.md says how to find and remove it",
             blocks.join(", ")
         );
     }
@@ -275,15 +438,33 @@ pub fn firewall_note(addr: &str, port: u16, exe: &Path, rules: &str, profiles: &
         );
     }
     let allows = |r: &[(&str, &str)]| is(r, "Action", "Allow") && any_or(get(r, "Protocol"), "TCP");
-    let good: Vec<&&Vec<(&str, &str)>> = page.iter().filter(|r| allows(r) && applies(r)).collect();
+    let good: Vec<&&Vec<(&str, &str)>> = page
+        .iter()
+        .filter(|r| allows(r) && applies(r) && !matches!(reach(r), Reach::None(_)))
+        .collect();
     let missing: Vec<&String> = in_use
         .iter()
         .filter(|p| !good.iter().any(|r| for_profile(r, p)))
         .collect();
     if !good.is_empty() && missing.is_empty() {
+        let limits: Vec<String> = good
+            .iter()
+            .filter_map(|r| match reach(r) {
+                Reach::Some(l) => Some(l),
+                _ => None,
+            })
+            .collect();
+        if limits.len() < good.len() {
+            return format!(
+                "{here}; the firewall rule {name:?} allows its port, so they get in unless a \
+                 rule outside Windows Defender Firewall blocks them"
+            );
+        }
         return format!(
-            "{here}; the firewall rule {name:?} allows its port, so they get in unless a rule \
-             outside Windows Defender Firewall blocks them"
+            "{here}; the firewall rule {name:?} allows its port, limited to {}, so the \
+             computers it covers get in unless a rule outside Windows Defender Firewall blocks \
+             them",
+            limits.join("; ")
         );
     }
     let why = if !good.is_empty() {
@@ -302,6 +483,8 @@ pub fn firewall_note(addr: &str, port: u16, exe: &Path, rules: &str, profiles: &
             format!("is not for port {port}")
         } else if !program(r) {
             "is for another program".to_string()
+        } else if let Reach::None(limits) = reach(r) {
+            format!("is limited to {limits}, which holds no computer on the LAN")
         } else {
             "is not for the network profile in use".to_string()
         }

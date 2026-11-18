@@ -92,6 +92,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 params["limit"]
                     .as_u64()
                     .map_or(FIND_LIMIT, |n| n.min(MAX_LIST as u64) as usize),
+                params["plain_names"] == json!(true),
             ),
             _ => bail!("unknown method {method}"),
         }
@@ -556,7 +557,10 @@ impl Cx<'_> {
         }))
     }
 
-    fn find(&self, query: &str, limit: usize) -> Result<Value> {
+    /// Symbols whose name holds `query` and files whose path does. `plain_names` (set by the
+    /// page's listener for another computer): a name written as a string literal or a computed
+    /// key (`computed_name`) is not searched, so a substring search cannot read its text out.
+    fn find(&self, query: &str, limit: usize, plain_names: bool) -> Result<Value> {
         let query = query.trim();
         if query.is_empty() {
             return Ok(json!({"symbols": [], "symbols_total": 0, "files": [], "files_total": 0}));
@@ -578,7 +582,7 @@ impl Cx<'_> {
             }
             for (k, s) in f.symbols().enumerate() {
                 let name = s.name.as_bytes();
-                if !contains_ignoring_case(name, q) {
+                if !contains_ignoring_case(name, q) || (plain_names && computed_name(&s.name)) {
                     continue;
                 }
                 let rank = if name.len() == q.len() {
@@ -688,6 +692,13 @@ fn contains_ignoring_case(text: &[u8], part: &[u8]) -> bool {
         && text
             .windows(part.len())
             .any(|w| w.eq_ignore_ascii_case(part))
+}
+
+/// Whether a symbol's name is not a name but text the author wrote as a string literal or a
+/// computed key (a TS method `"key"()` or `["key"]()`), which another computer is not given
+/// (second look W2).
+pub fn computed_name(name: &str) -> bool {
+    name.starts_with(['[', '"', '\'', '`'])
 }
 
 /// Whether the file is code or a test, the kinds the graphs hold.
