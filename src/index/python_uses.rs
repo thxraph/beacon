@@ -109,7 +109,7 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         refs: Vec::new(),
         declared: HashMap::new(),
         heads: HashMap::new(),
-        modules: Vec::new(),
+        modules: HashSet::new(),
         glob: false,
     };
     w.walk(tree.root_node());
@@ -141,6 +141,13 @@ struct Cx {
     pattern: bool,
     /// In a pattern, the bytes where the names it declares are seen.
     sees: (usize, usize),
+    /// Bytes inside `sees` where they are not: a comprehension's first iterable, which runs in
+    /// the enclosing scope (sixth audit P8). Empty when its start is not before its end.
+    hole: (usize, usize),
+    /// The id of the node's parent (sixth audit P4: `Node::parent` costs the depth).
+    parent: usize,
+    /// The bytes of the innermost comprehension and of its first iterable.
+    comp: ((usize, usize), (usize, usize)),
 }
 
 impl Cx {
@@ -155,6 +162,7 @@ impl Cx {
         Cx {
             pattern: true,
             sees,
+            hole: (0, 0),
             ..self
         }
     }
@@ -180,8 +188,8 @@ struct Walk<'s> {
     /// Per owner (`None`: the file) and name, the module path an `import` statement bound the
     /// name to: `a` for `import a.b.c`, `a.b.c` for `import a.b.c as d`.
     heads: HashMap<(Option<u32>, String), Vec<String>>,
-    /// The module paths `import` statements name, each once: where a chain's module part ends.
-    modules: Vec<Vec<String>>,
+    /// The module paths `import` statements name: where a chain's module part ends.
+    modules: HashSet<Vec<String>>,
     /// Whether a glob import (`from m import *`) could give any name.
     glob: bool,
 }
@@ -259,6 +267,17 @@ impl Walk<'_> {
             .push(seen);
     }
 
+    /// Declares `name` where a pattern in `cx` makes it seen: `cx.sees` without `cx.hole`.
+    fn declare_in(&mut self, cx: Cx, name: String) {
+        let ((from, to), (h0, h1)) = (cx.sees, cx.hole);
+        if h0 < h1 && from <= h0 && h1 <= to {
+            self.declare(cx.owner, name.clone(), (from, h0));
+            self.declare(cx.owner, name, (h1, to));
+        } else {
+            self.declare(cx.owner, name, cx.sees);
+        }
+    }
+
     fn edge(&mut self, spec: &str) {
         if self.edges.insert(spec.to_string()) {
             self.imports.push(spec.to_string());
@@ -290,7 +309,7 @@ impl Walk<'_> {
             0 => {}
             1 if cx.pattern => {
                 let name = segs.into_iter().next().unwrap_or_default();
-                self.declare(cx.owner, name, cx.sees);
+                self.declare_in(cx, name);
             }
             1 => self.refs.push((
                 cx.owner,
@@ -311,6 +330,9 @@ impl Walk<'_> {
             scope: (0, usize::MAX),
             pattern: false,
             sees: (0, 0),
+            hole: (0, 0),
+            parent: usize::MAX,
+            comp: ((0, 0), (0, 0)),
         };
         let mut stack: Vec<(Node, Cx)> = vec![(root, top)];
         while let Some((node, mut cx)) = stack.pop() {
@@ -341,7 +363,7 @@ impl Walk<'_> {
                 "identifier" => {
                     let name = self.text(node);
                     if cx.pattern {
-                        self.declare(cx.owner, name, cx.sees);
+                        self.declare_in(cx, name);
                     } else {
                         self.refs
                             .push((cx.owner, node.start_byte(), Ref::Name(name)));
@@ -369,6 +391,21 @@ impl Walk<'_> {
                         }
                     }
                 },
+                // `del x` unbinds a name, it does not use it; `del x.y` and `del x[k]` read `x`
+                // (sixth audit P8).
+                "delete_statement" => {
+                    let mut targets = kids(node);
+                    if let [(_, list)] = targets.as_slice()
+                        && list.kind() == "expression_list"
+                    {
+                        targets = kids(*list);
+                    }
+                    for (_, t) in targets.into_iter().rev() {
+                        if t.kind() != "identifier" {
+                            stack.push((t, cx.expression()));
+                        }
+                    }
+                }
                 "keyword_argument" => {
                     if let Some(v) = node.child_by_field_name("value") {
                         stack.push((v, cx.expression()));
@@ -405,9 +442,7 @@ impl Walk<'_> {
         // there to the end of the enclosing scope.
         if definition
             && !symbol
-            && !node
-                .parent()
-                .is_some_and(|p| self.owners.contains_key(&p.id()))
+            && !self.owners.contains_key(&cx.parent)
             && let Some(name) = node.child_by_field_name("name")
         {
             let name = self.text(name);
@@ -417,6 +452,25 @@ impl Walk<'_> {
         if definition || kind == "lambda" {
             inner.scope = range;
         }
+        let mut cx = cx;
+        if matches!(
+            kind,
+            "list_comprehension"
+                | "set_comprehension"
+                | "dictionary_comprehension"
+                | "generator_expression"
+        ) {
+            // The first `for` clause's iterable runs in the enclosing scope.
+            let first = kids(node)
+                .into_iter()
+                .find(|(_, c)| c.kind() == "for_in_clause")
+                .and_then(|(_, c)| c.child_by_field_name("right"))
+                .map_or((0, 0), |r| (r.start_byte(), r.end_byte()));
+            cx.comp = (range, first);
+        }
+        cx.parent = node.id();
+        inner.parent = node.id();
+        inner.comp = cx.comp;
         // Where a statement's targets are seen: after the statement to the end of its scope.
         let after = (node.end_byte(), cx.scope.1);
         for (field, child) in kids(node).into_iter().rev() {
@@ -443,13 +497,12 @@ impl Walk<'_> {
                         .map_or(node.end_byte(), |r| r.end_byte());
                     cx.declaring((from, cx.scope.1))
                 }
-                // A comprehension's variables are seen inside the comprehension.
-                ("for_in_clause", Some("left")) => {
-                    let whole = node
-                        .parent()
-                        .map_or(range, |p| (p.start_byte(), p.end_byte()));
-                    cx.declaring(whole)
-                }
+                // A comprehension's variables are seen inside the comprehension but its first
+                // iterable.
+                ("for_in_clause", Some("left")) => Cx {
+                    hole: cx.comp.1,
+                    ..cx.declaring(cx.comp.0)
+                },
                 ("named_expression", Some("name")) => cx.declaring(after),
                 ("as_pattern" | "except_clause", Some("alias")) => cx.declaring(after),
                 ("case_clause", None) if child.kind() == "case_pattern" => {
@@ -485,9 +538,7 @@ impl Walk<'_> {
             }
             let spec = path.join(".");
             let last = path[path.len() - 1].clone();
-            if !self.modules.contains(&path) {
-                self.modules.push(path.clone());
-            }
+            self.modules.insert(path.clone());
             match alias {
                 Some(alias) => {
                     self.heads.entry((owner, alias.clone())).or_insert(path);
@@ -579,13 +630,12 @@ impl Walk<'_> {
             .filter(|b| b.local != "*")
             .map(|b| b.local.clone())
             .collect();
-        // The file-level bindings' names, so that each chain gets its binding once.
-        let mut by_local: HashSet<String> = self
+        // The bindings' owners and names, so that each chain gets its binding once per owner.
+        let mut by_local: HashSet<(Option<u32>, String)> = self
             .uses
             .bindings
             .iter()
-            .filter(|b| b.owner.is_none())
-            .map(|b| b.local.clone())
+            .map(|b| (b.owner, b.local.clone()))
             .collect();
         let refs = std::mem::take(&mut self.refs);
         let declared = std::mem::take(&mut self.declared);
@@ -620,21 +670,19 @@ impl Walk<'_> {
                     if hidden(head) {
                         continue;
                     }
-                    let module = self
-                        .heads
-                        .get(&(owner, head.to_string()))
-                        .or_else(|| self.heads.get(&(None, head.to_string())));
+                    // An `import` inside the symbol binds for it alone (sixth audit P5).
+                    let (module, scope) = match self.heads.get(&(owner, head.to_string())) {
+                        Some(m) => (Some(m), owner),
+                        None => (self.heads.get(&(None, head.to_string())), None),
+                    };
                     if let Some(module) = module {
                         let mut full = module.clone();
                         full.extend(segs[1..].iter().cloned());
                         // The module part: the longest module path an `import` names that the
                         // chain starts with.
-                        let known_len = self
-                            .modules
-                            .iter()
-                            .filter(|p| p.len() <= full.len() && full[..p.len()] == p[..])
-                            .map(Vec::len)
-                            .max()
+                        let known_len = (1..=full.len())
+                            .rev()
+                            .find(|&l| self.modules.contains(&full[..l]))
                             .unwrap_or(0)
                             .max(module.len());
                         let end = if known_len >= full.len() {
@@ -648,7 +696,7 @@ impl Walk<'_> {
                                     .unwrap_or(rest.len() - 1)
                         };
                         let local = segs[..=end + 1 - module.len()].join(".");
-                        if by_local.insert(local.clone()) {
+                        if by_local.insert((scope, local.clone())) {
                             let spec = full[..=end].join(".");
                             let imported = full[end].clone();
                             self.edge(&spec);
@@ -656,7 +704,7 @@ impl Walk<'_> {
                                 local: local.clone(),
                                 imported,
                                 spec,
-                                owner: None,
+                                owner: scope,
                             });
                         }
                         out.push(Use {

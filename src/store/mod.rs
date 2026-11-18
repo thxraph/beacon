@@ -18,7 +18,7 @@ use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
 /// differs from this, every table is dropped and recreated.
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 const SCHEMA: &str = "
 CREATE TABLE repo(

@@ -772,9 +772,10 @@ fn tests_section(ctx: &Ctx, m: &Module, mine: &[usize]) -> Option<String> {
     let folders: Vec<&String> = m.members.iter().filter(|d| d.ends_with('/')).collect();
     let mut in_folders = vec![0; folders.len()];
     let mut elsewhere: BTreeMap<&str, usize> = BTreeMap::new();
-    // Rust test files by path, and the groups holding other tests (fifth audit V8).
+    // Rust test files by path, and the groups holding other tests with their languages (fifth
+    // audit V8, sixth audit H2).
     let mut rust: Vec<&str> = Vec::new();
-    let mut others: HashSet<&str> = HashSet::new();
+    let mut others: HashSet<(&str, Option<Imports>)> = HashSet::new();
     let mut total = 0;
     for &i in mine {
         let f = &ctx.files[i];
@@ -798,10 +799,11 @@ fn tests_section(ctx: &Ctx, m: &Module, mine: &[usize]) -> Option<String> {
                 dir
             }
         };
-        if crate::imports::of(&f.path) == Some(Imports::Rust) {
-            rust.push(&f.path);
-        } else {
-            others.insert(group);
+        match crate::imports::of(&f.path) {
+            Some(Imports::Rust) => rust.push(&f.path),
+            lang => {
+                others.insert((group, lang));
+            }
         }
     }
     if total == 0 {
@@ -825,18 +827,28 @@ fn tests_section(ctx: &Ctx, m: &Module, mine: &[usize]) -> Option<String> {
         .as_ref()
         .and_then(|l| l.profile.tests.command.as_deref());
     if let Some(command) = command {
-        // The folders of the tests that are not Rust's, then the Rust test files, which Cargo
-        // takes as `--test <name>` or a module filter, never as a folder (`impact::run_lines`).
-        let mut tests: Vec<&str> = groups
-            .iter()
-            .filter(|(d, _)| others.contains(d))
-            .map(|(d, _)| match d.trim_end_matches('/') {
+        // The folders of the tests that are not Rust's, once per language of their tests, then
+        // the Rust test files, which Cargo takes as `--test <name>` or a module filter, never as
+        // a folder (`impact::run_lines`).
+        let mut tests: Vec<(&str, Option<Imports>)> = Vec::new();
+        for (d, _) in &groups {
+            let shown = match d.trim_end_matches('/') {
                 "" => ".",
                 d => d,
-            })
-            .collect();
-        tests.extend(rust);
-        for line in impact::run_lines(command, &tests, &ctx.files) {
+            };
+            for lang in [
+                None,
+                Some(Imports::TypeScript),
+                Some(Imports::Python),
+                Some(Imports::Php),
+            ] {
+                if others.contains(&(*d, lang)) {
+                    tests.push((shown, lang));
+                }
+            }
+        }
+        tests.extend(rust.into_iter().map(|p| (p, Some(Imports::Rust))));
+        for line in impact::run_lines(ctx.checkout, command, &tests, &ctx.files) {
             out.push_str(&format!("\n  {line}"));
         }
     }

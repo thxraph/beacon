@@ -363,7 +363,7 @@ pub(super) fn changed(
         tests_block(&tests)
     };
     let paths: Vec<&str> = tests.iter().map(|t| t.0).collect();
-    tail.extend(run_line(repo, &paths, &files));
+    tail.extend(run_line(checkout, repo, &paths, &files));
 
     // The first line and the tests are kept; the sections, then the removed and other lines,
     // share what the budget leaves, in that order. The room each cut needs for its `… N more`

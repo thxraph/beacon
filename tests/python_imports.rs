@@ -927,6 +927,284 @@ run the Python tests: pytest . tests/api tests"
     );
 }
 
+// --- Sixth audit ---
+
+/// P1: `from .foo import foo` in a package's `__init__.py` rebinds `pkg.foo` to the function, so
+/// `from pkg import foo` and `pkg.foo()` reach the function, not the module file.
+#[test]
+fn a_name_the_package_binds_wins_over_its_submodule_p1() {
+    let (_dir, repo, home) = setup(
+        "p1",
+        &[
+            (
+                "pkg/__init__.py",
+                "from .foo import foo\nfrom .version import version\n",
+            ),
+            ("pkg/foo.py", "def foo():\n    return 1\n"),
+            ("pkg/version.py", "def version():\n    return '1'\n"),
+            (
+                "pkg/other.py",
+                "from . import foo\n\n\ndef twice():\n    return foo() * 2\n",
+            ),
+            (
+                "main.py",
+                "from pkg import foo\nfrom pkg import version\n\n\ndef run():\n    return foo() + version()\n",
+            ),
+            (
+                "tests/test_main.py",
+                "import pkg\n\n\ndef test_it():\n    assert pkg.foo() == 1\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, sg) = refresh(&mut store, &home, &repo);
+    // The package's own `from .foo import foo` still names the module.
+    assert_eq!(
+        graph.imports("pkg/__init__.py"),
+        ["pkg/foo.py", "pkg/version.py"]
+    );
+    assert_eq!(graph.imports("main.py"), ["pkg/__init__.py"]);
+    assert_eq!(
+        users(&sg, "pkg/foo.py", None, "foo"),
+        [
+            "main.py#run",
+            "pkg/other.py#twice",
+            "tests/test_main.py#test_it"
+        ]
+    );
+    assert_eq!(
+        users(&sg, "pkg/version.py", None, "version"),
+        ["main.py#run"]
+    );
+}
+
+/// P2: standard-library and installed names do not resolve to repo folders that are no import
+/// root of the importing file: a namespace package's folder inside `src/`, the folder of a
+/// package missing its top `__init__.py`, another project of a monorepo.
+#[test]
+fn standard_and_installed_names_do_not_resolve_to_other_roots_p2() {
+    let (_dir, repo, home) = setup(
+        "p2",
+        &[
+            ("pyproject.toml", "[project]\nname = \"acme\"\n"),
+            (
+                "src/acme/logging/__init__.py",
+                "def setup():\n    return 1\n",
+            ),
+            ("src/acme/types/__init__.py", "class Kind:\n    pass\n"),
+            ("src/acme/billing/__init__.py", ""),
+            (
+                "src/acme/billing/core.py",
+                "import logging\nimport types\nfrom acme.logging import setup\n\n\ndef charge():\n    logging.info('x')\n    return setup()\n",
+            ),
+            ("server.py", "import logging\nimport types\n"),
+            (
+                "tests/test_core.py",
+                "import logging\nfrom acme.billing.core import charge\n\n\ndef test_charge():\n    assert charge() == 1\n",
+            ),
+            ("app/main.py", "import email\n"),
+            ("app/email/__init__.py", "def send():\n    pass\n"),
+            (
+                "worker.py",
+                "import email\nfrom email.mime.text import MIMEText\n",
+            ),
+            ("services/api/pyproject.toml", "[project]\nname = \"api\"\n"),
+            ("services/api/app/__init__.py", ""),
+            (
+                "services/api/app/jobs.py",
+                "import queue\nimport config\n\n\ndef enqueue():\n    return config.load()\n",
+            ),
+            (
+                "services/worker/pyproject.toml",
+                "[project]\nname = \"worker\"\n",
+            ),
+            ("services/worker/queue.py", "def put():\n    pass\n"),
+            ("services/worker/config.py", "def load():\n    return 1\n"),
+            ("services/worker/run.py", "import queue\nimport config\n"),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, graph, _sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        graph.importers("src/acme/logging/__init__.py"),
+        ["src/acme/billing/core.py"]
+    );
+    assert!(graph.importers("src/acme/types/__init__.py").is_empty());
+    assert_eq!(
+        graph.imports("tests/test_core.py"),
+        ["src/acme/billing/core.py"]
+    );
+    // A script's own folder is on the path: `app/main.py` has its `email`, `worker.py` the
+    // standard library's.
+    assert_eq!(graph.importers("app/email/__init__.py"), ["app/main.py"]);
+    // Another project's modules are not this one's, but they are their own project's (a
+    // script's folder shadows the standard library there too).
+    assert_eq!(
+        graph.importers("services/worker/queue.py"),
+        ["services/worker/run.py"]
+    );
+    assert_eq!(
+        graph.importers("services/worker/config.py"),
+        ["services/worker/run.py"]
+    );
+}
+
+/// P3: a Django app's `tests.py` is a test, and `manage.py test` is given dotted labels.
+#[test]
+fn django_tests_and_manage_py_labels_p3() {
+    let (_dir, repo, home) = setup(
+        "p3",
+        &[
+            ("manage.py", "import os\n"),
+            ("polls/__init__.py", ""),
+            ("polls/models.py", "class Question:\n    pass\n"),
+            (
+                "polls/views.py",
+                "from .models import Question\n\n\ndef index():\n    return Question()\n",
+            ),
+            (
+                "polls/tests.py",
+                "from django.test import TestCase\n\nfrom .models import Question\n\n\nclass QTests(TestCase):\n    def test_q(self):\n        Question()\n",
+            ),
+            (
+                "polls/tests/test_views.py",
+                "from polls.views import index\n\n\ndef test_index():\n    index()\n",
+            ),
+        ],
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"python manage.py test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "polls/models.py");
+    assert!(
+        got.ends_with(
+            "tests to run (2):
+  polls/tests.py  imports it
+  polls/tests/test_views.py  imports an importer
+run: python manage.py test polls.tests polls.tests.test_views"
+        ),
+        "{got}"
+    );
+}
+
+/// P4 and P6: deeply nested comprehensions and many imports with their chains take linear
+/// time (a comprehension's scope read through `Node::parent`, and each import and chain
+/// scanning every module path, were quadratic).
+#[test]
+fn nested_comprehensions_and_many_imports_take_linear_time_p4_p6() {
+    let depth = 10_000;
+    let nested = format!(
+        "def f(xs):\n    return {}x{}\n\n\ndef after():\n    pass\n",
+        "[".repeat(depth),
+        " for x in xs]".repeat(depth)
+    );
+    let n = 30_000;
+    let mut imports = String::new();
+    for i in 0..n {
+        imports.push_str(&format!("import m{i}\n"));
+    }
+    imports.push_str("\n\ndef f():\n");
+    for i in 0..n {
+        imports.push_str(&format!("    m{i}.g()\n"));
+    }
+    imports.push_str("\n\ndef after():\n    pass\n");
+    for (name, src) in [("nested", nested), ("imports", imports)] {
+        let start = std::time::Instant::now();
+        let got = Extractor::default().extract("big.py", src.as_bytes());
+        let took = start.elapsed();
+        assert!(got.symbols.iter().any(|s| s.name == "after"), "{name}");
+        assert!(took.as_secs() < 10, "{name}: {took:?}");
+    }
+}
+
+/// P5: a chain's binding belongs to the function whose `import` bound its head, so two
+/// functions with the same alias each reach their own module.
+#[test]
+fn a_chain_binding_belongs_to_the_function_that_imported_it_p5() {
+    let got = Extractor::default().extract(
+        "app/x.py",
+        b"def f():\n    import one.util as u\n    return u.go()\n\n\ndef g():\n    import two.util as u\n    return u.go()\n",
+    );
+    let chains: Vec<Binding> = got
+        .uses
+        .bindings
+        .iter()
+        .filter(|b| b.local == "u.go")
+        .cloned()
+        .collect();
+    assert_eq!(
+        chains,
+        [
+            bind_in(0, "u.go", "go", "one.util.go"),
+            bind_in(1, "u.go", "go", "two.util.go")
+        ]
+    );
+    let (_dir, repo, home) = setup(
+        "p5",
+        &[
+            ("one/util.py", "def go():\n    return 1\n"),
+            ("two/util.py", "def go():\n    return 2\n"),
+            (
+                "app/x.py",
+                "def f():\n    import one.util as u\n    return u.go()\n\n\ndef g():\n    import two.util as u\n    return u.go()\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(users(&sg, "one/util.py", None, "go"), ["app/x.py#f"]);
+    assert_eq!(users(&sg, "two/util.py", None, "go"), ["app/x.py#g"]);
+}
+
+/// P8: `del x` is no use; a comprehension's first iterable is read in the enclosing scope; a
+/// relative import does not climb out of the top package; a test in a suite folder
+/// (`tests/unit/`) is found by name.
+#[test]
+fn smaller_python_gaps_p8() {
+    let got = Extractor::default().extract(
+        "app/x.py",
+        b"from m import helper\n\n\ndef f():\n    return [helper for helper in helper()]\n\n\ndef g():\n    global helper\n    del helper\n",
+    );
+    assert_eq!(uses_of(&got, "f"), [named("helper", None)]);
+    assert!(uses_of(&got, "g").is_empty());
+
+    let (_dir, repo, home) = setup(
+        "p8",
+        &[
+            ("proj/settings.py", "DEBUG = True\n"),
+            ("proj/pkg/__init__.py", ""),
+            ("proj/pkg/ok.py", "def ok():\n    return 1\n"),
+            ("proj/pkg/a/__init__.py", ""),
+            ("proj/pkg/a/b/__init__.py", ""),
+            (
+                "proj/pkg/a/b/deep.py",
+                "from .... import settings\nfrom ... import ok\n",
+            ),
+            ("pyproject.toml", "[project]\nname = \"shop\"\n"),
+            ("src/shop/__init__.py", ""),
+            ("src/shop/money.py", "def cents(x):\n    return x * 100\n"),
+            (
+                "tests/unit/test_money.py",
+                "def test_nothing():\n    pass\n",
+            ),
+        ],
+    );
+    write(&home, "profiles/repo.toml", PYTEST);
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(graph.imports("proj/pkg/a/b/deep.py"), ["proj/pkg/ok.py"]);
+    let got = ask(&store, &c, &r, &graph, "src/shop/money.py");
+    assert!(
+        got.ends_with(
+            "tests to run (1):\n  tests/unit/test_money.py  same name\nrun: pytest tests/unit/test_money.py"
+        ),
+        "{got}"
+    );
+}
+
 // --- Timing ---
 
 /// Builds the import graph and the symbol graph of a generated Python repo of 10,000 files in
