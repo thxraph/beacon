@@ -2,11 +2,12 @@
 //! folders the page's folder browser starts from (the home folder and, on Windows, the
 //! drives), writing the file that remembers the page's token readable by the user only, the
 //! page's listener on every address (IPv6 and IPv4) that nothing else can share, the machine's
-//! name, and the firewall rules `beacon doctor` reads; and, for `beacon init`'s CLAUDE.md step,
+//! name, its interfaces' addresses and on-link prefixes, and the firewall rules `beacon doctor`
+//! reads; and, for `beacon init`'s CLAUDE.md step,
 //! a file's hard-link count.
 
 use anyhow::{Result, bail};
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -171,6 +172,133 @@ pub fn host_name() -> Option<String> {
     #[cfg(not(windows))]
     let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
     name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// This machine's own addresses with their on-link prefix lengths, of every interface that is
+/// up and is neither loopback nor a tunnel (Linux: nor point-to-point), for `ui::on_link`
+/// (second look W4). Empty when the system cannot say.
+#[cfg(not(windows))]
+pub fn interface_prefixes() -> Vec<(IpAddr, u8)> {
+    let mut out = Vec::new();
+    let mask_len = |bytes: &[u8]| bytes.iter().map(|b| b.count_ones()).sum::<u32>() as u8;
+    // SAFETY: the list `getifaddrs` gives is walked while it lives and freed once; each address
+    // and mask is read as the structure its family names.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return out;
+        }
+        let mut p = list;
+        while !p.is_null() {
+            let ifa = &*p;
+            p = ifa.ifa_next;
+            let flags = ifa.ifa_flags as libc::c_int;
+            if flags & libc::IFF_UP == 0
+                || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) != 0
+                || ifa.ifa_addr.is_null()
+                || ifa.ifa_netmask.is_null()
+            {
+                continue;
+            }
+            match i32::from((*ifa.ifa_addr).sa_family) {
+                libc::AF_INET => {
+                    let a = &*ifa.ifa_addr.cast::<libc::sockaddr_in>();
+                    let m = &*ifa.ifa_netmask.cast::<libc::sockaddr_in>();
+                    let ip = Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr));
+                    let len = mask_len(&m.sin_addr.s_addr.to_ne_bytes());
+                    out.push((IpAddr::V4(ip), len));
+                }
+                libc::AF_INET6 => {
+                    let a = &*ifa.ifa_addr.cast::<libc::sockaddr_in6>();
+                    let m = &*ifa.ifa_netmask.cast::<libc::sockaddr_in6>();
+                    let ip = Ipv6Addr::from(a.sin6_addr.s6_addr);
+                    out.push((IpAddr::V6(ip), mask_len(&m.sin6_addr.s6_addr)));
+                }
+                _ => {}
+            }
+        }
+        libc::freeifaddrs(list);
+    }
+    out
+}
+
+/// See the other `interface_prefixes`.
+#[cfg(windows)]
+pub fn interface_prefixes() -> Vec<(IpAddr, u8)> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME,
+        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let mut out = Vec::new();
+    // 8-byte aligned, as the adapter records it holds need; grown when the system asks.
+    let mut buf = vec![0u64; 2048];
+    // SAFETY: the buffer is as long as the size passed; the list is read only after the call
+    // succeeded and while the buffer lives; each address is read as the structure its family
+    // names.
+    unsafe {
+        let mut size = (buf.len() * 8) as u32;
+        let mut tries = 0;
+        loop {
+            let ret = GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            );
+            match ret {
+                NO_ERROR => break,
+                ERROR_BUFFER_OVERFLOW if tries < 3 => {
+                    buf = vec![0u64; (size as usize).div_ceil(8)];
+                    tries += 1;
+                }
+                _ => return out,
+            }
+        }
+        let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !adapter.is_null() {
+            let a = &*adapter;
+            adapter = a.Next;
+            if a.OperStatus != IfOperStatusUp
+                || a.IfType == IF_TYPE_SOFTWARE_LOOPBACK
+                || a.IfType == IF_TYPE_TUNNEL
+            {
+                continue;
+            }
+            let mut u = a.FirstUnicastAddress;
+            while !u.is_null() {
+                let unicast = &*u;
+                u = unicast.Next;
+                let sa = unicast.Address.lpSockaddr;
+                if sa.is_null() {
+                    continue;
+                }
+                let ip = match (*sa).sa_family {
+                    AF_INET => {
+                        let v4 = &*sa.cast::<SOCKADDR_IN>();
+                        IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr)))
+                    }
+                    AF_INET6 => {
+                        let v6 = &*sa.cast::<SOCKADDR_IN6>();
+                        IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.u.Byte))
+                    }
+                    _ => continue,
+                };
+                out.push((ip, unicast.OnLinkPrefixLength));
+            }
+        }
+    }
+    out
 }
 
 /// Windows: the text of every inbound firewall rule (`netsh advfirewall firewall show rule

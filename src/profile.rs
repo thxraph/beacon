@@ -138,16 +138,28 @@ fn glob_set(patterns: &[String]) -> Result<GlobSet> {
     Ok(b.build()?)
 }
 
+/// The context of every error reading or checking a profile file, `profile <file>`: typed, so
+/// the page can tell a profile's error from others and keep its text (a parser quotes the
+/// offending line) from another computer (second look W1).
+#[derive(Debug)]
+pub struct ProfileError(pub PathBuf);
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "profile {}", self.0.display())
+    }
+}
+
 /// Reads and checks one profile file.
 pub fn parse(file: &Path) -> Result<Loaded> {
-    let what = || format!("profile {}", file.display());
+    let what = || ProfileError(file.to_path_buf());
     let text = std::fs::read_to_string(file).with_context(what)?;
     from_text(file, &text)
 }
 
 /// Checks a profile's text; `file` names it in errors.
 pub fn from_text(file: &Path, text: &str) -> Result<Loaded> {
-    let what = || format!("profile {}", file.display());
+    let what = || ProfileError(file.to_path_buf());
     let profile: Profile = toml::from_str(text).with_context(what)?;
     Ok(Loaded {
         file: file.to_path_buf(),

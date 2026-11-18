@@ -1598,6 +1598,7 @@ fn netsh_rule(fields: &[(&str, &str)]) -> String {
 fn n6_doctor_reads_the_firewall_rule_properly() {
     let port = 29033u16;
     let exe = Path::new("C:\\tools\\beacon.exe");
+    let ip: IpAddr = "10.0.0.5".parse().unwrap();
     let addr = "http://10.0.0.5:29033/";
     let page = |changes: &[(&'static str, &'static str)]| -> String {
         let mut fields: Vec<(&str, &str)> = vec![
@@ -1651,7 +1652,7 @@ fn n6_doctor_reads_the_firewall_rule_properly() {
                 Public Profile Settings: \r\nState ON\r\nOk.\r\n";
     let note = |rules: &str, profiles: &str| {
         let text = format!("\r\n{other}{rules}Ok.\r\n");
-        beacon::doctor::firewall_note(addr, port, exe, &text, profiles)
+        beacon::doctor::firewall_note(ip, port, exe, &text, profiles, &[])
     };
     let allows = "the firewall rule \"Beacon page\" allows its port";
     let not_port = "is not for port 29033";
@@ -1750,6 +1751,397 @@ fn n6_doctor_reads_the_firewall_rule_properly() {
     }
     // `netsh` in another language: nothing to read, and it says so.
     let localized = "\r\nRegelname:   Beacon page\r\nOK.\r\n";
-    let said = beacon::doctor::firewall_note(addr, port, exe, localized, private);
+    let said = beacon::doctor::firewall_note(ip, port, exe, localized, private, &[]);
     assert!(said.contains("could not be read"), "{said}");
+}
+
+/// A POST to `/api/<method>` from the LAN address `ip`, with the page's token and that address
+/// as `Host`.
+fn lan_call(ip: IpAddr, page: &Page, method: &str, params: &Value) -> Resp {
+    let host = format!("{ip}:{}", page.port);
+    send_to(
+        ip,
+        page.port,
+        "POST",
+        &format!("/api/{method}"),
+        &[
+            ("Host", &host),
+            ("Content-Type", "application/json"),
+            ("X-Beacon-Token", &page.token),
+        ],
+        params.to_string().as_bytes(),
+    )
+}
+
+/// W1 (sixth audit, second look): no profile text reaches another computer. A profile that does
+/// not parse makes the parser quote its offending line; from the LAN, `repo.list`'s
+/// `profile_error`, `stats.overview`'s sentence and the error of every method the profile breaks
+/// say only that the profile of the repo has an error. Both a home profile and an in-repo
+/// `.beacon.toml`. This machine still gets the parser's text.
+#[test]
+fn w1_a_lan_peer_gets_no_profile_text() {
+    const MARK: &str = "SECRET_PROFILE_MARK";
+    let (dir, home) = folder("ui", "noprofile");
+    let _guard = Guard(home.clone());
+    let vault = repo(&dir, "vault");
+    let page = open(&home);
+    let common = page.api("repo.add", json!({"path": vault.to_string_lossy()}))["repo"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let Some(ip) = lan_or_skip("the LAN requests") else {
+        return;
+    };
+    let profiles = home.join("profiles");
+    let calls = [
+        ("repo.list", json!({})),
+        ("stats.overview", json!({})),
+        ("repo.folders", json!({"repo": "vault"})),
+        ("graph.modules", json!({"repo": "vault"})),
+        ("graph.map", json!({"repo": "vault"})),
+        ("graph.find", json!({"repo": "vault", "query": "cart"})),
+    ];
+    let said = "the profile of vault has an error";
+    let check = |what: &str| {
+        // This machine sees the parser's text: the marker is there to be kept back.
+        let local = page.api("repo.list", json!({}));
+        assert!(local.to_string().contains(MARK), "{what}: {local}");
+        for (method, params) in &calls {
+            let r = lan_call(ip, &page, method, params);
+            assert_eq!(r.status, 200, "{what} {method}: {}", r.body);
+            assert!(!r.body.contains(MARK), "{what} {method}: {}", r.body);
+            assert!(
+                !r.body.contains("TOML parse error"),
+                "{what} {method}: {}",
+                r.body
+            );
+            let v = r.json();
+            match *method {
+                "repo.list" => {
+                    let entry = &v["result"]["repos"][0];
+                    assert_eq!(entry["repo"], json!(common), "{what}: {v}");
+                    let e = entry["profile_error"].as_str().unwrap_or_default();
+                    assert!(e.starts_with(said), "{what}: {v}");
+                }
+                "stats.overview" => {
+                    let attention = v["result"]["attention"].as_array().unwrap();
+                    let told = attention.iter().any(|a| {
+                        a["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .starts_with("The profile of vault has an error")
+                    });
+                    assert!(told, "{what}: {v}");
+                }
+                _ => assert!(
+                    v["error"].as_str().unwrap_or_default().starts_with(said),
+                    "{what} {method}: {v}"
+                ),
+            }
+        }
+    };
+    // A home profile that does not parse, which `profile::find` makes every repo's error.
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("zz.toml"),
+        format!("[repo]\nsecret = \"{MARK}\n"),
+    )
+    .unwrap();
+    check("home profile");
+    // No home profile; the repo's own `.beacon.toml`, a file of the indexed repo.
+    std::fs::remove_dir_all(&profiles).unwrap();
+    std::fs::write(
+        vault.join(".beacon.toml"),
+        format!("[repo]\nname = \"vault\"\ntoken = \"{MARK}\n"),
+    )
+    .unwrap();
+    check("in-repo profile");
+}
+
+/// W2 (sixth audit, second look): a TS method named by a string literal or a computed key does
+/// not carry that text to another computer: `name` is `[computed]`, the signature and pointer
+/// are built from it, `target` is `path:start-end` (which `graph.symbol` resolves to the same
+/// method), and `graph.find` does not search inside such names. This machine keeps the names.
+#[test]
+fn w2_a_lan_peer_gets_no_string_literal_names() {
+    const MARK: &str = "SECRET_LITERAL_MARK";
+    let (dir, home) = folder("ui", "literal");
+    let _guard = Guard(home.clone());
+    let vault = dir.join("vault");
+    write(
+        &vault,
+        "src/secret.ts",
+        &format!(
+            "export class Keys {{\n  [\"{MARK}_COMPUTED\"]() {{\n    return 1;\n  }}\n  \
+             \"{MARK}_STRING\"() {{\n    return 2;\n  }}\n  plain() {{\n    return 3;\n  }}\n}}\n"
+        ),
+    );
+    init(&vault);
+    git(&vault, &["add", "."]);
+    git(&vault, &["commit", "-q", "-m", "one"]);
+    let page = open(&home);
+    page.api("repo.add", json!({"path": vault.to_string_lossy()}));
+    let find = json!({"repo": "vault", "query": "SECRET"});
+    let local = page.api("graph.find", find.clone());
+    assert_eq!(local["symbols_total"], json!(2), "{local}");
+    let Some(ip) = lan_or_skip("the LAN requests") else {
+        return;
+    };
+    let r = lan_call(ip, &page, "graph.find", &find);
+    assert!(!r.body.contains(MARK), "{}", r.body);
+    assert_eq!(r.json()["result"]["symbols_total"], json!(0), "{}", r.body);
+    let keys = json!({"repo": "vault", "query": "Keys"});
+    let r = lan_call(ip, &page, "graph.find", &keys);
+    assert!(!r.body.contains(MARK), "{}", r.body);
+
+    let path = json!({"repo": "vault", "path": "src/secret.ts"});
+    let r = lan_call(ip, &page, "graph.file", &path);
+    assert!(!r.body.contains(MARK), "{}", r.body);
+    let file = r.json()["result"].clone();
+    let hash7 = &file["hash"].as_str().unwrap()[..7];
+    let methods: Vec<&Value> = file["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == json!("method"))
+        .collect();
+    assert_eq!(methods.len(), 3, "{file}");
+    for m in &methods[..2] {
+        assert_eq!(m["name"], json!("[computed]"), "{m}");
+        let lines = format!("src/secret.ts:{}-{}", m["start"], m["end"]);
+        assert_eq!(m["target"], json!(lines), "{m}");
+        assert_eq!(
+            m["pointer"],
+            json!(format!("{lines}  Keys.[computed]  [{hash7}]")),
+            "{m}"
+        );
+        // The page opens it by its target: the same method, its name kept back.
+        let target = json!({"repo": "vault", "target": lines});
+        let r = lan_call(ip, &page, "graph.symbol", &target);
+        assert!(!r.body.contains(MARK), "{}", r.body);
+        let s = r.json()["result"]["symbol"].clone();
+        assert_eq!(s["start"], m["start"], "{s}");
+        assert_eq!(s["name"], json!("[computed]"), "{s}");
+        assert_eq!(s["signature"], json!("method Keys.[computed]"), "{s}");
+    }
+    assert_eq!(methods[2]["name"], json!("plain"));
+    assert_eq!(
+        methods[2]["target"],
+        json!(format!(
+            "src/secret.ts:{}-{}#Keys.plain",
+            methods[2]["start"], methods[2]["end"]
+        ))
+    );
+}
+
+/// W4 (sixth audit, second look): a neighbour on one of this machine's own links counts as the
+/// LAN even with a global IPv6 or public IPv4 address: inside an on-link prefix of at least /64
+/// (IPv6) or a subnet of at least /16 (IPv4), not Teredo's. Synthetic prefixes, then this
+/// machine's own addresses (`desktop::interface_prefixes`).
+#[test]
+fn w4_neighbours_on_this_machines_links_count_as_the_lan() {
+    let p = |a: &str, len: u8| (a.parse::<IpAddr>().unwrap(), len);
+    let own = [
+        p("2001:db8:5:6::10", 64),
+        p("203.0.113.20", 24),
+        p("2001:0:4136:e378::1", 64),
+        p("2001:db8:9::1", 48),
+        p("198.51.100.1", 8),
+        p("127.0.0.1", 8),
+    ];
+    for a in [
+        "2001:db8:5:6::99",
+        "2001:db8:5:6:a:b:c:d",
+        "203.0.113.7",
+        "::ffff:203.0.113.7",
+    ] {
+        let ip: IpAddr = a.parse().unwrap();
+        assert!(beacon::ui::on_link(ip, &own), "{a} is a neighbour");
+    }
+    for a in [
+        "2001:db8:5:7::1",
+        "203.0.114.1",
+        "2001:0:4136:e378::2",
+        "2001:db8:9::2",
+        "198.1.1.1",
+        "8.8.8.8",
+        "127.0.0.2",
+    ] {
+        let ip: IpAddr = a.parse().unwrap();
+        assert!(!beacon::ui::on_link(ip, &own), "{a} is not");
+    }
+    let public: IpAddr = "203.0.113.7".parse().unwrap();
+    assert!(!beacon::ui::on_link(public, &[]));
+
+    // This machine's own addresses: the LAN address `beacon ui` prints is among them, none is
+    // loopback, and each one kept as an on-link prefix holds itself.
+    let mine = beacon::desktop::interface_prefixes();
+    println!("{mine:?}");
+    if let Some(lan) = beacon::ui::lan_address() {
+        assert!(
+            mine.iter().any(|&(a, _)| a == IpAddr::V4(lan)),
+            "{lan} is not in {mine:?}"
+        );
+    }
+    for &(a, len) in &mine {
+        assert!(!a.is_loopback(), "{a}");
+        let kept = beacon::ui::on_link_prefixes(&mine).any(|x| x == (a, len));
+        assert_eq!(beacon::ui::on_link(a, &mine), kept, "{a}/{len}");
+    }
+}
+
+/// W5 (sixth audit, second look): doctor takes a firewall rule's remote addresses, local
+/// addresses and interface types into account. A Block rule for outside addresses only (an IP
+/// ban) drops no LAN computer; an Allow rule for outside addresses only lets none in; a rule
+/// covering part of the LAN is named `limited to …`.
+#[test]
+fn w5_doctor_reads_the_rules_address_scope() {
+    let port = 29033u16;
+    let exe = Path::new("C:\\tools\\beacon.exe");
+    let ip: IpAddr = "10.0.0.5".parse().unwrap();
+    let rule = |name: &str, action: &str, changes: &[(&str, &str)]| -> String {
+        let mut fields: Vec<(&str, &str)> = vec![
+            ("Rule Name", name),
+            ("Enabled", "Yes"),
+            ("Direction", "In"),
+            ("Profiles", "Domain,Private,Public"),
+            ("LocalIP", "Any"),
+            ("RemoteIP", "Any"),
+            ("Protocol", "TCP"),
+            ("LocalPort", "29033"),
+            ("InterfaceTypes", "Any"),
+            ("Action", action),
+        ];
+        for &(k, v) in changes {
+            if let Some(f) = fields.iter_mut().find(|(f, _)| *f == k) {
+                f.1 = v;
+            }
+        }
+        netsh_rule(&fields)
+    };
+    let page = |changes: &[(&str, &str)]| rule("Beacon page", "Allow", changes);
+    let ban = |changes: &[(&str, &str)]| {
+        let mut all = vec![("Protocol", "Any"), ("LocalPort", "Any")];
+        all.extend_from_slice(changes);
+        rule("IPBan_Block_0", "Block", &all)
+    };
+    let private = "\r\nPrivate Profile Settings: \r\nState ON\r\nOk.\r\n";
+    let own = [("2001:db8:5:6::10".parse::<IpAddr>().unwrap(), 64u8)];
+    let note = |rules: &str| {
+        let text = format!("\r\n{rules}Ok.\r\n");
+        beacon::doctor::firewall_note(ip, port, exe, &text, private, &own)
+    };
+    let allows = "the firewall rule \"Beacon page\" allows its port";
+    let outside = "203.0.113.1-203.0.113.9,198.51.100.0/255.255.255.0";
+    let cases: Vec<(&str, String, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "an IP ban for one outside address",
+            page(&[]) + &ban(&[("RemoteIP", "203.0.113.7/32")]),
+            vec![allows, "so they get in"],
+            vec!["blocks it"],
+        ),
+        (
+            "an IP ban for an outside range and subnet",
+            page(&[]) + &ban(&[("RemoteIP", outside)]),
+            vec![allows],
+            vec!["blocks it"],
+        ),
+        (
+            "a Block rule for the Internet",
+            page(&[]) + &ban(&[("RemoteIP", "Internet")]),
+            vec![allows],
+            vec!["blocks it"],
+        ),
+        (
+            "a Block rule for remote access only",
+            page(&[]) + &ban(&[("InterfaceTypes", "RemoteAccess")]),
+            vec![allows],
+            vec!["blocks it"],
+        ),
+        (
+            "a Block rule for another local address",
+            page(&[]) + &ban(&[("LocalIP", "10.0.0.99")]),
+            vec![allows],
+            vec!["blocks it"],
+        ),
+        (
+            "a Block rule for a private subnet",
+            page(&[]) + &ban(&[("RemoteIP", "10.0.0.0/255.0.0.0")]),
+            vec![
+                "\"IPBan_Block_0\" (limited to remote addresses 10.0.0.0/255.0.0.0) blocks it",
+                "the computers it covers are dropped",
+            ],
+            vec![allows],
+        ),
+        (
+            "a Block rule for this machine's own on-link prefix",
+            page(&[]) + &ban(&[("RemoteIP", "2001:db8:5:6::/64")]),
+            vec!["limited to remote addresses 2001:db8:5:6::/64) blocks it"],
+            vec![allows],
+        ),
+        (
+            "a Block rule for the local subnet",
+            page(&[]) + &ban(&[("RemoteIP", "LocalSubnet")]),
+            vec!["blocks it", "limited to remote addresses LocalSubnet"],
+            vec![allows],
+        ),
+        (
+            "a Block rule for everyone",
+            page(&[]) + &ban(&[]),
+            vec!["\"IPBan_Block_0\" blocks it", "other computers are dropped"],
+            vec!["limited to"],
+        ),
+        (
+            "the page rule for one outside address",
+            page(&[("RemoteIP", "198.51.100.9/32")]),
+            vec![
+                "\"Beacon page\" is limited to remote addresses 198.51.100.9/32, which holds no \
+                 computer on the LAN",
+            ],
+            vec![allows],
+        ),
+        (
+            "the page rule for remote access only",
+            page(&[("InterfaceTypes", "RemoteAccess")]),
+            vec!["is limited to interface types RemoteAccess"],
+            vec![allows],
+        ),
+        (
+            "the page rule for the local subnet",
+            page(&[("RemoteIP", "LocalSubnet")]),
+            vec![allows, "limited to remote addresses LocalSubnet"],
+            vec!["blocks it"],
+        ),
+        (
+            "the page rule for part of the LAN",
+            page(&[("RemoteIP", "192.168.1.0-192.168.1.255")]),
+            vec![
+                allows,
+                "limited to remote addresses 192.168.1.0-192.168.1.255, so the computers it \
+                 covers get in",
+            ],
+            vec!["blocks it"],
+        ),
+        (
+            "the page rule for the machine's LAN address",
+            page(&[("LocalIP", "10.0.0.5")]),
+            vec![allows, "limited to local addresses 10.0.0.5"],
+            vec!["blocks it"],
+        ),
+        (
+            "the page rule for another local address",
+            page(&[("LocalIP", "10.0.0.99")]),
+            vec!["is limited to local addresses 10.0.0.99"],
+            vec![allows],
+        ),
+    ];
+    for (what, rules, want, not) in &cases {
+        let said = note(rules);
+        for w in want {
+            assert!(said.contains(w), "{what}: {said}");
+        }
+        for n in not {
+            assert!(!said.contains(n), "{what}: {said}");
+        }
+    }
 }
