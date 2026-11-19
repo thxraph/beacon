@@ -568,7 +568,7 @@ fn an_install_with_the_two_older_hooks_gets_the_pre_tool_hook() {
     assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
     assert_eq!(
         pre_group(&exe),
-        json!({"matcher": "Bash|PowerShell|Grep|Read|Agent|Task", "hooks": [
+        json!({"matcher": "^(Bash|PowerShell|Grep|Read|Agent|Task|mcp__beacon__.*)$", "hooks": [
             {"type": "command", "command": exe, "args": ["hook", "pre-tool"], "timeout": 5}
         ]})
     );
@@ -1091,7 +1091,7 @@ fn doctor_checks_the_pre_tool_hook_as_init_writes_it() {
     let claude = dir.join("claude");
     ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
     type Change = fn(&mut Value);
-    let cases: [(&str, &str, Change); 5] = [
+    let cases: [(&str, &str, Change); 6] = [
         ("async", "runs in the background", |v| {
             v["hooks"]["PreToolUse"][0]["hooks"][0]["async"] = json!(true);
         }),
@@ -1108,6 +1108,9 @@ fn doctor_checks_the_pre_tool_hook_as_init_writes_it() {
             let group = v["hooks"]["PreToolUse"][0].clone();
             v["hooks"]["PreToolUse"].as_array_mut().unwrap().push(group);
         }),
+        ("before-0044", "it leaves out Beacon's own tools", |v| {
+            v["hooks"]["PreToolUse"][0]["matcher"] = json!(OLD_PRE_MATCHER);
+        }),
     ];
     for (name, expect, change) in cases {
         let c = dir.join(name);
@@ -1121,6 +1124,63 @@ fn doctor_checks_the_pre_tool_hook_as_init_writes_it() {
         let (passed, said) = doctor(&repo, &home, &c);
         assert!(passed, "{name}: {said}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The matcher `init` wrote before decision 0044, without Beacon's own tools.
+const OLD_PRE_MATCHER: &str = "Bash|PowerShell|Grep|Read|Agent|Task";
+
+/// Decision 0044: an install with the older `PreToolUse` matcher is a problem for `doctor`,
+/// naming `beacon init`; `init` shows the update and asks before writing it, and with consent
+/// rewrites that group in place, leaving the other hooks alone.
+#[test]
+fn init_updates_the_matcher_from_before_beacons_own_tools() {
+    let dir = folder("old-matcher");
+    let home = dir.join("home");
+    let repo = repo_at(
+        &dir,
+        "a",
+        &[(
+            "src/a.ts",
+            "export const a = 1;
+",
+        )],
+    );
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let exe = written_exe(&claude);
+    let settings = claude.join("settings.json");
+    edit(&settings, |v| {
+        v["hooks"]["PreToolUse"][0]["matcher"] = json!(OLD_PRE_MATCHER);
+    });
+    let before = std::fs::read_to_string(&settings).unwrap();
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(!passed, "{said}");
+    let line = said
+        .lines()
+        .find(|l| l.contains("PreToolUse hook's matcher"))
+        .unwrap_or_else(|| panic!("{said}"));
+    assert!(line.starts_with("PROBLEM"), "{line}");
+    assert!(line.contains(OLD_PRE_MATCHER), "{line}");
+    assert!(line.contains("leaves out Beacon's own tools"), "{line}");
+    assert!(said.contains("run beacon init to set it"), "{said}");
+    // Without consent (stdin closed) the change is shown and nothing is written.
+    let said = ok(beacon(&repo, &home, &claude, &["init"]));
+    assert!(said.contains("update hooks.PreToolUse"), "{said}");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), before);
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(said.contains("update hooks.PreToolUse"), "{said}");
+    assert!(!said.contains("hooks.SessionStart"), "{said}");
+    assert!(!said.contains("hooks.PostToolUse"), "{said}");
+    let set = read_json(&settings);
+    assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
+    assert_eq!(
+        set["hooks"]["PreToolUse"][0]["matcher"],
+        json!(beacon::settings::PRE_MATCHER)
+    );
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(passed, "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

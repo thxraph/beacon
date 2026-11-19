@@ -47,6 +47,8 @@ pub struct Ops {
     pub(crate) served: crate::served::Served,
     /// The notes the pre-tool hook sent each session.
     pub(crate) hints: crate::hint::Hints,
+    /// The calls of Beacon's tools the pre-tool hook announced, with the caller's worktree.
+    pub(crate) callers: crate::caller::Callers,
     /// `<home>/repos.toml` as last read, with the stamp it was read at.
     list: Mutex<Option<(crate::registry::Stamp, crate::registry::List)>>,
     /// The page's address once `beacon ui` started the HTTP listener.
@@ -148,6 +150,7 @@ impl Ops {
             trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
             served: Default::default(),
             hints: Default::default(),
+            callers: Default::default(),
             list: Mutex::new(None),
             ui: Mutex::new(None),
             started: Instant::now(),
@@ -272,6 +275,9 @@ impl Ops {
             }
             return Ok(Value::String(text));
         }
+        if method == crate::caller::METHOD {
+            return crate::caller::handle(self, &params);
+        }
         if crate::repo::is_method(method) {
             return crate::repo::handle(self, method, &params);
         }
@@ -291,6 +297,7 @@ impl Ops {
             return self.answer(method, params, &mut None, &mut None, &mut None);
         }
         let start = Instant::now();
+        let params = crate::caller::place(self, method, params);
         let session = params["session"].as_str().unwrap_or("cli").to_string();
         let mut args = params.clone();
         if let Some(m) = args.as_object_mut() {
@@ -516,7 +523,7 @@ impl Ops {
     fn answer(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
         checkout_out: &mut Option<Checkout>,
         full_bytes: &mut Option<u64>,
         root_line: &mut Option<String>,
@@ -556,6 +563,14 @@ impl Ops {
                     }
                 }
             }
+        };
+        // Absolute paths in another worktree of the repo are answered from it (decision 0044).
+        let checkout = match crate::caller::by_path(method, &mut params, &checkout) {
+            Some(c) => {
+                *root_line = Some(format!("repo root: {}", c.root));
+                c
+            }
+            None => checkout,
         };
         let list = self.list()?;
         if method != "status"

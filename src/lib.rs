@@ -1,6 +1,7 @@
 pub mod baseline;
 pub mod bench;
 pub mod budget;
+pub mod caller;
 pub mod claude_md;
 pub mod cli;
 pub mod client;

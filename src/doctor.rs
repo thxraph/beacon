@@ -710,14 +710,26 @@ fn check_hooks(r: &mut Report, file: &Path) {
             "the PreToolUse hook has no short timeout",
             "run beacon init to set it",
         ),
-        [(group, _)] if group["matcher"].as_str() != Some(settings::PRE_MATCHER) => r.problem(
-            format!(
-                "the PreToolUse hook's matcher is {}, not {}",
-                group["matcher"],
-                settings::PRE_MATCHER
-            ),
-            "run beacon init to set it",
-        ),
+        [(group, _)] if group["matcher"].as_str() != Some(settings::PRE_MATCHER) => {
+            // An install from before decision 0044 has a matcher without Beacon's own tools.
+            let m = group["matcher"].as_str().unwrap_or_default();
+            let older = !(m.is_empty() || m == "*" || m.contains(crate::caller::TOOL_PREFIX));
+            let why = match older {
+                true => {
+                    "; it leaves out Beacon's own tools, so a subagent or session working in \
+                     another worktree gets answers for the session's folder"
+                }
+                false => "",
+            };
+            r.problem(
+                format!(
+                    "the PreToolUse hook's matcher is {}, not {}{why}",
+                    group["matcher"],
+                    settings::PRE_MATCHER
+                ),
+                "run beacon init to set it",
+            )
+        }
         [(group, h)] if **group != settings::pre_group(&exe_of(h)) => r.problem(
             "the PreToolUse hook's group is not the one beacon init writes",
             "run beacon init to rewrite it",

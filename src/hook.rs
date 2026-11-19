@@ -294,6 +294,19 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     let tool = v["tool_name"].as_str()?;
     let ti = &v["tool_input"];
     let cwd = v["cwd"].as_str()?;
+    // A call of Beacon's own tools: tell the daemon which folder it comes from, so the MCP
+    // process's forward of it is answered for the caller's worktree (decision 0044).
+    if let Some(name) = tool.strip_prefix(crate::caller::TOOL_PREFIX) {
+        let params = json!({
+            "session": v["session_id"].as_str()?,
+            "agent": v["agent_id"],
+            "tool": name,
+            "input": ti,
+            "cwd": cwd,
+        });
+        ask_daemon(home, crate::caller::METHOD, params, None, started);
+        return None;
+    }
     let mut large = None;
     let mut params = match tool {
         "Agent" | "Task" => {
@@ -451,17 +464,13 @@ pub(crate) fn record(
 /// The most sessions a chain of `/clear`s is followed through.
 const CHAIN: usize = 64;
 
-/// The worktree root the hooks last recorded the main agent of `session` working in, if any.
-/// Subagents' rows are left out (M5): one with worktree isolation works in another checkout.
-/// The rows of a session that a `/clear` started after `session` in the same Claude Code
-/// process count too, the newest session first (M3): the hooks get the new id, while the MCP
-/// process asking keeps `session`. A session followed by two such sessions stops the chain
-/// there, since only one of them can be this MCP process's. Each step reads one row through
-/// an index.
-pub(crate) fn last_worktree(state: &State, session: &str) -> Result<Option<String>> {
-    let conn = state.conn();
+/// `session` and the sessions that `/clear`s started after it in the same Claude Code process,
+/// oldest first (M3): the hooks get each new id, while the MCP process keeps `session`. A
+/// session followed by two such sessions stops the chain there, since only one of them can be
+/// this MCP process's. Each step reads one row through an index.
+pub(crate) fn cleared_after(state: &State, session: &str) -> Result<Vec<String>> {
     let mut chain = vec![session.to_string()];
-    let mut next = conn.prepare_cached(
+    let mut next = state.conn().prepare_cached(
         "SELECT DISTINCT session FROM session_start
          WHERE parent = ?1 AND source = 'clear' LIMIT 2",
     )?;
@@ -474,6 +483,19 @@ pub(crate) fn last_worktree(state: &State, session: &str) -> Result<Option<Strin
             _ => break,
         }
     }
+    Ok(chain)
+}
+
+/// The worktree root the hooks last recorded the main agent of `session` working in, if any.
+/// Subagents' rows are left out (M5): one with worktree isolation works in another checkout.
+/// The rows of a session that a `/clear` started after `session` in the same Claude Code
+/// process count too, the newest session first (M3): the hooks get the new id, while the MCP
+/// process asking keeps `session`. A session followed by two such sessions stops the chain
+/// there, since only one of them can be this MCP process's. Each step reads one row through
+/// an index.
+pub(crate) fn last_worktree(state: &State, session: &str) -> Result<Option<String>> {
+    let conn = state.conn();
+    let chain = cleared_after(state, session)?;
     for s in chain.iter().rev() {
         let found = conn
             .query_row(

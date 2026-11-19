@@ -11,8 +11,11 @@ use std::path::{Path, PathBuf};
 pub const SESSION_MATCHER: &str = "startup|clear|compact";
 /// The tools `beacon hook post-tool` records (src/hook.rs).
 pub const TOOL_MATCHER: &str = "Read|Grep|Glob|Edit|Write|Bash|PowerShell";
-/// The tools `beacon hook pre-tool` may add to (src/hook.rs).
-pub const PRE_MATCHER: &str = "Bash|PowerShell|Grep|Read|Agent|Task";
+/// The tools `beacon hook pre-tool` may add to, and Beacon's own, whose callers' folders it
+/// tells the daemon (src/hook.rs, decision 0044). A regular expression, since `.*` is needed for
+/// a server's tools; anchored, since Claude Code tests it unanchored (`Task` would match
+/// `TaskCreate`).
+pub const PRE_MATCHER: &str = "^(Bash|PowerShell|Grep|Read|Agent|Task|mcp__beacon__.*)$";
 /// Seconds Claude Code waits for the pre-tool hook; the hook itself gives up after 150 ms.
 pub const PRE_TIMEOUT: u64 = 5;
 

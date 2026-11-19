@@ -268,7 +268,7 @@ impl Server {
             a @ Value::Object(_) => a.clone(),
             _ => return Err("arguments must be an object".into()),
         };
-        let request = match name {
+        let mut request = match name {
             "locate" => json!({
                 "text": args["query"],
                 "kind": args["kind"],
@@ -297,6 +297,11 @@ impl Server {
             }),
             _ => return Err(format!("Unknown tool: {name}")),
         };
+        // The arguments as the agent sent them, which the pre-tool hook saw with the caller's
+        // folder; only an id Claude Code gave can match the hook's (decision 0044).
+        if self.given {
+            request["call"] = args;
+        }
         let result = match self.forward(name, request) {
             Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
             Err(e) => {
