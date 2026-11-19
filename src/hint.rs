@@ -12,6 +12,7 @@ use crate::profile::Repo;
 use crate::rules::{LARGE_READ_BYTES, MAX_DEFINITIONS, is_identifier};
 use crate::store::{self, File, SharedFiles, Store, StoredSymbol};
 use anyhow::{Result, bail};
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -28,7 +29,7 @@ pub const BRIEF_MAX: usize = 1600;
 pub const NOTES_PER_AGENT: usize = 5;
 /// Pointer lines in a search note.
 const SEARCH_LINES: usize = 3;
-/// Top-level symbols named in a read note.
+/// Symbols named in a read note.
 const READ_SYMBOLS: usize = 8;
 /// Names a brief looks up, and symbol lines it gives.
 const BRIEF_LOOKUPS: usize = 12;
@@ -127,6 +128,16 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 .ok_or(e)?
         }
     };
+    // A whole read of a file in another worktree of the same repo, such as a subagent's under
+    // `.claude/worktrees/` read from the main checkout, is about that worktree's file: before,
+    // its path was looked up in the session folder's view, which never holds it.
+    let (checkout, elsewhere) = match (method, &params["name"], params["path"].as_str()) {
+        ("hint", Value::Null, Some(raw)) => match crate::hook::worktree_of(Path::new(cwd), raw) {
+            Some(c) if c.root != checkout.root && c.common_dir == checkout.common_dir => (c, true),
+            _ => (checkout, false),
+        },
+        _ => (checkout, false),
+    };
     let session = params["session"].as_str();
     if let Some(line) = ops.refusal(&ops.list()?, &checkout) {
         return Ok(match session {
@@ -160,7 +171,13 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
                 return Ok(Value::Null);
             };
-            Ask::Path(rel)
+            // The session's `read` answers for its own folder's worktree; another worktree's
+            // file is named by its absolute path.
+            let shown = match elsewhere {
+                true => format!("{}/{rel}", checkout.root),
+                false => rel.clone(),
+            };
+            Ask::Path(rel, shown)
         }
         _ => bail!("{method} needs text, name or path"),
     };
@@ -182,10 +199,10 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                     false => None,
                 }
             }
-            (Ask::Path(rel), _) => {
+            (Ask::Path(rel, shown), _) => {
                 let key = format!("path:{rel}");
                 match allowed(&key) {
-                    true => read_note(store, &checkout, repo, rel)?.map(|n| (n, Some(key))),
+                    true => read_note(store, &checkout, repo, rel, shown)?.map(|n| (n, Some(key))),
                     false => None,
                 }
             }
@@ -236,8 +253,8 @@ enum Ask<'a> {
     Brief(Vec<String>, Vec<String>),
     /// A search for this name.
     Name(&'a str),
-    /// A whole read of this repo-relative path.
-    Path(String),
+    /// A whole read of this repo-relative path, and the path the note names it by.
+    Path(String, String),
 }
 
 /// Whether `path` (absolute) lies in the worktree at `root`, by its text with `.` and `..`
@@ -443,65 +460,150 @@ fn search_note(store: &Store, repo: &Repo, code: &Code, name: &str) -> Result<Op
     }
 }
 
-/// The note beside a whole read of `path`, when it is an indexed code or test file of the
-/// view larger than `LARGE_READ_BYTES`: its line count and up to eight top-level symbols with their
-/// lines, within `NOTE_MAX` bytes.
+/// The note beside a whole read of `path`, when it is an indexed code or test file larger than
+/// `LARGE_READ_BYTES`: its line count and its largest symbols (`largest`) with their lines,
+/// biggest first, within `NOTE_MAX` bytes. `shown` is the path the note tells `read` to take.
 pub(crate) fn read_note(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
     path: &str,
+    shown: &str,
 ) -> Result<Option<String>> {
-    let Some(id) = store.worktree_id(&checkout.root)? else {
-        return Ok(None);
-    };
-    let files = store::files_shared(store, id)?;
-    let Some(f) = files.iter().find(|f| f.path == path) else {
-        return Ok(None);
-    };
-    if !f.indexed || !matches!(f.kind.as_str(), "code" | "test") || repo.never_indexed(path) {
+    if !matches!(store::kind_name(path).as_str(), "code" | "test") || repo.never_indexed(path) {
         return Ok(None);
     }
-    let size: Option<i64> =
-        store
-            .conn
-            .query_row("SELECT size FROM blob WHERE id = ?1", [f.blob_id], |r| {
-                r.get(0)
-            })?;
-    if size.is_none_or(|b| b as u64 <= LARGE_READ_BYTES) {
-        return Ok(None);
-    }
-    let top: Vec<StoredSymbol> = store::symbols_of(store, f.blob_id)?
-        .into_iter()
-        .filter(|s| s.parent.is_none())
-        .collect();
-    let Some(first) = top.first() else {
+    let Some((blob, lines)) = large_blob(store, checkout, path)? else {
         return Ok(None);
     };
-    let tail = format!(
-        "Beacon's read tool with {path}#{} returns one symbol.",
-        first.name
-    );
-    let mut shown = top.len().min(READ_SYMBOLS);
-    loop {
-        let names: Vec<String> = top[..shown]
+    let symbols = store::symbols_of(store, blob)?;
+    Ok(size_note(path, shown, lines, &symbols))
+}
+
+/// The indexed blob of `path` when it is larger than `LARGE_READ_BYTES`, with its line count:
+/// the one the worktree's view holds, or, for a worktree with no view yet, the one git would
+/// store for the file as it is now, if Beacon indexed that content anywhere. A worktree no
+/// Beacon tool has run in has no view until the refresh after the hook's first answer, and a
+/// subagent's new worktree shares nearly every content with the checkout it was made from.
+fn large_blob(store: &Store, checkout: &Checkout, path: &str) -> Result<Option<(i64, usize)>> {
+    let hash = match store.worktree_id(&checkout.root)? {
+        Some(id) => match store::files_shared(store, id)?
             .iter()
-            .map(|s| format!("{} {}-{}", s.name, s.start, s.end))
+            .find(|f| f.path == path)
+        {
+            Some(f) => f.hash,
+            None => return Ok(None),
+        },
+        None => match git::SharedReader::open(checkout)?
+            .reader()
+            .worktree_file_within(path, 0)?
+        {
+            Some(clean) => clean.hash,
+            None => return Ok(None),
+        },
+    };
+    let row: Option<(i64, i64, Option<i64>, Option<i64>)> = store
+        .conn
+        .query_row(
+            "SELECT id, state, size, lines FROM blob WHERE hash = ?1",
+            [&hash[..]],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((id, store::INDEXED, Some(size), lines)) if size as u64 > LARGE_READ_BYTES => {
+            Some((id, lines.unwrap_or(0) as usize))
+        }
+        _ => None,
+    })
+}
+
+/// The text of a read note for `path` of `lines` lines and `symbols` (in file order), naming
+/// `shown` in the `read` example; `None` when there is no symbol to name or the note cannot fit
+/// in `NOTE_MAX` bytes.
+fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) -> Option<String> {
+    let (ranked, within) = largest(symbols, lines);
+    let first = ranked.first()?;
+    let within = within.map_or_else(String::new, |s| {
+        format!(", most of them in {} {}-{}", qualified(s), s.start, s.end)
+    });
+    let tail = format!(
+        "Beacon's read tool with {shown}#{} returns one symbol.",
+        qualified(first)
+    );
+    let mut count = ranked.len().min(READ_SYMBOLS);
+    loop {
+        let names: Vec<String> = ranked[..count]
+            .iter()
+            .map(|s| format!("{} {}-{}", qualified(s), s.start, s.end))
             .collect();
-        let more = match top.len() - shown {
+        let more = match ranked.len() - count {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
         let note = format!(
-            "Beacon: {path} has {} lines. Top-level symbols: {}{more}. {tail}",
-            f.lines,
+            "Beacon: {path} has {lines} lines{within}. Largest symbols: {}{more}. {tail}",
             names.join(", ")
         );
-        if note.len() <= NOTE_MAX || shown == 1 {
-            return Ok((note.len() <= NOTE_MAX).then_some(note));
+        if note.len() <= NOTE_MAX || count == 1 {
+            return (note.len() <= NOTE_MAX).then_some(note);
         }
-        shown -= 1;
+        count -= 1;
     }
+}
+
+/// A symbol's name as `read` takes it after `#`: `Parent.name` for a method or another
+/// member, else its name.
+fn qualified(s: &StoredSymbol) -> String {
+    match &s.parent {
+        Some(p) => format!("{p}.{}", s.name),
+        None => s.name.clone(),
+    }
+}
+
+/// The symbols a read note offers, largest first (by lines, then in file order): those no other
+/// symbol of the file encloses, such as functions, classes, and in Rust the methods of `impl`
+/// blocks. One of them spanning more than half the file's `lines` (a class that is the whole
+/// file) is replaced by the symbols directly inside it, its methods; it is returned beside them.
+fn largest(symbols: &[StoredSymbol], lines: usize) -> (Vec<&StoredSymbol>, Option<&StoredSymbol>) {
+    let span = |s: &StoredSymbol| s.end.saturating_sub(s.start) + 1;
+    let mut outer = outermost(symbols.iter());
+    let big = outer
+        .iter()
+        .position(|s| span(s) * 2 > lines)
+        .map(|i| outer[i]);
+    let mut within = None;
+    if let Some(big) = big {
+        let inner = outermost(
+            symbols
+                .iter()
+                .filter(|s| !std::ptr::eq(*s, big) && big.start <= s.start && s.end <= big.end),
+        );
+        if !inner.is_empty() {
+            outer.retain(|s| !std::ptr::eq(*s, big));
+            outer.extend(inner);
+            within = Some(big);
+        }
+    }
+    outer.sort_by(|a, b| span(b).cmp(&span(a)).then(a.start.cmp(&b.start)));
+    (outer, within)
+}
+
+/// Of `symbols`, those no other one of them encloses, in file order. A symbol with the same
+/// lines as an earlier one counts as enclosed by it.
+fn outermost<'a>(symbols: impl Iterator<Item = &'a StoredSymbol>) -> Vec<&'a StoredSymbol> {
+    let mut sorted: Vec<&StoredSymbol> = symbols.collect();
+    // By start, the longest first: a symbol is enclosed when one seen before ends at or after it.
+    sorted.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    let mut reach = 0;
+    let mut out = Vec::new();
+    for s in sorted {
+        if s.end > reach {
+            out.push(s);
+        }
+        reach = reach.max(s.end);
+    }
+    out
 }
 
 /// The block for a subagent's prompt `text`: what Beacon knows about the files and symbols it
@@ -741,6 +843,116 @@ pub(crate) fn names_in(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sym(name: &str, parent: Option<&str>, start: usize, end: usize) -> StoredSymbol {
+        StoredSymbol {
+            blob_id: 1,
+            name: name.to_string(),
+            kind: "function".to_string(),
+            parent: parent.map(str::to_string),
+            signature: String::new(),
+            start,
+            end,
+            exported: true,
+            doc: None,
+        }
+    }
+
+    /// The largest symbols come first, so a file that opens with one-line constants names its
+    /// big functions, and the `read` example is the largest.
+    #[test]
+    fn a_read_note_lists_the_largest_symbols_first() {
+        let symbols = [
+            sym("ALPHA", None, 1, 1),
+            sym("BETA", None, 2, 2),
+            sym("GAMMA", None, 3, 3),
+            sym("small", None, 5, 20),
+            sym("huge", None, 22, 180),
+            sym("middle", None, 182, 300),
+        ];
+        assert_eq!(
+            size_note("src/a.ts", "src/a.ts", 300, &symbols).as_deref(),
+            Some(
+                "Beacon: src/a.ts has 300 lines. Largest symbols: huge 22-180, middle 182-300, \
+                 small 5-20, ALPHA 1-1, BETA 2-2, GAMMA 3-3. Beacon's read tool with \
+                 src/a.ts#huge returns one symbol."
+            )
+        );
+    }
+
+    /// At most `READ_SYMBOLS` are named, then how many more there are; symbols inside another
+    /// one (a nested function) are not counted.
+    #[test]
+    fn a_read_note_names_eight_and_counts_the_rest() {
+        let mut symbols: Vec<StoredSymbol> = (0..20)
+            .map(|i| sym(&format!("f{i}"), None, i * 100 + 1, i * 100 + 1 + i))
+            .collect();
+        symbols.push(sym("nested", None, 1902, 1903));
+        let note = size_note("a.py", "a.py", 2000, &symbols).unwrap();
+        assert_eq!(
+            note,
+            "Beacon: a.py has 2000 lines. Largest symbols: f19 1901-1920, f18 1801-1819, \
+             f17 1701-1718, f16 1601-1617, f15 1501-1516, f14 1401-1415, f13 1301-1314, \
+             f12 1201-1213 and 12 more. Beacon's read tool with a.py#f19 returns one symbol."
+        );
+    }
+
+    /// Long names are dropped from the end until the note fits `NOTE_MAX`, and counted in the
+    /// tail; a note that cannot fit even one is not sent.
+    #[test]
+    fn a_read_note_stays_within_its_cap() {
+        let long = |i: usize| format!("{}{i}", "a_rather_long_function_name_".repeat(3));
+        let symbols: Vec<StoredSymbol> = (0..10)
+            .map(|i| sym(&long(i), None, i * 50 + 1, i * 50 + 40 - i))
+            .collect();
+        let note = size_note("src/b.ts", "src/b.ts", 500, &symbols).unwrap();
+        assert!(note.len() <= NOTE_MAX, "{}", note.len());
+        let named = note.matches("a_rather_long_function_name_a_rather").count();
+        // The names listed, and the one in the `read` example.
+        assert!((2..READ_SYMBOLS).contains(&(named - 1)), "{note}");
+        assert!(
+            note.contains(&format!(" and {} more.", 10 - (named - 1))),
+            "{note}"
+        );
+        assert!(note.contains(&format!("#{} returns", long(0))), "{note}");
+        let path = "p/".repeat(300);
+        assert_eq!(size_note(&path, &path, 500, &symbols), None);
+        assert_eq!(size_note("a.ts", "a.ts", 500, &[]), None);
+    }
+
+    /// A class that is most of the file gives its methods as `Class.method`; Rust's methods,
+    /// outside their type's lines, are named so too.
+    #[test]
+    fn a_read_note_opens_a_class_that_is_most_of_the_file() {
+        let symbols = [
+            sym("helper", None, 1, 10),
+            sym("Store", None, 12, 500),
+            sym("open", Some("Store"), 13, 60),
+            sym("query", Some("Store"), 61, 400),
+            sym("inner", None, 100, 120),
+            sym("close", Some("Store"), 401, 499),
+        ];
+        assert_eq!(
+            size_note("src/store.ts", "/r/wt/src/store.ts", 510, &symbols).as_deref(),
+            Some(
+                "Beacon: src/store.ts has 510 lines, most of them in Store 12-500. Largest \
+                 symbols: Store.query 61-400, Store.close 401-499, Store.open 13-60, helper 1-10. \
+                 Beacon's read tool with /r/wt/src/store.ts#Store.query returns one symbol."
+            )
+        );
+        let rust = [
+            sym("Ops", None, 1, 5),
+            sym("new", Some("Ops"), 8, 20),
+            sym("run", Some("Ops"), 21, 200),
+        ];
+        assert_eq!(
+            size_note("src/ops.rs", "src/ops.rs", 400, &rust).as_deref(),
+            Some(
+                "Beacon: src/ops.rs has 400 lines. Largest symbols: Ops.run 21-200, Ops.new 8-20, \
+                 Ops 1-5. Beacon's read tool with src/ops.rs#Ops.run returns one symbol."
+            )
+        );
+    }
 
     #[test]
     fn notes_are_capped_per_key_and_per_agent() {

@@ -689,7 +689,7 @@ fn pre_tool_notes_a_whole_read_of_a_large_code_file() {
     let (dir, repo, home) = pre_setup("pre-read");
     let _guard = common::Guard(home.clone());
     let big = s(&repo.join("packages/users/src/big.ts"));
-    let want = "Beacon: packages/users/src/big.ts has 600 lines. Top-level symbols: parseInput 1-40, \
+    let want = "Beacon: packages/users/src/big.ts has 600 lines. Largest symbols: parseInput 1-40, \
                 renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, helper0 201-240, \
                 helper1 241-280, helper2 281-320 and 7 more. Beacon's read tool with \
                 packages/users/src/big.ts#parseInput returns one symbol.";
@@ -725,6 +725,67 @@ fn pre_tool_notes_a_whole_read_of_a_large_code_file() {
         assert_eq!(r.3.as_deref(), Some("packages/users/src/big.ts"));
         assert_eq!(r.4, Some(want.len() as i64));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A whole read in a worktree no Beacon tool has run in gets its note at once, from the content
+/// git would store for the file; and a file of a worktree nested in the session's folder, as a
+/// subagent's under `.claude/worktrees/`, is noted from that worktree, named by its absolute
+/// path. Before, both got nothing: the first had no view yet, the second was looked up in the
+/// session folder's view.
+#[test]
+fn pre_tool_notes_a_whole_read_in_a_new_or_nested_worktree() {
+    let (dir, repo, home) = pre_setup("pre-worktrees");
+    let _guard = common::Guard(home.clone());
+    let read = |cwd: &Path, session: &str, file: &Path| {
+        let input = pre_input(
+            session,
+            Some("agent-1"),
+            cwd,
+            "Read",
+            json!({"file_path": s(file)}),
+        );
+        note_of(pre(&home, &input))
+    };
+    let want = |shown: &str| {
+        format!(
+            "Beacon: packages/users/src/big.ts has 600 lines. Largest symbols: parseInput 1-40, \
+             renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, helper0 \
+             201-240, helper1 241-280, helper2 281-320 and 7 more. Beacon's read tool with \
+             {shown}#parseInput returns one symbol."
+        )
+    };
+    // A new worktree beside the repo, the session in it.
+    let wt = dir.join("wt-new");
+    git(&repo, &["worktree", "add", "-q", &s(&wt), "-b", "wt-new"]);
+    let big = wt.join("packages/users/src/big.ts");
+    let expected = want("packages/users/src/big.ts");
+    assert_eq!(read(&wt, "n1", &big).as_deref(), Some(expected.as_str()));
+
+    // A worktree inside the repo, ignored there as `.claude/worktrees/` is, read from the repo.
+    std::fs::write(repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+    let nested = repo.join(".claude/worktrees/agent-x");
+    git(
+        &repo,
+        &["worktree", "add", "-q", &s(&nested), "-b", "agent-x"],
+    );
+    let root = beacon::git::identity(&nested).unwrap();
+    let big = nested.join("packages/users/src/big.ts");
+    let shown = format!("{root}/packages/users/src/big.ts");
+    assert_eq!(read(&repo, "e1", &big), Some(want(&shown)));
+    // Its own content: after an edit there, the note follows that worktree's lines.
+    let text = std::fs::read_to_string(&big).unwrap();
+    std::fs::write(&big, "// added\n".repeat(100) + &text).unwrap();
+    let input = pre_input(
+        "e{n}",
+        Some("agent-1"),
+        &repo,
+        "Read",
+        json!({"file_path": s(&big)}),
+    );
+    let note = until_changed(&home, &input, None).unwrap();
+    assert!(note.contains("has 700 lines"), "{note}");
+    assert!(note.contains("parseInput 101-140"), "{note}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
