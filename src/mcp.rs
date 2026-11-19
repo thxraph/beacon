@@ -15,6 +15,51 @@ pub const ROUTING_RULE: &str = include_str!("../assets/routing-rule.md");
 /// server uses are the same in all of them.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// Claude Code's limit on one MCP tool answer, in its tokens, unless `MAX_MCP_OUTPUT_TOKENS`
+/// sets another; over it the session gets an error instead of the answer.
+const OUTPUT_LIMIT: usize = 25_000;
+
+/// Characters per Claude Code token an answer is sized by. Two `read` answers of 62,423 and
+/// 138,745 characters were refused at the 25,000 limit, so code ran at 2.5 characters a token
+/// or fewer; 2 leaves a fifth of margin at that rate (decision 0045).
+const CHARS_PER_TOKEN: usize = 2;
+
+/// The bytes an answer may take over MCP: the limit (`MAX_MCP_OUTPUT_TOKENS` when set to a
+/// positive number, else [`OUTPUT_LIMIT`]) at [`CHARS_PER_TOKEN`]. A character is at least a
+/// byte, so the bytes bound the characters.
+fn answer_room() -> usize {
+    let limit = std::env::var("MAX_MCP_OUTPUT_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(OUTPUT_LIMIT);
+    limit.saturating_mul(CHARS_PER_TOKEN)
+}
+
+/// The largest budget a tool call gets over MCP, in Beacon's tokens (bytes / 4): nine tenths of
+/// the room, leaving the rest to headers and cut notes the tools add past their budget.
+fn budget_cap(room: usize) -> usize {
+    room / 10 * 9 / 4
+}
+
+/// `text` cut at the last whole line that leaves room for a last line saying so, when it is
+/// longer than `room` bytes: an answer a budget the profile sets made too big.
+fn fit(text: String, room: usize) -> String {
+    if text.len() <= room {
+        return text;
+    }
+    let note = format!(
+        "\n… cut at {} tokens to fit Claude Code's limit; ask for less: a line range, a #section, a symbol or a smaller budget",
+        budget_cap(room)
+    );
+    let mut end = room.saturating_sub(note.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = text[..end].rfind('\n').unwrap_or(end);
+    text[..end].to_string() + &note
+}
+
 /// The tool definitions the model sees.
 pub fn tools() -> Value {
     json!({"tools": [
@@ -297,8 +342,14 @@ impl Server {
             }),
             _ => return Err(format!("Unknown tool: {name}")),
         };
+        // Within Claude Code's limit for an answer (decision 0045); the CLI keeps its budgets.
+        let room = answer_room();
+        let mut request = request;
+        if let Some(b) = request["budget"].as_u64() {
+            request["budget"] = json!(b.min(budget_cap(room) as u64));
+        }
         let result = match self.forward(name, request) {
-            Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+            Ok(text) => json!({"content": [{"type": "text", "text": fit(text, room)}]}),
             Err(e) => {
                 json!({"content": [{"type": "text", "text": format!("{e:#}")}], "isError": true})
             }

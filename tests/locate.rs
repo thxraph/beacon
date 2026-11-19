@@ -176,11 +176,10 @@ fn kinds_and_modules() {
         module: Some("cart".into()),
         ..query("widget")
     };
+    let out = locate(&store, &c, &Repo::default(), &module).unwrap();
     assert_eq!(
-        locate(&store, &c, &Repo::default(), &module)
-            .unwrap_err()
-            .to_string(),
-        "this repo has no modules (no profile with a module adapter)"
+        out.lines().next().unwrap(),
+        "this repo has no modules (no profile with a module adapter); answered for the whole repo"
     );
     assert_eq!(find(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
 }

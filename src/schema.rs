@@ -1,8 +1,9 @@
-//! `schema`: a table's shape from the one SQL file the profile's `[schema] source` names. The
-//! file is cut into statements by a small scanner and only `CREATE TABLE`, `ALTER TABLE` and
-//! `CREATE INDEX` are read; anything else, or anything not understood, is skipped. The parsed
-//! schema is kept in the daemon's memory per worktree and parsed again when the file's blob
-//! changes.
+//! `schema`: a table's shape from the one SQL file the profile's `[schema] source` names, or
+//! without one from a dump or the SQL migrations found in the view (decision 0045). The files
+//! are cut into statements by a small scanner and only `CREATE TABLE`, `ALTER TABLE`,
+//! `CREATE INDEX` and `DROP TABLE` are read; anything else, or anything not understood, is
+//! skipped. The parsed schema is kept in the daemon's memory per worktree and parsed again
+//! when a file's blob or the set of files changes.
 
 use crate::budget::cut;
 use crate::git::{Checkout, Hash, SharedReader};
@@ -10,7 +11,7 @@ use crate::locate::{file_text, worktree};
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -22,9 +23,9 @@ pub struct Query {
     pub budget: Option<usize>,
 }
 
-/// Per worktree root: the source path and blob the schema was parsed from.
+/// Per worktree root: the schema, which knows the files (paths and blobs) it was parsed from.
 #[derive(Default)]
-pub struct Cache(HashMap<String, (String, Hash, Schema)>);
+pub struct Cache(HashMap<String, Schema>);
 
 impl Cache {
     /// Drops the worktree's parsed schema.
@@ -33,7 +34,8 @@ impl Cache {
     }
 }
 
-/// Answers a `schema` request for the caller's worktree.
+/// Answers a `schema` request for the caller's worktree, from the profile's `[schema] source`
+/// or, without one, the files [`discover`] finds.
 pub fn schema(
     store: &Store,
     cache: &mut Cache,
@@ -41,43 +43,125 @@ pub fn schema(
     repo: &Repo,
     q: &Query,
 ) -> Result<String> {
+    let files = store::files(store, worktree(store, checkout)?)?;
     let source = repo
         .profile
         .as_ref()
-        .and_then(|l| l.profile.schema.source.as_deref())
-        .ok_or_else(|| anyhow!("this repo's profile names no schema source"))?;
-    let path = pointer::normalize(source);
-    let files = store::files(store, worktree(store, checkout)?)?;
-    let f = files
-        .iter()
-        .find(|f| f.path == path)
-        .ok_or_else(|| anyhow!("schema source {path} is not a file in this worktree"))?;
-    let parsed = cache.get(checkout, f)?;
-    Ok(parsed.answer(&f.path, &f.hash, &q.name, q.budget.unwrap_or(repo.budget())))
+        .and_then(|l| l.profile.schema.source.as_deref());
+    let (sources, head) = match source {
+        Some(source) => {
+            let path = pointer::normalize(source);
+            let f = files
+                .iter()
+                .find(|f| f.path == path)
+                .ok_or_else(|| anyhow!("schema source {path} is not a file in this worktree"))?;
+            (vec![f], String::new())
+        }
+        None => discover(&files, repo)?,
+    };
+    let parsed = cache.get(checkout, &sources)?;
+    let answer = parsed.answer(&q.name, q.budget.unwrap_or(repo.budget()));
+    Ok(crate::locate::noted(&head, answer))
+}
+
+/// Folder names whose `.sql` files are migrations.
+const MIGRATION_FOLDERS: &[&str] = &["migrations", "migration", "drizzle"];
+/// Words in the name of a `.sql` file that holds the whole schema.
+const DUMP_WORDS: &[&str] = &["schema", "structure", "dump"];
+
+/// The schema's files when the profile names none, with the line saying what was read
+/// (decision 0045): the one `.sql` file outside migration folders whose name holds `schema`,
+/// `structure` or `dump`; else every `.sql` file under a folder named `migrations`,
+/// `migration` or `drizzle`, in path order, down migrations (`down.sql`, `*.down.sql`,
+/// `*_down.sql`) left out. Files the profile never indexes are not looked at.
+fn discover<'a>(files: &'a [File], repo: &Repo) -> Result<(Vec<&'a File>, String)> {
+    let name = |f: &File| f.path.rsplit('/').next().unwrap_or_default().to_lowercase();
+    // The migration folder holding the file, as a path.
+    let root = |f: &File| {
+        let dirs: Vec<&str> = f.path.split('/').collect();
+        let at = dirs[..dirs.len() - 1]
+            .iter()
+            .position(|d| MIGRATION_FOLDERS.contains(&d.to_lowercase().as_str()))?;
+        Some(dirs[..=at].join("/"))
+    };
+    let mut dumps = Vec::new();
+    let mut migrations = Vec::new();
+    for f in files {
+        let file = name(f);
+        if !file.ends_with(".sql") || repo.never_indexed(&f.path) {
+            continue;
+        }
+        if let Some(root) = root(f) {
+            let stem = &file[..file.len() - 4];
+            if !(stem == "down" || stem.ends_with(".down") || stem.ends_with("_down")) {
+                migrations.push((f, root));
+            }
+        } else if DUMP_WORDS.iter().any(|w| file.contains(w)) {
+            dumps.push(f);
+        }
+    }
+    let unset = "the profile names no [schema] source";
+    if let [one] = dumps.as_slice() {
+        return Ok((vec![*one], format!("{unset}; read {}", one.path)));
+    }
+    if !migrations.is_empty() {
+        migrations.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        let mut roots: Vec<&str> = migrations.iter().map(|(_, r)| r.as_str()).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let head = format!(
+            "{unset}; read the {} migration files under {} in path order",
+            migrations.len(),
+            roots.join(", ")
+        );
+        return Ok((migrations.into_iter().map(|(f, _)| f).collect(), head));
+    }
+    if !dumps.is_empty() {
+        let paths: Vec<&str> = dumps.iter().map(|f| f.path.as_str()).collect();
+        bail!(
+            "{unset}, and several files could be the schema: {}; set [schema] source in the profile to one (docs/profile.md)",
+            paths.join(", ")
+        );
+    }
+    bail!(
+        "{unset}, and none was found: no .sql file named with schema, structure or dump, and no .sql file under a migrations, migration or drizzle folder; set [schema] source in the profile (docs/profile.md)"
+    )
 }
 
 impl Cache {
-    fn get(&mut self, checkout: &Checkout, f: &File) -> Result<&Schema> {
-        let fresh = self
-            .0
-            .get(&checkout.root)
-            .is_some_and(|(p, h, _)| *p == f.path && *h == f.hash);
+    fn get(&mut self, checkout: &Checkout, sources: &[&File]) -> Result<&Schema> {
+        let fresh = self.0.get(&checkout.root).is_some_and(|s| {
+            s.files.len() == sources.len()
+                && s.files
+                    .iter()
+                    .zip(sources)
+                    .all(|((p, h), f)| *p == f.path && *h == f.hash)
+        });
         if !fresh {
             let reader = SharedReader::open(checkout)?.reader();
-            let text = file_text(&reader, f)?
-                .ok_or_else(|| anyhow!("{} changed since the last refresh; try again", f.path))?;
-            self.0.insert(
-                checkout.root.clone(),
-                (f.path.clone(), f.hash, parse(&text)),
-            );
+            let mut texts = Vec::with_capacity(sources.len());
+            for f in sources {
+                let text = file_text(&reader, f)?.ok_or_else(|| {
+                    anyhow!("{} changed since the last refresh; try again", f.path)
+                })?;
+                texts.push(text);
+            }
+            let named: Vec<(&str, Hash, &str)> = sources
+                .iter()
+                .zip(&texts)
+                .map(|(f, t)| (f.path.as_str(), f.hash, t.as_str()))
+                .collect();
+            self.0.insert(checkout.root.clone(), parse_files(&named));
         }
-        Ok(&self.0[&checkout.root].2)
+        Ok(&self.0[&checkout.root])
     }
 }
 
-/// The tables of one schema file, in file order.
+/// The tables of one or more schema files, in file order.
 #[derive(Debug, Default)]
 pub struct Schema {
+    /// The files read, in order: path and blob.
+    files: Vec<(String, Hash)>,
     tables: Vec<Table>,
 }
 
@@ -92,7 +176,8 @@ impl Schema {
 struct Table {
     schema: Option<String>,
     name: String,
-    /// The lines of the `CREATE TABLE` statement.
+    /// The file of the `CREATE TABLE` statement, in `Schema::files`, and its lines.
+    file: usize,
     start: usize,
     end: usize,
     columns: Vec<Column>,
@@ -127,15 +212,27 @@ enum Cons {
     Fk(Vec<String>, Ref),
 }
 
-/// Parses a schema file. Never fails: a statement that is not understood is skipped.
+/// Parses one schema file with no path. Never fails: a statement that is not understood is
+/// skipped.
 pub fn parse(src: &str) -> Schema {
+    parse_files(&[("", [0; 20], src)])
+}
+
+/// Parses schema files (path, blob, text) as one script, in order: a dump, or migrations
+/// (decision 0045). Never fails: a statement that is not understood is skipped.
+pub fn parse_files(files: &[(&str, Hash, &str)]) -> Schema {
     let mut s = Schema::default();
-    for st in statements(src) {
-        let p = P::new(&st.text);
-        if p.is(0, "create") {
-            s.create(&p, &st);
-        } else if p.is(0, "alter") && p.is(1, "table") {
-            s.alter(&p);
+    for (file, (path, hash, src)) in files.iter().enumerate() {
+        s.files.push((path.to_string(), *hash));
+        for st in statements(src) {
+            let p = P::new(&st.text);
+            if p.is(0, "create") {
+                s.create(&p, &st, file);
+            } else if p.is(0, "alter") && p.is(1, "table") {
+                s.alter(&p);
+            } else if p.is(0, "drop") && p.is(1, "table") {
+                s.drop(&p);
+            }
         }
     }
     s
@@ -195,7 +292,7 @@ impl Schema {
         }
     }
 
-    fn create(&mut self, p: &P, st: &Stmt) -> Option<()> {
+    fn create(&mut self, p: &P, st: &Stmt, file: usize) -> Option<()> {
         let mut i = 1;
         let unique = p.is(i, "unique");
         if unique {
@@ -222,6 +319,7 @@ impl Schema {
         let mut t = Table {
             schema,
             name,
+            file,
             start: st.start,
             end: st.end,
             columns: Vec::new(),
@@ -297,9 +395,51 @@ impl Schema {
                     ("drop", "not") => col.not_null = false,
                     _ => {}
                 }
+            } else if p.is(a, "drop") && !p.is(a + 1, "constraint") {
+                // `drop [column] [if exists] c`, as migrations write it.
+                let mut j = a + 1;
+                if p.is(j, "column") {
+                    j += 1;
+                }
+                if p.is(j, "if") {
+                    j += 2;
+                }
+                if let Some(name) = p.ident(j) {
+                    t.columns.retain(|c| !c.name.eq_ignore_ascii_case(&name));
+                }
+            } else if p.is(a, "rename") {
+                if p.is(a + 1, "to") {
+                    if let Some(name) = p.ident(a + 2) {
+                        t.name = name;
+                    }
+                    continue;
+                }
+                let j = if p.is(a + 1, "column") { a + 2 } else { a + 1 };
+                if let (Some(old), true, Some(new)) =
+                    (p.ident(j), p.is(j + 1, "to"), p.ident(j + 2))
+                    && let Some(col) = t.column(&old)
+                {
+                    col.name = new;
+                }
             }
         }
         Some(())
+    }
+
+    /// `drop table [if exists] a, b`: the tables leave the schema.
+    fn drop(&mut self, p: &P) {
+        let mut i = 2;
+        if p.is(i, "if") {
+            i += 2;
+        }
+        for (a, _) in p.items(i, p.k.len()) {
+            let mut j = a;
+            if let Some((schema, name)) = p.name(&mut j)
+                && let Some(t) = self.resolve(schema.as_deref(), &name, None)
+            {
+                self.tables.remove(t);
+            }
+        }
     }
 
     fn index(&mut self, p: &P, mut i: usize, unique: bool) -> Option<()> {
@@ -401,8 +541,9 @@ impl Schema {
         out
     }
 
-    fn block(&self, ti: usize, path: &str, hash: &Hash) -> Vec<String> {
+    fn block(&self, ti: usize) -> Vec<String> {
         let t = &self.tables[ti];
+        let (path, hash) = &self.files[t.file];
         let mut lines = vec![pointer::format(path, t.start, t.end, &t.display(), hash)];
         for c in &t.columns {
             lines.push(format!("{} {}", c.name, self.show_column(t, c)));
@@ -429,7 +570,7 @@ impl Schema {
 
     /// The answer for `name`: the tables of that name, else the columns of that name, else the
     /// tables whose name contains it; cut to `budget`.
-    pub fn answer(&self, path: &str, hash: &Hash, name: &str, budget: usize) -> String {
+    pub fn answer(&self, name: &str, budget: usize) -> String {
         let q = name.trim().replace('"', "");
         let (qs, qn) = match q.rsplit_once('.') {
             Some((s, n)) => (Some(s), n),
@@ -447,7 +588,7 @@ impl Schema {
                 if n > 0 {
                     lines.push(String::new());
                 }
-                lines.extend(self.block(i, path, hash));
+                lines.extend(self.block(i));
             }
             return cut("", lines, budget);
         }
@@ -487,9 +628,10 @@ impl Schema {
         like.sort_by_key(|t| t.display());
         let lines = like.iter().map(|t| {
             format!(
-                "{}  {} columns  {path}:{}-{}",
+                "{}  {} columns  {}:{}-{}",
                 t.display(),
                 t.columns.len(),
+                self.files[t.file].0,
                 t.start,
                 t.end
             )

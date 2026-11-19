@@ -6,7 +6,7 @@ use crate::modules::Module;
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSymbol};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
@@ -99,8 +99,73 @@ pub(crate) struct Scope {
     pub long: Vec<String>,
     /// Per file: whether it is inside a module the query picked.
     pub picked: Vec<bool>,
-    /// `modules: a, b` when the query picked modules, else empty.
+    /// What became of a `module` that names no module (decision 0045), else empty.
+    pub note: String,
+    /// `note`, then `modules: a, b` when the query picked modules, one per line; else empty.
     pub head: String,
+}
+
+/// The files a `module` restricts a query to.
+enum Within {
+    All,
+    Module(String),
+    Folder(String),
+}
+
+/// Most module names shown when a query is answered for the whole repo.
+const NOTE_MODULES: usize = 10;
+
+/// What `module` restricts the query to, and the line saying what was made of a name that is
+/// no module: a folder of the view, else the one module named close to it, else the whole repo
+/// (decision 0045).
+fn within(repo: &Repo, all: &[File], name: &str) -> (Within, String) {
+    if repo.modules.iter().any(|m| m.name == name) {
+        return (Within::Module(name.to_string()), String::new());
+    }
+    let missing = if repo.modules.is_empty() {
+        format!("{:#}", repo.no_modules())
+    } else {
+        format!("no module named {name}")
+    };
+    if let Some(dir) = crate::modules::folder(name)
+        && all.iter().any(|f| crate::modules::under(&f.path, &dir))
+    {
+        let note = format!("{missing}; answered for the folder {dir}");
+        return (Within::Folder(dir), note);
+    }
+    if let Some(m) = crate::modules::close(&repo.modules, name) {
+        let note = format!("{missing}; answered for the module {}", m.name);
+        return (Within::Module(m.name.clone()), note);
+    }
+    if repo.modules.is_empty() {
+        return (
+            Within::All,
+            format!("{missing}; answered for the whole repo"),
+        );
+    }
+    let mut names: Vec<&str> = repo
+        .modules
+        .iter()
+        .take(NOTE_MODULES)
+        .map(|m| m.name.as_str())
+        .collect();
+    if repo.modules.len() > NOTE_MODULES {
+        names.push("…");
+    }
+    let note = format!(
+        "{missing}; answered for the whole repo (modules: {})",
+        names.join(", ")
+    );
+    (Within::All, note)
+}
+
+/// `answer`, after the line `note` when there is one.
+pub(crate) fn noted(note: &str, answer: String) -> String {
+    if note.is_empty() {
+        answer
+    } else {
+        format!("{note}\n{answer}")
+    }
 }
 
 /// Score added to a hit inside a picked module.
@@ -109,8 +174,8 @@ pub(crate) const PICKED_BONUS: i32 = 30;
 const HEAD_MODULES: usize = 5;
 
 /// The files a query of `kind` (`code`, `test` or `docs`) may return: indexed, not excluded by
-/// the profile and, with `--module`, inside that module. Without `--module`, the modules the
-/// query picks.
+/// the profile and, with `--module`, inside that module (or what [`within`] makes of a name
+/// that is no module). Otherwise, the modules the query picks.
 pub(crate) fn scope(
     store: &Store,
     checkout: &Checkout,
@@ -119,30 +184,25 @@ pub(crate) fn scope(
     kind: &str,
 ) -> Result<Scope> {
     let terms = terms_of(&q.text);
-    if let Some(name) = &q.module {
-        if repo.modules.is_empty() {
-            return Err(repo.no_modules());
-        }
-        if !repo.modules.iter().any(|m| m.name == *name) {
-            let names: Vec<&str> = repo.modules.iter().map(|m| m.name.as_str()).collect();
-            bail!("no module named {name}; modules: {}", names.join(", "));
-        }
-    }
     let mut lap = crate::trace::Lap::start();
     let all = store::files_shared(store, worktree(store, checkout)?)?;
     crate::trace::add("view_files", all.len());
     lap.lap("files");
+    let (within, note) = match &q.module {
+        Some(name) => within(repo, &all, name),
+        None => (Within::All, String::new()),
+    };
     let files: Vec<File> = all
         .iter()
         .filter(|f| visible(f, repo, kind))
-        .filter(|f| {
-            q.module
-                .as_ref()
-                .is_none_or(|name| repo.module_of(&f.path).is_some_and(|m| m.name == *name))
+        .filter(|f| match &within {
+            Within::All => true,
+            Within::Module(name) => repo.module_of(&f.path).is_some_and(|m| m.name == *name),
+            Within::Folder(dir) => crate::modules::under(&f.path, dir),
         })
         .cloned()
         .collect();
-    let chosen: Vec<&Module> = if q.module.is_none() {
+    let chosen: Vec<&Module> = if matches!(within, Within::All) {
         repo.modules.iter().filter(|m| picks(m, &terms)).collect()
     } else {
         Vec::new()
@@ -155,14 +215,14 @@ pub(crate) fn scope(
         })
         .collect();
     let head = if chosen.is_empty() {
-        String::new()
+        note.clone()
     } else {
         let names: Vec<&str> = chosen
             .iter()
             .take(HEAD_MODULES)
             .map(|m| m.name.as_str())
             .collect();
-        format!("modules: {}", names.join(", "))
+        noted(&note, format!("modules: {}", names.join(", ")))
     };
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
@@ -181,6 +241,7 @@ pub(crate) fn scope(
         by_blob,
         long,
         picked,
+        note,
         head,
     })
 }
@@ -314,6 +375,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         by_blob,
         long,
         picked,
+        note,
         head,
     } = scope(store, checkout, repo, q, want)?;
     let mut lap = crate::trace::Lap::start();
@@ -416,7 +478,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     lap.lap("score");
 
     if hits.is_empty() {
-        return Ok(format!("nothing found for \"{whole}\""));
+        return Ok(noted(&note, format!("nothing found for \"{whole}\"")));
     }
     let lines = hits.iter().map(|h| {
         let f = &files[h.file];

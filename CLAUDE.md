@@ -95,7 +95,7 @@ Read the doc that matches the task before changing code:
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page, 0040 PHP symbols, 0041 imports and uses for more languages, 0042 the CLAUDE.md section `init` offers, 0043 the page read-only on the LAN |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page, 0040 PHP symbols, 0041 imports and uses for more languages, 0042 the CLAUDE.md section `init` offers, 0043 the page read-only on the LAN, 0045 lenient answers (unknown module names, the MCP answer cap, schema discovery, a handoff's module) |
 
 ## Session handoff
 
@@ -174,13 +174,13 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/index_size.rs`: ignored; builds a generated corpus and prints the index file's size per table and the text stage's times.
 - `src/budget.rs`: the token estimate (bytes / 4), the default answer budget, and the budget cut shared by the answers.
 - `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
-- `src/locate.rs`: ranked pointers for a query from one worktree's view, cut to the budget.
+- `src/locate.rs`: ranked pointers for a query from one worktree's view, cut to the budget; a `module` that names no module read as a folder, a close module or the whole repo.
 - `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines.
 - `src/read.rs`: the source lines for one or several pointers, paths or symbols, following stale pointers to the moved symbol.
 - `src/served.rs`: session dedup: the line ranges `read` sent each session, in the daemon's memory, and `forget`.
 - `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, each worktree's profile and modules kept in memory, and the ledger row per call.
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
-- `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters.
+- `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters; a name read as a folder, a module's folder, and the one module named close to a name.
 - `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), the importers and tests of a file, and the users and tests of a symbol.
 - `src/imports/mod.rs`: the languages with imports and uses (`Imports`) and the per-language resolver the import graph calls (decision 0041); `imports/ts.rs` (workspace packages, tsconfig aliases, then `impact::resolve`) and `imports/rust.rs` (module paths through the file layout, crate roots and the Cargo workspace), `imports/python.rs` (module paths through the package roots: `__init__.py` chains, `src/`, the roots build configs declare, namespace packages) and `imports/php.rs` (Composer PSR-4 and PSR-0 maps, the names the PHP files declare, include paths).
 - `src/impact/changed.rs`: `impact --changed`: the symbols the working tree changed, added or removed against `HEAD`, their users, and the tests to run.
@@ -193,7 +193,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
 - `tests/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
-- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon.
+- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon, with answers capped to Claude Code's limit (`MAX_MCP_OUTPUT_TOKENS`).
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
 - `assets/claude-md-section.md`: the section `beacon init` offers for the user's `CLAUDE.md` (decision 0042), written between `<!-- beacon:start -->` and `<!-- beacon:end -->`.
 - `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger, notes, the hooks' touch log and task packs; `beacon ledger`'s report.
@@ -228,6 +228,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/store.rs`: sync tests against throwaway git repos.
 - `tests/speed.rs`: ignored timing tests that print the daemon's trace on two generated repos.
 - `tests/prune.rs`: prune tests against throwaway git repos.
-- `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, the parsed tables kept in memory per worktree and blob, and the three kinds of answer.
+- `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, or without one a dump or the SQL migrations found in the view, the parsed tables kept in memory per worktree and blobs, and the three kinds of answer.
 - `tests/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).
+- `tests/lenient.rs`: decision 0045 on throwaway repos: `locate --module` and `pack` with names that are no module, the MCP answer cap with and without `MAX_MCP_OUTPUT_TOKENS`, schema discovery from migrations and dumps, a handoff given a module.
 - `tests/fixtures/schema/`: a synthetic pg_dump-style dump and a hand-written schema file.

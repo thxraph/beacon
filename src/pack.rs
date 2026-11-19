@@ -106,19 +106,33 @@ pub fn pack(
         contract.retain(|c| !repo.modules.iter().any(|m| &m.name == c) && !tasks.contains(c));
         return list(&ctx, &tasks, &contract, pack_budget);
     };
-    if let Some(m) = repo.modules.iter().find(|m| m.name == name) {
-        return if r.card.unwrap_or(false) {
-            card(&mut ctx, m, card_budget)
+    let serve = |ctx: &mut Ctx, m: &Module| {
+        if r.card.unwrap_or(false) {
+            card(ctx, m, card_budget)
         } else {
-            let decisions = note::module_decisions(state, checkout, name)?;
-            module_pack(&mut ctx, m, &decisions, pack_budget)
-        };
+            let decisions = note::module_decisions(state, checkout, &m.name)?;
+            module_pack(ctx, m, &decisions, pack_budget)
+        }
+    };
+    if let Some(m) = repo.modules.iter().find(|m| m.name == name) {
+        return serve(&mut ctx, m);
     }
     if let Some(task) = taskpack::get(state, checkout, name)? {
         return taskpack::serve(&ctx.view(), &task, task_budget);
     }
     if let Some(text) = contract_card(cards.as_deref(), name) {
         return Ok(cut_text(&text, card_budget));
+    }
+    // A module folder or a close name gets that module, saying so (decision 0045).
+    let near = crate::modules::folder(name)
+        .and_then(|dir| crate::modules::with_folder(&repo.modules, &dir))
+        .or_else(|| crate::modules::close(&repo.modules, name));
+    if let Some(m) = near {
+        let answer = serve(&mut ctx, m)?;
+        return Ok(format!(
+            "no module named {name}; answered for the module {}\n{answer}",
+            m.name
+        ));
     }
     if repo.modules.is_empty() {
         return Err(repo.no_modules());

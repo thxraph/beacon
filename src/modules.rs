@@ -49,6 +49,48 @@ pub fn module_of<'a>(modules: &'a [Module], path: &str) -> Option<&'a Module> {
         .map(|(_, m)| m)
 }
 
+/// `name` read as a repo-relative folder path: `\` as `/`, without a leading `./` or `/` and a
+/// trailing `/`; `None` when nothing is left.
+pub fn folder(name: &str) -> Option<String> {
+    let path = name.trim().replace('\\', "/");
+    let path = path.strip_prefix("./").unwrap_or(&path);
+    let path = path.trim_matches('/');
+    (!path.is_empty() && path != ".").then(|| path.to_string())
+}
+
+/// Whether `path` is a file under the folder `dir` (as [`folder`] gives it).
+pub fn under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The module with `dir` (as [`folder`] gives it) among its member folders.
+pub fn with_folder<'a>(modules: &'a [Module], dir: &str) -> Option<&'a Module> {
+    modules
+        .iter()
+        .find(|m| m.members.iter().any(|p| p.strip_suffix('/') == Some(dir)))
+}
+
+/// The one module whose name is close to `name`, if exactly one is (decision 0045): the two
+/// equal, or the last `/` segment of either equal to the other or to its last segment, ignoring
+/// case with `-` and `_` the same. `web` and `apps/web` match `web` and `@shop/web`; `ui_core`
+/// matches `UI-core`.
+pub fn close<'a>(modules: &'a [Module], name: &str) -> Option<&'a Module> {
+    let forms = |s: &str| {
+        let whole = s.trim().trim_matches('/').to_lowercase().replace('_', "-");
+        let last = whole.rsplit('/').next().unwrap_or_default().to_string();
+        [whole, last]
+    };
+    let want = forms(name);
+    let mut found = modules.iter().filter(|m| {
+        forms(&m.name)
+            .iter()
+            .any(|f| !f.is_empty() && want.contains(f))
+    });
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
+}
+
 /// For each path, the index of the module `module_of` gives it, worked out once for a whole
 /// view: scanning every member per file is too slow when test patterns add thousands of
 /// single-file members.

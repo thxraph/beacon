@@ -4,7 +4,7 @@
 
 mod common;
 
-use beacon::schema::parse;
+use beacon::schema::parse_files;
 use common::{Guard, exe, git, stdout, write};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ const HAND: &str = include_str!("fixtures/schema/handwritten.sql");
 const HASH: [u8; 20] = [0xab; 20];
 
 fn dump(name: &str) -> String {
-    parse(DUMP).answer("docs/schema.sql", &HASH, name, 800)
+    parse_files(&[("docs/schema.sql", HASH, DUMP)]).answer(name, 800)
 }
 
 const ORDERS: &str = "\
@@ -101,9 +101,9 @@ public.orders  6 columns  docs/schema.sql:38-46"
 
 #[test]
 fn a_hand_written_file_gives_the_same_shape() {
-    let s = parse(HAND);
+    let s = parse_files(&[("schema.sql", HASH, HAND)]);
     assert_eq!(
-        s.answer("schema.sql", &HASH, "orders", 800),
+        s.answer("orders", 800),
         "\
 schema.sql:8-15  orders  [abababa]
 id bigint identity
@@ -118,7 +118,7 @@ index orders_status_idx (status) where status <> 'done'
 referenced by: order_lines(order_id)"
     );
     assert_eq!(
-        s.answer("schema.sql", &HASH, "order_lines", 800),
+        s.answer("order_lines", 800),
         "\
 schema.sql:17-22  order_lines  [abababa]
 order_id bigint not null -> orders
@@ -127,7 +127,7 @@ primary key (order_id, line_no)
 check (line_no > 0)"
     );
     assert_eq!(
-        s.answer("schema.sql", &HASH, "customers", 800),
+        s.answer("customers", 800),
         "\
 schema.sql:3-6  customers  [abababa]
 id bigint identity
@@ -145,7 +145,7 @@ fn a_wide_table_is_cut_to_the_budget() {
         writeln!(sql, "    column_number_{i} text NOT NULL,").unwrap();
     }
     sql.push_str("    last text\n);\n");
-    let out = parse(&sql).answer("w.sql", &HASH, "wide", 100);
+    let out = parse_files(&[("w.sql", HASH, &sql)]).answer("wide", 100);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines[0], "w.sql:1-203  public.wide  [abababa]");
     assert_eq!(lines[1], "column_number_0 text not null");
@@ -193,9 +193,9 @@ fn parse_timing() {
     let mut times: Vec<f64> = (0..10)
         .map(|_| {
             let start = Instant::now();
-            let s = parse(&sql);
+            let s = parse_files(&[("s.sql", HASH, &sql)]);
             let ms = start.elapsed().as_secs_f64() * 1000.0;
-            assert!(s.answer("s.sql", &HASH, "t299", 100_000).contains("c67"));
+            assert!(s.answer("t299", 100_000).contains("c67"));
             ms
         })
         .collect();
@@ -243,10 +243,16 @@ fn schema_through_the_daemon_and_the_cli() {
     let (dir, repo, home) = setup("daemon", &[("docs/schema.sql", DUMP)]);
     let _guard = Guard(home.clone());
 
-    // No profile, then a profile naming a file that is not there.
+    // No profile: the one file named like a schema is found (decision 0045); then a profile
+    // naming a file that is not there.
+    let hash = &git(&repo, &["hash-object", "docs/schema.sql"])[..7];
+    let out = stdout(&beacon(&repo, &home, &["schema", "public.orders"]));
     assert_eq!(
-        failure(&beacon(&repo, &home, &["schema", "orders"])),
-        "beacon schema: this repo's profile names no schema source"
+        out.trim_end(),
+        format!(
+            "the profile names no [schema] source; read docs/schema.sql\n{}",
+            ORDERS.replace("abababa", hash)
+        )
     );
     write(
         &repo,
@@ -264,7 +270,6 @@ fn schema_through_the_daemon_and_the_cli() {
         ".beacon.toml",
         "[schema]\nsource = \"docs/schema.sql\"\n",
     );
-    let hash = &git(&repo, &["hash-object", "docs/schema.sql"])[..7];
     let out = stdout(&beacon(&repo, &home, &["schema", "public.orders"]));
     assert_eq!(out.trim_end(), ORDERS.replace("abababa", hash));
     let out = stdout(&beacon(
@@ -306,14 +311,14 @@ fn schema_through_the_daemon_and_the_cli() {
 
     // Each call has its ledger row.
     let ledger = stdout(&beacon(&dir, &home, &["ledger"]));
-    assert!(ledger.contains("| schema | 6 | 2 |"), "{ledger}");
+    assert!(ledger.contains("| schema | 6 | 1 |"), "{ledger}");
 }
 
 #[test]
 fn a_column_named_exclude_is_a_column() {
     let src = "CREATE TABLE public.rules (\n    id bigint NOT NULL,\n    exclude boolean DEFAULT false,\n    EXCLUDE USING gist (id WITH =)\n);\n";
     assert_eq!(
-        parse(src).answer("s.sql", &HASH, "rules", 800),
+        parse_files(&[("s.sql", HASH, src)]).answer("rules", 800),
         "s.sql:1-5  public.rules  [abababa]\nid bigint not null\nexclude boolean default false"
     );
 }
@@ -321,13 +326,13 @@ fn a_column_named_exclude_is_a_column() {
 #[test]
 fn an_escape_string_with_a_backslash_quote_does_not_end_early() {
     let src = "CREATE TABLE public.a (\n    note text DEFAULT E'it\\'s; here'\n);\nCREATE TABLE public.b (\n    id bigint\n);\n";
-    let schema = parse(src);
+    let schema = parse_files(&[("s.sql", HASH, src)]);
     assert_eq!(
-        schema.answer("s.sql", &HASH, "a", 800),
+        schema.answer("a", 800),
         "s.sql:1-3  public.a  [abababa]\nnote text default E'it\\'s; here'"
     );
     assert_eq!(
-        schema.answer("s.sql", &HASH, "b", 800),
+        schema.answer("b", 800),
         "s.sql:4-6  public.b  [abababa]\nid bigint"
     );
 }
