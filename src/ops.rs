@@ -297,7 +297,8 @@ impl Ops {
             return self.answer(method, params, &mut None, &mut None, &mut None);
         }
         let start = Instant::now();
-        let params = crate::caller::place(self, method, params);
+        // Moved to the caller's worktree: the answer names it (decision 0044, audit 7 K5).
+        let (params, moved) = crate::caller::place(self, method, params);
         let session = params["session"].as_str().unwrap_or("cli").to_string();
         let mut args = params.clone();
         if let Some(m) = args.as_object_mut() {
@@ -306,7 +307,7 @@ impl Ops {
         }
         let mut checkout = None;
         let mut full_bytes = None;
-        let mut root_line = None;
+        let mut root_line = moved;
         let result = self.answer(
             method,
             params,

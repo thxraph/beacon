@@ -299,7 +299,7 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     if let Some(name) = tool.strip_prefix(crate::caller::TOOL_PREFIX) {
         let params = json!({
             "session": v["session_id"].as_str()?,
-            "agent": v["agent_id"],
+            "id": v["tool_use_id"],
             "tool": name,
             "input": ti,
             "cwd": cwd,

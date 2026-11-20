@@ -47,8 +47,14 @@ struct Mcp {
 impl Mcp {
     /// `beacon serve --mcp` in `dir` with Claude Code's session id `session`, initialized.
     fn start(dir: &Path, home: &Path, session: &str) -> Mcp {
+        Mcp::start_traced(dir, home, session, false)
+    }
+
+    /// As `start`; with `trace`, the daemon it starts writes its trace (`BEACON_TRACE=1`).
+    fn start_traced(dir: &Path, home: &Path, session: &str, trace: bool) -> Mcp {
         let mut child = Command::new(exe())
             .args(["serve", "--mcp"])
+            .env("BEACON_TRACE", if trace { "1" } else { "0" })
             .current_dir(dir)
             .env("BEACON_HOME", home)
             .env("CLAUDE_CODE_SESSION_ID", session)
@@ -87,18 +93,35 @@ impl Mcp {
 
     /// The text of a tool call's answer, and whether it is an error.
     fn call(&mut self, tool: &str, args: Value) -> (String, bool) {
-        let r = self.request("tools/call", json!({"name": tool, "arguments": args}));
+        self.call_id(tool, args, None)
+    }
+
+    /// As `call`, with Claude Code's tool-use id in `_meta` as it sends it.
+    fn call_id(&mut self, tool: &str, args: Value, id: Option<&str>) -> (String, bool) {
+        let mut params = json!({"name": tool, "arguments": args});
+        if let Some(id) = id {
+            params["_meta"] = json!({"claudecode/toolUseId": id});
+        }
+        let r = self.request("tools/call", params);
         let text = r["content"][0]["text"].as_str().unwrap().to_string();
         (text, r["isError"] == true)
     }
 }
 
 /// Runs the real pre-tool hook as Claude Code does before `session`'s agent `agent`, working in
-/// `cwd`, calls Beacon's `tool` with `input`. Prints nothing.
-fn pre(home: &Path, session: &str, agent: Option<&str>, cwd: &Path, tool: &str, input: Value) {
+/// `cwd`, calls Beacon's `tool` with `input` (tool-use id `id`). Prints nothing.
+fn pre(
+    home: &Path,
+    session: &str,
+    agent: Option<&str>,
+    id: Option<&str>,
+    cwd: &Path,
+    tool: &str,
+    input: Value,
+) {
     let stdin = json!({"session_id": session, "cwd": cwd.to_string_lossy(),
         "hook_event_name": "PreToolUse", "tool_name": format!("mcp__beacon__{tool}"),
-        "agent_id": agent, "tool_input": input});
+        "agent_id": agent, "tool_input": input, "tool_use_id": id});
     let out = common::hook(home, "pre-tool", &stdin.to_string(), HOOK_WAIT);
     assert!(out.stdout.is_empty(), "{out:?}");
 }
@@ -118,184 +141,314 @@ fn root(dir: &Path) -> String {
     beacon::git::identity(dir).unwrap()
 }
 
-/// A subagent in a linked worktree reads a file that exists only there; with no record, the
-/// same call gets the session folder's answer as before. The ledger names the worktree answered.
+/// The answer's text after its first line, which must name `dir`'s root (audit 7 K5).
+fn from<'a>(text: &'a str, dir: &Path) -> &'a str {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    assert_eq!(first, format!("repo root: {}", root(dir)), "{text}");
+    rest
+}
+
+/// `CART` returning `n`.
+fn cart(n: u32) -> String {
+    CART.replace("return 0", &format!("return {n}"))
+}
+
+/// A subagent in a linked worktree reads a file that exists only there, paired by the tool-use
+/// id, and the answer names the worktree; with no record the same call gets the session
+/// folder's answer as before. The ledger names the worktree answered.
 #[test]
 fn a_subagent_reads_a_file_that_exists_only_in_its_worktree() {
     let (_dir, repo, wts, home) = setup("only", &["agent-a"]);
     let _guard = Guard(home.clone());
     write(&wts[0], "src/only.ts", "export const only = 1;\n");
-    let mut mcp = Mcp::start(&repo, &home, "s1");
+    let mut mcp = Mcp::start_traced(&repo, &home, "s1", true);
     // The first call starts the daemon; the hook never does.
     let (_, failed) = mcp.call("locate", json!({"query": "Cart"}));
     assert!(!failed);
 
     let input = json!({"target": "src/only.ts"});
-    let (text, failed) = mcp.call("read", input.clone());
+    let (text, failed) = mcp.call_id("read", input.clone(), Some("tu0"));
     assert!(failed, "{text}");
-    assert!(
-        text.contains("src/only.ts is not a file in this worktree"),
-        "{text}"
-    );
+    assert!(text.contains("src/only.ts is not a file"), "{text}");
 
-    pre(&home, "s1", Some("a1"), &wts[0], "read", input.clone());
-    let (text, failed) = mcp.call("read", input.clone());
+    pre(
+        &home,
+        "s1",
+        Some("a1"),
+        Some("tu1"),
+        &wts[0],
+        "read",
+        input.clone(),
+    );
+    let (text, failed) = mcp.call_id("read", input.clone(), Some("tu1"));
     assert!(!failed, "{text}");
-    assert!(text.starts_with("src/only.ts:1-1"), "{text}");
-    assert!(text.contains("export const only = 1;"), "{text}");
-    // The record answered one call: the next one, with no hook, is the old behaviour.
-    let (text, failed) = mcp.call("read", input);
+    let body = from(&text, &wts[0]);
+    assert!(body.starts_with("src/only.ts:1-1"), "{text}");
+    assert!(body.contains("export const only = 1;"), "{text}");
+    // The record answered its call only: the next one is the old behaviour.
+    let (text, failed) = mcp.call_id("read", input, Some("tu2"));
     assert!(failed, "{text}");
 
     let (r, w) = (root(&repo), root(&wts[0]));
     assert_eq!(answered(&home), [&r, &r, &w, &r].map(String::as_str));
+    // The trace says how each forwarded call was paired.
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    let paired: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("trace read "))
+        .filter_map(|l| l.split(" paired=").nth(1)?.split(' ').next())
+        .collect();
+    assert_eq!(paired, ["none", "id", "none"], "{log}");
 }
 
-/// Two subagents in two worktrees call at once: each is answered for its own, whether their
-/// calls differ or are the same.
+/// Two subagents in two worktrees make the same call at once, and the forwards arrive in the
+/// other order: each is answered for its own by the tool-use id (audit 7 K2, K6).
 #[test]
-fn two_subagents_calling_at_once_are_each_answered_for_their_worktree() {
+fn two_agents_with_the_same_input_are_paired_by_id() {
     let (_dir, repo, wts, home) = setup("two", &["agent-a", "agent-b"]);
     let _guard = Guard(home.clone());
-    write(
-        &wts[0],
-        "src/cart.ts",
-        &CART.replace("return 0", "return 1"),
-    );
-    write(
-        &wts[1],
-        "src/cart.ts",
-        &CART.replace("return 0", "return 2"),
-    );
-    write(&wts[0], "src/apple.ts", "export function apple() {}\n");
-    write(&wts[1], "src/berry.ts", "export function berry() {}\n");
+    write(&wts[0], "src/cart.ts", &cart(1));
+    write(&wts[1], "src/cart.ts", &cart(2));
     let mut mcp = Mcp::start(&repo, &home, "s2");
     mcp.call("locate", json!({"query": "Cart"}));
 
-    // The same call from both, the hooks first, then the forwards in the same order.
     let same = json!({"target": "src/cart.ts"});
-    pre(&home, "s2", Some("a"), &wts[0], "read", same.clone());
-    pre(&home, "s2", Some("b"), &wts[1], "read", same.clone());
-    let (a, _) = mcp.call("read", same.clone());
-    let (b, _) = mcp.call("read", same.clone());
-    assert!(a.contains("return 1"), "{a}");
-    assert!(b.contains("return 2"), "{b}");
-
-    // Different calls, forwarded in the other order.
     pre(
         &home,
         "s2",
         Some("a"),
+        Some("tu-a"),
         &wts[0],
-        "locate",
-        json!({"query": "apple"}),
+        "read",
+        same.clone(),
     );
     pre(
         &home,
         "s2",
         Some("b"),
+        Some("tu-b"),
         &wts[1],
-        "locate",
-        json!({"query": "berry"}),
+        "read",
+        same.clone(),
     );
-    let (b, _) = mcp.call("locate", json!({"query": "berry"}));
-    let (a, _) = mcp.call("locate", json!({"query": "apple"}));
-    assert!(b.starts_with("src/berry.ts:1-1"), "{b}");
-    assert!(a.starts_with("src/apple.ts:1-1"), "{a}");
+    let (b, _) = mcp.call_id("read", same.clone(), Some("tu-b"));
+    let (a, _) = mcp.call_id("read", same.clone(), Some("tu-a"));
+    assert!(from(&b, &wts[1]).contains("return 2"), "{b}");
+    assert!(from(&a, &wts[0]).contains("return 1"), "{a}");
 
     let (r, wa, wb) = (root(&repo), root(&wts[0]), root(&wts[1]));
-    assert_eq!(
-        answered(&home),
-        [&r, &wa, &wb, &wb, &wa].map(String::as_str)
-    );
+    assert_eq!(answered(&home), [&r, &wb, &wa].map(String::as_str));
 }
 
-/// A record whose input differs from the call's, or another session's, is not used.
+/// Audit 7 K1: a subagent's call whose hook ran but which never reached the MCP process (a
+/// denied permission, an interrupted turn) leaves a record that no other call takes: not the
+/// main agent's identical call after it, nor a third agent's.
 #[test]
-fn a_record_with_another_input_or_session_is_not_used() {
-    let (_dir, repo, wts, home) = setup("other", &["agent-a"]);
+fn a_record_whose_call_never_arrived_is_not_taken_by_another_call() {
+    let (_dir, repo, wts, home) = setup("unarrived", &["agent-a", "agent-b"]);
     let _guard = Guard(home.clone());
-    write(&wts[0], "src/only.ts", "export const only = 1;\n");
+    write(&wts[0], "src/cart.ts", &cart(1));
+    write(&wts[1], "src/cart.ts", &cart(2));
     let mut mcp = Mcp::start(&repo, &home, "s3");
     mcp.call("locate", json!({"query": "Cart"}));
-    let input = json!({"target": "src/only.ts"});
+    let same = json!({"target": "src/cart.ts"});
+
+    // With tool-use ids.
     pre(
         &home,
         "s3",
-        Some("a1"),
+        Some("a"),
+        Some("tu-a"),
         &wts[0],
         "read",
-        json!({"target": "src/only.ts", "budget": 100}),
+        same.clone(),
     );
-    pre(&home, "another", Some("a1"), &wts[0], "read", input.clone());
-    let (text, failed) = mcp.call("read", input);
+    pre(
+        &home,
+        "s3",
+        None,
+        Some("tu-main"),
+        &repo,
+        "read",
+        same.clone(),
+    );
+    let (main, _) = mcp.call_id("read", same.clone(), Some("tu-main"));
+    assert!(main.starts_with("src/cart.ts:1-"), "{main}");
+    assert!(main.contains("return 0"), "{main}");
+    pre(
+        &home,
+        "s3",
+        Some("b"),
+        Some("tu-b"),
+        &wts[1],
+        "read",
+        same.clone(),
+    );
+    let (b, _) = mcp.call_id("read", same.clone(), Some("tu-b"));
+    assert!(from(&b, &wts[1]).contains("return 2"), "{b}");
+
+    // Without ids (an older Claude Code): records naming different worktrees pair none, so the
+    // main agent keeps the session folder's answer, and the leftover is gone after it.
+    let other = json!({"target": "src/cart.ts", "again": true});
+    pre(&home, "s3", Some("a"), None, &wts[0], "read", other.clone());
+    pre(&home, "s3", None, None, &repo, "read", other.clone());
+    let (main, _) = mcp.call("read", other.clone());
+    assert!(main.starts_with("src/cart.ts:1-"), "{main}");
+    assert!(main.contains("return 0"), "{main}");
+    pre(&home, "s3", Some("b"), None, &wts[1], "read", other.clone());
+    let (b, _) = mcp.call("read", other);
+    assert!(from(&b, &wts[1]).contains("return 2"), "{b}");
+
+    let (r, wb) = (root(&repo), root(&wts[1]));
+    assert_eq!(answered(&home), [&r, &r, &wb, &r, &wb].map(String::as_str));
+}
+
+/// Without ids: a record whose input differs from the call's, or another session's, is not
+/// used; one with the same session, tool and input is.
+#[test]
+fn without_ids_a_record_pairs_by_session_tool_and_input() {
+    let (_dir, repo, wts, home) = setup("other", &["agent-a"]);
+    let _guard = Guard(home.clone());
+    write(&wts[0], "src/only.ts", "export const only = 1;\n");
+    let mut mcp = Mcp::start(&repo, &home, "s4");
+    mcp.call("locate", json!({"query": "Cart"}));
+    let input = json!({"target": "src/only.ts"});
+    let more = json!({"target": "src/only.ts", "budget": 100});
+    pre(&home, "s4", Some("a1"), None, &wts[0], "read", more);
+    pre(
+        &home,
+        "another",
+        Some("a1"),
+        None,
+        &wts[0],
+        "read",
+        input.clone(),
+    );
+    let (text, failed) = mcp.call("read", input.clone());
     assert!(failed, "{text}");
+    assert!(text.contains("src/only.ts is not a file"), "{text}");
+    pre(
+        &home,
+        "s4",
+        Some("a1"),
+        None,
+        &wts[0],
+        "read",
+        input.clone(),
+    );
+    let (text, failed) = mcp.call("read", input);
+    assert!(!failed, "{text}");
     assert!(
-        text.contains("src/only.ts is not a file in this worktree"),
+        from(&text, &wts[0]).contains("export const only = 1;"),
         "{text}"
     );
 }
 
+/// A call from a worktree of a paused repo is not recorded: it is answered as before.
+#[test]
+fn a_call_from_a_paused_repo_is_not_moved() {
+    let (dir, repo, _, home) = setup("paused", &[]);
+    let _guard = Guard(home.clone());
+    let (_, paused) = common::repo("caller", "paused-other");
+    write(&paused, "src/p.ts", "export const p = 1;\n");
+    git(&paused, &["add", "."]);
+    git(&paused, &["commit", "-q", "-m", "one"]);
+    let out = common::beacon(&dir, &home, &["repo", "add", paused.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let out = common::beacon(&dir, &home, &["repo", "pause", paused.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let mut mcp = Mcp::start(&repo, &home, "s5");
+    mcp.call("locate", json!({"query": "Cart"}));
+    let input = json!({"query": "Cart"});
+    pre(
+        &home,
+        "s5",
+        None,
+        Some("tu-p"),
+        &paused,
+        "locate",
+        input.clone(),
+    );
+    let (text, failed) = mcp.call_id("locate", input, Some("tu-p"));
+    assert!(!failed, "{text}");
+    assert!(text.starts_with("src/cart.ts:"), "{text}");
+    let _ = std::fs::remove_dir_all(paused.parent().unwrap());
+}
+
 /// After `/clear` the hooks run under the new session id while the MCP process keeps its own;
-/// the record of the new id is used through the session-start rows of the same Claude Code
-/// process.
+/// without ids the record of the new id is used through the session-start rows of the same
+/// Claude Code process.
 #[test]
 fn a_record_after_a_clear_is_used() {
     let (_dir, repo, wts, home) = setup("clear", &["entered"]);
     let _guard = Guard(home.clone());
     write(&wts[0], "src/only.ts", "export const only = 1;\n");
-    for (session, source) in [("s4", "startup"), ("s4b", "clear")] {
+    for (session, source) in [("s6", "startup"), ("s6b", "clear")] {
         let input = json!({"session_id": session, "cwd": repo.to_string_lossy(),
             "hook_event_name": "SessionStart", "source": source});
         common::hook_in(&home, "session-start", &input.to_string(), None, Some(4747));
     }
-    let mut mcp = Mcp::start(&repo, &home, "s4");
+    let mut mcp = Mcp::start(&repo, &home, "s6");
     mcp.call("locate", json!({"query": "Cart"}));
     let input = json!({"target": "src/only.ts"});
     // The session entered the worktree (Claude Code's EnterWorktree): no agent id.
-    pre(&home, "s4b", None, &wts[0], "read", input.clone());
+    pre(&home, "s6b", None, None, &wts[0], "read", input.clone());
     let (text, failed) = mcp.call("read", input);
     assert!(!failed, "{text}");
-    assert!(text.contains("export const only = 1;"), "{text}");
+    assert!(
+        from(&text, &wts[0]).contains("export const only = 1;"),
+        "{text}"
+    );
 }
 
-/// Without any hook record, an absolute path in another worktree of the same repo is answered
-/// from that worktree, with a line naming its root; for `impact` too. A path in another repo
-/// is refused as before.
+/// Without any hook record, absolute paths in another worktree of the same repo are answered
+/// from that worktree, with a line naming its root; for `impact` too. A `read` mixing them
+/// with relative targets stays in the caller's worktree (audit 7 K3). A path in another repo is
+/// refused as before.
 #[test]
 fn an_absolute_path_in_another_worktree_is_answered_from_it() {
     let (dir, repo, wts, home) = setup("absolute", &["agent-a"]);
     let _guard = Guard(home.clone());
     write(&wts[0], "src/only.ts", "export const only = 1;\n");
+    write(&wts[0], "src/cart.ts", &cart(1));
     write(
         &wts[0],
         "src/uses.ts",
         "import { only } from './only';\nexport const twice = only * 2;\n",
     );
-    let mut mcp = Mcp::start(&repo, &home, "s5");
+    let mut mcp = Mcp::start(&repo, &home, "s7");
     let only = root(&wts[0]) + "/src/only.ts";
-    let line = format!("repo root: {}", root(&wts[0]));
 
     let (text, failed) = mcp.call("read", json!({"targets": [only.clone()]}));
     assert!(!failed, "{text}");
-    assert_eq!(text.lines().next(), Some(line.as_str()), "{text}");
-    assert!(text.contains("export const only = 1;"), "{text}");
+    assert!(
+        from(&text, &wts[0]).contains("export const only = 1;"),
+        "{text}"
+    );
     // With lines.
     let (text, failed) = mcp.call(
         "read",
         json!({"target": format!("{only}:1-1"), "again": true}),
     );
     assert!(!failed, "{text}");
-    assert!(text.contains("export const only = 1;"), "{text}");
+    assert!(
+        from(&text, &wts[0]).contains("export const only = 1;"),
+        "{text}"
+    );
 
     let (text, failed) = mcp.call("impact", json!({"target": only.clone()}));
     assert!(!failed, "{text}");
-    assert_eq!(text.lines().next(), Some(line.as_str()), "{text}");
-    assert!(text.contains("src/uses.ts"), "{text}");
+    assert!(from(&text, &wts[0]).contains("src/uses.ts"), "{text}");
+
+    // Mixed with a relative target: nothing moves; the relative one is the caller's own file.
+    let (text, _) = mcp.call("read", json!({"targets": [only.clone(), "src/cart.ts"]}));
+    assert!(!text.starts_with("repo root:"), "{text}");
+    assert!(text.contains("return 0"), "{text}");
+    assert!(!text.contains("return 1"), "{text}");
 
     // A file of the session's own worktree by its absolute path: no root line.
-    let cart = root(&repo) + "/src/cart.ts";
-    let (text, failed) = mcp.call("read", json!({"target": cart}));
+    let own = root(&repo) + "/src/cart.ts";
+    let (text, failed) = mcp.call("read", json!({"target": own, "again": true}));
     assert!(!failed, "{text}");
     assert!(text.starts_with("src/cart.ts:1-"), "{text}");
 
@@ -309,5 +462,36 @@ fn an_absolute_path_in_another_worktree_is_answered_from_it() {
     assert!(text.contains("is outside this worktree"), "{text}");
 
     let (r, w) = (root(&repo), root(&wts[0]));
-    assert_eq!(answered(&home), [&w, &w, &w, &r, &r].map(String::as_str));
+    assert_eq!(
+        answered(&home),
+        [&w, &w, &w, &r, &r, &r].map(String::as_str)
+    );
+}
+
+/// Audit 7 K8: a share path is never looked at (that can wait on the network) and moves
+/// nothing; this machine's administrative share is read as its drive, as `read` reads it.
+#[test]
+fn a_share_path_moves_nothing() {
+    let (_dir, repo, wts, home) = setup("share", &["agent-a"]);
+    let _guard = Guard(home.clone());
+    write(&wts[0], "src/only.ts", "export const only = 1;\n");
+    let mut mcp = Mcp::start(&repo, &home, "s8");
+    let (text, failed) = mcp.call(
+        "read",
+        json!({"target": "//beacon-no-such-host.invalid/share/src/only.ts"}),
+    );
+    assert!(failed, "{text}");
+    assert!(!text.starts_with("repo root:"), "{text}");
+    assert!(text.contains("is outside this worktree"), "{text}");
+    if cfg!(windows) {
+        let only = root(&wts[0]) + "/src/only.ts";
+        let (drive, rest) = only.split_once(":/").unwrap();
+        let admin = format!("//localhost/{drive}$/{rest}");
+        let (text, failed) = mcp.call("read", json!({"target": admin}));
+        assert!(!failed, "{text}");
+        assert!(
+            from(&text, &wts[0]).contains("export const only = 1;"),
+            "{text}"
+        );
+    }
 }

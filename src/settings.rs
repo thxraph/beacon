@@ -356,6 +356,11 @@ pub fn install_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
             continue;
         }
         let old: Vec<String> = found.iter().map(|(_, h)| describe(h)).collect();
+        // Only the group's other fields differ (a matcher, a timeout): say which (audit 7 K4).
+        let fields = match found.as_slice() {
+            [(group, h)] => changed_fields(group, h, &want),
+            _ => Vec::new(),
+        };
         let hooks = object(&mut doc.value, "hooks")?;
         let groups = hooks
             .entry(event.to_string())
@@ -366,16 +371,49 @@ pub fn install_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
         let pos = at.unwrap_or(groups.len()).min(groups.len());
         let line = match old.as_slice() {
             [] => format!("add hooks.{event}: {want}"),
-            _ => format!(
-                "update hooks.{event}: {} -> {}",
-                old.join(", "),
-                describe(&want["hooks"][0])
-            ),
+            _ if old.join(", ") == describe(&want["hooks"][0]) && !fields.is_empty() => {
+                format!("update hooks.{event}: {}", fields.join(", "))
+            }
+            _ => {
+                let mut line = format!(
+                    "update hooks.{event}: {} -> {}",
+                    old.join(", "),
+                    describe(&want["hooks"][0])
+                );
+                if !fields.is_empty() {
+                    line = format!("{line}; {}", fields.join(", "));
+                }
+                line
+            }
         };
         groups.insert(pos, want);
         lines.push(line);
     }
     Ok(lines)
+}
+
+/// The fields of a matcher group and of its one handler that differ from the group `want`, as
+/// `name: old -> new` (`(none)` for a missing one); the handler's command and arguments are
+/// left out.
+fn changed_fields(group: &Value, handler: &Value, want: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let show = |v: Option<&Value>| v.map_or("(none)".to_string(), Value::to_string);
+    let mut compare = |old: &Value, new: &Value, skip: &[&str]| {
+        let (Some(o), Some(n)) = (old.as_object(), new.as_object()) else {
+            return;
+        };
+        let mut seen = Vec::new();
+        for k in o.keys().chain(n.keys()) {
+            if skip.contains(&k.as_str()) || seen.contains(&k) || o.get(k) == n.get(k) {
+                continue;
+            }
+            seen.push(k);
+            out.push(format!("{k}: {} -> {}", show(o.get(k)), show(n.get(k))));
+        }
+    };
+    compare(group, want, &["hooks"]);
+    compare(handler, &want["hooks"][0], &["command", "args"]);
+    out
 }
 
 /// Removes Beacon's MCP server; returns what changed.

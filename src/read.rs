@@ -296,7 +296,7 @@ fn whole(path: &str) -> Pointer {
 /// (`git::fold`). A path outside by its text that exists on a drive is compared again as the
 /// system resolves it (an 8.3 short name, a junction: second look F5); a share is not, since
 /// resolving it can wait on the network.
-fn relative(root: &str, target: &str) -> Result<Option<String>> {
+pub(crate) fn relative(root: &str, target: &str) -> Result<Option<String>> {
     let t = target.trim();
     let (loc, rest) = t.split_at(t.find("  ").unwrap_or(t.len()));
     let Some(abs) = absolute_form(root, loc) else {
@@ -362,6 +362,19 @@ fn absolute_form(root: &str, loc: &str) -> Option<String> {
     }
     let t = crate::rules::absolute(root, &t);
     Some(tidy(&t).unwrap_or(t))
+}
+
+/// A target's absolute path as `absolute_form` reads it, without what follows the path (`:lines`,
+/// `#symbol`, a pointer's signature), which comes second; `None` when the target does not start
+/// with an absolute path. For `caller::by_path` (decision 0044).
+pub(crate) fn absolute_target(root: &str, target: &str) -> Option<(String, String)> {
+    let t = target.trim();
+    let (loc, rest) = t.split_at(t.find("  ").unwrap_or(t.len()));
+    let abs = absolute_form(root, loc)?;
+    // The path ends at a `:` or `#` in its last part; a drive's colon is in the first.
+    let name = abs.rfind('/').map_or(0, |i| i + 1);
+    let end = abs[name..].find([':', '#']).map_or(abs.len(), |i| name + i);
+    Some((abs[..end].to_string(), format!("{}{rest}", &abs[end..])))
 }
 
 /// The path the system resolves `abs` to (`git::identity`), a trailing `:line`, `:start-end`

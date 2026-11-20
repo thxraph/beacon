@@ -2,14 +2,17 @@
 //! Code session, in the folder the session started in, while a subagent with worktree isolation
 //! or a session that entered a worktree works elsewhere. The pre-tool hook sees each call of
 //! Beacon's tools with the caller's folder and tells the daemon (`caller`); the daemon pairs the
-//! MCP process's forward of that call with the record and answers for that folder's worktree.
-//! An absolute path in `read`'s targets or `impact`'s target that lies in another worktree of
-//! the same repo is answered from that worktree too.
+//! MCP process's forward of that call with the record, by Claude Code's tool-use id, which both
+//! sides carry, and answers for that folder's worktree. Without the id on either side it falls
+//! back to the session, the tool and the input, and pairs only when that cannot pick another
+//! agent's worktree. When every target of `read`, or `impact`'s target, is an absolute path in
+//! one other worktree of the same repo, the call is answered from that worktree too.
 
 use crate::git::Checkout;
 use crate::ops::Ops;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -19,9 +22,11 @@ pub const METHOD: &str = "caller";
 /// How Claude Code names Beacon's tools: `mcp__<server>__<tool>`, the server as `init` installs
 /// it.
 pub const TOOL_PREFIX: &str = "mcp__beacon__";
-/// A record not used within this long is dropped: the MCP process forwards the call right after
-/// the hook ends.
-const KEEP: Duration = Duration::from_secs(60);
+/// Where Claude Code puts the tool-use id in an MCP `tools/call` request's `_meta`.
+pub const TOOL_USE_ID: &str = "claudecode/toolUseId";
+/// A record not used within this long is dropped. The hook runs before the permission prompt,
+/// so the forward can come minutes later; a record keyed by its call's id cannot answer another.
+const KEEP: Duration = Duration::from_secs(600);
 /// The most records kept; the oldest go first.
 const MOST: usize = 256;
 
@@ -33,62 +38,126 @@ pub struct Callers {
 
 struct Record {
     at: Instant,
+    /// Claude Code's tool-use id of the call, when the hook input had one.
+    id: Option<String>,
     session: String,
-    /// The hook input's `agent_id`; `None` for the main agent.
-    agent: Option<String>,
     tool: String,
-    input: Value,
+    /// `digest` of the input, for the pairing without an id.
+    input: u64,
     /// The worktree root of the caller's folder, in a served repo.
     root: String,
 }
 
+/// How a forwarded call was paired with a record (the trace's `paired`).
+#[derive(Debug, PartialEq)]
+enum Paired {
+    Id(String),
+    Input(String),
+    /// Records with that session, tool and input point at different worktrees: none is used.
+    Ambiguous,
+    None,
+}
+
 impl Callers {
-    /// Keeps a record, dropping expired ones and an unused one of the same agent with the same
-    /// call (a call that never reached the MCP process: an agent runs one such call at a time).
+    /// Keeps a record, dropping expired ones first.
     fn add(&self, r: Record) {
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
-        records.retain(|o| {
-            r.at.saturating_duration_since(o.at) < KEEP
-                && !(o.session == r.session
-                    && o.agent == r.agent
-                    && o.tool == r.tool
-                    && o.input == r.input)
-        });
+        records.retain(|o| r.at.saturating_duration_since(o.at) < KEEP);
         if records.len() >= MOST {
             records.remove(0);
         }
         records.push(r);
     }
 
-    /// Whether an unexpired record of `tool` with `input` exists for any session.
-    fn any(&self, tool: &str, input: &Value, now: Instant) -> bool {
-        let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
-        records.iter().any(|r| {
-            now.saturating_duration_since(r.at) < KEEP && r.tool == tool && r.input == *input
-        })
-    }
-
-    /// The root of the oldest unexpired record of one of `sessions` (tried in order) for `tool`
-    /// with `input`, removed so it answers one call only. The oldest, since the hooks of calls
-    /// made at once run in the order the calls are then forwarded.
-    fn take(&self, sessions: &[String], tool: &str, input: &Value, now: Instant) -> Option<String> {
+    /// The record of the call `id` of `tool`, removed: the pairing when both sides have the id.
+    fn take_id(&self, id: &str, tool: &str, now: Instant) -> Option<String> {
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         records.retain(|r| now.saturating_duration_since(r.at) < KEEP);
+        let i = records
+            .iter()
+            .position(|r| r.id.as_deref() == Some(id) && r.tool == tool)?;
+        Some(records.remove(i).root)
+    }
+
+    /// The pairing without an id on one side: the records of the first of `sessions` that has
+    /// any with `tool` and `input`, among those that carry no id when the call has one (a record
+    /// with an id belongs to its own call). When they all name one worktree the oldest is
+    /// removed and its root returned; when they name several, the call may be any agent's, so
+    /// none is used and all of them are dropped (a leftover of a call that never arrived must
+    /// not answer another agent's: audit 7 K1).
+    fn take_input(
+        &self,
+        sessions: &[String],
+        tool: &str,
+        input: u64,
+        has_id: bool,
+        now: Instant,
+    ) -> Paired {
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        records.retain(|r| now.saturating_duration_since(r.at) < KEEP);
+        let fits = |r: &Record, s: &str| {
+            r.session == s && r.tool == tool && r.input == input && !(has_id && r.id.is_some())
+        };
         for s in sessions {
-            if let Some(i) = records
-                .iter()
-                .position(|r| r.session == *s && r.tool == tool && r.input == *input)
-            {
-                return Some(records.remove(i).root);
+            let mut found = records.iter().filter(|r| fits(r, s));
+            let Some(first) = found.next() else {
+                continue;
+            };
+            let root = first.root.clone();
+            if found.all(|r| r.root == root) {
+                let i = records.iter().position(|r| fits(r, s)).expect("found");
+                records.remove(i);
+                return Paired::Input(root);
             }
+            records.retain(|r| !fits(r, s));
+            return Paired::Ambiguous;
         }
-        None
+        Paired::None
+    }
+
+    /// Whether a record of `tool` with `input` exists in a session other than `session`.
+    fn elsewhere(&self, session: &str, tool: &str, input: u64) -> bool {
+        let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        records
+            .iter()
+            .any(|r| r.session != session && r.tool == tool && r.input == input)
     }
 }
 
-/// The daemon's `caller`: records that `session`'s call of `tool` with `input` comes from the
-/// folder `cwd`, when that folder is in a worktree of a served repo. Answers whether it kept it.
+/// A hash of a JSON value with its object keys in sorted order, so two writings of one value
+/// match.
+fn digest(v: &Value) -> u64 {
+    fn feed(v: &Value, h: &mut DefaultHasher) {
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                "{".hash(h);
+                for k in keys {
+                    k.hash(h);
+                    feed(&m[k], h);
+                }
+                "}".hash(h);
+            }
+            Value::Array(a) => {
+                "[".hash(h);
+                a.iter().for_each(|x| feed(x, h));
+                "]".hash(h);
+            }
+            other => other.to_string().hash(h),
+        }
+    }
+    let mut h = DefaultHasher::new();
+    feed(v, &mut h);
+    h.finish()
+}
+
+/// The daemon's `caller`: records that `session`'s call `id` of `tool` with `input` comes from
+/// the folder `cwd`, when that folder is in a worktree of a served repo and the hook still
+/// waits (`wait_ms`): past it the forward may already have been answered. Answers whether it
+/// kept it.
 pub(crate) fn handle(ops: &Ops, params: &Value) -> Result<Value> {
+    let arrived = Instant::now();
     let (Some(session), Some(tool), Some(cwd)) = (
         params["session"].as_str(),
         params["tool"].as_str(),
@@ -102,49 +171,82 @@ pub(crate) fn handle(ops: &Ops, params: &Value) -> Result<Value> {
     if !ops.list()?.serves(&c.common_dir) {
         return Ok(json!(false));
     }
+    let wait = params["wait_ms"].as_u64().map(Duration::from_millis);
+    if wait.is_some_and(|w| arrived.elapsed() >= w) {
+        return Ok(json!(false));
+    }
     ops.callers.add(Record {
         at: Instant::now(),
+        id: params["id"].as_str().map(String::from),
         session: session.to_string(),
-        agent: params["agent"].as_str().map(String::from),
         tool: tool.to_string(),
-        input: params["input"].clone(),
+        input: digest(&params["input"]),
         root: c.root,
     });
     Ok(json!(true))
 }
 
-/// The request with the MCP process's `call` (the tool's arguments as the agent sent them)
-/// taken out, and its `cwd` set to the caller's worktree when the hook recorded this call
-/// (`Callers::take`). The record's session is the MCP process's or, after a `/clear`, one of
-/// the sessions that followed it in the same Claude Code process (`hook::cleared_after`).
-pub(crate) fn place(ops: &Ops, method: &str, mut params: Value) -> Value {
-    let Some(input) = params.as_object_mut().and_then(|m| m.remove("call")) else {
-        return params;
-    };
-    let Some(session) = params["session"].as_str() else {
-        return params;
+/// The request with the MCP process's `call` (`id`: the tool-use id, `input`: the arguments as
+/// the agent sent them) taken out, and its `cwd` set to the caller's worktree when the hook
+/// recorded this call: by the id when both sides have it, else by session, tool and input
+/// (`Callers::take_input`), the record's session being the MCP process's or, after a `/clear`,
+/// one that followed it in the same Claude Code process (`hook::cleared_after`). With the line
+/// naming that worktree when it is not the one of the MCP process's folder.
+pub(crate) fn place(ops: &Ops, method: &str, mut params: Value) -> (Value, Option<String>) {
+    let Some(call) = params.as_object_mut().and_then(|m| m.remove("call")) else {
+        return (params, None);
     };
     let now = Instant::now();
-    let mut root = ops
-        .callers
-        .take(&[session.to_string()], method, &input, now);
-    if root.is_none() && ops.callers.any(method, &input, now) {
-        let chain = ops
-            .with_state(|s| crate::hook::cleared_after(s, session))
-            .unwrap_or_default();
-        let newest_first: Vec<String> = chain.into_iter().skip(1).rev().collect();
-        root = ops.callers.take(&newest_first, method, &input, now);
-    }
-    if let Some(root) = root.filter(|r| Path::new(r).is_dir()) {
-        params["cwd"] = json!(root);
-    }
-    params
+    let id = call["id"].as_str();
+    let by_id = id.and_then(|id| ops.callers.take_id(id, method, now));
+    let paired = match (by_id, params["session"].as_str()) {
+        (Some(root), _) => Paired::Id(root),
+        (None, None) => Paired::None,
+        (None, Some(session)) => {
+            let input = digest(&call["input"]);
+            let own = [session.to_string()];
+            match ops
+                .callers
+                .take_input(&own, method, input, id.is_some(), now)
+            {
+                Paired::None if ops.callers.elsewhere(session, method, input) => {
+                    let chain = ops
+                        .with_state(|s| crate::hook::cleared_after(s, session))
+                        .unwrap_or_default();
+                    let newest_first: Vec<String> = chain.into_iter().skip(1).rev().collect();
+                    ops.callers
+                        .take_input(&newest_first, method, input, id.is_some(), now)
+                }
+                p => p,
+            }
+        }
+    };
+    let (how, root) = match paired {
+        Paired::Id(r) => ("id", Some(r)),
+        Paired::Input(r) => ("input", Some(r)),
+        Paired::Ambiguous => ("ambiguous", None),
+        Paired::None => ("none", None),
+    };
+    crate::trace::add("paired", how);
+    let Some(root) = root.filter(|r| Path::new(r).is_dir()) else {
+        return (params, None);
+    };
+    let own = params["cwd"]
+        .as_str()
+        .and_then(|cwd| crate::git::discover_fast(Path::new(cwd)).ok());
+    let line = own
+        .is_none_or(|c| c.root != root)
+        .then(|| format!("repo root: {root}"));
+    params["cwd"] = json!(root);
+    (params, line)
 }
 
-/// For `read` and `impact`: the worktree the absolute paths among the targets lie in, when it
-/// is another worktree of `checkout`'s repo and they all lie in it; `None` otherwise, and when
-/// any of them does not exist. `impact`'s absolute target is made relative to the worktree it
-/// lies in, this one or the other.
+/// For `read` and `impact`: the worktree the targets lie in, when every target is a local
+/// absolute path (`read::absolute_target`; a share is never looked at, since that can wait on
+/// the network), they all lie in one worktree and it is another worktree of `checkout`'s repo;
+/// `None` otherwise, and when any of them does not exist. A relative target is never moved, so
+/// a `read` mixing both stays in the caller's worktree (audit 7 K3). `impact`'s absolute target
+/// is made relative to the worktree it lies in, this one or the other.
 pub(crate) fn by_path(method: &str, params: &mut Value, checkout: &Checkout) -> Option<Checkout> {
     let targets: Vec<String> = match method {
         "read" => params["target"]
@@ -169,9 +271,10 @@ pub(crate) fn by_path(method: &str, params: &mut Value, checkout: &Checkout) -> 
     let base = Path::new(&checkout.root);
     let mut there: Option<Checkout> = None;
     for t in &targets {
-        let Some((path, _)) = absolute(t) else {
-            continue;
-        };
+        let (path, _) = crate::read::absolute_target(&checkout.root, t)?;
+        if path.starts_with("//") {
+            return None;
+        }
         let c = crate::hook::worktree_of(base, &path)?;
         if there.as_ref().is_some_and(|o| o.root != c.root) {
             return None;
@@ -180,42 +283,24 @@ pub(crate) fn by_path(method: &str, params: &mut Value, checkout: &Checkout) -> 
     }
     let c = there.filter(|c| c.common_dir == checkout.common_dir)?;
     if method == "impact"
-        && let Some((path, rest)) = absolute(&targets[0])
-        && let Some(Some(rel)) = crate::hook::inside(&c, base, &path)
+        && let Ok(Some(rel)) = crate::read::relative(&c.root, &targets[0])
     {
-        params["target"] = json!(format!("{rel}{rest}"));
+        params["target"] = json!(rel);
     }
     (c.root != checkout.root).then_some(c)
-}
-
-/// A target's path when it is absolute (`/...`, `C:/...`, either slash), without what follows
-/// it in a pointer (`:lines`, `#symbol`, the signature), which comes second.
-fn absolute(target: &str) -> Option<(String, String)> {
-    let t = target.trim();
-    let loc = &t[..t.find("  ").unwrap_or(t.len())];
-    let slashed = loc.replace('\\', "/");
-    let b = slashed.as_bytes();
-    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
-    if !drive && !slashed.starts_with('/') {
-        return None;
-    }
-    // The path ends at a `:` or `#` in its last part; a drive's colon is in the first.
-    let name = loc.rfind(['/', '\\']).map_or(0, |i| i + 1);
-    let end = loc[name..].find([':', '#']).map_or(loc.len(), |i| name + i);
-    Some((t[..end].to_string(), t[end..].to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn record(session: &str, agent: Option<&str>, input: Value, root: &str, at: Instant) -> Record {
+    fn record(id: Option<&str>, session: &str, input: Value, root: &str, at: Instant) -> Record {
         Record {
             at,
+            id: id.map(String::from),
             session: session.into(),
-            agent: agent.map(String::from),
             tool: "read".into(),
-            input,
+            input: digest(&input),
             root: root.into(),
         }
     }
@@ -225,78 +310,91 @@ mod tests {
     }
 
     #[test]
-    fn a_record_answers_one_call_with_the_same_session_tool_and_input() {
+    fn a_record_is_taken_by_its_id_only_and_once() {
         let c = Callers::default();
         let now = Instant::now();
         let input = json!({"target": "src/a.ts"});
-        c.add(record("s", Some("a1"), input.clone(), "/wt1", now));
-        assert_eq!(c.take(&s("t"), "read", &input, now), None);
-        assert_eq!(c.take(&s("s"), "locate", &input, now), None);
+        c.add(record(Some("tu1"), "s", input.clone(), "/wt1", now));
+        c.add(record(Some("tu2"), "s", input.clone(), "/main", now));
+        assert_eq!(c.take_id("tu2", "locate", now), None);
+        assert_eq!(c.take_id("tu2", "read", now), Some("/main".into()));
+        assert_eq!(c.take_id("tu2", "read", now), None);
+        // A call that has an id never takes another call's record by its input.
+        let d = digest(&input);
+        assert_eq!(c.take_input(&s("s"), "read", d, true, now), Paired::None);
+        assert_eq!(c.take_id("tu1", "read", now), Some("/wt1".into()));
+    }
+
+    #[test]
+    fn without_ids_records_pair_by_session_tool_and_input() {
+        let c = Callers::default();
+        let now = Instant::now();
+        let input = json!({"target": "src/a.ts", "budget": 100});
+        c.add(record(None, "s", input.clone(), "/wt1", now));
+        let other = digest(&json!({"target": "src/b.ts"}));
         assert_eq!(
-            c.take(&s("s"), "read", &json!({"target": "src/b.ts"}), now),
-            None
+            c.take_input(&s("s"), "read", other, false, now),
+            Paired::None
+        );
+        assert_eq!(
+            c.take_input(&s("t"), "read", digest(&input), false, now),
+            Paired::None
         );
         // Key order does not matter, values do.
-        let reordered: Value = serde_json::from_str(r#"{"target": "src/a.ts"}"#).unwrap();
+        let reordered = digest(&json!({"budget": 100, "target": "src/a.ts"}));
         assert_eq!(
-            c.take(&s("s"), "read", &reordered, now),
-            Some("/wt1".into())
+            c.take_input(&s("s"), "read", reordered, false, now),
+            Paired::Input("/wt1".into())
         );
-        assert_eq!(c.take(&s("s"), "read", &input, now), None);
+        assert_eq!(
+            c.take_input(&s("s"), "read", reordered, false, now),
+            Paired::None
+        );
     }
 
     #[test]
-    fn calls_made_at_once_are_paired_in_order() {
+    fn records_naming_different_worktrees_pair_none_and_are_dropped() {
         let c = Callers::default();
         let now = Instant::now();
         let input = json!({"query": "total"});
-        c.add(record("s", Some("a1"), input.clone(), "/wt1", now));
-        c.add(record("s", Some("a2"), input.clone(), "/wt2", now));
-        assert_eq!(c.take(&s("s"), "read", &input, now), Some("/wt1".into()));
-        assert_eq!(c.take(&s("s"), "read", &input, now), Some("/wt2".into()));
+        let d = digest(&input);
+        // A leftover of a call that never arrived, then the main agent's.
+        c.add(record(None, "s", input.clone(), "/wt-a", now));
+        c.add(record(None, "s", input.clone(), "/main", now));
+        assert_eq!(
+            c.take_input(&s("s"), "read", d, false, now),
+            Paired::Ambiguous
+        );
+        assert_eq!(c.take_input(&s("s"), "read", d, false, now), Paired::None);
+        // The same worktree twice (one agent's two identical calls): both pair.
+        c.add(record(None, "s", input.clone(), "/wt-b", now));
+        c.add(record(None, "s", input.clone(), "/wt-b", now));
+        assert_eq!(
+            c.take_input(&s("s"), "read", d, false, now),
+            Paired::Input("/wt-b".into())
+        );
+        assert_eq!(
+            c.take_input(&s("s"), "read", d, false, now),
+            Paired::Input("/wt-b".into())
+        );
     }
 
     #[test]
-    fn an_expired_record_is_not_used() {
+    fn an_expired_record_is_not_used_and_is_pruned_on_insert() {
         let c = Callers::default();
         let t0 = Instant::now();
-        let input = json!({"query": "total"});
-        c.add(record("s", None, input.clone(), "/wt1", t0));
-        assert_eq!(c.take(&s("s"), "read", &input, t0 + KEEP), None);
-        c.add(record("s", None, input.clone(), "/wt1", t0));
-        let just = t0 + KEEP - Duration::from_millis(1);
-        assert_eq!(c.take(&s("s"), "read", &input, just), Some("/wt1".into()));
-    }
-
-    #[test]
-    fn an_unused_record_of_the_same_agent_and_call_is_replaced() {
-        let c = Callers::default();
-        let now = Instant::now();
-        let input = json!({"query": "total"});
-        c.add(record("s", Some("a1"), input.clone(), "/old", now));
-        c.add(record("s", Some("a1"), input.clone(), "/new", now));
-        assert_eq!(c.take(&s("s"), "read", &input, now), Some("/new".into()));
-        assert_eq!(c.take(&s("s"), "read", &input, now), None);
-    }
-
-    #[test]
-    fn records_are_bounded() {
-        let c = Callers::default();
-        let now = Instant::now();
-        for i in 0..MOST + 5 {
-            c.add(record("s", None, json!(i), "/wt", now));
-        }
-        assert_eq!(c.records.lock().unwrap().len(), MOST);
-        assert_eq!(c.take(&s("s"), "read", &json!(0), now), None);
-        assert_eq!(
-            c.take(&s("s"), "read", &json!(MOST + 4), now),
-            Some("/wt".into())
-        );
+        c.add(record(Some("tu1"), "s", json!(1), "/wt1", t0));
+        assert_eq!(c.take_id("tu1", "read", t0 + KEEP), None);
+        c.add(record(Some("tu2"), "s", json!(1), "/wt1", t0));
+        c.add(record(Some("tu3"), "s", json!(1), "/wt1", t0 + KEEP));
+        assert_eq!(c.records.lock().unwrap().len(), 1);
+        let just = t0 + KEEP + KEEP - Duration::from_millis(1);
+        assert_eq!(c.take_id("tu3", "read", just), Some("/wt1".into()));
     }
 
     #[test]
     fn absolute_targets_are_split_from_lines_and_symbols() {
-        let a = |t: &str| absolute(t);
+        let a = |t: &str| crate::read::absolute_target("C:/w/repo", t);
         assert_eq!(a("src/a.ts"), None);
         assert_eq!(a("src/a.ts:1-5"), None);
         assert_eq!(
@@ -305,15 +403,35 @@ mod tests {
         );
         assert_eq!(
             a(r"C:\w\wt\src\a.ts#Cart"),
-            Some((r"C:\w\wt\src\a.ts".into(), "#Cart".into()))
+            Some(("C:/w/wt/src/a.ts".into(), "#Cart".into()))
         );
         assert_eq!(
-            a("/w/wt/src/a.ts"),
-            Some(("/w/wt/src/a.ts".into(), String::new()))
+            a("/c/w/wt/src/a.ts:7"),
+            Some(("c:/w/wt/src/a.ts".into(), ":7".into()))
         );
         assert_eq!(
-            a("/w/wt/src/a.ts:7"),
-            Some(("/w/wt/src/a.ts".into(), ":7".into()))
+            a("//localhost/c$/w/wt/a.ts"),
+            Some(("c:/w/wt/a.ts".into(), String::new()))
+        );
+        // A share stays a share, which `by_path` never looks at.
+        assert_eq!(
+            a("//host/share/a.ts"),
+            Some(("//host/share/a.ts".into(), String::new()))
+        );
+    }
+
+    #[test]
+    fn records_are_bounded() {
+        let c = Callers::default();
+        let now = Instant::now();
+        for i in 0..MOST + 5 {
+            c.add(record(Some(&i.to_string()), "s", json!(i), "/wt", now));
+        }
+        assert_eq!(c.records.lock().unwrap().len(), MOST);
+        assert_eq!(c.take_id("0", "read", now), None);
+        assert_eq!(
+            c.take_id(&(MOST + 4).to_string(), "read", now),
+            Some("/wt".into())
         );
     }
 }

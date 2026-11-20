@@ -297,10 +297,12 @@ impl Server {
             }),
             _ => return Err(format!("Unknown tool: {name}")),
         };
-        // The arguments as the agent sent them, which the pre-tool hook saw with the caller's
-        // folder; only an id Claude Code gave can match the hook's (decision 0044).
-        if self.given {
-            request["call"] = args;
+        // The call's tool-use id and its arguments as the agent sent them, which the pre-tool
+        // hook saw with the caller's folder (decision 0044). Claude Code puts the id in `_meta`
+        // (undocumented); without it only a session id Claude Code gave can match the hook's.
+        let id = params["_meta"][crate::caller::TOOL_USE_ID].as_str();
+        if id.is_some() || self.given {
+            request["call"] = json!({"id": id, "input": args});
         }
         let result = match self.forward(name, request) {
             Ok(text) => json!({"content": [{"type": "text", "text": text}]}),

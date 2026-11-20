@@ -1167,7 +1167,12 @@ fn init_updates_the_matcher_from_before_beacons_own_tools() {
     assert!(said.contains("run beacon init to set it"), "{said}");
     // Without consent (stdin closed) the change is shown and nothing is written.
     let said = ok(beacon(&repo, &home, &claude, &["init"]));
-    assert!(said.contains("update hooks.PreToolUse"), "{said}");
+    // The line names what changes, not the handler, which is the same (audit 7 K4).
+    let change = format!(
+        "update hooks.PreToolUse: matcher: \"{OLD_PRE_MATCHER}\" -> \"{}\"",
+        beacon::settings::PRE_MATCHER
+    );
+    assert!(said.contains(&change), "{said}");
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), before);
     let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
     assert!(said.contains("update hooks.PreToolUse"), "{said}");
