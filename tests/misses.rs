@@ -1426,6 +1426,107 @@ fn ranking_scores_a_batch_as_one_call() {
     }
 }
 
+/// A batch with a failed call is scored on its answered calls; a batch whose calls all failed
+/// counts once as no answer; a batch with an input the replay cannot read counts once as replay
+/// failed, while every answered call of it was attempted. Every batch is skipped once or
+/// scored once.
+#[test]
+fn ranking_a_batch_with_failed_calls_and_a_failed_replay() {
+    let (dir, home) = folder("ranking-batch-fail");
+    let files = [
+        (
+            "src/cart.ts",
+            "export function cartTotal() {\n  return 1;\n}\n",
+        ),
+        (
+            "src/order.ts",
+            "export function orderTotal() {\n  return 3;\n}\n",
+        ),
+    ];
+    let shop = repo(&dir, &home, "shop", &files, false);
+    let lib = repo(&dir, &home, "lib", &files, false);
+    let logs = dir.join("logs");
+    let pointer = |path: &str| format!("{path}:1-3  function f()  [abc1234]");
+    let read = |root: &str, path: &str| json!({"file_path": format!("{root}/{path}"), "offset": 1, "limit": 3});
+    // Edits the line at `i` of `log` with `f`.
+    let edit = |log: &mut Log, i: usize, f: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(&log.lines[i]).unwrap();
+        f(&mut v);
+        log.lines[i] = v.to_string();
+    };
+    let failed = |v: &mut Value| v["message"]["content"][0]["is_error"] = json!(true);
+
+    // In shop: a batch of two whose first call failed and whose second names the file read
+    // next first; then a batch of two that both failed.
+    let mut log = Log::new(&shop, 1);
+    log.batch(&[
+        ("order", "an error"),
+        ("cart total", &pointer("src/cart.ts")),
+    ]);
+    edit(&mut log, 2, &failed);
+    log.call("Read", read(&shop, "src/cart.ts"), "x");
+    let start = log.lines.len();
+    log.batch(&[("cart", "an error"), ("order", "another error")]);
+    edit(&mut log, start + 2, &failed);
+    edit(&mut log, start + 3, &failed);
+    log.call("Read", read(&shop, "src/order.ts"), "x");
+    log.write(&logs.join("s1.jsonl"));
+
+    // In lib: a batch of two, the second with a kind `locate` does not know, so its replay
+    // fails.
+    let mut log = Log::new(&lib, 1);
+    log.batch(&[
+        ("cart total", &pointer("src/cart.ts")),
+        ("order", &pointer("src/order.ts")),
+    ]);
+    edit(&mut log, 1, &|v| {
+        v["message"]["content"][0]["input"]["kind"] = json!("bogus")
+    });
+    log.call("Read", read(&lib, "src/cart.ts"), "x");
+    log.write(&logs.join("s2.jsonl"));
+
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    let shop = repo_figures(&v, "shop");
+    assert_eq!(
+        (&shop["calls"], &shop["batches"], &shop["batched_calls"]),
+        (&json!(4), &json!(2), &json!(4)),
+        "{shop:#}"
+    );
+    assert_eq!(
+        shop["skipped"],
+        json!({"no_answer": 1, "no_follow_up": 0, "worktree_gone": 0, "not_indexed": 0,
+               "replay_failed": 0})
+    );
+    assert_eq!(
+        shop["logged"],
+        json!({"calls": 1, "rank1": 1, "top3": 1, "top5": 1, "anywhere": 1, "missing": 0,
+               "mrr": 1.0})
+    );
+    assert_eq!(shop["replay"]["calls"], json!(1));
+    let lib = repo_figures(&v, "lib");
+    assert_eq!(
+        lib["skipped"],
+        json!({"no_answer": 0, "no_follow_up": 0, "worktree_gone": 0, "not_indexed": 0,
+               "replay_failed": 1}),
+        "{lib:#}"
+    );
+    assert_eq!(lib["logged"]["calls"], json!(1));
+    assert_eq!(lib["logged_replayed"]["calls"], json!(0));
+    assert_eq!(lib["replay"]["calls"], json!(0));
+    // The failed calls are not replayed; both of lib's calls were.
+    assert_eq!(v["replays"], json!(3));
+    for f in [shop, lib, &v["total"]] {
+        let n = |v: &Value| v.as_u64().unwrap();
+        assert_eq!(
+            n(&f["calls"]) - n(&f["batched_calls"]) + n(&f["batches"]),
+            n(&f["skipped"]["no_answer"])
+                + n(&f["skipped"]["no_follow_up"])
+                + n(&f["logged"]["calls"]),
+            "{f:#}"
+        );
+    }
+}
+
 /// Rule 4 for a batch: each call's answer is followed when one of the next max(5, batch size)
 /// file-touching calls after the batch touches a file it named; a touch between two calls of
 /// the batch does not count.

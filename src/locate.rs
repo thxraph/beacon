@@ -270,10 +270,10 @@ pub(crate) fn visible(f: &File, repo: &Repo, kind: &str) -> bool {
 pub(crate) const SHORT_WORD: usize = 2;
 
 /// Whether `hay` holds `term` (lower case), `lower` being `hay` lower-cased: a term longer than
-/// [`SHORT_WORD`], or with a character other than a letter or digit, anywhere in `lower`; a
-/// shorter one only as a word of `hay`, starting and ending at a word edge ([`edge`]). So `hr`
-/// is in `hr-module`, `HR`, `hrModule` and `the hr spec` but not in `three`, and `s1` is in
-/// `S1`, `s1-spec` and `stageS1` but not in `class1` or `S10`.
+/// [`SHORT_WORD`], or with a character other than a cased letter or digit (`_x`, `用户`),
+/// anywhere in `lower`; a shorter one only as a word of `hay`, starting and ending at a word
+/// edge ([`edge`]). So `hr` is in `hr-module`, `HR`, `hrModule` and `the hr spec` but not in
+/// `three`, and `s1` is in `S1`, `s1-spec` and `stageS1` but not in `class1` or `S10`.
 pub(crate) fn holds(hay: &str, lower: &str, term: &str) -> bool {
     if !lower.contains(term) {
         return false;
@@ -283,7 +283,10 @@ pub(crate) fn holds(hay: &str, lower: &str, term: &str) -> bool {
     }
     let want: Vec<char> = term.chars().collect();
     let chars: Vec<char> = hay.chars().collect();
-    let same = |c: char, w: char| c == w || c.to_lowercase().eq(std::iter::once(w));
+    // `str::to_lowercase` gives a word-final `Σ` as `ς`, `char::to_lowercase` as `σ`.
+    let sigma = |c: char| if c == 'ς' { 'σ' } else { c };
+    let same =
+        |c: char, w: char| c == w || c.to_lowercase().map(sigma).eq(std::iter::once(sigma(w)));
     chars.windows(want.len()).enumerate().any(|(i, at)| {
         at.iter().zip(&want).all(|(&c, &w)| same(c, w))
             && edge(&chars, i)
@@ -291,25 +294,40 @@ pub(crate) fn holds(hay: &str, lower: &str, term: &str) -> bool {
     })
 }
 
-/// Whether [`holds`] reads `term` as a whole word: at most [`SHORT_WORD`] letters and digits.
+/// Whether [`holds`] reads `term` as a whole word: at most [`SHORT_WORD`] cased letters (lower
+/// case, as terms are) and digits. Scripts without case (Chinese, Japanese, Korean) write words
+/// without spaces, so their terms match anywhere.
 fn short(term: &str) -> bool {
-    term.chars().count() <= SHORT_WORD && term.chars().all(char::is_alphanumeric)
+    term.chars().count() <= SHORT_WORD && term.chars().all(|c| c.is_lowercase() || c.is_numeric())
 }
 
 /// Whether a word may start or end between `chars[j - 1]` and `chars[j]`: at either end of the
-/// text, beside a character other than a letter or digit, between a letter and a digit, from
-/// lower to upper case (`hrModule`), or before the last capital of a run followed by a lower-case
-/// letter (`HRModule`).
+/// text, beside a character other than a letter or digit, between a letter and a digit, between
+/// a cased letter and one without case (`hr模块`), from lower to upper case (`hrModule`), before
+/// the last capital of a run followed by a lower-case letter (`HRModule`) unless that is a plural
+/// `s` ending the word, and then before that `s` (`IDs`, `APIs`).
 fn edge(chars: &[char], j: usize) -> bool {
     let (Some(&p), Some(&c)) = (j.checked_sub(1).and_then(|i| chars.get(i)), chars.get(j)) else {
         return true;
     };
+    let cased = |c: char| c.is_lowercase() || c.is_uppercase();
+    // An `s` at `k` with no lower-case letter after it.
+    let plural = |k: usize| {
+        chars.get(k) == Some(&'s') && !chars.get(k + 1).is_some_and(|n| n.is_lowercase())
+    };
     !p.is_alphanumeric()
         || !c.is_alphanumeric()
         || p.is_alphabetic() != c.is_alphabetic()
+        || cased(p) != cased(c)
         || p.is_lowercase() && c.is_uppercase()
         || p.is_uppercase()
+            && plural(j)
+            && j.checked_sub(2)
+                .and_then(|i| chars.get(i))
+                .is_some_and(|b| b.is_uppercase())
+        || p.is_uppercase()
             && c.is_uppercase()
+            && !plural(j + 1)
             && chars.get(j + 1).is_some_and(|n| n.is_lowercase())
 }
 
@@ -802,5 +820,47 @@ mod tests {
         assert!(has("Specs", "spec"));
         assert!(has("a_xy", "_x"));
         assert!(!has("three", "four"));
+    }
+
+    #[test]
+    fn terms_without_case_match_anywhere() {
+        assert!(has("用户管理", "用户"));
+        assert!(has("ユーザー管理", "管理"));
+        assert!(has("모듈은", "모듈"));
+        assert!(has("hr模块", "hr"));
+        assert!(has("模块hr", "hr"));
+        // Cyrillic and Greek have case: a two-letter term is still a whole word there.
+        assert!(!has("потом", "то"));
+        assert!(has("то есть", "то"));
+        assert!(has("ΟΣ", "ος"));
+        assert!(has("ος", "ος"));
+        assert!(!has("ΧΟΣ", "ος"));
+    }
+
+    #[test]
+    fn a_plural_s_after_capitals_stays_with_its_word() {
+        for (hay, term) in [
+            ("IDs", "id"),
+            ("getUserIDs", "id"),
+            ("UIs list", "ui"),
+            ("PRs", "pr"),
+            ("IDsList", "id"),
+            ("HRModule", "hr"),
+            ("UIKit", "ui"),
+            ("IOParser", "io"),
+            ("UIState", "ui"),
+        ] {
+            assert!(has(hay, term), "{term} in {hay}");
+        }
+        for (hay, term) in [
+            ("APIs", "is"),
+            ("getUserIDs", "ds"),
+            ("UIs list", "is"),
+            ("PRs", "rs"),
+            ("URLs", "ls"),
+            ("getAPIsList", "is"),
+        ] {
+            assert!(!has(hay, term), "{term} in {hay}");
+        }
     }
 }
