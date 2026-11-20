@@ -568,14 +568,54 @@ impl WorktreeFiles<'_> {
     pub fn file_within(&mut self, path: &str, max: u64) -> Result<Option<Clean>> {
         clean_file(&mut self.pipeline, &self.index, self.root, path, max)
     }
+}
 
-    /// Whether the git index holds `path` as a regular file at stage 0, as [`tracked`] lists
-    /// them: not a nested repo's file, an untracked or ignored one, or only intended to be added.
-    pub fn tracks(&self, path: &str) -> bool {
-        self.index
-            .entry_by_path_and_stage(path.as_bytes().as_bstr(), Stage::Unconflicted)
-            .is_some_and(|e| is_regular(e.mode) && !e.flags.contains(Flags::INTENT_TO_ADD))
+/// How [`unchanged_blob`] knew a working-tree file is its git index entry's blob.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unchanged {
+    /// The file's stat matches the entry's and is not racy: the file was not read.
+    Stat(Hash),
+    /// The file's bytes, as they are on disk, hash to the entry's blob.
+    Content(Hash),
+}
+
+/// The blob the git index holds for `path` when the working-tree file is that blob as it is:
+/// `None` when the index does not hold `path` as a regular file at stage 0 (as [`tracked`]
+/// lists them: not a nested repo's file, an untracked or ignored one, one only intended to be
+/// added), when the file is gone or changed, or when its bytes differ from the blob because git
+/// would convert them (a clean filter, line endings, an encoding). No filter or conversion runs
+/// and nothing is written: the file's stat is compared with the entry's (as git's racy check
+/// does), and only when that does not settle it are its bytes read and hashed as they are.
+pub fn unchanged_blob(c: &Checkout, path: &str) -> Result<Option<Unchanged>> {
+    let repo = open(c)?;
+    let index = repo.index_or_empty()?;
+    let Some(entry) = index.entry_by_path_and_stage(path.as_bytes().as_bstr(), Stage::Unconflicted)
+    else {
+        return Ok(None);
+    };
+    if !is_regular(entry.mode) || entry.flags.contains(Flags::INTENT_TO_ADD) {
+        return Ok(None);
     }
+    let id = hash_of(&entry.id)?;
+    let full = Path::new(&c.root).join(path);
+    let Ok(meta) = gix::index::fs::Metadata::from_path_no_follow(&full) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let options = repo.stat_options()?;
+    if let Ok(stat) = gix::index::entry::Stat::from_fs(&meta)
+        && stat.matches(&entry.stat, options)
+        && !stat.is_racy(index.timestamp(), options)
+    {
+        return Ok(Some(Unchanged::Stat(id)));
+    }
+    let Ok(bytes) = std::fs::read(&full) else {
+        return Ok(None);
+    };
+    let read = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)?;
+    Ok((hash_of(&read)? == id).then_some(Unchanged::Content(id)))
 }
 
 enum Found {

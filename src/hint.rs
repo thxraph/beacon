@@ -230,17 +230,16 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     })?;
     // A worktree with no view yet: the file is hashed with the store's lock released, and the
     // lock taken again only to look the hash up.
-    let found =
-        match (&ask, unviewed) {
-            (Ask::Path(rel, shown), true) => match unviewed_hash(&checkout, rel, late)? {
-                Some(hash) => ops.with_code(&checkout, false, |store, _, _| {
-                    Ok(blob_note(store, rel, shown, &hash)?
-                        .map(|n| (n, Some(format!("path:{shown}")))))
-                })?,
-                None => None,
-            },
-            _ => found,
-        };
+    let found = match (&ask, unviewed) {
+        (Ask::Path(rel, shown), true) => match unviewed_hash(&checkout, rel, late)? {
+            Some(hash) => ops.with_inner(|inner| {
+                Ok(blob_note(&inner.store, rel, shown, &hash)?
+                    .map(|n| (n, Some(format!("path:{shown}")))))
+            })?,
+            None => None,
+        },
+        _ => found,
+    };
     // The hook answered from the index as it is; the next one should find it up to date.
     if session.is_some() {
         ops.refresh_later(&checkout);
@@ -531,10 +530,13 @@ pub(crate) fn read_note(
     ))
 }
 
-/// For a worktree with no view yet, the blob git would store for its file `path` as it is now,
-/// when the view would hold it (a regular file of the worktree's git index) and an indexed blob
-/// over `LARGE_READ_BYTES` can come from it; `None` once the hook has given up (`late`). Run
-/// without the store's lock: it opens the repo, reads its git index and hashes the file. A
+/// For a worktree with no view yet, the blob of its file `path` as it is now, when the view
+/// would hold it (a regular file of the worktree's git index), the file is that entry's blob
+/// (`git::unchanged_blob`: by its stat, else by its bytes as they are) and an indexed blob over
+/// `LARGE_READ_BYTES` can come from it; `None` once the hook has given up (`late`). A changed
+/// file, or one git would convert, gets nothing: no clean filter (git-lfs, for one) or other
+/// conversion runs on this path, since one may write into the repo (decision 0003). Run without
+/// the store's lock: it opens the repo, reads its git index and at most reads the file. A
 /// subagent's new worktree shares nearly every content with the checkout it was made from.
 fn unviewed_hash(
     checkout: &Checkout,
@@ -545,18 +547,15 @@ fn unviewed_hash(
         Ok(m) if m.is_file() => m.len(),
         _ => return Ok(None),
     };
-    // Git's clean conversion never makes a file larger, and at most halves it (CRLF to LF); a
-    // blob over `index::MAX_SIZE` is never indexed.
+    // The blob of a file git converted when it was added (CRLF to LF) is at most half smaller;
+    // a blob over `index::MAX_SIZE` is never indexed.
     if !worth_hashing(size) || late() {
         return Ok(None);
     }
-    let shared = git::SharedReader::open(checkout)?;
-    let reader = shared.reader();
-    let mut files = reader.worktree_files()?;
-    if !files.tracks(path) || late() {
-        return Ok(None);
-    }
-    Ok(files.file_within(path, 0)?.map(|c| c.hash))
+    Ok(match git::unchanged_blob(checkout, path)? {
+        Some(git::Unchanged::Stat(hash) | git::Unchanged::Content(hash)) => Some(hash),
+        None => None,
+    })
 }
 
 /// Whether a working-tree file of `size` bytes can give an indexed blob a read note is given
@@ -1084,6 +1083,64 @@ mod tests {
         for path in ["small.ts", "huge.ts", "copy.ts", "gone.ts"] {
             assert_eq!(unviewed_hash(&c, path, || false).unwrap(), None, "{path}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Second look NN3: an unchanged tracked file is known by the index entry's id when its
+    /// stat matches (the file is not read), a changed one gets nothing, and the repo's clean
+    /// filter never runs on this path, since one may write into the repo.
+    #[test]
+    fn an_unviewed_file_is_its_index_entry_and_no_filter_runs() {
+        let dir = std::env::temp_dir().join(format!("beacon-hint-{}-stat", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "user.email", "t@example.com"]);
+        // A clean filter that leaves a mark each time it runs.
+        run(&["config", "filter.mark.clean", "touch filter-ran; cat"]);
+        std::fs::write(dir.join(".gitattributes"), "*.ts filter=mark\n").unwrap();
+        let line = "export const x = 1234567; // keep it long, keep it long\n";
+        for name in ["big.ts", "edited.ts"] {
+            std::fs::write(dir.join(name), line.repeat(400)).unwrap();
+        }
+        // The index written in a later second than the files: their entries are not racy.
+        std::thread::sleep(Duration::from_millis(1100));
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "one"]);
+        let mark = dir.join("filter-ran");
+        assert!(mark.exists(), "git ran the filter when adding");
+        std::fs::remove_file(&mark).unwrap();
+        std::fs::write(dir.join("edited.ts"), line.repeat(401)).unwrap();
+        let c = git::discover_fast(&dir).unwrap();
+        let tracked = git::tracked(&c).unwrap();
+        let id = |p: &str| tracked.iter().find(|t| t.0 == p).map(|t| t.1).unwrap();
+        assert_eq!(
+            git::unchanged_blob(&c, "big.ts").unwrap(),
+            Some(git::Unchanged::Stat(id("big.ts")))
+        );
+        assert_eq!(
+            unviewed_hash(&c, "big.ts", || false).unwrap(),
+            Some(id("big.ts"))
+        );
+        assert_eq!(git::unchanged_blob(&c, "edited.ts").unwrap(), None);
+        assert_eq!(unviewed_hash(&c, "edited.ts", || false).unwrap(), None);
+        // Touched, same bytes: the stat no longer matches, the bytes are read as they are.
+        std::fs::write(dir.join("big.ts"), line.repeat(400)).unwrap();
+        assert_eq!(
+            git::unchanged_blob(&c, "big.ts").unwrap(),
+            Some(git::Unchanged::Content(id("big.ts")))
+        );
+        assert!(!mark.exists(), "the filter ran on the hint's path");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
