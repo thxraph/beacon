@@ -30,6 +30,7 @@ pub mod ops;
 pub mod pack;
 pub mod pointer;
 pub mod profile;
+pub mod ranking;
 pub mod read;
 pub mod registry;
 pub mod repo;

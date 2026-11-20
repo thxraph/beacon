@@ -679,9 +679,21 @@
     ].map((x) => Object.assign(x, { text: num(x.value) + ' bytes' }));
     const total = opened.reduce((a, x) => a + x.value, 0);
     const known = (b) => (b === null ? '-' : num(b));
+    // The headline, the bytes, the table and the files count the repos of h.scope; the other
+    // sessions are named apart.
+    // With a repo filter, h.scope is that repo's kind, so a paused repo still shows its figures.
+    const kinds = {
+      listed: ['repos listed and active', h.sessions, h.used_beacon],
+      tracked: ['unlisted repos Beacon serves', h.tracked_sessions, h.tracked_used_beacon],
+      not_served: ['repos Beacon does not serve (paused, or unlisted while unlisted repos are ignored)', h.unserved_sessions, h.unserved_used_beacon],
+    };
+    const [where, seen, used] = kinds[h.scope] || kinds.listed;
+    const others = Object.keys(kinds).filter((k) => k !== h.scope && kinds[k][1])
+      .map((k) => ' They saw ' + num(kinds[k][1]) + ' more only in ' + kinds[k][0] + '; ' + num(kinds[k][2]) + ' of them called a Beacon tool.');
     return panel('What still goes around Beacon', null,
-      sentence('The hooks saw ' + num(h.sessions) + ' sessions in ' + period + '; ' + num(h.used_beacon) + ' (' +
-        share(h.used_beacon, h.sessions) + ') of them called a Beacon tool.'),
+      sentence('The hooks saw ' + num(seen) + ' sessions in ' + where + (h.scope === 'tracked' && !h.sessions ? ' (none in repos listed and active)' : '') +
+        ' in ' + period + '; ' + num(used) + ' (' + share(used, seen) + ') of them called a Beacon tool (a subagent counts with its session).' +
+        others.join('') + ' The figures below count the ' + where + '.'),
       el('div', { class: 'panel-body' }, el('h3', { text: 'Bytes of files opened' })),
       barTable([['Through'], [''], ['Bytes', 1], ['Share', 1]], opened, total),
       el('div', { class: 'panel-body' }, el('h3', { text: 'Tool calls the hooks recorded' })),

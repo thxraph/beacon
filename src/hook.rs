@@ -15,6 +15,7 @@ use crate::transcript::{self, Category};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -561,86 +562,228 @@ pub struct Through {
     pub bytes: Option<u64>,
 }
 
-/// What the hooks recorded in a window.
+/// How Beacon treats a repo the hooks recorded rows in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Served {
+    /// Listed and active in the repo list.
+    Listed,
+    /// Not listed, while unlisted repos are tracked (the default policy).
+    Tracked,
+    /// Paused, or not listed while unlisted repos are ignored.
+    Not,
+}
+
+/// How Beacon treats the repo with the common dir `dir` under `list`.
+pub fn served_as(list: &crate::registry::List, dir: &str) -> Served {
+    use crate::registry::{Policy, State};
+    match list.state(dir) {
+        State::Active => Served::Listed,
+        State::Unlisted if list.unlisted == Policy::Track => Served::Tracked,
+        _ => Served::Not,
+    }
+}
+
+/// What the hooks recorded in a window. A session the hooks saw in repos of several kinds
+/// counts in the first of listed, tracked and not served; a subagent's rows carry its
+/// session's id, so it counts with its session.
 pub struct Figures {
-    /// Sessions the hooks saw.
+    /// Sessions the hooks saw in a repo listed and active, and of those the ones with a ledger
+    /// row in the window.
     pub sessions: u64,
-    /// Of those, the ones with a ledger row in the window.
     pub used: u64,
-    /// `read`, `search` and `edit`, each through the built-in tools and through the shell.
+    /// The same for unlisted repos Beacon serves (unlisted repos tracked).
+    pub tracked: u64,
+    pub tracked_used: u64,
+    /// The same for repos Beacon does not serve (paused, or unlisted while ignored).
+    pub unserved: u64,
+    pub unserved_used: u64,
+    /// The repos the headline line, the action table and the page's panels count: with a repo
+    /// filter, that repo's kind, so a paused repo asked for still shows its figures; else those
+    /// listed and active, unless the hooks saw no session there and some in unlisted repos
+    /// Beacon serves (a repo list with no entry, say).
+    pub scope: Served,
+    /// `read`, `search` and `edit`, each through the built-in tools and through the shell, in
+    /// the repos of `scope`.
     pub actions: [(&'static str, Through, Through); 3],
 }
 
-/// What the hooks recorded at or after `since` (with `repo`, only that common dir's); `None`
-/// when they recorded nothing.
-pub fn figures(state: &State, since: i64, repo: Option<&str>) -> Result<Option<Figures>> {
+impl Figures {
+    /// The sessions of one kind, and of those the ones that called a Beacon tool.
+    fn of(&self, kind: Served) -> (u64, u64) {
+        match kind {
+            Served::Listed => (self.sessions, self.used),
+            Served::Tracked => (self.tracked, self.tracked_used),
+            Served::Not => (self.unserved, self.unserved_used),
+        }
+    }
+
+    /// The repos of `scope`, in words.
+    pub fn scope_words(&self) -> &'static str {
+        words(self.scope)
+    }
+}
+
+/// Repos of one kind, in words.
+fn words(kind: Served) -> &'static str {
+    match kind {
+        Served::Listed => "repos listed and active",
+        Served::Tracked => "unlisted repos Beacon serves",
+        Served::Not => "repos Beacon does not serve",
+    }
+}
+
+/// What the hooks recorded at or after `since` (with `repo`, only that common dir's), with
+/// the sessions split by `list`; `None` when they recorded nothing.
+pub fn figures(
+    state: &State,
+    since: i64,
+    repo: Option<&str>,
+    list: &crate::registry::List,
+) -> Result<Option<Figures>> {
     if !state.has_table("touch")? {
         return Ok(None);
     }
     let conn = state.conn();
-    let (sessions, used): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COUNT(l.session)
-         FROM (SELECT DISTINCT session FROM touch
-               WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)) t
-         LEFT JOIN (SELECT DISTINCT session FROM ledger
-                    WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)) l
-           ON l.session = t.session",
-        params![since, repo],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+    let mut seen: std::collections::HashMap<String, Served> = std::collections::HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT session, repo FROM touch WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)",
     )?;
-    if sessions == 0 {
+    for row in stmt.query_map(params![since, repo], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (session, dir) = row?;
+        let kind = served_as(list, &dir);
+        seen.entry(session)
+            .and_modify(|k| *k = (*k).min(kind))
+            .or_insert(kind);
+    }
+    if seen.is_empty() {
         return Ok(None);
     }
-    let mut actions = [
-        ("read", Through::default(), Through::default()),
-        ("search", Through::default(), Through::default()),
-        ("edit", Through::default(), Through::default()),
-    ];
     let mut stmt = conn.prepare(
-        "SELECT action, tool IN ('Bash', 'PowerShell'), COUNT(*), SUM(bytes) FROM touch
-         WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action != 'start' GROUP BY 1, 2",
+        "SELECT DISTINCT session FROM ledger WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)",
+    )?;
+    let called: HashSet<String> = stmt
+        .query_map(params![since, repo], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let count = |kind: Served| {
+        let of: Vec<&String> = seen
+            .iter()
+            .filter(|(_, k)| **k == kind)
+            .map(|(s, _)| s)
+            .collect();
+        let used = of.iter().filter(|s| called.contains(s.as_str())).count();
+        (of.len() as u64, used as u64)
+    };
+    let (sessions, used) = count(Served::Listed);
+    let (tracked, tracked_used) = count(Served::Tracked);
+    let (unserved, unserved_used) = count(Served::Not);
+    let scope = match repo {
+        Some(r) => served_as(list, r),
+        None if sessions == 0 && tracked > 0 => Served::Tracked,
+        None => Served::Listed,
+    };
+    let mut f = Figures {
+        sessions,
+        used,
+        tracked,
+        tracked_used,
+        unserved,
+        unserved_used,
+        scope,
+        actions: [
+            ("read", Through::default(), Through::default()),
+            ("search", Through::default(), Through::default()),
+            ("edit", Through::default(), Through::default()),
+        ],
+    };
+    let mut stmt = conn.prepare(
+        "SELECT repo, action, tool IN ('Bash', 'PowerShell'), COUNT(*), SUM(bytes) FROM touch
+         WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action != 'start' GROUP BY 1, 2, 3",
     )?;
     let rows = stmt.query_map(params![since, repo], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            r.get::<_, bool>(1)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
             Through {
-                rows: r.get::<_, i64>(2)? as u64,
-                bytes: r.get::<_, Option<i64>>(3)?.map(|b| b as u64),
+                rows: r.get::<_, i64>(3)? as u64,
+                bytes: r.get::<_, Option<i64>>(4)?.map(|b| b as u64),
             },
         ))
     })?;
     for row in rows {
-        let (action, shell, through) = row?;
-        if let Some(a) = actions.iter_mut().find(|a| a.0 == action) {
-            if shell {
-                a.2 = through;
-            } else {
-                a.1 = through;
-            }
+        let (dir, action, shell, t) = row?;
+        if served_as(list, &dir) != scope {
+            continue;
+        }
+        if let Some(a) = f.actions.iter_mut().find(|a| a.0 == action) {
+            let into = if shell { &mut a.2 } else { &mut a.1 };
+            into.rows += t.rows;
+            into.bytes = match (into.bytes, t.bytes) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            };
         }
     }
-    Ok(Some(Figures {
-        sessions: sessions as u64,
-        used: used as u64,
-        actions,
-    }))
+    Ok(Some(f))
+}
+
+/// The lines of `beacon ledger` and `beacon stats activity` on the sessions the hooks saw: the
+/// headline for the repos of `scope`, then, when there are any, the sessions seen only in repos
+/// of the other kinds.
+pub fn sessions_lines(f: &Figures) -> String {
+    let line = |what: String, (seen, used): (u64, u64), note: &str| {
+        format!(
+            "sessions the hooks saw {what}: {}, of which {} ({}) called a Beacon tool{note}\n",
+            n(seen),
+            n(used),
+            pct(used, seen)
+        )
+    };
+    // What each kind is, beyond its name.
+    let more = |kind: Served| match kind {
+        Served::Listed => "",
+        Served::Tracked => " (unlisted repos tracked)",
+        Served::Not => " (paused, or unlisted while unlisted repos are ignored)",
+    };
+    let head = match f.scope {
+        Served::Tracked if f.sessions == 0 => " (none in repos listed and active)",
+        kind => more(kind),
+    };
+    let mut out = line(
+        format!("in {}{head}", words(f.scope)),
+        f.of(f.scope),
+        " (a subagent counts with its session)",
+    );
+    for kind in [Served::Listed, Served::Tracked, Served::Not] {
+        if kind != f.scope && f.of(kind).0 > 0 {
+            out.push_str(&line(
+                format!("only in {}{}", words(kind), more(kind)),
+                f.of(kind),
+                "",
+            ));
+        }
+    }
+    out.push('\n');
+    out
 }
 
 /// The part of `beacon ledger` about what the hooks saw since `since`; `None` when they
 /// recorded nothing.
-pub(crate) fn report(state: &State, since: i64) -> Result<Option<String>> {
-    let Some(f) = figures(state, since, None)? else {
+pub(crate) fn report(
+    state: &State,
+    since: i64,
+    list: &crate::registry::List,
+) -> Result<Option<String>> {
+    let Some(f) = figures(state, since, None, list)? else {
         return Ok(None);
     };
-    let mut out = format!(
-        "sessions seen by the hooks: {}, of which {} ({}) called a Beacon tool
-
-",
-        n(f.sessions),
-        n(f.used),
-        pct(f.used, f.sessions)
-    );
+    let mut out = sessions_lines(&f);
+    out.push_str(&format!(
+        "what the hooks recorded in {}:\n\n",
+        f.scope_words()
+    ));
     let bytes = |b: Option<u64>| b.map_or("-".to_string(), n);
     let rows = f
         .actions

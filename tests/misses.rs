@@ -951,3 +951,339 @@ fn only_names_locate_could_return_are_known() {
     assert_eq!(top[1]["locate_bytes"], Value::Null, "{top:?}");
     assert_eq!(top[1]["definitions"], json!(1));
 }
+
+// --- `beacon misses --ranking` ---
+
+impl Log {
+    /// A call of `tool` with `input` whose result is an error.
+    fn failed(&mut self, tool: &str, input: Value, result: &str) -> &mut Log {
+        self.call(tool, input, result);
+        let last = self.lines.last_mut().unwrap();
+        let mut v: Value = serde_json::from_str(last).unwrap();
+        v["message"]["content"][0]["is_error"] = json!(true);
+        *last = v.to_string();
+        self
+    }
+}
+
+/// Runs `beacon misses --ranking --json`, asserts it succeeded, and returns the figures.
+fn ranking(home: &Path, args: &[&str]) -> Value {
+    let out = misses(home, &[&["--ranking", "--json"], args].concat());
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// shop with `cartTotal`, `taxRate` and `orderTotal` in three files, a linked worktree whose
+/// folder is gone, another the index never synced, and a logs folder with one call of each
+/// case: rank 1, rank 3, missing, a repeat, a failed call, a call with no file touched after, a
+/// call in the gone worktree and one in the worktree not indexed.
+fn ranking_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, home) = folder(name);
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            (
+                "src/cart.ts",
+                "export function cartTotal(items: number[]) {\n  return items.length;\n}\n",
+            ),
+            (
+                "src/tax.ts",
+                "export function taxRate() {\n  return 0.2;\n}\n",
+            ),
+            (
+                "src/order.ts",
+                "export function orderTotal() {\n  return 3;\n}\n",
+            ),
+        ],
+        false,
+    );
+    let wt = format!("{}/shop-wt", dir.to_string_lossy());
+    git(
+        Path::new(&shop),
+        &["worktree", "add", "-q", &wt, "-b", "wt"],
+    );
+    std::fs::remove_dir_all(&wt).unwrap();
+    // A linked worktree on disk that the index never synced.
+    let wt2 = format!("{}/shop-wt2", dir.to_string_lossy());
+    git(
+        Path::new(&shop),
+        &["worktree", "add", "-q", &wt2, "-b", "wt2"],
+    );
+
+    let logs = dir.join("logs");
+    let locate = |q: &str| json!({ "query": q });
+    let pointer = |path: &str, name: &str| format!("{path}:1-3  function {name}()  [abc1234]");
+    let read = |root: &str, path: &str| json!({"file_path": format!("{root}/{path}"), "offset": 1, "limit": 3});
+    Log::new(&shop, 1)
+        // Rank 1, followed by a Read.
+        .call(
+            "mcp__beacon__locate",
+            locate("cartTotal"),
+            &pointer("src/cart.ts", "cartTotal"),
+        )
+        .call("Read", read(&shop, "src/cart.ts"), "x")
+        // Rank 3, followed by Beacon's read of a pointer.
+        .call(
+            "mcp__beacon__locate",
+            locate("taxRate"),
+            &[
+                pointer("lib/a.ts", "taxA"),
+                pointer("lib/a.ts", "taxB"),
+                pointer("lib/b.ts", "taxC"),
+                pointer("src/tax.ts", "taxRate"),
+            ]
+            .join("\n"),
+        )
+        .call(
+            "mcp__beacon__read",
+            json!({"target": "src/tax.ts:1-3"}),
+            "x",
+        )
+        // Missing, followed by a shell read.
+        .call(
+            "mcp__beacon__locate",
+            locate("order total"),
+            &pointer("src/cart.ts", "cartTotal"),
+        )
+        .bash("sed -n 1,5p src/order.ts", "x")
+        // Failed: not scored.
+        .failed("mcp__beacon__locate", locate("cartTotal"), "an error")
+        .call("Read", read(&shop, "src/cart.ts"), "x")
+        // A repeat: its answer misses the file the session went on to read.
+        .call(
+            "mcp__beacon__locate",
+            locate("cart"),
+            &pointer("src/order.ts", "orderTotal"),
+        )
+        .call(
+            "mcp__beacon__locate",
+            locate("cartTotal"),
+            &pointer("src/cart.ts", "cartTotal"),
+        )
+        .call("Read", read(&shop, "src/cart.ts"), "x")
+        // No file of the index touched after.
+        .call(
+            "mcp__beacon__locate",
+            locate("zzz"),
+            "nothing found for zzz",
+        )
+        .call(
+            "Read",
+            json!({"file_path": format!("{}/elsewhere/notes.txt", dir.to_string_lossy())}),
+            "x",
+        )
+        .write(&logs.join("s1.jsonl"));
+    // In the worktree that is gone: scored as logged, not replayed.
+    Log::new(&wt, 1)
+        .call(
+            "mcp__beacon__locate",
+            locate("cartTotal"),
+            &pointer("src/cart.ts", "cartTotal"),
+        )
+        .call("Read", read(&wt, "src/cart.ts"), "x")
+        .write(&logs.join("s2.jsonl"));
+    // In the worktree the index does not hold: scored as logged, not replayed.
+    Log::new(&wt2, 1)
+        .call(
+            "mcp__beacon__locate",
+            locate("taxRate"),
+            &pointer("src/tax.ts", "taxRate"),
+        )
+        .call("Read", read(&wt2, "src/tax.ts"), "x")
+        .write(&logs.join("s3.jsonl"));
+    (dir, home, logs)
+}
+
+#[test]
+fn ranking_scores_logged_answers_and_replays() {
+    let (_dir, home, logs) = ranking_fixture("ranking");
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    let shop = repo_figures(&v, "shop");
+    assert_eq!(shop["calls"], json!(9), "{shop:#}");
+    assert_eq!(
+        shop["skipped"],
+        json!({"no_answer": 1, "no_follow_up": 1, "worktree_gone": 1, "not_indexed": 1,
+               "replay_failed": 0})
+    );
+    // Rank 1 four times (one in the gone worktree, one in the worktree not indexed), rank 3
+    // once, missing twice.
+    assert_eq!(
+        shop["logged"],
+        json!({"calls": 7, "rank1": 4, "top3": 5, "top5": 5, "anywhere": 5, "missing": 2,
+               "mrr": 0.619})
+    );
+    assert_eq!(
+        shop["logged_replayed"],
+        json!({"calls": 5, "rank1": 2, "top3": 3, "top5": 3, "anywhere": 3, "missing": 2,
+               "mrr": 0.467})
+    );
+    // Each name is in one file of the index, so this build ranks every file first.
+    assert_eq!(
+        shop["replay"],
+        json!({"calls": 5, "rank1": 5, "top3": 5, "top5": 5, "anywhere": 5, "missing": 0,
+               "mrr": 1.0})
+    );
+    assert_eq!(
+        shop["repeats"],
+        json!({"calls": 1, "replayed": 1, "logged_top5": 0, "replay_top5": 1})
+    );
+    assert_eq!(v["replays"], json!(5));
+    let mut total = shop.clone();
+    let o = total.as_object_mut().unwrap();
+    o.remove("name");
+    o.remove("repo");
+    assert_eq!(v["total"], total);
+}
+
+#[test]
+fn ranking_json_shape_and_text() {
+    let (_dir, home, logs) = ranking_fixture("ranking-shape");
+    let logs = logs.to_string_lossy().into_owned();
+    let v = ranking(&home, &["--logs", &logs]);
+    let keys = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(
+        keys(&v),
+        [
+            "days",
+            "files_parsed",
+            "files_skipped",
+            "files_skipped_old",
+            "follow_window",
+            "lines_skipped",
+            "logs",
+            "now",
+            "replay_ms",
+            "replays",
+            "repo_filter",
+            "repos",
+            "since",
+            "total"
+        ]
+    );
+    assert_eq!(v["follow_window"], json!(5));
+    assert_eq!(
+        keys(&v["repos"][0]),
+        [
+            "calls",
+            "logged",
+            "logged_replayed",
+            "name",
+            "repeats",
+            "replay",
+            "repo",
+            "skipped"
+        ]
+    );
+    assert_eq!(
+        keys(&v["total"]["replay"]),
+        [
+            "anywhere", "calls", "missing", "mrr", "rank1", "top3", "top5"
+        ]
+    );
+    // The text names the approximation and shows the three answers side by side.
+    let out = misses(&home, &["--ranking", "--logs", &logs]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for want in [
+        "# Beacon ranking score",
+        "That is an approximation, not the right answer",
+        "| shop | logged, every scored call | 7 | 4 (57.1%) | 5 (71.4%) | 5 (71.4%) | 5 (71.4%) | 2 (28.6%) | 0.619 |",
+        "| shop | logged, the calls replayed | 5 |",
+        "| shop | replay now | 5 | 5 (100.0%) |",
+        "| shop | 9 | 1 | 1 | 1 | 1 | 0 |",
+        "| shop | 1 | 1 | 0 (0.0%) | 1 (100.0%) |",
+        "Replayed 5 calls in ",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+    // --json needs --ranking.
+    assert!(!misses(&home, &["--json", "--logs", &logs]).status.success());
+}
+
+/// The replays go through the library on the index opened read-only, never the daemon: no
+/// ledger row, no touch row, no daemon, no report file, and the index unchanged.
+#[test]
+fn ranking_replays_write_nothing() {
+    let (_dir, home, logs) = ranking_fixture("ranking-ro");
+    let state = home.join("state.db");
+    drop(beacon::state::State::open(&state).unwrap());
+    let index = std::fs::read(home.join("index.db")).unwrap();
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(v["replays"], json!(5));
+    let conn = Connection::open(&state).unwrap();
+    for table in ["ledger", "touch"] {
+        let rows: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+    assert!(
+        beacon::client::Client::connect_existing(&home)
+            .unwrap()
+            .is_none(),
+        "a daemon was started"
+    );
+    assert!(!home.join("reports").exists());
+    assert_eq!(std::fs::read(home.join("index.db")).unwrap(), index);
+}
+
+/// A worktree inside the main folder (`.claude/worktrees/<x>`) removed before the run is in
+/// neither git's records nor the index's: its Read still names the file it touched, scored
+/// against the call's folder, and the call counts as worktree gone. The worktree is named like
+/// a top-level folder of the repo (`app`), whose `app/src/cart.ts` must not be taken for it.
+#[test]
+fn ranking_a_removed_nested_worktree_counts_as_gone() {
+    let (dir, home) = folder("ranking-nested");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            (
+                "src/cart.ts",
+                "export function cartTotal(items: number[]) {\n  return items.length;\n}\n",
+            ),
+            (
+                "app/src/cart.ts",
+                "export function appTotal() {\n  return 0;\n}\n",
+            ),
+        ],
+        false,
+    );
+    let wt = format!("{shop}/.claude/worktrees/app");
+    git(
+        Path::new(&shop),
+        &["worktree", "add", "-q", &wt, "-b", "app"],
+    );
+    git(Path::new(&shop), &["worktree", "remove", "--force", &wt]);
+    assert!(!Path::new(&wt).exists());
+    let logs = dir.join("logs");
+    Log::new(&wt, 1)
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "cartTotal"}),
+            "src/cart.ts:1-3  function cartTotal()  [abc1234]",
+        )
+        .call(
+            "Read",
+            json!({"file_path": format!("{wt}/src/cart.ts"), "offset": 1, "limit": 3}),
+            "x",
+        )
+        .write(&logs.join("s1.jsonl"));
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    let shop = repo_figures(&v, "shop");
+    assert_eq!(
+        shop["skipped"],
+        json!({"no_answer": 0, "no_follow_up": 0, "worktree_gone": 1, "not_indexed": 0,
+               "replay_failed": 0}),
+        "{shop:#}"
+    );
+    assert_eq!(shop["logged"]["rank1"], json!(1));
+    assert_eq!(shop["replay"]["calls"], json!(0));
+}

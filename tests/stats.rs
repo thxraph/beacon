@@ -227,11 +227,24 @@ fn activity_sessions_and_hook_figures() {
         ("Read", "read", Some("map.ts"), Some(5)),
     );
 
+    // Unlisted while unlisted repos are tracked, the sessions are served and lead; listed,
+    // they lead as listed.
+    let v = stats(&home, "stats.activity", json!({"days": 7}));
+    let h = &v["hooks"];
+    assert_eq!(h["sessions"], json!(0), "{v}");
+    assert_eq!(h["tracked_sessions"], json!(2));
+    assert_eq!(h["tracked_used_beacon"], json!(1));
+    assert_eq!(h["scope"], json!("tracked"));
+    assert_eq!(h["opened"]["built_in_read"], json!(1900));
+    beacon::registry::set(&home, SHOP, false).unwrap();
     let v = stats(&home, "stats.activity", json!({"days": 7}));
     let h = &v["hooks"];
     assert_eq!(h["recorded"], json!(true), "{v}");
     assert_eq!(h["sessions"], json!(2));
     assert_eq!(h["used_beacon"], json!(1));
+    assert_eq!(h["tracked_sessions"], json!(0));
+    assert_eq!(h["unserved_sessions"], json!(0));
+    assert_eq!(h["scope"], json!("listed"));
     assert_eq!(
         h["opened"],
         json!({"beacon_read": 100, "built_in_read": 1900, "shell_read": 50})
@@ -248,6 +261,30 @@ fn activity_sessions_and_hook_figures() {
     assert_eq!(h["most_read"][0]["reads"], json!(2));
     assert_eq!(h["most_read"][0]["largest_bytes"], json!(1000));
     assert_eq!(h["most_read"].as_array().unwrap().len(), 2);
+
+    // Paused: out of the unfiltered figures, but asked for by name it shows its own.
+    beacon::registry::set(&home, SHOP, true).unwrap();
+    let h = &stats(&home, "stats.activity", json!({"days": 7}))["hooks"];
+    assert_eq!(h["scope"], json!("listed"), "{h}");
+    assert_eq!(h["unserved_sessions"], json!(2));
+    assert_eq!(h["opened"]["built_in_read"], json!(0));
+    let v = stats(&home, "stats.activity", json!({"days": 7, "repo": SHOP}));
+    let h = &v["hooks"];
+    assert_eq!(h["scope"], json!("not_served"), "{h}");
+    assert_eq!(
+        h["opened"],
+        json!({"beacon_read": 100, "built_in_read": 1900, "shell_read": 50})
+    );
+    assert_eq!(h["most_read"].as_array().unwrap().len(), 2);
+    let text = beacon::stats::render("stats.activity", &v);
+    assert!(
+        text.contains(
+            "sessions the hooks saw in repos Beacon does not serve (paused, or unlisted while unlisted repos are ignored): 2, of which 1 (50.0%) called a Beacon tool (a subagent counts with its session)\n\n\
+             what the hooks recorded in repos Beacon does not serve:"
+        ),
+        "{text}"
+    );
+    beacon::registry::set(&home, SHOP, false).unwrap();
 
     // Rows exist, but none in an empty period of another repo.
     let other = stats(&home, "stats.activity", json!({"days": 7, "repo": MAPS}));
@@ -728,4 +765,56 @@ fn contents_the_profile_never_indexes_are_counted_apart_and_need_no_attention() 
     assert_eq!(v["totals"]["excluded"], json!(2), "{v}");
     assert_eq!(v["totals"]["pending"], json!(0));
     assert_eq!(v["attention"], json!([]));
+}
+
+/// The ledger's `repo` and `worktree` are empty for a call that failed before a repo was found
+/// (a `read` from a folder in no repo): every `stats.*` method and the ledger report still
+/// answer, and such a call is in no repo's figures.
+#[test]
+fn ledger_rows_with_no_repo_or_worktree_break_no_answer() {
+    let (_dir, home) = folder("stats", "null-repo");
+    let t = now() - 100;
+    let state = State::open(&home.join("state.db")).unwrap();
+    let mut read = call(t, "a", SHOP, "read", 25, 1);
+    read.served_bytes = 100;
+    state.record(&read).unwrap();
+    for tool in ["read", "locate", "impact"] {
+        let mut c = call(t + 1, "b", SHOP, tool, 0, 1);
+        (c.repo, c.worktree, c.ok, c.full_bytes) = (None, None, false, Some(10));
+        state.record(&c).unwrap();
+    }
+    drop(state);
+    touch(
+        &home,
+        t,
+        "a",
+        SHOP,
+        ("Read", "read", Some("src/cart.ts"), Some(9)),
+    );
+    for (method, params) in [
+        ("stats.overview", json!({})),
+        ("stats.activity", json!({"days": 7})),
+        ("stats.activity", json!({"days": 0})),
+        ("stats.activity", json!({"days": 7, "repo": SHOP})),
+        ("stats.baseline", json!({})),
+        ("stats.bench", json!({})),
+        ("stats.misses", json!({})),
+    ] {
+        let v = Ops::open(&home)
+            .unwrap()
+            .handle(method, params.clone())
+            .unwrap_or_else(|e| panic!("{method} {params}: {e:#}"));
+        let _ = beacon::stats::render(method, &v);
+        if method == "stats.activity" {
+            assert_eq!(v["hooks"]["opened"]["beacon_read"], json!(100), "{v}");
+        }
+    }
+    let state = State::open_read_only(&home.join("state.db"))
+        .unwrap()
+        .unwrap();
+    let report = state
+        .report(0, 7, 500, &beacon::registry::List::default())
+        .unwrap();
+    assert!(report.contains("4 calls"), "{report}");
+    assert!(report.contains("sessions the hooks saw"), "{report}");
 }

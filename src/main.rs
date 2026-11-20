@@ -213,7 +213,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Command::Misses { logs, repo, days } => exit_on_error("misses", misses(logs, repo, days)),
+        Command::Misses {
+            logs,
+            repo,
+            days,
+            ranking,
+            json,
+        } => exit_on_error("misses", misses(logs, repo, days, ranking, json)),
         Command::Doctor { claude_dir } => match beacon::doctor::run(claude_dir.as_deref()) {
             Ok(true) => (),
             Ok(false) => std::process::exit(1),
@@ -476,10 +482,15 @@ fn ui(no_open: bool) -> anyhow::Result<()> {
 
 /// Reads `<home>/state.db` directly, without the daemon.
 fn ledger(days: u32) -> anyhow::Result<()> {
-    let path = beacon::home::dir()?.join("state.db");
+    let home = beacon::home::dir()?;
     let since = OffsetDateTime::now_utc().unix_timestamp() - i64::from(days) * 86_400;
-    let text = match beacon::state::State::open_read_only(&path)? {
-        Some(state) => state.report(since, days, beacon::mcp::overhead_tokens())?,
+    let text = match beacon::state::State::open_read_only(&home.join("state.db"))? {
+        Some(state) => state.report(
+            since,
+            days,
+            beacon::mcp::overhead_tokens(),
+            &beacon::registry::load(&home)?,
+        )?,
         None => "no calls recorded".to_string(),
     };
     println!("{text}");
@@ -510,8 +521,15 @@ fn baseline(
 }
 
 /// Reads the session logs, the repo list and the index directly, without the daemon, and
-/// prints the report and its path.
-fn misses(logs: Vec<PathBuf>, repo: Option<String>, days: u32) -> anyhow::Result<()> {
+/// prints the report and its path; with `ranking`, prints the ranking score (as JSON with
+/// `json`) and writes nothing.
+fn misses(
+    logs: Vec<PathBuf>,
+    repo: Option<String>,
+    days: u32,
+    ranking: bool,
+    json: bool,
+) -> anyhow::Result<()> {
     let home = beacon::home::dir()?;
     let logs = if logs.is_empty() {
         beacon::misses::default_logs()?
@@ -519,18 +537,25 @@ fn misses(logs: Vec<PathBuf>, repo: Option<String>, days: u32) -> anyhow::Result
         logs
     };
     let (since, now) = window(days);
-    let (path, text) = beacon::misses::run(
-        &home,
-        &beacon::misses::Options {
-            logs,
-            repo,
-            days,
-            since: iso(since),
-            since_unix: since.unix_timestamp(),
-            now: iso(now),
-            out: report_file(&home, "misses", now),
-        },
-    )?;
+    let opts = beacon::misses::Options {
+        logs,
+        repo,
+        days,
+        since: iso(since),
+        since_unix: since.unix_timestamp(),
+        now: iso(now),
+        out: report_file(&home, "misses", now),
+    };
+    if ranking {
+        let d = beacon::ranking::run(&home, &opts)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&d)?);
+        } else {
+            print!("{}", beacon::ranking::render(&d));
+        }
+        return Ok(());
+    }
+    let (path, text) = beacon::misses::run(&home, &opts)?;
     print!("{text}");
     println!(
         "

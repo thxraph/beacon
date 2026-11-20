@@ -194,6 +194,13 @@ pub enum Command {
         repo: Option<String>,
         #[arg(long, default_value_t = 7)]
         days: u32,
+        /// Scores how `locate` ranked the file each session touched next, for the logged
+        /// answers and for the same queries run now; prints it and writes no report
+        #[arg(long)]
+        ranking: bool,
+        /// With --ranking, prints the figures as JSON
+        #[arg(long, requires = "ranking")]
+        json: bool,
     },
     /// Checks the Beacon home, the daemon, the grammars, the repo's profile and index, and the
     /// MCP server and hooks in Claude Code's user settings; changes nothing

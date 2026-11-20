@@ -4,6 +4,7 @@
 //! (`stats.misses`). Each answers JSON from
 //! data Beacon already records; `render` turns it into the command's text. See docs/ui.md.
 
+use crate::hook::Served;
 use crate::ops::Ops;
 use crate::profile::same_dir;
 use crate::report::{n, pct, percentile, size, table, u};
@@ -433,9 +434,8 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
         })
         .collect();
 
-    let beacon_read = tools.get("read").map_or(0, |t| t.bytes);
     let hooks = match state {
-        Some(s) => hooks(home, s, since, repo, beacon_read)?,
+        Some(s) => hooks(home, s, since, repo)?,
         None => no_hooks(false),
     };
 
@@ -459,15 +459,12 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
     }))
 }
 
-/// The hook part of `stats.activity`; `beacon_read` is the bytes `read` served in the period.
-fn hooks(
-    home: &Path,
-    s: &State,
-    since: i64,
-    repo: Option<&str>,
-    beacon_read: u64,
-) -> Result<Value> {
-    let Some(f) = crate::hook::figures(s, since, repo)? else {
+/// The hook part of `stats.activity`. Its sessions are split by the repo list; the bytes
+/// opened (Beacon's `read` among them) and the files read most count the repos of
+/// [`crate::hook::Figures::scope`], as the action table does.
+fn hooks(home: &Path, s: &State, since: i64, repo: Option<&str>) -> Result<Value> {
+    let list = crate::registry::load(home)?;
+    let Some(f) = crate::hook::figures(s, since, repo, &list)? else {
         let any: i64 = if s.has_table("touch")? {
             s.conn()
                 .query_row("SELECT EXISTS(SELECT 1 FROM touch)", [], |r| r.get(0))?
@@ -485,10 +482,28 @@ fn hooks(
         })
         .collect();
     let (_, read_built_in, read_shell) = f.actions[0];
+    let scope = f.scope;
+    let in_scope = |dir: &str| crate::hook::served_as(&list, dir) == scope;
+    let mut beacon_read = 0;
+    if s.has_table("ledger")? {
+        let mut stmt = s.conn().prepare(
+            "SELECT repo, SUM(served_bytes) FROM ledger
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND tool = 'read' GROUP BY repo",
+        )?;
+        // A call that failed before a repo was found has none, and is in no scope.
+        for row in stmt.query_map(params![since, repo], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (dir, bytes) = row?;
+            if dir.is_some_and(|d| in_scope(&d)) {
+                beacon_read += bytes as u64;
+            }
+        }
+    }
     let mut stmt = s.conn().prepare(
         "SELECT repo, path, COUNT(*), MAX(bytes) FROM touch
          WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action = 'read' AND path IS NOT NULL
-         GROUP BY repo, path ORDER BY 3 DESC, 4 DESC, path LIMIT 10",
+         GROUP BY repo, path ORDER BY 3 DESC, 4 DESC, path",
     )?;
     let most_read: Vec<Value> = stmt
         .query_map(params![since, repo], |r| {
@@ -499,6 +514,8 @@ fn hooks(
                 r.get::<_, Option<i64>>(3)?,
             ))
         })?
+        .filter(|row| row.as_ref().map_or(true, |(dir, ..)| in_scope(dir)))
+        .take(10)
         .map(|row| {
             let (dir, path, reads, bytes) = row?;
             Ok(json!({
@@ -514,6 +531,15 @@ fn hooks(
         "recorded": true,
         "sessions": f.sessions,
         "used_beacon": f.used,
+        "tracked_sessions": f.tracked,
+        "tracked_used_beacon": f.tracked_used,
+        "unserved_sessions": f.unserved,
+        "unserved_used_beacon": f.unserved_used,
+        "scope": match f.scope {
+            Served::Listed => "listed",
+            Served::Tracked => "tracked",
+            Served::Not => "not_served",
+        },
         "actions": actions,
         "opened": {
             "beacon_read": beacon_read,
@@ -969,15 +995,25 @@ pub fn render(method: &str, v: &Value) -> String {
             if h["recorded"] != json!(true) {
                 o.push_str(h["reason"].as_str().unwrap_or_default());
             } else {
-                let (seen, used) = (
-                    h["sessions"].as_u64().unwrap_or(0),
-                    h["used_beacon"].as_u64().unwrap_or(0),
-                );
+                let count = |k: &str| h[k].as_u64().unwrap_or(0);
+                let f = crate::hook::Figures {
+                    sessions: count("sessions"),
+                    used: count("used_beacon"),
+                    tracked: count("tracked_sessions"),
+                    tracked_used: count("tracked_used_beacon"),
+                    unserved: count("unserved_sessions"),
+                    unserved_used: count("unserved_used_beacon"),
+                    scope: match h["scope"].as_str() {
+                        Some("tracked") => Served::Tracked,
+                        Some("not_served") => Served::Not,
+                        _ => Served::Listed,
+                    },
+                    actions: Default::default(),
+                };
+                o.push_str(&crate::hook::sessions_lines(&f));
                 o.push_str(&format!(
-                    "sessions seen by the hooks: {}, of which {} ({}) called a Beacon tool\n\n",
-                    n(seen),
-                    n(used),
-                    pct(used, seen)
+                    "what the hooks recorded in {}:\n\n",
+                    f.scope_words()
                 ));
                 let op = &h["opened"];
                 table(
