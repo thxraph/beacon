@@ -689,7 +689,7 @@ fn pre_tool_notes_a_whole_read_of_a_large_code_file() {
     let (dir, repo, home) = pre_setup("pre-read");
     let _guard = common::Guard(home.clone());
     let big = s(&repo.join("packages/users/src/big.ts"));
-    let want = "Beacon: packages/users/src/big.ts has 600 lines. Top-level symbols: parseInput 1-40, \
+    let want = "Beacon: packages/users/src/big.ts has 600 lines. Largest symbols: parseInput 1-40, \
                 renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, helper0 201-240, \
                 helper1 241-280, helper2 281-320 and 7 more. Beacon's read tool with \
                 packages/users/src/big.ts#parseInput returns one symbol.";
@@ -725,6 +725,193 @@ fn pre_tool_notes_a_whole_read_of_a_large_code_file() {
         assert_eq!(r.3.as_deref(), Some("packages/users/src/big.ts"));
         assert_eq!(r.4, Some(want.len() as i64));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A whole read in a worktree no Beacon tool has run in gets its note at once, from the content
+/// git would store for the file; and a file of a worktree nested in the session's folder, as a
+/// subagent's under `.claude/worktrees/`, is noted from that worktree, named by its absolute
+/// path. Before, both got nothing: the first had no view yet, the second was looked up in the
+/// session folder's view.
+#[test]
+fn pre_tool_notes_a_whole_read_in_a_new_or_nested_worktree() {
+    let (dir, repo, home) = pre_setup("pre-worktrees");
+    let _guard = common::Guard(home.clone());
+    let read = |cwd: &Path, session: &str, file: &Path| {
+        let input = pre_input(
+            session,
+            Some("agent-1"),
+            cwd,
+            "Read",
+            json!({"file_path": s(file)}),
+        );
+        note_of(pre(&home, &input))
+    };
+    let want = |shown: &str| {
+        format!(
+            "Beacon: packages/users/src/big.ts has 600 lines. Largest symbols: parseInput 1-40, \
+             renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, helper0 \
+             201-240, helper1 241-280, helper2 281-320 and 7 more. Beacon's read tool with \
+             {shown}#parseInput returns one symbol."
+        )
+    };
+    // A new worktree beside the repo, the session in it.
+    let wt = dir.join("wt-new");
+    git(&repo, &["worktree", "add", "-q", &s(&wt), "-b", "wt-new"]);
+    let big = wt.join("packages/users/src/big.ts");
+    let expected = want("packages/users/src/big.ts");
+    assert_eq!(read(&wt, "n1", &big).as_deref(), Some(expected.as_str()));
+
+    // A worktree inside the repo, ignored there as `.claude/worktrees/` is, read from the repo.
+    std::fs::write(repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+    let nested = repo.join(".claude/worktrees/agent-x");
+    git(
+        &repo,
+        &["worktree", "add", "-q", &s(&nested), "-b", "agent-x"],
+    );
+    let root = beacon::git::identity(&nested).unwrap();
+    let big = nested.join("packages/users/src/big.ts");
+    let shown = format!("{root}/packages/users/src/big.ts");
+    assert_eq!(read(&repo, "e1", &big), Some(want(&shown)));
+    // The checkout's own file of the same name is another file: the same agent gets its note.
+    let mine = repo.join("packages/users/src/big.ts");
+    let expected = want("packages/users/src/big.ts");
+    assert_eq!(read(&repo, "e1", &mine).as_deref(), Some(expected.as_str()));
+    // Its own content: after an edit there, the note follows that worktree's lines.
+    let text = std::fs::read_to_string(&big).unwrap();
+    std::fs::write(&big, "// added\n".repeat(100) + &text).unwrap();
+    // The refresh after the first answer may have run before the edit; a later one, past the
+    // refresh window, sees it (in between, the new content may not be indexed yet: no note).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut note = String::new();
+    for n in 0.. {
+        let input = pre_input(
+            &format!("x{n}"),
+            Some("agent-1"),
+            &repo,
+            "Read",
+            json!({"file_path": s(&big)}),
+        );
+        note = note_of(pre(&home, &input)).unwrap_or_default();
+        if note.contains("has 700 lines") || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(note.contains("has 700 lines"), "{note}");
+    assert!(note.contains("parseInput 101-140"), "{note}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Through the real indexer: a TypeScript file that opens with one-line constants names its
+/// big functions first, and a Rust file names its `impl` methods as `Type.method`.
+#[test]
+fn pre_tool_read_note_names_the_largest_symbols() {
+    let (dir, repo, home) = pre_setup("pre-largest");
+    let _guard = common::Guard(home.clone());
+    let mut ts: String = (0..20)
+        .map(|i| format!("export const LIMIT_{i} = {i};\n"))
+        .collect();
+    ts.push_str(&long_function("bigOne").replace("}\n", ""));
+    for i in 38..77 {
+        ts.push_str(&format!(
+            "  const step{i} = input * {i} + 1234567; // keep it long\n"
+        ));
+    }
+    ts.push_str("  return input;\n}\n");
+    for n in ["A", "B", "C", "D", "E", "F"] {
+        ts.push_str(&long_function(&format!("helper{n}")));
+    }
+    assert!(ts.len() > 16 * 1024);
+    let mut rs = "pub const VERSION: u32 = 1;\npub struct Store {\n    path: String,\n}\n\nimpl Store {\n    pub fn open(path: &str) -> Store {\n".to_string();
+    rs.push_str(&"        let _ = 1234567; // keep it long, keep it long\n".repeat(38));
+    rs.push_str("        Store { path: path.to_string() }\n    }\n    pub fn query(&self, input: u64) -> u64 {\n");
+    rs.push_str(&"        let _ = input * 1234567; // keep it long, keep it long\n".repeat(300));
+    rs.push_str("        input\n    }\n}\n");
+    assert!(rs.len() > 16 * 1024);
+    common::write(&repo, "packages/users/src/consts.ts", &ts);
+    common::write(&repo, "packages/users/src/store.rs", &rs);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    assert!(common::beacon(&repo, &home, &["index"]).status.success());
+    let read = |session: &str, file: &str| {
+        let input = json!({"file_path": s(&repo.join(file))});
+        note_of(pre(&home, &pre_input(session, None, &repo, "Read", input)))
+    };
+    assert_eq!(
+        read("l1", "packages/users/src/consts.ts").as_deref(),
+        Some(
+            "Beacon: packages/users/src/consts.ts has 340 lines. Largest symbols: bigOne 21-100, \
+             helperA 101-140, helperB 141-180, helperC 181-220, helperD 221-260, helperE 261-300, \
+             helperF 301-340, LIMIT_0 1-1 and 19 more. Beacon's read tool with \
+             packages/users/src/consts.ts#bigOne returns one symbol."
+        )
+    );
+    assert_eq!(
+        read("l2", "packages/users/src/store.rs").as_deref(),
+        Some(
+            "Beacon: packages/users/src/store.rs has 351 lines. Largest symbols: Store.query \
+             48-350, Store.open 7-47, Store 2-4, VERSION 1-1. Beacon's read tool with \
+             packages/users/src/store.rs#Store.query returns one symbol."
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 7 N2: in a worktree with no view yet, only a file its git index tracks gets a note:
+/// not an untracked copy of an indexed file, nor the file of a repo cloned inside it and paused
+/// in Beacon, read from the outer repo.
+#[test]
+fn pre_tool_unviewed_worktree_notes_only_its_tracked_files() {
+    let (dir, repo, home) = pre_setup("pre-unviewed");
+    let _guard = common::Guard(home.clone());
+    let read = |cwd: &Path, session: &str, file: &Path| {
+        let input = json!({"file_path": s(file)});
+        note_of(pre(&home, &pre_input(session, None, cwd, "Read", input)))
+    };
+    let text = std::fs::read_to_string(repo.join("packages/users/src/big.ts")).unwrap();
+    let wt = dir.join("wt-copy");
+    git(&repo, &["worktree", "add", "-q", &s(&wt), "-b", "wt-copy"]);
+    common::write(&wt, "local/big.ts", &text);
+    assert_eq!(read(&wt, "u1", &wt.join("local/big.ts")), None);
+
+    let outer = dir.join("outer");
+    common::init(&outer);
+    common::write(&outer, "README.md", "outer\n");
+    git(&outer, &["add", "."]);
+    git(&outer, &["commit", "-q", "-m", "one"]);
+    let shop = outer.join("vendor/shop");
+    git(&dir, &["clone", "-q", &s(&repo), &s(&shop)]);
+    beacon_in(&shop, &home, &["repo", "pause", "."]);
+    let file = shop.join("packages/users/src/big.ts");
+    assert_eq!(read(&outer, "v1", &file), None);
+    assert_eq!(read(&shop, "v2", &file), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 7 N3: a session whose folder is in no worktree is told the file's absolute path: its
+/// `read` answers for the worktree its tools serve, which need not be the file's.
+#[test]
+fn pre_tool_from_outside_any_worktree_names_the_absolute_path() {
+    let (dir, repo, home) = pre_setup("pre-outside");
+    let _guard = common::Guard(home.clone());
+    std::fs::write(repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+    let nested = repo.join(".claude/worktrees/agent-x");
+    git(
+        &repo,
+        &["worktree", "add", "-q", &s(&nested), "-b", "agent-x"],
+    );
+    let root = beacon::git::identity(&nested).unwrap();
+    let input = json!({"file_path": s(&nested.join("packages/users/src/big.ts"))});
+    let note = note_of(pre(
+        &home,
+        &pre_input("o1", Some("agent-1"), &dir, "Read", input),
+    ))
+    .unwrap();
+    let tail = format!(
+        "Beacon's read tool with {root}/packages/users/src/big.ts#parseInput returns one symbol."
+    );
+    assert!(note.ends_with(&tail), "{note}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
