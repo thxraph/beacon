@@ -93,14 +93,22 @@ fn scalar(lines: &[&str], key: &str) -> Option<String> {
     unquoted(&lines[at][key.len() + 1..]).ok().map(String::from)
 }
 
-/// Whether `description` has a value: on its line (a block scalar counts), or a plain value on
-/// the indented lines below an empty one.
+/// Whether `description` has a value: on its line (a block scalar counts), a plain value on
+/// the indented lines below an empty one, or a quoted value that goes on below its line, with
+/// text after the opening quote or on the indented line below.
 fn described(lines: &[&str]) -> bool {
     let key = "description";
-    find(lines, key).is_some_and(|at| match unquoted(&lines[at][key.len() + 1..]) {
-        Ok("") => continued(&lines[at + 1..]),
-        Ok(_) => true,
-        Err(()) => false,
+    find(lines, key).is_some_and(|at| {
+        let value = lines[at][key.len() + 1..].trim();
+        match unquoted(value) {
+            Ok("") => continued(&lines[at + 1..]),
+            Ok(_) => true,
+            Err(()) => {
+                value.starts_with(['"', '\''])
+                    && quoted(value).is_none()
+                    && (!value[1..].trim().is_empty() || continued(&lines[at + 1..]))
+            }
+        }
     })
 }
 
@@ -474,16 +482,25 @@ mod tests {
             parse("---\nname: a\ndescription:\ntools: Bash\n---\n"),
             None
         );
+        // An opening quote with nothing after it or below, or text after the closing quote.
+        for desc in ["description: \"\n", "description: \"d\" e\n"] {
+            let doc = format!("---\nname: a\n{desc}tools: Bash\n---\n");
+            assert_eq!(parse(&doc), None, "{desc}");
+        }
         for name in ["plugin:a", "-a", &"a".repeat(257)] {
             let doc = format!("---\nname: {name}\ndescription: d\ntools: Bash\n---\n");
             assert_eq!(parse(&doc), None, "{name}");
         }
         let doc = format!("---\nname: {}\ndescription: d\n---\n", "a".repeat(256));
         assert!(parse(&doc).is_some());
-        // A description on the lines below or as a block scalar counts.
+        // A description on the lines below, as a block scalar, or quoted over several lines
+        // counts (second look X2).
         for desc in [
             "description: >\n  Long\n  text\n",
             "description:\n  Long text\n",
+            "description: \"Use this agent when the user asks for a review\n  of the code.\"\n",
+            "description: 'Use this agent when the user asks for a review\n  of the code.'\n",
+            "description: \"\n  Reviews the code.\"\n",
         ] {
             let doc = format!("---\nname: a\n{desc}tools: Bash\n---\n");
             assert_eq!(beacon(&doc), Some(false), "{desc}");

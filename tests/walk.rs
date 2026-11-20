@@ -238,6 +238,32 @@ fn read_of_a_path_not_on_disk_does_not_walk() {
 }
 
 #[test]
+fn read_of_an_ignored_file_older_than_the_last_walk_does_not_walk() {
+    let (dir, repo, home) = setup("ignored");
+    write(&repo, ".gitignore", "ignored.ts\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "ignore"]);
+    write(&repo, "ignored.ts", "export function neverInView() {}\n");
+    // The file's time must be 2 seconds or more before the second the first walk starts in.
+    std::thread::sleep(Duration::from_millis(3100));
+    let guard = Guard(home.clone());
+    locate(&repo, &home, "alpha");
+    for _ in 0..2 {
+        let out = beacon(&repo, &home, NEVER, &["read", "ignored.ts"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("ignored.ts is not a file in this worktree"),
+            "{out:?}"
+        );
+    }
+    // On disk but there when the last walk ran, which left it out: no walk (second look X3).
+    assert!(!log(&home).contains("read_walk"), "{}", log(&home));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_profile_reload_walks_even_when_a_call_without_refresh_saw_it_first() {
     let (dir, repo, home) = setup("profile");
     let guard = Guard(home.clone());

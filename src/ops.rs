@@ -20,6 +20,11 @@ const REFRESH_MS: u64 = 2000;
 /// old, even with no write the hooks recorded (decision 0047).
 const WALK_MS: u64 = 30_000;
 
+/// How much earlier than the second a walk started a file's time must be for `read` to take
+/// that walk as having seen it: file times kept in whole or two seconds, and a file clock a
+/// tick behind the system's, can put a file written just after the walk began before it.
+const WALK_MARGIN: Duration = Duration::from_secs(2);
+
 /// The automatic refresh prunes the store at most this often.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
@@ -667,7 +672,7 @@ impl Ops {
                 };
                 let req = serde_json::from_value(params.clone())?;
                 *full_bytes = Some(0);
-                let before = self.served.snapshot(session);
+                let mut undo = self.served.begin();
                 let mut missed = Vec::new();
                 let mut answer = self.served.read(
                     session,
@@ -677,22 +682,26 @@ impl Ops {
                     &repo,
                     &req,
                     &mut missed,
+                    &mut undo,
                 );
                 // A target not in the view may be an untracked file made since the last walk:
-                // when one is a regular file on disk, walk once and answer again if that found
-                // anything (decision 0047).
+                // when one is a regular file on disk written or made after the last walk
+                // began, walk once and answer again if that found anything (decision 0047).
                 let root = Path::new(&checkout.root);
-                let on_disk = missed
-                    .iter()
-                    .any(|p| std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_file()));
+                let walked = inner.walked.get(&checkout.root).map(|&(_, secs)| secs);
+                let on_disk = missed.iter().any(|p| {
+                    std::fs::symlink_metadata(root.join(p))
+                        .is_ok_and(|m| m.is_file() && !walked.is_some_and(|w| before_walk(&m, w)))
+                });
                 if on_disk && !inner.walked_since(&checkout.root, started) {
                     let generation = inner.store.generation;
                     crate::trace::add("read_walk", 1);
                     (repo, _) = inner.setup_walked(home, &checkout)?;
                     if inner.store.generation != generation {
                         // What the first answer served is forgotten, so it is served again in
-                        // full; what earlier calls served is not (eighth audit W1a).
-                        self.served.restore(session, before);
+                        // full; what earlier calls served is not (eighth audit W1a), unless a
+                        // forget came in meanwhile (second look X1).
+                        self.served.undo(session, undo);
                         answer = self.served.read(
                             session,
                             again,
@@ -701,6 +710,7 @@ impl Ops {
                             &repo,
                             &req,
                             &mut Vec::new(),
+                            &mut self.served.begin(),
                         );
                     }
                 }
@@ -1176,6 +1186,19 @@ fn left_out_line(folder: &str) -> String {
         "left out {folder}/: more than {} untracked files",
         git::UNTRACKED_FOLDER_LIMIT
     )
+}
+
+/// Whether the file of `m` was last written or made (the later of its modified and created
+/// times) [`WALK_MARGIN`] or more before the second `walked` (Unix seconds) in which a walk for
+/// untracked files started: that walk passed it, so walking again for it would add nothing
+/// (second look X3). False when the file has no time.
+fn before_walk(m: &std::fs::Metadata, walked: i64) -> bool {
+    let Ok(modified) = m.modified() else {
+        return false;
+    };
+    let latest = m.created().map_or(modified, |c| c.max(modified));
+    let start = std::time::UNIX_EPOCH + Duration::from_secs(walked.max(0) as u64);
+    latest + WALK_MARGIN <= start
 }
 
 #[cfg(test)]

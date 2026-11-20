@@ -12,6 +12,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// A session not seen for this long is dropped the next time any session is recorded.
@@ -23,9 +24,20 @@ pub const CLI: &str = "cli";
 #[derive(Default)]
 pub struct Served {
     sessions: Mutex<HashMap<String, Session>>,
+    /// How many times `forget` and `forget_worktree` ran, bumped under the `sessions` lock.
+    forgets: AtomicU64,
 }
 
-#[derive(Clone)]
+/// What one `read` recorded, for [`Served::undo`]: the forget count when it began and, per blob
+/// it recorded into, the ranges the session had of that blob before.
+pub struct Undo {
+    forgets: u64,
+    blobs: Vec<(Hash, Option<Ranges>)>,
+}
+
+/// One blob's line ranges sent, sorted, merged and inclusive.
+type Ranges = Vec<(usize, usize)>;
+
 pub struct Session {
     seen: Instant,
     /// The worktree it last read from; a clear there forgets it.
@@ -80,25 +92,51 @@ impl Served {
         *ranges = merged;
     }
 
-    /// What is remembered for `session` now, for [`Served::restore`].
-    pub fn snapshot(&self, session: &str) -> Option<Session> {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.get(session).cloned()
+    /// An empty [`Undo`] for a `read` about to run.
+    pub fn begin(&self) -> Undo {
+        Undo {
+            forgets: self.forgets.load(Ordering::SeqCst),
+            blobs: Vec::new(),
+        }
     }
 
-    /// Puts back what [`Served::snapshot`] gave for `session`, forgetting what was served since.
-    pub fn restore(&self, session: &str, snapshot: Option<Session>) {
+    /// Notes in `undo` the ranges `session` has of `blob` now, unless it holds them already.
+    fn keep(&self, undo: &mut Undo, session: &str, blob: &Hash) {
+        if undo.blobs.iter().any(|(h, _)| h == blob) {
+            return;
+        }
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let before = sessions
+            .get(session)
+            .and_then(|s| s.blobs.get(blob).cloned());
+        undo.blobs.push((*blob, before));
+    }
+
+    /// Takes back what the `read` of `undo` recorded for `session`, keeping what earlier calls
+    /// recorded. When a forget ran since [`Served::begin`], the session is dropped instead: the
+    /// forget came from a clear or compaction that took the text away (decision 0020).
+    pub fn undo(&self, session: &str, undo: Undo) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        match snapshot {
-            Some(s) => sessions.insert(session.to_string(), s),
-            None => sessions.remove(session),
+        if self.forgets.load(Ordering::SeqCst) != undo.forgets {
+            sessions.remove(session);
+            return;
+        }
+        let Some(s) = sessions.get_mut(session) else {
+            return;
         };
+        for (blob, before) in undo.blobs {
+            match before {
+                Some(ranges) => s.blobs.insert(blob, ranges),
+                None => s.blobs.remove(&blob),
+            };
+        }
     }
 
     /// Drops everything remembered for `session`.
     pub fn forget(&self, session: &str) -> String {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.remove(session);
+        self.forgets.fetch_add(1, Ordering::SeqCst);
         format!("forgot session {session}")
     }
 
@@ -109,13 +147,14 @@ impl Served {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let before = sessions.len();
         sessions.retain(|_, s| s.root != root);
+        self.forgets.fetch_add(1, Ordering::SeqCst);
         format!("forgot {} sessions of {root}", before - sessions.len())
     }
 
     /// The daemon's `read`: per target the source, or one line when `session` was already sent
     /// all of it from the same blob; with the bytes of the whole files the targets resolved to.
     /// `again` and the `cli` session always get the source. The paths of targets the view does
-    /// not hold are added to `missed` (`read::read_many`).
+    /// not hold are added to `missed` (`read::read_many`); what it records is noted in `undo`.
     #[allow(clippy::too_many_arguments)]
     pub fn read(
         &self,
@@ -126,6 +165,7 @@ impl Served {
         repo: &Repo,
         req: &Request,
         missed: &mut Vec<String>,
+        undo: &mut Undo,
     ) -> Result<(String, usize)> {
         read::read_many(store, checkout, repo, req, missed, |r| {
             let hash = &r.file.hash;
@@ -139,6 +179,7 @@ impl Served {
                 );
             }
             let (text, last) = r.render();
+            self.keep(undo, session, hash);
             self.record(session, hash, r.start, last, Instant::now());
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(s) = sessions.get_mut(session) {
@@ -214,6 +255,47 @@ mod tests {
         assert_eq!(s.forget("s"), "forgot session s");
         assert!(!s.is_repeat("s", &A, 1, 10, now));
         assert!(s.is_repeat("t", &A, 1, 10, now));
+    }
+
+    #[test]
+    fn undo_takes_back_one_read_and_keeps_what_earlier_calls_recorded() {
+        let s = Served::default();
+        let now = Instant::now();
+        s.record("s", &A, 1, 10, now);
+        let mut u = s.begin();
+        for (blob, start, end) in [(A, 20, 30), (B, 1, 5), (A, 40, 50)] {
+            s.keep(&mut u, "s", &blob);
+            s.record("s", &blob, start, end, now);
+        }
+        s.undo("s", u);
+        assert!(s.is_repeat("s", &A, 1, 10, now));
+        assert!(!s.is_repeat("s", &A, 20, 30, now));
+        assert!(!s.is_repeat("s", &A, 40, 50, now));
+        assert!(!s.is_repeat("s", &B, 1, 5, now));
+    }
+
+    #[test]
+    fn a_forget_during_a_read_is_not_undone() {
+        // Second look X1: a clear landing while a read records, before its undo, stays a clear;
+        // the undo does not bring back what the session had before it.
+        for by_worktree in [false, true] {
+            let s = Served::default();
+            let now = Instant::now();
+            s.record("s", &A, 1, 10, now);
+            let mut u = s.begin();
+            s.keep(&mut u, "s", &A);
+            s.record("s", &A, 20, 30, now);
+            if by_worktree {
+                s.forget_worktree("");
+            } else {
+                s.forget("s");
+            }
+            s.keep(&mut u, "s", &B);
+            s.record("s", &B, 1, 5, now);
+            s.undo("s", u);
+            assert!(!s.is_repeat("s", &A, 1, 10, now), "{by_worktree}");
+            assert!(!s.is_repeat("s", &B, 1, 5, now), "{by_worktree}");
+        }
     }
 
     #[test]
