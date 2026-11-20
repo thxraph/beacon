@@ -7,12 +7,13 @@
 
 use crate::budget::cut;
 use crate::git::{Checkout, Hash, SharedReader};
-use crate::locate::{file_text, worktree};
+use crate::locate::{file_text_in, worktree};
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 /// A `schema` request: a table or column name, and an optional budget.
@@ -21,16 +22,28 @@ pub struct Query {
     pub name: String,
     #[serde(default)]
     pub budget: Option<usize>,
+    /// The largest budget, after the default is worked out (MCP calls; decision 0045).
+    #[serde(default)]
+    pub cap: Option<usize>,
 }
 
-/// Per worktree root: the schema, which knows the files (paths and blobs) it was parsed from.
+/// Per worktree root: the parsed schema, which knows the files (paths and blobs) it was parsed
+/// from and whether they were read as migrations; and the dump discovery picked among the
+/// dump-named files (their paths and blobs, and the index of the one picked).
 #[derive(Default)]
-pub struct Cache(HashMap<String, Schema>);
+pub struct Cache {
+    parsed: HashMap<String, (bool, Schema)>,
+    dumps: HashMap<String, (Files, Option<usize>)>,
+}
+
+/// Files by path and blob, in order.
+type Files = Vec<(String, Hash)>;
 
 impl Cache {
     /// Drops the worktree's parsed schema.
     pub fn forget(&mut self, root: &str) {
-        self.0.remove(root);
+        self.parsed.remove(root);
+        self.dumps.remove(root);
     }
 }
 
@@ -48,120 +61,343 @@ pub fn schema(
         .profile
         .as_ref()
         .and_then(|l| l.profile.schema.source.as_deref());
-    let (sources, head) = match source {
+    let found = match source {
         Some(source) => {
             let path = pointer::normalize(source);
             let f = files
                 .iter()
                 .find(|f| f.path == path)
                 .ok_or_else(|| anyhow!("schema source {path} is not a file in this worktree"))?;
-            (vec![f], String::new())
+            Found {
+                files: vec![f],
+                head: String::new(),
+                migrations: false,
+            }
         }
-        None => discover(&files, repo)?,
+        None => discover(&files, repo, checkout, cache)?,
     };
-    let parsed = cache.get(checkout, &sources)?;
-    let answer = parsed.answer(&q.name, q.budget.unwrap_or(repo.budget()));
-    Ok(crate::locate::noted(&head, answer))
+    let parsed = cache.get(checkout, &found.files, found.migrations)?;
+    let budget = crate::budget::capped(q.budget.unwrap_or(repo.budget()), q.cap);
+    let answer = if parsed.tables.is_empty() {
+        // Not "no table matches", which reads as "the table does not exist" (seventh audit L4).
+        match found.files.as_slice() {
+            [one] => format!("no CREATE TABLE statement was understood in {}", one.path),
+            many => format!(
+                "no CREATE TABLE statement was understood in the {} files read",
+                many.len()
+            ),
+        }
+    } else {
+        parsed.answer(&q.name, budget)
+    };
+    Ok(crate::locate::noted(&found.head, answer))
 }
 
-/// Folder names whose `.sql` files are migrations.
-const MIGRATION_FOLDERS: &[&str] = &["migrations", "migration", "drizzle"];
-/// Words in the name of a `.sql` file that holds the whole schema.
-const DUMP_WORDS: &[&str] = &["schema", "structure", "dump"];
+/// The files a schema is read from, the line saying what they are, and whether they are
+/// migrations (each read up to its down section).
+struct Found<'a> {
+    files: Vec<&'a File>,
+    head: String,
+    migrations: bool,
+}
 
-/// The schema's files when the profile names none, with the line saying what was read
-/// (decision 0045): the one `.sql` file outside migration folders whose name holds `schema`,
-/// `structure` or `dump`; else every `.sql` file under a folder named `migrations`,
-/// `migration` or `drizzle`, in path order, down migrations (`down.sql`, `*.down.sql`,
-/// `*_down.sql`) left out. Files the profile never indexes are not looked at.
-fn discover<'a>(files: &'a [File], repo: &Repo) -> Result<(Vec<&'a File>, String)> {
-    let name = |f: &File| f.path.rsplit('/').next().unwrap_or_default().to_lowercase();
-    // The migration folder holding the file, as a path.
-    let root = |f: &File| {
-        let dirs: Vec<&str> = f.path.split('/').collect();
-        let at = dirs[..dirs.len() - 1]
-            .iter()
-            .position(|d| MIGRATION_FOLDERS.contains(&d.to_lowercase().as_str()))?;
-        Some(dirs[..=at].join("/"))
+/// Folders whose `.sql` files are migrations for `schema` only, besides
+/// [`crate::filekind::MIGRATION_DIRS`]: Drizzle's output folder. Not a migration folder for
+/// the index, whose file kinds it would change.
+const SCHEMA_MIGRATION_DIRS: &[&str] = &["drizzle"];
+/// Folders inside a migration folder that hold down migrations.
+const DOWN_DIRS: &[&str] = &["down", "undo", "rollback", "revert"];
+/// Words, whole in a `.sql` file's name, of a file that holds the whole schema.
+const DUMP_WORDS: &[&str] = &["schema", "structure", "dump"];
+/// Most migration folders the first line names.
+const HEAD_ROOTS: usize = 3;
+
+/// Whether `path` names a schema dump: a `.sql` file with `schema`, `structure` or `dump` as a
+/// whole word of its name (`db/schema.sql`, `structure_dump.sql`, not
+/// `seed_infrastructure.sql`). Discovery and `beacon init` share it (decision 0045).
+pub fn dump_named(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let Some(stem) = name
+        .strip_suffix(".sql")
+        .or_else(|| name.strip_suffix(".SQL"))
+    else {
+        return false;
     };
+    stem.split(|c: char| !c.is_ascii_alphabetic())
+        .any(|w| DUMP_WORDS.iter().any(|d| w.eq_ignore_ascii_case(d)))
+}
+
+/// Of the texts, the index of the one with the most `CREATE TABLE` statements understood, if
+/// it has at least `least`; the first of those with most on a tie. Discovery and `beacon init`
+/// share it.
+pub fn most_tables<'t>(texts: impl IntoIterator<Item = &'t str>, least: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (i, text) in texts.into_iter().enumerate() {
+        let n = parse(text).table_count();
+        if n >= least.max(1) && best.is_none_or(|(_, b)| n > b) {
+            best = Some((i, n));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// The schema's files when the profile names none (decision 0045). Only files `locate` could
+/// return are looked at: not excluded by the profile (`never_index`, `exclude.search`), and
+/// not under a `vendor` folder or a folder the index treats as generated (`node_modules`,
+/// `dist`, `build`, `target`).
+///
+/// 1. Of the dump-named files ([`dump_named`]) outside migration folders, the one with the
+///    most `CREATE TABLE` statements, at least one ([`most_tables`]).
+/// 2. Else every `.sql` file under a migration folder, in version order ([`natural`]), each
+///    read up to its down section; down migrations are left out and counted: files under a
+///    `down`, `undo`, `rollback` or `revert` folder inside it, Flyway's undo files `U<n>__…`,
+///    and `down.sql`, `*.down.sql` or `*_down.sql` beside their up twin (`up.sql`,
+///    `*.up.sql`, `*_up.sql` or the same name without the suffix).
+/// 3. Else an error saying where it looked and which key to set.
+fn discover<'a>(
+    files: &'a [File],
+    repo: &Repo,
+    checkout: &Checkout,
+    cache: &mut Cache,
+) -> Result<Found<'a>> {
     let mut dumps = Vec::new();
-    let mut migrations = Vec::new();
+    // (file, its migration folder, its folder, its stem lower case)
+    let mut migrations: Vec<(&File, String, &str, String)> = Vec::new();
     for f in files {
-        let file = name(f);
-        if !file.ends_with(".sql") || repo.never_indexed(&f.path) {
+        let is_sql = f
+            .path
+            .rsplit_once('.')
+            .is_some_and(|(_, e)| e.eq_ignore_ascii_case("sql"));
+        if !is_sql || repo.never_indexed(&f.path) || repo.hidden(&f.path) {
             continue;
         }
-        if let Some(root) = root(f) {
-            let stem = &file[..file.len() - 4];
-            if !(stem == "down" || stem.ends_with(".down") || stem.ends_with("_down")) {
-                migrations.push((f, root));
+        let dirs: Vec<&str> = f.path.split('/').collect();
+        let (dirs, name) = dirs.split_at(dirs.len() - 1);
+        let lower: Vec<String> = dirs.iter().map(|d| d.to_lowercase()).collect();
+        if lower
+            .iter()
+            .any(|d| d == "vendor" || crate::filekind::GENERATED_DIRS.contains(&d.as_str()))
+        {
+            continue;
+        }
+        let root = lower.iter().position(|d| {
+            crate::filekind::MIGRATION_DIRS.contains(&d.as_str())
+                || SCHEMA_MIGRATION_DIRS.contains(&d.as_str())
+        });
+        match root {
+            Some(at) => {
+                let folder = &f.path[..f.path.len() - name[0].len()];
+                let stem = name[0][..name[0].len() - 4].to_lowercase();
+                let down_dir = lower[at + 1..]
+                    .iter()
+                    .any(|d| DOWN_DIRS.contains(&d.as_str()));
+                let stem = if down_dir { String::new() } else { stem };
+                migrations.push((f, dirs[..=at].join("/"), folder, stem));
             }
-        } else if DUMP_WORDS.iter().any(|w| file.contains(w)) {
-            dumps.push(f);
+            None if dump_named(&f.path) => dumps.push(f),
+            None => {}
         }
     }
     let unset = "the profile names no [schema] source";
-    if let [one] = dumps.as_slice() {
-        return Ok((vec![*one], format!("{unset}; read {}", one.path)));
+    if let Some(i) = cache.dump(checkout, &dumps)? {
+        return Ok(Found {
+            files: vec![dumps[i]],
+            head: format!("{unset}; read {}", dumps[i].path),
+            migrations: false,
+        });
     }
-    if !migrations.is_empty() {
-        migrations.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-        let mut roots: Vec<&str> = migrations.iter().map(|(_, r)| r.as_str()).collect();
+    // Down migrations: an empty stem marks one under a down folder.
+    let ups: std::collections::HashSet<(&str, &str)> = migrations
+        .iter()
+        .map(|(_, _, folder, stem)| (*folder, stem.as_str()))
+        .collect();
+    let twin = |folder: &str, stem: &str| {
+        let has = |s: &str| ups.contains(&(folder, s));
+        if stem == "down" {
+            return has("up");
+        }
+        [".down", "_down"].iter().any(|suffix| {
+            stem.strip_suffix(suffix).is_some_and(|base| {
+                has(base) || has(&format!("{base}{}", suffix.replace("down", "up")))
+            })
+        })
+    };
+    let flyway_undo = |stem: &str| {
+        stem.strip_prefix('u').is_some_and(|rest| {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && rest[digits..].starts_with("__")
+        })
+    };
+    let total = migrations.len();
+    let mut ups: Vec<(&File, String)> = migrations
+        .iter()
+        .filter(|(_, _, folder, stem)| {
+            !(stem.is_empty() || flyway_undo(stem) || twin(folder, stem))
+        })
+        .map(|(f, root, _, _)| (*f, root.clone()))
+        .collect();
+    if !ups.is_empty() {
+        ups.sort_by(|a, b| natural(&a.0.path, &b.0.path));
+        let mut roots: Vec<&str> = ups.iter().map(|(_, r)| r.as_str()).collect();
         roots.sort_unstable();
         roots.dedup();
-        let head = format!(
-            "{unset}; read the {} migration files under {} in path order",
-            migrations.len(),
-            roots.join(", ")
+        let mut named = roots[..roots.len().min(HEAD_ROOTS)].join(", ");
+        if roots.len() > HEAD_ROOTS {
+            named.push_str(&format!(" and {} more folders", roots.len() - HEAD_ROOTS));
+        }
+        let n = ups.len();
+        let mut head = format!(
+            "{unset}; read {n} migration {} under {named} in version order",
+            if n == 1 { "file" } else { "files" }
         );
-        return Ok((migrations.into_iter().map(|(f, _)| f).collect(), head));
-    }
-    if !dumps.is_empty() {
-        let paths: Vec<&str> = dumps.iter().map(|f| f.path.as_str()).collect();
-        bail!(
-            "{unset}, and several files could be the schema: {}; set [schema] source in the profile to one (docs/profile.md)",
-            paths.join(", ")
-        );
+        let down = total - n;
+        if down > 0 {
+            head.push_str(&format!(
+                ", {down} down {} left out",
+                if down == 1 { "migration" } else { "migrations" }
+            ));
+        }
+        return Ok(Found {
+            files: ups.into_iter().map(|(f, _)| f).collect(),
+            head,
+            migrations: true,
+        });
     }
     bail!(
-        "{unset}, and none was found: no .sql file named with schema, structure or dump, and no .sql file under a migrations, migration or drizzle folder; set [schema] source in the profile (docs/profile.md)"
+        "{unset}, and none was found: no .sql file named with the word schema, structure or dump holding a CREATE TABLE, and no .sql file under a migrations, migration or drizzle folder (vendored, generated and excluded files left out); set [schema] source in the profile (docs/profile.md)"
     )
 }
 
+/// `a` and `b` compared byte by byte, but with runs of digits compared as numbers, so that
+/// `V2__x.sql` comes before `V10__x.sql`; timestamps of one length order as before.
+fn natural(a: &str, b: &str) -> Ordering {
+    let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
+    loop {
+        match (x.first(), y.first()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let n = x.iter().take_while(|c| c.is_ascii_digit()).count();
+                let m = y.iter().take_while(|c| c.is_ascii_digit()).count();
+                let (p, q) = (unpadded(&x[..n]), unpadded(&y[..m]));
+                let o = p.len().cmp(&q.len()).then(p.cmp(q)).then(n.cmp(&m));
+                if o != Ordering::Equal {
+                    return o;
+                }
+                (x, y) = (&x[n..], &y[m..]);
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(d);
+                }
+                (x, y) = (&x[1..], &y[1..]);
+            }
+        }
+    }
+}
+
+/// Digits without their leading zeros.
+fn unpadded(digits: &[u8]) -> &[u8] {
+    let zeros = digits.iter().take_while(|&&c| c == b'0').count();
+    &digits[zeros..]
+}
+
+/// The comment lines that start a migration file's down section: goose, sql-migrate, dbmate
+/// and tern, lower case with single spaces.
+const DOWN_MARKERS: &[&str] = &[
+    "-- +goose down",
+    "-- +migrate down",
+    "-- migrate:down",
+    "---- create above / drop below ----",
+];
+
+/// `text` up to the line that starts its down section, if one does.
+fn up_part(text: &str) -> &str {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if t.starts_with("--") {
+            let t = t
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if DOWN_MARKERS.contains(&t.as_str()) {
+                return &text[..at];
+            }
+        }
+        at += line.len();
+    }
+    text
+}
+
 impl Cache {
-    fn get(&mut self, checkout: &Checkout, sources: &[&File]) -> Result<&Schema> {
-        let fresh = self.0.get(&checkout.root).is_some_and(|s| {
-            s.files.len() == sources.len()
+    /// The index in `dumps` of the dump to read ([`most_tables`]), worked out again only when
+    /// the dump-named files change.
+    fn dump(&mut self, checkout: &Checkout, dumps: &[&File]) -> Result<Option<usize>> {
+        let key: Files = dumps.iter().map(|f| (f.path.clone(), f.hash)).collect();
+        if let Some((k, picked)) = self.dumps.get(&checkout.root)
+            && *k == key
+        {
+            return Ok(*picked);
+        }
+        let texts = texts(checkout, dumps, false)?;
+        let picked = most_tables(texts.iter().map(String::as_str), 1);
+        self.dumps.insert(checkout.root.clone(), (key, picked));
+        Ok(picked)
+    }
+
+    fn get(&mut self, checkout: &Checkout, sources: &[&File], migrations: bool) -> Result<&Schema> {
+        let fresh = self.parsed.get(&checkout.root).is_some_and(|(m, s)| {
+            *m == migrations
+                && s.files.len() == sources.len()
                 && s.files
                     .iter()
                     .zip(sources)
                     .all(|((p, h), f)| *p == f.path && *h == f.hash)
         });
         if !fresh {
-            let reader = SharedReader::open(checkout)?.reader();
-            let mut texts = Vec::with_capacity(sources.len());
-            for f in sources {
-                let text = file_text(&reader, f)?.ok_or_else(|| {
-                    anyhow!("{} changed since the last refresh; try again", f.path)
-                })?;
-                texts.push(text);
-            }
+            let texts = texts(checkout, sources, migrations)?;
             let named: Vec<(&str, Hash, &str)> = sources
                 .iter()
                 .zip(&texts)
                 .map(|(f, t)| (f.path.as_str(), f.hash, t.as_str()))
                 .collect();
-            self.0.insert(checkout.root.clone(), parse_files(&named));
+            self.parsed
+                .insert(checkout.root.clone(), (migrations, parse_files(&named)));
         }
-        Ok(&self.0[&checkout.root])
+        Ok(&self.parsed[&checkout.root].1)
     }
+}
+
+/// The files' texts, through one reader and one view of the working tree; with `migrations`,
+/// each up to its down section.
+fn texts(checkout: &Checkout, files: &[&File], migrations: bool) -> Result<Vec<String>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reader = SharedReader::open(checkout)?.reader();
+    let mut worktree = None;
+    files
+        .iter()
+        .map(|f| {
+            let text = file_text_in(&reader, &mut worktree, f)?
+                .ok_or_else(|| anyhow!("{} changed since the last refresh; try again", f.path))?;
+            Ok(if migrations {
+                up_part(&text).to_string()
+            } else {
+                text
+            })
+        })
+        .collect()
 }
 
 /// The tables of one or more schema files, in file order.
 #[derive(Debug, Default)]
 pub struct Schema {
     /// The files read, in order: path and blob.
-    files: Vec<(String, Hash)>,
+    files: Files,
     tables: Vec<Table>,
 }
 
@@ -225,17 +461,19 @@ pub fn parse_files(files: &[(&str, Hash, &str)]) -> Schema {
     for (file, (path, hash, src)) in files.iter().enumerate() {
         s.files.push((path.to_string(), *hash));
         for st in statements(src) {
-            let p = P::new(&st.text);
-            if p.is(0, "create") {
-                s.create(&p, &st, file);
-            } else if p.is(0, "alter") && p.is(1, "table") {
-                s.alter(&p);
-            } else if p.is(0, "drop") && p.is(1, "table") {
-                s.drop(&p);
-            }
+            s.statement(&st, file);
         }
     }
     s
+}
+
+/// The body of the first dollar-quoted string in `text` (`$$ … $$`, `$tag$ … $tag$`).
+fn dollar_body(text: &str) -> Option<&str> {
+    let b = text.as_bytes();
+    let i = (0..b.len()).find(|&i| b[i] == b'$' && dollar_tag(b, i).is_some())?;
+    let n = dollar_tag(b, i)?;
+    let end = dollar_end(text, i, n);
+    (end >= i + 2 * n).then(|| &text[i + n..end - n])
 }
 
 impl Table {
@@ -275,7 +513,90 @@ fn same(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
+impl Cons {
+    /// The columns the constraint names, but for a check, whose expression is kept as text.
+    fn cols_mut(&mut self) -> Option<&mut Vec<String>> {
+        match self {
+            Cons::Pk(cols) | Cons::Unique(cols) | Cons::Fk(cols, _) => Some(cols),
+            Cons::Check(_) => None,
+        }
+    }
+
+    fn names(&mut self, col: &str) -> bool {
+        self.cols_mut()
+            .is_some_and(|cols| cols.iter().any(|c| c.eq_ignore_ascii_case(col)))
+    }
+}
+
+/// `cols` with `old` renamed to `new`.
+fn rename_in(cols: &mut [String], old: &str, new: &str) {
+    for c in cols.iter_mut().filter(|c| c.eq_ignore_ascii_case(old)) {
+        *c = new.to_string();
+    }
+}
+
 impl Schema {
+    /// Reads one statement: the four kinds, and the statements inside a `DO` block's body,
+    /// which Drizzle uses to guard foreign keys (seventh audit L13).
+    fn statement(&mut self, st: &Stmt, file: usize) {
+        let p = P::new(&st.text);
+        if p.is(0, "create") {
+            self.create(&p, st, file);
+        } else if p.is(0, "alter") && p.is(1, "table") {
+            self.alter(&p);
+        } else if p.is(0, "drop") && p.is(1, "table") {
+            self.drop(&p);
+        } else if p.is(0, "do")
+            && let Some(body) = dollar_body(&st.text)
+        {
+            for inner in statements(body) {
+                let text = inner.text.trim_start();
+                let text = match text.split_once(char::is_whitespace) {
+                    Some((first, rest)) if first.eq_ignore_ascii_case("begin") => rest,
+                    _ => text,
+                };
+                let inner = Stmt {
+                    text: text.to_string(),
+                    start: st.start,
+                    end: st.end,
+                };
+                self.statement(&inner, file);
+            }
+        }
+    }
+
+    /// Applies `f` to every foreign key, inline or a constraint, that resolves to table `ti`.
+    fn refs_to(&mut self, ti: usize, f: impl Fn(&mut Ref)) {
+        let mut hits = Vec::new();
+        for (u, t) in self.tables.iter().enumerate() {
+            let from = t.schema.as_deref();
+            let to_ti = |r: &Ref| self.resolve(r.schema.as_deref(), &r.name, from) == Some(ti);
+            for (i, c) in t.columns.iter().enumerate() {
+                if c.fk.as_ref().is_some_and(to_ti) {
+                    hits.push((u, Some(i), 0));
+                }
+            }
+            for (k, c) in t.cons.iter().enumerate() {
+                if matches!(c, Cons::Fk(_, r) if to_ti(r)) {
+                    hits.push((u, None, k));
+                }
+            }
+        }
+        for (u, col, k) in hits {
+            let t = &mut self.tables[u];
+            let r = match col {
+                Some(i) => t.columns[i].fk.as_mut(),
+                None => match &mut t.cons[k] {
+                    Cons::Fk(_, r) => Some(r),
+                    _ => None,
+                },
+            };
+            if let Some(r) = r {
+                f(r);
+            }
+        }
+    }
+
     /// The table a reference names. With a schema: that schema's table, else an unqualified
     /// one. Without: the one in `from`'s schema, else the first of that name.
     fn resolve(&self, schema: Option<&str>, name: &str, from: Option<&str>) -> Option<usize> {
@@ -308,7 +629,8 @@ impl Schema {
             return None;
         }
         i += 1;
-        if p.is(i, "if") {
+        let if_not_exists = p.is(i, "if");
+        if if_not_exists {
             i += 3;
         }
         let (schema, name) = p.name(&mut i)?;
@@ -341,6 +663,8 @@ impl Schema {
         match self.tables.iter().position(|o| {
             o.name.eq_ignore_ascii_case(&t.name) && same(o.schema.as_deref(), t.schema.as_deref())
         }) {
+            // A replayed `CREATE TABLE IF NOT EXISTS` keeps the table (seventh audit L8).
+            Some(_) if if_not_exists => {}
             Some(o) => self.tables[o] = t,
             None => self.tables.push(t),
         }
@@ -357,8 +681,8 @@ impl Schema {
         }
         let (schema, name) = p.name(&mut i)?;
         let ti = self.resolve(schema.as_deref(), &name, None)?;
-        let t = &mut self.tables[ti];
         for (a, b) in p.items(i, p.k.len()) {
+            let t = &mut self.tables[ti];
             if p.is(a, "add") {
                 let mut j = a + 1;
                 if p.starts_cons(j) {
@@ -373,7 +697,10 @@ impl Schema {
                 if p.is(j, "if") {
                     j += 3;
                 }
-                if let Some((col, cons)) = p.column(j, b) {
+                // A column the table has is not added twice (`ADD COLUMN IF NOT EXISTS`).
+                if let Some((col, cons)) = p.column(j, b)
+                    && t.column(&col.name).is_none()
+                {
                     t.columns.push(col);
                     for c in cons {
                         t.add(c);
@@ -404,13 +731,17 @@ impl Schema {
                 if p.is(j, "if") {
                     j += 2;
                 }
+                // The column and the constraints that name it go (seventh audit L7).
                 if let Some(name) = p.ident(j) {
                     t.columns.retain(|c| !c.name.eq_ignore_ascii_case(&name));
+                    t.cons.retain_mut(|c| !c.names(&name));
                 }
             } else if p.is(a, "rename") {
+                // Foreign keys to the table or column follow the new name (seventh audit L7).
                 if p.is(a + 1, "to") {
-                    if let Some(name) = p.ident(a + 2) {
-                        t.name = name;
+                    if let Some(new) = p.ident(a + 2) {
+                        self.refs_to(ti, |r| r.name = new.clone());
+                        self.tables[ti].name = new;
                     }
                     continue;
                 }
@@ -419,7 +750,13 @@ impl Schema {
                     (p.ident(j), p.is(j + 1, "to"), p.ident(j + 2))
                     && let Some(col) = t.column(&old)
                 {
-                    col.name = new;
+                    col.name = new.clone();
+                    for c in &mut t.cons {
+                        if let Some(cols) = c.cols_mut() {
+                            rename_in(cols, &old, &new);
+                        }
+                    }
+                    self.refs_to(ti, |r| rename_in(&mut r.cols, &old, &new));
                 }
             }
         }
@@ -649,7 +986,7 @@ struct Stmt {
     end: usize,
 }
 
-/// The index just past the quote closing the one at `i` (`''` or `""` is an escaped quote; in
+/// The index just past the quote closing the one at `i` (`''`, `""` or ` `` ` is an escaped quote; in
 /// an escape string `E'…'` a backslash escapes the next character).
 fn quoted_end(b: &[u8], i: usize, q: u8) -> usize {
     let escapes =
@@ -738,7 +1075,7 @@ fn statements(src: &str) -> Vec<Stmt> {
             start = line;
         }
         let end = match c {
-            b'\'' | b'"' => quoted_end(b, i, c),
+            b'\'' | b'"' | b'`' => quoted_end(b, i, c),
             b'$' => dollar_tag(b, i).map_or(i + 1, |n| dollar_end(src, i, n)),
             _ => i + 1,
         };
@@ -877,13 +1214,15 @@ impl<'a> P<'a> {
             let s = i;
             let mut w = String::new();
             let kind = match c {
-                b'"' => {
+                // `"name"`, or MySQL's and SQLite's `` `name` `` (seventh audit L4).
+                b'"' | b'`' => {
                     i = quoted_end(b, i, c);
                     let inner = &t[s + 1..i.max(s + 1)];
+                    let q = char::from(c);
                     w = inner
-                        .strip_suffix('"')
+                        .strip_suffix(q)
                         .unwrap_or(inner)
-                        .replace("\"\"", "\"");
+                        .replace(&format!("{q}{q}"), &q.to_string());
                     K::Quoted
                 }
                 b'\'' => {

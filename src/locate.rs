@@ -29,6 +29,9 @@ pub struct Query {
     pub module: Option<String>,
     #[serde(default)]
     pub budget: Option<usize>,
+    /// The largest budget, after the default is worked out (MCP calls; decision 0045).
+    #[serde(default)]
+    pub cap: Option<usize>,
 }
 
 /// Pointers (or docs sections) one file may get from the text stage.
@@ -127,7 +130,17 @@ fn within(repo: &Repo, all: &[File], name: &str) -> (Within, String) {
     } else {
         format!("no module named {name}")
     };
-    if let Some(dir) = crate::modules::folder(name)
+    // A module's member folder is that module, as `pack` reads it: its other folders and test
+    // files belong to it too (seventh audit L6).
+    let dir = crate::modules::folder(name);
+    if let Some(m) = dir
+        .as_deref()
+        .and_then(|d| crate::modules::with_folder(&repo.modules, d))
+    {
+        let note = format!("{missing}; answered for the module {}", m.name);
+        return (Within::Module(m.name.clone()), note);
+    }
+    if let Some(dir) = dir
         && all.iter().any(|f| crate::modules::under(&f.path, &dir))
     {
         let note = format!("{missing}; answered for the folder {dir}");
@@ -236,7 +249,7 @@ pub(crate) fn scope(
     lap.lap("scope");
     Ok(Scope {
         terms,
-        budget: q.budget.unwrap_or(repo.budget()),
+        budget: crate::budget::capped(q.budget.unwrap_or(repo.budget()), q.cap),
         files,
         by_blob,
         long,

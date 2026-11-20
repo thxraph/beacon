@@ -30,6 +30,9 @@ pub struct Target {
     pub target: String,
     #[serde(default)]
     pub budget: Option<usize>,
+    /// The largest budget, after the default is worked out (MCP calls; decision 0045).
+    #[serde(default)]
+    pub cap: Option<usize>,
 }
 
 /// Which files import which, for one worktree's view.
@@ -465,7 +468,7 @@ pub fn impact_with(
     symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
     t: &Target,
 ) -> Result<String> {
-    let budget = t.budget.unwrap_or(repo.budget());
+    let budget = crate::budget::capped(t.budget.unwrap_or(repo.budget()), t.cap);
     if t.target.trim() == CHANGED {
         return changed::changed(store, checkout, repo, graph, symbols, budget);
     }

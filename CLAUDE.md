@@ -193,7 +193,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
 - `tests/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
-- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon, with answers capped to Claude Code's limit (`MAX_MCP_OUTPUT_TOKENS`).
+- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon, with a `cap` on every call's budget for Claude Code's limit (`MAX_MCP_OUTPUT_TOKENS`) and a last-resort cut.
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
 - `assets/claude-md-section.md`: the section `beacon init` offers for the user's `CLAUDE.md` (decision 0042), written between `<!-- beacon:start -->` and `<!-- beacon:end -->`.
 - `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger, notes, the hooks' touch log and task packs; `beacon ledger`'s report.
@@ -228,7 +228,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/store.rs`: sync tests against throwaway git repos.
 - `tests/speed.rs`: ignored timing tests that print the daemon's trace on two generated repos.
 - `tests/prune.rs`: prune tests against throwaway git repos.
-- `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, or without one a dump or the SQL migrations found in the view, the parsed tables kept in memory per worktree and blobs, and the three kinds of answer.
+- `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, or without one a dump or the SQL migrations found in the view (version order, down sections and files left out), the dump rule `init` shares, the parsed tables kept in memory per worktree and blobs, and the three kinds of answer.
 - `tests/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).
-- `tests/lenient.rs`: decision 0045 on throwaway repos: `locate --module` and `pack` with names that are no module, the MCP answer cap with and without `MAX_MCP_OUTPUT_TOKENS`, schema discovery from migrations and dumps, a handoff given a module.
+- `tests/lenient.rs`: decision 0045 on throwaway repos: `locate --module` and `pack` with names that are no module, the MCP answer cap with and without `MAX_MCP_OUTPUT_TOKENS`, schema discovery from migrations and dumps, a handoff given a module, and one test per seventh-audit finding (L1 to L13).
 - `tests/fixtures/schema/`: a synthetic pg_dump-style dump and a hand-written schema file.

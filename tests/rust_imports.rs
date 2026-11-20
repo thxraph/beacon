@@ -47,6 +47,7 @@ fn ask(store: &Store, c: &Checkout, repo: &Repo, graph: &Graph, target: &str) ->
     let t = Target {
         target: target.to_string(),
         budget: None,
+        ..Default::default()
     };
     impact(store, c, repo, graph, &t).unwrap()
 }

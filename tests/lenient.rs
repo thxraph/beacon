@@ -4,6 +4,8 @@
 
 mod common;
 
+use beacon::modules::{Module, close};
+use beacon::schema::{dump_named, parse_files};
 use common::{Guard, exe, git, stdout, write};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -98,14 +100,21 @@ fn a_module_that_is_no_module_answers_for_a_folder_a_close_module_or_the_whole_r
     let out = locate("@acme/web", "code");
     assert!(out.starts_with("apps/web/src/page.ts:"), "{out}");
 
-    // A folder of the view.
+    // A module's member folder is the module, as `pack` reads it; any other folder of the view
+    // is that folder.
     let out = locate("apps/web", "code");
     assert_eq!(
         first(&out),
-        "no module named apps/web; answered for the folder apps/web"
+        "no module named apps/web; answered for the module @acme/web"
     );
     assert!(out.contains("pageStyle"), "{out}");
     assert!(all_under(&out, &["apps/web/"]), "{out}");
+    let out = locate("packages", "code");
+    assert_eq!(
+        first(&out),
+        "no module named packages; answered for the folder packages"
+    );
+    assert!(all_under(&out, &["packages/"]), "{out}");
     let out = locate("docs", "docs");
     assert_eq!(
         first(&out),
@@ -260,10 +269,10 @@ fn answers_over_mcp_stay_within_claude_codes_limit() {
     let guard = Guard(home.clone());
     let read = json!({"target": "src/big.ts", "budget": 40000, "again": true});
 
-    // The default limit, 25,000 tokens: 50,000 bytes at 2 characters a token, the budget cut
-    // to 11,250 with its note saying where the rest is.
+    // The default limit, 25,000 tokens: 37,500 bytes at 1.5 bytes a token, the budget cut to
+    // 8,437 with its note saying where the rest is.
     let out = &mcp(&repo, &home, None, &[("read", read.clone())])[0];
-    assert!(out.len() > 40_000 && out.len() <= 50_000, "{}", out.len());
+    assert!(out.len() > 33_000 && out.len() <= 37_500, "{}", out.len());
     let last = out.lines().last().unwrap();
     assert!(
         last.starts_with("… ")
@@ -274,13 +283,14 @@ fn answers_over_mcp_stay_within_claude_codes_limit() {
 
     // `MAX_MCP_OUTPUT_TOKENS` sets another limit.
     let out = &mcp(&repo, &home, Some("4000"), &[("read", read.clone())])[0];
-    assert!(out.len() <= 8_000 && out.len() > 6_000, "{}", out.len());
+    assert!(out.len() <= 6_000 && out.len() > 5_000, "{}", out.len());
     assert!(
         out.lines().last().unwrap().ends_with("-3000 for the rest)"),
         "{out}"
     );
 
-    // A budget the profile sets past the limit: the answer is cut on a line, saying so.
+    // A budget the profile sets past the limit is held to the cap by the daemon itself, so
+    // `read` cuts with its own note.
     write(&repo, ".beacon.toml", "[budgets]\nanswer = 100000\n");
     let out = &mcp(
         &repo,
@@ -288,17 +298,63 @@ fn answers_over_mcp_stay_within_claude_codes_limit() {
         Some("4000"),
         &[("read", json!({"target": "src/big.ts", "again": true}))],
     )[0];
-    assert!(out.len() <= 8_000, "{}", out.len());
-    let (body, last) = out.rsplit_once('\n').unwrap();
-    assert_eq!(
-        last,
-        "… cut at 1800 tokens to fit Claude Code's limit; ask for less: a line range, a #section, a symbol or a smaller budget"
+    assert!(out.len() <= 6_000, "{}", out.len());
+    assert!(
+        out.lines().last().unwrap().ends_with("-3000 for the rest)"),
+        "{out}"
     );
-    assert!(body.ends_with("\";"), "cut on a whole line: {body}");
 
     // The command line keeps its budgets.
     let out = ok(&repo, &home, &["read", "src/big.ts", "--budget", "40000"]);
     assert!(out.len() > 150_000, "{}", out.len());
+
+    drop(guard);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn l1_the_cap_reaches_the_daemon_so_nothing_is_cut_after_dedup_recorded_it() {
+    // Four files of about 30 KB and a profile budget under the cap: four targets with no
+    // budget get four times it, 16,000, over the room.
+    let file = |name: &str| -> String {
+        (1..=500)
+            .map(|i| format!("export const {name}{i:04} = \"{}\";\n", "y".repeat(36)))
+            .collect()
+    };
+    let files: Vec<(String, String)> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|n| (format!("src/{n}.ts"), file(n)))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let (dir, repo, home) = setup("dedup", &refs);
+    let guard = Guard(home.clone());
+    write(&repo, ".beacon.toml", "[budgets]\nanswer = 4000\n");
+    let out = mcp(
+        &repo,
+        &home,
+        None,
+        &[
+            (
+                "read",
+                json!({"targets": ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"]}),
+            ),
+            ("read", json!({"target": "src/c.ts:400-402"})),
+            ("read", json!({"target": "src/d.ts:1-2"})),
+        ],
+    );
+    assert!(out[0].len() <= 37_500, "{}", out[0].len());
+    assert!(!out[0].contains("cut here"), "the daemon cut it itself");
+    let last = out[0].lines().last().unwrap();
+    assert!(
+        last.starts_with("… ") && last.contains("more left out (budget 8437)"),
+        "{last}"
+    );
+    // Lines past `read`'s own cut were never recorded as sent.
+    assert!(out[1].contains("export const c0400"), "{}", out[1]);
+    assert!(out[2].contains("export const d0001"), "{}", out[2]);
 
     drop(guard);
     let _ = std::fs::remove_dir_all(dir);
@@ -322,11 +378,11 @@ fn schema_without_a_source_reads_a_dump_or_the_migrations() {
     let guard = Guard(home.clone());
     let hash = &git(&repo, &["hash-object", "apps/api/drizzle/0000_init.sql"])[..7];
 
-    // The migrations in path order, the down one left out.
+    // The migrations in version order, the down one beside its up twin left out.
     assert_eq!(
         ok(&repo, &home, &["schema", "child"]),
         format!(
-            "the profile names no [schema] source; read the 2 migration files under apps/api/drizzle in path order\n\
+            "the profile names no [schema] source; read 2 migration files under apps/api/drizzle in version order, 1 down migration left out\n\
              apps/api/drizzle/0000_init.sql:1-5  child  [{hash}]\n\
              id uuid not null\n\
              display_name text not null\n\
@@ -338,7 +394,7 @@ fn schema_without_a_source_reads_a_dump_or_the_migrations() {
         ok(&repo, &home, &["schema", "old"]).ends_with("\nno table or column matches \"old\"\n")
     );
 
-    // One file named like a dump wins over the migrations.
+    // A dump-named file holding a table wins over the migrations.
     write(
         &repo,
         "db/schema.sql",
@@ -351,34 +407,353 @@ fn schema_without_a_source_reads_a_dump_or_the_migrations() {
     );
     assert!(out.contains("db/schema.sql:1-3  things"), "{out}");
 
-    // Two: neither is taken; without migrations, the error names them.
+    // Several: the one with most tables, the first in path order on a tie.
     write(
         &repo,
         "db/structure.sql",
-        "CREATE TABLE more (id bigint);\n",
+        "CREATE TABLE more (id bigint);\nCREATE TABLE most (id bigint);\n",
     );
-    let out = ok(&repo, &home, &["schema", "child"]);
-    assert!(
-        out.starts_with("the profile names no [schema] source; read the 2 migration"),
-        "{out}"
-    );
-    for f in ["0000_init.sql", "0001_more.sql", "0001_more.down.sql"] {
-        std::fs::remove_file(repo.join("apps/api/drizzle").join(f)).unwrap();
-    }
+    let out = ok(&repo, &home, &["schema", "most"]);
     assert_eq!(
-        failure(&beacon(&repo, &home, &["schema", "child"])),
-        "beacon schema: the profile names no [schema] source, and several files could be the schema: db/schema.sql, db/structure.sql; set [schema] source in the profile to one (docs/profile.md)"
+        first(&out),
+        "the profile names no [schema] source; read db/structure.sql"
     );
 
     // Nothing: where it looked and the key to set.
     std::fs::remove_dir_all(repo.join("db")).unwrap();
+    std::fs::remove_dir_all(repo.join("apps/api/drizzle")).unwrap();
     assert_eq!(
         failure(&beacon(&repo, &home, &["schema", "child"])),
-        "beacon schema: the profile names no [schema] source, and none was found: no .sql file named with schema, structure or dump, and no .sql file under a migrations, migration or drizzle folder; set [schema] source in the profile (docs/profile.md)"
+        "beacon schema: the profile names no [schema] source, and none was found: no .sql file named with the word schema, structure or dump holding a CREATE TABLE, and no .sql file under a migrations, migration or drizzle folder (vendored, generated and excluded files left out); set [schema] source in the profile (docs/profile.md)"
     );
 
     drop(guard);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `beacon schema <name>` in a fresh repo of `files`, with no profile.
+fn schema_of(tag: &str, files: &[(&str, &str)], name: &str) -> String {
+    let (dir, repo, home) = setup(tag, files);
+    let guard = Guard(home.clone());
+    let out = ok(&repo, &home, &["schema", name]);
+    drop(guard);
+    let _ = std::fs::remove_dir_all(dir);
+    out
+}
+
+#[test]
+fn l2_migrations_run_in_version_order() {
+    let out = schema_of(
+        "flyway",
+        &[
+            (
+                "db/migration/V1__init.sql",
+                "CREATE TABLE users (id bigint);\n",
+            ),
+            (
+                "db/migration/V2__add_email.sql",
+                "ALTER TABLE users ADD COLUMN email text;\n",
+            ),
+            (
+                "db/migration/V10__email_to_phone.sql",
+                "ALTER TABLE users DROP COLUMN email;\nALTER TABLE users ADD COLUMN phone text;\n",
+            ),
+        ],
+        "users",
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[2..], ["id bigint", "phone text"], "{out}");
+}
+
+#[test]
+fn l3_a_down_section_inside_a_migration_is_not_read() {
+    let out = schema_of(
+        "goose",
+        &[
+            (
+                "migrations/00001_create_users.sql",
+                "-- +goose Up\nCREATE TABLE users (id bigint);\n\n-- +goose Down\nDROP TABLE users;\n",
+            ),
+            (
+                "migrations/00002_email.sql",
+                "-- +migrate Up\nALTER TABLE users ADD COLUMN email text;\n-- +migrate Down\nALTER TABLE users DROP COLUMN email;\n",
+            ),
+            (
+                "migrations/00003_phone.sql",
+                "-- migrate:up\nALTER TABLE users ADD COLUMN phone text;\n-- migrate:down\nDROP TABLE users;\n",
+            ),
+        ],
+        "users",
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[2..],
+        ["id bigint", "email text", "phone text"],
+        "{out}"
+    );
+}
+
+#[test]
+fn l4_backtick_identifiers_and_files_with_no_table() {
+    let src = "CREATE TABLE `users` (\n\t`id` integer PRIMARY KEY NOT NULL,\n\t`na``me` text NOT NULL\n);\n--> statement-breakpoint\nCREATE INDEX `users_name` ON `users` (`na``me`);\nALTER TABLE `users` ADD `email` text;\n";
+    assert_eq!(
+        parse_files(&[("drizzle/0000_init.sql", [0xab; 20], src)]).answer("users", 800),
+        "drizzle/0000_init.sql:1-4  users  [abababa]\nid integer not null\nna`me text not null\nemail text\nprimary key (id)\nindex users_name (`na``me`)"
+    );
+    let out = schema_of(
+        "notable",
+        &[("drizzle/0000_seed.sql", "INSERT INTO users VALUES (1);\n")],
+        "users",
+    );
+    assert_eq!(
+        out,
+        "the profile names no [schema] source; read 1 migration file under drizzle in version order\nno CREATE TABLE statement was understood in drizzle/0000_seed.sql\n"
+    );
+}
+
+#[test]
+fn l5_vendored_generated_and_excluded_migrations_are_left_out() {
+    let (dir, repo, home) = setup(
+        "vendor",
+        &[
+            (
+                "db/migrations/0001_init.sql",
+                "CREATE TABLE users (id bigint);\n",
+            ),
+            (
+                "vendor/github.com/acme/queue/migrations/001_init.sql",
+                "DROP TABLE IF EXISTS users;\n",
+            ),
+            (
+                "node_modules/somepkg/migrations/001.sql",
+                "CREATE TABLE jobs (id bigint);\n",
+            ),
+            (
+                "third/migrations/001.sql",
+                "CREATE TABLE third (id bigint);\n",
+            ),
+        ],
+    );
+    let guard = Guard(home.clone());
+    write(
+        &repo,
+        ".beacon.toml",
+        "[exclude]\nsearch = [\"third/**\"]\n",
+    );
+    let out = ok(&repo, &home, &["schema", "users"]);
+    assert_eq!(
+        first(&out),
+        "the profile names no [schema] source; read 1 migration file under db/migrations in version order"
+    );
+    assert!(
+        out.contains("db/migrations/0001_init.sql:1-1  users"),
+        "{out}"
+    );
+    drop(guard);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn l6_a_member_folder_answers_for_the_whole_module_in_locate_and_pack() {
+    let (dir, repo, home) = setup(
+        "member",
+        &[
+            (
+                "src/modules/cart/total.ts",
+                "export function cartTotal() {}\n",
+            ),
+            (
+                "web/modules/cart/view.ts",
+                "export function cartView() {}\n",
+            ),
+            (
+                "tests/cart/total.test.ts",
+                "test(\"cart total\", () => {});\n",
+            ),
+        ],
+    );
+    let guard = Guard(home.clone());
+    write(
+        &repo,
+        ".beacon.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/modules/*\", \"web/modules/*\"]\ntests = [\"tests/{module}/**\"]\n",
+    );
+    let said = "no module named src/modules/cart; answered for the module cart";
+    let out = ok(
+        &repo,
+        &home,
+        &[
+            "locate",
+            "cart",
+            "--module",
+            "src/modules/cart",
+            "--kind",
+            "tests",
+        ],
+    );
+    assert_eq!(first(&out), said);
+    assert!(out.contains("tests/cart/total.test.ts"), "{out}");
+    let out = ok(
+        &repo,
+        &home,
+        &["locate", "cart", "--module", "src/modules/cart"],
+    );
+    assert!(out.contains("web/modules/cart/view.ts"), "{out}");
+    let out = ok(&repo, &home, &["pack", "src/modules/cart"]);
+    assert_eq!(first(&out), said);
+    drop(guard);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn l7_renames_and_drops_follow_into_constraints_and_foreign_keys() {
+    let src = "CREATE TABLE users (id bigint PRIMARY KEY, email text UNIQUE);\n\
+               CREATE TABLE orders (user_id bigint REFERENCES users(id), FOREIGN KEY (user_id) REFERENCES users(id));\n\
+               ALTER TABLE users RENAME TO accounts;\n\
+               ALTER TABLE accounts RENAME COLUMN id TO account_id;\n\
+               ALTER TABLE orders RENAME COLUMN user_id TO account_id;\n\
+               ALTER TABLE accounts DROP COLUMN email;\n";
+    let s = parse_files(&[("s.sql", [0xab; 20], src)]);
+    assert_eq!(
+        s.answer("accounts", 800),
+        "s.sql:1-1  accounts  [abababa]\naccount_id bigint\nprimary key (account_id)\nreferenced by: orders(account_id)"
+    );
+    assert_eq!(
+        s.answer("orders", 800),
+        "s.sql:2-2  orders  [abababa]\naccount_id bigint -> accounts(account_id)\nforeign key (account_id) -> accounts(account_id)"
+    );
+}
+
+#[test]
+fn l8_if_not_exists_keeps_what_is_there() {
+    let src = "CREATE TABLE users (id bigint);\nALTER TABLE users ADD COLUMN email text;\n\
+               CREATE TABLE IF NOT EXISTS users (id bigint PRIMARY KEY);\n\
+               ALTER TABLE users ADD COLUMN IF NOT EXISTS note text;\n\
+               ALTER TABLE users ADD COLUMN IF NOT EXISTS note text;\n";
+    assert_eq!(
+        parse_files(&[("s.sql", [0xab; 20], src)]).answer("users", 800),
+        "s.sql:1-1  users  [abababa]\nid bigint\nemail text\nnote text"
+    );
+}
+
+#[test]
+fn l9_down_migrations_are_told_by_their_twin_or_their_folder() {
+    let out = schema_of(
+        "downs",
+        &[
+            ("db/migration/V1__init.sql", "CREATE TABLE p (id bigint);\n"),
+            (
+                "db/migration/V2__price_mark_down.sql",
+                "ALTER TABLE p ADD COLUMN discount int;\n",
+            ),
+            (
+                "db/migration/V3__email.sql",
+                "ALTER TABLE p ADD COLUMN email text;\n",
+            ),
+            (
+                "db/migration/undo/V3__email.sql",
+                "ALTER TABLE p DROP COLUMN email;\n",
+            ),
+            (
+                "db/migration/U3__email.sql",
+                "ALTER TABLE p DROP COLUMN email;\n",
+            ),
+            (
+                "db/migration/V4__x_up.sql",
+                "ALTER TABLE p ADD COLUMN x int;\n",
+            ),
+            (
+                "db/migration/V4__x_down.sql",
+                "ALTER TABLE p DROP COLUMN x;\n",
+            ),
+        ],
+        "p",
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        "the profile names no [schema] source; read 4 migration files under db/migration in version order, 3 down migrations left out"
+    );
+    assert_eq!(
+        lines[2..],
+        ["id bigint", "discount int", "email text", "x int"],
+        "{out}"
+    );
+}
+
+#[test]
+fn l10_a_stray_file_whose_name_holds_a_word_does_not_beat_the_migrations() {
+    let out = schema_of(
+        "seed",
+        &[
+            (
+                "db/migrations/0001_init.sql",
+                "CREATE TABLE users (id bigint);\n",
+            ),
+            (
+                "scripts/seed_infrastructure.sql",
+                "INSERT INTO users VALUES (1);\n",
+            ),
+            ("scripts/schema_notes.sql", "-- nothing here\n"),
+        ],
+        "users",
+    );
+    assert!(
+        out.starts_with(
+            "the profile names no [schema] source; read 1 migration file under db/migrations"
+        ),
+        "{out}"
+    );
+    assert!(dump_named("db/schema.sql") && dump_named("structure_dump.SQL"));
+    assert!(!dump_named("scripts/seed_infrastructure.sql") && !dump_named("schema.ts"));
+}
+
+#[test]
+fn l11_close_prefers_a_whole_name_and_reads_backslashes() {
+    let module = |name: &str| Module {
+        name: name.into(),
+        ..Module::default()
+    };
+    let modules = [module("@acme/ui"), module("cart"), module("ui")];
+    assert_eq!(close(&modules, "UI").map(|m| m.name.as_str()), Some("ui"));
+    assert_eq!(
+        close(&modules, "src\\modules\\Cart").map(|m| m.name.as_str()),
+        Some("cart")
+    );
+    // Two at the best rank: none.
+    let two = [module("@a/web"), module("@b/web")];
+    assert!(close(&two, "web").is_none());
+}
+
+#[test]
+fn l12_many_migration_folders_are_named_in_a_bounded_line() {
+    let files: Vec<(String, &str)> = (1..=5)
+        .map(|i| {
+            (
+                format!("svc{i}/migrations/001.sql"),
+                "CREATE TABLE t (id bigint);\n",
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+    let out = schema_of("roots", &refs, "t");
+    assert_eq!(
+        first(&out),
+        "the profile names no [schema] source; read 5 migration files under svc1/migrations, svc2/migrations, svc3/migrations and 2 more folders in version order"
+    );
+}
+
+#[test]
+fn l13_statements_inside_a_do_block_are_read() {
+    let src = "CREATE TABLE \"users\" (\"id\" uuid PRIMARY KEY);\n\
+               CREATE TABLE \"orders\" (\"user_id\" uuid NOT NULL);\n\
+               DO $$ BEGIN\n ALTER TABLE \"orders\" ADD CONSTRAINT \"orders_user_fk\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE no action;\n\
+               EXCEPTION\n WHEN duplicate_object THEN null;\nEND $$;\n";
+    let s = parse_files(&[("s.sql", [0xab; 20], src)]);
+    assert_eq!(
+        s.answer("orders", 800),
+        "s.sql:2-2  orders  [abababa]\nuser_id uuid not null -> users(id)"
+    );
 }
 
 #[test]

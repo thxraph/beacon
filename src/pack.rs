@@ -48,6 +48,8 @@ pub struct Request {
     pub remove: Option<String>,
     pub proposals: Option<bool>,
     pub approve: Option<usize>,
+    /// The largest budget, after the defaults are worked out (MCP calls; decision 0045).
+    pub cap: Option<usize>,
 }
 
 /// Answers one `pack` request; task packs and a module's decisions come from `state`.
@@ -60,18 +62,12 @@ pub fn pack(
     r: &Request,
 ) -> Result<String> {
     let budgets = repo.profile.as_ref().map(|l| &l.profile.budgets);
-    let pack_budget = r
-        .budget
-        .or(budgets.and_then(|b| b.pack))
-        .unwrap_or(PACK_BUDGET);
-    let card_budget = r
-        .budget
-        .or(budgets.and_then(|b| b.card))
-        .unwrap_or(CARD_BUDGET);
-    let task_budget = r
-        .budget
-        .or(budgets.and_then(|b| b.task))
-        .unwrap_or(TASK_BUDGET);
+    let budget = |kind: Option<usize>, default: usize| {
+        crate::budget::capped(r.budget.or(kind).unwrap_or(default), r.cap)
+    };
+    let pack_budget = budget(budgets.and_then(|b| b.pack), PACK_BUDGET);
+    let card_budget = budget(budgets.and_then(|b| b.card), CARD_BUDGET);
+    let task_budget = budget(budgets.and_then(|b| b.task), TASK_BUDGET);
     let cards = cards_dir(home, repo);
     let mut ctx = Ctx::new(store, checkout, repo)?;
     let now = note::now();

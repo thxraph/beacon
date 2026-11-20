@@ -10,7 +10,11 @@ pub enum FileKind {
 }
 
 const LOCKFILES: &[&str] = &["package-lock.json", "pnpm-lock.yaml"];
-const GENERATED_DIRS: &[&str] = &["dist", "build", "node_modules", "target"];
+/// Folders whose files are generated or installed, not written in the repo.
+pub const GENERATED_DIRS: &[&str] = &["dist", "build", "node_modules", "target"];
+/// Folders whose files are migrations (Django, Laravel, Flyway, sea-orm, plain SQL); `schema`
+/// reads the `.sql` files under them (decision 0045).
+pub const MIGRATION_DIRS: &[&str] = &["migration", "migrations"];
 const TEST_DIRS: &[&str] = &["tests", "test", "__tests__"];
 const CODE_EXTS: &[&str] = &[
     "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "sql", "rs", "py", "pyi", "go", "java",
@@ -29,7 +33,7 @@ pub fn classify(path: &str) -> FileKind {
 
     // A `migration` or `migrations` folder (Django, Laravel, Flyway, sea-orm, plain SQL); a
     // file or folder whose name only starts with `migration` is not one (fourth audit L11).
-    if in_dir(&["migration", "migrations"]) {
+    if in_dir(MIGRATION_DIRS) {
         FileKind::Migration
     } else if name.contains(".min.")
         || ext == "lock"

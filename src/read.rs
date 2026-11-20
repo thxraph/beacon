@@ -56,6 +56,10 @@ pub struct Request {
     pub targets: Option<Vec<String>>,
     #[serde(default)]
     pub budget: Option<usize>,
+    /// The largest budget for the whole answer, after the default is worked out (MCP calls;
+    /// decision 0045).
+    #[serde(default)]
+    pub cap: Option<usize>,
 }
 
 impl Request {
@@ -106,16 +110,18 @@ pub fn read_many(
 ) -> Result<(String, usize)> {
     let mut items = req.items()?;
     let view = open(store, checkout)?;
+    let per = repo.budget();
     if items.len() == 1 {
         let mut t = items.remove(0);
-        t.budget = req.budget;
+        t.budget = Some(crate::budget::capped(req.budget.unwrap_or(per), req.cap));
         let r = resolve(&view, repo, &t)?;
         return Ok((serve(&r), r.text.len()));
     }
-    let per = repo.budget();
-    let budget = req
-        .budget
-        .unwrap_or_else(|| (per * items.len()).min(4 * per));
+    let budget = crate::budget::capped(
+        req.budget
+            .unwrap_or_else(|| (per * items.len()).min(4 * per)),
+        req.cap,
+    );
     let mut out = String::new();
     let mut files: Vec<String> = Vec::new();
     let mut bytes = 0;

@@ -71,24 +71,40 @@ pub fn with_folder<'a>(modules: &'a [Module], dir: &str) -> Option<&'a Module> {
         .find(|m| m.members.iter().any(|p| p.strip_suffix('/') == Some(dir)))
 }
 
-/// The one module whose name is close to `name`, if exactly one is (decision 0045): the two
-/// equal, or the last `/` segment of either equal to the other or to its last segment, ignoring
-/// case with `-` and `_` the same. `web` and `apps/web` match `web` and `@shop/web`; `ui_core`
-/// matches `UI-core`.
+/// The module whose name is closest to `name`, if one is (decision 0045). Names are compared
+/// ignoring case with `-` and `_` the same and `\` read as `/`. First the modules whose whole
+/// name equals it; else those where the last `/` segment of either equals the other or its
+/// last segment (`web` and `apps/web` match `web` and `@shop/web`). The rank that finds
+/// modules must find exactly one.
 pub fn close<'a>(modules: &'a [Module], name: &str) -> Option<&'a Module> {
     let forms = |s: &str| {
-        let whole = s.trim().trim_matches('/').to_lowercase().replace('_', "-");
+        let whole = s.trim().replace('\\', "/");
+        let whole = whole.trim_matches('/').to_lowercase().replace('_', "-");
         let last = whole.rsplit('/').next().unwrap_or_default().to_string();
         [whole, last]
     };
     let want = forms(name);
-    let mut found = modules.iter().filter(|m| {
-        forms(&m.name)
-            .iter()
-            .any(|f| !f.is_empty() && want.contains(f))
-    });
-    let one = found.next()?;
-    found.next().is_none().then_some(one)
+    let one = |found: Vec<&'a Module>| match found.as_slice() {
+        [m] => Some(Some(*m)),
+        [] => None,
+        _ => Some(None),
+    };
+    let whole: Vec<&Module> = modules
+        .iter()
+        .filter(|m| !want[0].is_empty() && forms(&m.name)[0] == want[0])
+        .collect();
+    if let Some(found) = one(whole) {
+        return found;
+    }
+    let near: Vec<&Module> = modules
+        .iter()
+        .filter(|m| {
+            forms(&m.name)
+                .iter()
+                .any(|f| !f.is_empty() && want.contains(f))
+        })
+        .collect();
+    one(near).flatten()
 }
 
 /// For each path, the index of the module `module_of` gives it, worked out once for a whole

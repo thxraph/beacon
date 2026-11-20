@@ -1012,6 +1012,7 @@ fn several_targets_in_order_with_a_failing_one_and_path_hash_symbol() {
                 "src/cart.ts#nope".into(),
             ]),
             budget: None,
+            cap: None,
         },
     );
     assert_eq!(
