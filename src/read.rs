@@ -185,6 +185,9 @@ pub struct Resolved {
     text: String,
 }
 
+/// What `read` says after the path of a target that is not in the worktree's view.
+pub(crate) const NOT_A_FILE: &str = "is not a file in this worktree";
+
 /// Resolves the pointer or symbol against the caller's current file and loads its text.
 fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
     let store = v.store;
@@ -201,7 +204,7 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
         v.files
             .iter()
             .find(|f| f.path == path)
-            .ok_or_else(|| anyhow!("{path} is not a file in this worktree"))
+            .ok_or_else(|| anyhow!("{path} {NOT_A_FILE}"))
     };
 
     let listed = |path: &str| tidy(path).is_some_and(|p| v.files.iter().any(|f| f.path == p));

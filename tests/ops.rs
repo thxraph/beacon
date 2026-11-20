@@ -28,6 +28,8 @@ fn command(dir: &Path, home: &Path, refresh_ms: &str, args: &[&str]) -> Command 
         .current_dir(dir)
         .env("BEACON_HOME", home)
         .env("BEACON_REFRESH_MS", refresh_ms)
+        // Files are written here without the hooks: every refresh walks for them (0047).
+        .env("BEACON_WALK_MS", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd

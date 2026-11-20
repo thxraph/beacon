@@ -158,11 +158,13 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
     let action = match tool {
         "Read" => "read",
         "Grep" | "Glob" => "search",
-        "Edit" | "Write" => "edit",
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "edit",
         "Bash" | "PowerShell" => match transcript::category(tool, ti) {
             Category::Read => "read",
             Category::Search => "search",
-            _ => return None,
+            // Any other command may write files: the daemon walks for untracked files after it
+            // (decision 0047).
+            _ => "shell",
         },
         _ => return None,
     };
@@ -173,7 +175,15 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         let base = moved.iter().fold(cwd.to_path_buf(), |b, d| place(&b, d));
         (base, !moved.is_empty(), args)
     });
-    let c = match git::discover_fast(cwd) {
+    // An edited file's worktree, and the folder a shell command's `cd` moved to, come before the
+    // session's folder: a write there is what tells the daemon to walk it (decision 0047).
+    let file = ti["file_path"].as_str().or(ti["notebook_path"].as_str());
+    let acted = match (action, &shell) {
+        ("edit", _) => file.and_then(|f| worktree_of(cwd, f)),
+        (_, Some((base, true, _))) => git::discover_fast(base).ok(),
+        _ => None,
+    };
+    let c = match acted.map_or_else(|| git::discover_fast(cwd), Ok) {
         Ok(c) => c,
         // The session's folder is in no repo: the repo of what the tool touched (M1).
         Err(_) => touched(cwd, tool, ti, shell.as_ref())?,
@@ -191,6 +201,8 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         ("Grep" | "Glob", _) => (given(ti["path"].as_str()).unwrap_or(Some(None)), None),
         ("Edit", _) => (given(ti["file_path"].as_str())?, len(&ti["new_string"])),
         ("Write", _) => (given(ti["file_path"].as_str())?, len(&ti["content"])),
+        ("MultiEdit", _) => (given(file)?, None),
+        ("NotebookEdit", _) => (given(file)?, len(&ti["new_source"])),
         (_, Some((base, _, args))) => {
             let path = arguments(args).find_map(|w| inside(&c, base, w).flatten());
             (Some(path), len(&tr["stdout"]))

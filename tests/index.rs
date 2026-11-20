@@ -2616,7 +2616,7 @@ fn a_long_doc_comment_is_tidied_and_cut() {
 /// Syncs then indexes the worktree at `root`, never reading a path `never` accepts.
 fn sync_index_except(store: &mut Store, root: &Path, never: &dyn Fn(&str) -> bool) -> IndexStats {
     let c = git::discover(root).unwrap();
-    store::sync_except(store, &c, never).unwrap();
+    store::sync_except(store, &c, never, true).unwrap();
     index::index_worktree_except(store, &c, never).unwrap()
 }
 

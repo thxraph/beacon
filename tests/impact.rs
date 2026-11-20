@@ -876,6 +876,8 @@ fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("BEACON_HOME", home)
         .env("BEACON_REFRESH_MS", "0")
+        // Files are written here without the hooks: every refresh walks for them (0047).
+        .env("BEACON_WALK_MS", "0")
         .output()
         .unwrap()
 }

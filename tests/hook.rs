@@ -330,6 +330,12 @@ fn post_tool_records_paths_and_sizes_only() {
         json!({"stdout": "Finished", "stderr": "", "interrupted": false, "isImage": false}),
     );
     post(
+        "MultiEdit",
+        json!({"file_path": app, "edits": [{"old_string": "FILE_CONTENT_MARKER",
+            "new_string": "EDIT_MARKER"}]}),
+        json!({"filePath": app}),
+    );
+    post(
         "mcp__beacon__locate",
         json!({"query": PATTERN}),
         json!([{"type": "text", "text": "src/app.ts:1-1"}]),
@@ -362,6 +368,8 @@ fn post_tool_records_paths_and_sizes_only() {
             row("Write", "edit", Some("docs/new.md"), Some(13)),
             row("Bash", "read", Some("src/app.ts"), Some(CONTENT.len())),
             row("Bash", "search", Some("src"), Some(0)),
+            row("Bash", "shell", None, Some("Finished".len())),
+            row("MultiEdit", "edit", Some("src/app.ts"), None),
             row("Bash", "read", None, Some(CONTENT.len())),
         ]
     );
@@ -1522,6 +1530,20 @@ fn pre_tool_brings_the_worktree_up_to_date_afterwards() {
         &repo,
         "packages/users/src/fresh.ts",
         "export function freshName() {}\n",
+    );
+    // Written by the Write tool: the daemon's next refresh walks for untracked files (0047).
+    let fresh = s(&repo.join("packages/users/src/fresh.ts"));
+    common::hook(
+        &home,
+        "post-tool",
+        &post_input(
+            "f-write",
+            &repo,
+            "Write",
+            json!({"file_path": fresh}),
+            json!({}),
+        ),
+        None,
     );
     // Past the refresh window `init` left.
     std::thread::sleep(std::time::Duration::from_millis(2100));

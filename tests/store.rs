@@ -36,7 +36,7 @@ fn effective(store: &Store, c: &Checkout) -> BTreeMap<String, Hash> {
 }
 
 fn overlay(c: &Checkout) -> BTreeMap<String, Option<Hash>> {
-    git::overlay_with(c, &|_| false, &HashMap::new(), &HashMap::new())
+    git::overlay_with(c, &|_| false, &HashMap::new(), &HashMap::new(), None)
         .unwrap()
         .files
         .into_iter()
@@ -497,7 +497,7 @@ fn never_index_files_are_not_read_by_the_sync() {
     let c = git::discover(&repo).unwrap();
     let mut store = open_store(&dir);
     let never = |p: &str| p.ends_with(".env") || p.ends_with(".pem");
-    let s = store::sync_except(&mut store, &c, &never).unwrap();
+    let s = store::sync_except(&mut store, &c, &never, true).unwrap();
     assert_eq!((s.files_read, s.overlay), (0, 0));
     let view = effective(&store, &c);
     assert!(!view.contains_key("secret.env"));

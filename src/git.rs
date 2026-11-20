@@ -170,11 +170,16 @@ pub struct Overlay {
 /// is left out as a whole. A file whose stat equals its stat in `known` keeps its known hash.
 /// A folder with a proof in `proofs` (from [`Overlay::proofs`] of an earlier call) that still
 /// holds is left out again without being counted.
+///
+/// With `kept` there is no walk for untracked files and no count (decision 0047): the untracked
+/// files are the paths of `kept` (the last overlay's) that the index does not hold and that are
+/// still regular files, and `left_out` and `proofs` stay empty.
 pub fn overlay_with(
     c: &Checkout,
     never: &dyn Fn(&str) -> bool,
     known: &HashMap<String, (Hash, Stat)>,
     proofs: &HashMap<String, Proof>,
+    kept: Option<&[String]>,
 ) -> Result<Overlay> {
     let mut lap = crate::trace::Lap::start();
     let repo = open(c)?;
@@ -208,51 +213,21 @@ pub fn overlay_with(
 
     let mut out = Overlay::default();
     let mut found = collect.found;
-    let mut walk = Untracked::default();
-    let interrupt = AtomicBool::new(false);
-    let main = repo.dirwalk(
-        &index,
-        None::<&str>,
-        &interrupt,
-        walk_options(&repo)?,
-        &mut walk,
-    )?;
-    crate::trace::add("walk_dirs", main.dirwalk.read_dir_calls);
-    crate::trace::add("walk_seen", main.dirwalk.seen_entries);
-    lap.lap("git.walk");
-    crate::trace::add("folders", walk.folders.len());
-    let (mut count_dirs, mut count_seen, mut count_returned, mut rechecked) = (0, 0, 0, 0);
-    let mut untracked = walk.files;
-    let globals = Proof::globals(&repo);
-    for folder in walk.folders {
-        if let Some(proof) = proofs.get(&folder)
-            && proof.holds(&globals)
-        {
-            rechecked += 1;
-            out.proofs.insert(folder.clone(), proof.clone());
-            out.left_out.push(folder);
-            continue;
+    let untracked = match kept {
+        Some(paths) => {
+            let root = Path::new(&c.root);
+            let kept = paths
+                .iter()
+                .filter(|p| index.entry_by_path(p.as_bytes().as_bstr()).is_none())
+                .filter(|p| file_stat(&root.join(p)).is_some())
+                .cloned()
+                .collect();
+            lap.lap("git.kept");
+            kept
         }
-        let mut count = Count::default();
-        let pattern = format!(":(literal){folder}");
-        let opts = walk_options(&repo)?.empty_patterns_match_prefix(true);
-        let walked = repo.dirwalk(&index, [pattern.as_str()], &interrupt, opts, &mut count)?;
-        count_dirs += walked.dirwalk.read_dir_calls;
-        count_seen += walked.dirwalk.seen_entries;
-        count_returned += walked.dirwalk.returned_entries;
-        if count.files.len() > UNTRACKED_FOLDER_LIMIT {
-            let proof = Proof::new(globals.clone(), Path::new(&c.root), &folder, &count.files);
-            out.proofs.insert(folder.clone(), proof);
-            out.left_out.push(folder);
-        } else {
-            untracked.extend(count.files);
-        }
-    }
-    crate::trace::add("count_dirs", count_dirs);
-    crate::trace::add("count_seen", count_seen);
-    crate::trace::add("count_returned", count_returned);
-    crate::trace::add("rechecked", rechecked);
-    lap.lap("git.count");
+        None => walk_untracked(c, &repo, &index, proofs, &mut out)?,
+    };
+    let mut lap = crate::trace::Lap::start();
     crate::trace::add("untracked", untracked.len());
     for path in untracked {
         if !never(&path) {
@@ -290,6 +265,65 @@ pub fn overlay_with(
     crate::trace::add("hashed", out.read);
     lap.lap("git.hash");
     Ok(out)
+}
+
+/// The walk for untracked files and the count of each topmost untracked folder, as
+/// [`overlay_with`] describes: the untracked files kept, with the folders left out and their
+/// proofs put in `out`.
+fn walk_untracked(
+    c: &Checkout,
+    repo: &gix::Repository,
+    index: &gix::index::State,
+    proofs: &HashMap<String, Proof>,
+    out: &mut Overlay,
+) -> Result<Vec<String>> {
+    let mut lap = crate::trace::Lap::start();
+    let mut walk = Untracked::default();
+    let interrupt = AtomicBool::new(false);
+    let main = repo.dirwalk(
+        index,
+        None::<&str>,
+        &interrupt,
+        walk_options(repo)?,
+        &mut walk,
+    )?;
+    crate::trace::add("walk_dirs", main.dirwalk.read_dir_calls);
+    crate::trace::add("walk_seen", main.dirwalk.seen_entries);
+    lap.lap("git.walk");
+    crate::trace::add("folders", walk.folders.len());
+    let (mut count_dirs, mut count_seen, mut count_returned, mut rechecked) = (0, 0, 0, 0);
+    let mut untracked = walk.files;
+    let globals = Proof::globals(repo);
+    for folder in walk.folders {
+        if let Some(proof) = proofs.get(&folder)
+            && proof.holds(&globals)
+        {
+            rechecked += 1;
+            out.proofs.insert(folder.clone(), proof.clone());
+            out.left_out.push(folder);
+            continue;
+        }
+        let mut count = Count::default();
+        let pattern = format!(":(literal){folder}");
+        let opts = walk_options(repo)?.empty_patterns_match_prefix(true);
+        let walked = repo.dirwalk(index, [pattern.as_str()], &interrupt, opts, &mut count)?;
+        count_dirs += walked.dirwalk.read_dir_calls;
+        count_seen += walked.dirwalk.seen_entries;
+        count_returned += walked.dirwalk.returned_entries;
+        if count.files.len() > UNTRACKED_FOLDER_LIMIT {
+            let proof = Proof::new(globals.clone(), Path::new(&c.root), &folder, &count.files);
+            out.proofs.insert(folder.clone(), proof);
+            out.left_out.push(folder);
+        } else {
+            untracked.extend(count.files);
+        }
+    }
+    crate::trace::add("count_dirs", count_dirs);
+    crate::trace::add("count_seen", count_seen);
+    crate::trace::add("count_returned", count_returned);
+    crate::trace::add("rechecked", rechecked);
+    lap.lap("git.count");
+    Ok(untracked)
 }
 
 /// What a left-out folder's count depended on: the more than [`UNTRACKED_FOLDER_LIMIT`]

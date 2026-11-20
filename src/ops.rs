@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 /// Default for `BEACON_REFRESH_MS`.
 const REFRESH_MS: u64 = 2000;
 
+/// Default for `BEACON_WALK_MS`: a refresh walks for untracked files when the last walk is this
+/// old, even with no write the hooks recorded (decision 0047).
+const WALK_MS: u64 = 30_000;
+
 /// The automatic refresh prunes the store at most this often.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
@@ -41,6 +45,8 @@ pub struct Ops {
     /// `<home>/state.db`, opened on the first call to record, for the same reason.
     state: Mutex<Option<State>>,
     window: Duration,
+    /// `BEACON_WALK_MS`: how old the last walk for untracked files may get.
+    walk_every: Duration,
     /// `BEACON_TRACE=1`: one trace line per request in `<home>/daemon.log`.
     trace: bool,
     /// What each session was served by `read`.
@@ -65,6 +71,15 @@ pub(crate) struct Inner {
     pub(crate) store: Store,
     /// Per worktree root: when it was last refreshed and how many times this daemon did it.
     refreshed: HashMap<String, (Instant, u64)>,
+    /// Per worktree root: when its last walk for untracked files started, as an instant and in
+    /// Unix seconds (the time of the hooks' rows).
+    walked: HashMap<String, (Instant, i64)>,
+    walk_every: Duration,
+    /// Set by `setup_walked` for the `setup` it calls.
+    walk_now: bool,
+    /// `<home>/state.db` opened read-only, for the writes the hooks recorded; opened when first
+    /// needed and while there is none.
+    touches: Option<State>,
     /// Per worktree root: its profile and modules.
     repos: HashMap<String, Cached>,
     /// When this daemon last pruned the store.
@@ -133,20 +148,26 @@ impl Graphs {
 }
 
 impl Ops {
-    /// Serves `<home>/index.db`. The refresh window comes from `BEACON_REFRESH_MS`.
+    /// Serves `<home>/index.db`. The refresh window comes from `BEACON_REFRESH_MS`, the age at
+    /// which a walk for untracked files is due from `BEACON_WALK_MS`.
     pub fn open(home: &Path) -> Result<Ops> {
-        let ms = match std::env::var("BEACON_REFRESH_MS") {
-            Ok(v) => v
-                .trim()
-                .parse()
-                .context("BEACON_REFRESH_MS is not a number")?,
-            Err(_) => REFRESH_MS,
+        let ms = |name: &str, default: u64| -> Result<u64> {
+            match std::env::var(name) {
+                Ok(v) => v
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("{name} is not a number")),
+                Err(_) => Ok(default),
+            }
         };
+        let walk_ms = ms("BEACON_WALK_MS", WALK_MS)?;
+        let ms = ms("BEACON_REFRESH_MS", REFRESH_MS)?;
         Ok(Ops {
             home: home.to_path_buf(),
             inner: Mutex::new(None),
             state: Mutex::new(None),
             window: Duration::from_millis(ms),
+            walk_every: Duration::from_millis(walk_ms),
             trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
             served: Default::default(),
             hints: Default::default(),
@@ -238,7 +259,7 @@ impl Ops {
     pub(crate) fn with_inner<T>(&self, f: impl FnOnce(&mut Inner) -> Result<T>) -> Result<T> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(Inner::open(&self.home)?);
+            *guard = Some(Inner::open(&self.home, self.walk_every)?);
         }
         f(guard.as_mut().expect("opened above"))
     }
@@ -423,14 +444,14 @@ impl Ops {
     }
 
     /// Runs `f` on the worktree's store and its profile and modules after refreshing it now,
-    /// whatever the refresh window.
+    /// whatever the refresh window, with the walk for untracked files.
     pub(crate) fn with_fresh_repo<T>(
         &self,
         checkout: &Checkout,
         f: impl FnOnce(&Store, &Repo) -> Result<T>,
     ) -> Result<T> {
         self.with_inner(|inner| {
-            let (repo, _) = inner.setup(&self.home, checkout, Some(Duration::ZERO))?;
+            let (repo, _) = inner.setup_walked(&self.home, checkout)?;
             f(&inner.store, &repo)
         })
     }
@@ -585,7 +606,7 @@ impl Ops {
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(Inner::open(&self.home)?);
+            *guard = Some(Inner::open(&self.home, self.walk_every)?);
         }
         let inner = guard.as_mut().expect("opened above");
         lap.lap("lock");
@@ -604,7 +625,8 @@ impl Ops {
                 crate::locate::locate(&inner.store, &checkout, &repo, &q)?
             }
             "read" => {
-                let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
+                let started = Instant::now();
+                let (mut repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
                 let session = params["session"].as_str().unwrap_or(crate::served::CLI);
                 let again = match &params["again"] {
@@ -614,9 +636,31 @@ impl Ops {
                 };
                 let req = serde_json::from_value(params.clone())?;
                 *full_bytes = Some(0);
-                let (text, bytes) =
+                let mut answer =
                     self.served
-                        .read(session, again, &inner.store, &checkout, &repo, &req)?;
+                        .read(session, again, &inner.store, &checkout, &repo, &req);
+                // A target not in the view may be an untracked file made since the last walk:
+                // walk once and answer again if that found anything (decision 0047). Targets
+                // the first answer served are recorded as served, so they are served again.
+                let missed = match &answer {
+                    // With several targets, a failed one is a line of its own.
+                    Ok((text, _)) => text.split("\n\n").any(|piece| {
+                        !piece.contains('\n') && piece.ends_with(crate::read::NOT_A_FILE)
+                    }),
+                    Err(e) => format!("{e:#}").contains(crate::read::NOT_A_FILE),
+                };
+                if missed && !inner.walked_since(&checkout.root, started) {
+                    let generation = inner.store.generation;
+                    crate::trace::add("read_walk", 1);
+                    (repo, _) = inner.setup_walked(home, &checkout)?;
+                    if inner.store.generation != generation {
+                        let again = again || answer.is_ok();
+                        answer =
+                            self.served
+                                .read(session, again, &inner.store, &checkout, &repo, &req);
+                    }
+                }
+                let (text, bytes) = answer?;
                 *full_bytes = Some(bytes as u64);
                 text
             }
@@ -634,13 +678,13 @@ impl Ops {
             }
             "impact" => {
                 let t: crate::impact::Target = serde_json::from_value(params)?;
-                // The uncommitted change is asked about right after an edit: no window.
-                let window = if t.target.trim() == crate::impact::CHANGED {
-                    Duration::ZERO
+                // The uncommitted change is asked about right after an edit: no window, and its
+                // new files are looked for.
+                let (repo, _) = if t.target.trim() == crate::impact::CHANGED {
+                    inner.setup_walked(home, &checkout)?
                 } else {
-                    self.window
+                    inner.setup(home, &checkout, Some(self.window))?
                 };
-                let (repo, _) = inner.setup(home, &checkout, Some(window))?;
                 inner.prune_if_due()?;
                 let graphs = inner.graphs(&checkout)?;
                 let store = &inner.store;
@@ -660,10 +704,14 @@ impl Ops {
 }
 
 impl Inner {
-    fn open(home: &Path) -> Result<Inner> {
+    fn open(home: &Path, walk_every: Duration) -> Result<Inner> {
         Ok(Inner {
             store: Store::open(&home.join("index.db"))?,
             refreshed: HashMap::new(),
+            walked: HashMap::new(),
+            walk_every,
+            walk_now: false,
+            touches: None,
             repos: HashMap::new(),
             pruned: None,
             schemas: Default::default(),
@@ -708,7 +756,7 @@ impl Inner {
 
     /// `beacon index`: refreshes the worktree now, then prunes the store.
     pub(crate) fn index(&mut self, home: &Path, checkout: &Checkout) -> Result<String> {
-        let text = self.setup(home, checkout, Some(Duration::ZERO))?.1;
+        let text = self.setup_walked(home, checkout)?.1;
         let p = self.prune()?;
         Ok(format!(
             "{text}\npruned {} worktrees, {} blobs",
@@ -720,6 +768,7 @@ impl Inner {
     /// profile again and refreshes.
     pub(crate) fn forget_root(&mut self, root: &str) {
         self.refreshed.remove(root);
+        self.walked.remove(root);
         self.repos.remove(root);
         self.schemas.forget(root);
         self.graphs.forget(root);
@@ -736,8 +785,8 @@ impl Inner {
 
     /// The worktree's profile and modules, after refreshing it unless `window` is `None` or it
     /// was refreshed less than `window` ago; with the refresh's report, empty if there was
-    /// none. The profile is reloaded when a profile file was added, changed or removed, and the
-    /// modules are recomputed when the profile or the effective view changed.
+    /// none. A refresh walks for untracked files only when `walk_due` says so. The profile is reloaded when a profile file was added, changed or removed,
+    /// and the modules are recomputed when the profile or the effective view changed.
     fn setup(
         &mut self,
         home: &Path,
@@ -745,6 +794,7 @@ impl Inner {
         window: Option<Duration>,
     ) -> Result<(Arc<Repo>, String)> {
         let mut lap = crate::trace::Lap::start();
+        let walk_now = std::mem::take(&mut self.walk_now);
         let root = &checkout.root;
         let stamp = profile::stamp(home, checkout);
         let cached = self.repos.get(root).filter(|c| c.stamp == stamp);
@@ -769,7 +819,9 @@ impl Inner {
                 .as_ref()
                 .and_then(|l| l.profile.schema.source.as_deref());
             let unsynced = |p: &str| never(p) && source != Some(p);
-            let report = self.refresh(checkout, &unsynced, &never)?;
+            let walk = self.walk_due(home, root, reloaded, walk_now);
+            crate::trace::add("walk", walk.unwrap_or("skip"));
+            let report = self.refresh(checkout, &unsynced, &never, walk.is_some())?;
             lap.lap("refresh");
             report
         } else {
@@ -844,17 +896,81 @@ impl Inner {
         Ok(())
     }
 
+    /// As `setup`, refreshing now and walking for untracked files whatever `walk_due` says.
+    fn setup_walked(&mut self, home: &Path, checkout: &Checkout) -> Result<(Arc<Repo>, String)> {
+        self.walk_now = true;
+        self.setup(home, checkout, Some(Duration::ZERO))
+    }
+
+    /// Why a refresh of the worktree `root` walks for untracked files now, `None` when it need
+    /// not (decision 0047): asked to (`now`), its first walk in this daemon, its profile
+    /// reloaded, its last walk `walk_every` old or more, or a write the hooks recorded in it
+    /// since its last walk started.
+    fn walk_due(
+        &mut self,
+        home: &Path,
+        root: &str,
+        reloaded: bool,
+        now: bool,
+    ) -> Option<&'static str> {
+        if now {
+            return Some("now");
+        }
+        let Some(&(at, secs)) = self.walked.get(root) else {
+            return Some("first");
+        };
+        if reloaded {
+            Some("profile")
+        } else if at.elapsed() >= self.walk_every {
+            Some("age")
+        } else if self.written(home, root, secs) {
+            Some("write")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the hooks recorded, at or after `since` (Unix seconds), an edit in the worktree
+    /// `root` or a shell call from a folder in it. A file that cannot be asked counts as a write.
+    fn written(&mut self, home: &Path, root: &str, since: i64) -> bool {
+        if self.touches.is_none() {
+            self.touches = State::open_read_only(&home.join("state.db")).ok().flatten();
+        }
+        let Some(state) = &self.touches else {
+            return false;
+        };
+        state
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM touch WHERE time >= ?1 AND worktree = ?2
+                 AND (action = 'edit' OR tool IN ('Bash', 'PowerShell')))",
+                rusqlite::params![since, root],
+                |r| r.get(0),
+            )
+            .unwrap_or(true)
+    }
+
+    /// Whether a walk for untracked files of the worktree `root` started at or after `t`.
+    fn walked_since(&self, root: &str, t: Instant) -> bool {
+        self.walked.get(root).is_some_and(|(at, _)| *at >= t)
+    }
+
     /// Syncs the worktree's view and indexes its new blobs; the sync does not read a file
-    /// `unsynced` accepts (nor give it an overlay row), the indexer one `never` accepts. Returns
-    /// what `beacon index` prints.
+    /// `unsynced` accepts (nor give it an overlay row), the indexer one `never` accepts, and
+    /// looks for untracked files only with `walk`. Returns what `beacon index` prints.
     fn refresh(
         &mut self,
         checkout: &Checkout,
         unsynced: &dyn Fn(&str) -> bool,
         never: &dyn Fn(&str) -> bool,
+        walk: bool,
     ) -> Result<String> {
         let start = Instant::now();
-        let s = store::sync_except(&mut self.store, checkout, unsynced)?;
+        let secs = crate::note::now();
+        let s = store::sync_except(&mut self.store, checkout, unsynced, walk)?;
+        if walk {
+            self.walked.insert(checkout.root.clone(), (start, secs));
+        }
         let synced = start.elapsed().as_millis();
         let mut lap = crate::trace::Lap::start();
         let root = &checkout.root;

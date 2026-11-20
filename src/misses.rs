@@ -31,7 +31,7 @@ pub const FOLLOW_WINDOW: usize = 5;
 /// Entries in each top list.
 const TOP: usize = 20;
 /// The actions the hooks write today; any other action in the touch log is a note action.
-const KNOWN_ACTIONS: &[&str] = &["start", "read", "search", "edit"];
+const KNOWN_ACTIONS: &[&str] = &["start", "read", "search", "edit", "shell"];
 /// The prefix of Beacon's tools in a transcript.
 const BEACON: &str = "mcp__beacon__";
 pub struct Options {

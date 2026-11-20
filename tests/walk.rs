@@ -1,0 +1,224 @@
+//! Decision 0047: a refresh walks for untracked files only after a write the hooks recorded in
+//! the worktree, when its last walk is `BEACON_WALK_MS` old, or for a `read` of a path the view
+//! does not hold. Each test uses its own Beacon home and stops its daemon in a guard.
+
+mod common;
+
+use beacon::client::Client;
+use common::{Guard, exe, git, hook, stdout, write};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+const ALPHA: &str = "export function alpha() {\n  return 1;\n}\n";
+
+/// A fresh folder holding `repo/` with `src/a.ts` committed, and the path of its Beacon home.
+fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, repo) = common::repo("walk", name);
+    write(&repo, "src/a.ts", ALPHA);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let home = dir.join("home");
+    (dir, repo, home)
+}
+
+/// Runs the binary in `dir`: every call refreshes, a walk is due after `walk_ms`, traced.
+fn beacon(dir: &Path, home: &Path, walk_ms: &str, args: &[&str]) -> Output {
+    Command::new(exe())
+        .args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .env("BEACON_REFRESH_MS", "0")
+        .env("BEACON_WALK_MS", walk_ms)
+        .env("BEACON_TRACE", "1")
+        .output()
+        .unwrap()
+}
+
+/// Long enough that no walk falls due by age during a test.
+const NEVER: &str = "600000";
+
+fn locate(dir: &Path, home: &Path, query: &str) -> String {
+    stdout(&beacon(dir, home, NEVER, &["locate", query]))
+}
+
+fn s(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Feeds the post-tool hook one call of `tool` made from `cwd`.
+fn post(home: &Path, cwd: &Path, tool: &str, input: Value) {
+    let v = json!({
+        "session_id": "walk-session",
+        "cwd": s(cwd),
+        "hook_event_name": "PostToolUse",
+        "tool_name": tool,
+        "tool_input": input,
+        "tool_response": {"stdout": ""},
+    });
+    let out = hook(home, "post-tool", &v.to_string(), None);
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+/// Lets the second of the last hook row pass and refreshes once more, so the next refresh has
+/// no write at or after its last walk (the hooks' rows have whole seconds).
+fn settle(dir: &Path, home: &Path) {
+    std::thread::sleep(Duration::from_millis(1100));
+    locate(dir, home, "alpha");
+}
+
+fn log(home: &Path) -> String {
+    std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default()
+}
+
+#[test]
+fn a_new_untracked_file_shows_after_a_recorded_write() {
+    let (dir, repo, home) = setup("write");
+    let guard = Guard(home.clone());
+    assert!(locate(&repo, &home, "alpha").contains("src/a.ts"));
+    write(
+        &repo,
+        "src/fresh.ts",
+        "export function freshlyWritten() {}\n",
+    );
+    // No write recorded and the last walk is recent: the tracked files only.
+    assert!(!locate(&repo, &home, "freshlyWritten").contains("src/fresh.ts"));
+    post(
+        &home,
+        &repo,
+        "Write",
+        json!({"file_path": s(&repo.join("src/fresh.ts")), "content": "x"}),
+    );
+    assert!(locate(&repo, &home, "freshlyWritten").contains("src/fresh.ts"));
+    let log = log(&home);
+    for key in ["walk=first", "walk=skip", "walk=write"] {
+        assert!(log.contains(key), "{key}: {log}");
+    }
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_untracked_file_shows_after_a_recorded_shell_call() {
+    let (dir, repo, home) = setup("shell");
+    let guard = Guard(home.clone());
+    locate(&repo, &home, "alpha");
+    // A command that is neither a read nor a search, from the worktree's folder.
+    write(&repo, "gen/one.ts", "export function generatedOne() {}\n");
+    assert!(!locate(&repo, &home, "generatedOne").contains("gen/one.ts"));
+    post(&home, &repo, "Bash", json!({"command": "node codegen.js"}));
+    assert!(locate(&repo, &home, "generatedOne").contains("gen/one.ts"));
+
+    // From a folder in no repo, after `cd <worktree> &&`, as a read: it counts too.
+    settle(&repo, &home);
+    write(&repo, "gen/two.ts", "export function generatedTwo() {}\n");
+    assert!(!locate(&repo, &home, "generatedTwo").contains("gen/two.ts"));
+    let cmd = format!("cd \"{}\" && cat src/a.ts", s(&repo));
+    post(&home, &dir, "PowerShell", json!({ "command": cmd }));
+    assert!(locate(&repo, &home, "generatedTwo").contains("gen/two.ts"));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_untracked_file_shows_once_the_last_walk_is_old() {
+    let (dir, repo, home) = setup("age");
+    let guard = Guard(home.clone());
+    let walk_ms = "3000";
+    let before = Instant::now();
+    stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
+    let after = Instant::now();
+    write(&repo, "src/later.ts", "export function walkedLater() {}\n");
+    let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "walkedLater"]));
+    // Only when the machine was quick enough for the walk not to be due yet.
+    if before.elapsed() < Duration::from_millis(2500) {
+        assert!(!out.contains("src/later.ts"), "{out}");
+    }
+    std::thread::sleep(
+        (after + Duration::from_millis(3200)).saturating_duration_since(Instant::now()),
+    );
+    let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "walkedLater"]));
+    assert!(out.contains("src/later.ts"), "{out}");
+    assert!(log(&home).contains("walk=age"), "{}", log(&home));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_of_a_new_untracked_path_walks_and_answers() {
+    let (dir, repo, home) = setup("read");
+    let guard = Guard(home.clone());
+    locate(&repo, &home, "alpha");
+    write(&repo, "src/new.ts", "export function readAfterWalk() {}\n");
+    let out = stdout(&beacon(&repo, &home, NEVER, &["read", "src/new.ts"]));
+    assert!(out.contains("readAfterWalk"), "{out}");
+    assert!(log(&home).contains("read_walk=1"), "{}", log(&home));
+
+    // Several targets for a session: the one served before the walk is served again in full,
+    // not as already served.
+    settle(&repo, &home);
+    write(
+        &repo,
+        "src/other.ts",
+        "export function alsoAfterWalk() {}\n",
+    );
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    let params = json!({
+        "cwd": s(&repo),
+        "session": "walk-read",
+        "targets": ["src/a.ts", "src/other.ts"],
+    });
+    let out = c.call("read", params).unwrap();
+    let out = out.as_str().unwrap();
+    assert!(out.contains("return 1;"), "{out}");
+    assert!(out.contains("alsoAfterWalk"), "{out}");
+    assert!(!out.contains("already served"), "{out}");
+
+    // A path that is not there after the walk either still says so.
+    let out = beacon(&repo, &home, NEVER, &["read", "src/none.ts"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("is not a file in this worktree"), "{out:?}");
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_write_in_another_worktree_walks_that_one_only() {
+    let (dir, repo, home) = setup("other");
+    let guard = Guard(home.clone());
+    let wt2 = dir.join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+    );
+    locate(&repo, &home, "alpha");
+    locate(&wt2, &home, "alpha");
+    write(
+        &repo,
+        "src/main_new.ts",
+        "export function mainUntracked() {}\n",
+    );
+    write(
+        &wt2,
+        "src/two_new.ts",
+        "export function twoUntracked() {}\n",
+    );
+    // Edited from the main worktree's folder, the file in the other worktree: the row is that
+    // worktree's.
+    post(
+        &home,
+        &repo,
+        "Edit",
+        json!({"file_path": s(&wt2.join("src/two_new.ts")), "old_string": "a", "new_string": "b"}),
+    );
+    assert!(!locate(&repo, &home, "mainUntracked").contains("src/main_new.ts"));
+    assert!(locate(&wt2, &home, "twoUntracked").contains("src/two_new.ts"));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}

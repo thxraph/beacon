@@ -21,15 +21,18 @@ pub struct SyncStats {
 
 /// Brings the worktree's view up to date with git, in one transaction.
 pub fn sync(store: &mut Store, checkout: &Checkout) -> Result<SyncStats> {
-    sync_except(store, checkout, &|_| false)
+    sync_except(store, checkout, &|_| false, true)
 }
 
 /// Like [`sync`], but a modified or untracked file whose path `never` accepts is not read and
-/// gets no overlay row.
+/// gets no overlay row. Without `walk`, the untracked files are not looked for: those of the
+/// last sync are kept while they are still there, and so are its left-out folders (decision
+/// 0047).
 pub fn sync_except(
     store: &mut Store,
     checkout: &Checkout,
     never: &dyn Fn(&str) -> bool,
+    walk: bool,
 ) -> Result<SyncStats> {
     let mut lap = crate::trace::Lap::start();
     let tx = store.conn.transaction()?;
@@ -122,9 +125,17 @@ pub fn sync_except(
         .query_map([wt], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     lap.lap("sync.known");
-    let proofs = store.proofs.remove(&wt).unwrap_or_default();
-    let overlay = git::overlay_with(checkout, never, &known, &proofs)?;
-    store.proofs.insert(wt, overlay.proofs.clone());
+    let overlay = if walk {
+        let proofs = store.proofs.remove(&wt).unwrap_or_default();
+        let overlay = git::overlay_with(checkout, never, &known, &proofs, None)?;
+        store.proofs.insert(wt, overlay.proofs.clone());
+        overlay
+    } else {
+        let kept: Vec<String> = old.iter().map(|r| r.0.clone()).collect();
+        let mut overlay = git::overlay_with(checkout, never, &known, &HashMap::new(), Some(&kept))?;
+        overlay.left_out.clone_from(&old_left_out);
+        overlay
+    };
     let mut lap = crate::trace::Lap::start();
     let new: Vec<Row> = overlay
         .files
