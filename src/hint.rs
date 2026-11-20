@@ -244,35 +244,12 @@ enum Ask<'a> {
 /// resolved, ignoring case: under `root`, or under `cwd`, the folder the hook ran in, which is
 /// inside it. Globs and paths that do not exist yet count by their text.
 fn within(root: &str, cwd: &str, path: &str) -> bool {
-    let p = crate::profile::same_dir(&lexical(path));
+    let p = crate::profile::same_dir(&crate::rules::lexical(path));
     [root, cwd].iter().any(|base| {
-        let b = crate::profile::same_dir(&lexical(base));
+        let b = crate::profile::same_dir(&crate::rules::lexical(base));
         p.strip_prefix(&b)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
-}
-
-/// `path` with `/` separators and its `.` and `..` parts resolved.
-fn lexical(path: &str) -> String {
-    let path = path.replace('\\', "/");
-    let lead = if path.starts_with("//") {
-        "//"
-    } else if path.starts_with('/') {
-        "/"
-    } else {
-        ""
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(part),
-        }
-    }
-    format!("{lead}{}", parts.join("/"))
 }
 
 /// The start of `text`, at most `max` bytes, cut on a character boundary.

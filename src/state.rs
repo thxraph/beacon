@@ -814,10 +814,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The ledger's hook line counts the sessions the hooks saw in active listed repos, and
-    /// names the sessions only in other repos apart: on 2026-11-19 it said 12 of 483 sessions
-    /// called Beacon, 464 of them in throwaway repos no list named, which a test harness ran
-    /// headless sessions in.
+    /// The ledger's hook lines split the sessions the hooks saw by the repo list: on
+    /// 2026-11-19 one line said 12 of 483 sessions called Beacon, 464 of them in throwaway repos
+    /// no list named, which a test harness ran headless sessions in. Repos listed and active
+    /// lead; unlisted repos Beacon serves (the default policy) come next, and lead when the
+    /// hooks saw no session in a listed repo; paused and ignored repos last. The action table
+    /// counts the leading line's repos.
     #[test]
     fn the_hook_line_splits_sessions_by_the_repo_list() {
         let dir = std::env::temp_dir().join(format!("beacon-state-hooks-{}", std::process::id()));
@@ -825,54 +827,68 @@ mod tests {
         let path = dir.join("state.db");
         let state = State::open(&path).unwrap();
         let rows = [
-            ("a", "/r/.git", None),
-            ("a", "/r/.git", Some("agent-1")),
-            ("b", "/R/.git/", None),
-            ("f", "/r/.git", None),
-            ("f", "/tmp/x/.git", None),
-            ("c", "/tmp/x/.git", None),
-            ("d", "/tmp/y/.git", None),
-            ("e", "/p/.git", None),
+            ("a", "/r/.git", None, "start", None),
+            ("a", "/r/.git", Some("agent-1"), "start", None),
+            ("a", "/r/.git", None, "read", Some(100)),
+            ("b", "/R/.git/", None, "start", None),
+            ("f", "/r/.git", None, "start", None),
+            ("f", "/tmp/x/.git", None, "start", None),
+            ("c", "/tmp/x/.git", None, "read", Some(7)),
+            ("d", "/tmp/y/.git", None, "start", None),
+            ("e", "/p/.git", None, "start", None),
         ];
-        for (session, repo, agent) in rows {
+        for (session, repo, agent, action, bytes) in rows {
             state
                 .conn
                 .execute(
-                    "INSERT INTO touch(time, session, repo, worktree, tool, action, agent)
-                     VALUES (1700000000, ?1, ?2, '/w', 'SessionStart', 'start', ?3)",
-                    params![session, repo, agent],
+                    "INSERT INTO touch(time, session, repo, worktree, tool, action, agent, bytes)
+                     VALUES (1700000000, ?1, ?2, '/w', 'Read', ?3, ?4, ?5)",
+                    params![session, repo, action, agent, bytes],
                 )
                 .unwrap();
         }
         for session in ["a", "c", "cli"] {
             state.record(&call(session, "locate", true)).unwrap();
         }
-        let list = crate::registry::parse(
-            "[[repo]]\npath = \"/r/.git\"\n\n[[repo]]\npath = \"/p/.git\"\npaused = true\n",
-        )
-        .unwrap();
-        let report = state.report(0, 14, 500, &list).unwrap();
+        let listed =
+            "[[repo]]\npath = \"/r/.git\"\n\n[[repo]]\npath = \"/p/.git\"\npaused = true\n";
+        let report = |list: &str| {
+            let list = crate::registry::parse(list).unwrap();
+            state.report(0, 14, 500, &list).unwrap()
+        };
+        let r = report(listed);
         assert!(
-            report.contains(
+            r.contains(
                 "sessions the hooks saw in repos listed and active: 3, of which 1 (33.3%) called a Beacon tool (a subagent counts with its session)\n\
-                 sessions the hooks saw only in other repos (not listed, or paused): 3, of which 1 (33.3%) called a Beacon tool\n\n"
+                 sessions the hooks saw only in unlisted repos Beacon serves (unlisted repos tracked): 2, of which 1 (50.0%) called a Beacon tool\n\
+                 sessions the hooks saw only in repos Beacon does not serve (paused, or unlisted while unlisted repos are ignored): 1, of which 0 (0.0%) called a Beacon tool\n\n\
+                 what the hooks recorded in repos listed and active:\n\n"
             ),
-            "{report}"
+            "{r}"
         );
-        // With every repo listed, nothing is left for the second line.
-        let all = crate::registry::parse(
-            "[[repo]]\npath = \"/r/.git\"\n[[repo]]\npath = \"/tmp/x/.git\"\n\
-             [[repo]]\npath = \"/tmp/y/.git\"\n[[repo]]\npath = \"/p/.git\"\n",
-        )
-        .unwrap();
-        let report = state.report(0, 14, 500, &all).unwrap();
+        // The read in the unlisted repo is not in the listed repos' table.
+        assert!(r.contains("| read | 1 | 100 | 0 | - |"), "{r}");
+        // Unlisted repos ignored: they join the paused one.
+        let r = report(&format!("unlisted = \"ignore\"\n{listed}"));
         assert!(
-            report.contains(
-                "sessions the hooks saw in repos listed and active: 6, of which 2 (33.3%) called a Beacon tool (a subagent counts with its session)\n\n"
+            r.contains(
+                "sessions the hooks saw in repos listed and active: 3, of which 1 (33.3%) called a Beacon tool (a subagent counts with its session)\n\
+                 sessions the hooks saw only in repos Beacon does not serve (paused, or unlisted while unlisted repos are ignored): 3, of which 1 (33.3%) called a Beacon tool\n\n"
             ),
-            "{report}"
+            "{r}"
         );
-        assert!(!report.contains("other repos"), "{report}");
+        // No repo listed, unlisted repos tracked (a fresh `beacon init`): every session is
+        // served, and leads.
+        let r = report("");
+        assert!(
+            r.contains(
+                "sessions the hooks saw in unlisted repos Beacon serves (none in repos listed and active): 6, of which 2 (33.3%) called a Beacon tool (a subagent counts with its session)\n\n\
+                 what the hooks recorded in unlisted repos Beacon serves:\n\n"
+            ),
+            "{r}"
+        );
+        assert!(r.contains("| read | 2 | 107 | 0 | - |"), "{r}");
+        assert!(!r.contains("only in"), "{r}");
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

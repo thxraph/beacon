@@ -299,6 +299,29 @@ pub fn absolute(cwd: &str, raw: &str) -> String {
     )
 }
 
+/// `path` with `/` separators and its `.` and `..` parts resolved.
+pub fn lexical(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let lead = if path.starts_with("//") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    format!("{lead}{}", parts.join("/"))
+}
+
 /// A shell word without the quotes around it; `None` when a quote is not closed at its end
 /// (the word was split inside quotes).
 fn unquote(w: &str) -> Option<&str> {

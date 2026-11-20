@@ -540,19 +540,65 @@ pub struct Through {
     pub bytes: Option<u64>,
 }
 
-/// What the hooks recorded in a window.
+/// How Beacon treats a repo the hooks recorded rows in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Served {
+    /// Listed and active in the repo list.
+    Listed,
+    /// Not listed, while unlisted repos are tracked (the default policy).
+    Tracked,
+    /// Paused, or not listed while unlisted repos are ignored.
+    Not,
+}
+
+/// How Beacon treats the repo with the common dir `dir` under `list`.
+pub fn served_as(list: &crate::registry::List, dir: &str) -> Served {
+    use crate::registry::{Policy, State};
+    match list.state(dir) {
+        State::Active => Served::Listed,
+        State::Unlisted if list.unlisted == Policy::Track => Served::Tracked,
+        _ => Served::Not,
+    }
+}
+
+/// What the hooks recorded in a window. A session the hooks saw in repos of several kinds
+/// counts in the first of listed, tracked and not served; a subagent's rows carry its
+/// session's id, so it counts with its session.
 pub struct Figures {
-    /// Sessions the hooks saw in a repo listed and active in the repo list. A subagent's rows
-    /// carry its session's id, so it counts with its session.
+    /// Sessions the hooks saw in a repo listed and active, and of those the ones with a ledger
+    /// row in the window.
     pub sessions: u64,
-    /// Of those, the ones with a ledger row in the window.
     pub used: u64,
-    /// Sessions the hooks saw only in other repos (unlisted ones, which the default policy
-    /// tracks on use, or repos paused since), and of those the ones with a ledger row.
-    pub unlisted: u64,
-    pub unlisted_used: u64,
-    /// `read`, `search` and `edit`, each through the built-in tools and through the shell.
+    /// The same for unlisted repos Beacon serves (unlisted repos tracked).
+    pub tracked: u64,
+    pub tracked_used: u64,
+    /// The same for repos Beacon does not serve (paused, or unlisted while ignored).
+    pub unserved: u64,
+    pub unserved_used: u64,
+    /// `read`, `search` and `edit`, each through the built-in tools and through the shell, in
+    /// the repos of [`Figures::scope`].
     pub actions: [(&'static str, Through, Through); 3],
+}
+
+impl Figures {
+    /// The repos the headline line, the action table and the page's panels count: those listed
+    /// and active, unless the hooks saw no session there and some in unlisted repos Beacon
+    /// serves (a repo list with no entry, say).
+    pub fn scope(&self) -> Served {
+        if self.sessions == 0 && self.tracked > 0 {
+            Served::Tracked
+        } else {
+            Served::Listed
+        }
+    }
+
+    /// The repos of [`Figures::scope`], in words.
+    pub fn scope_words(&self) -> &'static str {
+        match self.scope() {
+            Served::Listed => "repos listed and active",
+            _ => "unlisted repos Beacon serves",
+        }
+    }
 }
 
 /// What the hooks recorded at or after `since` (with `repo`, only that common dir's), with
@@ -567,8 +613,7 @@ pub fn figures(
         return Ok(None);
     }
     let conn = state.conn();
-    let mut active = HashSet::new();
-    let mut other = HashSet::new();
+    let mut seen: std::collections::HashMap<String, Served> = std::collections::HashMap::new();
     let mut stmt = conn.prepare(
         "SELECT DISTINCT session, repo FROM touch WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)",
     )?;
@@ -576,14 +621,12 @@ pub fn figures(
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })? {
         let (session, dir) = row?;
-        if list.state(&dir) == crate::registry::State::Active {
-            active.insert(session);
-        } else {
-            other.insert(session);
-        }
+        let kind = served_as(list, &dir);
+        seen.entry(session)
+            .and_modify(|k| *k = (*k).min(kind))
+            .or_insert(kind);
     }
-    other.retain(|s| !active.contains(s));
-    if active.is_empty() && other.is_empty() {
+    if seen.is_empty() {
         return Ok(None);
     }
     let mut stmt = conn.prepare(
@@ -592,60 +635,103 @@ pub fn figures(
     let called: HashSet<String> = stmt
         .query_map(params![since, repo], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let used = |s: &HashSet<String>| s.intersection(&called).count() as u64;
-    let mut actions = [
-        ("read", Through::default(), Through::default()),
-        ("search", Through::default(), Through::default()),
-        ("edit", Through::default(), Through::default()),
-    ];
+    let count = |kind: Served| {
+        let of: Vec<&String> = seen
+            .iter()
+            .filter(|(_, k)| **k == kind)
+            .map(|(s, _)| s)
+            .collect();
+        let used = of.iter().filter(|s| called.contains(s.as_str())).count();
+        (of.len() as u64, used as u64)
+    };
+    let (sessions, used) = count(Served::Listed);
+    let (tracked, tracked_used) = count(Served::Tracked);
+    let (unserved, unserved_used) = count(Served::Not);
+    let mut f = Figures {
+        sessions,
+        used,
+        tracked,
+        tracked_used,
+        unserved,
+        unserved_used,
+        actions: [
+            ("read", Through::default(), Through::default()),
+            ("search", Through::default(), Through::default()),
+            ("edit", Through::default(), Through::default()),
+        ],
+    };
+    let scope = f.scope();
     let mut stmt = conn.prepare(
-        "SELECT action, tool IN ('Bash', 'PowerShell'), COUNT(*), SUM(bytes) FROM touch
-         WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action != 'start' GROUP BY 1, 2",
+        "SELECT repo, action, tool IN ('Bash', 'PowerShell'), COUNT(*), SUM(bytes) FROM touch
+         WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action != 'start' GROUP BY 1, 2, 3",
     )?;
     let rows = stmt.query_map(params![since, repo], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            r.get::<_, bool>(1)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
             Through {
-                rows: r.get::<_, i64>(2)? as u64,
-                bytes: r.get::<_, Option<i64>>(3)?.map(|b| b as u64),
+                rows: r.get::<_, i64>(3)? as u64,
+                bytes: r.get::<_, Option<i64>>(4)?.map(|b| b as u64),
             },
         ))
     })?;
     for row in rows {
-        let (action, shell, through) = row?;
-        if let Some(a) = actions.iter_mut().find(|a| a.0 == action) {
-            if shell {
-                a.2 = through;
-            } else {
-                a.1 = through;
-            }
+        let (dir, action, shell, t) = row?;
+        if served_as(list, &dir) != scope {
+            continue;
+        }
+        if let Some(a) = f.actions.iter_mut().find(|a| a.0 == action) {
+            let into = if shell { &mut a.2 } else { &mut a.1 };
+            into.rows += t.rows;
+            into.bytes = match (into.bytes, t.bytes) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            };
         }
     }
-    Ok(Some(Figures {
-        sessions: active.len() as u64,
-        used: used(&active),
-        unlisted: other.len() as u64,
-        unlisted_used: used(&other),
-        actions,
-    }))
+    Ok(Some(f))
 }
 
-/// The lines of `beacon ledger` and `beacon stats activity` on the sessions the hooks saw:
-/// those in listed repos, then, when there are any, those only in other repos.
+/// The lines of `beacon ledger` and `beacon stats activity` on the sessions the hooks saw: the
+/// headline for the repos of [`Figures::scope`], then, when there are any, the sessions seen
+/// only in unlisted repos Beacon serves and only in repos it does not serve.
 pub fn sessions_lines(f: &Figures) -> String {
-    let mut out = format!(
-        "sessions the hooks saw in repos listed and active: {}, of which {} ({}) called a Beacon tool (a subagent counts with its session)\n",
-        n(f.sessions),
-        n(f.used),
-        pct(f.used, f.sessions)
-    );
-    if f.unlisted > 0 {
-        out.push_str(&format!(
-            "sessions the hooks saw only in other repos (not listed, or paused): {}, of which {} ({}) called a Beacon tool\n",
-            n(f.unlisted),
-            n(f.unlisted_used),
-            pct(f.unlisted_used, f.unlisted)
+    let line = |what: &str, seen: u64, used: u64, note: &str| {
+        format!(
+            "sessions the hooks saw {what}: {}, of which {} ({}) called a Beacon tool{note}\n",
+            n(seen),
+            n(used),
+            pct(used, seen)
+        )
+    };
+    let subagent = " (a subagent counts with its session)";
+    let mut out = match f.scope() {
+        Served::Listed => {
+            let mut out = line("in repos listed and active", f.sessions, f.used, subagent);
+            if f.tracked > 0 {
+                out.push_str(&line(
+                    "only in unlisted repos Beacon serves (unlisted repos tracked)",
+                    f.tracked,
+                    f.tracked_used,
+                    "",
+                ));
+            }
+            out
+        }
+        _ => line(
+            "in unlisted repos Beacon serves (none in repos listed and active)",
+            f.tracked,
+            f.tracked_used,
+            subagent,
+        ),
+    };
+    if f.unserved > 0 {
+        out.push_str(&line(
+            "only in repos Beacon does not serve (paused, or unlisted while unlisted repos are ignored)",
+            f.unserved,
+            f.unserved_used,
+            "",
         ));
     }
     out.push('\n');
@@ -663,6 +749,10 @@ pub(crate) fn report(
         return Ok(None);
     };
     let mut out = sessions_lines(&f);
+    out.push_str(&format!(
+        "what the hooks recorded in {}:\n\n",
+        f.scope_words()
+    ));
     let bytes = |b: Option<u64>| b.map_or("-".to_string(), n);
     let rows = f
         .actions

@@ -227,19 +227,24 @@ fn activity_sessions_and_hook_figures() {
         ("Read", "read", Some("map.ts"), Some(5)),
     );
 
-    // Unlisted, the sessions are counted apart; listed, they are the headline.
+    // Unlisted while unlisted repos are tracked, the sessions are served and lead; listed,
+    // they lead as listed.
     let v = stats(&home, "stats.activity", json!({"days": 7}));
     let h = &v["hooks"];
     assert_eq!(h["sessions"], json!(0), "{v}");
-    assert_eq!(h["unlisted_sessions"], json!(2));
-    assert_eq!(h["unlisted_used_beacon"], json!(1));
+    assert_eq!(h["tracked_sessions"], json!(2));
+    assert_eq!(h["tracked_used_beacon"], json!(1));
+    assert_eq!(h["scope"], json!("tracked"));
+    assert_eq!(h["opened"]["built_in_read"], json!(1900));
     beacon::registry::set(&home, SHOP, false).unwrap();
     let v = stats(&home, "stats.activity", json!({"days": 7}));
     let h = &v["hooks"];
     assert_eq!(h["recorded"], json!(true), "{v}");
     assert_eq!(h["sessions"], json!(2));
     assert_eq!(h["used_beacon"], json!(1));
-    assert_eq!(h["unlisted_sessions"], json!(0));
+    assert_eq!(h["tracked_sessions"], json!(0));
+    assert_eq!(h["unserved_sessions"], json!(0));
+    assert_eq!(h["scope"], json!("listed"));
     assert_eq!(
         h["opened"],
         json!({"beacon_read": 100, "built_in_read": 1900, "shell_read": 50})

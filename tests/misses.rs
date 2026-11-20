@@ -1232,3 +1232,51 @@ fn ranking_replays_write_nothing() {
     assert!(!home.join("reports").exists());
     assert_eq!(std::fs::read(home.join("index.db")).unwrap(), index);
 }
+
+/// A worktree inside the main folder (`.claude/worktrees/<x>`) removed before the run is in
+/// neither git's records nor the index's: its Read still names the file it touched, scored
+/// against the call's folder, and the call counts as worktree gone.
+#[test]
+fn ranking_a_removed_nested_worktree_counts_as_gone() {
+    let (dir, home) = folder("ranking-nested");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[(
+            "src/cart.ts",
+            "export function cartTotal(items: number[]) {\n  return items.length;\n}\n",
+        )],
+        false,
+    );
+    let wt = format!("{shop}/.claude/worktrees/gone");
+    git(
+        Path::new(&shop),
+        &["worktree", "add", "-q", &wt, "-b", "gone"],
+    );
+    git(Path::new(&shop), &["worktree", "remove", "--force", &wt]);
+    assert!(!Path::new(&wt).exists());
+    let logs = dir.join("logs");
+    Log::new(&wt, 1)
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "cartTotal"}),
+            "src/cart.ts:1-3  function cartTotal()  [abc1234]",
+        )
+        .call(
+            "Read",
+            json!({"file_path": format!("{wt}/src/cart.ts"), "offset": 1, "limit": 3}),
+            "x",
+        )
+        .write(&logs.join("s1.jsonl"));
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    let shop = repo_figures(&v, "shop");
+    assert_eq!(
+        shop["skipped"],
+        json!({"no_answer": 0, "no_follow_up": 0, "worktree_gone": 1, "not_indexed": 0,
+               "replay_failed": 0}),
+        "{shop:#}"
+    );
+    assert_eq!(shop["logged"]["rank1"], json!(1));
+    assert_eq!(shop["replay"]["calls"], json!(0));
+}

@@ -9,7 +9,7 @@ use crate::misses::{self, Located, Options, Tracked};
 use crate::profile::Repo;
 use crate::report::{n, pct, rows, s, table, u};
 use crate::store::Store;
-use crate::transcript::{inside, norm};
+use crate::transcript::norm;
 use anyhow::Result;
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -141,25 +141,14 @@ fn rank(files: &[String], file: &str) -> Option<usize> {
 /// The synced worktree a call ran in: the one whose root is the longest root of the repo
 /// holding the call's folder.
 fn worktree<'a>(t: &'a Tracked, cwd: &str) -> Option<&'a (i64, String)> {
-    let c = norm(cwd);
-    let root = t
-        .roots
-        .iter()
-        .filter(|r| inside(&c, r))
-        .max_by_key(|r| r.len())?;
-    t.synced.iter().find(|(_, s)| norm(s) == *root)
-}
-
-/// The checkout and the profile setup of a synced worktree.
-fn setup(home: &Path, store: &Store, root: &str) -> Option<(Checkout, Repo)> {
-    let checkout = crate::git::discover(Path::new(root)).ok()?;
-    let repo = Repo::load(home, store, &checkout).ok()?;
-    Some((checkout, repo))
+    let root = t.root_of(&norm(cwd))?;
+    t.synced.iter().find(|(_, s)| norm(s) == root)
 }
 
 /// The files the current build's `locate` names for the logged input, in order: the library
-/// call on the index opened read-only, as `beacon misses` asks for its `locate` answers. No
-/// daemon, so no ledger row, no refresh and no session state.
+/// call on the index opened read-only, as `beacon misses` asks for its `locate` answers, in one
+/// read transaction, so a sync the daemon commits meanwhile cannot give it two index states.
+/// No daemon, so no ledger row, no refresh and no session state.
 fn replay(store: &Store, c: &Checkout, repo: &Repo, input: &Value) -> Option<Vec<String>> {
     let q: Query = serde_json::from_value(json!({
         "text": input["query"],
@@ -168,6 +157,7 @@ fn replay(store: &Store, c: &Checkout, repo: &Repo, input: &Value) -> Option<Vec
         "budget": input["budget"],
     }))
     .ok()?;
+    let _snapshot = store.conn.unchecked_transaction().ok()?;
     let answer = locate(store, c, repo, &q).ok()?;
     Some(misses::ranked_files(&misses::pointer_lines(&answer)))
 }
@@ -210,7 +200,9 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
             f.not_indexed += 1;
             continue;
         };
-        views.entry(*id).or_insert_with(|| setup(home, store, root));
+        views
+            .entry(*id)
+            .or_insert_with(|| misses::view_setup(home, store, root));
         jobs.push((l, *id, logged));
     }
 
@@ -279,16 +271,9 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
 
 /// The rows of each repo with `locate` calls and then the total's (with more than one such
 /// repo), as `cells` makes them.
-fn per_repo(d: &Value, cells: impl Fn(&str, &Value) -> Vec<Vec<String>>) -> Vec<Vec<String>> {
-    let repos: Vec<&Value> = rows(&d["repos"])
-        .iter()
-        .filter(|r| u(&r["calls"]) > 0)
-        .collect();
-    let mut out: Vec<Vec<String>> = repos.iter().flat_map(|r| cells(s(&r["name"]), r)).collect();
-    if repos.len() > 1 {
-        out.extend(cells("Total", &d["total"]));
-    }
-    out
+fn per_repo(d: &Value, cells: impl Fn(&Value) -> Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let repos = rows(&d["repos"]).iter().filter(|r| u(&r["calls"]) > 0);
+    misses::repo_rows(repos, &d["total"], cells)
 }
 
 /// A count and its share of `whole`.
@@ -340,7 +325,7 @@ pub fn render(d: &Value) -> String {
     let window = u(&d["follow_window"]);
     let _ = writeln!(
         o,
-        "For each `locate` call, the file the session touched next stands for the file it was looking for: the first file the index holds that one of the next {window} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) names. That is an approximation, not the right answer: a session may open a file for another reason, or get what it needed from the pointer line alone. Logged is the answer the session got; replay is the same query, kind and module run now by this build's `locate` against the current index of the worktree the call ran in. Rank counts files, each once, in the order the answer names them; MRR is the mean of 1/rank, 0 when the file is missing. Repos with no `locate` call in the window are left out of the tables.\n"
+        "For each `locate` call, the file the session touched next stands for the file it was looking for: the first file the index holds that one of the next {window} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) names. That is an approximation, not the right answer: a session may open a file for another reason, or get what it needed from the pointer line alone. Logged is the answer the session got; replay is the same query, kind, module and budget run now by this build's `locate` against the current index of the worktree the call ran in. Rank counts files, each once, in the order the answer names them; MRR is the mean of 1/rank, 0 when the file is missing. Repos with no `locate` call in the window are left out of the tables.\n"
     );
 
     let _ = writeln!(o, "## Ranks\n");
@@ -353,7 +338,7 @@ pub fn render(d: &Value) -> String {
                 "Repo", "Answers", "Calls", "Rank 1", "Top 3", "Top 5", "Anywhere", "Missing",
                 "MRR",
             ],
-            per_repo(d, |name, f| {
+            per_repo(d, |f| {
                 [
                     ("logged, every scored call", "logged"),
                     ("logged, the calls replayed", "logged_replayed"),
@@ -364,7 +349,6 @@ pub fn render(d: &Value) -> String {
                     let c = &f[*key];
                     let calls = u(&c["calls"]);
                     vec![
-                        name.to_string(),
                         label.to_string(),
                         n(calls),
                         share(u(&c["rank1"]), calls),
@@ -394,10 +378,9 @@ pub fn render(d: &Value) -> String {
             "Worktree not indexed",
             "Replay failed",
         ],
-        per_repo(d, |name, f| {
+        per_repo(d, |f| {
             let k = &f["skipped"];
             vec![vec![
-                name.to_string(),
                 n(u(&f["calls"])),
                 n(u(&k["no_answer"])),
                 n(u(&k["no_follow_up"])),
@@ -426,10 +409,9 @@ pub fn render(d: &Value) -> String {
             "Logged top 5",
             "Replay top 5",
         ],
-        per_repo(d, |name, f| {
+        per_repo(d, |f| {
             let r = &f["repeats"];
             vec![vec![
-                name.to_string(),
                 n(u(&r["calls"])),
                 n(u(&r["replayed"])),
                 share(u(&r["logged_top5"]), u(&r["replayed"])),

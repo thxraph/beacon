@@ -89,14 +89,19 @@ pub(crate) struct Tracked {
 }
 
 impl Tracked {
+    /// The longest root holding the absolute `path` (in `norm` form), or equal to it.
+    pub(crate) fn root_of(&self, path: &str) -> Option<&str> {
+        self.roots
+            .iter()
+            .filter(|r| inside(path, r))
+            .max_by_key(|r| r.len())
+            .map(String::as_str)
+    }
+
     /// The absolute `path` (in `norm` form) after the longest root holding it.
     fn split<'a>(&self, path: &'a str) -> Option<&'a str> {
-        let root = self
-            .roots
-            .iter()
-            .filter(|r| path.len() > r.len() && inside(path, r))
-            .max_by_key(|r| r.len())?;
-        Some(&path[root.len() + 1..])
+        let root = self.root_of(path)?;
+        path.get(root.len() + 1..)
     }
 
     /// The indexed code or test file at the absolute `path` (in `norm` form), as stored.
@@ -109,6 +114,34 @@ impl Tracked {
     fn known_file(&self, path: &str) -> Option<String> {
         let rel = self.split(path)?;
         self.known.contains(rel).then(|| rel.to_string())
+    }
+
+    /// The indexed file at the absolute `path` (in `norm` form, `.` and `..` resolved here) for a
+    /// call made in `cwd` (as the log wrote it), repo-relative in `norm` form: by the repo's
+    /// roots; else, when `cwd` no longer exists, relative to one of its folders below the
+    /// longest root, the shallowest first. A worktree inside the main folder that was removed
+    /// since is in neither git's records nor the index's, so its files fall under the main
+    /// folder (`.claude/worktrees/x/src/a.rs`); the call's own folder is the root it lost.
+    fn file_at(&self, path: &str, cwd: &str) -> Option<String> {
+        let path = crate::rules::lexical(path);
+        if let Some(f) = self.known_file(&path) {
+            return Some(f);
+        }
+        if Path::new(cwd).is_dir() {
+            return None;
+        }
+        let cwd = crate::rules::lexical(&norm(cwd));
+        let floor = self.root_of(&cwd).map_or(0, str::len);
+        let mut bases = Vec::new();
+        let mut base = cwd.as_str();
+        while base.len() > floor {
+            bases.push(base);
+            base = &base[..base.rfind('/')?];
+        }
+        bases.iter().rev().find_map(|b| {
+            let rel = path.get(b.len() + 1..).filter(|_| inside(&path, b))?;
+            self.known.contains(rel).then(|| rel.to_string())
+        })
     }
 }
 
@@ -227,10 +260,10 @@ fn git_worktrees(common_dir: &str) -> Vec<String> {
 fn repo_of(repos: &[Tracked], cwd: &str) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
     for (i, r) in repos.iter().enumerate() {
-        for root in &r.roots {
-            if inside(cwd, root) && best.is_none_or(|(_, len)| root.len() > len) {
-                best = Some((i, root.len()));
-            }
+        if let Some(root) = r.root_of(cwd)
+            && best.is_none_or(|(_, len)| root.len() > len)
+        {
+            best = Some((i, root.len()));
         }
     }
     best.map(|(i, _)| i)
@@ -468,9 +501,11 @@ pub(crate) fn ranked_files(lines: &[(String, Vec<String>)]) -> Vec<String> {
 
 /// The first file the index holds that a touch names, repo-relative in `norm` form: the path of
 /// a Read or Edit; else, in a shell command line, the first argument of the command that counts
-/// that is such a file (taken from the folder its `cd` segments move to); else, for Beacon's
-/// `read`, the first target whose path is such a file, or that is a name in a pointer line of
-/// the answer (`lines`), that line's file.
+/// that is such a file (taken from the folder its `cd` segments move to; a command line that
+/// moves to `~`, or an argument under it, names no file, since the log does not say where home
+/// was); else, for Beacon's `read`, the first target whose path is such a file, or that is a
+/// name in a pointer line of the answer (`lines`), that line's file. `cwd` is the folder the
+/// touching call ran in, as the log wrote it.
 fn touched_file(
     t: &Touch,
     cwd: &str,
@@ -478,14 +513,17 @@ fn touched_file(
     lines: &[(String, Vec<String>)],
 ) -> Option<String> {
     match t {
-        Touch::Text(s) => repo.known_file(s).or_else(|| {
+        Touch::Text(s) => repo.file_at(s, cwd).or_else(|| {
             let (cd, args) = crate::rules::shell_args(s);
-            let base = cd
-                .iter()
-                .fold(norm(cwd), |b, d| norm(&crate::rules::absolute(&b, d)));
+            if cd.iter().any(|d| d.starts_with('~')) {
+                return None;
+            }
+            let base = cd.iter().fold(norm(cwd), |b, d| {
+                crate::rules::lexical(&crate::rules::absolute(&b, d))
+            });
             args.iter()
-                .filter(|a| !a.starts_with('-'))
-                .find_map(|a| repo.known_file(&norm(&crate::rules::absolute(&base, a))))
+                .filter(|a| !a.starts_with(['-', '~']))
+                .find_map(|a| repo.file_at(&crate::rules::absolute(&base, a), cwd))
         }),
         Touch::Targets(ts) => ts.iter().find_map(|t| {
             let t = t.replace('\\', "/");
@@ -497,7 +535,7 @@ fn touched_file(
                 if repo.known.contains(&path) {
                     Some(path)
                 } else {
-                    repo.known_file(&norm(&path))
+                    repo.file_at(&norm(&path), cwd)
                 }
             } else {
                 lines
@@ -747,7 +785,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 }
             }
             if let Some(i) = last_locate.take()
-                && call.name == "mcp__beacon__locate"
+                && call.name.strip_prefix(BEACON) == Some("locate")
             {
                 pending[i].repeated = true;
             }
@@ -1013,8 +1051,7 @@ fn views(home: &Path, store: &Store, t: &Tracked) -> Vec<View> {
     t.synced
         .iter()
         .filter_map(|(id, root)| {
-            let checkout = crate::git::discover(Path::new(root)).ok()?;
-            let repo = Repo::load(home, store, &checkout).ok()?;
+            let (checkout, repo) = view_setup(home, store, root)?;
             let mut code: HashMap<i64, Vec<String>> = HashMap::new();
             for f in crate::store::files_shared(store, *id).ok()?.iter() {
                 if crate::locate::visible(f, &repo, "code") {
@@ -1028,6 +1065,17 @@ fn views(home: &Path, store: &Store, t: &Tracked) -> Vec<View> {
             })
         })
         .collect()
+}
+
+/// The checkout and the profile setup of the synced worktree at `root`.
+pub(crate) fn view_setup(
+    home: &Path,
+    store: &Store,
+    root: &str,
+) -> Option<(crate::git::Checkout, Repo)> {
+    let checkout = crate::git::discover(Path::new(root)).ok()?;
+    let repo = Repo::load(home, store, &checkout).ok()?;
+    Some((checkout, repo))
 }
 
 /// The definitions of each of `names` in a repo, counted as the pre-tool hook counts them: one
@@ -1225,18 +1273,31 @@ fn summary(t: &Figures) -> Vec<String> {
 
 /// Each repo's row and then the total's, as `cells` makes them from the figures.
 fn per_repo(d: &Value, cells: impl Fn(&Value) -> Vec<String>) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = rows(&d["repos"])
-        .iter()
-        .map(|r| {
-            let mut row = vec![s(&r["name"]).to_string()];
-            row.extend(cells(r));
-            row
-        })
-        .collect();
-    if out.len() > 1 {
-        let mut row = vec!["Total".to_string()];
-        row.extend(cells(&d["total"]));
-        out.push(row);
+    repo_rows(rows(&d["repos"]).iter(), &d["total"], |f| vec![cells(f)])
+}
+
+/// The rows `cells` makes for each of `repos`' figures, each led by the repo's name, then the
+/// total's (`total`) when there is more than one repo.
+pub(crate) fn repo_rows<'a>(
+    repos: impl Iterator<Item = &'a Value>,
+    total: &Value,
+    cells: impl Fn(&Value) -> Vec<Vec<String>>,
+) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut lead = |name: &str, f: &Value| {
+        for r in cells(f) {
+            let mut row = vec![name.to_string()];
+            row.extend(r);
+            out.push(row);
+        }
+    };
+    let mut count = 0;
+    for r in repos {
+        count += 1;
+        lead(s(&r["name"]), r);
+    }
+    if count > 1 {
+        lead("Total", total);
     }
     out
 }
@@ -1579,6 +1640,42 @@ mod tests {
         let (runs, unreadable, old) = parse_all(&files, &[], "", since_unix);
         assert_eq!((runs.len(), unreadable, old), (1, 1, 1));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file touched next: `..` and `cd ..` resolved, `~` naming no file, and a gone
+    /// worktree's files found from the call's folder, but only when that folder is gone.
+    #[test]
+    fn touched_file_resolves_dots_home_and_gone_folders() {
+        let live = std::env::temp_dir().join(format!("beacon-misses-touch-{}", std::process::id()));
+        std::fs::create_dir_all(live.join("x")).unwrap();
+        // The touch's path is in `norm` form, its folder as the log wrote it.
+        let raw = live.to_string_lossy().into_owned();
+        let live = norm(&raw);
+        let repo = Tracked {
+            name: "r".into(),
+            common_dir: "d:/r/.git".into(),
+            roots: vec!["d:/r".into(), live.clone()],
+            synced: Vec::new(),
+            indexed: true,
+            files: HashMap::new(),
+            known: ["src/a.rs".to_string()].into_iter().collect(),
+        };
+        let at = |cmd: &str, cwd: &str| touched_file(&Touch::Text(cmd.into()), cwd, &repo, &[]);
+        let a = Some("src/a.rs".to_string());
+        assert_eq!(at("cd .. && cat src/a.rs", "d:/r/sub"), a);
+        assert_eq!(at("cat ../src/a.rs", "d:/r/sub"), a);
+        assert_eq!(at("cat ./src/../src/a.rs", "d:/r"), a);
+        assert_eq!(at("d:/r/sub/../src/a.rs", "d:/r"), a);
+        assert_eq!(at("cd ~ && cat src/a.rs", "d:/r"), None);
+        assert_eq!(at("cat ~/src/a.rs", "d:/r"), None);
+        // A gone worktree inside the main folder: from the call's folder.
+        let gone = "d:/r/.claude/worktrees/x";
+        assert_eq!(at(&format!("{gone}/src/a.rs"), gone), a);
+        assert_eq!(at("sed -n 1,3p src/a.rs", gone), a);
+        assert_eq!(at(&format!("{gone}/lib/b.rs"), gone), None);
+        // A folder still on disk is not read as a worktree root.
+        assert_eq!(at(&format!("{live}/x/src/a.rs"), &format!("{raw}/x")), None);
+        std::fs::remove_dir_all(&raw).unwrap();
     }
 
     #[test]
