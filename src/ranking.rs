@@ -357,11 +357,11 @@ pub fn render(d: &Value) -> String {
     let window = u(&d["follow_window"]);
     let _ = writeln!(
         o,
-        "For each `locate` call, the file the session touched next stands for the file it was looking for: the first file the index holds that one of the next {window} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) names. That is an approximation, not the right answer: a session may open a file for another reason, or get what it needed from the pointer line alone. Logged is the answer the session got; replay is the same query, kind, module and budget run now by this build's `locate` against the current index of the worktree the call ran in. Rank counts files, each once, in the order the answer names them; MRR is the mean of 1/rank, 0 when the file is missing. Repos with no `locate` call in the window are left out of the tables.\n"
+        "For each `locate` call, the file the session touched next stands for the file it was looking for: the first file the index holds that one of the next {window} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) after the assistant message the call was in names (a call in the same message could not see the answer). That is an approximation, not the right answer: a session may open a file for another reason, or get what it needed from the pointer line alone. Logged is the answer the session got; replay is the same query, kind, module and budget run now by this build's `locate` against the current index of the worktree the call ran in. Rank counts files, each once, in the order the answer names them; MRR is the mean of 1/rank, 0 when the file is missing. Repos with no `locate` call in the window are left out of the tables.\n"
     );
     let _ = writeln!(
         o,
-        "A batch, the `locate` calls one assistant message makes at once, counts as one call in the tables below but the locate calls column: the file touched next is the first one after the batch's last call, its rank the best among the batch's answers, and a `locate` in the same message is no repeat. {} of the {} `locate` calls were in {} batches of two or more.\n",
+        "A batch, the `locate` calls one assistant message makes at once, counts as one call in the tables below but the locate calls column: the file touched next is the first one after the message, its rank the best among the batch's answers, and a `locate` in the same message is no repeat. {} of the {} `locate` calls were in {} batches of two or more.\n",
         n(u(&d["total"]["batched_calls"])),
         n(u(&d["total"]["calls"])),
         n(u(&d["total"]["batches"]))

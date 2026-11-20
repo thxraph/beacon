@@ -354,7 +354,7 @@ pub(crate) struct Located {
     pub(crate) logged: Vec<String>,
     /// The file the session touched next, repo-relative in `norm` form: the first file the
     /// index holds that one of the next `FOLLOW_WINDOW` file-touching calls after the call's
-    /// batch names. The same for every call of a batch.
+    /// assistant message names. The same for every call of a batch.
     pub(crate) next: Option<String>,
     /// The tool call after the call's batch was a `locate` in another assistant message. The
     /// same for every call of a batch.
@@ -386,7 +386,7 @@ enum Touch {
 }
 
 /// A `locate` call, its answer's pointer lines (once it arrived) and the file-touching calls
-/// after its batch, each with the folder it ran in.
+/// after its assistant message, each with the folder it ran in.
 struct Pending {
     repo: usize,
     cwd: String,
@@ -805,8 +805,13 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             let use_ = json!({"name": string(block.name), "input": input});
             let call = transcript::record_call(&use_, &mut history);
             let input = &use_["input"];
+            // A call in the same message as a `locate` was made before its answer arrived: no
+            // touch of it.
             if let Some(t) = touch_of(&call.name, input) {
-                for p in pending.iter_mut().filter(|p| p.touches.len() < p.window) {
+                for p in pending
+                    .iter_mut()
+                    .filter(|p| p.message != message && p.touches.len() < p.window)
+                {
                     p.touches.push((t.clone(), raw_cwd.clone()));
                 }
             }
@@ -833,7 +838,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     f.locate_calls += 1;
                     // The `locate` calls of one message come one after another (no other
                     // message's call comes between them in the log): a batch. Its window starts
-                    // after its last call, and holds at least as many touches as it has calls.
+                    // after the message, and holds at least as many touches as it has calls.
                     let batch = match pending.last() {
                         Some(p) if p.repo == r && p.message == message => p.batch,
                         _ => pending.len(),
@@ -852,7 +857,6 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     });
                     let size = pending.len() - batch;
                     for p in &mut pending[batch..] {
-                        p.touches.clear();
                         p.window = FOLLOW_WINDOW.max(size);
                     }
                     mark.locate = Some(pending.len() - 1);
@@ -1488,7 +1492,7 @@ pub fn render(d: &Value) -> String {
     } else {
         let _ = writeln!(
             o,
-            "A `locate` answer with pointer lines where none of the next {FOLLOW_WINDOW} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) touches a file it named. For the `locate` calls one assistant message makes at once (a batch), the calls are counted from after the batch's last call, and as many as the batch has calls when that is more than {FOLLOW_WINDOW}.\n"
+            "A `locate` answer with pointer lines where none of the next {FOLLOW_WINDOW} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) touches a file it named. The calls are counted from after the assistant message the `locate` was in (a call made in the same message could not see the answer); for the `locate` calls one message makes at once (a batch), as many as the batch has calls when that is more than {FOLLOW_WINDOW}.\n"
         );
         table(
             &mut o,
