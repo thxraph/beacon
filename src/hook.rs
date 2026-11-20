@@ -337,10 +337,12 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             "input": ti,
             "cwd": cwd,
         });
-        ask_daemon(home, crate::caller::METHOD, params, None, started);
+        ask_daemon(home, crate::caller::METHOD, params, || false, started);
         return None;
     }
-    let mut large = None;
+    // Checked on the timed thread before the daemon is asked: a folder on a host that does not
+    // answer can block for many seconds.
+    let mut skip: Box<dyn FnOnce() -> bool + Send> = Box::new(|| false);
     let mut params = match tool {
         "Agent" | "Task" => {
             let prompt = ti["prompt"].as_str()?;
@@ -349,10 +351,11 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             }
             // A subagent whose definition cannot call Beacon's tools gets no brief.
             if let Some(name) = ti["subagent_type"].as_str() {
-                let user = crate::agents::user_dir(None);
-                if crate::agents::lacks_beacon(Path::new(cwd), user.as_deref(), name) {
-                    return None;
-                }
+                let (cwd, name) = (PathBuf::from(cwd), name.to_string());
+                skip = Box::new(move || {
+                    let user = crate::agents::user_dir(None);
+                    crate::agents::lacks_beacon(&cwd, user.as_deref(), &name)
+                });
             }
             json!({ "text": prompt })
         }
@@ -360,7 +363,10 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             Some(search) => json!({ "name": search.name, "paths": search_paths(cwd, &search) }),
             None => {
                 let path = whole_read(cwd, rules::whole_read(tool, ti)?)?;
-                large = Some(path.clone());
+                let file = path.clone();
+                skip = Box::new(move || {
+                    !std::fs::metadata(&file).is_ok_and(|m| m.len() > rules::LARGE_READ_BYTES)
+                });
                 json!({ "path": path })
             }
         },
@@ -372,7 +378,7 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     params["pid"] = json!(claude_pid());
     let brief = matches!(tool, "Agent" | "Task");
     let method = if brief { "brief" } else { "hint" };
-    let answer = ask_daemon(home, method, params, large, started)?;
+    let answer = ask_daemon(home, method, params, skip, started)?;
     let text = answer.as_str()?;
     let out = if brief {
         let mut updated = ti.clone();
@@ -403,24 +409,23 @@ fn wait() -> Duration {
 
 /// One request to the home's daemon if one is running, never starting one; `None` on any
 /// failure or when no answer came within the wait counted from `started` (the request is left
-/// to a thread that ends with the process). With `large`, only when that file is larger than
-/// `rules::LARGE_READ_BYTES`, which the thread checks first: a path on a host that does not
-/// answer can block for many seconds. The daemon is told how long the hook still waits, and
-/// answers nothing past it.
+/// to a thread that ends with the process). Not when `skip`, which the thread runs first and
+/// within the wait (a whole read's file not larger than `rules::LARGE_READ_BYTES`, a subagent
+/// whose definition cannot call Beacon's tools), says so: a path on a host that does not answer
+/// can block for many seconds. The daemon is told how long the hook still waits, and answers
+/// nothing past it.
 fn ask_daemon(
     home: &Path,
     method: &'static str,
     mut params: Value,
-    large: Option<String>,
+    skip: impl FnOnce() -> bool + Send + 'static,
     started: Instant,
 ) -> Option<Value> {
     let home = home.to_path_buf();
     let wait = wait();
     let (done, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if let Some(path) = &large
-            && !std::fs::metadata(path).is_ok_and(|m| m.len() > rules::LARGE_READ_BYTES)
-        {
+        if skip() {
             let _ = done.send(None);
             return;
         }

@@ -402,30 +402,55 @@ pub(crate) fn named(list: &List, cwd: &str, method: &str, params: &Value) -> Nam
     if paths.is_empty() {
         return Named::None;
     }
-    let Ok(folder) = crate::git::identity(Path::new(cwd)) else {
+    let Some((folder, below)) = served_below(list, cwd) else {
         return Named::None;
     };
-    let below: Vec<(String, String)> = crate::ops::listed_below(list, cwd)
+    named_in(list, &folder, &below, &paths)
+}
+
+/// `cwd` as `git::identity` writes it, and the served repos of the list below it
+/// (`ops::listed_below`), each as its folder relative to `cwd` and its root.
+fn served_below(list: &List, cwd: &str) -> Option<(String, Vec<(String, String)>)> {
+    let folder = crate::git::identity(Path::new(cwd)).ok()?;
+    let below = crate::ops::listed_below(list, cwd)
         .into_iter()
         .filter(|r| r.1)
         .filter_map(|(root, _)| Some((folder_below(&folder, &root)?, root)))
         .collect();
+    Some((folder, below))
+}
+
+/// The root of the repo of `below` whose folder the relative path `t` starts with, the deepest
+/// when several fit.
+fn picked<'a>(below: &'a [(String, String)], t: &str) -> Option<&'a str> {
+    below
+        .iter()
+        .filter(|(f, root)| after(root, f, t).is_some())
+        .max_by_key(|(f, _)| f.len())
+        .map(|(_, root)| root.as_str())
+}
+
+/// `named` for the session folder `folder` with the served repos `below` it.
+fn named_in(list: &List, folder: &str, below: &[(String, String)], paths: &[String]) -> Named {
     let mut found: Vec<Checkout> = Vec::new();
+    // Each root picked by its folder is discovered once, however many paths name it.
+    let mut discovered: Vec<(&str, Option<Checkout>)> = Vec::new();
     let mut all = true;
-    for t in &paths {
-        let c = match crate::read::absolute_target(&folder, t) {
+    for t in paths {
+        let c = match crate::read::absolute_target(folder, t) {
             Some((path, _)) if path.starts_with("//") => None,
-            Some((path, _)) => crate::hook::worktree_of(Path::new(&folder), &path)
+            Some((path, _)) => crate::hook::worktree_of(Path::new(folder), &path)
                 .filter(|c| list.serves(&c.common_dir)),
-            None => below
-                .iter()
-                .filter(|(f, root)| after(root, f, t).is_some())
-                .max_by_key(|(f, _)| f.len())
-                .and_then(|(_, root)| {
-                    crate::git::discover_fast(Path::new(root))
-                        .ok()
-                        .filter(|c| crate::git::fold(&c.root) == crate::git::fold(root))
-                }),
+            None => picked(below, t).and_then(|root| {
+                if let Some((_, c)) = discovered.iter().find(|(r, _)| *r == root) {
+                    return c.clone();
+                }
+                let c = crate::git::discover_fast(Path::new(root))
+                    .ok()
+                    .filter(|c| crate::git::fold(&c.root) == crate::git::fold(root));
+                discovered.push((root, c.clone()));
+                c
+            }),
         };
         match c {
             Some(c) if !found.iter().any(|o| o.root == c.root) => found.push(c),
@@ -451,14 +476,27 @@ pub(crate) fn beside_followed(
     params: &Value,
     followed: &Checkout,
 ) -> Option<Checkout> {
-    let Named::One(c) = named(list, cwd, method, params) else {
+    let paths = paths(method, params);
+    let root = &followed.root;
+    let as_given = |t: &String| crate::read::absolute_target(root, t).is_none() && exists(root, t);
+    if paths.is_empty() || paths.iter().any(as_given) {
+        return None;
+    }
+    let (folder, below) = served_below(list, cwd)?;
+    // A relative path in the followed repo's folder keeps the call there: `named` could only
+    // find `followed`, so nothing is discovered.
+    let fold = crate::git::fold(root);
+    let in_followed = |t: &String| {
+        crate::read::absolute_target(&folder, t).is_none()
+            && picked(&below, t).is_some_and(|r| crate::git::fold(r) == fold)
+    };
+    if paths.iter().any(in_followed) {
+        return None;
+    }
+    let Named::One(c) = named_in(list, &folder, &below, &paths) else {
         return None;
     };
-    let root = &followed.root;
-    let as_given = paths(method, params)
-        .iter()
-        .any(|t| crate::read::absolute_target(root, t).is_none() && exists(root, t));
-    (c.root != *root && !as_given).then_some(c)
+    (c.root != *root).then_some(c)
 }
 
 #[cfg(test)]

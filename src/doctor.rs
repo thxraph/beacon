@@ -57,11 +57,18 @@ pub fn run(claude_dir: Option<&Path>) -> Result<bool> {
 
 /// The agent definitions (the project's for `cwd`, and the user's in `user`) whose subagents
 /// cannot call Beacon's tools, so the pre-tool hook gives them no brief (decision 0033). Which
-/// tools an agent gets is the user's choice, so this is a note.
+/// tools an agent gets is the user's choice, so this is a note. Only the definition the hook
+/// takes for each name counts (`agents::lacks_beacon`: the closest project folder's first,
+/// else the user's), not one it shadows.
 fn check_agents(r: &Report, cwd: &Path, user: &Path) {
     let mut dirs = agents::project_dirs(cwd);
     dirs.push(user.to_path_buf());
-    let all: Vec<agents::Definition> = dirs.iter().flat_map(|d| agents::definitions(d)).collect();
+    let mut names = std::collections::HashSet::new();
+    let all: Vec<agents::Definition> = dirs
+        .iter()
+        .flat_map(|d| agents::definitions(d))
+        .filter(|d| names.insert(d.name.clone()))
+        .collect();
     let without: Vec<String> = all
         .iter()
         .filter(|d| !d.beacon)

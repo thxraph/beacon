@@ -559,6 +559,8 @@ impl Ops {
         let mut lap = crate::trace::Lap::start();
         let found = git::discover_fast(Path::new(cwd));
         lap.lap("discover");
+        // Only a folder in no worktree can lie above the answering one.
+        let above = found.is_err();
         // The MCP process sends `follow: false` when Claude Code gave it no session id.
         let follow = params["follow"] != false;
         let checkout = match (found, params["session"].as_str()) {
@@ -620,7 +622,9 @@ impl Ops {
             None => checkout,
         };
         // Paths relative to a session folder above the worktree (decision 0045).
-        crate::caller::from_above(method, &mut params, &checkout);
+        if above {
+            crate::caller::from_above(method, &mut params, &checkout);
+        }
         let list = self.list()?;
         if method != "status"
             && let Some(line) = self.refusal(&list, &checkout)
