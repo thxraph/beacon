@@ -25,7 +25,8 @@ pub struct Served {
     sessions: Mutex<HashMap<String, Session>>,
 }
 
-struct Session {
+#[derive(Clone)]
+pub struct Session {
     seen: Instant,
     /// The worktree it last read from; a clear there forgets it.
     root: String,
@@ -79,6 +80,21 @@ impl Served {
         *ranges = merged;
     }
 
+    /// What is remembered for `session` now, for [`Served::restore`].
+    pub fn snapshot(&self, session: &str) -> Option<Session> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(session).cloned()
+    }
+
+    /// Puts back what [`Served::snapshot`] gave for `session`, forgetting what was served since.
+    pub fn restore(&self, session: &str, snapshot: Option<Session>) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match snapshot {
+            Some(s) => sessions.insert(session.to_string(), s),
+            None => sessions.remove(session),
+        };
+    }
+
     /// Drops everything remembered for `session`.
     pub fn forget(&self, session: &str) -> String {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -98,7 +114,9 @@ impl Served {
 
     /// The daemon's `read`: per target the source, or one line when `session` was already sent
     /// all of it from the same blob; with the bytes of the whole files the targets resolved to.
-    /// `again` and the `cli` session always get the source.
+    /// `again` and the `cli` session always get the source. The paths of targets the view does
+    /// not hold are added to `missed` (`read::read_many`).
+    #[allow(clippy::too_many_arguments)]
     pub fn read(
         &self,
         session: &str,
@@ -107,8 +125,9 @@ impl Served {
         checkout: &Checkout,
         repo: &Repo,
         req: &Request,
+        missed: &mut Vec<String>,
     ) -> Result<(String, usize)> {
-        read::read_many(store, checkout, repo, req, |r| {
+        read::read_many(store, checkout, repo, req, missed, |r| {
             let hash = &r.file.hash;
             if session == CLI {
                 return r.render().0;

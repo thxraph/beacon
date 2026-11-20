@@ -103,21 +103,28 @@ const LEAST_LINES: usize = 3;
 /// gives its error as one line in its place; the budget (`req.budget`, else the answer budget
 /// per target, at most four times it) is for the whole answer, each target served from what is
 /// left, and when what is left cannot hold a target's header and [`LEAST_LINES`] lines, a last
-/// line names it and the ones after it.
+/// line names it and the ones after it. The repo-relative path of each target that failed
+/// because the view does not hold it ([`NOT_A_FILE`]) is added to `missed`.
 pub fn read_many(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
     req: &Request,
+    missed: &mut Vec<String>,
     mut serve: impl FnMut(&Resolved) -> String,
 ) -> Result<(String, usize)> {
     let mut items = req.items()?;
     let view = open(store, checkout)?;
     let per = repo.budget();
+    let mut note = |e: &anyhow::Error| {
+        if let Some(NotAFile(path)) = e.downcast_ref() {
+            missed.push(path.clone());
+        }
+    };
     if items.len() == 1 {
         let mut t = items.remove(0);
         t.budget = Some(crate::budget::capped(req.budget.unwrap_or(per), req.cap));
-        let r = resolve(&view, repo, &t)?;
+        let r = resolve(&view, repo, &t).inspect_err(&mut note)?;
         return Ok((serve(&r), r.text.len()));
     }
     let budget = crate::budget::capped(
@@ -133,7 +140,10 @@ pub fn read_many(
         let left = budget.saturating_sub((out.len() + sep.len()).div_ceil(4));
         t.budget = Some(left);
         let piece = match resolve(&view, repo, &t) {
-            Err(e) => format!("{e:#}").replace('\n', " "),
+            Err(e) => {
+                note(&e);
+                format!("{e:#}").replace('\n', " ")
+            }
             Ok(r) => {
                 if i > 0 && r.least() > left {
                     // At most ten names, so the line stays inside the room an MCP answer has
@@ -188,6 +198,19 @@ pub struct Resolved {
 /// What `read` says after the path of a target that is not in the worktree's view.
 pub(crate) const NOT_A_FILE: &str = "is not a file in this worktree";
 
+/// The error of a target whose repo-relative path the view does not hold: `<path>`
+/// [`NOT_A_FILE`]. Typed, so `read_many` can tell which paths it missed.
+#[derive(Debug)]
+struct NotAFile(String);
+
+impl std::fmt::Display for NotAFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {NOT_A_FILE}", self.0)
+    }
+}
+
+impl std::error::Error for NotAFile {}
+
 /// Resolves the pointer or symbol against the caller's current file and loads its text.
 fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
     let store = v.store;
@@ -204,7 +227,7 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
         v.files
             .iter()
             .find(|f| f.path == path)
-            .ok_or_else(|| anyhow!("{path} {NOT_A_FILE}"))
+            .ok_or_else(|| NotAFile(path.to_string()).into())
     };
 
     let listed = |path: &str| tidy(path).is_some_and(|p| v.files.iter().any(|f| f.path == p));

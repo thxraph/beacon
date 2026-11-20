@@ -167,7 +167,8 @@ pub struct Overlay {
 /// Every path whose working-tree state differs from the index. A path `never` accepts is
 /// neither read nor listed. A topmost untracked folder (one holding no tracked file, the way
 /// `git status` shows it) with more than [`UNTRACKED_FOLDER_LIMIT`] untracked, not ignored files
-/// is left out as a whole. A file whose stat equals its stat in `known` keeps its known hash.
+/// is left out as a whole. A file whose stat equals its stat in `known` keeps its known hash;
+/// one that cannot be read keeps its known hash and stat.
 /// A folder with a proof in `proofs` (from [`Overlay::proofs`] of an earlier call) that still
 /// holds is left out again without being counted.
 ///
@@ -250,8 +251,13 @@ pub fn overlay_with(
                     Some((h, old)) if *old == stat => (Some(*h), Some(stat)),
                     _ => {
                         out.read += 1;
-                        // A file that cannot be read now gets no row; the next sync tries again.
+                        // A file that cannot be read now (a lock on Windows) keeps the row of
+                        // the last sync, whose stat differs, so the next sync tries again, also
+                        // one that does not walk (eighth audit W2a); another gets no row.
                         let Ok(hash) = hash_file(&mut pipeline, &index, root, &path) else {
+                            if let Some((h, old)) = known.get(&path) {
+                                out.files.push((path, Some(*h), Some(*old)));
+                            }
                             continue;
                         };
                         (hash, hash.map(|_| stat))

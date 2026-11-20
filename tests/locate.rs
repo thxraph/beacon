@@ -950,9 +950,11 @@ fn the_text_stage_reads_the_files_where_the_terms_meet_first() {
 // --- read with several targets ---
 
 fn read_req(store: &Store, c: &Checkout, req: Request) -> String {
-    read_many(store, c, &Repo::default(), &req, |r| r.render().0)
-        .unwrap()
-        .0
+    read_many(store, c, &Repo::default(), &req, &mut Vec::new(), |r| {
+        r.render().0
+    })
+    .unwrap()
+    .0
 }
 
 fn targets(list: &[&str]) -> Request {
@@ -1029,11 +1031,13 @@ fn several_targets_in_order_with_a_failing_one_and_path_hash_symbol() {
     };
     assert_eq!(read_req(&store, &c, one), total);
     assert_eq!(read_req(&store, &c, targets(&["src/cart.ts:8-10"])), total);
+    let mut missed = Vec::new();
     let err = read_many(
         &store,
         &c,
         &Repo::default(),
         &targets(&["src/nowhere.ts:1-2"]),
+        &mut missed,
         |r| r.render().0,
     )
     .unwrap_err();
@@ -1041,13 +1045,20 @@ fn several_targets_in_order_with_a_failing_one_and_path_hash_symbol() {
         err.to_string(),
         "src/nowhere.ts is not a file in this worktree"
     );
-    let none = read_many(&store, &c, &Repo::default(), &Request::default(), |r| {
-        r.render().0
-    })
+    assert_eq!(missed, ["src/nowhere.ts"]);
+    let none = read_many(
+        &store,
+        &c,
+        &Repo::default(),
+        &Request::default(),
+        &mut Vec::new(),
+        |r| r.render().0,
+    )
     .unwrap_err();
     assert_eq!(none.to_string(), "read needs a target or targets");
 
     // The whole files' bytes, each file once; a failed target counts nothing.
+    let mut missed = Vec::new();
     let (_, bytes) = read_many(
         &store,
         &c,
@@ -1057,9 +1068,11 @@ fn several_targets_in_order_with_a_failing_one_and_path_hash_symbol() {
             "src/cart.ts#emptyCart",
             "src/nowhere.ts:1-2",
         ]),
+        &mut missed,
         |r| r.render().0,
     )
     .unwrap();
+    assert_eq!(missed, ["src/nowhere.ts"]);
     assert_eq!(bytes, CART.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1122,7 +1135,10 @@ fn a_plain_path_reads_as_the_pointer_to_its_whole_file() {
         read_req(&store, &c, req.clone()),
         format!("{cart}\n\n{total}\n\nsrc/nowhere.ts is not a file in this worktree")
     );
-    let (_, bytes) = read_many(&store, &c, &Repo::default(), &req, |r| r.render().0).unwrap();
+    let (_, bytes) = read_many(&store, &c, &Repo::default(), &req, &mut Vec::new(), |r| {
+        r.render().0
+    })
+    .unwrap();
     assert_eq!(bytes, CART.len());
     let _ = std::fs::remove_dir_all(&dir);
 }

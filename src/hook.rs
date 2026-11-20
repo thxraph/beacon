@@ -171,7 +171,12 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
     // A shell command's arguments, taken from the folder its `cd`-like segments moved to
     // (second look F2); whether it moved.
     let shell = matches!(tool, "Bash" | "PowerShell").then(|| {
-        let (moved, args) = rules::shell_args(ti["command"].as_str().unwrap_or_default());
+        let (moved, mut args) = rules::shell_args(ti["command"].as_str().unwrap_or_default());
+        if action == "shell" {
+            // Any word may be tried as a path below: keep it cheap (eighth audit P3).
+            args.retain(|w| pathlike(w));
+            args.truncate(SHELL_WORDS);
+        }
         let base = moved.iter().fold(cwd.to_path_buf(), |b, d| place(&b, d));
         (base, !moved.is_empty(), args)
     });
@@ -245,11 +250,26 @@ fn touched(
     }
 }
 
-/// A shell command's arguments that may name a file or folder: not options, not empty.
+/// A shell command's arguments that may name a file or folder: not options, not empty, not on
+/// a share (`\\host\share`, `//host/share`), since resolving one can wait on the network.
 fn arguments(args: &[String]) -> impl Iterator<Item = &str> {
-    args.iter()
-        .map(String::as_str)
-        .filter(|w| !w.is_empty() && !w.starts_with('-'))
+    args.iter().map(String::as_str).filter(|w| {
+        let mut lead = w.chars();
+        let share = matches!(
+            (lead.next(), lead.next()),
+            (Some('/' | '\\'), Some('/' | '\\'))
+        );
+        !w.is_empty() && !w.starts_with('-') && !share
+    })
+}
+
+/// The most words of a `shell` command (neither a read nor a search) tried as paths.
+const SHELL_WORDS: usize = 8;
+
+/// Whether a word of a `shell` command looks like a path: a `/`, `\` or `.` in it, or a
+/// leading `~`; not an option.
+fn pathlike(w: &str) -> bool {
+    !w.starts_with('-') && (w.starts_with('~') || w.contains(['/', '\\', '.']))
 }
 
 /// `raw` as an absolute path: `~` and `~/...` from the user's home folder, a Git Bash path
@@ -829,4 +849,25 @@ pub(crate) fn report(
         rows,
     );
     Ok(Some(out.trim_end().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Eighth audit P3: words on a share are never tried, and a `shell` command's words only
+    /// when they look like a path.
+    #[test]
+    fn shell_words_tried_as_paths_skip_shares_and_plain_words() {
+        let args: Vec<String> = [r"\\host\share\x", "//host/share", "-o", "src/a.ts", r"C:\r"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(arguments(&args).collect::<Vec<_>>(), ["src/a.ts", r"C:\r"]);
+        for w in ["src/a.ts", "a.ts", r"..\b", "~", "~/x"] {
+            assert!(pathlike(w), "{w}");
+        }
+        for w in ["build", "test", "--out=dist/x", "-f"] {
+            assert!(!pathlike(w), "{w}");
+        }
+    }
 }
