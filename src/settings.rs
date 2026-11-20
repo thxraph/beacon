@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// The `SessionStart` sources the handoff hook runs for; `resume` and `fork` already hold it.
 pub const SESSION_MATCHER: &str = "startup|clear|compact";
 /// The tools `beacon hook post-tool` records (src/hook.rs).
-pub const TOOL_MATCHER: &str = "Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell";
+pub const TOOL_MATCHER: &str = "Read|Grep|Glob|Edit|Write|Bash|PowerShell";
 /// The tools `beacon hook pre-tool` may add to, and Beacon's own, whose callers' folders it
 /// tells the daemon (src/hook.rs, decision 0044). A regular expression, since `.*` is needed for
 /// a server's tools; anchored, since Claude Code tests it unanchored (`Task` would match

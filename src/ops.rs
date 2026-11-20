@@ -820,8 +820,7 @@ impl Inner {
                 .and_then(|l| l.profile.schema.source.as_deref());
             let unsynced = |p: &str| never(p) && source != Some(p);
             let walk = self.walk_due(home, root, reloaded, walk_now);
-            crate::trace::add("walk", walk.unwrap_or("skip"));
-            let report = self.refresh(checkout, &unsynced, &never, walk.is_some())?;
+            let report = self.refresh(checkout, &unsynced, &never, walk)?;
             lap.lap("refresh");
             report
         } else {
@@ -957,18 +956,25 @@ impl Inner {
 
     /// Syncs the worktree's view and indexes its new blobs; the sync does not read a file
     /// `unsynced` accepts (nor give it an overlay row), the indexer one `never` accepts, and
-    /// looks for untracked files only with `walk`. Returns what `beacon index` prints.
+    /// looks for untracked files when `walk` gives a reason or the git index changed (trace
+    /// `walk=index`). Returns what `beacon index` prints.
     fn refresh(
         &mut self,
         checkout: &Checkout,
         unsynced: &dyn Fn(&str) -> bool,
         never: &dyn Fn(&str) -> bool,
-        walk: bool,
+        walk: Option<&'static str>,
     ) -> Result<String> {
         let start = Instant::now();
         let secs = crate::note::now();
-        let s = store::sync_except(&mut self.store, checkout, unsynced, walk)?;
-        if walk {
+        let s = store::sync_except(&mut self.store, checkout, unsynced, walk.is_some())?;
+        let reason = match (walk, s.walked) {
+            (Some(why), _) => why,
+            (None, true) => "index",
+            (None, false) => "skip",
+        };
+        crate::trace::add("walk", reason);
+        if s.walked {
             self.walked.insert(checkout.root.clone(), (start, secs));
         }
         let synced = start.elapsed().as_millis();

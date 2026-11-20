@@ -196,7 +196,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
 - `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
 - `tests/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
-- `tests/walk.rs`: the walk for untracked files only after writes (decision 0047): after a recorded write, after a shell call, by age, `read`'s walk and retry, a write in another worktree.
+- `tests/walk.rs`: the walk for untracked files only after writes (decision 0047): after a recorded write, after a shell call, by age, after the git index changed, `read`'s walk and retry, a write in another worktree.
 - `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon, with a `cap` on every call's budget for Claude Code's limit (`MAX_MCP_OUTPUT_TOKENS`) and a last-resort cut.
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
 - `assets/claude-md-section.md`: the section `beacon init` offers for the user's `CLAUDE.md` (decision 0042), written between `<!-- beacon:start -->` and `<!-- beacon:end -->`.

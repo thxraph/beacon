@@ -17,6 +17,8 @@ pub struct SyncStats {
     pub files_read: usize,
     /// Whether the worktree's view changed.
     pub changed: bool,
+    /// Whether the sync walked for untracked files: asked to, or because the git index changed.
+    pub walked: bool,
 }
 
 /// Brings the worktree's view up to date with git, in one transaction.
@@ -25,9 +27,10 @@ pub fn sync(store: &mut Store, checkout: &Checkout) -> Result<SyncStats> {
 }
 
 /// Like [`sync`], but a modified or untracked file whose path `never` accepts is not read and
-/// gets no overlay row. Without `walk`, the untracked files are not looked for: those of the
-/// last sync are kept while they are still there, and so are its left-out folders (decision
-/// 0047).
+/// gets no overlay row. Without `walk`, unless the git index changed since the last sync (a
+/// checkout, reset, merge, add or `rm --cached` may leave untracked files), the untracked files
+/// are not looked for: those of the last sync are kept while they are still there, and so are
+/// its left-out folders (decision 0047).
 pub fn sync_except(
     store: &mut Store,
     checkout: &Checkout,
@@ -125,6 +128,7 @@ pub fn sync_except(
         .query_map([wt], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     lap.lap("sync.known");
+    let walk = walk || index_reread;
     let overlay = if walk {
         let proofs = store.proofs.remove(&wt).unwrap_or_default();
         let overlay = git::overlay_with(checkout, never, &known, &proofs, None)?;
@@ -205,6 +209,7 @@ pub fn sync_except(
         left_out: overlay.left_out,
         files_read: overlay.read,
         changed,
+        walked: walk,
     })
 }
 

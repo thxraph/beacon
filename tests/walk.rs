@@ -1,6 +1,6 @@
 //! Decision 0047: a refresh walks for untracked files only after a write the hooks recorded in
-//! the worktree, when its last walk is `BEACON_WALK_MS` old, or for a `read` of a path the view
-//! does not hold. Each test uses its own Beacon home and stops its daemon in a guard.
+//! the worktree, when its last walk is `BEACON_WALK_MS` old, when the git index changed, or for
+//! a `read` of a path the view does not hold. Each test uses its own Beacon home and stops its daemon in a guard.
 
 mod common;
 
@@ -218,6 +218,24 @@ fn a_write_in_another_worktree_walks_that_one_only() {
     );
     assert!(!locate(&repo, &home, "mainUntracked").contains("src/main_new.ts"));
     assert!(locate(&wt2, &home, "twoUntracked").contains("src/two_new.ts"));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_taken_out_of_the_git_index_shows_without_waiting() {
+    let (dir, repo, home) = setup("index");
+    let guard = Guard(home.clone());
+    write(&repo, "src/b.ts", "export function unstagedLater() {}\n");
+    git(&repo, &["add", "src/b.ts"]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    assert!(locate(&repo, &home, "unstagedLater").contains("src/b.ts"));
+    // Run by the test, not through the hooks: the git index changed, so the sync walks and
+    // finds the file, now untracked, instead of dropping it with its index row.
+    git(&repo, &["rm", "-q", "--cached", "src/b.ts"]);
+    assert!(locate(&repo, &home, "unstagedLater").contains("src/b.ts"));
+    assert!(log(&home).contains("walk=index"), "{}", log(&home));
     // The daemon holds files in the home until it stops.
     drop(guard);
     let _ = std::fs::remove_dir_all(&dir);
