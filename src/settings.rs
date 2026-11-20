@@ -357,8 +357,21 @@ pub fn install_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
         }
         let old: Vec<String> = found.iter().map(|(_, h)| describe(h)).collect();
         // Only the group's other fields differ (a matcher, a timeout): say which (audit 7 K4).
+        // Beacon's handler shares its group with others: it moves to a group of its own
+        // (second look KK1).
         let fields = match found.as_slice() {
-            [(group, h)] => changed_fields(group, h, &want),
+            [(group, h)] => {
+                let mut fields = changed_fields(group, h, &want);
+                let others = group["hooks"].as_array().map_or(0, |a| a.len() - 1);
+                if others > 0 {
+                    fields.push(format!(
+                        "move {} out of a group shared with {others} other handler{}",
+                        describe(h),
+                        if others == 1 { "" } else { "s" }
+                    ));
+                }
+                fields
+            }
             _ => Vec::new(),
         };
         let hooks = object(&mut doc.value, "hooks")?;

@@ -1189,6 +1189,48 @@ fn init_updates_the_matcher_from_before_beacons_own_tools() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Second look KK1: when Beacon's `PreToolUse` handler shares its group with another handler,
+/// `init` names the move it asks to approve, not an update with equal sides, and the other
+/// handler stays.
+#[test]
+fn init_names_the_move_out_of_a_shared_group() {
+    let dir = folder("shared-group");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let exe = written_exe(&claude);
+    let settings = claude.join("settings.json");
+    let mine = json!({"type": "command", "command": "echo mine"});
+    edit(&settings, |v| {
+        v["hooks"]["PreToolUse"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(mine.clone());
+    });
+    let said = ok(beacon(&repo, &home, &claude, &["init"]));
+    let line = said
+        .lines()
+        .find(|l| l.contains("hooks.PreToolUse"))
+        .unwrap_or_else(|| panic!("{said}"));
+    assert!(
+        line.contains(&format!(
+            "update hooks.PreToolUse: move {exe} hook pre-tool out of a group shared with 1 other handler"
+        )),
+        "{line}"
+    );
+    assert!(!line.contains(" -> "), "{line}");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let set = read_json(&settings);
+    let groups = set["hooks"]["PreToolUse"].as_array().unwrap();
+    assert!(groups.contains(&pre_group(&exe)), "{set}");
+    assert!(groups.iter().any(|g| g["hooks"] == json!([mine])), "{set}");
+    let (passed, said) = doctor(&repo, &home, &claude);
+    assert!(passed, "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An install into a folder with no settings, then an uninstall, leaves no empty containers,
 /// and the backups hold no Beacon entries (third audit H17).
 #[test]

@@ -154,7 +154,9 @@ fn digest(v: &Value) -> u64 {
 
 /// The daemon's `caller`: records that `session`'s call `id` of `tool` with `input` comes from
 /// the folder `cwd`, when that folder is in a worktree of a served repo and the hook still
-/// waits (`wait_ms`): past it the forward may already have been answered. Answers whether it
+/// still waits by `wait_ms`, counted from when this handler started (time spent connecting or
+/// queued before it is not counted, so this catches a slow handler only): past it the forward
+/// may already have been answered (second look KK2). Answers whether it
 /// kept it.
 pub(crate) fn handle(ops: &Ops, params: &Value) -> Result<Value> {
     let arrived = Instant::now();
@@ -171,6 +173,7 @@ pub(crate) fn handle(ops: &Ops, params: &Value) -> Result<Value> {
     if !ops.list()?.serves(&c.common_dir) {
         return Ok(json!(false));
     }
+    // Counted from the start of this handler, not from when the hook sent the request.
     let wait = params["wait_ms"].as_u64().map(Duration::from_millis);
     if wait.is_some_and(|w| arrived.elapsed() >= w) {
         return Ok(json!(false));
