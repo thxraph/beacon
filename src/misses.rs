@@ -45,7 +45,8 @@ pub struct Options {
     pub since_unix: i64,
     /// Shown as the end of the window.
     pub now: String,
-    /// The Markdown report; the JSON goes beside it with the extension `json`.
+    /// The Markdown report; the JSON goes beside it with the extension `json`. The ranking
+    /// score (`ranking::run`) writes no file and does not read it.
     pub out: PathBuf,
 }
 
@@ -69,36 +70,55 @@ pub fn default_logs() -> Result<Vec<PathBuf>> {
 // ---- the tracked repos ----
 
 /// A repo listed and active in the repo list, with what the index knows of it.
-struct Tracked {
-    name: String,
-    common_dir: String,
+pub(crate) struct Tracked {
+    pub(crate) name: String,
+    pub(crate) common_dir: String,
     /// The main folder, the index's worktree roots and the linked worktrees git records, in
     /// `norm` form. A session in any of them, existing or not, is in the repo.
-    roots: Vec<String>,
+    pub(crate) roots: Vec<String>,
     /// The worktrees the index synced that are still on disk, the main one first: where a
     /// name's definitions are counted and (the first) where `locate` answers from.
-    synced: Vec<(i64, String)>,
+    pub(crate) synced: Vec<(i64, String)>,
     /// Whether the index holds a worktree of the repo.
     indexed: bool,
     /// The repo's indexed code and test files, `norm` form to the path as stored.
     files: HashMap<String, String>,
+    /// Every indexed file of the repo's worktrees, of any kind, in `norm` form: the files a
+    /// `locate` answer could name.
+    known: HashSet<String>,
 }
 
 impl Tracked {
-    /// The indexed code or test file at the absolute `path` (in `norm` form), as stored.
-    fn indexed_file(&self, path: &str) -> Option<&str> {
+    /// The absolute `path` (in `norm` form) after the longest root holding it.
+    fn split<'a>(&self, path: &'a str) -> Option<&'a str> {
         let root = self
             .roots
             .iter()
             .filter(|r| path.len() > r.len() && inside(path, r))
             .max_by_key(|r| r.len())?;
-        self.files.get(&path[root.len() + 1..]).map(String::as_str)
+        Some(&path[root.len() + 1..])
+    }
+
+    /// The indexed code or test file at the absolute `path` (in `norm` form), as stored.
+    fn indexed_file(&self, path: &str) -> Option<&str> {
+        self.files.get(self.split(path)?).map(String::as_str)
+    }
+
+    /// The indexed file of any kind at the absolute `path` (in `norm` form), repo-relative in
+    /// `norm` form.
+    fn known_file(&self, path: &str) -> Option<String> {
+        let rel = self.split(path)?;
+        self.known.contains(rel).then(|| rel.to_string())
     }
 }
 
 /// The repos listed and not paused, or with `filter` only the one it names (by name, common
 /// dir or main folder).
-fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<Vec<Tracked>> {
+pub(crate) fn tracked(
+    home: &Path,
+    store: Option<&Store>,
+    filter: Option<&str>,
+) -> Result<Vec<Tracked>> {
     let list = crate::registry::load(home)?;
     let worktrees: Vec<(i64, String, String)> = match store {
         Some(s) => s
@@ -144,6 +164,7 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
             .collect();
         synced.sort_by_key(|w| !is_main(&w.1));
         let mut files = HashMap::new();
+        let mut known = HashSet::new();
         if let Some(s) = store {
             for (id, _, _) in &mine {
                 let mut stmt = s.conn.prepare_cached(
@@ -154,6 +175,7 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
                     r.get::<_, String>(0)
                 })? {
                     let path = path?;
+                    known.insert(norm(&path));
                     if matches!(classify(&path), FileKind::Code | FileKind::Test) {
                         files.insert(norm(&path), path);
                     }
@@ -167,6 +189,7 @@ fn tracked(home: &Path, store: Option<&Store>, filter: Option<&str>) -> Result<V
             synced,
             indexed: !mine.is_empty(),
             files,
+            known,
         });
     }
     if let Some(f) = filter
@@ -270,12 +293,32 @@ impl Figures {
 
 /// One transcript's figures per tracked repo; `any` and `beacon` say whether it was in a
 /// tracked repo in the window at all, and called Beacon there.
-struct Run {
+pub(crate) struct Run {
     subagent: bool,
     repos: Vec<Figures>,
     any: bool,
     beacon: bool,
-    skipped: u64,
+    pub(crate) skipped: u64,
+    /// The `locate` calls in tracked repos in the window, in call order, for the ranking score.
+    pub(crate) located: Vec<Located>,
+}
+
+/// A `locate` call in a tracked repo in the window, as the ranking score reads it.
+pub(crate) struct Located {
+    pub(crate) repo: usize,
+    /// The record's folder, as the log wrote it.
+    pub(crate) cwd: String,
+    /// The call's input: `query`, `kind`, `module`, `budget`.
+    pub(crate) input: Value,
+    /// The call failed, or the log holds no answer for it.
+    pub(crate) failed: bool,
+    /// The files the logged answer named, in order, each once, lower case.
+    pub(crate) logged: Vec<String>,
+    /// The file the session touched next, repo-relative in `norm` form: the first file the
+    /// index holds that one of the next `FOLLOW_WINDOW` file-touching calls names.
+    pub(crate) next: Option<String>,
+    /// The next tool call was another `locate`.
+    pub(crate) repeated: bool,
 }
 
 /// A counted call, waiting for its result.
@@ -298,13 +341,17 @@ enum Touch {
     Targets(Vec<String>),
 }
 
-/// A `locate` call with pointer lines in its answer (once it arrived) and the file-touching
-/// calls after it.
+/// A `locate` call, its answer's pointer lines (once it arrived) and the file-touching calls
+/// after it, each with the folder it ran in.
 struct Pending {
     repo: usize,
-    /// The files the answer names and the names in its pointer lines.
-    answer: Option<(Vec<String>, HashSet<String>)>,
-    touches: Vec<Touch>,
+    cwd: String,
+    input: Value,
+    /// Each pointer line's file and names, as `pointer_lines` reads them.
+    answer: Option<Vec<(String, Vec<String>)>>,
+    failed: bool,
+    touches: Vec<(Touch, String)>,
+    repeated: bool,
 }
 
 /// What a call touches for the follow check: the path of a `Read` or `Edit`, the command line
@@ -371,29 +418,95 @@ fn names_path(text: &str, path: &str) -> bool {
 /// The files a `locate` answer names (lower case) and the names in its pointer lines: the
 /// words of each signature before its parameters, type or value (`function cartTotal`,
 /// `Cart.total` and `total`), lower case; not the path, the parameters, the doc or the hash.
+#[cfg(test)]
 fn answer_of(text: &str) -> (Vec<String>, HashSet<String>) {
-    let mut paths = Vec::new();
-    let mut names = HashSet::new();
+    let lines = pointer_lines(text);
+    split_answer(&lines)
+}
+
+/// The paths and the names of an answer's pointer lines, as `answer_of` gives them.
+fn split_answer(lines: &[(String, Vec<String>)]) -> (Vec<String>, HashSet<String>) {
+    let paths = lines.iter().map(|(p, _)| p.clone()).collect();
+    let names = lines.iter().flat_map(|(_, n)| n.iter().cloned()).collect();
+    (paths, names)
+}
+
+/// Each pointer line of an answer, in order: its file (lower case) and the names in it.
+pub(crate) fn pointer_lines(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
     for line in text.lines() {
         let Ok(p) = crate::pointer::parse(line) else {
             continue;
         };
-        paths.push(p.path.to_lowercase());
+        let mut names = Vec::new();
         let body = line.trim().split("  ").nth(1).unwrap_or("");
-        if body.starts_with(['[', '#']) {
-            continue;
+        if !body.starts_with(['[', '#']) {
+            let head = body.split(['(', '<', '=', ':', '{']).next().unwrap_or("");
+            for w in head
+                .split(|c: char| !(c.is_alphanumeric() || "_$.".contains(c)))
+                .filter(|w| !w.is_empty())
+            {
+                let w = w.to_lowercase();
+                names.extend(w.split('.').filter(|p| !p.is_empty()).map(str::to_string));
+                names.push(w);
+            }
         }
-        let head = body.split(['(', '<', '=', ':', '{']).next().unwrap_or("");
-        for w in head
-            .split(|c: char| !(c.is_alphanumeric() || "_$.".contains(c)))
-            .filter(|w| !w.is_empty())
-        {
-            let w = w.to_lowercase();
-            names.extend(w.split('.').filter(|p| !p.is_empty()).map(str::to_string));
-            names.insert(w);
-        }
+        out.push((p.path.to_lowercase(), names));
     }
-    (paths, names)
+    out
+}
+
+/// The files an answer's pointer lines name, in order, each once.
+pub(crate) fn ranked_files(lines: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    lines
+        .iter()
+        .filter(|(p, _)| seen.insert(p.as_str()))
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+/// The first file the index holds that a touch names, repo-relative in `norm` form: the path of
+/// a Read or Edit; else, in a shell command line, the first argument of the command that counts
+/// that is such a file (taken from the folder its `cd` segments move to); else, for Beacon's
+/// `read`, the first target whose path is such a file, or that is a name in a pointer line of
+/// the answer (`lines`), that line's file.
+fn touched_file(
+    t: &Touch,
+    cwd: &str,
+    repo: &Tracked,
+    lines: &[(String, Vec<String>)],
+) -> Option<String> {
+    match t {
+        Touch::Text(s) => repo.known_file(s).or_else(|| {
+            let (cd, args) = crate::rules::shell_args(s);
+            let base = cd
+                .iter()
+                .fold(norm(cwd), |b, d| norm(&crate::rules::absolute(&b, d)));
+            args.iter()
+                .filter(|a| !a.starts_with('-'))
+                .find_map(|a| repo.known_file(&norm(&crate::rules::absolute(&base, a))))
+        }),
+        Touch::Targets(ts) => ts.iter().find_map(|t| {
+            let t = t.replace('\\', "/");
+            if t.contains(['/', ':', '#']) || repo.known.contains(&t) {
+                let path = t.split('#').next().unwrap_or("");
+                let path = crate::pointer::parse(path)
+                    .map(|p| p.path)
+                    .unwrap_or_else(|_| crate::pointer::normalize(path));
+                if repo.known.contains(&path) {
+                    Some(path)
+                } else {
+                    repo.known_file(&norm(&path))
+                }
+            } else {
+                lines
+                    .iter()
+                    .find(|(_, names)| names.contains(&t))
+                    .map(|(p, _)| p.clone())
+            }
+        }),
+    }
 }
 
 // ---- one line, read without copying what the report does not keep ----
@@ -438,6 +551,8 @@ struct Block<'a> {
     content: Option<&'a RawValue>,
     #[serde(borrow)]
     text: Option<&'a RawValue>,
+    #[serde(borrow)]
+    is_error: Option<&'a RawValue>,
 }
 
 impl Block<'_> {
@@ -544,6 +659,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         any: false,
         beacon: false,
         skipped: 0,
+        located: Vec::new(),
     };
     let mut seen = vec![false; repos.len()];
     let mut used = vec![false; repos.len()];
@@ -551,6 +667,8 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
     let mut history = HashMap::new();
     let mut pending: Vec<Pending> = Vec::new();
     let mut places: HashMap<String, Option<usize>> = HashMap::new();
+    // The `locate` call the previous tool call was, for the repeats.
+    let mut last_locate: Option<usize> = None;
 
     let mut reader = BufReader::new(File::open(path)?);
     let mut buf = Vec::new();
@@ -573,7 +691,8 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         if !matches!(kind.as_str(), "assistant" | "user") {
             continue;
         }
-        let cwd = norm(&string(v.cwd).unwrap_or_default());
+        let raw_cwd = string(v.cwd).unwrap_or_default();
+        let cwd = norm(&raw_cwd);
         let repo = *places
             .entry(cwd.clone())
             .or_insert_with(|| repo_of(repos, &cwd));
@@ -605,7 +724,8 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     f.repeat_reads.bytes += bytes;
                 }
                 if let Some(i) = m.locate {
-                    pending[i].answer = Some(answer_of(&result_text(res.content)));
+                    pending[i].answer = Some(pointer_lines(&result_text(res.content)));
+                    pending[i].failed = res.is_error.is_some_and(|e| e.get() == "true");
                 }
             }
             continue;
@@ -623,8 +743,13 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     .iter_mut()
                     .filter(|p| p.touches.len() < FOLLOW_WINDOW)
                 {
-                    p.touches.push(t.clone());
+                    p.touches.push((t.clone(), raw_cwd.clone()));
                 }
+            }
+            if let Some(i) = last_locate.take()
+                && call.name == "mcp__beacon__locate"
+            {
+                pending[i].repeated = true;
             }
             let Some(r) = here else { continue };
             let (f, repo) = (&mut run.repos[r], &repos[r]);
@@ -642,10 +767,15 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     f.locate_calls += 1;
                     pending.push(Pending {
                         repo: r,
+                        cwd: raw_cwd.clone(),
+                        input: input.clone(),
                         answer: None,
+                        failed: false,
                         touches: Vec::new(),
+                        repeated: false,
                     });
                     mark.locate = Some(pending.len() - 1);
+                    last_locate = mark.locate;
                 }
             }
             if let Some(search) = crate::rules::search(&call.name, input) {
@@ -674,15 +804,28 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
     }
 
     for p in pending {
-        let Some((paths, names)) = p.answer else {
-            continue;
-        };
+        let failed = p.failed || p.answer.is_none();
+        let lines = p.answer.unwrap_or_default();
+        let next = p
+            .touches
+            .iter()
+            .find_map(|(t, cwd)| touched_file(t, cwd, &repos[p.repo], &lines));
+        run.located.push(Located {
+            repo: p.repo,
+            cwd: p.cwd,
+            input: p.input,
+            failed,
+            logged: ranked_files(&lines),
+            next,
+            repeated: p.repeated,
+        });
+        let (paths, names) = split_answer(&lines);
         if paths.is_empty() {
             continue;
         }
         let f = &mut run.repos[p.repo];
         f.locate_with_pointers += 1;
-        if !p.touches.iter().any(|t| follows(t, &paths, &names)) {
+        if !p.touches.iter().any(|(t, _)| follows(t, &paths, &names)) {
             f.locate_not_followed += 1;
         }
     }
@@ -708,7 +851,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
 /// read (removed since it was listed, say) is skipped. Returns the runs, the files skipped
 /// because they could not be read, and those skipped because they were last written before
 /// the window.
-fn parse_all(
+pub(crate) fn parse_all(
     files: &[(PathBuf, bool)],
     repos: &[Tracked],
     since: &str,
@@ -1099,7 +1242,7 @@ fn per_repo(d: &Value, cells: impl Fn(&Value) -> Vec<String>) -> Vec<Vec<String>
 }
 
 /// The longest folder path all `paths` start with, by whole folder names, with `/`.
-fn common_parent(paths: &[&str]) -> String {
+pub(crate) fn common_parent(paths: &[&str]) -> String {
     let split = |p: &str| -> Vec<String> { p.split(['/', '\\']).map(str::to_string).collect() };
     let mut common = split(paths[0]);
     for p in &paths[1..] {

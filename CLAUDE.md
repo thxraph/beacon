@@ -95,7 +95,7 @@ Read the doc that matches the task before changing code:
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
 | [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
-| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page, 0040 PHP symbols, 0041 imports and uses for more languages, 0042 the CLAUDE.md section `init` offers, 0043 the page read-only on the LAN |
+| [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page, 0040 PHP symbols, 0041 imports and uses for more languages, 0042 the CLAUDE.md section `init` offers, 0043 the page read-only on the LAN, 0046 the ranking score and the ledger's hook line |
 
 ## Session handoff
 
@@ -121,7 +121,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/filekind.rs`: classifies a path as code, test, docs, config, migration, generated or other.
 - `src/transcript.rs`: summarises one Claude Code session transcript into token, tool and read figures.
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
-- `src/misses.rs`: `beacon misses`: from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON.
+- `src/misses.rs`: `beacon misses`: from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON; each `locate` call with its logged answer and the file touched next, for the ranking score.
+- `src/ranking.rs`: `beacon misses --ranking`: each logged `locate` answer and a read-only replay of its query, scored against the file the session touched next (rank 1, top 3, top 5, MRR), per repo; text and JSON, no file written.
 - `src/report.rs`: Markdown table, number and byte-size formatting, the ISO time, percentile helpers and the JSON accessors shared by the reports and `beacon stats`.
 - `src/rules.rs`: the rules the hooks and `beacon misses` share: what counts as a search for one plain name and as a whole read of one file, the options that take a value per search command, shell words with their `cd` targets, Git Bash paths, and the limits (name length, 16 KB, 5 definitions).
 - `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
@@ -148,7 +149,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/python_uses.rs`: a Python blob's imports and uses: `import` and `from` statements, file-level imports as re-exports, attribute chains on imported modules, what each function, class and method refers to.
 - `src/index/php.rs`: symbols for PHP: functions, classes, interfaces, traits, enums and their methods.
 - `src/index/php_uses.rs`: a PHP blob's imports and uses: `use` statements, every class, function and constant name resolved to its fully qualified specifier against the namespace, literal `require`/`include` paths, and its declarations as exports.
-- `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief.
+- `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief; what the hooks saw, with sessions split by the repo list, for `beacon ledger` and `stats.activity`.
 - `src/hint.rs`: the daemon's `hint` and `brief`: notes beside searches and whole reads with their per-session caps, and the subagent brief behind the hook and `beacon brief`.
 - `tests/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon), `beacon brief`, and the hook part of `beacon ledger`.
 - `src/init.rs`: `beacon init`: proposes and writes a profile, indexes, installs the MCP server and hooks after asking, then asks about the CLAUDE.md section.
@@ -223,7 +224,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/cli.rs`: tests that run the built binary.
 - `src/lib.rs`: the library crate's module list; `src/main.rs` and the tests use Beacon through it.
 - `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
-- `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, `--repo`, `--days`, the report and JSON.
+- `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, `--repo`, `--days`, the report and JSON; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, and replays writing nothing.
 - `tests/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
 - `tests/store.rs`: sync tests against throwaway git repos.
 - `tests/speed.rs`: ignored timing tests that print the daemon's trace on two generated repos.

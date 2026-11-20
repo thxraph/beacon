@@ -15,6 +15,7 @@ use crate::transcript::{self, Category};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -541,34 +542,57 @@ pub struct Through {
 
 /// What the hooks recorded in a window.
 pub struct Figures {
-    /// Sessions the hooks saw.
+    /// Sessions the hooks saw in a repo listed and active in the repo list. A subagent's rows
+    /// carry its session's id, so it counts with its session.
     pub sessions: u64,
     /// Of those, the ones with a ledger row in the window.
     pub used: u64,
+    /// Sessions the hooks saw only in other repos (unlisted ones, which the default policy
+    /// tracks on use, or repos paused since), and of those the ones with a ledger row.
+    pub unlisted: u64,
+    pub unlisted_used: u64,
     /// `read`, `search` and `edit`, each through the built-in tools and through the shell.
     pub actions: [(&'static str, Through, Through); 3],
 }
 
-/// What the hooks recorded at or after `since` (with `repo`, only that common dir's); `None`
-/// when they recorded nothing.
-pub fn figures(state: &State, since: i64, repo: Option<&str>) -> Result<Option<Figures>> {
+/// What the hooks recorded at or after `since` (with `repo`, only that common dir's), with
+/// the sessions split by `list`; `None` when they recorded nothing.
+pub fn figures(
+    state: &State,
+    since: i64,
+    repo: Option<&str>,
+    list: &crate::registry::List,
+) -> Result<Option<Figures>> {
     if !state.has_table("touch")? {
         return Ok(None);
     }
     let conn = state.conn();
-    let (sessions, used): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COUNT(l.session)
-         FROM (SELECT DISTINCT session FROM touch
-               WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)) t
-         LEFT JOIN (SELECT DISTINCT session FROM ledger
-                    WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)) l
-           ON l.session = t.session",
-        params![since, repo],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+    let mut active = HashSet::new();
+    let mut other = HashSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT session, repo FROM touch WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)",
     )?;
-    if sessions == 0 {
+    for row in stmt.query_map(params![since, repo], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (session, dir) = row?;
+        if list.state(&dir) == crate::registry::State::Active {
+            active.insert(session);
+        } else {
+            other.insert(session);
+        }
+    }
+    other.retain(|s| !active.contains(s));
+    if active.is_empty() && other.is_empty() {
         return Ok(None);
     }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT session FROM ledger WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)",
+    )?;
+    let called: HashSet<String> = stmt
+        .query_map(params![since, repo], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let used = |s: &HashSet<String>| s.intersection(&called).count() as u64;
     let mut actions = [
         ("read", Through::default(), Through::default()),
         ("search", Through::default(), Through::default()),
@@ -599,26 +623,46 @@ pub fn figures(state: &State, since: i64, repo: Option<&str>) -> Result<Option<F
         }
     }
     Ok(Some(Figures {
-        sessions: sessions as u64,
-        used: used as u64,
+        sessions: active.len() as u64,
+        used: used(&active),
+        unlisted: other.len() as u64,
+        unlisted_used: used(&other),
         actions,
     }))
 }
 
-/// The part of `beacon ledger` about what the hooks saw since `since`; `None` when they
-/// recorded nothing.
-pub(crate) fn report(state: &State, since: i64) -> Result<Option<String>> {
-    let Some(f) = figures(state, since, None)? else {
-        return Ok(None);
-    };
+/// The lines of `beacon ledger` and `beacon stats activity` on the sessions the hooks saw:
+/// those in listed repos, then, when there are any, those only in other repos.
+pub fn sessions_lines(f: &Figures) -> String {
     let mut out = format!(
-        "sessions seen by the hooks: {}, of which {} ({}) called a Beacon tool
-
-",
+        "sessions the hooks saw in repos listed and active: {}, of which {} ({}) called a Beacon tool (a subagent counts with its session)\n",
         n(f.sessions),
         n(f.used),
         pct(f.used, f.sessions)
     );
+    if f.unlisted > 0 {
+        out.push_str(&format!(
+            "sessions the hooks saw only in other repos (not listed, or paused): {}, of which {} ({}) called a Beacon tool\n",
+            n(f.unlisted),
+            n(f.unlisted_used),
+            pct(f.unlisted_used, f.unlisted)
+        ));
+    }
+    out.push('\n');
+    out
+}
+
+/// The part of `beacon ledger` about what the hooks saw since `since`; `None` when they
+/// recorded nothing.
+pub(crate) fn report(
+    state: &State,
+    since: i64,
+    list: &crate::registry::List,
+) -> Result<Option<String>> {
+    let Some(f) = figures(state, since, None, list)? else {
+        return Ok(None);
+    };
+    let mut out = sessions_lines(&f);
     let bytes = |b: Option<u64>| b.map_or("-".to_string(), n);
     let rows = f
         .actions

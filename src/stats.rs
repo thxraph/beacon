@@ -467,7 +467,8 @@ fn hooks(
     repo: Option<&str>,
     beacon_read: u64,
 ) -> Result<Value> {
-    let Some(f) = crate::hook::figures(s, since, repo)? else {
+    let list = crate::registry::load(home)?;
+    let Some(f) = crate::hook::figures(s, since, repo, &list)? else {
         let any: i64 = if s.has_table("touch")? {
             s.conn()
                 .query_row("SELECT EXISTS(SELECT 1 FROM touch)", [], |r| r.get(0))?
@@ -514,6 +515,8 @@ fn hooks(
         "recorded": true,
         "sessions": f.sessions,
         "used_beacon": f.used,
+        "unlisted_sessions": f.unlisted,
+        "unlisted_used_beacon": f.unlisted_used,
         "actions": actions,
         "opened": {
             "beacon_read": beacon_read,
@@ -969,16 +972,14 @@ pub fn render(method: &str, v: &Value) -> String {
             if h["recorded"] != json!(true) {
                 o.push_str(h["reason"].as_str().unwrap_or_default());
             } else {
-                let (seen, used) = (
-                    h["sessions"].as_u64().unwrap_or(0),
-                    h["used_beacon"].as_u64().unwrap_or(0),
-                );
-                o.push_str(&format!(
-                    "sessions seen by the hooks: {}, of which {} ({}) called a Beacon tool\n\n",
-                    n(seen),
-                    n(used),
-                    pct(used, seen)
-                ));
+                let count = |k: &str| h[k].as_u64().unwrap_or(0);
+                o.push_str(&crate::hook::sessions_lines(&crate::hook::Figures {
+                    sessions: count("sessions"),
+                    used: count("used_beacon"),
+                    unlisted: count("unlisted_sessions"),
+                    unlisted_used: count("unlisted_used_beacon"),
+                    actions: Default::default(),
+                }));
                 let op = &h["opened"];
                 table(
                     &mut o,

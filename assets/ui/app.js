@@ -680,8 +680,10 @@
     const total = opened.reduce((a, x) => a + x.value, 0);
     const known = (b) => (b === null ? '-' : num(b));
     return panel('What still goes around Beacon', null,
-      sentence('The hooks saw ' + num(h.sessions) + ' sessions in ' + period + '; ' + num(h.used_beacon) + ' (' +
-        share(h.used_beacon, h.sessions) + ') of them called a Beacon tool.'),
+      sentence('The hooks saw ' + num(h.sessions) + ' sessions in listed repos in ' + period + '; ' + num(h.used_beacon) + ' (' +
+        share(h.used_beacon, h.sessions) + ') of them called a Beacon tool (a subagent counts with its session).' +
+        (h.unlisted_sessions ? ' They saw ' + num(h.unlisted_sessions) + ' more only in other repos (not listed, or paused); ' +
+          num(h.unlisted_used_beacon) + ' of them called a Beacon tool.' : '')),
       el('div', { class: 'panel-body' }, el('h3', { text: 'Bytes of files opened' })),
       barTable([['Through'], [''], ['Bytes', 1], ['Share', 1]], opened, total),
       el('div', { class: 'panel-body' }, el('h3', { text: 'Tool calls the hooks recorded' })),

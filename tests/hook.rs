@@ -443,9 +443,19 @@ fn ledger_shows_what_the_hooks_saw() {
     }
     let after = ledger(&home);
     assert!(after.starts_with(before.trim_end()), "{after}");
+    // The repo is not listed: its sessions are named apart from the listed repos'.
+    assert!(
+        after.contains(
+            "sessions the hooks saw in repos listed and active: 0, of which 0 (-) called a Beacon tool (a subagent counts with its session)\n\
+             sessions the hooks saw only in other repos (not listed, or paused): 2, of which 1 (50.0%) called a Beacon tool\n"
+        ),
+        "{after}"
+    );
+    beacon::registry::set(&home, &discover(&repo).unwrap().common_dir, false).unwrap();
+    let after = ledger(&home);
     let len = CONTENT.len();
     for want in [
-        "sessions seen by the hooks: 2, of which 1 (50.0%) called a Beacon tool".to_string(),
+        "sessions the hooks saw in repos listed and active: 2, of which 1 (50.0%) called a Beacon tool (a subagent counts with its session)\n\n".to_string(),
         "| action | built-in tools | bytes | through the shell | bytes |".to_string(),
         format!("| read | 1 | {len} | 1 | {len} |"),
         "| search | 1 | - | 0 | - |".to_string(),
