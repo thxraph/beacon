@@ -388,7 +388,7 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
                     params["gate"] = json!(gate);
                     !gate && !whole
                 });
-                json!({ "path": path, "range": crate::gate::to_value(read.lines) })
+                json!({ "path": path, "range": crate::gate::to_value(read.lines), "plain": read.plain })
             }
         },
     };

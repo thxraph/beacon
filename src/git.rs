@@ -158,7 +158,7 @@ pub struct Overlay {
     pub files: Vec<(String, Option<Hash>, Option<Stat>)>,
     /// Untracked folders left out as a whole, without a trailing `/`.
     pub left_out: Vec<String>,
-    /// Files read and hashed by this call; the others reused a known hash or came from git.
+    /// Files read and hashed by this call; the others reused a known hash.
     pub read: usize,
     /// Per left-out folder: what its count depended on.
     pub proofs: HashMap<String, Proof>,
@@ -236,14 +236,15 @@ pub fn overlay_with(
         }
     }
 
-    // Files git has no usable hash for: keep the known hash of an unchanged file, else hash
-    // the file as `git hash-object` would.
+    // Keep the known hash of a file whose stat is unchanged, else hash the file as `git
+    // hash-object` would, its stat taken first. A modified tracked file too, though git's status
+    // hashed it: that hash comes with no stat taken before it, and the read gate tells an overlay
+    // row is the file on disk by its kept stat (second look X2).
     let (mut pipeline, _) = repo.filter_pipeline(None)?;
     let root = Path::new(&c.root);
     out.files.reserve(found.len());
     for (path, found) in found {
         let (hash, stat) = match found {
-            Found::Hash(h) => (Some(h), None),
             Found::Gone => (None, None),
             Found::ReadFile => match file_stat(&root.join(&path)) {
                 None => (None, None),
@@ -430,7 +431,7 @@ fn walk_options(repo: &gix::Repository) -> Result<gix::dirwalk::Options> {
 }
 
 /// The size and modification time of a regular file; `None` for anything else.
-fn file_stat(full: &Path) -> Option<Stat> {
+pub fn file_stat(full: &Path) -> Option<Stat> {
     let meta = std::fs::symlink_metadata(full).ok()?;
     if !meta.is_file() {
         return None;
@@ -516,20 +517,6 @@ fn clean_file(
         size: buf.len() as u64,
         content: (buf.len() as u64 <= max).then_some(buf),
     }))
-}
-
-/// Whether the working-tree file `path` is the blob `hash` as it is now: the blob of its git
-/// index entry when [`unchanged_blob`] finds the file is that entry, else by its bytes as they
-/// are. No filter or conversion runs (decision 0003), so a file git would convert (line endings)
-/// and that changed since its entry never is; nor is a file that cannot be read.
-pub fn file_is_blob(c: &Checkout, path: &str, hash: &Hash) -> Result<bool> {
-    if let Some(Unchanged::Stat(h) | Unchanged::Content(h)) = unchanged_blob(c, path)? {
-        return Ok(h == *hash);
-    }
-    let Ok(bytes) = std::fs::read(Path::new(&c.root).join(path)) else {
-        return Ok(false);
-    };
-    Ok(blob_hash(&bytes)? == *hash)
 }
 
 fn blob_hash(content: &[u8]) -> Result<Hash> {
@@ -673,7 +660,6 @@ pub fn unchanged_blob(c: &Checkout, path: &str) -> Result<Option<Unchanged>> {
 }
 
 enum Found {
-    Hash(Hash),
     Gone,
     ReadFile,
 }
@@ -701,12 +687,9 @@ impl<'index> VisitEntry<'index> for Collect {
                     EntryStatus::Change(Change::Removed) => Found::Gone,
                     EntryStatus::Change(Change::Type { .. }) => Found::ReadFile,
                     EntryStatus::Change(Change::Modification {
-                        content_change: Some(id),
+                        content_change: Some(_),
                         ..
-                    }) if is_regular(entry.mode) => match hash_of(&id) {
-                        Ok(h) => Found::Hash(h),
-                        Err(_) => return,
-                    },
+                    }) if is_regular(entry.mode) => Found::ReadFile,
                     _ => return,
                 };
                 (rela_path, found)

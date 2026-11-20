@@ -623,6 +623,24 @@ pub fn forget_stat(store: &Store, worktree_id: i64, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// The size and modification time sync kept with a worktree's overlay row for `path`, when it
+/// kept them (the stat taken before the file was hashed).
+pub fn overlay_stat(
+    store: &Store,
+    worktree_id: i64,
+    path: &str,
+) -> Result<Option<crate::git::Stat>> {
+    let row: Option<(Option<i64>, Option<i64>)> = store
+        .conn
+        .query_row(
+            "SELECT size, mtime FROM view WHERE worktree_id = ?1 AND path = ?2 AND source = ?3",
+            params![worktree_id, path, OVERLAY],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(size, mtime)| Some((size? as u64, mtime?))))
+}
+
 pub fn worktree_info(store: &Store, worktree_id: i64) -> Result<WorktreeInfo> {
     let count = |source: i64| -> Result<usize> {
         let n: i64 = store.conn.query_row(

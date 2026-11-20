@@ -499,6 +499,30 @@ fn long_function(name: &str) -> String {
     s
 }
 
+/// A 10-line top-level function named `name`, about 250 bytes.
+fn short_function(name: &str) -> String {
+    let mut s = format!("export function {name}(input: number): number {{\n");
+    for i in 0..8 {
+        s.push_str(&format!("  input += {i}; // short\n"));
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// `n` top-level functions named `{name}0`, `{name}1`, ... of 50 lines each, their 47 middle
+/// lines `body`.
+fn functions(name: &str, n: usize, body: &str) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!(
+            "export function {name}{i}(a: number): number {{\n"
+        ));
+        s.push_str(&body.repeat(47));
+        s.push_str("  return a;\n}\n");
+    }
+    s
+}
+
 /// A repo with two modules (`packages/users`, `packages/other`), a vitest test command, a large
 /// code file, a large Markdown file, and `formatRow` defined twice (exported once). `init
 /// --no-install` writes its profile, lists it and starts the home's daemon.
@@ -668,6 +692,13 @@ const AGAIN_READ: &str = "The same read tried again goes ahead, but Read returns
 const AGAIN_SHELL: &str = "The same read tried again goes ahead, but the shell keeps at most \
                            30,000 characters of a command's output, and this file is larger: \
                            read it in parts with Read's offset and limit.";
+/// When `Read` may cut it by its tokens, not known (second look X3).
+const AGAIN_READ_MAY: &str = "The same read tried again goes ahead, but Read may return only the \
+                              start of a file this large (a PARTIAL view, at most 25,000 tokens): \
+                              if so, read the rest with offset and limit.";
+/// When the shell's output cannot be measured, as `cat` with an option (second look X1).
+const AGAIN_SHELL_MAY: &str = "The same read tried again goes ahead; the shell keeps at most \
+                               30,000 characters of a command's output.";
 
 /// The deny of the first whole `Read` of `big.ts` of `pre_setup`, naming it as `shown`: every
 /// one of its 15 functions, which the 600-byte note cuts to 8.
@@ -897,7 +928,7 @@ fn read_gate_holds_back_once_per_agent_and_file_version() {
     // whole read goes ahead and is recorded (ninth audit S2).
     std::thread::sleep(std::time::Duration::from_secs(3));
     let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("{}{text}", long_function("prepended"))).unwrap();
+    std::fs::write(&path, format!("{}{text}", short_function("prepended"))).unwrap();
     assert_eq!(read("g1", None), None);
     // Read whole since the edit: a repeat, held back once.
     let shown = "packages/users/src/big.ts";
@@ -907,10 +938,10 @@ fn read_gate_holds_back_once_per_agent_and_file_version() {
     beacon_in(&repo, &home, &["index"]);
     let denied = deny_of(read("g1", Some("agent-2"))).unwrap();
     assert!(
-        denied.starts_with(&format!("Beacon: {shown} has 640 lines.")),
+        denied.starts_with(&format!("Beacon: {shown} has 610 lines.")),
         "{denied}"
     );
-    assert!(denied.contains("parseInput 41-80"), "{denied}");
+    assert!(denied.contains("parseInput 11-50"), "{denied}");
     assert_eq!(read("g1", Some("agent-2")), None);
     // A compaction keeps the session's id: the session-start hook makes the daemon forget it.
     let start = |session: &str, source: &str| {
@@ -1081,6 +1112,205 @@ fn read_gate_records_a_read_the_hook_stopped_waiting_for() {
         Some(repeat_denied("all", "packages/users/src/big.ts"))
     );
     assert_eq!(pre(&home, &input), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Writes `content` at `path` of `repo`, commits it and indexes it.
+fn commit_and_index(repo: &Path, home: &Path, path: &str, content: &str) {
+    common::write(repo, path, content);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", path]);
+    beacon_in(repo, home, &["index"]);
+}
+
+/// Second look X1 (a): `cat` with an option prints more than the file (`cat -n`: 7 characters a
+/// line), so a `cat -n` of a 26 KB, 900-line file, over the shell's 30,000 characters that way,
+/// is not recorded, and its middle is no repeat; a plain `cat` of it keeps its repeats.
+#[test]
+fn read_gate_records_no_cat_with_options() {
+    let (dir, repo, home) = pre_setup("gate-cat-n");
+    let _guard = common::Guard(home.clone());
+    let mid = functions("mid", 18, "  a = (a * 31 + 7) % 1000003;\n");
+    assert_eq!((mid.len(), mid.lines().count()), (26_396, 900));
+    commit_and_index(&repo, &home, "packages/users/src/mid.ts", &mid);
+    let shown = "packages/users/src/mid.ts";
+    let bash = |session: &str, command: &str| {
+        let input = json!({"command": command, "description": "Show"});
+        pre(&home, &pre_input(session, None, &repo, "Bash", input))
+    };
+    let sed = "sed -n '400,420p' packages/users/src/mid.ts";
+    let cat_n = "cat -n packages/users/src/mid.ts";
+    let denied = deny_of(bash("c1", cat_n)).unwrap();
+    assert!(
+        denied.starts_with(&format!("Beacon: {shown} has 900 lines.")),
+        "{denied}"
+    );
+    assert!(denied.ends_with(AGAIN_SHELL_MAY), "{denied}");
+    assert_eq!(bash("c1", cat_n), None);
+    assert_eq!(bash("c1", sed), None);
+    // A plain `cat` returns all of it.
+    let cat = "cat packages/users/src/mid.ts";
+    assert!(deny_of(bash("c2", cat)).unwrap().ends_with(AGAIN_WHOLE));
+    assert_eq!(bash("c2", cat), None);
+    assert_eq!(
+        deny_of(bash("c2", sed)),
+        Some(repeat_denied("lines 400-420", shown))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Second look X1 (b): a range's bytes are measured, not taken at the file's mean line length:
+/// lines 952-1001 of a 50,436-byte file whose last 50 lines are 808 bytes each are 39,599 bytes,
+/// over the shell's 30,000 characters, so not recorded; 11 of those lines are, once read.
+#[test]
+fn read_gate_measures_a_range() {
+    let (dir, repo, home) = pre_setup("gate-range");
+    let _guard = common::Guard(home.clone());
+    let mut text = functions("tiny", 19, "  a += 1;\n") + "// pad\n// pad\n";
+    for i in 0..50 {
+        text.push_str(&format!(
+            "export const s{i:02} = \"{}\";\n",
+            "x".repeat(785)
+        ));
+    }
+    assert_eq!((text.len(), text.lines().count()), (50_436, 1002));
+    commit_and_index(&repo, &home, "packages/users/src/wide.ts", &text);
+    let bash = |command: &str| {
+        let input = json!({"command": command, "description": "Show"});
+        pre(&home, &pre_input("m1", None, &repo, "Bash", input))
+    };
+    assert_eq!(bash("sed -n '952,1001p' packages/users/src/wide.ts"), None);
+    let part = "sed -n '962,972p' packages/users/src/wide.ts";
+    assert_eq!(bash(part), None);
+    assert_eq!(
+        deny_of(bash(part)),
+        Some(repeat_denied("lines 962-972", "packages/users/src/wide.ts"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Second look X1 (c): the line count is the file's on disk, not the view's: a file indexed at
+/// 1,990 lines and grown to 2,060 before the view caught up is recorded, after a whole `Read`, as
+/// the 2,000 lines Read returned, so lines past them are no repeat.
+#[test]
+fn read_gate_counts_the_lines_on_disk() {
+    let (dir, repo, home) = pre_setup("gate-grown");
+    let _guard = common::Guard(home.clone());
+    let text = functions("f", 39, "  a += 1;\n") + &"// pad\n".repeat(40);
+    assert_eq!(text.lines().count(), 1990);
+    commit_and_index(&repo, &home, "packages/users/src/grown.ts", &text);
+    let path = repo.join("packages/users/src/grown.ts");
+    std::fs::write(&path, text + &"// more\n".repeat(70)).unwrap();
+    let file = s(&path);
+    let read = |input: Value| pre(&home, &pre_input("k1", None, &repo, "Read", input));
+    // The view is stale, so the whole read goes ahead (ninth audit S2).
+    assert_eq!(read(json!({"file_path": file})), None);
+    let past = json!({"file_path": file, "offset": 2001, "limit": 50});
+    assert_eq!(read(past), None);
+    assert_eq!(
+        deny_of(read(json!({"file_path": file, "offset": 1, "limit": 100}))),
+        Some(repeat_denied("lines 1-100", "packages/users/src/grown.ts"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Second look X3: a whole `Read` of a 39 KB, 600-line file is over 37,500 bytes (25,000 tokens
+/// at 1.5 bytes a token), so it is not recorded, but Read may well return all of it: the deny
+/// says it may return only the start, not that it does.
+#[test]
+fn read_gate_says_read_may_cut_what_it_is_not_known_to_cut() {
+    let (dir, repo, home) = pre_setup("gate-may");
+    let _guard = common::Guard(home.clone());
+    let body = format!("  a = a + 1; //{}\n", "x".repeat(52));
+    let text = functions("wide", 12, &body);
+    assert_eq!((text.len(), text.lines().count()), (39_038, 600));
+    commit_and_index(&repo, &home, "packages/users/src/wide.ts", &text);
+    let file = s(&repo.join("packages/users/src/wide.ts"));
+    let input = pre_input("y1", None, &repo, "Read", json!({"file_path": file}));
+    let denied = deny_of(pre(&home, &input)).unwrap();
+    assert!(denied.ends_with(AGAIN_READ_MAY), "{denied}");
+    assert_eq!(pre(&home, &input), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Second look X2: with `core.autocrlf=true` and CRLF files (git stores LF), an edited file is
+/// held back with its new outline once the view holds it, by the stat sync kept with its overlay
+/// row; before that, and after a further edit, the whole read goes ahead.
+#[test]
+fn read_gate_tells_a_converted_file_is_current_by_its_kept_stat() {
+    let (dir, repo, home) = pre_setup("gate-crlf");
+    let _guard = common::Guard(home.clone());
+    git(&repo, &["config", "core.autocrlf", "true"]);
+    let path = repo.join("packages/users/src/big.ts");
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, crlf(&text)).unwrap();
+    // Added again, the same blob: git takes a converted file whose size changed as modified
+    // until then. Not racily clean: the git index is written well after the file.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git(&repo, &["add", "packages/users/src/big.ts"]);
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    beacon_in(&repo, &home, &["index"]);
+    let shown = "packages/users/src/big.ts";
+    let read = |session: &str| {
+        let input = pre_input(session, None, &repo, "Read", json!({"file_path": s(&path)}));
+        pre(&home, &input)
+    };
+    assert_eq!(deny_of(read("x1")), Some(big_denied(shown)));
+    // Edited, CRLF kept as Edit keeps it, and not synced yet: it goes ahead.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let edited = format!("{}{text}", short_function("prepended"));
+    std::fs::write(&path, crlf(&edited)).unwrap();
+    assert_eq!(read("x2"), None);
+    // Synced: held back with the new outline.
+    beacon_in(&repo, &home, &["index"]);
+    let denied = deny_of(read("x3")).unwrap();
+    assert!(
+        denied.starts_with(&format!("Beacon: {shown} has 610 lines.")),
+        "{denied}"
+    );
+    assert!(denied.contains("parseInput 11-50"), "{denied}");
+    // Edited again: the kept stat is not the file's, so it goes ahead.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::fs::write(&path, crlf(&format!("// one more\n{edited}"))).unwrap();
+    assert_eq!(read("x4"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ninth audit S3b: a deny whose `touch` row could only be written after the hook stopped
+/// waiting (the test holds `state.db`'s write lock) is taken back: no `gate-whole` row stays,
+/// the answer is null, and the read is recorded as gone ahead, so the next whole read is a
+/// repeat.
+#[test]
+fn read_gate_takes_back_a_deny_written_after_the_wait() {
+    let (dir, repo, home) = pre_setup("gate-undo");
+    let _guard = common::Guard(home.clone());
+    let file = s(&repo.join("packages/users/src/big.ts"));
+    // A logged note first, so the daemon has `state.db` open before the lock is taken.
+    assert!(search(&home, &repo, "u0", "rg formatRow").is_some());
+    let lock = Connection::open(home.join("state.db")).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let asked = std::thread::spawn({
+        let (home, file, repo) = (home.clone(), file.clone(), s(&repo));
+        move || {
+            let mut c = Client::connect_existing(&home).unwrap().unwrap();
+            c.call(
+                "hint",
+                json!({"path": file, "range": "whole", "gate": true, "cwd": repo,
+                    "session": "u1", "agent": null, "tool": "Read", "wait_ms": 1000}),
+            )
+            .unwrap()
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(asked.join().unwrap(), Value::Null);
+    assert!(rows(&home).iter().all(|r| !r.2.starts_with("gate")));
+    let input = pre_input("u1", None, &repo, "Read", json!({"file_path": file}));
+    assert_eq!(
+        deny_of(pre(&home, &input)),
+        Some(repeat_denied("all", "packages/users/src/big.ts"))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

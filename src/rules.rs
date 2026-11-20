@@ -315,6 +315,10 @@ pub struct FileRead {
     /// order, as written.
     pub cd: Vec<String>,
     pub lines: Lines,
+    /// The tool prints the lines as they are in the file: not so `cat` with an option (`-n`
+    /// numbers each line, `-v` shows control characters, `-s` squeezes blank lines), whose output
+    /// the read gate cannot measure (second look X1).
+    pub plain: bool,
 }
 
 /// The one file a call reads and which lines: the built-in `Read` (`offset` and `limit`, else
@@ -347,6 +351,7 @@ pub fn file_read(tool: &str, input: &Value) -> Option<FileRead> {
                 path: path.to_string(),
                 cd: Vec::new(),
                 lines,
+                plain: true,
             })
         }
         "Bash" => shell_read(input["command"].as_str()?, false),
@@ -369,6 +374,7 @@ fn shell_read(cmd: &str, powershell: bool) -> Option<FileRead> {
     let words = shell_words(last);
     let lead = words.first()?;
     let args = &words[1..];
+    let mut plain = true;
     let (lines, path) = match command_name(&[lead.as_str()]).as_str() {
         "cat" | "get-content" | "gc" | "type" if powershell => match args {
             [one] if !one.starts_with('-') => (Lines::Whole, one),
@@ -377,6 +383,7 @@ fn shell_read(cmd: &str, powershell: bool) -> Option<FileRead> {
         _ if powershell => return None,
         "cat" => {
             let files: Vec<&String> = args.iter().filter(|w| !is_option(w)).collect();
+            plain = files.len() == args.len();
             match files[..] {
                 [one] => (Lines::Whole, one),
                 _ => return None,
@@ -400,6 +407,7 @@ fn shell_read(cmd: &str, powershell: bool) -> Option<FileRead> {
         path: path.clone(),
         cd,
         lines,
+        plain,
     })
 }
 
@@ -796,6 +804,18 @@ mod tests {
         assert_eq!(read("cat src/a.ts"), s("src/a.ts", &[], whole));
         assert_eq!(read("cat -n 'src/a b.ts'"), s("src/a b.ts", &[], whole));
         assert_eq!(read("/usr/bin/cat.exe a.ts"), s("a.ts", &[], whole));
+        // Second look X1: only `cat` with an option prints other than the file's lines.
+        let plain = |c: &str| file_read("Bash", &json!({ "command": c })).map(|r| r.plain);
+        assert_eq!(plain("cat -n a.ts"), Some(false));
+        assert_eq!(plain("cat -A a.ts"), Some(false));
+        for c in [
+            "cat a.ts",
+            "head -5 a.ts",
+            "tail -n 3 a.ts",
+            "sed -n '1,2p' a.ts",
+        ] {
+            assert_eq!(plain(c), Some(true), "{c}");
+        }
         assert_eq!(read("head -n 50 a.ts"), s("a.ts", &[], Lines::Range(1, 50)));
         assert_eq!(read("head -50 a.ts"), s("a.ts", &[], Lines::Range(1, 50)));
         assert_eq!(read("head -n50 a.ts"), s("a.ts", &[], Lines::Range(1, 50)));

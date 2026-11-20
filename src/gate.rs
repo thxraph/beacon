@@ -213,36 +213,121 @@ fn covered(read: &[Lines], lines: Lines) -> bool {
     }
 }
 
-/// What a read of `lines` by `tool` that goes ahead returns of a file of `size` bytes and
-/// `total` lines, as far as the gate can tell from those (ninth audit G1, G2): a whole `Read` of
-/// a file over `READ_DEFAULT_LINES` lines returns its first 2,000; `None` when the tool cuts or
-/// refuses it: a `Read` over `READ_MAX_BYTES` (or whole over `READ_MAX_WHOLE_BYTES`), shell
-/// output over `SHELL_MAX_CHARS` (a byte is at most a character). A range is taken to hold the
-/// file's mean line length. Storing less only lets a repeat through, never holds one back.
-pub fn returned(tool: &str, lines: Lines, size: u64, total: u64) -> Option<Lines> {
-    let shown = match (tool, lines) {
-        ("Read", Lines::Whole) if total > READ_DEFAULT_LINES => Lines::Range(1, READ_DEFAULT_LINES),
-        _ => lines,
-    };
-    let room = match tool {
-        "Read" if lines == Lines::Whole && size > READ_MAX_WHOLE_BYTES => return None,
-        "Read" => READ_MAX_BYTES,
-        "Bash" | "PowerShell" => SHELL_MAX_CHARS,
-        _ => return Some(shown),
-    };
-    (estimate(shown, size, total) <= room).then_some(shown)
+/// What a read that goes ahead gives back (ninth audit G1, G2; second look X1).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Returned {
+    /// The lines to record: what the tool gives back; `None` when it cuts or refuses the output,
+    /// or when that cannot be told.
+    pub lines: Option<Lines>,
+    /// The tool is known to give back less than was asked: a whole `Read` of a file over
+    /// `READ_DEFAULT_LINES` lines or over `READ_MAX_WHOLE_BYTES`, other output over the tool's
+    /// limit. A whole `Read` within those but over `READ_MAX_BYTES` is not known to be cut (the
+    /// tokens were not counted): neither recorded nor cut.
+    pub cut: bool,
 }
 
-/// The bytes `lines` of a file of `size` bytes and `total` lines hold at its mean line length;
-/// `size` when the line count is unknown.
-fn estimate(lines: Lines, size: u64, total: u64) -> u64 {
-    let n = match lines {
-        _ if total == 0 => return size,
-        Lines::Whole => return size,
-        Lines::Range(a, b) => (b.min(total) + 1).saturating_sub(a.max(1)),
-        Lines::Tail(n) => n.min(total),
+/// [`returned`] for the file at `path`, `size` bytes by its stamp, read from disk (second look
+/// X1). A file over twice `index::MAX_SIZE` is not read: no tool gives back all of it, so nothing
+/// is recorded; nor of a file that cannot be read.
+pub fn measure(path: &Path, size: u64, tool: &str, lines: Lines, plain: bool) -> Returned {
+    if size > 2 * crate::index::MAX_SIZE as u64 {
+        return Returned {
+            lines: None,
+            cut: true,
+        };
+    }
+    match std::fs::read(path) {
+        Ok(text) => returned(tool, lines, plain, &text),
+        Err(_) => Returned {
+            lines: None,
+            cut: false,
+        },
+    }
+}
+
+/// What a read of `lines` by `tool` that goes ahead gives back of `text`, the file as it is on
+/// disk, by Claude Code's documented limits, measured rather than estimated (second look X1): a
+/// whole `Read` of a file over `READ_DEFAULT_LINES` lines gives its first 2,000; `Read` numbers
+/// each line as `cat -n` does (`%6d` and a tab) and gives nothing over `READ_MAX_BYTES` of that
+/// (nor of a whole file over `READ_MAX_WHOLE_BYTES`); a shell gives at most `SHELL_MAX_CHARS`
+/// characters (in `PowerShell`, each line taken to end in CR LF). `plain` false (`cat` with an
+/// option): the shell's output is not the file's lines, and nothing is recorded. Recording less
+/// only lets a repeat through, never holds one back.
+pub fn returned(tool: &str, lines: Lines, plain: bool, text: &[u8]) -> Returned {
+    // Where each line ends, past its newline.
+    let ends: Vec<usize> = text
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .map(|(i, _)| i + 1)
+        .chain((!text.is_empty() && !text.ends_with(b"\n")).then_some(text.len()))
+        .collect();
+    let total = ends.len() as u64;
+    let whole_read = tool == "Read" && lines == Lines::Whole;
+    let shown = match whole_read && total > READ_DEFAULT_LINES {
+        true => Lines::Range(1, READ_DEFAULT_LINES),
+        false => lines,
     };
-    size.saturating_mul(n) / total
+    let (first, last) = match shown {
+        Lines::Whole => (1, total),
+        Lines::Range(a, b) => (a.max(1), b.min(total)),
+        Lines::Tail(n) => (total - n.min(total) + 1, total),
+    };
+    let part = match first <= last {
+        true => {
+            let start = if first == 1 {
+                0
+            } else {
+                ends[first as usize - 2]
+            };
+            &text[start..ends[last as usize - 1]]
+        }
+        false => &text[..0],
+    };
+    let (out, room) = match tool {
+        "Read" if whole_read && text.len() as u64 > READ_MAX_WHOLE_BYTES => {
+            return Returned {
+                lines: None,
+                cut: true,
+            };
+        }
+        "Read" => {
+            let numbers: u64 = (first..=last)
+                .map(|n| (n.ilog10() as u64 + 1).max(6) + 1)
+                .sum();
+            (part.len() as u64 + numbers, READ_MAX_BYTES)
+        }
+        "Bash" | "PowerShell" if !plain => {
+            return Returned {
+                lines: None,
+                cut: false,
+            };
+        }
+        "Bash" | "PowerShell" => {
+            // A character is one byte that does not continue a UTF-8 sequence.
+            let chars = part.iter().filter(|b| **b & 0xC0 != 0x80).count() as u64;
+            let cr = match tool {
+                "PowerShell" => (last + 1).saturating_sub(first),
+                _ => 0,
+            };
+            (chars + cr, SHELL_MAX_CHARS)
+        }
+        _ => {
+            return Returned {
+                lines: Some(shown),
+                cut: false,
+            };
+        }
+    };
+    let over = out > room;
+    Returned {
+        lines: (!over).then_some(shown),
+        cut: if whole_read {
+            total > READ_DEFAULT_LINES
+        } else {
+            over
+        },
+    }
 }
 
 /// `lines` as the hook sends it: `"whole"`, `{"from": a, "to": b}` (`to` null for the end) or
@@ -455,48 +540,82 @@ mod tests {
         assert_eq!(g.undo("t", "", "/r/a.ts", V1, w, Some(w), true), None);
     }
 
-    /// Ninth audit G1, G2: what each tool returns of a read, by Claude Code's documented limits.
+    /// `n` lines of `len` bytes each, newline included.
+    fn text(n: usize, len: usize) -> Vec<u8> {
+        format!("{}\n", "x".repeat(len - 1)).repeat(n).into_bytes()
+    }
+
+    /// Ninth audit G1, G2 and the second look's X1: what each tool returns of a read, by Claude
+    /// Code's documented limits, measured from the file's bytes.
     #[test]
     fn what_a_read_returns() {
         let (w, r) = (Lines::Whole, Lines::Range);
-        // 20 KB in 600 lines: everything, from each tool.
+        let got = |lines, cut| Returned { lines, cut };
+        let read = |tool, lines, text: &[u8]| returned(tool, lines, true, text);
+        // 20 KB in 600 lines: everything, from each tool; Read's line numbers fit too.
+        let small = text(600, 34);
         for tool in ["Read", "Bash", "PowerShell", "Other"] {
-            assert_eq!(returned(tool, w, 20_000, 600), Some(w), "{tool}");
+            assert_eq!(read(tool, w, &small), got(Some(w), false), "{tool}");
         }
         // 2,500 short lines: a whole Read returns the first 2,000; a shell `cat` all of it.
-        assert_eq!(returned("Read", w, 25_000, 2500), Some(r(1, 2000)));
-        assert_eq!(returned("Bash", w, 25_000, 2500), Some(w));
+        let short = text(2500, 10);
+        assert_eq!(read("Read", w, &short), got(Some(r(1, 2000)), true));
+        assert_eq!(read("Bash", w, &short), got(Some(w), false));
         // The first 2,000 lines over Read's tokens: its first page only, so nothing.
-        assert_eq!(returned("Read", w, 50_000, 2500), None);
-        // 32 KB: whole from Read; over the shell's 30,000 characters, so nothing from `cat`; a
-        // range of it is small enough.
-        assert_eq!(returned("Read", w, 32_000, 600), Some(w));
-        assert_eq!(returned("Bash", w, 32_000, 600), None);
-        assert_eq!(returned("PowerShell", w, 32_000, 600), None);
+        assert_eq!(read("Read", w, &text(2500, 20)), got(None, true));
+        // 31,800 bytes: whole from Read, numbered (36,000 bytes); over the shell's 30,000
+        // characters, so nothing from `cat`; a range of it is small enough.
+        let mid = text(600, 53);
+        assert_eq!(read("Read", w, &mid), got(Some(w), false));
+        assert_eq!(read("Bash", w, &mid), got(None, true));
+        assert_eq!(read("PowerShell", w, &mid), got(None, true));
+        let some = r(300, 360);
+        assert_eq!(read("Bash", some, &mid), got(Some(some), false));
+        let tail = Lines::Tail(30);
+        assert_eq!(read("Bash", tail, &mid), got(Some(tail), false));
         assert_eq!(
-            returned("Bash", r(300, 360), 32_000, 600),
-            Some(r(300, 360))
+            read("Bash", r(10, u64::MAX), &mid),
+            got(None, true),
+            "591 lines"
         );
-        assert_eq!(
-            returned("Bash", Lines::Tail(30), 32_000, 600),
-            Some(Lines::Tail(30))
-        );
-        assert_eq!(
-            returned("Bash", r(10, u64::MAX), 32_000, 600),
-            None,
-            "591 of 600 lines"
-        );
+        // X1 (a): `cat` with an option prints more than the file (`-n`: 7 characters a line), or
+        // otherwise: nothing is recorded, nor known to be cut.
+        assert_eq!(returned("Bash", w, false, &small), got(None, false));
+        // X1 (b): a range is measured, not taken at the mean line length: 952 short lines, then
+        // 50 of 808 bytes; lines 952-1001 are 39,602 bytes.
+        let mut long = text(952, 10);
+        long.extend(text(50, 808));
+        assert_eq!(read("Bash", r(952, 1001), &long), got(None, true));
+        assert_eq!(read("Bash", r(1, 900), &long), got(Some(r(1, 900)), false));
+        assert_eq!(read("Read", r(952, 1001), &long), got(None, true));
+        // ... and a whole Read of it, 1,002 lines and 49,920 bytes, may be cut by its tokens:
+        // not recorded, not known to be cut (X3).
+        assert_eq!(read("Read", w, &long), got(None, false));
+        // X1 (c): the line count is the file's own: 2,060 lines on disk.
+        let grown = text(2060, 10);
+        assert_eq!(read("Read", w, &grown), got(Some(r(1, 2000)), true));
+        // Characters, not bytes: 700 lines of 51 bytes and 41 characters; PowerShell's lines
+        // end in CR LF.
+        let accents = format!("{}{}\n", "é".repeat(10), "x".repeat(30)).repeat(700);
+        assert_eq!(read("Bash", w, accents.as_bytes()), got(Some(w), false));
+        let edge = text(600, 50);
+        assert_eq!(read("Bash", w, &edge), got(Some(w), false));
+        assert_eq!(read("PowerShell", w, &edge), got(None, true));
         // Read: a range over its tokens is refused; a whole file over 256 KB too.
-        assert_eq!(returned("Read", r(1, 2000), 120_000, 3000), None);
-        assert_eq!(returned("Read", r(1, 400), 120_000, 3000), Some(r(1, 400)));
-        assert_eq!(returned("Read", w, 300_000, 1500), None);
-        // Past the end, nothing to read: kept as asked.
+        let wide = text(3000, 40);
+        assert_eq!(read("Read", r(1, 2000), &wide), got(None, true));
+        assert_eq!(read("Read", r(1, 400), &wide), got(Some(r(1, 400)), false));
+        assert_eq!(read("Read", w, &text(1500, 200)), got(None, true));
+        // Past the end, nothing to read: kept as asked; a last line without a newline counts.
         assert_eq!(
-            returned("Read", r(700, 900), 32_000, 600),
-            Some(r(700, 900))
+            read("Read", r(700, 900), &mid),
+            got(Some(r(700, 900)), false)
         );
-        // An unknown line count: the whole size.
-        assert_eq!(returned("Bash", r(1, 5), 40_000, 0), None);
+        assert_eq!(read("Bash", r(2, 2), b"a\nb"), got(Some(r(2, 2)), false));
+        assert_eq!(
+            read("Bash", Lines::Tail(9), b"a\nb"),
+            got(Some(Lines::Tail(9)), false)
+        );
     }
 
     #[test]

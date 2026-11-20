@@ -234,7 +234,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     if let (Ask::Path(rel, _), true) = (&ask, unviewed)
         && let Some(hash) = unviewed_hash(&checkout, rel, || late() && !gating)?
     {
-        outline = ops.with_inner(|inner| blob_outline(&inner.store, &hash))?;
+        outline = ops.with_inner(|inner| blob_outline(&inner.store, &hash, Source::File))?;
     }
     // The read gate (decision 0048), when the hook asks for it.
     if let (Ask::Path(rel, shown), Some(session), Some(o)) = (&ask, session, &outline)
@@ -504,6 +504,20 @@ pub(crate) struct Outline {
     symbols: Vec<StoredSymbol>,
     /// The blob it was read from.
     hash: git::Hash,
+    /// Where that blob came from, for telling whether it is the file on disk now.
+    source: Source,
+}
+
+/// Where an outline's blob came from (second look X2).
+#[derive(Clone, Copy)]
+enum Source {
+    /// The view's git index row.
+    Index,
+    /// The view's overlay row, with the size and modification time sync kept with it, if any.
+    Overlay(Option<git::Stat>),
+    /// A worktree with no view: the git index entry's blob, which `unviewed_hash` found the
+    /// file is.
+    File,
 }
 
 /// The outline of `path` for a whole read's note or the read gate, when it is an indexed code
@@ -525,7 +539,13 @@ pub(crate) fn read_note(
     let files = store::files_shared(store, id)?;
     Ok(ReadNote::Done(
         match files.iter().find(|f| f.path == path) {
-            Some(f) => blob_outline(store, &f.hash)?,
+            Some(f) => {
+                let source = match f.overlay {
+                    true => Source::Overlay(store::overlay_stat(store, id, path)?),
+                    false => Source::Index,
+                };
+                blob_outline(store, &f.hash, source)?
+            }
             None => None,
         },
     ))
@@ -565,8 +585,9 @@ fn worth_hashing(size: u64) -> bool {
     size > LARGE_READ_BYTES && size <= 2 * crate::index::MAX_SIZE as u64
 }
 
-/// The outline of the blob `hash`, when it is indexed and larger than `LARGE_READ_BYTES`.
-fn blob_outline(store: &Store, hash: &git::Hash) -> Result<Option<Outline>> {
+/// The outline of the blob `hash` from `source`, when it is indexed and larger than
+/// `LARGE_READ_BYTES`.
+fn blob_outline(store: &Store, hash: &git::Hash, source: Source) -> Result<Option<Outline>> {
     let row: Option<(i64, i64, Option<i64>, Option<i64>)> = store
         .conn
         .query_row(
@@ -586,6 +607,7 @@ fn blob_outline(store: &Store, hash: &git::Hash) -> Result<Option<Outline>> {
         lines,
         symbols,
         hash: *hash,
+        source,
     }))
 }
 
@@ -598,29 +620,39 @@ fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) ->
 
 /// The reason the read gate gives for holding back the first whole read of `path` by `tool`:
 /// the read note's text naming up to `DENY_SYMBOLS` symbols, and what to do instead, within
-/// `DENY_MAX` bytes; `None` when there is no symbol to name. `whole`: the tool returns all of
-/// the file; when it does not, the reason says what the same read tried again returns.
+/// `DENY_MAX` bytes; `None` when there is no symbol to name. `r`: what the same read tried again
+/// returns, as the reason says: all of the file, only part of it when that is known (second look
+/// X3), else what the tool may cut.
 fn deny_whole_text(
     path: &str,
     shown: &str,
     o: &Outline,
     tool: &str,
-    whole: bool,
+    r: &crate::gate::Returned,
 ) -> Option<String> {
-    let again = match (whole, tool) {
-        (true, _) => {
+    let again = match (r.lines == Some(crate::rules::Lines::Whole), tool, r.cut) {
+        (true, _, _) => {
             "If you really need all of it, read the whole file again: the same read goes ahead \
              the second time."
         }
-        (false, "Read") => {
+        (false, "Read", true) => {
             "The same read tried again goes ahead, but Read returns only the start of a file \
              this large (at most 2,000 lines and 25,000 tokens; nothing of a file over 256 KB): \
              read the rest with offset and limit."
         }
-        (false, _) => {
+        (false, "Read", false) => {
+            "The same read tried again goes ahead, but Read may return only the start of a file \
+             this large (a PARTIAL view, at most 25,000 tokens): if so, read the rest with offset \
+             and limit."
+        }
+        (false, _, true) => {
             "The same read tried again goes ahead, but the shell keeps at most 30,000 characters \
              of a command's output, and this file is larger: read it in parts with Read's offset \
              and limit."
+        }
+        (false, _, false) => {
+            "The same read tried again goes ahead; the shell keeps at most 30,000 characters of \
+             a command's output."
         }
     };
     let advice = format!(
@@ -643,6 +675,23 @@ fn deny_repeat_text(shown: &str, lines: crate::rules::Lines) -> String {
     )
 }
 
+/// Whether the outline `o`'s blob is the file `rel` (at `full`) on disk now (ninth audit S2), by
+/// sync's own rule (second look X2): an overlay row's blob when the file's size and modification
+/// time are the ones sync kept with it, a git index row's blob when the file is still that
+/// entry's (`git::unchanged_blob`), an unviewed worktree's blob as `unviewed_hash` just found it.
+/// Nothing is hashed through git's filters, so line endings git converts change nothing; anything
+/// else is not current, and the whole read goes ahead.
+fn current(checkout: &Checkout, rel: &str, full: &Path, o: &Outline) -> bool {
+    match o.source {
+        Source::File => true,
+        Source::Overlay(kept) => kept.is_some() && git::file_stat(full) == kept,
+        Source::Index => matches!(
+            git::unchanged_blob(checkout, rel),
+            Ok(Some(git::Unchanged::Stat(h) | git::Unchanged::Content(h))) if h == o.hash
+        ),
+    }
+}
+
 /// The read gate's answer (decision 0048) for a read of `rel` (`shown` as the agent's `read`
 /// takes it) with the outline `o`: `{"deny": reason}` for the first whole read (the hook's
 /// `hint`) or a repeat read, null when the read goes ahead (a whole read the gate lets through
@@ -652,11 +701,12 @@ fn deny_repeat_text(shown: &str, lines: crate::rules::Lines) -> String {
 /// the hook did not ask for it (an older hook, or an agent whose definition cannot call
 /// Beacon's tools), the request names no lines, or the file cannot be read.
 ///
-/// A read that goes ahead is recorded as what the tool returns of it (`gate::returned`). A
-/// whole read is held back for its outline only when the outline's blob is the file on disk
-/// (ninth audit S2): after an edit the view may still hold the old content, whose line numbers
-/// would send the agent to the wrong lines. A deny the hook stopped waiting for while its row was
-/// written is taken back, row and all (S3b): the read runs.
+/// A read that goes ahead is recorded as what the tool returns of it, measured from the file on
+/// disk (`gate::measure`, second look X1). A whole read is held back for its outline only when
+/// the outline's blob is the file on disk (`current`, ninth audit S2): after an edit the view may
+/// still hold the old content, whose line numbers would send the agent to the wrong lines. A deny
+/// the hook stopped waiting for while its row was written is taken back, row and all (S3b): the
+/// read runs.
 #[allow(clippy::too_many_arguments)]
 fn gate(
     ops: &Ops,
@@ -676,14 +726,17 @@ fn gate(
     let full = format!("{}/{rel}", checkout.root);
     let stamp = crate::gate::stamp(Path::new(&full))?;
     let tool = params["tool"].as_str().unwrap_or_default();
-    let recorded = crate::gate::returned(tool, lines, stamp.0, o.lines as u64);
+    // An older hook sends no `plain`: its reads are taken as plain, as before.
+    let plain = params["plain"].as_bool() != Some(false);
+    let returned = crate::gate::measure(Path::new(&full), stamp.0, tool, lines, plain);
+    let recorded = returned.lines;
     let whole = match method {
         "hint"
             if lines == crate::rules::Lines::Whole
                 && !late()
-                && git::file_is_blob(checkout, rel, &o.hash).unwrap_or(false) =>
+                && current(checkout, rel, Path::new(&full), o) =>
         {
-            deny_whole_text(rel, shown, o, tool, recorded == Some(lines))
+            deny_whole_text(rel, shown, o, tool, &returned)
         }
         _ => None,
     };
