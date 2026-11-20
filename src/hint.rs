@@ -103,6 +103,11 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let Some(cwd) = params["cwd"].as_str() else {
         bail!("the request has no cwd");
     };
+    // The worktree holding a read's file, looked for once.
+    let holder = params["path"]
+        .as_str()
+        .and_then(|p| crate::hook::worktree_of(Path::new(cwd), p));
+    let mut outside = false;
     let checkout = match git::discover_fast(Path::new(cwd)) {
         Ok(c) => c,
         // The session's folder is in no repo: the repo of the file read or the folder searched,
@@ -120,23 +125,28 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                     return Ok(Value::Null);
                 }
             }
-            let paths = params["paths"].as_array().into_iter().flatten();
-            std::iter::once(&params["path"])
-                .chain(paths)
-                .filter_map(Value::as_str)
-                .find_map(|p| crate::hook::worktree_of(Path::new(cwd), p))
+            outside = true;
+            let mut paths = params["paths"].as_array().into_iter().flatten();
+            holder
+                .clone()
+                .or_else(|| {
+                    paths.find_map(|p| crate::hook::worktree_of(Path::new(cwd), p.as_str()?))
+                })
                 .ok_or(e)?
         }
     };
     // A whole read of a file in another worktree of the same repo, such as a subagent's under
     // `.claude/worktrees/` read from the main checkout, is about that worktree's file: before,
-    // its path was looked up in the session folder's view, which never holds it.
-    let (checkout, elsewhere) = match (method, &params["name"], params["path"].as_str()) {
-        ("hint", Value::Null, Some(raw)) => match crate::hook::worktree_of(Path::new(cwd), raw) {
-            Some(c) if c.root != checkout.root && c.common_dir == checkout.common_dir => (c, true),
-            _ => (checkout, false),
-        },
-        _ => (checkout, false),
+    // its path was looked up in the session folder's view, which never holds it. The note names
+    // such a file by its absolute path, and so for a session whose folder is in no worktree:
+    // its `read` answers for the worktree its tools serve, which may not be the file's.
+    let (checkout, absolute) = match (method, &params["name"], holder) {
+        ("hint", Value::Null, Some(c))
+            if c.root != checkout.root && c.common_dir == checkout.common_dir =>
+        {
+            (c, true)
+        }
+        _ => (checkout, outside),
     };
     let session = params["session"].as_str();
     if let Some(line) = ops.refusal(&ops.list()?, &checkout) {
@@ -173,7 +183,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             };
             // The session's `read` answers for its own folder's worktree; another worktree's
             // file is named by its absolute path.
-            let shown = match elsewhere {
+            let shown = match absolute {
                 true => format!("{}/{rel}", checkout.root),
                 false => rel.clone(),
             };
@@ -183,6 +193,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     };
     // A hook answers from the index as it is: a refresh could take longer than the hook waits;
     // the worktree is brought up to date after the answer instead.
+    let mut unviewed = false;
     let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
         let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
         if late() {
@@ -204,13 +215,32 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 // another file.
                 let key = format!("path:{shown}");
                 match allowed(&key) {
-                    true => read_note(store, &checkout, repo, rel, shown)?.map(|n| (n, Some(key))),
+                    true => match read_note(store, &checkout, repo, rel, shown)? {
+                        ReadNote::Done(n) => n.map(|n| (n, Some(key))),
+                        ReadNote::Unviewed => {
+                            unviewed = true;
+                            None
+                        }
+                    },
                     false => None,
                 }
             }
             (_, None) => None,
         })
     })?;
+    // A worktree with no view yet: the file is hashed with the store's lock released, and the
+    // lock taken again only to look the hash up.
+    let found =
+        match (&ask, unviewed) {
+            (Ask::Path(rel, shown), true) => match unviewed_hash(&checkout, rel, late)? {
+                Some(hash) => ops.with_code(&checkout, false, |store, _, _| {
+                    Ok(blob_note(store, rel, shown, &hash)?
+                        .map(|n| (n, Some(format!("path:{shown}")))))
+                })?,
+                None => None,
+            },
+            _ => found,
+        };
     // The hook answered from the index as it is; the next one should find it up to date.
     if session.is_some() {
         ops.refresh_later(&checkout);
@@ -465,6 +495,15 @@ fn search_note(store: &Store, repo: &Repo, code: &Code, name: &str) -> Result<Op
     }
 }
 
+/// What `read_note` found under the store's lock.
+pub(crate) enum ReadNote {
+    /// The note, or none.
+    Done(Option<String>),
+    /// The worktree has no view yet: the file is to be hashed (`unviewed_hash`) with the lock
+    /// released, and its blob looked up (`blob_note`).
+    Unviewed,
+}
+
 /// The note beside a whole read of `path`, when it is an indexed code or test file larger than
 /// `LARGE_READ_BYTES`: its line count and its largest symbols (`largest`) with their lines,
 /// biggest first, within `NOTE_MAX` bytes. `shown` is the path the note tells `read` to take.
@@ -474,39 +513,61 @@ pub(crate) fn read_note(
     repo: &Repo,
     path: &str,
     shown: &str,
-) -> Result<Option<String>> {
+) -> Result<ReadNote> {
     if !matches!(store::kind_name(path).as_str(), "code" | "test") || repo.never_indexed(path) {
-        return Ok(None);
+        return Ok(ReadNote::Done(None));
     }
-    let Some((blob, lines)) = large_blob(store, checkout, path)? else {
-        return Ok(None);
+    // A worktree no Beacon tool has run in has no view until the refresh after the hook's
+    // first answer.
+    let Some(id) = store.worktree_id(&checkout.root)? else {
+        return Ok(ReadNote::Unviewed);
     };
-    let symbols = store::symbols_of(store, blob)?;
-    Ok(size_note(path, shown, lines, &symbols))
+    let files = store::files_shared(store, id)?;
+    Ok(ReadNote::Done(
+        match files.iter().find(|f| f.path == path) {
+            Some(f) => blob_note(store, path, shown, &f.hash)?,
+            None => None,
+        },
+    ))
 }
 
-/// The indexed blob of `path` when it is larger than `LARGE_READ_BYTES`, with its line count:
-/// the one the worktree's view holds, or, for a worktree with no view yet, the one git would
-/// store for the file as it is now, if Beacon indexed that content anywhere. A worktree no
-/// Beacon tool has run in has no view until the refresh after the hook's first answer, and a
+/// For a worktree with no view yet, the blob git would store for its file `path` as it is now,
+/// when the view would hold it (a regular file of the worktree's git index) and an indexed blob
+/// over `LARGE_READ_BYTES` can come from it; `None` once the hook has given up (`late`). Run
+/// without the store's lock: it opens the repo, reads its git index and hashes the file. A
 /// subagent's new worktree shares nearly every content with the checkout it was made from.
-fn large_blob(store: &Store, checkout: &Checkout, path: &str) -> Result<Option<(i64, usize)>> {
-    let hash = match store.worktree_id(&checkout.root)? {
-        Some(id) => match store::files_shared(store, id)?
-            .iter()
-            .find(|f| f.path == path)
-        {
-            Some(f) => f.hash,
-            None => return Ok(None),
-        },
-        None => match git::SharedReader::open(checkout)?
-            .reader()
-            .worktree_file_within(path, 0)?
-        {
-            Some(clean) => clean.hash,
-            None => return Ok(None),
-        },
+fn unviewed_hash(
+    checkout: &Checkout,
+    path: &str,
+    late: impl Fn() -> bool,
+) -> Result<Option<git::Hash>> {
+    let size = match std::fs::metadata(Path::new(&checkout.root).join(path)) {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return Ok(None),
     };
+    // Git's clean conversion never makes a file larger, and at most halves it (CRLF to LF); a
+    // blob over `index::MAX_SIZE` is never indexed.
+    if !worth_hashing(size) || late() {
+        return Ok(None);
+    }
+    let shared = git::SharedReader::open(checkout)?;
+    let reader = shared.reader();
+    let mut files = reader.worktree_files()?;
+    if !files.tracks(path) || late() {
+        return Ok(None);
+    }
+    Ok(files.file_within(path, 0)?.map(|c| c.hash))
+}
+
+/// Whether a working-tree file of `size` bytes can give an indexed blob a read note is given
+/// for: over `LARGE_READ_BYTES`, at most twice `index::MAX_SIZE`.
+fn worth_hashing(size: u64) -> bool {
+    size > LARGE_READ_BYTES && size <= 2 * crate::index::MAX_SIZE as u64
+}
+
+/// The read note for `path` from the blob `hash`, when it is indexed and larger than
+/// `LARGE_READ_BYTES`.
+fn blob_note(store: &Store, path: &str, shown: &str, hash: &git::Hash) -> Result<Option<String>> {
     let row: Option<(i64, i64, Option<i64>, Option<i64>)> = store
         .conn
         .query_row(
@@ -515,12 +576,14 @@ fn large_blob(store: &Store, checkout: &Checkout, path: &str) -> Result<Option<(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    Ok(match row {
+    let (blob, lines) = match row {
         Some((id, store::INDEXED, Some(size), lines)) if size as u64 > LARGE_READ_BYTES => {
-            Some((id, lines.unwrap_or(0) as usize))
+            (id, lines.unwrap_or(0) as usize)
         }
-        _ => None,
-    })
+        _ => return Ok(None),
+    };
+    let symbols = store::symbols_of(store, blob)?;
+    Ok(size_note(path, shown, lines, &symbols))
 }
 
 /// The text of a read note for `path` of `lines` lines and `symbols` (in file order), naming
@@ -582,7 +645,10 @@ fn largest(symbols: &[StoredSymbol], lines: usize) -> (Vec<&StoredSymbol>, Optio
         let inner = outermost(
             symbols
                 .iter()
-                .filter(|s| !std::ptr::eq(*s, big) && big.start <= s.start && s.end <= big.end),
+                .filter(|s| big.start <= s.start && s.end <= big.end)
+                // Strictly inside: a symbol with the same lines (another declarator of the
+                // same statement) is not one of its parts.
+                .filter(|s| (s.start, s.end) != (big.start, big.end)),
         );
         if !inner.is_empty() {
             outer.retain(|s| !std::ptr::eq(*s, big));
@@ -957,6 +1023,68 @@ mod tests {
                  Ops 1-5. Beacon's read tool with src/ops.rs#Ops.run returns one symbol."
             )
         );
+    }
+
+    /// Audit 7 N4: two declarators of one statement have the same lines; the statement is
+    /// listed once, not opened into the other name.
+    #[test]
+    fn a_read_note_lists_one_name_for_symbols_of_the_same_lines() {
+        let symbols = [
+            sym("routes", None, 1, 400),
+            sym("extra", None, 1, 400),
+            sym("helper", None, 402, 450),
+        ];
+        assert_eq!(
+            size_note("src/r.ts", "src/r.ts", 450, &symbols).as_deref(),
+            Some(
+                "Beacon: src/r.ts has 450 lines. Largest symbols: routes 1-400, helper 402-450. \
+                 Beacon's read tool with src/r.ts#routes returns one symbol."
+            )
+        );
+    }
+
+    /// Audit 7 N1 and N2: in a worktree with no view, a file is hashed only when it can give a
+    /// note (larger than 16 KB, at most twice the largest indexed size), when the view would
+    /// hold it (tracked), and while the hook still waits.
+    #[test]
+    fn an_unviewed_file_is_hashed_only_when_a_note_can_come_of_it() {
+        let dir = std::env::temp_dir().join(format!("beacon-hint-{}-unviewed", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "user.email", "t@example.com"]);
+        let line = "export const x = 1234567; // keep it long, keep it long\n";
+        std::fs::write(dir.join("big.ts"), line.repeat(400)).unwrap();
+        std::fs::write(dir.join("small.ts"), line).unwrap();
+        let huge = line.repeat(40_000);
+        assert!(huge.len() > 2 * crate::index::MAX_SIZE);
+        std::fs::write(dir.join("huge.ts"), huge).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "one"]);
+        std::fs::write(dir.join("copy.ts"), line.repeat(400)).unwrap();
+        let c = git::discover_fast(&dir).unwrap();
+        let big = git::tracked(&c)
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p == "big.ts")
+            .map(|(_, h)| h);
+        assert!(big.is_some());
+        assert_eq!(unviewed_hash(&c, "big.ts", || false).unwrap(), big);
+        assert_eq!(unviewed_hash(&c, "big.ts", || true).unwrap(), None);
+        for path in ["small.ts", "huge.ts", "copy.ts", "gone.ts"] {
+            assert_eq!(unviewed_hash(&c, path, || false).unwrap(), None, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

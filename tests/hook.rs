@@ -858,6 +858,63 @@ fn pre_tool_read_note_names_the_largest_symbols() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Audit 7 N2: in a worktree with no view yet, only a file its git index tracks gets a note:
+/// not an untracked copy of an indexed file, nor the file of a repo cloned inside it and paused
+/// in Beacon, read from the outer repo.
+#[test]
+fn pre_tool_unviewed_worktree_notes_only_its_tracked_files() {
+    let (dir, repo, home) = pre_setup("pre-unviewed");
+    let _guard = common::Guard(home.clone());
+    let read = |cwd: &Path, session: &str, file: &Path| {
+        let input = json!({"file_path": s(file)});
+        note_of(pre(&home, &pre_input(session, None, cwd, "Read", input)))
+    };
+    let text = std::fs::read_to_string(repo.join("packages/users/src/big.ts")).unwrap();
+    let wt = dir.join("wt-copy");
+    git(&repo, &["worktree", "add", "-q", &s(&wt), "-b", "wt-copy"]);
+    common::write(&wt, "local/big.ts", &text);
+    assert_eq!(read(&wt, "u1", &wt.join("local/big.ts")), None);
+
+    let outer = dir.join("outer");
+    common::init(&outer);
+    common::write(&outer, "README.md", "outer\n");
+    git(&outer, &["add", "."]);
+    git(&outer, &["commit", "-q", "-m", "one"]);
+    let shop = outer.join("vendor/shop");
+    git(&dir, &["clone", "-q", &s(&repo), &s(&shop)]);
+    beacon_in(&shop, &home, &["repo", "pause", "."]);
+    let file = shop.join("packages/users/src/big.ts");
+    assert_eq!(read(&outer, "v1", &file), None);
+    assert_eq!(read(&shop, "v2", &file), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 7 N3: a session whose folder is in no worktree is told the file's absolute path: its
+/// `read` answers for the worktree its tools serve, which need not be the file's.
+#[test]
+fn pre_tool_from_outside_any_worktree_names_the_absolute_path() {
+    let (dir, repo, home) = pre_setup("pre-outside");
+    let _guard = common::Guard(home.clone());
+    std::fs::write(repo.join(".git/info/exclude"), ".claude/\n").unwrap();
+    let nested = repo.join(".claude/worktrees/agent-x");
+    git(
+        &repo,
+        &["worktree", "add", "-q", &s(&nested), "-b", "agent-x"],
+    );
+    let root = beacon::git::identity(&nested).unwrap();
+    let input = json!({"file_path": s(&nested.join("packages/users/src/big.ts"))});
+    let note = note_of(pre(
+        &home,
+        &pre_input("o1", Some("agent-1"), &dir, "Read", input),
+    ))
+    .unwrap();
+    let tail = format!(
+        "Beacon's read tool with {root}/packages/users/src/big.ts#parseInput returns one symbol."
+    );
+    assert!(note.ends_with(&tail), "{note}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Fourth audit M1: a session whose folder is in no repo gets the note beside a whole read or a
 /// search of a file in a repo below it, and the logged row names that repo and, M5, the
 /// subagent that asked.

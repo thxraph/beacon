@@ -568,6 +568,14 @@ impl WorktreeFiles<'_> {
     pub fn file_within(&mut self, path: &str, max: u64) -> Result<Option<Clean>> {
         clean_file(&mut self.pipeline, &self.index, self.root, path, max)
     }
+
+    /// Whether the git index holds `path` as a regular file at stage 0, as [`tracked`] lists
+    /// them: not a nested repo's file, an untracked or ignored one, or only intended to be added.
+    pub fn tracks(&self, path: &str) -> bool {
+        self.index
+            .entry_by_path_and_stage(path.as_bytes().as_bstr(), Stage::Unconflicted)
+            .is_some_and(|e| is_regular(e.mode) && !e.flags.contains(Flags::INTENT_TO_ADD))
+    }
 }
 
 enum Found {
