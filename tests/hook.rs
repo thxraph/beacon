@@ -773,19 +773,88 @@ fn pre_tool_notes_a_whole_read_in_a_new_or_nested_worktree() {
     let big = nested.join("packages/users/src/big.ts");
     let shown = format!("{root}/packages/users/src/big.ts");
     assert_eq!(read(&repo, "e1", &big), Some(want(&shown)));
+    // The checkout's own file of the same name is another file: the same agent gets its note.
+    let mine = repo.join("packages/users/src/big.ts");
+    let expected = want("packages/users/src/big.ts");
+    assert_eq!(read(&repo, "e1", &mine).as_deref(), Some(expected.as_str()));
     // Its own content: after an edit there, the note follows that worktree's lines.
     let text = std::fs::read_to_string(&big).unwrap();
     std::fs::write(&big, "// added\n".repeat(100) + &text).unwrap();
-    let input = pre_input(
-        "e{n}",
-        Some("agent-1"),
-        &repo,
-        "Read",
-        json!({"file_path": s(&big)}),
-    );
-    let note = until_changed(&home, &input, None).unwrap();
+    // The refresh after the first answer may have run before the edit; a later one, past the
+    // refresh window, sees it (in between, the new content may not be indexed yet: no note).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut note = String::new();
+    for n in 0.. {
+        let input = pre_input(
+            &format!("x{n}"),
+            Some("agent-1"),
+            &repo,
+            "Read",
+            json!({"file_path": s(&big)}),
+        );
+        note = note_of(pre(&home, &input)).unwrap_or_default();
+        if note.contains("has 700 lines") || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     assert!(note.contains("has 700 lines"), "{note}");
     assert!(note.contains("parseInput 101-140"), "{note}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Through the real indexer: a TypeScript file that opens with one-line constants names its
+/// big functions first, and a Rust file names its `impl` methods as `Type.method`.
+#[test]
+fn pre_tool_read_note_names_the_largest_symbols() {
+    let (dir, repo, home) = pre_setup("pre-largest");
+    let _guard = common::Guard(home.clone());
+    let mut ts: String = (0..20)
+        .map(|i| format!("export const LIMIT_{i} = {i};\n"))
+        .collect();
+    ts.push_str(&long_function("bigOne").replace("}\n", ""));
+    for i in 38..77 {
+        ts.push_str(&format!(
+            "  const step{i} = input * {i} + 1234567; // keep it long\n"
+        ));
+    }
+    ts.push_str("  return input;\n}\n");
+    for n in ["A", "B", "C", "D", "E", "F"] {
+        ts.push_str(&long_function(&format!("helper{n}")));
+    }
+    assert!(ts.len() > 16 * 1024);
+    let mut rs = "pub const VERSION: u32 = 1;\npub struct Store {\n    path: String,\n}\n\nimpl Store {\n    pub fn open(path: &str) -> Store {\n".to_string();
+    rs.push_str(&"        let _ = 1234567; // keep it long, keep it long\n".repeat(38));
+    rs.push_str("        Store { path: path.to_string() }\n    }\n    pub fn query(&self, input: u64) -> u64 {\n");
+    rs.push_str(&"        let _ = input * 1234567; // keep it long, keep it long\n".repeat(300));
+    rs.push_str("        input\n    }\n}\n");
+    assert!(rs.len() > 16 * 1024);
+    common::write(&repo, "packages/users/src/consts.ts", &ts);
+    common::write(&repo, "packages/users/src/store.rs", &rs);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    assert!(common::beacon(&repo, &home, &["index"]).status.success());
+    let read = |session: &str, file: &str| {
+        let input = json!({"file_path": s(&repo.join(file))});
+        note_of(pre(&home, &pre_input(session, None, &repo, "Read", input)))
+    };
+    assert_eq!(
+        read("l1", "packages/users/src/consts.ts").as_deref(),
+        Some(
+            "Beacon: packages/users/src/consts.ts has 340 lines. Largest symbols: bigOne 21-100, \
+             helperA 101-140, helperB 141-180, helperC 181-220, helperD 221-260, helperE 261-300, \
+             helperF 301-340, LIMIT_0 1-1 and 19 more. Beacon's read tool with \
+             packages/users/src/consts.ts#bigOne returns one symbol."
+        )
+    );
+    assert_eq!(
+        read("l2", "packages/users/src/store.rs").as_deref(),
+        Some(
+            "Beacon: packages/users/src/store.rs has 351 lines. Largest symbols: Store.query \
+             48-350, Store.open 7-47, Store 2-4, VERSION 1-1. Beacon's read tool with \
+             packages/users/src/store.rs#Store.query returns one symbol."
+        )
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -200,7 +200,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 }
             }
             (Ask::Path(rel, shown), _) => {
-                let key = format!("path:{rel}");
+                // By the path the note shows: another worktree's file of the same name is
+                // another file.
+                let key = format!("path:{shown}");
                 match allowed(&key) {
                     true => read_note(store, &checkout, repo, rel, shown)?.map(|n| (n, Some(key))),
                     false => None,
@@ -231,7 +233,10 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let action = if method == "brief" { "brief" } else { "hint" };
-    let logged = key.as_deref().and_then(|k| k.strip_prefix("path:"));
+    let logged = match &ask {
+        Ask::Path(rel, _) => Some(rel.as_str()),
+        _ => None,
+    };
     let _ = ops.with_state(|state| {
         crate::hook::record(
             state,

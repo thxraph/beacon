@@ -149,8 +149,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/php.rs`: symbols for PHP: functions, classes, interfaces, traits, enums and their methods.
 - `src/index/php_uses.rs`: a PHP blob's imports and uses: `use` statements, every class, function and constant name resolved to its fully qualified specifier against the namespace, literal `require`/`include` paths, and its declarations as exports.
 - `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief.
-- `src/hint.rs`: the daemon's `hint` and `brief`: notes beside searches and whole reads with their per-session caps, and the subagent brief behind the hook and `beacon brief`.
-- `tests/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon), `beacon brief`, and the hook part of `beacon ledger`.
+- `src/hint.rs`: the daemon's `hint` and `brief`: notes beside searches and whole reads (a file's largest symbols, from the worktree holding it) with their per-session caps, and the subagent brief behind the hook and `beacon brief`.
+- `tests/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon; the read note in new and nested worktrees), `beacon brief`, and the hook part of `beacon ledger`.
 - `src/init.rs`: `beacon init`: proposes and writes a profile, indexes, installs the MCP server and hooks after asking, then asks about the CLAUDE.md section.
 - `src/settings.rs`: Beacon's entries in Claude Code's user settings (`.claude.json`, `settings.json`): paths, install, uninstall, recognition; the checked temp-file-and-rename write.
 - `src/claude_md.rs`: Beacon's section in the user's `<claude dir>/CLAUDE.md`: finding it (markers, a hand-written copy), the questions to add, update or remove it, `doctor`'s state.
