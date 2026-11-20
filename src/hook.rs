@@ -315,6 +315,13 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             if prompt.contains(crate::hint::MARKER) {
                 return None;
             }
+            // A subagent whose definition cannot call Beacon's tools gets no brief.
+            if let Some(name) = ti["subagent_type"].as_str() {
+                let user = crate::agents::user_dir(None);
+                if crate::agents::lacks_beacon(Path::new(cwd), user.as_deref(), name) {
+                    return None;
+                }
+            }
             json!({ "text": prompt })
         }
         _ => match rules::search(tool, ti) {
