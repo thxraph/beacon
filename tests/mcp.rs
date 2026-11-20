@@ -1438,3 +1438,96 @@ fn a_session_inside_a_repo_reads_a_path_with_its_folder_name_as_given() {
     assert_eq!(text(&r), "repo/src/cart.ts is not a file in this worktree");
     mcp.finish();
 }
+
+/// Decision 0045: with the hooks following one repo, a call whose paths all start with another
+/// served repo's folder below the session's folder is answered from that repo, and the follow
+/// stays; paths in both repos stay in the followed one, and so does a path that is, as given,
+/// a file of the followed repo.
+#[test]
+fn paths_in_another_repo_than_the_followed_one_are_answered_there() {
+    let (dir, repo, home) = setup("parent-beside");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    // `blog/lib/copy.ts` is a file of `repo` as given, and `lib/copy.ts` one of `blog`.
+    for (root, path, text) in [
+        (&repo, "blog/lib/copy.ts", "export const inRepo = 1;\n"),
+        (&blog, "lib/copy.ts", "export const inBlog = 1;\n"),
+    ] {
+        common::write(root, path, text);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "two"]);
+    }
+    list(&home, &[(&repo, false), (&blog, false)]);
+    saw_from(&home, "s-pb", &dir, "repo/src/cart.ts", None);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-pb"));
+    mcp.initialize();
+    let r = mcp.call(
+        2,
+        "read",
+        json!({"targets": ["blog/src/post.ts:1-1", r"blog\src\post.ts#postTitle"]}),
+    );
+    let got = from(&r, &blog);
+    assert!(got.starts_with("src/post.ts:1-1  ["), "{r}");
+    assert!(got.contains("\n\nsrc/post.ts:2-4  ["), "{r}");
+    let r = mcp.call(
+        3,
+        "locate",
+        json!({"query": "postTitle", "module": "blog/src"}),
+    );
+    assert!(from(&r, &blog).contains("src/post.ts:2-4"), "{r}");
+    // The follow is unchanged.
+    let r = mcp.call(4, "locate", json!({"query": "total"}));
+    assert!(from(&r, &repo).starts_with("src/cart.ts:6-8"), "{r}");
+    // Paths in both repos: the followed one answers, the other path fails in it.
+    let r = mcp.call(
+        5,
+        "read",
+        json!({"targets": ["repo/src/cart.ts", "blog/src/post.ts"]}),
+    );
+    let got = from(&r, &repo);
+    assert!(got.starts_with("src/cart.ts:1-9  ["), "{r}");
+    assert!(
+        got.ends_with("\n\nblog/src/post.ts is not a file in this worktree"),
+        "{r}"
+    );
+    // A path that is a file of the followed repo as given stays there.
+    let r = mcp.call(6, "read", json!({"target": "blog/lib/copy.ts"}));
+    let got = from(&r, &repo);
+    assert!(got.starts_with("blog/lib/copy.ts:1-1  ["), "{r}");
+    assert!(got.contains("inRepo"), "{r}");
+    mcp.finish();
+}
+
+/// Decision 0045: `pack` with a module's folder written relative to the session's folder
+/// answers as with the repo-relative folder.
+#[test]
+fn pack_takes_a_module_folder_relative_to_the_session_folder() {
+    let (dir, repo, home) = setup("parent-pack");
+    let _guard = Guard(home.clone());
+    common::write(
+        &repo,
+        ".beacon.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n",
+    );
+    common::write(
+        &repo,
+        "src/shop/item.ts",
+        "export function price(): number {\n  return 1;\n}\n",
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    saw_from(&home, "s-pk", &dir, "repo/src/shop/item.ts", None);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-pk"));
+    mcp.initialize();
+    let plain = mcp.call(2, "pack", json!({"name": "src/shop"}));
+    let plain = from(&plain, &repo).to_string();
+    assert!(
+        plain.starts_with("no module named src/shop; answered for the module shop\n"),
+        "{plain}"
+    );
+    for (id, name) in [(3, "repo/src/shop"), (4, "./repo/src/shop")] {
+        let r = mcp.call(id, "pack", json!({"name": name}));
+        assert_eq!(from(&r, &repo), plain, "{name}: {r}");
+    }
+    mcp.finish();
+}

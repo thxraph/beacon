@@ -545,6 +545,14 @@ impl Ops {
                 lap.lap("follow");
                 match followed {
                     Some(c) => {
+                        // Paths all in another repo below the folder answer there (decision 0045).
+                        let c = self
+                            .list()
+                            .ok()
+                            .and_then(|l| {
+                                crate::caller::beside_followed(&l, cwd, method, &params, &c)
+                            })
+                            .unwrap_or(c);
                         *root_line = Some(format!("repo root: {}", c.root));
                         c
                     }

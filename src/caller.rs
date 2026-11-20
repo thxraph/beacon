@@ -7,8 +7,8 @@
 //! back to the session, the tool and the input, and pairs only when that cannot pick another
 //! agent's worktree. When every target of `read`, or `impact`'s target, is an absolute path in
 //! one other worktree of the same repo, the call is answered from that worktree too. In a
-//! session whose folder holds the repos, paths written relative to that folder pick the repo
-//! and are read relative to it (decision 0045).
+//! session whose folder holds the repos, paths written relative to that folder pick the repo,
+//! even past the one the hooks follow, and are read relative to it (decision 0045).
 
 use crate::git::Checkout;
 use crate::ops::Ops;
@@ -399,6 +399,9 @@ pub(crate) enum Named {
 /// when its repo is served (a share is never looked at).
 pub(crate) fn named(list: &List, cwd: &str, method: &str, params: &Value) -> Named {
     let paths = paths(method, params);
+    if paths.is_empty() {
+        return Named::None;
+    }
     let Ok(folder) = crate::git::identity(Path::new(cwd)) else {
         return Named::None;
     };
@@ -435,6 +438,27 @@ pub(crate) fn named(list: &List, cwd: &str, method: &str, params: &Value) -> Nam
         0 | 1 => Named::None,
         _ => Named::Many(found.into_iter().map(|c| c.root).collect()),
     }
+}
+
+/// Decision 0045: for a session whose folder `cwd` is in no worktree and that the hooks follow
+/// in `followed`, the other worktree every path of the call lies in (`named`), when no relative
+/// path of the call is, as given, a file or folder of `followed`; `None` otherwise, and when
+/// the paths lie in `followed` or in several worktrees. The follow itself is not changed.
+pub(crate) fn beside_followed(
+    list: &List,
+    cwd: &str,
+    method: &str,
+    params: &Value,
+    followed: &Checkout,
+) -> Option<Checkout> {
+    let Named::One(c) = named(list, cwd, method, params) else {
+        return None;
+    };
+    let root = &followed.root;
+    let as_given = paths(method, params)
+        .iter()
+        .any(|t| crate::read::absolute_target(root, t).is_none() && exists(root, t));
+    (c.root != *root && !as_given).then_some(c)
 }
 
 #[cfg(test)]
