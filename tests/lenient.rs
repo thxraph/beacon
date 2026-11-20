@@ -795,3 +795,176 @@ fn a_handoff_given_a_module_is_saved_without_it() {
     drop(guard);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn ll1_a_half_written_do_block_with_non_ascii_text_does_not_panic() {
+    let src = "CREATE TABLE u (id int);\nDO $$ BEGIN\n-- é\n";
+    assert_eq!(
+        parse_files(&[("s.sql", [0xab; 20], src)]).answer("u", 800),
+        "s.sql:1-1  u  [abababa]\nid int"
+    );
+    let (dir, repo, home) = setup(
+        "wip",
+        &[(
+            "migrations/0001_init.sql",
+            "CREATE TABLE users (id bigint primary key);\n",
+        )],
+    );
+    let guard = Guard(home.clone());
+    write(&repo, "migrations/0002_wip.sql", "DO $$ BEGIN\n-- café\n");
+    let out = ok(&repo, &home, &["schema", "users"]);
+    assert!(out.contains("\nid bigint\nprimary key (id)"), "{out}");
+    drop(guard);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ll1_no_input_panics_the_scanner() {
+    // Every prefix of inputs mixing every construct with multibyte text, then random splices
+    // of their pieces: parsing and answering never panic.
+    let seeds = [
+        "CREATE TABLE \"é\" (\"ü\" text DEFAULT E'\\é''x', `ß` int REFERENCES \"é\"(\"ü\"));\n",
+        "DO $é$ BEGIN ALTER TABLE t ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES u(b); END $é$;\n",
+        "DO $$ BEGIN\n-- café ☕\n/* ünclosed",
+        "ALTER TABLE `日本` RENAME COLUMN `名` TO `前`; DROP TABLE IF EXISTS \"x\", 'y';\n",
+        "CREATE UNIQUE INDEX \"i\" ON t USING gist ((a::text)) WHERE b = 'ñ';\n-- +goose Down\n",
+        "CREATE TABLE t (a int CHECK (a > 0), PRIMARY KEY (a), EXCLUDE USING gist (a WITH =));",
+    ];
+    let names = ["é", "t", "ü", "x", "前", ""];
+    let check = |src: &str| {
+        let s = parse_files(&[("s.sql", [0; 20], src)]);
+        for n in names {
+            let _ = s.answer(n, 50);
+        }
+    };
+    for seed in seeds {
+        for (i, _) in seed.char_indices() {
+            check(&seed[..i]);
+            check(&seed[i..]);
+        }
+    }
+    let pieces: Vec<&str> = seeds
+        .iter()
+        .flat_map(|s| s.split_inclusive([' ', '(', '$', '\'', '"', '`']))
+        .collect();
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..3_000 {
+        let mut src = String::new();
+        for _ in 0..12 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            src.push_str(pieces[(x % pieces.len() as u64) as usize]);
+        }
+        check(&src);
+    }
+}
+
+#[test]
+fn ll2_a_long_left_out_list_is_bounded_and_a_lowered_budget_is_said() {
+    let big: String = (1..=3000)
+        .map(|i| format!("export const value{i:05} = \"{}\";\n", "x".repeat(28)))
+        .collect();
+    let folder = "src/a_rather_long_folder_name_for_the_many_small_files";
+    let small: Vec<(String, String)> = (0..300)
+        .map(|i| {
+            (
+                format!("{folder}/f{i:03}.ts"),
+                format!("export const f{i} = 1;\n"),
+            )
+        })
+        .collect();
+    let mut files: Vec<(&str, &str)> = vec![("src/big.ts", big.as_str())];
+    files.extend(small.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+    let (dir, repo, home) = setup("leftout", &files);
+    let guard = Guard(home.clone());
+    let mut targets = vec!["src/big.ts".to_string()];
+    targets.extend(small.iter().map(|(p, _)| p.clone()));
+    let out = &mcp(
+        &repo,
+        &home,
+        None,
+        &[("read", json!({"targets": targets, "budget": 40000}))],
+    )[0];
+    assert!(out.len() <= 37_500, "{}", out.len());
+    assert!(!out.contains("cut here"), "{out}");
+    assert!(
+        out.starts_with("budget 40000 lowered to 8437, the most an answer over MCP gets within Claude Code's limit of 25000 tokens\n"),
+        "{}",
+        &out[..200]
+    );
+    let last = out.lines().last().unwrap();
+    assert!(
+        last.starts_with("… 300 more left out (budget 8437): ") && last.ends_with(", and 290 more"),
+        "{last}"
+    );
+    drop(guard);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ll3_a_test_fixture_does_not_beat_the_migrations() {
+    let out = schema_of(
+        "fixture",
+        &[
+            (
+                "db/migrations/0001_init.sql",
+                "CREATE TABLE users (id bigint);\n",
+            ),
+            (
+                "db/migrations/0002_email.sql",
+                "ALTER TABLE users ADD COLUMN email text;\n",
+            ),
+            (
+                "tests/fixtures/schema.sql",
+                "CREATE TABLE widgets (id int);\n",
+            ),
+            (
+                "spec/fixtures/structure.sql",
+                "CREATE TABLE gadgets (id int);\n",
+            ),
+        ],
+        "users",
+    );
+    assert!(
+        out.starts_with(
+            "the profile names no [schema] source; read 2 migration files under db/migrations"
+        ),
+        "{out}"
+    );
+    assert!(out.ends_with("\nid bigint\nemail text\n"), "{out}");
+}
+
+#[test]
+fn ll4_dump_names_in_compound_and_camel_case() {
+    for yes in [
+        "db/DatabaseSchema.sql",
+        "dbschema.sql",
+        "initSchema.SQL",
+        "pgdump.sql",
+        "Schema.Sql",
+        "structure_dump.sql",
+    ] {
+        assert!(dump_named(yes), "{yes}");
+    }
+    for no in [
+        "scripts/seed_infrastructure.sql",
+        "schemas.sql",
+        "schema.ts",
+        "dumpling.sql",
+    ] {
+        assert!(!dump_named(no), "{no}");
+    }
+}
+
+#[test]
+fn ll7_dropping_a_column_drops_the_foreign_keys_to_it() {
+    let src = "CREATE TABLE a (id int, code text UNIQUE);\n\
+               CREATE TABLE b (c text REFERENCES a(code), d int REFERENCES a(id), FOREIGN KEY (c, d) REFERENCES a(code, id));\n\
+               ALTER TABLE a DROP COLUMN code CASCADE;\n";
+    let s = parse_files(&[("s.sql", [0xab; 20], src)]);
+    assert_eq!(
+        s.answer("b", 800),
+        "s.sql:2-2  b  [abababa]\nc text\nd int -> a(id)"
+    );
+}

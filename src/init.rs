@@ -432,13 +432,14 @@ fn manifest_modules(tree: &Tree) -> Option<String> {
     Some(out)
 }
 
-/// The tracked dump-named `.sql` file (`schema::dump_named`) with the most `CREATE TABLE`
+/// The tracked file discovery reads as a dump candidate (`schema::dump_candidate`: dump-named,
+/// outside migration, vendored, generated, test and fixture folders) with the most `CREATE TABLE`
 /// statements, if it holds at least five: the rule `schema` discovery uses, with a higher floor.
 fn schema(tree: &Tree) -> Option<String> {
     let found: Vec<(&String, String)> = tree
         .files
         .iter()
-        .filter(|f| crate::schema::dump_named(f))
+        .filter(|f| crate::schema::dump_candidate(f))
         .filter_map(|f| Some((f, tree.text(f)?)))
         .collect();
     let i = crate::schema::most_tables(found.iter().map(|(_, t)| t.as_str()), 5)?;

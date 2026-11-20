@@ -107,24 +107,99 @@ struct Found<'a> {
 const SCHEMA_MIGRATION_DIRS: &[&str] = &["drizzle"];
 /// Folders inside a migration folder that hold down migrations.
 const DOWN_DIRS: &[&str] = &["down", "undo", "rollback", "revert"];
-/// Words, whole in a `.sql` file's name, of a file that holds the whole schema.
-const DUMP_WORDS: &[&str] = &["schema", "structure", "dump"];
 /// Most migration folders the first line names.
 const HEAD_ROOTS: usize = 3;
+/// Folders of test data, besides [`crate::filekind::TEST_DIRS`]: their SQL is not the repo's
+/// schema (second look LL3).
+const FIXTURE_DIRS: &[&str] = &[
+    "fixtures",
+    "fixture",
+    "__fixtures__",
+    "testdata",
+    "spec",
+    "specs",
+];
 
-/// Whether `path` names a schema dump: a `.sql` file with `schema`, `structure` or `dump` as a
-/// whole word of its name (`db/schema.sql`, `structure_dump.sql`, not
-/// `seed_infrastructure.sql`). Discovery and `beacon init` share it (decision 0045).
+/// Where discovery puts a path.
+enum Place {
+    /// Not a `.sql` file, or one under a vendored, generated, test or fixture folder.
+    Skip,
+    /// Under a migration folder: the index of that folder among the path's folders.
+    Migration(usize),
+    /// A dump-named file ([`dump_named`]) outside migration folders.
+    Dump,
+    Other,
+}
+
+/// Where discovery puts `path` (repo-relative, with `/`), by its path alone.
+fn place(path: &str) -> Place {
+    let is_sql = path
+        .rsplit_once('.')
+        .is_some_and(|(_, e)| e.eq_ignore_ascii_case("sql"));
+    if !is_sql {
+        return Place::Skip;
+    }
+    let dirs: Vec<String> = path.split('/').map(str::to_lowercase).collect();
+    let dirs = &dirs[..dirs.len() - 1];
+    let skipped = |d: &str| {
+        d == "vendor"
+            || crate::filekind::GENERATED_DIRS.contains(&d)
+            || crate::filekind::TEST_DIRS.contains(&d)
+            || FIXTURE_DIRS.contains(&d)
+    };
+    if dirs.iter().any(|d| skipped(d)) {
+        return Place::Skip;
+    }
+    let root = dirs.iter().position(|d| {
+        crate::filekind::MIGRATION_DIRS.contains(&d.as_str())
+            || SCHEMA_MIGRATION_DIRS.contains(&d.as_str())
+    });
+    match root {
+        Some(at) => Place::Migration(at),
+        None if dump_named(path) => Place::Dump,
+        None => Place::Other,
+    }
+}
+
+/// Whether discovery would read `path` as a dump candidate, by its path alone: `beacon init`
+/// proposes `[schema] source` only among these (second look LL5).
+pub fn dump_candidate(path: &str) -> bool {
+    matches!(place(path), Place::Dump)
+}
+
+/// Whether `path` names a schema dump: a `.sql` file (any case) whose name, split into words
+/// at non-letters and at a lower-case letter followed by a capital, has the word `structure`,
+/// or a word ending in `schema` or `dump`: `db/schema.sql`, `structure_dump.sql`,
+/// `DatabaseSchema.sql`, `dbschema.sql`, `pgdump.sql`, not `seed_infrastructure.sql`.
+/// Discovery and `beacon init` share it (decision 0045).
 pub fn dump_named(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let Some(stem) = name
-        .strip_suffix(".sql")
-        .or_else(|| name.strip_suffix(".SQL"))
-    else {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
     };
-    stem.split(|c: char| !c.is_ascii_alphabetic())
-        .any(|w| DUMP_WORDS.iter().any(|d| w.eq_ignore_ascii_case(d)))
+    if !ext.eq_ignore_ascii_case("sql") {
+        return false;
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut prev_lower = false;
+    for c in stem.chars() {
+        if !c.is_ascii_alphabetic() {
+            prev_lower = false;
+            words.push(String::new());
+            continue;
+        }
+        if words.is_empty() || (prev_lower && c.is_ascii_uppercase()) {
+            words.push(String::new());
+        }
+        prev_lower = c.is_ascii_lowercase();
+        words
+            .last_mut()
+            .expect("pushed")
+            .push(c.to_ascii_lowercase());
+    }
+    words
+        .iter()
+        .any(|w| w == "structure" || w.ends_with("schema") || w.ends_with("dump"))
 }
 
 /// Of the texts, the index of the one with the most `CREATE TABLE` statements understood, if
@@ -164,39 +239,24 @@ fn discover<'a>(
     // (file, its migration folder, its folder, its stem lower case)
     let mut migrations: Vec<(&File, String, &str, String)> = Vec::new();
     for f in files {
-        let is_sql = f
-            .path
-            .rsplit_once('.')
-            .is_some_and(|(_, e)| e.eq_ignore_ascii_case("sql"));
-        if !is_sql || repo.never_indexed(&f.path) || repo.hidden(&f.path) {
-            continue;
-        }
+        let at = match place(&f.path) {
+            Place::Skip | Place::Other => continue,
+            _ if repo.never_indexed(&f.path) || repo.hidden(&f.path) => continue,
+            Place::Dump => {
+                dumps.push(f);
+                continue;
+            }
+            Place::Migration(at) => at,
+        };
         let dirs: Vec<&str> = f.path.split('/').collect();
         let (dirs, name) = dirs.split_at(dirs.len() - 1);
-        let lower: Vec<String> = dirs.iter().map(|d| d.to_lowercase()).collect();
-        if lower
+        let folder = &f.path[..f.path.len() - name[0].len()];
+        let stem = name[0][..name[0].len() - 4].to_lowercase();
+        let down_dir = dirs[at + 1..]
             .iter()
-            .any(|d| d == "vendor" || crate::filekind::GENERATED_DIRS.contains(&d.as_str()))
-        {
-            continue;
-        }
-        let root = lower.iter().position(|d| {
-            crate::filekind::MIGRATION_DIRS.contains(&d.as_str())
-                || SCHEMA_MIGRATION_DIRS.contains(&d.as_str())
-        });
-        match root {
-            Some(at) => {
-                let folder = &f.path[..f.path.len() - name[0].len()];
-                let stem = name[0][..name[0].len() - 4].to_lowercase();
-                let down_dir = lower[at + 1..]
-                    .iter()
-                    .any(|d| DOWN_DIRS.contains(&d.as_str()));
-                let stem = if down_dir { String::new() } else { stem };
-                migrations.push((f, dirs[..=at].join("/"), folder, stem));
-            }
-            None if dump_named(&f.path) => dumps.push(f),
-            None => {}
-        }
+            .any(|d| DOWN_DIRS.iter().any(|w| d.eq_ignore_ascii_case(w)));
+        let stem = if down_dir { String::new() } else { stem };
+        migrations.push((f, dirs[..=at].join("/"), folder, stem));
     }
     let unset = "the profile names no [schema] source";
     if let Some(i) = cache.dump(checkout, &dumps)? {
@@ -304,12 +364,12 @@ fn unpadded(digits: &[u8]) -> &[u8] {
 }
 
 /// The comment lines that start a migration file's down section: goose, sql-migrate, dbmate
-/// and tern, lower case with single spaces.
+/// and tern, lower case without whitespace, so `--+goose Down` counts as `-- +goose Down`.
 const DOWN_MARKERS: &[&str] = &[
-    "-- +goose down",
-    "-- +migrate down",
-    "-- migrate:down",
-    "---- create above / drop below ----",
+    "--+goosedown",
+    "--+migratedown",
+    "--migrate:down",
+    "----createabove/dropbelow----",
 ];
 
 /// `text` up to the line that starts its down section, if one does.
@@ -318,11 +378,11 @@ fn up_part(text: &str) -> &str {
     for line in text.split_inclusive('\n') {
         let t = line.trim();
         if t.starts_with("--") {
-            let t = t
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
+            let t: String = t
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect();
             if DOWN_MARKERS.contains(&t.as_str()) {
                 return &text[..at];
             }
@@ -467,13 +527,16 @@ pub fn parse_files(files: &[(&str, Hash, &str)]) -> Schema {
     s
 }
 
-/// The body of the first dollar-quoted string in `text` (`$$ … $$`, `$tag$ … $tag$`).
+/// The body of the first dollar-quoted string in `text` (`$$ … $$`, `$tag$ … $tag$`); `None`
+/// when it is not closed, as in a half-written migration (second look LL1). A tag starts and
+/// ends with `$`, so every slice here falls on a character boundary.
 fn dollar_body(text: &str) -> Option<&str> {
     let b = text.as_bytes();
     let i = (0..b.len()).find(|&i| b[i] == b'$' && dollar_tag(b, i).is_some())?;
     let n = dollar_tag(b, i)?;
-    let end = dollar_end(text, i, n);
-    (end >= i + 2 * n).then(|| &text[i + n..end - n])
+    let tag = &text[i..i + n];
+    let body = &text[i + n..];
+    body.find(tag).map(|at| &body[..at])
 }
 
 impl Table {
@@ -561,6 +624,34 @@ impl Schema {
                     end: st.end,
                 };
                 self.statement(&inner, file);
+            }
+        }
+    }
+
+    /// Removes every foreign key, inline or a constraint, that resolves to table `ti` and names
+    /// its column `col`: the column was dropped (second look LL7).
+    fn drop_refs_to(&mut self, ti: usize, col: &str) {
+        let names = |r: &Ref| r.cols.iter().any(|c| c.eq_ignore_ascii_case(col));
+        let mut gone = Vec::new();
+        for (u, t) in self.tables.iter().enumerate() {
+            let from = t.schema.as_deref();
+            let hit =
+                |r: &Ref| names(r) && self.resolve(r.schema.as_deref(), &r.name, from) == Some(ti);
+            let columns: Vec<usize> = (0..t.columns.len())
+                .filter(|&i| t.columns[i].fk.as_ref().is_some_and(hit))
+                .collect();
+            let cons: Vec<usize> = (0..t.cons.len())
+                .filter(|&k| matches!(&t.cons[k], Cons::Fk(_, r) if hit(r)))
+                .collect();
+            gone.push((u, columns, cons));
+        }
+        for (u, columns, cons) in gone {
+            let t = &mut self.tables[u];
+            for i in columns {
+                t.columns[i].fk = None;
+            }
+            for k in cons.into_iter().rev() {
+                t.cons.remove(k);
             }
         }
     }
@@ -731,10 +822,12 @@ impl Schema {
                 if p.is(j, "if") {
                     j += 2;
                 }
-                // The column and the constraints that name it go (seventh audit L7).
+                // The column, the constraints that name it and the foreign keys to it go
+                // (seventh audit L7, second look LL7).
                 if let Some(name) = p.ident(j) {
                     t.columns.retain(|c| !c.name.eq_ignore_ascii_case(&name));
                     t.cons.retain_mut(|c| !c.names(&name));
+                    self.drop_refs_to(ti, &name);
                 }
             } else if p.is(a, "rename") {
                 // Foreign keys to the table or column follow the new name (seventh audit L7).

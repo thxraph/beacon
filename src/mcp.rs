@@ -50,14 +50,19 @@ fn budget_cap(room: usize) -> usize {
 
 /// `text` cut at the last whole line that leaves room for a last line saying so, when it is
 /// longer than `room` bytes: a last resort, which the cap sent to the daemon should make
-/// unreachable. Lines after the cut may count as sent for `read`'s session dedup, so the note
-/// says to pass `again`.
-fn fit(text: String, room: usize, limit: usize) -> String {
+/// unreachable. Lines after the cut may count as sent for `read`'s session dedup, so for `read`
+/// the note says to pass `again`; no other tool takes it (second look LL2).
+fn fit(text: String, room: usize, limit: usize, tool: &str) -> String {
     if text.len() <= room {
         return text;
     }
+    let again = if tool == "read" {
+        "ask again with again=true, or "
+    } else {
+        "ask "
+    };
     let note = format!(
-        "\n… cut here, at {room} bytes, to fit Claude Code's limit of {limit} tokens; the rest was not sent: ask again with again=true, or for less (a line range, a #section, a symbol or a smaller budget)"
+        "\n… cut here, at {room} bytes, to fit Claude Code's limit of {limit} tokens; the rest was not sent: {again}for less (a line range, a #section, a symbol or a smaller budget)"
     );
     let mut end = room.saturating_sub(note.len());
     while !text.is_char_boundary(end) {
@@ -353,12 +358,23 @@ impl Server {
         // to `cap` and cuts itself; the CLI keeps its budgets.
         let limit = output_limit();
         let room = answer_room(limit);
+        let cap = budget_cap(room);
         let mut request = request;
-        request["cap"] = json!(budget_cap(room));
+        request["cap"] = json!(cap);
+        // A budget asked for over the cap is lowered by the tool; the answer says so.
+        let lowered = match request["budget"].as_u64() {
+            Some(asked) if asked > cap as u64 => format!(
+                "budget {asked} lowered to {cap}, the most an answer over MCP gets within Claude Code's limit of {limit} tokens\n"
+            ),
+            _ => String::new(),
+        };
         let result = match self.forward(name, request) {
-            Ok(text) => json!({"content": [{"type": "text", "text": fit(text, room, limit)}]}),
+            Ok(text) => {
+                let text = fit(lowered + &text, room, limit, name);
+                json!({"content": [{"type": "text", "text": text}]})
+            }
             Err(e) => json!({
-                "content": [{"type": "text", "text": fit(format!("{e:#}"), room, limit)}],
+                "content": [{"type": "text", "text": fit(format!("{e:#}"), room, limit, name)}],
                 "isError": true
             }),
         };
@@ -422,7 +438,7 @@ mod tests {
         assert_eq!(answer_room(25_000), 37_500);
         assert_eq!(budget_cap(37_500), 8_437);
         let text: String = (0..2_000).map(|i| format!("line {i:04} é\n")).collect();
-        let out = fit(text.clone(), 6_000, 4_000);
+        let out = fit(text.clone(), 6_000, 4_000, "read");
         assert!(out.len() <= 6_000, "{}", out.len());
         let (body, note) = out.rsplit_once('\n').unwrap();
         assert!(
@@ -433,7 +449,13 @@ mod tests {
             note,
             "… cut here, at 6000 bytes, to fit Claude Code's limit of 4000 tokens; the rest was not sent: ask again with again=true, or for less (a line range, a #section, a symbol or a smaller budget)"
         );
-        assert_eq!(fit("short".into(), 6_000, 4_000), "short");
+        assert_eq!(fit("short".into(), 6_000, 4_000, "read"), "short");
+        // Only `read` takes `again`.
+        let out = fit(text, 6_000, 4_000, "pack");
+        assert!(
+            out.ends_with("the rest was not sent: ask for less (a line range, a #section, a symbol or a smaller budget)"),
+            "{out}"
+        );
     }
 
     #[test]

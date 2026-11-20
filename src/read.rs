@@ -91,6 +91,9 @@ const MAX_SIZE: u64 = 16 << 20;
 /// Ends a line `read` cut because it alone was over the budget.
 const CUT: &str = " … (line cut to the budget)";
 
+/// Most targets the left-out line names.
+const LEFT_OUT_NAMES: usize = 10;
+
 /// The lines at least shown of a target after the first; with less budget left it is left out.
 const LEAST_LINES: usize = 3;
 
@@ -133,10 +136,16 @@ pub fn read_many(
             Err(e) => format!("{e:#}").replace('\n', " "),
             Ok(r) => {
                 if i > 0 && r.least() > left {
-                    let names: Vec<String> = items[i..].iter().map(short).collect();
+                    // At most ten names, so the line stays inside the room an MCP answer has
+                    // past its budget (second look LL2).
+                    let left_out = items.len() - i;
+                    let mut names: Vec<String> =
+                        items[i..].iter().take(LEFT_OUT_NAMES).map(short).collect();
+                    if left_out > LEFT_OUT_NAMES {
+                        names.push(format!("and {} more", left_out - LEFT_OUT_NAMES));
+                    }
                     out.push_str(&format!(
-                        "\n… {} more left out (budget {budget}): {}",
-                        names.len(),
+                        "\n… {left_out} more left out (budget {budget}): {}",
                         names.join(", ")
                     ));
                     break;

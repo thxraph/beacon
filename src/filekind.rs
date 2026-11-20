@@ -15,7 +15,8 @@ pub const GENERATED_DIRS: &[&str] = &["dist", "build", "node_modules", "target"]
 /// Folders whose files are migrations (Django, Laravel, Flyway, sea-orm, plain SQL); `schema`
 /// reads the `.sql` files under them (decision 0045).
 pub const MIGRATION_DIRS: &[&str] = &["migration", "migrations"];
-const TEST_DIRS: &[&str] = &["tests", "test", "__tests__"];
+/// Folders of tests.
+pub const TEST_DIRS: &[&str] = &["tests", "test", "__tests__"];
 const CODE_EXTS: &[&str] = &[
     "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "sql", "rs", "py", "pyi", "go", "java",
     "cs", "rb", "php", "c", "h", "cpp", "css", "scss", "html", "sh", "bash",
