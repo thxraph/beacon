@@ -773,6 +773,13 @@ fn pre_tool_notes_a_whole_read_in_a_new_or_nested_worktree() {
     let big = nested.join("packages/users/src/big.ts");
     let shown = format!("{root}/packages/users/src/big.ts");
     assert_eq!(read(&repo, "e1", &big), Some(want(&shown)));
+    // The `read` the note offers, run from the repo, answers from that worktree (decision 0044).
+    let target = format!("{shown}#parseInput");
+    let text = common::stdout(&common::beacon(&repo, &home, &["read", &target]));
+    let (first, rest) = text.split_once('\n').unwrap();
+    assert_eq!(first, format!("repo root: {root}"), "{text}");
+    assert!(rest.starts_with("packages/users/src/big.ts:1-40"), "{text}");
+    assert!(rest.contains("export function parseInput("), "{text}");
     // The checkout's own file of the same name is another file: the same agent gets its note.
     let mine = repo.join("packages/users/src/big.ts");
     let expected = want("packages/users/src/big.ts");
