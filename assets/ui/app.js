@@ -681,16 +681,19 @@
     const known = (b) => (b === null ? '-' : num(b));
     // The headline, the bytes, the table and the files count the repos of h.scope; the other
     // sessions are named apart.
-    const listed = h.scope === 'listed';
-    const where = listed ? 'repos listed and active' : 'unlisted repos Beacon serves';
-    const [seen, used] = listed ? [h.sessions, h.used_beacon] : [h.tracked_sessions, h.tracked_used_beacon];
-    const more = (n, u, what) => (n ? ' They saw ' + num(n) + ' more only in ' + what + '; ' + num(u) + ' of them called a Beacon tool.' : '');
+    // With a repo filter, h.scope is that repo's kind, so a paused repo still shows its figures.
+    const kinds = {
+      listed: ['repos listed and active', h.sessions, h.used_beacon],
+      tracked: ['unlisted repos Beacon serves', h.tracked_sessions, h.tracked_used_beacon],
+      not_served: ['repos Beacon does not serve (paused, or unlisted while unlisted repos are ignored)', h.unserved_sessions, h.unserved_used_beacon],
+    };
+    const [where, seen, used] = kinds[h.scope] || kinds.listed;
+    const others = Object.keys(kinds).filter((k) => k !== h.scope && kinds[k][1])
+      .map((k) => ' They saw ' + num(kinds[k][1]) + ' more only in ' + kinds[k][0] + '; ' + num(kinds[k][2]) + ' of them called a Beacon tool.');
     return panel('What still goes around Beacon', null,
-      sentence('The hooks saw ' + num(seen) + ' sessions in ' + where + (listed ? '' : ' (none in repos listed and active)') +
+      sentence('The hooks saw ' + num(seen) + ' sessions in ' + where + (h.scope === 'tracked' && !h.sessions ? ' (none in repos listed and active)' : '') +
         ' in ' + period + '; ' + num(used) + ' (' + share(used, seen) + ') of them called a Beacon tool (a subagent counts with its session).' +
-        (listed ? more(h.tracked_sessions, h.tracked_used_beacon, 'unlisted repos Beacon serves') : '') +
-        more(h.unserved_sessions, h.unserved_used_beacon, 'repos Beacon does not serve (paused, or unlisted while unlisted repos are ignored)') +
-        ' The figures below count the ' + where + '.'),
+        others.join('') + ' The figures below count the ' + where + '.'),
       el('div', { class: 'panel-body' }, el('h3', { text: 'Bytes of files opened' })),
       barTable([['Through'], [''], ['Bytes', 1], ['Share', 1]], opened, total),
       el('div', { class: 'panel-body' }, el('h3', { text: 'Tool calls the hooks recorded' })),

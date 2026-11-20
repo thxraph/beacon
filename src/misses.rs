@@ -119,9 +119,11 @@ impl Tracked {
     /// The indexed file at the absolute `path` (in `norm` form, `.` and `..` resolved here) for a
     /// call made in `cwd` (as the log wrote it), repo-relative in `norm` form: by the repo's
     /// roots; else, when `cwd` no longer exists, relative to one of its folders below the
-    /// longest root, the shallowest first. A worktree inside the main folder that was removed
-    /// since is in neither git's records nor the index's, so its files fall under the main
-    /// folder (`.claude/worktrees/x/src/a.rs`); the call's own folder is the root it lost.
+    /// longest root that no longer exist either, the shallowest first. A worktree inside the
+    /// main folder that was removed since is in neither git's records nor the index's, so its
+    /// files fall under the main folder (`.claude/worktrees/x/src/a.rs`); `git worktree remove`
+    /// deletes the whole worktree folder, so the shallowest gone folder is the root it lost.
+    /// Folders still on disk (`.claude`, `.claude/worktrees`) are never taken as roots.
     fn file_at(&self, path: &str, cwd: &str) -> Option<String> {
         let path = crate::rules::lexical(path);
         if let Some(f) = self.known_file(&path) {
@@ -130,12 +132,15 @@ impl Tracked {
         if Path::new(cwd).is_dir() {
             return None;
         }
-        let cwd = crate::rules::lexical(&norm(cwd));
-        let floor = self.root_of(&cwd).map_or(0, str::len);
+        // The folders as written, for the disk; `norm` form to compare.
+        let cwd = crate::rules::lexical(cwd);
+        let floor = self.root_of(&norm(&cwd)).map_or(0, str::len);
         let mut bases = Vec::new();
         let mut base = cwd.as_str();
         while base.len() > floor {
-            bases.push(base);
+            if !Path::new(base).is_dir() {
+                bases.push(norm(base));
+            }
             base = &base[..base.rfind('/')?];
         }
         bases.iter().rev().find_map(|b| {
@@ -1675,6 +1680,19 @@ mod tests {
         assert_eq!(at(&format!("{gone}/lib/b.rs"), gone), None);
         // A folder still on disk is not read as a worktree root.
         assert_eq!(at(&format!("{live}/x/src/a.rs"), &format!("{raw}/x")), None);
+        // A removed worktree named like a top-level folder (`x/src/a.rs`): the folders above it
+        // still on disk are not roots, so its own folder wins.
+        std::fs::create_dir_all(format!("{raw}/.claude/worktrees")).unwrap();
+        let main = Tracked {
+            roots: vec![live.clone()],
+            known: ["src/a.rs".to_string(), "x/src/a.rs".to_string()]
+                .into_iter()
+                .collect(),
+            ..repo
+        };
+        let wt = format!("{raw}/.claude/worktrees/x");
+        let read = Touch::Text(norm(&format!("{wt}/src/a.rs")));
+        assert_eq!(touched_file(&read, &wt, &main, &[]), a);
         std::fs::remove_dir_all(&raw).unwrap();
     }
 

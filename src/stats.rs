@@ -482,7 +482,7 @@ fn hooks(home: &Path, s: &State, since: i64, repo: Option<&str>) -> Result<Value
         })
         .collect();
     let (_, read_built_in, read_shell) = f.actions[0];
-    let scope = f.scope();
+    let scope = f.scope;
     let in_scope = |dir: &str| crate::hook::served_as(&list, dir) == scope;
     let mut beacon_read = 0;
     if s.has_table("ledger")? {
@@ -490,11 +490,12 @@ fn hooks(home: &Path, s: &State, since: i64, repo: Option<&str>) -> Result<Value
             "SELECT repo, SUM(served_bytes) FROM ledger
              WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND tool = 'read' GROUP BY repo",
         )?;
+        // A call that failed before a repo was found has none, and is in no scope.
         for row in stmt.query_map(params![since, repo], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
         })? {
             let (dir, bytes) = row?;
-            if in_scope(&dir) {
+            if dir.is_some_and(|d| in_scope(&d)) {
                 beacon_read += bytes as u64;
             }
         }
@@ -534,9 +535,10 @@ fn hooks(home: &Path, s: &State, since: i64, repo: Option<&str>) -> Result<Value
         "tracked_used_beacon": f.tracked_used,
         "unserved_sessions": f.unserved,
         "unserved_used_beacon": f.unserved_used,
-        "scope": match f.scope() {
+        "scope": match f.scope {
             Served::Listed => "listed",
-            _ => "tracked",
+            Served::Tracked => "tracked",
+            Served::Not => "not_served",
         },
         "actions": actions,
         "opened": {
@@ -1001,6 +1003,11 @@ pub fn render(method: &str, v: &Value) -> String {
                     tracked_used: count("tracked_used_beacon"),
                     unserved: count("unserved_sessions"),
                     unserved_used: count("unserved_used_beacon"),
+                    scope: match h["scope"].as_str() {
+                        Some("tracked") => Served::Tracked,
+                        Some("not_served") => Served::Not,
+                        _ => Served::Listed,
+                    },
                     actions: Default::default(),
                 };
                 o.push_str(&crate::hook::sessions_lines(&f));

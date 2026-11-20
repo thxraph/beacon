@@ -1235,7 +1235,8 @@ fn ranking_replays_write_nothing() {
 
 /// A worktree inside the main folder (`.claude/worktrees/<x>`) removed before the run is in
 /// neither git's records nor the index's: its Read still names the file it touched, scored
-/// against the call's folder, and the call counts as worktree gone.
+/// against the call's folder, and the call counts as worktree gone. The worktree is named like
+/// a top-level folder of the repo (`app`), whose `app/src/cart.ts` must not be taken for it.
 #[test]
 fn ranking_a_removed_nested_worktree_counts_as_gone() {
     let (dir, home) = folder("ranking-nested");
@@ -1243,16 +1244,22 @@ fn ranking_a_removed_nested_worktree_counts_as_gone() {
         &dir,
         &home,
         "shop",
-        &[(
-            "src/cart.ts",
-            "export function cartTotal(items: number[]) {\n  return items.length;\n}\n",
-        )],
+        &[
+            (
+                "src/cart.ts",
+                "export function cartTotal(items: number[]) {\n  return items.length;\n}\n",
+            ),
+            (
+                "app/src/cart.ts",
+                "export function appTotal() {\n  return 0;\n}\n",
+            ),
+        ],
         false,
     );
-    let wt = format!("{shop}/.claude/worktrees/gone");
+    let wt = format!("{shop}/.claude/worktrees/app");
     git(
         Path::new(&shop),
-        &["worktree", "add", "-q", &wt, "-b", "gone"],
+        &["worktree", "add", "-q", &wt, "-b", "app"],
     );
     git(Path::new(&shop), &["worktree", "remove", "--force", &wt]);
     assert!(!Path::new(&wt).exists());

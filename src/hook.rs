@@ -575,29 +575,38 @@ pub struct Figures {
     /// The same for repos Beacon does not serve (paused, or unlisted while ignored).
     pub unserved: u64,
     pub unserved_used: u64,
+    /// The repos the headline line, the action table and the page's panels count: with a repo
+    /// filter, that repo's kind, so a paused repo asked for still shows its figures; else those
+    /// listed and active, unless the hooks saw no session there and some in unlisted repos
+    /// Beacon serves (a repo list with no entry, say).
+    pub scope: Served,
     /// `read`, `search` and `edit`, each through the built-in tools and through the shell, in
-    /// the repos of [`Figures::scope`].
+    /// the repos of `scope`.
     pub actions: [(&'static str, Through, Through); 3],
 }
 
 impl Figures {
-    /// The repos the headline line, the action table and the page's panels count: those listed
-    /// and active, unless the hooks saw no session there and some in unlisted repos Beacon
-    /// serves (a repo list with no entry, say).
-    pub fn scope(&self) -> Served {
-        if self.sessions == 0 && self.tracked > 0 {
-            Served::Tracked
-        } else {
-            Served::Listed
+    /// The sessions of one kind, and of those the ones that called a Beacon tool.
+    fn of(&self, kind: Served) -> (u64, u64) {
+        match kind {
+            Served::Listed => (self.sessions, self.used),
+            Served::Tracked => (self.tracked, self.tracked_used),
+            Served::Not => (self.unserved, self.unserved_used),
         }
     }
 
-    /// The repos of [`Figures::scope`], in words.
+    /// The repos of `scope`, in words.
     pub fn scope_words(&self) -> &'static str {
-        match self.scope() {
-            Served::Listed => "repos listed and active",
-            _ => "unlisted repos Beacon serves",
-        }
+        words(self.scope)
+    }
+}
+
+/// Repos of one kind, in words.
+fn words(kind: Served) -> &'static str {
+    match kind {
+        Served::Listed => "repos listed and active",
+        Served::Tracked => "unlisted repos Beacon serves",
+        Served::Not => "repos Beacon does not serve",
     }
 }
 
@@ -647,6 +656,11 @@ pub fn figures(
     let (sessions, used) = count(Served::Listed);
     let (tracked, tracked_used) = count(Served::Tracked);
     let (unserved, unserved_used) = count(Served::Not);
+    let scope = match repo {
+        Some(r) => served_as(list, r),
+        None if sessions == 0 && tracked > 0 => Served::Tracked,
+        None => Served::Listed,
+    };
     let mut f = Figures {
         sessions,
         used,
@@ -654,13 +668,13 @@ pub fn figures(
         tracked_used,
         unserved,
         unserved_used,
+        scope,
         actions: [
             ("read", Through::default(), Through::default()),
             ("search", Through::default(), Through::default()),
             ("edit", Through::default(), Through::default()),
         ],
     };
-    let scope = f.scope();
     let mut stmt = conn.prepare(
         "SELECT repo, action, tool IN ('Bash', 'PowerShell'), COUNT(*), SUM(bytes) FROM touch
          WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action != 'start' GROUP BY 1, 2, 3",
@@ -694,10 +708,10 @@ pub fn figures(
 }
 
 /// The lines of `beacon ledger` and `beacon stats activity` on the sessions the hooks saw: the
-/// headline for the repos of [`Figures::scope`], then, when there are any, the sessions seen
-/// only in unlisted repos Beacon serves and only in repos it does not serve.
+/// headline for the repos of `scope`, then, when there are any, the sessions seen only in repos
+/// of the other kinds.
 pub fn sessions_lines(f: &Figures) -> String {
-    let line = |what: &str, seen: u64, used: u64, note: &str| {
+    let line = |what: String, (seen, used): (u64, u64), note: &str| {
         format!(
             "sessions the hooks saw {what}: {}, of which {} ({}) called a Beacon tool{note}\n",
             n(seen),
@@ -705,34 +719,29 @@ pub fn sessions_lines(f: &Figures) -> String {
             pct(used, seen)
         )
     };
-    let subagent = " (a subagent counts with its session)";
-    let mut out = match f.scope() {
-        Served::Listed => {
-            let mut out = line("in repos listed and active", f.sessions, f.used, subagent);
-            if f.tracked > 0 {
-                out.push_str(&line(
-                    "only in unlisted repos Beacon serves (unlisted repos tracked)",
-                    f.tracked,
-                    f.tracked_used,
-                    "",
-                ));
-            }
-            out
-        }
-        _ => line(
-            "in unlisted repos Beacon serves (none in repos listed and active)",
-            f.tracked,
-            f.tracked_used,
-            subagent,
-        ),
+    // What each kind is, beyond its name.
+    let more = |kind: Served| match kind {
+        Served::Listed => "",
+        Served::Tracked => " (unlisted repos tracked)",
+        Served::Not => " (paused, or unlisted while unlisted repos are ignored)",
     };
-    if f.unserved > 0 {
-        out.push_str(&line(
-            "only in repos Beacon does not serve (paused, or unlisted while unlisted repos are ignored)",
-            f.unserved,
-            f.unserved_used,
-            "",
-        ));
+    let head = match f.scope {
+        Served::Tracked if f.sessions == 0 => " (none in repos listed and active)",
+        kind => more(kind),
+    };
+    let mut out = line(
+        format!("in {}{head}", words(f.scope)),
+        f.of(f.scope),
+        " (a subagent counts with its session)",
+    );
+    for kind in [Served::Listed, Served::Tracked, Served::Not] {
+        if kind != f.scope && f.of(kind).0 > 0 {
+            out.push_str(&line(
+                format!("only in {}{}", words(kind), more(kind)),
+                f.of(kind),
+                "",
+            ));
+        }
     }
     out.push('\n');
     out
