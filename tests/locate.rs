@@ -1781,3 +1781,42 @@ fn f5_read_takes_windows_and_git_bash_forms_dots_and_columns() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Decision 0029, 2026-11-20: a query word of one or two letters and digits counts only at word
+/// edges of names and paths (case changes and letter-digit edges included); longer words still
+/// match inside words.
+#[test]
+fn a_short_word_matches_names_and_paths_only_at_word_edges() {
+    let (dir, repo) = setup(
+        "short",
+        &[
+            ("src/three.ts", "export function throughThree() {}\n"),
+            ("src/hr/module.ts", "export function hrModule() {}\n"),
+            ("src/panel.ts", "export function HRPanel() {}\n"),
+            ("src/stage.ts", "export function stageS1() {}\n"),
+            (
+                "src/klass.ts",
+                "export function class1() {}\nexport const S10 = 1;\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+
+    let out = find(&store, &c, "hr");
+    assert!(out.contains("function hrModule()"), "{out}");
+    assert!(out.contains("function HRPanel()"), "{out}");
+    assert!(out.contains("src/hr/module.ts"), "{out}");
+    assert!(!out.contains("throughThree"), "{out}");
+    assert!(!out.contains("src/three.ts"), "{out}");
+
+    let out = find(&store, &c, "s1");
+    assert!(out.contains("function stageS1()"), "{out}");
+    assert!(!out.contains("class1"), "{out}");
+    assert!(!out.contains("S10"), "{out}");
+
+    // Three characters: still inside words.
+    let out = find(&store, &c, "thr");
+    assert!(out.contains("function throughThree()"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

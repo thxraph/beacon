@@ -3,7 +3,9 @@
 
 use crate::budget::cut;
 use crate::git::Checkout;
-use crate::locate::{PICKED_BONUS, Query, Scope, TEXT_PER_FILE, noted, one_word, scope, worktree};
+use crate::locate::{
+    PICKED_BONUS, Query, Scope, TEXT_PER_FILE, holds, noted, one_word, scope, worktree,
+};
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSection};
@@ -34,9 +36,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     let exact = [whole.to_lowercase(), one_word(whole).to_lowercase()];
     let wt = worktree(store, checkout)?;
     let covered_in = |hay: &str| -> HashSet<usize> {
-        let hay = hay.to_lowercase();
+        let lower = hay.to_lowercase();
         (0..terms.len())
-            .filter(|&i| hay.contains(terms[i].as_str()))
+            .filter(|&i| holds(hay, &lower, &terms[i]))
             .collect()
     };
     let mut cands: HashMap<(usize, usize), Cand> = HashMap::new();
@@ -95,7 +97,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             let mut counts: HashMap<usize, i32> = HashMap::new();
             for (i, line) in text.lines().enumerate() {
                 let lower = line.to_lowercase();
-                if !long.iter().any(|t| lower.contains(t.as_str())) {
+                if !long.iter().any(|t| holds(line, &lower, t)) {
                     continue;
                 }
                 let n = i + 1;
@@ -134,7 +136,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     let mut path_files = 0;
     for (file, f) in files.iter().enumerate() {
         let path = f.path.to_lowercase();
-        if terms.iter().any(|t| path.contains(t.as_str()))
+        if terms.iter().any(|t| holds(&f.path, &path, t))
             && let Some(first) = store::sections_of(store, f.blob_id)?.first()
         {
             path_files += 1;
