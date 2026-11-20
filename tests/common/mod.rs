@@ -55,7 +55,9 @@ pub fn hook(home: &Path, event: &str, stdin: &str, wait: Option<&str>) -> Output
 }
 
 /// As `hook`, run as a hook of the Claude Code process `pid` (`CLAUDE_PID`); without one, the
-/// variable is cleared, so a run inside Claude Code does not pass on its own.
+/// variable is cleared, so a run inside Claude Code does not pass on its own. The Claude Code
+/// folder is a folder in `home` that does not exist, so no agent definition of the real
+/// `~/.claude/agents` decides a brief.
 pub fn hook_in(
     home: &Path,
     event: &str,
@@ -66,6 +68,7 @@ pub fn hook_in(
     let mut cmd = Command::new(exe());
     cmd.args(["hook", event])
         .env("BEACON_HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join("no-claude-dir"))
         .env_remove("CLAUDE_PID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
