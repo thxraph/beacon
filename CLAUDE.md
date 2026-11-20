@@ -150,7 +150,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/index/php.rs`: symbols for PHP: functions, classes, interfaces, traits, enums and their methods.
 - `src/index/php_uses.rs`: a PHP blob's imports and uses: `use` statements, every class, function and constant name resolved to its fully qualified specifier against the namespace, literal `require`/`include` paths, and its declarations as exports.
 - `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief, and tells it the folder each call of Beacon's tools comes from; what the hooks saw, with sessions split by the repo list, for `beacon ledger` and `stats.activity`.
-- `src/caller.rs`: the daemon's `caller` (decision 0044): the calls of Beacon's tools the pre-tool hook announced with the caller's worktree, kept in memory by tool-use id and paired with the MCP process's forward by that id, else by session, tool and input hash; absolute paths in another worktree of the repo.
+- `src/caller.rs`: the daemon's `caller` (decision 0044): the calls of Beacon's tools the pre-tool hook announced with the caller's worktree, kept in memory by tool-use id and paired with the MCP process's forward by that id, else by session, tool and input hash; absolute paths in another worktree of the repo; paths relative to a parent session folder (decision 0045).
 - `tests/caller.rs`: answers for the caller's worktree: the pre-tool hook and the MCP process against a real daemon, linked worktrees, pairing by id, two agents with the same input, a call that never arrived, the fallback without ids, a paused repo, after a clear, absolute and mixed targets, share paths, the trace.
 - `src/hint.rs`: the daemon's `hint` and `brief`: notes beside searches and whole reads (a file's largest symbols, from the worktree holding it) with their per-session caps, and the subagent brief behind the hook and `beacon brief`.
 - `tests/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon; the read note in new and nested worktrees), `beacon brief`, and the hook part of `beacon ledger`.
@@ -158,6 +158,8 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/settings.rs`: Beacon's entries in Claude Code's user settings (`.claude.json`, `settings.json`): paths, install, uninstall, recognition; the checked temp-file-and-rename write.
 - `src/claude_md.rs`: Beacon's section in the user's `<claude dir>/CLAUDE.md`: finding it (markers, a hand-written copy), the questions to add, update or remove it, `doctor`'s state.
 - `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing.
+- `src/agents.rs`: Claude Code agent definitions (project and user `.claude/agents`), read by one parser, telling whether a subagent can call Beacon's tools; used by the pre-tool hook (no brief) and `doctor`.
+- `tests/agents.rs`: the hook's skipped brief and doctor's line against synthetic definitions in a temp repo and a temp claude dir.
 - `src/registry.rs`: `<home>/repos.toml`, the list of tracked repos: states, the unlisted policy, comment-keeping atomic writes.
 - `src/repo.rs`: the `repo.*` daemon methods behind `beacon repo` and the page, and their text for the command line.
 - `tests/repo.rs`: paused and ignored repos through the daemon, hooks and MCP; each `beacon repo` subcommand; caches after forget and remove.
