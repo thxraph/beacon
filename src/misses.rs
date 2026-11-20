@@ -636,17 +636,14 @@ fn blocks(content: Option<&RawValue>) -> Vec<Block<'_>> {
         .collect()
 }
 
-/// The blocks of a record's `message.content`.
-fn message_blocks(message: Option<&RawValue>) -> Vec<Block<'_>> {
-    let content = message.and_then(|m| serde_json::from_str::<Message>(m.get()).ok());
-    blocks(content.and_then(|m| m.content))
-}
-
-/// A record's `message.id`. Claude Code writes each tool use of one assistant message on a
-/// line of its own, all with the message's id.
-fn message_id(message: Option<&RawValue>) -> Option<String> {
-    let m = serde_json::from_str::<Message>(message?.get()).ok()?;
-    string(m.id)
+/// A record's `message.id` and the blocks of its `message.content`, from one parse. Claude Code
+/// writes each tool use of one assistant message on a line of its own, all with the message's
+/// id.
+fn message_blocks(message: Option<&RawValue>) -> (Option<String>, Vec<Block<'_>>) {
+    let Some(m) = message.and_then(|m| serde_json::from_str::<Message>(m.get()).ok()) else {
+        return (None, Vec::new());
+    };
+    (string(m.id), blocks(m.content))
 }
 
 /// The bytes of the text a JSON string literal holds (`"a\nb"` holds 3), counted on the
@@ -766,7 +763,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         if let Some(r) = here {
             seen[r] = true;
         }
-        let content = message_blocks(v.message);
+        let (message_id, content) = message_blocks(v.message);
         if kind == "user" {
             for res in content.iter().filter(|b| b.is("tool_result")) {
                 let Some(m) = string(res.tool_use_id).and_then(|id| marks.remove(&id)) else {
@@ -796,7 +793,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             }
             continue;
         }
-        let message = message_id(v.message).unwrap_or_else(|| format!("line {line_no}"));
+        let message = message_id.unwrap_or_else(|| format!("line {line_no}"));
         for block in content.iter().filter(|b| b.is("tool_use")) {
             let input: Value = block
                 .input
@@ -1670,7 +1667,7 @@ mod tests {
         );
         let buf = line.as_bytes();
         let v: Line = serde_json::from_slice(buf).unwrap();
-        let blocks = message_blocks(v.message);
+        let (_, blocks) = message_blocks(v.message);
         let content = blocks[0].content.unwrap();
         // The result is a slice of the line, not a copy of its text.
         assert!(buf.as_ptr_range().contains(&content.get().as_ptr()));

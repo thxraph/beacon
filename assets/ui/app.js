@@ -785,7 +785,12 @@
           : null,
         h3('Whole reads of indexed code and test files' + large), bytesGrid('whole_reads', 'Reads'),
         h3('Repeat whole reads in one session'), bytesGrid('repeat_reads', 'Reads'),
-        h3('locate answers not followed' + rule(r.follow_window, (v) => ' within the next ' + v + ' file-touching calls')),
+        h3('locate answers not followed' + rule(r.follow_window, (v) => ' within the next ' + v + ' file-touching calls after their message')),
+        typeof r.follow_window === 'number'
+          ? sentence('The calls are counted from after the assistant message the locate was in (a call made in the same message ' +
+            'could not see the answer); for the locate calls one message makes at once (a batch), as many as the batch has ' +
+            'calls when that is more than ' + r.follow_window + '.')
+          : null,
         t.locate.calls
           ? grid([['Repo'], ['locate calls', 1], ['With pointers', 1], ['Not followed', 1], ['Share', 1]],
             rows((x) => [num(x.locate.calls), num(x.locate.with_pointers), num(x.locate.not_followed),
