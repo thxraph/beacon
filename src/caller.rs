@@ -6,10 +6,13 @@
 //! sides carry, and answers for that folder's worktree. Without the id on either side it falls
 //! back to the session, the tool and the input, and pairs only when that cannot pick another
 //! agent's worktree. When every target of `read`, or `impact`'s target, is an absolute path in
-//! one other worktree of the same repo, the call is answered from that worktree too.
+//! one other worktree of the same repo, the call is answered from that worktree too. In a
+//! session whose folder holds the repos, paths written relative to that folder pick the repo
+//! and are read relative to it (decision 0045).
 
 use crate::git::Checkout;
 use crate::ops::Ops;
+use crate::registry::List;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -251,26 +254,10 @@ pub(crate) fn place(ops: &Ops, method: &str, mut params: Value) -> (Value, Optio
 /// a `read` mixing both stays in the caller's worktree (audit 7 K3). `impact`'s absolute target
 /// is made relative to the worktree it lies in, this one or the other.
 pub(crate) fn by_path(method: &str, params: &mut Value, checkout: &Checkout) -> Option<Checkout> {
-    let targets: Vec<String> = match method {
-        "read" => params["target"]
-            .as_str()
-            .into_iter()
-            .chain(
-                params["targets"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str),
-            )
-            .map(String::from)
-            .collect(),
-        "impact" => params["target"]
-            .as_str()
-            .map(String::from)
-            .into_iter()
-            .collect(),
-        _ => return None,
-    };
+    if !matches!(method, "read" | "impact") {
+        return None;
+    }
+    let targets = paths(method, params);
     let base = Path::new(&checkout.root);
     let mut there: Option<Checkout> = None;
     for t in &targets {
@@ -291,6 +278,163 @@ pub(crate) fn by_path(method: &str, params: &mut Value, checkout: &Checkout) -> 
         params["target"] = json!(rel);
     }
     (c.root != checkout.root).then_some(c)
+}
+
+/// The fields of a call that may name a file or folder: `read`'s `target` and `targets`,
+/// `impact`'s `target`, `locate`'s `module` and `pack`'s `name`.
+fn fields(method: &str) -> &'static [&'static str] {
+    match method {
+        "read" => &["target", "targets"],
+        "impact" => &["target"],
+        "locate" => &["module"],
+        "pack" => &["name"],
+        _ => &[],
+    }
+}
+
+/// The text values of the call's `fields`, in order.
+fn paths(method: &str, params: &Value) -> Vec<String> {
+    fields(method)
+        .iter()
+        .flat_map(|f| match &params[*f] {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// `root`'s folder relative to the folder `cwd` (both as `git::identity` writes them), ending
+/// in `/`, when `root` lies below `cwd`; `None` when it is `cwd` or not below it.
+fn folder_below(cwd: &str, root: &str) -> Option<String> {
+    let above = format!("{}/", cwd.trim_end_matches('/'));
+    let n = above.len();
+    (root.len() > n
+        && root.is_char_boundary(n)
+        && crate::git::fold(&root[..n]) == crate::git::fold(&above))
+    .then(|| format!("{}/", &root[n..]))
+}
+
+/// What follows `folder` (a worktree's folder relative to the session's, `folder_below`) in
+/// `target`, when the target starts with it, written with `/` or `\` and after a `./`, its
+/// names compared as the worktree `root` compares them (`git::fold`).
+fn after(root: &str, folder: &str, target: &str) -> Option<String> {
+    let t = target.trim();
+    let t = t
+        .strip_prefix("./")
+        .or_else(|| t.strip_prefix(".\\"))
+        .unwrap_or(t);
+    let head = t.get(..folder.len())?.replace('\\', "/");
+    let rest = &t[folder.len()..];
+    let r = root.trim_end_matches('/');
+    (!rest.is_empty()
+        && crate::git::fold(&format!("{r}/{head}")) == crate::git::fold(&format!("{r}/{folder}")))
+    .then(|| rest.to_string())
+}
+
+/// Whether the path at the start of `target` (before a pointer's signature; as written, or
+/// without the `:lines` or `#symbol` of its last part) is a file or folder in the worktree
+/// `root`.
+fn exists(root: &str, target: &str) -> bool {
+    let loc = target.split("  ").next().unwrap_or_default();
+    let loc = loc.trim().replace('\\', "/");
+    let name = loc.rfind('/').map_or(0, |i| i + 1);
+    let cut = loc[name..].find([':', '#']).map_or(loc.len(), |i| name + i);
+    [&loc[..], &loc[..cut]]
+        .iter()
+        .any(|p| !p.is_empty() && !p.starts_with('/') && Path::new(root).join(p).exists())
+}
+
+/// Decision 0045: for a session whose folder (the call's `cwd`) lies above the answering
+/// worktree, as a folder holding several repos does, each relative path the call names
+/// (`fields`) that starts with the worktree's folder relative to the session's (`monorepo/…`,
+/// also with `\` or after `./`) is made repo-relative, when the path as given is no file or
+/// folder of the worktree and the path after that folder is one. So a repo whose own tree has
+/// a folder named like the repo keeps the path as given.
+pub(crate) fn from_above(method: &str, params: &mut Value, checkout: &Checkout) {
+    let Some(folder) = params["cwd"]
+        .as_str()
+        .and_then(|cwd| crate::git::identity(Path::new(cwd)).ok())
+        .and_then(|cwd| folder_below(&cwd, &checkout.root))
+    else {
+        return;
+    };
+    let root = &checkout.root;
+    let fix = |v: &mut Value| {
+        let Some(t) = v.as_str() else {
+            return;
+        };
+        if let Some(rest) = after(root, &folder, t).filter(|r| !exists(root, t) && exists(root, r))
+        {
+            *v = json!(rest);
+        }
+    };
+    for f in fields(method) {
+        match params.get_mut(*f) {
+            Some(Value::Array(a)) => a.iter_mut().for_each(fix),
+            Some(v) => fix(v),
+            None => {}
+        }
+    }
+}
+
+/// What the paths of a call name (`named`).
+pub(crate) enum Named {
+    /// No path, or a path that names no served repo.
+    None,
+    /// Every path lies in this worktree.
+    One(Checkout),
+    /// The paths lie in these worktrees.
+    Many(Vec<String>),
+}
+
+/// Decision 0045: for a session whose folder `cwd` is in no worktree and that the hooks have
+/// not followed, the worktrees the paths of the call (`fields`) lie in: a relative path that
+/// starts with the folder of a served repo of the list below `cwd` (`ops::listed_below`; the
+/// deepest when several fit) lies in that repo, an absolute one in the worktree that holds it
+/// when its repo is served (a share is never looked at).
+pub(crate) fn named(list: &List, cwd: &str, method: &str, params: &Value) -> Named {
+    let paths = paths(method, params);
+    let Ok(folder) = crate::git::identity(Path::new(cwd)) else {
+        return Named::None;
+    };
+    let below: Vec<(String, String)> = crate::ops::listed_below(list, cwd)
+        .into_iter()
+        .filter(|r| r.1)
+        .filter_map(|(root, _)| Some((folder_below(&folder, &root)?, root)))
+        .collect();
+    let mut found: Vec<Checkout> = Vec::new();
+    let mut all = true;
+    for t in &paths {
+        let c = match crate::read::absolute_target(&folder, t) {
+            Some((path, _)) if path.starts_with("//") => None,
+            Some((path, _)) => crate::hook::worktree_of(Path::new(&folder), &path)
+                .filter(|c| list.serves(&c.common_dir)),
+            None => below
+                .iter()
+                .filter(|(f, root)| after(root, f, t).is_some())
+                .max_by_key(|(f, _)| f.len())
+                .and_then(|(_, root)| {
+                    crate::git::discover_fast(Path::new(root))
+                        .ok()
+                        .filter(|c| crate::git::fold(&c.root) == crate::git::fold(root))
+                }),
+        };
+        match c {
+            Some(c) if !found.iter().any(|o| o.root == c.root) => found.push(c),
+            Some(_) => {}
+            None => all = false,
+        }
+    }
+    match found.len() {
+        1 if all => Named::One(found.remove(0)),
+        0 | 1 => Named::None,
+        _ => Named::Many(found.into_iter().map(|c| c.root).collect()),
+    }
 }
 
 #[cfg(test)]
@@ -421,6 +565,28 @@ mod tests {
             a("//host/share/a.ts"),
             Some(("//host/share/a.ts".into(), String::new()))
         );
+    }
+
+    #[test]
+    fn a_worktree_folder_below_the_session_folder_is_taken_off_a_path() {
+        assert_eq!(
+            folder_below("C:/w", "c:/W/monorepo"),
+            Some("monorepo/".into())
+        );
+        assert_eq!(folder_below("/w", "/w/a/b"), Some("a/b/".into()));
+        assert_eq!(folder_below("/w", "/w"), None);
+        assert_eq!(folder_below("/w", "/wx/a"), None);
+        assert_eq!(folder_below("/w/a", "/w"), None);
+        let a = |t: &str| after("C:/w/monorepo", "monorepo/", t);
+        assert_eq!(a("monorepo/src/x.ts"), Some("src/x.ts".into()));
+        assert_eq!(a(r"monorepo\src\x.ts:1-3"), Some(r"src\x.ts:1-3".into()));
+        assert_eq!(a("./monorepo/src/x.ts#f"), Some("src/x.ts#f".into()));
+        assert_eq!(a("MonoRepo/x.ts"), Some("x.ts".into()));
+        assert_eq!(a("monorepo/"), None);
+        assert_eq!(a("monorepox/a.ts"), None);
+        assert_eq!(a("src/x.ts"), None);
+        // On Linux names keep their case.
+        assert_eq!(after("/w/monorepo", "monorepo/", "MonoRepo/x.ts"), None);
     }
 
     #[test]

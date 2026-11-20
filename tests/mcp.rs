@@ -1284,3 +1284,157 @@ fn a_replaced_executable_does_not_break_the_mcp_process() {
     assert!(text(&second).contains("src/cart.ts"), "{second}");
     mcp.finish();
 }
+
+/// Decision 0045: in a session whose folder holds the repos, paths written relative to that
+/// folder (`repo/src/cart.ts`) are read relative to the repo the hooks followed, in every form
+/// `read` takes, and by `impact` and `locate`'s `module`.
+#[test]
+fn paths_relative_to_the_session_folder_are_read_in_the_followed_repo() {
+    let (dir, repo, home) = setup("parent-follow");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    list(&home, &[(&repo, false), (&blog, false)]);
+    saw_from(&home, "s-pf", &dir, "repo/src/cart.ts", None);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-pf"));
+    mcp.initialize();
+    let read = |mcp: &mut Mcp, id: u64, target: &str| {
+        let r = mcp.call(id, "read", json!({"target": target, "again": true}));
+        assert_eq!(r.get("isError"), None, "{target}: {r}");
+        from(&r, &repo).to_string()
+    };
+    for (id, target) in [
+        (2, "repo/src/cart.ts"),
+        (3, r"repo\src\cart.ts"),
+        (4, "./repo/src/cart.ts"),
+        (5, r".\repo\src\cart.ts"),
+    ] {
+        let got = read(&mut mcp, id, target);
+        assert!(got.starts_with("src/cart.ts:1-9  ["), "{target}: {got}");
+    }
+    assert!(read(&mut mcp, 6, "repo/src/cart.ts:1-3").starts_with("src/cart.ts:1-3  ["));
+    assert!(read(&mut mcp, 7, "repo/src/cart.ts#total").starts_with("src/cart.ts:6-8  ["));
+    let r = mcp.call(
+        8,
+        "read",
+        json!({"targets": ["repo/src/cart.ts:2-2", r"repo\src\cart.ts#total"], "again": true}),
+    );
+    let got = from(&r, &repo);
+    assert!(got.starts_with("src/cart.ts:2-2  ["), "{r}");
+    assert!(got.contains("\n\nsrc/cart.ts:6-8  ["), "{r}");
+
+    let r = mcp.call(9, "impact", json!({"target": "repo/src/cart.ts"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    let got = from(&r, &repo);
+    assert!(!got.contains("repo/src"), "{r}");
+    let plain = mcp.call(10, "impact", json!({"target": "src/cart.ts"}));
+    assert_eq!(got, from(&plain, &repo), "{r}");
+
+    let r = mcp.call(
+        11,
+        "locate",
+        json!({"query": "total", "module": "repo/src"}),
+    );
+    let got = from(&r, &repo);
+    assert!(got.contains("answered for the folder src"), "{r}");
+    assert!(got.contains("src/cart.ts:6-8  Cart.total()"), "{r}");
+    mcp.finish();
+}
+
+/// Decision 0045: a repo whose own tree has a folder named like the repo keeps a path that
+/// exists as given; one that exists only after the repo's folder is still read there.
+#[test]
+fn a_folder_named_like_the_repo_inside_it_keeps_the_path_as_given() {
+    let (dir, repo, home) = setup("parent-same-name");
+    let _guard = Guard(home.clone());
+    common::write(&repo, "repo/src/cart.ts", "export const inner = 1;\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    saw_from(&home, "s-ps", &dir, "repo/src/cart.ts", None);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-ps"));
+    mcp.initialize();
+    let r = mcp.call(2, "read", json!({"target": "repo/src/cart.ts"}));
+    let got = from(&r, &repo);
+    assert!(got.starts_with("repo/src/cart.ts:1-1  ["), "{r}");
+    assert!(got.contains("inner"), "{r}");
+    let r = mcp.call(3, "read", json!({"target": "repo/src/cart.ts#total"}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(from(&r, &repo), "no symbol named total in repo/src/cart.ts");
+    mcp.finish();
+}
+
+/// Decision 0045: with no repo followed and two served repos below the session's folder, a
+/// call whose paths all lie in one repo (relative to the folder, or absolute) is answered from
+/// it, without making Beacon follow it; paths in both keep the error, which says so.
+#[test]
+fn with_no_repo_followed_the_call_paths_pick_the_repo() {
+    let (dir, repo, home) = setup("parent-pick");
+    let _guard = Guard(home.clone());
+    let blog = blog(&dir);
+    list(&home, &[(&repo, false), (&blog, false)]);
+    let mut mcp = Mcp::start(&dir, &home, Some("s-pp"));
+    mcp.initialize();
+    let r = mcp.call(
+        2,
+        "read",
+        json!({"targets": ["repo/src/cart.ts:1-1", r"repo\src\cart.ts#total"]}),
+    );
+    let got = from(&r, &repo);
+    assert!(got.starts_with("src/cart.ts:1-1  ["), "{r}");
+    assert!(got.contains("\n\nsrc/cart.ts:6-8  ["), "{r}");
+    let post_ts = blog.join("src/post.ts");
+    let r = mcp.call(3, "read", json!({"target": post_ts.to_string_lossy()}));
+    assert!(from(&r, &blog).starts_with("src/post.ts:1-4  ["), "{r}");
+    let r = mcp.call(4, "impact", json!({"target": "blog/src/post.ts"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert!(!from(&r, &blog).contains("blog/src"), "{r}");
+    let r = mcp.call(
+        5,
+        "locate",
+        json!({"query": "postTitle", "module": "blog/src"}),
+    );
+    assert!(from(&r, &blog).contains("src/post.ts:2-4"), "{r}");
+
+    let r = mcp.call(
+        6,
+        "read",
+        json!({"targets": ["repo/src/cart.ts", "blog/src/post.ts"]}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    let lines: Vec<&str> = text(&r).lines().collect();
+    assert!(lines[0].starts_with("not inside a git worktree: "), "{r}");
+    assert!(lines[1].starts_with("The folder holds 2 repos"), "{r}");
+    let (repo_id, blog_id) = (
+        beacon::git::identity(&repo).unwrap(),
+        beacon::git::identity(&blog).unwrap(),
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!("The call's paths name more than one repo: {repo_id}, {blog_id}"),
+        "{r}"
+    );
+    // A path in no repo leaves the folder's error as it was, and nothing was followed.
+    for (id, args) in [
+        (7, json!({"query": "total"})),
+        (8, json!({"query": "total", "module": "src"})),
+    ] {
+        let r = mcp.call(id, "locate", args);
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(text(&r).contains("The folder holds 2 repos"), "{r}");
+        assert!(!text(&r).contains("more than one repo"), "{r}");
+    }
+    mcp.finish();
+}
+
+/// Decision 0045 changes nothing for a session inside a repo: a path starting with the repo's
+/// folder name is read as given.
+#[test]
+fn a_session_inside_a_repo_reads_a_path_with_its_folder_name_as_given() {
+    let (_dir, repo, home) = setup("parent-inside");
+    let _guard = Guard(home.clone());
+    let mut mcp = Mcp::start(&repo, &home, Some("s-pi"));
+    mcp.initialize();
+    let r = mcp.call(2, "read", json!({"target": "repo/src/cart.ts"}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(text(&r), "repo/src/cart.ts is not a file in this worktree");
+    mcp.finish();
+}

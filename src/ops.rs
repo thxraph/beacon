@@ -551,7 +551,21 @@ impl Ops {
                     None => {
                         let below = self.below(cwd, e, follow);
                         lap.lap("below");
-                        let (c, paused) = below?;
+                        // Where the folder picks no repo, the call's paths may (decision 0045).
+                        let (c, paused) = match below {
+                            Ok(b) => b,
+                            Err(e) => match self
+                                .list()
+                                .map(|l| crate::caller::named(&l, cwd, method, &params))
+                            {
+                                Ok(crate::caller::Named::One(c)) => (c, Vec::new()),
+                                Ok(crate::caller::Named::Many(roots)) => bail!(
+                                    "{e:#}\nThe call's paths name more than one repo: {}",
+                                    roots.join(", ")
+                                ),
+                                _ => return Err(e),
+                            },
+                        };
                         *root_line = Some(match paused.is_empty() {
                             true => format!("repo root: {}", c.root),
                             false => format!(
@@ -573,6 +587,8 @@ impl Ops {
             }
             None => checkout,
         };
+        // Paths relative to a session folder above the worktree (decision 0045).
+        crate::caller::from_above(method, &mut params, &checkout);
         let list = self.list()?;
         if method != "status"
             && let Some(line) = self.refusal(&list, &checkout)
