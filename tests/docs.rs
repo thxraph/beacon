@@ -481,3 +481,56 @@ fn the_heading_lookup_reads_only_the_callers_view() {
     assert_eq!(trails, ["Guide"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Decision 0029, 2026-11-20: a query word of one or two letters and digits covers a heading, a
+/// path or a line only as a whole word, so `hr` in `through` and `s1` in `class1` give a section
+/// no extra covered words.
+#[test]
+fn short_words_cover_only_whole_words() {
+    let (dir, repo) = setup(
+        "short",
+        &[
+            (
+                "docs/specs/hr-programme-spec.md",
+                "# Programme\n\n## Stages table\n\nStages table: S1 to S9.\n",
+            ),
+            (
+                "docs/through.md",
+                "# Programme stages table\n\nProgramme stages table: class1 then items9.\n",
+            ),
+            ("docs/three.md", "# Three steps\n\nnothing else\n"),
+            ("docs/rules.md", "# HR rules\n\ntext\n"),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+
+    let out = docs(&store, &c, "hr programme stages table S1 S9");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("docs/specs/hr-programme-spec.md:3-5  Programme > Stages table  ["),
+        "{out}"
+    );
+    let through = lines
+        .iter()
+        .position(|l| l.starts_with("docs/through.md:"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(through > 0, "{out}");
+
+    // `HR` in a heading and `hr-` in a path, not `three` or `through`.
+    let out = docs(&store, &c, "hr");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert_eq!(
+        lines[0],
+        format!(
+            "docs/rules.md:1-3  HR rules  [{}]",
+            hash7(&repo, "docs/rules.md")
+        )
+    );
+    assert!(
+        lines[1].starts_with("docs/specs/hr-programme-spec.md:1-5  Programme  ["),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

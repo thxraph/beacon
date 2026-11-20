@@ -389,7 +389,7 @@ fn exact(
             let in_picked = repo
                 .module_of(&f.path)
                 .is_some_and(|m| picked.contains(&m.name.as_str()));
-            let score = locate::place_bonus(&f.path.to_lowercase(), &terms, in_picked);
+            let score = locate::place_bonus(&f.path, &terms, in_picked);
             (score, f, s)
         })
         .collect();

@@ -50,7 +50,7 @@ struct Hit {
     start: usize,
     end: usize,
     body: String,
-    /// The hit's own text, lower case, besides its path; used to count the terms it covers.
+    /// The hit's own text, as written, besides its path; used to count the terms it covers.
     own: String,
     covered: usize,
 }
@@ -265,11 +265,60 @@ pub(crate) fn visible(f: &File, repo: &Repo, kind: &str) -> bool {
     f.kind == kind && f.indexed && !repo.hidden(&f.path)
 }
 
-/// What the place of a hit adds to its score: 8 when its path (lower-cased) holds a term, and
+/// Longest term, in characters, that counts only as a whole word when made of letters and digits
+/// (decision 0029, 2026-11-20).
+pub(crate) const SHORT_WORD: usize = 2;
+
+/// Whether `hay` holds `term` (lower case), `lower` being `hay` lower-cased: a term longer than
+/// [`SHORT_WORD`], or with a character other than a letter or digit, anywhere in `lower`; a
+/// shorter one only as a word of `hay`, starting and ending at a word edge ([`edge`]). So `hr`
+/// is in `hr-module`, `HR`, `hrModule` and `the hr spec` but not in `three`, and `s1` is in
+/// `S1`, `s1-spec` and `stageS1` but not in `class1` or `S10`.
+pub(crate) fn holds(hay: &str, lower: &str, term: &str) -> bool {
+    if !lower.contains(term) {
+        return false;
+    }
+    if !short(term) {
+        return true;
+    }
+    let want: Vec<char> = term.chars().collect();
+    let chars: Vec<char> = hay.chars().collect();
+    let same = |c: char, w: char| c == w || c.to_lowercase().eq(std::iter::once(w));
+    chars.windows(want.len()).enumerate().any(|(i, at)| {
+        at.iter().zip(&want).all(|(&c, &w)| same(c, w))
+            && edge(&chars, i)
+            && edge(&chars, i + want.len())
+    })
+}
+
+/// Whether [`holds`] reads `term` as a whole word: at most [`SHORT_WORD`] letters and digits.
+fn short(term: &str) -> bool {
+    term.chars().count() <= SHORT_WORD && term.chars().all(char::is_alphanumeric)
+}
+
+/// Whether a word may start or end between `chars[j - 1]` and `chars[j]`: at either end of the
+/// text, beside a character other than a letter or digit, between a letter and a digit, from
+/// lower to upper case (`hrModule`), or before the last capital of a run followed by a lower-case
+/// letter (`HRModule`).
+fn edge(chars: &[char], j: usize) -> bool {
+    let (Some(&p), Some(&c)) = (j.checked_sub(1).and_then(|i| chars.get(i)), chars.get(j)) else {
+        return true;
+    };
+    !p.is_alphanumeric()
+        || !c.is_alphanumeric()
+        || p.is_alphabetic() != c.is_alphabetic()
+        || p.is_lowercase() && c.is_uppercase()
+        || p.is_uppercase()
+            && c.is_uppercase()
+            && chars.get(j + 1).is_some_and(|n| n.is_lowercase())
+}
+
+/// What the place of a hit adds to its score: 8 when its path holds a term ([`holds`]), and
 /// [`PICKED_BONUS`] inside a module the query picked.
 pub(crate) fn place_bonus(path: &str, terms: &[String], picked: bool) -> i32 {
     let mut score = 0;
-    if terms.iter().any(|t| path.contains(t.as_str())) {
+    let lower = path.to_lowercase();
+    if terms.iter().any(|t| holds(path, &lower, t)) {
         score += 8;
     }
     if picked {
@@ -346,7 +395,7 @@ pub(crate) fn terms_of(text: &str) -> Vec<String> {
 
 /// Whether the query picks the module: its name, lower case without `_`, `-` and spaces,
 /// equals one term or several consecutive terms joined; or every term is in its name or
-/// summary.
+/// summary ([`holds`]).
 pub(crate) fn picks(m: &Module, terms: &[String]) -> bool {
     if terms.is_empty() {
         return false;
@@ -367,12 +416,9 @@ pub(crate) fn picks(m: &Module, terms: &[String]) -> bool {
             }
         }
     }
-    let hay = format!(
-        "{} {}",
-        m.name.to_lowercase(),
-        m.summary.as_deref().unwrap_or("").to_lowercase()
-    );
-    terms.iter().all(|t| hay.contains(t.as_str()))
+    let hay = format!("{} {}", m.name, m.summary.as_deref().unwrap_or(""));
+    let lower = hay.to_lowercase();
+    terms.iter().all(|t| holds(&hay, &lower, t))
 }
 
 pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Result<String> {
@@ -436,8 +482,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             let symbols = store::symbols_of(store, blob)?;
             let masks = line_masks(&text, &terms);
             let at = &by_blob[&blob];
-            let path = files[at[0]].path.to_lowercase();
-            let (found, inside) = text_hits(&text, &symbols, &masks, &terms, &path);
+            let path = &files[at[0]].path;
+            let (found, inside) = text_hits(&text, &symbols, &masks, &terms, path);
             body.extend(inside.into_iter().map(|(s, e, m)| ((blob, s, e), m)));
             for &file in at {
                 hits.extend(found.iter().map(|h| Hit { file, ..h.clone() }));
@@ -451,7 +497,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     let whole_lower = whole.to_lowercase();
     for (file, f) in files.iter().enumerate() {
         let path = f.path.to_lowercase();
-        if terms.iter().any(|t| path.contains(t.as_str())) {
+        if terms.iter().any(|t| holds(&f.path, &path, t)) {
             let name = path.rsplit('/').next().unwrap_or(&path);
             let stem = name.split('.').next().unwrap_or(name);
             let named = stem == whole_lower || terms.iter().any(|t| t == stem);
@@ -470,14 +516,14 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     }
 
     for h in &mut hits {
-        let path = files[h.file].path.to_lowercase();
-        h.score += place_bonus(&path, &terms, picked[h.file]);
+        let path = &files[h.file].path;
+        h.score += place_bonus(path, &terms, picked[h.file]);
         if terms.len() >= 2 {
             let inside = body
                 .get(&(files[h.file].blob_id, h.start, h.end))
                 .copied()
                 .unwrap_or(0);
-            h.covered = coverage(&terms, &h.own, &path, inside);
+            h.covered = coverage(&terms, &h.own, path, inside);
         }
     }
     hits.sort_by(|a, b| {
@@ -511,18 +557,20 @@ fn name_score(s: &StoredSymbol, whole: &str, one: &str, terms: &[String]) -> Opt
     if name == whole.to_lowercase() || name == one.to_lowercase() {
         return Some((true, 90));
     }
+    let chars: Vec<char> = s.name.chars().collect();
     let (best, base) = terms
         .iter()
         .enumerate()
         .map(|(i, t)| {
             let score = if name == *t {
                 80
-            } else if name.starts_with(t.as_str()) {
-                60
-            } else if name.contains(t.as_str()) {
-                45
-            } else {
+            } else if !holds(&s.name, &name, t) {
                 0
+            } else if name.starts_with(t.as_str()) && (!short(t) || edge(&chars, t.chars().count()))
+            {
+                60
+            } else {
+                45
             };
             (i, score)
         })
@@ -531,14 +579,16 @@ fn name_score(s: &StoredSymbol, whole: &str, one: &str, terms: &[String]) -> Opt
         return None;
     }
     let hay = format!(
-        "{name} {} {}",
-        s.signature.to_lowercase(),
-        s.doc.as_deref().unwrap_or("").to_lowercase()
+        "{} {} {}",
+        s.name,
+        s.signature,
+        s.doc.as_deref().unwrap_or("")
     );
+    let lower = hay.to_lowercase();
     let further = terms
         .iter()
         .enumerate()
-        .filter(|&(i, t)| i != best && hay.contains(t.as_str()))
+        .filter(|&(i, t)| i != best && holds(&hay, &lower, t))
         .count() as i32;
     Some((false, base + 10 * further))
 }
@@ -557,7 +607,7 @@ fn symbol_hit(s: &StoredSymbol, file: usize, stage1: bool, score: i32) -> Hit {
     }
 }
 
-/// A symbol's name, parent, signature and doc, lower case.
+/// A symbol's name, parent, signature and doc.
 fn own_text(s: &StoredSymbol) -> String {
     format!(
         "{} {} {} {}",
@@ -566,7 +616,6 @@ fn own_text(s: &StoredSymbol) -> String {
         s.signature,
         s.doc.as_deref().unwrap_or("")
     )
-    .to_lowercase()
 }
 
 /// Per line of `text`: bit `i` set when `terms[i]` (3+ characters, among the first 64) is on it.
@@ -578,7 +627,7 @@ fn line_masks(text: &str, terms: &[String]) -> Vec<u64> {
                 .iter()
                 .take(64)
                 .enumerate()
-                .filter(|(_, t)| t.chars().count() >= 3 && lower.contains(t.as_str()))
+                .filter(|(_, t)| t.chars().count() >= 3 && holds(line, &lower, t))
                 .fold(0, |m, (i, _)| m | 1 << i)
         })
         .collect()
@@ -591,21 +640,17 @@ fn body_counts(s: &StoredSymbol) -> bool {
     s.end - s.start < SHORT_LINES && s.kind != "const" && s.kind != "static"
 }
 
-/// How many distinct terms are in `own`, in `path` or (by index) in the `inside` mask; the mask
-/// counts only when `own` or `path` holds a term already.
+/// How many distinct terms are in `own`, in `path` ([`holds`]) or (by index) in the `inside`
+/// mask; the mask counts only when `own` or `path` holds a term already.
 fn coverage(terms: &[String], own: &str, path: &str, inside: u64) -> usize {
-    let anchored = terms
-        .iter()
-        .any(|t| own.contains(t.as_str()) || path.contains(t.as_str()));
+    let (own_lower, path_lower) = (own.to_lowercase(), path.to_lowercase());
+    let has = |t: &str| holds(own, &own_lower, t) || holds(path, &path_lower, t);
+    let anchored = terms.iter().any(|t| has(t));
     let inside = if anchored { inside } else { 0 };
     let distinct: HashSet<&String> = terms
         .iter()
         .enumerate()
-        .filter(|&(i, t)| {
-            own.contains(t.as_str())
-                || path.contains(t.as_str())
-                || (i < 64 && inside & 1 << i != 0)
-        })
+        .filter(|&(i, t)| has(t) || (i < 64 && inside & 1 << i != 0))
         .map(|(_, t)| t)
         .collect();
     distinct.len()
@@ -643,7 +688,7 @@ fn text_hits(
             }
             None => {
                 let shown: String = line.trim().chars().take(LINE_CHARS).collect();
-                let own = shown.to_lowercase();
+                let own = shown.clone();
                 let covered = if by_cover {
                     coverage(terms, &own, path, 0)
                 } else {
@@ -697,4 +742,65 @@ fn text_hits(
     out.sort_by_key(|h| (Reverse(h.covered), Reverse(h.score), h.start));
     out.truncate(TEXT_PER_FILE);
     (out, bodies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds;
+
+    fn has(hay: &str, term: &str) -> bool {
+        holds(hay, &hay.to_lowercase(), term)
+    }
+
+    #[test]
+    fn a_short_word_counts_only_as_a_whole_word() {
+        for hay in [
+            "hr-module",
+            "HR",
+            "Hr",
+            "hrModule",
+            "HRModule",
+            "the hr spec",
+            "user_hr",
+        ] {
+            assert!(has(hay, "hr"), "{hay}");
+        }
+        for hay in ["three", "through", "chrome", "hrs", "HRS"] {
+            assert!(!has(hay, "hr"), "{hay}");
+        }
+        for hay in ["src/ui.rs", "UiServer", "UIKit", "shared-ui-spec"] {
+            assert!(has(hay, "ui"), "{hay}");
+        }
+        for hay in ["build", "guide", "Guide"] {
+            assert!(!has(hay, "ui"), "{hay}");
+        }
+        for hay in ["userId", "user_id", "ID"] {
+            assert!(has(hay, "id"), "{hay}");
+        }
+        for hay in ["uuid", "identity", "Identity"] {
+            assert!(!has(hay, "id"), "{hay}");
+        }
+    }
+
+    #[test]
+    fn letters_and_digits_meet_at_a_word_edge() {
+        for hay in ["S1", "s1-spec", "stageS1", "S1S9", "S1b", "stages S1 to S9"] {
+            assert!(has(hay, "s1"), "{hay}");
+        }
+        for hay in ["class1", "items1", "S10", "S11"] {
+            assert!(!has(hay, "s1"), "{hay}");
+        }
+        assert!(has("apiV2Client", "v2"));
+        assert!(has("graph3d.js", "3d"));
+        assert!(!has("v20", "v2"));
+    }
+
+    #[test]
+    fn longer_terms_and_other_characters_match_anywhere() {
+        assert!(has("three", "thr"));
+        assert!(has("hrModule", "module"));
+        assert!(has("Specs", "spec"));
+        assert!(has("a_xy", "_x"));
+        assert!(!has("three", "four"));
+    }
 }

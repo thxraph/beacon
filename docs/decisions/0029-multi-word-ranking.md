@@ -51,3 +51,30 @@ An earlier attempt counted body words for every symbol. Long page components and
 - A query naming an identifier that starts with a listed word loses that word: `where clause` no longer finds `…WhereClause`, `when ready` no longer finds `whenReady`, `for each` finds `each` helpers rather than `FOREACH`. `where` and `when` stay on the list anyway, because questions starting with them are the input the routing rule asks for. Typing the identifier as one word (`whereClause`) avoids it.
 - A verb such as `handled` or `enforced` stays a term and narrows the text stage to files that hold it; no stemming and no verb list.
 - Ties between a name hit and a text hit at equal coverage still go by score, so a symbol named after one term beats a text hit with the same coverage.
+
+## 2026-11-20: a term of two letters or digits counts only as a whole word
+
+**Context.** Every term was matched as a lower-case substring, in names, signatures, docs, paths, lines and headings. A word of two characters matches inside many unrelated words: `hr` in `three`, `through` and `chrome`, `s1` in `class1`, `ui` in `build` and `guide`. Docs sections sort first by the number of terms they cover, so a docs query naming a spec by a two-letter word and stage ids (`S1`, `S9`) gave every generic spec section extra covered terms and ranked them above the spec file whose path held all the words.
+
+**Decision.** A term of at most two characters, all letters or digits (`locate::SHORT_WORD`), counts only when it starts and ends at a word edge of the text it is looked for in (`locate::holds`). An edge is either end of the text, a character other than a letter or digit, a letter beside a digit, a lower-case letter before a capital (`hrModule`), or the last capital of a run before a lower-case letter (`HRModule`). So `hr` is in `hr-module`, `HR`, `hrModule` and `the hr spec`, not in `three` or `hrs`; `s1` is in `S1`, `s1-spec`, `stageS1` and `S1b`, not in `class1` or `S10`; `id` is in `userId` and `user_id`, not in `uuid` or `identity`. The rule applies everywhere a term counts: stage 2's name match and its further terms, the path stage and the +8 path bonus (also in the hook's read note), coverage (own text and path), the text stage's line masks and `fulltext::best` (no change at two characters, since only terms of 3 or more go there), the docs layer's headings, paths and lines, and a module picked by its name or summary. The database lookups that fetch candidates (`LIKE`, the trigram table) are unchanged; the rule decides what counts. Longer terms, and terms holding another character (`_x`), match anywhere as before. Case is compared on the text as written, so camel-case edges are seen.
+
+**Evidence** (`beacon misses --ranking`, the "replay now" rows, the `dev` build and this one run back to back on the same logs and index; a build with the rule switched off gave figures identical to `dev`):
+
+| Window | Repo | Calls | Rank 1 | Top 3 | Top 5 | Anywhere | MRR |
+|---|---|---|---|---|---|---|---|
+| 7 days | dashboard | 80 | 26 → 26 | 37 → 37 | 39 → 39 | 41 → 41 | 0.391 → 0.391 |
+| 7 days | monorepo | 436 | 161 → 162 | 224 → 224 | 240 → 239 | 251 → 250 | 0.444 → 0.445 |
+| 7 days | beacon | 229 | 110 → 111 | 153 → 153 | 163 → 163 | 176 → 176 | 0.585 → 0.587 |
+| 7 days | kioskapp | 100 | 37 → 37 | 50 → 51 | 55 → 55 | 58 → 58 | 0.442 → 0.445 |
+| 7 days | Total | 845 | 334 → 336 | 464 → 465 | 497 → 496 | 526 → 525 | 0.477 → 0.478 |
+| 3 days | dashboard | 66 | 21 → 21 | 28 → 28 | 30 → 30 | 32 → 32 | 0.375 → 0.375 |
+| 3 days | monorepo | 416 | 154 → 155 | 214 → 214 | 230 → 229 | 240 → 239 | 0.446 → 0.447 |
+| 3 days | beacon | 192 | 94 → 95 | 132 → 132 | 140 → 140 | 150 → 150 | 0.598 → 0.601 |
+| 3 days | kioskapp | 60 | 23 → 23 | 30 → 30 | 32 → 32 | 33 → 33 | 0.446 → 0.446 |
+| 3 days | Total | 734 | 292 → 294 | 404 → 404 | 432 → 431 | 455 → 454 | 0.479 → 0.480 |
+
+Call by call over the 7 days, 7 of 845 replays changed rank: 5 better (the docs query above went from rank 2 to 1; another docs query whose file had been missing came in at 6; two code queries rose 2 → 1 and 5 → 2; a docs query 3 → 2) and 2 worse (two code queries, 5 → missing and 6 → missing, whose file touched next had been lifted by `no` or `in` matching inside other words). Spot checks on this repo: `locate --kind docs hr` had answered 47 sections, none holding `hr` as a word (`three`, `through`, `threads`), and now answers nothing; `locate ui` no longer brings `Graph.build` (`build`) and shows the page's assets instead.
+
+**Tried: three characters.** The same rule for terms of up to 3 characters (the text stage then also needs the edge for 3-character terms): 7 days, total rank 1 341, top 3 467, top 5 495, anywhere 523, MRR 0.481; 3 days 298, 406, 430, 453, 0.483. Rank 1 and MRR rise more than with two, but top 5 and anywhere fall further, dashboard loses one call from its top 3, top 5 and answers (MRR 0.391 → 0.387) and kioskapp one from its top 5; 26 replays changed rather than 7, 6 of them to missing. Three-letter words are often real words whose plural or longer form the query wants (`row` and `rows`, `tab` and `tabs`, `log` and `logs`, `doc` and `docs`), which substring matching finds and the edge rule would lose. Two is kept; three is a candidate to measure again on more logs.
+
+**Consequences.** A two-letter word no longer matches longer words it starts: `id` does not find `identity`, `hr` does not find `hrs`, `ui` does not find `uikit` (but finds `UIKit` and `uiState`). Typing the longer word avoids it.

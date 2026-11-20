@@ -2,7 +2,7 @@
 //! and ordered by what reading them finds.
 
 use crate::git::{Checkout, SharedReader};
-use crate::locate::file_text;
+use crate::locate::{file_text, holds};
 use crate::store::{self, File, Store};
 use anyhow::Result;
 use rayon::prelude::*;
@@ -53,12 +53,12 @@ pub fn best(
                     return Ok(None);
                 };
                 let lower = text.to_lowercase();
-                if !terms.iter().all(|t| lower.contains(t.as_str())) {
+                if !terms.iter().all(|t| holds(&text, &lower, t)) {
                     return Ok(None);
                 }
                 let (mut every, mut some) = (0, 0);
-                for line in lower.lines() {
-                    let n = terms.iter().filter(|t| line.contains(t.as_str())).count();
+                for (line, low) in text.lines().zip(lower.lines()) {
+                    let n = terms.iter().filter(|t| holds(line, low, t)).count();
                     every += usize::from(n == terms.len());
                     some += usize::from(n > 0);
                 }
