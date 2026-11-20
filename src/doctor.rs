@@ -3,6 +3,7 @@
 //! in the user's CLAUDE.md. Changes nothing
 //! (apart from starting the daemon). See docs/architecture.md#init-and-doctor.
 
+use crate::agents;
 use crate::claude_md::{self, State};
 use crate::daemon::ExeStamp;
 use crate::settings::{self, Doc, POST_ARGS, PRE_ARGS, SESSION_ARGS};
@@ -50,7 +51,42 @@ pub fn run(claude_dir: Option<&Path>) -> Result<bool> {
     check_mcp(&mut r, &paths.mcp);
     check_hooks(&mut r, &paths.settings);
     check_claude_md(&r, &claude_md::file(&paths.dir));
+    check_agents(&r, &cwd, &paths.dir.join("agents"));
     Ok(r.problems == 0)
+}
+
+/// The agent definitions (the project's for `cwd`, and the user's in `user`) whose subagents
+/// cannot call Beacon's tools, so the pre-tool hook gives them no brief (decision 0033). Which
+/// tools an agent gets is the user's choice, so this is a note.
+fn check_agents(r: &Report, cwd: &Path, user: &Path) {
+    let mut dirs = agents::project_dirs(cwd);
+    dirs.push(user.to_path_buf());
+    let all: Vec<agents::Definition> = dirs.iter().flat_map(|d| agents::definitions(d)).collect();
+    let without: Vec<String> = all
+        .iter()
+        .filter(|d| !d.beacon)
+        .map(|d| format!("{} ({})", d.name, d.path.display()))
+        .collect();
+    if without.is_empty() {
+        r.ok(format!(
+            "no agent definition shuts out Beacon's tools ({} found)",
+            all.len()
+        ));
+        return;
+    }
+    let tools: Vec<String> = agents::BRIEF_TOOLS
+        .iter()
+        .map(|t| format!("{}{t}", crate::caller::TOOL_PREFIX))
+        .collect();
+    r.note(format!(
+        "{} of {} agent definitions cannot call Beacon's tools, so their subagents get no Beacon \
+         brief: {}; to let them, add {} to their tools: and leave Beacon out of their \
+         disallowedTools:",
+        without.len(),
+        all.len(),
+        without.join(", "),
+        tools.join(", ")
+    ));
 }
 
 /// Beacon's section in the user's CLAUDE.md is optional (decision 0042), so no state of it is a

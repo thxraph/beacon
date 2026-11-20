@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod baseline;
 pub mod bench;
 pub mod budget;
