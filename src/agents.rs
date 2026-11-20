@@ -15,6 +15,8 @@ const READ_MAX: u64 = 16 * 1024;
 /// Most definition files read from one agents folder, and most folder levels below it.
 const FILES_MAX: usize = 200;
 const DEPTH_MAX: usize = 4;
+/// The longest `name` Claude Code takes, in characters.
+const NAME_MAX: usize = 256;
 
 /// One agent definition file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,12 +29,18 @@ pub struct Definition {
 }
 
 /// The `name` of a definition's text and whether its subagents can call one of
-/// [`BRIEF_TOOLS`]; `None` when it has no frontmatter with a name, or a `tools` or
-/// `disallowedTools` value in a form this does not read (a block scalar).
+/// [`BRIEF_TOOLS`]; `None` when Claude Code would skip the file (no frontmatter, no `name` or
+/// no `description`, a name with `:`, starting with `-` or over 256 characters) or when a
+/// `tools` or `disallowedTools` value is in a form this does not read with certainty.
 pub fn parse(text: &str) -> Option<(String, bool)> {
     let lines = frontmatter(text)?;
     let name = scalar(&lines, "name")?;
-    if name.is_empty() {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.contains(':')
+        || name.chars().count() > NAME_MAX
+        || !described(&lines)
+    {
         return None;
     }
     let tools = list(&lines, "tools").ok()?;
@@ -72,67 +80,171 @@ fn frontmatter(text: &str) -> Option<Vec<&str>> {
     None
 }
 
-/// The value after `key:` on a line of its own at the start, unquoted.
-fn scalar(lines: &[&str], key: &str) -> Option<String> {
+/// The line of `key:` at the start of a line.
+fn find(lines: &[&str], key: &str) -> Option<usize> {
     lines
         .iter()
-        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
-        .map(item)
+        .position(|l| l.strip_prefix(key).is_some_and(|r| r.starts_with(':')))
 }
 
-/// The entries of `key`: a comma-separated value (quoted or not), a `[a, b]` list or a YAML
-/// list of `- a` lines below the key; each without quotes or a `(specifier)`. `Ok(None)` when
-/// the key is absent or has no entries; `Err` for a block scalar (`>`, `|`).
+/// The value after `key:`, unquoted; `None` when absent or not read.
+fn scalar(lines: &[&str], key: &str) -> Option<String> {
+    let at = find(lines, key)?;
+    unquoted(&lines[at][key.len() + 1..]).ok().map(String::from)
+}
+
+/// Whether `description` has a value: on its line (a block scalar counts), or a plain value on
+/// the indented lines below an empty one.
+fn described(lines: &[&str]) -> bool {
+    let key = "description";
+    find(lines, key).is_some_and(|at| match unquoted(&lines[at][key.len() + 1..]) {
+        Ok("") => continued(&lines[at + 1..]),
+        Ok(_) => true,
+        Err(()) => false,
+    })
+}
+
+/// The entries of `key`: a comma-separated value (quoted or not), a `[a, b]` flow list or a
+/// YAML list of `- a` lines below the key (comment lines skipped); each without quotes or a
+/// `(specifier)`. `Ok(None)` when the key is absent or has no entries; `Err` for what is not
+/// read with certainty: a block scalar (`>`, `|`), a value going on on an indented line (a
+/// flow list not closed on its line, a plain value continued), an indented line in a block
+/// list that is no item, an unclosed quote, a nested collection, an anchor, alias or tag.
 fn list(lines: &[&str], key: &str) -> Result<Option<Vec<String>>, ()> {
-    let Some(at) = lines
-        .iter()
-        .position(|l| l.strip_prefix(key).is_some_and(|r| r.starts_with(':')))
-    else {
+    let Some(at) = find(lines, key) else {
         return Ok(None);
     };
-    let value = uncomment(&lines[at][key.len() + 1..]);
-    let entries: Vec<String> = if value.starts_with(['>', '|']) {
+    let rest = &lines[at + 1..];
+    let value = lines[at][key.len() + 1..].trim();
+    let entries: Vec<String> = if uncomment(value).is_empty() {
+        block(rest)?
+    } else if value.starts_with(['>', '|', '{', '&', '!', '*']) || continued(rest) {
         return Err(());
-    } else if value.is_empty() {
-        lines[at + 1..]
-            .iter()
-            .take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('-'))
-            .filter_map(|l| l.trim_start().strip_prefix('-'))
-            .map(item)
-            .collect()
+    } else if value.starts_with('[') {
+        flow(value)?
     } else {
-        let value = value.strip_prefix('[').unwrap_or(value);
-        let value = value.strip_suffix(']').unwrap_or(value);
-        unquote(value).split(',').map(item).collect()
+        unquoted(value)?
+            .split(',')
+            .map(entry)
+            .collect::<Result<_, _>>()?
     };
     let entries: Vec<String> = entries.into_iter().filter(|e| !e.is_empty()).collect();
     Ok((!entries.is_empty()).then_some(entries))
 }
 
-/// One entry: trimmed, without a trailing comment, quotes or a `(specifier)`.
-fn item(s: &str) -> String {
-    let s = unquote(uncomment(s));
-    s.split('(').next().unwrap_or("").trim().to_string()
-}
-
-/// `s` trimmed and without a ` #` comment, unless it is quoted.
-fn uncomment(s: &str) -> &str {
-    let s = s.trim();
-    if s.starts_with(['"', '\'']) {
-        return s;
-    }
-    s.split_once(" #").map_or(s, |(v, _)| v).trim_end()
-}
-
-/// `s` trimmed and without one pair of surrounding quotes.
-fn unquote(s: &str) -> &str {
-    let s = s.trim();
-    for q in ['"', '\''] {
-        if let Some(inner) = s.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
-            return inner;
+/// The items of a block list in `rest`, the lines below its key, up to the next line that is
+/// not indented.
+fn block(rest: &[&str]) -> Result<Vec<String>, ()> {
+    let mut out = Vec::new();
+    for l in rest {
+        let t = l.trim();
+        if uncomment(t).is_empty() {
+            continue;
+        }
+        match t.strip_prefix('-') {
+            Some(e) if e.is_empty() || e.starts_with([' ', '\t']) => out.push(entry(e)?),
+            _ if l.starts_with([' ', '\t']) => return Err(()),
+            _ => break,
         }
     }
-    s
+    Ok(out)
+}
+
+/// The items of a flow list `[a, 'b', "c"]` that ends on its line, quotes kept together.
+fn flow(value: &str) -> Result<Vec<String>, ()> {
+    let mut out = Vec::new();
+    let (mut start, mut i) = (1, 1);
+    while let Some(&b) = value.as_bytes().get(i) {
+        match b {
+            b'"' | b'\'' => {
+                let (_, after) = quoted(&value[i..]).ok_or(())?;
+                i = value.len() - after.len();
+                continue;
+            }
+            b',' | b']' => {
+                out.push(entry(&value[start..i])?);
+                if b == b']' {
+                    return if blank(&value[i + 1..]) {
+                        Ok(out)
+                    } else {
+                        Err(())
+                    };
+                }
+                start = i + 1;
+            }
+            b'[' | b'{' => return Err(()),
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(())
+}
+
+/// One entry: its text (`unquoted`) without a `(specifier)`.
+fn entry(s: &str) -> Result<String, ()> {
+    Ok(unquoted(s)?
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
+/// A scalar's text: a quoted one without its quotes, a plain one without a trailing comment;
+/// `Err` for an unclosed quote, text after the closing quote, or a nested collection.
+fn unquoted(s: &str) -> Result<&str, ()> {
+    let s = s.trim();
+    if s.starts_with(['[', '{']) {
+        return Err(());
+    }
+    if s.starts_with(['"', '\'']) {
+        let (inner, after) = quoted(s).ok_or(())?;
+        return if blank(after) { Ok(inner) } else { Err(()) };
+    }
+    Ok(uncomment(s))
+}
+
+/// The quoted scalar at the start of `s`: its text between the quotes and what follows the
+/// closing quote; `None` when the quote is not closed.
+fn quoted(s: &str) -> Option<(&str, &str)> {
+    let q = s.chars().next()?;
+    let mut chars = s.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        if q == '"' && c == '\\' {
+            chars.next();
+        } else if c == q {
+            if q == '\'' && s[i + 1..].starts_with('\'') {
+                chars.next();
+                continue;
+            }
+            return Some((&s[1..i], &s[i + 1..]));
+        }
+    }
+    None
+}
+
+/// Whether `s` is empty or a comment after whitespace.
+fn blank(s: &str) -> bool {
+    let t = s.trim_start();
+    t.is_empty() || (t.starts_with('#') && t.len() < s.len())
+}
+
+/// `s` trimmed and without a comment (`#` at the start or after whitespace).
+fn uncomment(s: &str) -> &str {
+    let s = s.trim();
+    let cut = s
+        .char_indices()
+        .find(|&(i, c)| c == '#' && (i == 0 || s[..i].ends_with([' ', '\t'])))
+        .map_or(s.len(), |(i, _)| i);
+    s[..cut].trim_end()
+}
+
+/// Whether the first line of `rest` that is neither blank nor a comment is indented: the value
+/// above goes on there.
+fn continued(rest: &[&str]) -> bool {
+    rest.iter()
+        .find(|l| !uncomment(l).is_empty())
+        .is_some_and(|l| l.starts_with([' ', '\t']))
 }
 
 /// The `.claude/agents` folders of `cwd` and each folder above it up to its worktree's root
@@ -180,7 +292,10 @@ fn walk(dir: &Path, depth: usize, files: &mut usize, out: &mut Vec<Definition>) 
             }
             continue;
         }
-        if path.extension().is_none_or(|x| x != "md") {
+        // Regular files only (a symlink to one counts): opening a FIFO waits for a writer.
+        if path.extension().is_none_or(|x| x != "md")
+            || !std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+        {
             continue;
         }
         if *files == FILES_MAX {
@@ -228,32 +343,36 @@ mod tests {
         let doc = "---\nname: \"lister\"  \ndescription: Lists: things\ntools: Bash, Read, Grep, Glob\n---\nBody mentions mcp__beacon__locate.\n";
         assert_eq!(parse(doc), Some(("lister".to_string(), false)));
         assert_eq!(
-            beacon("---\nname: a\ntools: Read, mcp__beacon__locate\n---\n"),
+            beacon("---\nname: a\ndescription: d\ntools: Read, mcp__beacon__locate\n---\n"),
             Some(true)
         );
         assert_eq!(
-            beacon("---\nname: a\ntools: \"Read, mcp__beacon__read\"\n---\n"),
+            beacon("---\nname: a\ndescription: d\ntools: \"Read, mcp__beacon__read\"\n---\n"),
             Some(true)
         );
         assert_eq!(
-            beacon("---\nname: a\ntools: [Read, 'mcp__beacon__pack']\n---\n"),
+            beacon("---\nname: a\ndescription: d\ntools: [Read, 'mcp__beacon__pack']\n---\n"),
             Some(true)
         );
         assert_eq!(
-            beacon("---\nname: a\ntools: [Read, Grep]\n---\n"),
+            beacon("---\nname: a\ndescription: d\ntools: [Read, Grep]\n---\n"),
             Some(false)
         );
         assert_eq!(
-            beacon("---\nname: a\ntools:\n  - Read\n  - \"mcp__beacon__*\"\nmodel: opus\n---\n"),
+            beacon(
+                "---\nname: a\ndescription: d\ntools:\n  - Read\n  - \"mcp__beacon__*\"\nmodel: opus\n---\n"
+            ),
             Some(true)
         );
         assert_eq!(
-            beacon("---\nname: a\ntools:\n  - Read\n  - Grep # no Beacon\nmodel: opus\n---\n"),
+            beacon(
+                "---\nname: a\ndescription: d\ntools:\n  - Read\n  - Grep # no Beacon\nmodel: opus\n---\n"
+            ),
             Some(false)
         );
         // CRLF and a byte-order mark.
         assert_eq!(
-            beacon("\u{feff}---\r\nname: a\r\ntools: Bash\r\n---\r\n"),
+            beacon("\u{feff}---\r\nname: a\r\ndescription: d\r\ntools: Bash\r\n---\r\n"),
             Some(false)
         );
     }
@@ -261,7 +380,10 @@ mod tests {
     #[test]
     fn no_tools_key_means_every_tool() {
         assert_eq!(beacon("---\nname: a\ndescription: d\n---\n"), Some(true));
-        assert_eq!(beacon("---\nname: a\ntools:\n---\n"), Some(true));
+        assert_eq!(
+            beacon("---\nname: a\ndescription: d\ntools:\n---\n"),
+            Some(true)
+        );
     }
 
     #[test]
@@ -273,7 +395,7 @@ mod tests {
             "*",
             "mcp__beacon__impact",
         ] {
-            let doc = format!("---\nname: a\ntools: Read, {tools}\n---\n");
+            let doc = format!("---\nname: a\ndescription: d\ntools: Read, {tools}\n---\n");
             assert_eq!(beacon(&doc), Some(true), "{tools}");
         }
         // Not Beacon's tools, or not the ones the brief names.
@@ -283,7 +405,7 @@ mod tests {
             "mcp__beacon__note",
             "Locate",
         ] {
-            let doc = format!("---\nname: a\ntools: Read, {tools}\n---\n");
+            let doc = format!("---\nname: a\ndescription: d\ntools: Read, {tools}\n---\n");
             assert_eq!(beacon(&doc), Some(false), "{tools}");
         }
     }
@@ -296,26 +418,90 @@ mod tests {
             "mcp__*",
             "[mcp__beacon__locate, mcp__beacon__read, mcp__beacon__impact, mcp__beacon__pack]",
         ] {
-            let doc = format!("---\nname: a\ndisallowedTools: {denied}\n---\n");
+            let doc = format!("---\nname: a\ndescription: d\ndisallowedTools: {denied}\n---\n");
             assert_eq!(beacon(&doc), Some(false), "{denied}");
         }
         // One of the brief's tools left.
-        let doc = "---\nname: a\ndisallowedTools: Write, mcp__beacon__locate(x)\n---\n";
+        let doc =
+            "---\nname: a\ndescription: d\ndisallowedTools: Write, mcp__beacon__locate(x)\n---\n";
         assert_eq!(beacon(doc), Some(true));
         // Listed in both: removed.
-        let doc = "---\nname: a\ntools: mcp__beacon__read\ndisallowedTools:\n  - mcp__beacon__read\n---\n";
+        let doc = "---\nname: a\ndescription: d\ntools: mcp__beacon__read\ndisallowedTools:\n  - mcp__beacon__read\n---\n";
         assert_eq!(beacon(doc), Some(false));
+    }
+
+    #[test]
+    fn quoted_flow_lists_continued_values_and_comments() {
+        let d = |more: &str| format!("---\nname: a\ndescription: d\n{more}---\n");
+        for tools in [
+            "tools: [\"Read\", \"mcp__beacon__locate\"]\n",
+            "tools: [\"mcp__beacon__locate\", \"mcp__beacon__read\"]\n",
+            "tools: ['Read', 'mcp__beacon__read']\n",
+            "tools: [ \"Read\" , \"mcp__beacon__read(x, y)\" ] # Beacon\n",
+            "tools: \"Read, mcp__beacon__read\" # Beacon\n",
+            "tools: # the list\n  - Read\n  # Beacon's\n  - mcp__beacon__locate\n# end\nmodel: opus\n",
+            "tools:\n- Read\n- 'mcp__beacon__read' # x\n",
+        ] {
+            assert_eq!(beacon(&d(tools)), Some(true), "{tools}");
+        }
+        // Continued on the next line, or otherwise not read with certainty: the brief stays.
+        for tools in [
+            "tools: [Read, Grep,\n  mcp__beacon__locate]\n",
+            "tools: Read, Grep,\n  mcp__beacon__locate\n",
+            "tools: Read, Grep\n\n  mcp__beacon__locate\n",
+            "tools:\n  Read, mcp__beacon__locate\n",
+            "tools:\n  - Read\n  - Grep,\n    mcp__beacon__locate\n",
+            "tools: [Read, Grep\n",
+            "tools: \"Read, Grep\n",
+            "tools: \"Read\", \"Grep\"\n",
+            "tools: [Read, [Grep]]\n",
+            "tools: {Read: x}\n",
+            "tools: &t Read\n",
+        ] {
+            assert_eq!(beacon(&d(tools)), None, "{tools}");
+        }
+        let denied = "disallowedTools: [\"mcp__beacon__locate\", \"mcp__beacon__read\", \
+                      'mcp__beacon__impact', \"mcp__beacon__pack\"]\n";
+        assert_eq!(beacon(&d(denied)), Some(false));
+    }
+
+    #[test]
+    fn a_definition_claude_code_skips_gives_none() {
+        // No description, an empty one, a name Claude Code does not take.
+        assert_eq!(parse("---\nname: a\ntools: Bash\n---\n"), None);
+        assert_eq!(parse("---\nname: a\ndescription: \"\"\n---\n"), None);
+        assert_eq!(
+            parse("---\nname: a\ndescription:\ntools: Bash\n---\n"),
+            None
+        );
+        for name in ["plugin:a", "-a", &"a".repeat(257)] {
+            let doc = format!("---\nname: {name}\ndescription: d\ntools: Bash\n---\n");
+            assert_eq!(parse(&doc), None, "{name}");
+        }
+        let doc = format!("---\nname: {}\ndescription: d\n---\n", "a".repeat(256));
+        assert!(parse(&doc).is_some());
+        // A description on the lines below or as a block scalar counts.
+        for desc in [
+            "description: >\n  Long\n  text\n",
+            "description:\n  Long text\n",
+        ] {
+            let doc = format!("---\nname: a\n{desc}tools: Bash\n---\n");
+            assert_eq!(beacon(&doc), Some(false), "{desc}");
+        }
     }
 
     #[test]
     fn what_is_not_read_gives_no_definition() {
         assert_eq!(parse("name: a\ntools: Bash\n"), None);
-        assert_eq!(parse("---\nname: a\ntools: Bash\n"), None);
+        assert_eq!(parse("---\nname: a\ndescription: d\ntools: Bash\n"), None);
         assert_eq!(parse("---\ntools: Bash\n---\n"), None);
         assert_eq!(parse("---\nname: \"\"\n---\n"), None);
-        assert_eq!(parse("---\nname: a\ntools: >\n  Bash, Read\n---\n"), None);
         assert_eq!(
-            parse("---\nname: a\ndisallowedTools: |\n  Bash\n---\n"),
+            parse("---\nname: a\ndescription: d\ntools: >\n  Bash, Read\n---\n"),
+            None
+        );
+        assert_eq!(
+            parse("---\nname: a\ndescription: d\ndisallowedTools: |\n  Bash\n---\n"),
             None
         );
     }

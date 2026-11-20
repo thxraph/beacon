@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const PROMPT: &str = "Check formatRow in src/svc.ts.";
 
@@ -69,6 +70,15 @@ fn briefs(dir: &Path, repo: &Path, subagent_type: &str) -> bool {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).unwrap();
     drop(stdin);
+    // The hook never waits much past its wait; one that hangs fails here, not forever.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the hook did not exit within 30 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
@@ -156,16 +166,46 @@ fn a_project_definition_shadows_the_users() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A FIFO named like a definition is never opened (opening one waits for a writer): the hook
+/// decides by the regular files beside it, well within its wait.
+#[cfg(unix)]
+#[test]
+fn a_fifo_among_the_definitions_is_passed_over() {
+    let finder = agent("finder", "tools: Read, mcp__beacon__locate\n");
+    let lister = agent("lister", "tools: Bash\n");
+    let (dir, repo) = setup(
+        "fifo",
+        &[],
+        &[("b.md", finder.as_str()), ("c.md", lister.as_str())],
+    );
+    let _guard = common::Guard(dir.join("home"));
+    let fifo = dir.join("claude/agents/a.md");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let started = Instant::now();
+    assert!(briefs(&dir, &repo, "finder"));
+    assert!(!briefs(&dir, &repo, "lister"));
+    assert!(started.elapsed() < Duration::from_secs(20));
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn doctor_names_the_definitions_that_cannot_call_beacon() {
     let lister = agent("lister", "tools: Bash, Read\n");
     let finder = agent("finder", "tools: [Read, mcp__beacon__locate]\n");
     let denied = agent("mine", "disallowedTools: mcp__beacon__*\n");
     let open = agent("open", "");
+    // Shadowed by the project's `finder`, which the hook takes: not named, not counted.
+    let shadowed = agent("finder", "tools: Bash\n");
     let (dir, repo) = setup(
         "doctor",
         &[("a.md", lister.as_str()), ("b.md", finder.as_str())],
-        &[("c.md", denied.as_str()), ("d.md", open.as_str())],
+        &[
+            ("c.md", denied.as_str()),
+            ("d.md", open.as_str()),
+            ("e.md", shadowed.as_str()),
+        ],
     );
     let home = dir.join("home");
     let _guard = common::Guard(home.clone());
@@ -198,12 +238,12 @@ fn doctor_names_the_definitions_that_cannot_call_beacon() {
             c.display()
         )
     );
-    // Nothing shut out: an ok line.
+    // Nothing shut out: an ok line, counting one definition per name (`finder`, `open`).
     common::write(&repo, ".claude/agents/a.md", &finder);
     common::write(&dir, "claude/agents/c.md", &open);
     let text = doctor(&repo);
     assert!(
-        text.contains("ok  no agent definition shuts out Beacon's tools (4 found)"),
+        text.contains("ok  no agent definition shuts out Beacon's tools (2 found)"),
         "{text}"
     );
     drop(_guard);
