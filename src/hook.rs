@@ -474,14 +474,12 @@ fn ask_daemon(
 /// segments moved to, or that folder when it names none; nothing to check when it neither
 /// names one nor moved, or uses a place the hook cannot follow (`cd -`, `~`, a variable).
 fn search_paths(cwd: &str, search: &rules::Search) -> Vec<String> {
-    let unknown = |w: &str| w.starts_with(['-', '~']) || w.contains(['$', '%', '`', '"', '\'']);
-    if search.cd.iter().chain(&search.paths).any(|w| unknown(w)) {
+    let Some(base) = cd_base(cwd, &search.cd) else {
+        return Vec::new();
+    };
+    if search.paths.iter().any(|w| unknown_place(w)) {
         return Vec::new();
     }
-    let base = search
-        .cd
-        .iter()
-        .fold(cwd.to_string(), |base, d| rules::absolute(&base, d));
     match search.paths.as_slice() {
         [] if search.cd.is_empty() => Vec::new(),
         [] => vec![base],
@@ -493,15 +491,24 @@ fn search_paths(cwd: &str, search: &rules::Search) -> Vec<String> {
 /// moved to, when its name is a code or test file's; `None` for a place the hook cannot follow
 /// (`cd -`, `~`, a variable).
 fn read_path(cwd: &str, read: &rules::FileRead) -> Option<String> {
-    let unknown = |w: &str| w.starts_with(['-', '~']) || w.contains(['$', '%', '`']);
-    if read.cd.iter().any(|d| unknown(d)) {
+    code_file(&cd_base(cwd, &read.cd)?, &read.path)
+}
+
+/// The folder that `cd`, the targets of a command line's `cd`-like segments in order, moves to
+/// from `cwd`; `None` when one is a place the hook cannot follow.
+fn cd_base<S: AsRef<str>>(cwd: &str, cd: &[S]) -> Option<String> {
+    if cd.iter().any(|d| unknown_place(d.as_ref())) {
         return None;
     }
-    let base = read
-        .cd
-        .iter()
-        .fold(cwd.to_string(), |base, d| rules::absolute(&base, d));
-    code_file(&base, &read.path)
+    Some(cd.iter().fold(cwd.to_string(), |base, d| {
+        rules::absolute(&base, d.as_ref())
+    }))
+}
+
+/// Whether a shell word names a place the hook cannot follow: an option or `cd -`, `~`, a
+/// variable, a substitution or a quote left in it.
+fn unknown_place(w: &str) -> bool {
+    w.starts_with(['-', '~']) || w.contains(['$', '%', '`', '"', '\''])
 }
 
 /// The path of `raw` (relative to `cwd`) when its name is a code or test file's.

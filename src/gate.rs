@@ -5,7 +5,9 @@
 //! most once per agent and file version: the same read tried again passes, so an agent that
 //! really needs it loses one turn and never gets stuck.
 
-use crate::rules::Lines;
+use crate::rules::{
+    Lines, READ_DEFAULT_LINES, READ_MAX_BYTES, READ_MAX_WHOLE_BYTES, SHELL_MAX_CHARS,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -61,7 +63,10 @@ impl Gates {
     /// Decides a read of `lines` of `file` (at `stamp`) by `agent` of `session`, and records
     /// it. `whole_gate`: the read is a whole read the gate may hold back for its outline. A
     /// read that would be held back goes ahead instead when `late()` says the hook has stopped
-    /// waiting, since it then runs.
+    /// waiting, since it then runs. A read that goes ahead is stored as `recorded`, what the
+    /// tool returns of it (a whole `Read` of a long file returns its first 2,000 lines; output
+    /// over the tool's limit is cut or refused, `None`: nothing is stored), while `lines`, what
+    /// it asked for, is what it is held back as and passes as when tried again.
     #[allow(clippy::too_many_arguments)]
     pub fn check(
         &self,
@@ -70,6 +75,7 @@ impl Gates {
         file: &str,
         stamp: Stamp,
         lines: Lines,
+        recorded: Option<Lines>,
         whole_gate: bool,
         now: Instant,
         late: impl Fn() -> bool,
@@ -118,15 +124,39 @@ impl Gates {
                 }
                 deny
             }
-            _ => {
-                f.read.push(lines);
-                let follow = std::mem::take(&mut f.after_whole).then_some(match lines {
-                    Lines::Whole => "gate-then-whole",
-                    _ => "gate-then-ranged",
-                });
-                Verdict::Pass(follow)
-            }
+            _ => f.pass(lines, recorded),
         }
+    }
+
+    /// Takes back a deny `check` gave for `lines` of `file` at `stamp` that the hook never
+    /// delivered (it stopped waiting before the answer was sent): the read ran, so it is stored as
+    /// gone ahead (`recorded`), as `check` would have with `late()` true. `whole`: the deny was
+    /// the whole read's. Returns that read's verdict; nothing when the file has changed since.
+    #[allow(clippy::too_many_arguments)]
+    pub fn undo(
+        &self,
+        session: &str,
+        agent: &str,
+        file: &str,
+        stamp: Stamp,
+        lines: Lines,
+        recorded: Option<Lines>,
+        whole: bool,
+    ) -> Option<Verdict> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let f = sessions
+            .get_mut(session)?
+            .files
+            .get_mut(&(agent.to_string(), file.to_string()))
+            .filter(|f| f.stamp == stamp)?;
+        let i = f.denied.iter().rposition(|d| *d == lines)?;
+        f.denied.remove(i);
+        // A whole read is held back only when none was since the file changed, so no read was
+        // waiting to be named before it.
+        if whole {
+            f.after_whole = false;
+        }
+        Some(f.pass(lines, recorded))
     }
 
     /// Drops everything remembered for `session`: after a clear or a compaction the session no
@@ -134,6 +164,19 @@ impl Gates {
     pub fn forget(&self, session: &str) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.remove(session);
+    }
+}
+
+impl File {
+    /// The read of `lines` goes ahead: stored as `recorded`, and named for the log when it is
+    /// the first since a held-back whole read.
+    fn pass(&mut self, lines: Lines, recorded: Option<Lines>) -> Verdict {
+        self.read.extend(recorded);
+        let follow = std::mem::take(&mut self.after_whole).then_some(match lines {
+            Lines::Whole => "gate-then-whole",
+            _ => "gate-then-ranged",
+        });
+        Verdict::Pass(follow)
     }
 }
 
@@ -168,6 +211,38 @@ fn covered(read: &[Lines], lines: Lines) -> bool {
             false
         }
     }
+}
+
+/// What a read of `lines` by `tool` that goes ahead returns of a file of `size` bytes and
+/// `total` lines, as far as the gate can tell from those (ninth audit G1, G2): a whole `Read` of
+/// a file over `READ_DEFAULT_LINES` lines returns its first 2,000; `None` when the tool cuts or
+/// refuses it: a `Read` over `READ_MAX_BYTES` (or whole over `READ_MAX_WHOLE_BYTES`), shell
+/// output over `SHELL_MAX_CHARS` (a byte is at most a character). A range is taken to hold the
+/// file's mean line length. Storing less only lets a repeat through, never holds one back.
+pub fn returned(tool: &str, lines: Lines, size: u64, total: u64) -> Option<Lines> {
+    let shown = match (tool, lines) {
+        ("Read", Lines::Whole) if total > READ_DEFAULT_LINES => Lines::Range(1, READ_DEFAULT_LINES),
+        _ => lines,
+    };
+    let room = match tool {
+        "Read" if lines == Lines::Whole && size > READ_MAX_WHOLE_BYTES => return None,
+        "Read" => READ_MAX_BYTES,
+        "Bash" | "PowerShell" => SHELL_MAX_CHARS,
+        _ => return Some(shown),
+    };
+    (estimate(shown, size, total) <= room).then_some(shown)
+}
+
+/// The bytes `lines` of a file of `size` bytes and `total` lines hold at its mean line length;
+/// `size` when the line count is unknown.
+fn estimate(lines: Lines, size: u64, total: u64) -> u64 {
+    let n = match lines {
+        _ if total == 0 => return size,
+        Lines::Whole => return size,
+        Lines::Range(a, b) => (b.min(total) + 1).saturating_sub(a.max(1)),
+        Lines::Tail(n) => n.min(total),
+    };
+    size.saturating_mul(n) / total
 }
 
 /// `lines` as the hook sends it: `"whole"`, `{"from": a, "to": b}` (`to` null for the end) or
@@ -221,6 +296,7 @@ mod tests {
             "/r/a.ts",
             stamp,
             lines,
+            Some(lines),
             whole_gate,
             Instant::now(),
             || false,
@@ -299,9 +375,128 @@ mod tests {
         assert_eq!(check(&g, "", V1, Lines::Whole, true), Verdict::DenyWhole);
         // A verdict the hook no longer waits for: the read runs, and is recorded as read.
         let g = Gates::default();
-        let late = |lines| g.check("s", "", "/r/a.ts", V1, lines, true, Instant::now(), || true);
+        let late = |lines| {
+            let now = Instant::now();
+            g.check(
+                "s",
+                "",
+                "/r/a.ts",
+                V1,
+                lines,
+                Some(lines),
+                true,
+                now,
+                || true,
+            )
+        };
         assert_eq!(late(Lines::Whole), Verdict::Pass(None));
         assert_eq!(check(&g, "", V1, Lines::Whole, true), Verdict::DenyRepeat);
+    }
+
+    /// Ninth audit G1 and S1: a whole `Read` of a file over 2,000 lines returns its first 2,000,
+    /// and is stored as those; it still passes as the held-back whole read when tried again.
+    /// G2: a read whose output the tool cuts or refuses is stored as nothing.
+    #[test]
+    fn a_read_is_stored_as_what_the_tool_returned() {
+        let g = Gates::default();
+        let first = Some(Lines::Range(1, 2000));
+        let read = |lines, recorded| {
+            let now = Instant::now();
+            g.check("s", "", "/r/a.ts", V1, lines, recorded, true, now, || false)
+        };
+        assert_eq!(read(Lines::Whole, first), Verdict::DenyWhole);
+        assert_eq!(
+            read(Lines::Whole, first),
+            Verdict::Pass(Some("gate-then-whole"))
+        );
+        assert_eq!(read(Lines::Whole, first), Verdict::Pass(None));
+        // Lines past 2,000 were never returned.
+        let past = Lines::Range(2001, 2100);
+        assert_eq!(read(past, Some(past)), Verdict::Pass(None));
+        assert_eq!(read(Lines::Range(1, 100), None), Verdict::DenyRepeat);
+        // Nothing stored: the same lines go ahead, every time.
+        let g = Gates::default();
+        let read = |lines| {
+            let now = Instant::now();
+            g.check("s", "", "/r/a.ts", V1, lines, None, false, now, || false)
+        };
+        let r = Lines::Range(300, 360);
+        for _ in 0..3 {
+            assert_eq!(read(Lines::Whole), Verdict::Pass(None));
+            assert_eq!(read(r), Verdict::Pass(None));
+        }
+    }
+
+    /// Ninth audit S3b: a deny the hook never delivered is taken back: the read ran, so it is
+    /// stored as gone ahead, and the next identical read is a repeat.
+    #[test]
+    fn an_undelivered_deny_is_taken_back() {
+        let g = Gates::default();
+        let w = Lines::Whole;
+        let undo = |lines, whole| g.undo("s", "", "/r/a.ts", V1, lines, Some(lines), whole);
+        assert_eq!(check(&g, "", V1, w, true), Verdict::DenyWhole);
+        assert_eq!(undo(w, true), Some(Verdict::Pass(None)));
+        assert_eq!(check(&g, "", V1, w, true), Verdict::DenyRepeat);
+        // A repeat deny taken back, after a held-back whole read: the read that ran is named.
+        let g = Gates::default();
+        let undo = |lines, whole| g.undo("s", "", "/r/a.ts", V1, lines, Some(lines), whole);
+        let r = Lines::Range(1, 40);
+        assert_eq!(check(&g, "", V1, r, true), Verdict::Pass(None));
+        assert_eq!(check(&g, "", V1, w, true), Verdict::DenyWhole);
+        assert_eq!(check(&g, "", V1, r, true), Verdict::DenyRepeat);
+        assert_eq!(
+            undo(r, false),
+            Some(Verdict::Pass(Some("gate-then-ranged")))
+        );
+        assert_eq!(check(&g, "", V1, r, true), Verdict::DenyRepeat);
+        // Nothing to take back: no such deny, another version of the file, another session.
+        assert_eq!(undo(Lines::Range(5, 9), false), None);
+        assert_eq!(g.undo("s", "", "/r/a.ts", V2, w, Some(w), true), None);
+        assert_eq!(g.undo("t", "", "/r/a.ts", V1, w, Some(w), true), None);
+    }
+
+    /// Ninth audit G1, G2: what each tool returns of a read, by Claude Code's documented limits.
+    #[test]
+    fn what_a_read_returns() {
+        let (w, r) = (Lines::Whole, Lines::Range);
+        // 20 KB in 600 lines: everything, from each tool.
+        for tool in ["Read", "Bash", "PowerShell", "Other"] {
+            assert_eq!(returned(tool, w, 20_000, 600), Some(w), "{tool}");
+        }
+        // 2,500 short lines: a whole Read returns the first 2,000; a shell `cat` all of it.
+        assert_eq!(returned("Read", w, 25_000, 2500), Some(r(1, 2000)));
+        assert_eq!(returned("Bash", w, 25_000, 2500), Some(w));
+        // The first 2,000 lines over Read's tokens: its first page only, so nothing.
+        assert_eq!(returned("Read", w, 50_000, 2500), None);
+        // 32 KB: whole from Read; over the shell's 30,000 characters, so nothing from `cat`; a
+        // range of it is small enough.
+        assert_eq!(returned("Read", w, 32_000, 600), Some(w));
+        assert_eq!(returned("Bash", w, 32_000, 600), None);
+        assert_eq!(returned("PowerShell", w, 32_000, 600), None);
+        assert_eq!(
+            returned("Bash", r(300, 360), 32_000, 600),
+            Some(r(300, 360))
+        );
+        assert_eq!(
+            returned("Bash", Lines::Tail(30), 32_000, 600),
+            Some(Lines::Tail(30))
+        );
+        assert_eq!(
+            returned("Bash", r(10, u64::MAX), 32_000, 600),
+            None,
+            "591 of 600 lines"
+        );
+        // Read: a range over its tokens is refused; a whole file over 256 KB too.
+        assert_eq!(returned("Read", r(1, 2000), 120_000, 3000), None);
+        assert_eq!(returned("Read", r(1, 400), 120_000, 3000), Some(r(1, 400)));
+        assert_eq!(returned("Read", w, 300_000, 1500), None);
+        // Past the end, nothing to read: kept as asked.
+        assert_eq!(
+            returned("Read", r(700, 900), 32_000, 600),
+            Some(r(700, 900))
+        );
+        // An unknown line count: the whole size.
+        assert_eq!(returned("Bash", r(1, 5), 40_000, 0), None);
     }
 
     #[test]

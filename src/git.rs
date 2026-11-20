@@ -518,6 +518,20 @@ fn clean_file(
     }))
 }
 
+/// Whether the working-tree file `path` is the blob `hash` as it is now: the blob of its git
+/// index entry when [`unchanged_blob`] finds the file is that entry, else by its bytes as they
+/// are. No filter or conversion runs (decision 0003), so a file git would convert (line endings)
+/// and that changed since its entry never is; nor is a file that cannot be read.
+pub fn file_is_blob(c: &Checkout, path: &str, hash: &Hash) -> Result<bool> {
+    if let Some(Unchanged::Stat(h) | Unchanged::Content(h)) = unchanged_blob(c, path)? {
+        return Ok(h == *hash);
+    }
+    let Ok(bytes) = std::fs::read(Path::new(&c.root).join(path)) else {
+        return Ok(false);
+    };
+    Ok(blob_hash(&bytes)? == *hash)
+}
+
 fn blob_hash(content: &[u8]) -> Result<Hash> {
     let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)?;
     hash_of(&id)

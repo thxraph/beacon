@@ -140,7 +140,7 @@ fn shell_search(cmd: &str) -> Option<Search<'_>> {
             i += 1;
         } else if takes_value(w) {
             i += 1;
-        } else if !(w.len() > 1 && w.starts_with('-')) {
+        } else if !is_option(w) {
             rest.push(w);
         }
     }
@@ -170,13 +170,16 @@ fn cd_targets(prefix: &str) -> Vec<&str> {
         .split(['\n', ';', '&', '|'])
         .filter_map(|seg| {
             let mut words = seg.split_whitespace();
-            let lead = words.next()?;
-            ["cd", "pushd", "Set-Location"]
-                .iter()
-                .any(|c| lead.eq_ignore_ascii_case(c))
-                .then(|| words.next().unwrap_or("~"))
+            is_cd(words.next()?).then(|| words.next().unwrap_or("~"))
         })
         .collect()
+}
+
+/// Whether a shell word is a `cd`-like command: `cd`, `pushd` or `Set-Location`, in any case.
+fn is_cd(w: &str) -> bool {
+    ["cd", "pushd", "Set-Location"]
+        .iter()
+        .any(|c| w.eq_ignore_ascii_case(c))
 }
 
 /// What a shell command line names, for the post-tool hook: the folders its `cd`-like segments
@@ -194,11 +197,7 @@ pub fn shell_args(cmd: &str) -> (Vec<String>, Vec<String>) {
         .split(['\n', ';', '&', '|'])
         .filter_map(|seg| {
             let mut words = shell_words(seg).into_iter();
-            let lead = words.next()?;
-            ["cd", "pushd", "Set-Location"]
-                .iter()
-                .any(|c| lead.eq_ignore_ascii_case(c))
-                .then(|| words.next().unwrap_or_else(|| "~".to_string()))
+            is_cd(&words.next()?).then(|| words.next().unwrap_or_else(|| "~".to_string()))
         })
         .collect();
     let args = shell_words(&cmd[start..end]).into_iter().skip(1).collect();
@@ -247,7 +246,8 @@ pub fn reads_whole(input: &Value) -> bool {
 }
 
 /// The file a call reads whole, as written: the built-in `Read` without `offset` and `limit`,
-/// or a shell command line that is one `cat` of one file (options such as `-n` are fine) and
+/// or a shell command line that is one `cat` of one file (in `Bash`, options such as `-n` are
+/// fine; in `PowerShell`, where `cat` is `Get-Content` and `-Tail:20` one word, none is) and
 /// nothing else: no other command, no pipe, no redirection.
 pub fn whole_read<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
     match tool {
@@ -259,6 +259,9 @@ pub fn whole_read<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
             }
             let words: Vec<&str> = cmd.split_whitespace().collect();
             if command_name(&words) != "cat" {
+                return None;
+            }
+            if tool == "PowerShell" && words[1..].iter().any(|w| w.starts_with('-')) {
                 return None;
             }
             let files: Vec<&str> = words[1..]
@@ -277,6 +280,20 @@ pub fn whole_read<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
 
 /// The lines the built-in `Read` returns when it is given no `limit`.
 pub const READ_DEFAULT_LINES: u64 = 2000;
+/// Claude Code's limits on what one call returns, from code.claude.com/docs/en/tools-reference
+/// ("Large files", "Output limits"), checked 2026-11-20. The built-in `Read` returns at most
+/// 25,000 tokens (`CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS`): a whole file over that gives its
+/// first page, a ranged read over it an error; and it refuses a whole file over 256 KB.
+pub const READ_MAX_TOKENS: u64 = 25_000;
+pub const READ_MAX_WHOLE_BYTES: u64 = 256 * 1024;
+/// The bytes `READ_MAX_TOKENS` is taken to hold: 1.5 a token, the floor decision 0045 sizes MCP
+/// answers by (Claude Code's tokenizer was not measured), so a read is never taken as whole
+/// when it was cut.
+pub const READ_MAX_BYTES: u64 = READ_MAX_TOKENS * 3 / 2;
+/// The characters of a command's output the shell tools give back inline (`BASH_MAX_OUTPUT_LENGTH`
+/// or `bashOutputMaxChars`, 30,000 by default); past that the agent gets a file's path and the
+/// first 2,000 characters.
+pub const SHELL_MAX_CHARS: u64 = 30_000;
 
 /// The part of a file a read takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +321,11 @@ pub struct FileRead {
 /// the whole file), or a shell command line that is `cd`-like segments joined by `&&` or `;`
 /// and then one `cat [options] FILE` (the whole file), `head [-n N | -N] FILE`,
 /// `tail [-n N | -N | -n +K] FILE` or `sed -n 'X,Yp' FILE` (also `Xp`, `X,$p`), with nothing
-/// after it: no pipe, redirection, background `&`, substitution or second command.
+/// after it: no pipe, redirection, background `&`, substitution or second command. In `Bash`, a
+/// backslash outside quotes is none (bash drops it, so the path is not the one written). The
+/// `PowerShell` tool has no `head`, `tail` or `sed`, and Windows PowerShell no `&&`: there only
+/// `cat`, `Get-Content`, `gc` or `type` of one file with no option, after `cd`-like segments
+/// joined by `;`.
 pub fn file_read(tool: &str, input: &Value) -> Option<FileRead> {
     match tool {
         "Read" => {
@@ -328,19 +349,15 @@ pub fn file_read(tool: &str, input: &Value) -> Option<FileRead> {
                 lines,
             })
         }
-        "Bash" | "PowerShell" => shell_read(input["command"].as_str()?),
+        "Bash" => shell_read(input["command"].as_str()?, false),
+        "PowerShell" => shell_read(input["command"].as_str()?, true),
         _ => None,
     }
 }
 
-fn shell_read(cmd: &str) -> Option<FileRead> {
-    let segments = plain_segments(cmd)?;
+fn shell_read(cmd: &str, powershell: bool) -> Option<FileRead> {
+    let segments = plain_segments(cmd, powershell)?;
     let (last, before) = segments.split_last()?;
-    let is_cd = |w: &str| {
-        ["cd", "pushd", "Set-Location"]
-            .iter()
-            .any(|c| w.eq_ignore_ascii_case(c))
-    };
     let mut cd = Vec::new();
     for seg in before {
         match shell_words(seg).as_slice() {
@@ -353,6 +370,11 @@ fn shell_read(cmd: &str) -> Option<FileRead> {
     let lead = words.first()?;
     let args = &words[1..];
     let (lines, path) = match command_name(&[lead.as_str()]).as_str() {
+        "cat" | "get-content" | "gc" | "type" if powershell => match args {
+            [one] if !one.starts_with('-') => (Lines::Whole, one),
+            _ => return None,
+        },
+        _ if powershell => return None,
         "cat" => {
             let files: Vec<&String> = args.iter().filter(|w| !is_option(w)).collect();
             match files[..] {
@@ -391,6 +413,15 @@ fn is_option(w: &str) -> bool {
     w.len() > 1 && w.starts_with('-')
 }
 
+/// A line number or count written in ASCII digits only: `u64::from_str` also takes a leading
+/// `+`, which in `sed -n '3,+5p'` (GNU: 5 lines after line 3) or `tail -+5` means something else.
+fn number(v: &str) -> Option<u64> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse().ok()
+}
+
 /// What `head` or `tail` was asked for: a line count, or (`tail -n +K`) from line `K` on.
 enum Count {
     Lines(u64),
@@ -402,8 +433,8 @@ enum Count {
 /// (`-c` counts bytes, `-f` follows) gives `None`.
 fn count_and_file(args: &[String]) -> Option<(Count, &String)> {
     let parse = |v: &str| match v.strip_prefix('+') {
-        Some(k) => k.parse().ok().map(Count::From),
-        None => v.parse().ok().map(Count::Lines),
+        Some(k) => number(k).map(Count::From),
+        None => number(v).map(Count::Lines),
     };
     let mut count = Count::Lines(10);
     let mut file = None;
@@ -420,7 +451,7 @@ fn count_and_file(args: &[String]) -> Option<(Count, &String)> {
         } else if w == "-q" || w == "-v" {
             // File name headers off or on: the lines read are the same.
         } else if let Some(v) = w.strip_prefix('-').filter(|_| is_option(w)) {
-            count = Count::Lines(v.parse().ok()?);
+            count = Count::Lines(number(v)?);
         } else if file.replace(w).is_some() {
             return None;
         }
@@ -454,18 +485,19 @@ fn sed_print(args: &[String]) -> Option<(Lines, &String)> {
     }
     let body = script?.strip_suffix('p')?;
     let (from, to) = body.split_once(',').unwrap_or((body, body));
-    let start: u64 = from.parse().ok().filter(|&n| n > 0)?;
+    let start = number(from).filter(|&n| n > 0)?;
     let end = match to {
         "$" => u64::MAX,
-        n => n.parse().ok().filter(|&n| n >= start)?,
+        n => number(n).filter(|&n| n >= start)?,
     };
     Some((Lines::Range(start, end), file?))
 }
 
 /// The segments of a command line joined by `&&` or `;`, outside quotes; `None` when it holds,
 /// outside single quotes, anything that runs or redirects more: `|`, `>`, `<`, a lone `&`, a
-/// newline, a backtick or `$(`.
-fn plain_segments(cmd: &str) -> Option<Vec<&str>> {
+/// newline, a backtick or `$(`. For `powershell`, `&&` (a parse error in Windows PowerShell)
+/// gives `None`; otherwise (bash) a backslash outside quotes does.
+fn plain_segments(cmd: &str, powershell: bool) -> Option<Vec<&str>> {
     let bytes = cmd.as_bytes();
     let mut out = Vec::new();
     let (mut start, mut i) = (0, 0);
@@ -477,7 +509,7 @@ fn plain_segments(cmd: &str) -> Option<Vec<&str>> {
             (Some(b'"'), b'$') if bytes.get(i + 1) == Some(&b'(') => return None,
             (Some(_), _) => {}
             (None, b'"' | b'\'') => quote = Some(b),
-            (None, b'&') if bytes.get(i + 1) == Some(&b'&') => {
+            (None, b'&') if bytes.get(i + 1) == Some(&b'&') && !powershell => {
                 out.push(&cmd[start..i]);
                 i += 1;
                 start = i + 1;
@@ -487,6 +519,7 @@ fn plain_segments(cmd: &str) -> Option<Vec<&str>> {
                 start = i + 1;
             }
             (None, b'|' | b'>' | b'<' | b'&' | b'\n' | b'\r' | b'`') => return None,
+            (None, b'\\') if !powershell => return None,
             (None, b'$') if bytes.get(i + 1) == Some(&b'(') => return None,
             _ => {}
         }
@@ -852,6 +885,93 @@ mod tests {
         }
         // Inside single quotes a `|`, `;` or `$` is the script's.
         assert_eq!(read("cat 'a|b.ts'"), s("a|b.ts", &[], whole));
+    }
+
+    /// Ninth audit G3, G4: the `PowerShell` tool has no `head`, `tail` or `sed`, Windows
+    /// PowerShell no `&&`, and its `cat` (`Get-Content`) fails on `-n` and binds `-Tail:20` as
+    /// one word: only `cat`, `Get-Content`, `gc` or `type` of one file with no option is a read,
+    /// after `cd`-like segments joined by `;`.
+    #[test]
+    fn g3_g4_powershell_reads_only_get_content_of_one_file() {
+        let ps = |c: &str| {
+            file_read("PowerShell", &json!({ "command": c })).map(|r| (r.path, r.cd, r.lines))
+        };
+        let whole = |p: &str, cd: &[&str]| {
+            let cd = cd.iter().map(|d| d.to_string()).collect();
+            Some((p.to_string(), cd, Lines::Whole))
+        };
+        assert_eq!(ps("cat a.ts"), whole("a.ts", &[]));
+        assert_eq!(ps("Get-Content 'src/a b.ts'"), whole("src/a b.ts", &[]));
+        assert_eq!(ps("gc a.ts"), whole("a.ts", &[]));
+        assert_eq!(ps("type a.ts"), whole("a.ts", &[]));
+        assert_eq!(ps(r"cat D:\r\a.ts"), whole(r"D:\r\a.ts", &[]));
+        assert_eq!(
+            ps("Set-Location x; cd y; cat a.ts"),
+            whole("a.ts", &["x", "y"])
+        );
+        for cmd in [
+            "head -n 5 a.ts",
+            "tail -5 a.ts",
+            "sed -n 1,5p a.ts",
+            "cd x && cat a.ts",
+            "cat -n a.ts",
+            "cat a.ts -Tail:20",
+            "cat -TotalCount:50 a.ts",
+            "Get-Content -Path a.ts",
+            "Get-Content a.ts -Raw",
+            "cat a.ts b.ts",
+        ] {
+            assert_eq!(ps(cmd), None, "{cmd}");
+        }
+        // Bash's `type` tells what a name is; it reads nothing.
+        assert_eq!(file_read("Bash", &json!({"command": "type a.ts"})), None);
+        // The whole read of the shared rules: no option in PowerShell, as before in Bash.
+        let ps_whole =
+            |c: &str| whole_read("PowerShell", &json!({ "command": c })).map(str::to_string);
+        assert_eq!(ps_whole("cat a.ts").as_deref(), Some("a.ts"));
+        assert_eq!(ps_whole("cat a.ts -Tail:20"), None);
+        assert_eq!(ps_whole("cat -TotalCount:50 a.ts"), None);
+        assert_eq!(ps_whole("cat -n a.ts"), None);
+        let bash = json!({"command": "cat -n a.ts"});
+        assert_eq!(whole_read("Bash", &bash), Some("a.ts"));
+    }
+
+    /// Ninth audit G5: line numbers and counts are ASCII digits; `sed -n '3,+5p'` (GNU: lines 3
+    /// to 8) and `tail -+5` (obsolete: from line 5) are not read as lines 3-5 and the last 5.
+    #[test]
+    fn g5_numbers_are_digits_only() {
+        let read = |c: &str| file_read("Bash", &json!({ "command": c })).map(|r| r.lines);
+        for cmd in [
+            "sed -n '3,+5p' a.ts",
+            "sed -n '+3p' a.ts",
+            "sed -n '3,-5p' a.ts",
+            "tail -+5 a.ts",
+            "head -n ++5 a.ts",
+            "head --lines=+5 a.ts",
+            "tail -n +-5 a.ts",
+        ] {
+            assert_eq!(read(cmd), None, "{cmd}");
+        }
+        assert_eq!(read("tail -n +5 a.ts"), Some(Lines::Range(5, u64::MAX)));
+        assert_eq!(read("head -5 a.ts"), Some(Lines::Range(1, 5)));
+    }
+
+    /// Ninth audit G6: bash drops a backslash outside quotes, so `cat D:\r\a.ts` reads
+    /// `D:ra.ts`; quoted, the backslashes stay.
+    #[test]
+    fn g6_bash_backslashes_outside_quotes_are_no_read() {
+        let read = |c: &str| file_read("Bash", &json!({ "command": c })).map(|r| (r.path, r.cd));
+        assert_eq!(read(r"cat D:\r\a.ts"), None);
+        assert_eq!(read(r"cd D:\r && cat a.ts"), None);
+        assert_eq!(read(r"head -n 5 src\a.ts"), None);
+        assert_eq!(
+            read(r#"cat "D:\r\a.ts""#),
+            Some((r"D:\r\a.ts".into(), vec![]))
+        );
+        assert_eq!(
+            read(r"cd 'D:\r' && cat 'src\a.ts'"),
+            Some((r"src\a.ts".into(), vec![r"D:\r".to_string()]))
+        );
     }
 
     #[test]

@@ -200,9 +200,12 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // the worktree is brought up to date after the answer instead.
     let mut unviewed = false;
     let mut outline = None;
+    // A read the gate is asked about is recorded even when the hook has stopped waiting, since
+    // it then runs (ninth audit S3a): its outline gives the line count it is recorded by.
+    let gating = params["gate"].as_bool() == Some(true) && matches!(ask, Ask::Path(..));
     let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
         let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
-        if late() {
+        if late() && !gating {
             return Ok(None);
         }
         Ok(match (&ask, code) {
@@ -229,7 +232,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // A worktree with no view yet: the file is hashed with the store's lock released, and the
     // lock taken again only to look the hash up.
     if let (Ask::Path(rel, _), true) = (&ask, unviewed)
-        && let Some(hash) = unviewed_hash(&checkout, rel, late)?
+        && let Some(hash) = unviewed_hash(&checkout, rel, || late() && !gating)?
     {
         outline = ops.with_inner(|inner| blob_outline(&inner.store, &hash))?;
     }
@@ -499,6 +502,8 @@ pub(crate) enum ReadNote {
 pub(crate) struct Outline {
     lines: usize,
     symbols: Vec<StoredSymbol>,
+    /// The blob it was read from.
+    hash: git::Hash,
 }
 
 /// The outline of `path` for a whole read's note or the read gate, when it is an indexed code
@@ -577,7 +582,11 @@ fn blob_outline(store: &Store, hash: &git::Hash) -> Result<Option<Outline>> {
         _ => return Ok(None),
     };
     let symbols = store::symbols_of(store, blob)?;
-    Ok(Some(Outline { lines, symbols }))
+    Ok(Some(Outline {
+        lines,
+        symbols,
+        hash: *hash,
+    }))
 }
 
 /// The text of a read note for `path` of `lines` lines and `symbols` (in file order), naming
@@ -587,15 +596,37 @@ fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) ->
     outline_text(path, shown, lines, symbols, READ_SYMBOLS, NOTE_MAX)
 }
 
-/// The reason the read gate gives for holding back the first whole read of `path`: the read
-/// note's text naming up to `DENY_SYMBOLS` symbols, and what to do instead, within `DENY_MAX`
-/// bytes; `None` when there is no symbol to name.
-fn deny_whole_text(path: &str, shown: &str, o: &Outline) -> Option<String> {
+/// The reason the read gate gives for holding back the first whole read of `path` by `tool`:
+/// the read note's text naming up to `DENY_SYMBOLS` symbols, and what to do instead, within
+/// `DENY_MAX` bytes; `None` when there is no symbol to name. `whole`: the tool returns all of
+/// the file; when it does not, the reason says what the same read tried again returns.
+fn deny_whole_text(
+    path: &str,
+    shown: &str,
+    o: &Outline,
+    tool: &str,
+    whole: bool,
+) -> Option<String> {
+    let again = match (whole, tool) {
+        (true, _) => {
+            "If you really need all of it, read the whole file again: the same read goes ahead \
+             the second time."
+        }
+        (false, "Read") => {
+            "The same read tried again goes ahead, but Read returns only the start of a file \
+             this large (at most 2,000 lines and 25,000 tokens; nothing of a file over 256 KB): \
+             read the rest with offset and limit."
+        }
+        (false, _) => {
+            "The same read tried again goes ahead, but the shell keeps at most 30,000 characters \
+             of a command's output, and this file is larger: read it in parts with Read's offset \
+             and limit."
+        }
+    };
     let advice = format!(
         "Beacon held back this whole read to save context. Read the ranges you need with \
          Beacon's read ({shown}#<symbol> or {shown}:<start>-<end>) or with Read's offset and \
-         limit. If you really need all of it, read the whole file again: the same read goes \
-         ahead the second time."
+         limit. {again}"
     );
     let room = DENY_MAX.checked_sub(advice.len() + 1)?;
     let outline = outline_text(path, shown, o.lines, &o.symbols, DENY_SYMBOLS, room)?;
@@ -620,6 +651,12 @@ fn deny_repeat_text(shown: &str, lines: crate::rules::Lines) -> String {
 /// `gate-repeat`, `gate-then-whole`, `gate-then-ranged`). `None` when the gate does not apply:
 /// the hook did not ask for it (an older hook, or an agent whose definition cannot call
 /// Beacon's tools), the request names no lines, or the file cannot be read.
+///
+/// A read that goes ahead is recorded as what the tool returns of it (`gate::returned`). A
+/// whole read is held back for its outline only when the outline's blob is the file on disk
+/// (ninth audit S2): after an edit the view may still hold the old content, whose line numbers
+/// would send the agent to the wrong lines. A deny the hook stopped waiting for while its row was
+/// written is taken back, row and all (S3b): the read runs.
 #[allow(clippy::too_many_arguments)]
 fn gate(
     ops: &Ops,
@@ -638,8 +675,16 @@ fn gate(
     let lines = crate::gate::from_value(&params["range"])?;
     let full = format!("{}/{rel}", checkout.root);
     let stamp = crate::gate::stamp(Path::new(&full))?;
+    let tool = params["tool"].as_str().unwrap_or_default();
+    let recorded = crate::gate::returned(tool, lines, stamp.0, o.lines as u64);
     let whole = match method {
-        "hint" => deny_whole_text(rel, shown, o),
+        "hint"
+            if lines == crate::rules::Lines::Whole
+                && !late()
+                && git::file_is_blob(checkout, rel, &o.hash).unwrap_or(false) =>
+        {
+            deny_whole_text(rel, shown, o, tool, recorded == Some(lines))
+        }
         _ => None,
     };
     let agent = params["agent"].as_str();
@@ -649,6 +694,7 @@ fn gate(
         &full,
         stamp,
         lines,
+        recorded,
         whole.is_some(),
         Instant::now(),
         late,
@@ -661,21 +707,49 @@ fn gate(
         (crate::gate::Verdict::Pass(Some(follow)), _) => (follow, None),
         _ => return Some(Value::Null),
     };
-    let tool = params["tool"].as_str().unwrap_or_default();
-    let bytes = reason.as_ref().map(String::len);
-    let _ = ops.with_state(|state| {
-        crate::hook::record(
-            state,
+    let log = |action: &str, bytes: Option<usize>| {
+        ops.with_state(|state| {
+            crate::hook::record(
+                state,
+                session,
+                checkout,
+                tool,
+                action,
+                Some(rel),
+                bytes,
+                agent,
+            )?;
+            Ok(state.conn().last_insert_rowid())
+        })
+    };
+    let row = log(action, reason.as_ref().map(String::len));
+    let Some(reason) = reason else {
+        return Some(Value::Null);
+    };
+    if late() {
+        if let Ok(row) = row {
+            let _ = ops.with_state(|state| {
+                state
+                    .conn()
+                    .execute("DELETE FROM touch WHERE rowid = ?1", [row])?;
+                Ok(())
+            });
+        }
+        let undone = ops.gates.undo(
             session,
-            checkout,
-            tool,
-            action,
-            Some(rel),
-            bytes,
-            agent,
-        )
-    });
-    Some(reason.map_or(Value::Null, |r| serde_json::json!({ "deny": r })))
+            agent.unwrap_or_default(),
+            &full,
+            stamp,
+            lines,
+            recorded,
+            action == "gate-whole",
+        );
+        if let Some(crate::gate::Verdict::Pass(Some(follow))) = undone {
+            let _ = log(follow, None);
+        }
+        return Some(Value::Null);
+    }
+    Some(serde_json::json!({ "deny": reason }))
 }
 
 /// A read note's text for `path` of `lines` lines and `symbols`, naming at most `most` symbols
