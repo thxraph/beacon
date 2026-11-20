@@ -1414,10 +1414,7 @@ fn ranking_scores_a_batch_as_one_call() {
     // Every call is replayed, each batch's calls too.
     assert_eq!(v["replays"], json!(10));
 
-    let out = misses(
-        &home,
-        &["--ranking", "--logs", &logs.to_string_lossy().into_owned()],
-    );
+    let out = misses(&home, &["--ranking", "--logs", &logs.to_string_lossy()]);
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     for want in [
