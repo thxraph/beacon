@@ -88,24 +88,29 @@ pub fn handle(state: &State, c: &Checkout, r: &Request, now: i64) -> Result<Stri
         bail!("a note needs a kind (decision, dead-end or handoff), list or delete");
     };
     let kind = Kind::parse(kind)?;
-    match (&r.text, kind) {
-        (None, Kind::Handoff) if r.module.is_none() => {
-            Ok(match resume_block(state, c, budget, now)? {
-                Some(block) => block,
-                None => format!("no handoff saved for branch {}", git::branch(c)?),
-            })
-        }
+    let mut module = r.module.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    // A handoff is for the branch: a module given with it is dropped, saying so (decision 0045).
+    let dropped = match module.take_if(|_| kind == Kind::Handoff) {
+        Some(m) => format!("a handoff is for the whole branch; module {m} left out\n"),
+        None => String::new(),
+    };
+    let answer = match (&r.text, kind) {
+        (None, Kind::Handoff) => match resume_block(state, c, budget, now)? {
+            Some(block) => block,
+            None => format!("no handoff saved for branch {}", git::branch(c)?),
+        },
         (text, _) => save(
             state,
             c,
             kind,
             text.as_deref().unwrap_or_default(),
-            r.module.as_deref(),
+            module,
             r.pointers.as_deref().unwrap_or_default(),
             budget,
             now,
-        ),
-    }
+        )?,
+    };
+    Ok(dropped + &answer)
 }
 
 /// Saves a note and returns what `beacon note` prints: a confirmation, or for a handoff the

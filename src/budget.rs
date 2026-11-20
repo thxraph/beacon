@@ -8,6 +8,12 @@ pub fn tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
 
+/// `budget` held to `cap` when a call has one: the MCP process sends the largest budget that
+/// fits Claude Code's limit, applied after each tool's default (decision 0045).
+pub fn capped(budget: usize, cap: Option<usize>) -> usize {
+    cap.map_or(budget, |c| budget.min(c))
+}
+
 /// `head` (left out when empty) and then `lines`, one per line, added in order while the
 /// estimated tokens stay within `budget`, always at least one of `lines`. If any were cut, a
 /// last line says how many: `… N more left out (budget B)`.

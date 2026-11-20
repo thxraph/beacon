@@ -258,6 +258,19 @@ fn picks_the_schema_file_with_the_most_tables() {
     assert_eq!(p.schema.source.as_deref(), Some("db/schema.sql"));
     let p = propose("schema-few", &[("db/schema.sql", &tables(4))]);
     assert!(p.schema.source.is_none());
+    // Only what schema discovery reads as a dump: not a migration, a vendored copy or a test
+    // fixture (second look LL5), and names such as `DatabaseSchema.sql` (LL4).
+    let p = propose(
+        "schema-not-migration",
+        &[
+            ("migrations/000001_initial_schema.up.sql", &ten),
+            ("vendor/acme/schema.sql", &ten),
+            ("tests/fixtures/schema.sql", &ten),
+        ],
+    );
+    assert!(p.schema.source.is_none());
+    let p = propose("schema-camel", &[("db/DatabaseSchema.sql", &six)]);
+    assert_eq!(p.schema.source.as_deref(), Some("db/DatabaseSchema.sql"));
 }
 
 #[test]

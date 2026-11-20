@@ -49,6 +49,64 @@ pub fn module_of<'a>(modules: &'a [Module], path: &str) -> Option<&'a Module> {
         .map(|(_, m)| m)
 }
 
+/// `name` read as a repo-relative folder path: `\` as `/`, without a leading `./` or `/` and a
+/// trailing `/`; `None` when nothing is left.
+pub fn folder(name: &str) -> Option<String> {
+    let path = name.trim().replace('\\', "/");
+    let path = path.strip_prefix("./").unwrap_or(&path);
+    let path = path.trim_matches('/');
+    (!path.is_empty() && path != ".").then(|| path.to_string())
+}
+
+/// Whether `path` is a file under the folder `dir` (as [`folder`] gives it).
+pub fn under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The module with `dir` (as [`folder`] gives it) among its member folders.
+pub fn with_folder<'a>(modules: &'a [Module], dir: &str) -> Option<&'a Module> {
+    modules
+        .iter()
+        .find(|m| m.members.iter().any(|p| p.strip_suffix('/') == Some(dir)))
+}
+
+/// The module whose name is closest to `name`, if one is (decision 0045). Names are compared
+/// ignoring case with `-` and `_` the same and `\` read as `/`. First the modules whose whole
+/// name equals it; else those where the last `/` segment of either equals the other or its
+/// last segment (`web` and `apps/web` match `web` and `@shop/web`). The rank that finds
+/// modules must find exactly one.
+pub fn close<'a>(modules: &'a [Module], name: &str) -> Option<&'a Module> {
+    let forms = |s: &str| {
+        let whole = s.trim().replace('\\', "/");
+        let whole = whole.trim_matches('/').to_lowercase().replace('_', "-");
+        let last = whole.rsplit('/').next().unwrap_or_default().to_string();
+        [whole, last]
+    };
+    let want = forms(name);
+    let one = |found: Vec<&'a Module>| match found.as_slice() {
+        [m] => Some(Some(*m)),
+        [] => None,
+        _ => Some(None),
+    };
+    let whole: Vec<&Module> = modules
+        .iter()
+        .filter(|m| !want[0].is_empty() && forms(&m.name)[0] == want[0])
+        .collect();
+    if let Some(found) = one(whole) {
+        return found;
+    }
+    let near: Vec<&Module> = modules
+        .iter()
+        .filter(|m| {
+            forms(&m.name)
+                .iter()
+                .any(|f| !f.is_empty() && want.contains(f))
+        })
+        .collect();
+    one(near).flatten()
+}
+
 /// For each path, the index of the module `module_of` gives it, worked out once for a whole
 /// view: scanning every member per file is too slow when test patterns add thousands of
 /// single-file members.

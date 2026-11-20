@@ -47,6 +47,7 @@ fn ask(store: &Store, c: &Checkout, repo: &Repo, graph: &Graph, target: &str) ->
     let t = Target {
         target: target.to_string(),
         budget: None,
+        ..Default::default()
     };
     impact(store, c, repo, graph, &t).unwrap()
 }
@@ -548,6 +549,7 @@ fn more_than_twenty_tests() {
     let t = Target {
         target: "src/many.ts".into(),
         budget: Some(5000),
+        ..Default::default()
     };
     let out = impact(&store, &c, &r, &graph, &t).unwrap();
     let lines: Vec<&str> = out.lines().collect();
@@ -592,6 +594,7 @@ fn the_budget_cut_keeps_the_tests_and_the_run_line() {
     let t = Target {
         target: "src/core.ts".into(),
         budget: Some(150),
+        ..Default::default()
     };
     let out = impact(&store, &c, &r, &graph, &t).unwrap();
     assert!(beacon::budget::tokens(&out) <= 150, "{out}");

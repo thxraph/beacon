@@ -3,7 +3,7 @@
 
 use crate::budget::cut;
 use crate::git::Checkout;
-use crate::locate::{PICKED_BONUS, Query, Scope, TEXT_PER_FILE, one_word, scope, worktree};
+use crate::locate::{PICKED_BONUS, Query, Scope, TEXT_PER_FILE, noted, one_word, scope, worktree};
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSection};
@@ -26,6 +26,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         by_blob,
         long,
         picked,
+        note,
         head,
     } = scope(store, checkout, repo, q, "docs")?;
     let whole = q.text.trim();
@@ -181,7 +182,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     crate::trace::add("hits", ranked.len());
     lap.lap("score");
     if ranked.is_empty() {
-        return Ok(format!("nothing found for \"{whole}\""));
+        return Ok(noted(&note, format!("nothing found for \"{whole}\"")));
     }
     let lines = ranked.iter().map(|(_, c)| {
         let (f, s) = (&files[c.file], &c.section);

@@ -15,6 +15,63 @@ pub const ROUTING_RULE: &str = include_str!("../assets/routing-rule.md");
 /// server uses are the same in all of them.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// Claude Code's limit on one MCP tool answer, in its tokens, unless `MAX_MCP_OUTPUT_TOKENS`
+/// sets another; over it the session gets an error instead of the answer.
+const OUTPUT_LIMIT: usize = 25_000;
+
+/// Bytes per Claude Code token an answer is sized by, as a fraction: 3 / 2. Two `read`
+/// answers of source code, 62,423 and 138,745 characters, were refused at the 25,000 limit, so
+/// code ran at 2.5 characters a token or fewer; text dense in digits, punctuation, hex or
+/// base64 (lock files, hashes, number columns) runs nearer 1.5. A character is at least a
+/// byte, so the bytes bound the characters (decision 0045, seventh audit P1).
+const BYTES_PER_TOKEN: (usize, usize) = (3, 2);
+
+/// Claude Code's limit: `MAX_MCP_OUTPUT_TOKENS` when set to a positive number, else
+/// [`OUTPUT_LIMIT`], read on each call.
+fn output_limit() -> usize {
+    std::env::var("MAX_MCP_OUTPUT_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(OUTPUT_LIMIT)
+}
+
+/// The bytes an answer may take over MCP: the limit at [`BYTES_PER_TOKEN`].
+fn answer_room(limit: usize) -> usize {
+    limit.saturating_mul(BYTES_PER_TOKEN.0) / BYTES_PER_TOKEN.1
+}
+
+/// The largest budget a tool gets over MCP, in Beacon's tokens (bytes / 4), sent with every
+/// call as `cap` and applied after the tool's default: nine tenths of the room, leaving the
+/// rest to headers and cut notes the tools add past their budget.
+fn budget_cap(room: usize) -> usize {
+    room / 10 * 9 / 4
+}
+
+/// `text` cut at the last whole line that leaves room for a last line saying so, when it is
+/// longer than `room` bytes: a last resort, which the cap sent to the daemon should make
+/// unreachable. Lines after the cut may count as sent for `read`'s session dedup, so for `read`
+/// the note says to pass `again`; no other tool takes it (second look LL2).
+fn fit(text: String, room: usize, limit: usize, tool: &str) -> String {
+    if text.len() <= room {
+        return text;
+    }
+    let again = if tool == "read" {
+        "ask again with again=true, or "
+    } else {
+        "ask "
+    };
+    let note = format!(
+        "\n… cut here, at {room} bytes, to fit Claude Code's limit of {limit} tokens; the rest was not sent: {again}for less (a line range, a #section, a symbol or a smaller budget)"
+    );
+    let mut end = room.saturating_sub(note.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = text[..end].rfind('\n').unwrap_or(end);
+    text[..end].to_string() + &note
+}
+
 /// The tool definitions the model sees.
 pub fn tools() -> Value {
     json!({"tools": [
@@ -304,11 +361,28 @@ impl Server {
         if id.is_some() || self.given {
             request["call"] = json!({"id": id, "input": args});
         }
+        // Within Claude Code's limit for an answer (decision 0045): each tool holds its budget
+        // to `cap` and cuts itself; the CLI keeps its budgets.
+        let limit = output_limit();
+        let room = answer_room(limit);
+        let cap = budget_cap(room);
+        request["cap"] = json!(cap);
+        // A budget asked for over the cap is lowered by the tool; the answer says so.
+        let lowered = match request["budget"].as_u64() {
+            Some(asked) if asked > cap as u64 => format!(
+                "budget {asked} lowered to {cap}, the most an answer over MCP gets within Claude Code's limit of {limit} tokens\n"
+            ),
+            _ => String::new(),
+        };
         let result = match self.forward(name, request) {
-            Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
-            Err(e) => {
-                json!({"content": [{"type": "text", "text": format!("{e:#}")}], "isError": true})
+            Ok(text) => {
+                let text = fit(lowered + &text, room, limit, name);
+                json!({"content": [{"type": "text", "text": text}]})
             }
+            Err(e) => json!({
+                "content": [{"type": "text", "text": fit(format!("{e:#}"), room, limit, name)}],
+                "isError": true
+            }),
         };
         Ok(result)
     }
@@ -363,6 +437,31 @@ mod tests {
             VERSIONS[0]
         );
         assert_eq!(initialize(None, true)["protocolVersion"], VERSIONS[0]);
+    }
+
+    #[test]
+    fn the_last_resort_cut_keeps_whole_lines_within_the_room_and_says_where() {
+        assert_eq!(answer_room(25_000), 37_500);
+        assert_eq!(budget_cap(37_500), 8_437);
+        let text: String = (0..2_000).map(|i| format!("line {i:04} é\n")).collect();
+        let out = fit(text.clone(), 6_000, 4_000, "read");
+        assert!(out.len() <= 6_000, "{}", out.len());
+        let (body, note) = out.rsplit_once('\n').unwrap();
+        assert!(
+            text.starts_with(&format!("{body}\n")),
+            "cut on a whole line"
+        );
+        assert_eq!(
+            note,
+            "… cut here, at 6000 bytes, to fit Claude Code's limit of 4000 tokens; the rest was not sent: ask again with again=true, or for less (a line range, a #section, a symbol or a smaller budget)"
+        );
+        assert_eq!(fit("short".into(), 6_000, 4_000, "read"), "short");
+        // Only `read` takes `again`.
+        let out = fit(text, 6_000, 4_000, "pack");
+        assert!(
+            out.ends_with("the rest was not sent: ask for less (a line range, a #section, a symbol or a smaller budget)"),
+            "{out}"
+        );
     }
 
     #[test]

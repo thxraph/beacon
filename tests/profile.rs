@@ -454,11 +454,11 @@ fn locate_inside_a_module() {
     // A file under no module is never returned with --module.
     let none = locate(&store, &c, &repo, &in_module("cartHelper", "catalog")).unwrap();
     assert_eq!(none, "nothing found for \"cartHelper\"");
+    // An unknown name answers for the whole repo, saying so (decision 0045).
+    let out = locate(&store, &c, &repo, &in_module("cart", "nope")).unwrap();
     assert_eq!(
-        locate(&store, &c, &repo, &in_module("cart", "nope"))
-            .unwrap_err()
-            .to_string(),
-        "no module named nope; modules: audit, cart, catalog, command_center, pricing"
+        out.lines().next().unwrap(),
+        "no module named nope; answered for the whole repo (modules: audit, cart, catalog, command_center, pricing)"
     );
 }
 
@@ -508,11 +508,10 @@ fn a_repo_without_modules_answers_as_before() {
         locate(&store, &c, &repo, &query("cart command")).unwrap(),
         before
     );
+    let out = locate(&store, &c, &repo, &in_module("cart", "cart")).unwrap();
     assert_eq!(
-        locate(&store, &c, &repo, &in_module("cart", "cart"))
-            .unwrap_err()
-            .to_string(),
-        "this repo has no modules (no profile with a module adapter)"
+        out.lines().next().unwrap(),
+        "this repo has no modules (no profile with a module adapter); answered for the whole repo"
     );
 }
 

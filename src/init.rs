@@ -432,22 +432,18 @@ fn manifest_modules(tree: &Tree) -> Option<String> {
     Some(out)
 }
 
-/// The tracked `.sql` file named like a schema with the most `CREATE TABLE` statements, if it
-/// holds at least five.
+/// The tracked file discovery reads as a dump candidate (`schema::dump_candidate`: dump-named,
+/// outside migration, vendored, generated, test and fixture folders) with the most `CREATE TABLE`
+/// statements, if it holds at least five: the rule `schema` discovery uses, with a higher floor.
 fn schema(tree: &Tree) -> Option<String> {
-    let mut best: Option<(usize, &String)> = None;
-    for f in &tree.files {
-        let file = f.rsplit('/').next().unwrap_or(f).to_lowercase();
-        if !file.ends_with(".sql") || !file.contains("schema") {
-            continue;
-        }
-        let Some(text) = tree.text(f) else { continue };
-        let n = crate::schema::parse(&text).table_count();
-        if n >= 5 && best.is_none_or(|(b, _)| n > b) {
-            best = Some((n, f));
-        }
-    }
-    best.map(|(_, f)| f.clone())
+    let found: Vec<(&String, String)> = tree
+        .files
+        .iter()
+        .filter(|f| crate::schema::dump_candidate(f))
+        .filter_map(|f| Some((f, tree.text(f)?)))
+        .collect();
+    let i = crate::schema::most_tables(found.iter().map(|(_, t)| t.as_str()), 5)?;
+    Some(found[i].0.clone())
 }
 
 /// `[tests]` `pattern` from the test files that exist, and `command` from the root
