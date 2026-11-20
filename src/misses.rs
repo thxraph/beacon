@@ -353,10 +353,16 @@ pub(crate) struct Located {
     /// The files the logged answer named, in order, each once, lower case.
     pub(crate) logged: Vec<String>,
     /// The file the session touched next, repo-relative in `norm` form: the first file the
-    /// index holds that one of the next `FOLLOW_WINDOW` file-touching calls names.
+    /// index holds that one of the next `FOLLOW_WINDOW` file-touching calls after the call's
+    /// assistant message names. The same for every call of a batch.
     pub(crate) next: Option<String>,
-    /// The next tool call was another `locate`.
+    /// The tool call after the call's batch was a `locate` in another assistant message. The
+    /// same for every call of a batch.
     pub(crate) repeated: bool,
+    /// The place in `Run::located` of the first call of the call's batch: the `locate` calls
+    /// one after another in one assistant message (parallel tool uses). A call alone in its
+    /// message is a batch of one.
+    pub(crate) batch: usize,
 }
 
 /// A counted call, waiting for its result.
@@ -380,7 +386,7 @@ enum Touch {
 }
 
 /// A `locate` call, its answer's pointer lines (once it arrived) and the file-touching calls
-/// after it, each with the folder it ran in.
+/// after its assistant message, each with the folder it ran in.
 struct Pending {
     repo: usize,
     cwd: String,
@@ -390,6 +396,12 @@ struct Pending {
     failed: bool,
     touches: Vec<(Touch, String)>,
     repeated: bool,
+    /// The assistant message the call was in: its `message.id`, else the log line.
+    message: String,
+    /// The index in the pending calls of its batch's first call.
+    batch: usize,
+    /// The touches kept: `FOLLOW_WINDOW`, or the batch's size when larger.
+    window: usize,
 }
 
 /// What a call touches for the follow check: the path of a `Read` or `Edit`, the command line
@@ -574,6 +586,8 @@ struct Line<'a> {
 #[derive(Deserialize)]
 struct Message<'a> {
     #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
     content: Option<&'a RawValue>,
 }
 
@@ -626,6 +640,13 @@ fn blocks(content: Option<&RawValue>) -> Vec<Block<'_>> {
 fn message_blocks(message: Option<&RawValue>) -> Vec<Block<'_>> {
     let content = message.and_then(|m| serde_json::from_str::<Message>(m.get()).ok());
     blocks(content.and_then(|m| m.content))
+}
+
+/// A record's `message.id`. Claude Code writes each tool use of one assistant message on a
+/// line of its own, all with the message's id.
+fn message_id(message: Option<&RawValue>) -> Option<String> {
+    let m = serde_json::from_str::<Message>(message?.get()).ok()?;
+    string(m.id)
 }
 
 /// The bytes of the text a JSON string literal holds (`"a\nb"` holds 3), counted on the
@@ -715,11 +736,13 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
 
     let mut reader = BufReader::new(File::open(path)?);
     let mut buf = Vec::new();
+    let mut line_no = 0usize;
     loop {
         buf.clear();
         if reader.read_until(b'\n', &mut buf)? == 0 {
             break;
         }
+        line_no += 1;
         if buf.trim_ascii().is_empty() {
             continue;
         }
@@ -773,6 +796,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             }
             continue;
         }
+        let message = message_id(v.message).unwrap_or_else(|| format!("line {line_no}"));
         for block in content.iter().filter(|b| b.is("tool_use")) {
             let input: Value = block
                 .input
@@ -781,16 +805,20 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             let use_ = json!({"name": string(block.name), "input": input});
             let call = transcript::record_call(&use_, &mut history);
             let input = &use_["input"];
+            // A call in the same message as a `locate` was made before its answer arrived: no
+            // touch of it.
             if let Some(t) = touch_of(&call.name, input) {
                 for p in pending
                     .iter_mut()
-                    .filter(|p| p.touches.len() < FOLLOW_WINDOW)
+                    .filter(|p| p.message != message && p.touches.len() < p.window)
                 {
                     p.touches.push((t.clone(), raw_cwd.clone()));
                 }
             }
+            // A `locate` in the same message is part of the same batch, not a repeat.
             if let Some(i) = last_locate.take()
                 && call.name.strip_prefix(BEACON) == Some("locate")
+                && pending[i].message != message
             {
                 pending[i].repeated = true;
             }
@@ -808,6 +836,13 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 *f.beacon_calls.entry(tool.to_string()).or_default() += 1;
                 if tool == "locate" {
                     f.locate_calls += 1;
+                    // The `locate` calls of one message come one after another (no other
+                    // message's call comes between them in the log): a batch. Its window starts
+                    // after the message, and holds at least as many touches as it has calls.
+                    let batch = match pending.last() {
+                        Some(p) if p.repo == r && p.message == message => p.batch,
+                        _ => pending.len(),
+                    };
                     pending.push(Pending {
                         repo: r,
                         cwd: raw_cwd.clone(),
@@ -816,7 +851,14 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                         failed: false,
                         touches: Vec::new(),
                         repeated: false,
+                        message: message.clone(),
+                        batch,
+                        window: FOLLOW_WINDOW,
                     });
+                    let size = pending.len() - batch;
+                    for p in &mut pending[batch..] {
+                        p.window = FOLLOW_WINDOW.max(size);
+                    }
                     mark.locate = Some(pending.len() - 1);
                     last_locate = mark.locate;
                 }
@@ -846,30 +888,22 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         }
     }
 
-    for p in pending {
-        let failed = p.failed || p.answer.is_none();
-        let lines = p.answer.unwrap_or_default();
-        let next = p
+    for batch in pending.chunk_by(|a, b| a.batch == b.batch) {
+        // Every call of a batch holds the same touches; a `read` target that is a name is
+        // looked up in all of the batch's answers, in order.
+        let first = &batch[0];
+        let all: Vec<(String, Vec<String>)> = batch
+            .iter()
+            .flat_map(|p| p.answer.iter().flatten().cloned())
+            .collect();
+        let next = first
             .touches
             .iter()
-            .find_map(|(t, cwd)| touched_file(t, cwd, &repos[p.repo], &lines));
-        run.located.push(Located {
-            repo: p.repo,
-            cwd: p.cwd,
-            input: p.input,
-            failed,
-            logged: ranked_files(&lines),
-            next,
-            repeated: p.repeated,
-        });
-        let (paths, names) = split_answer(&lines);
-        if paths.is_empty() {
-            continue;
-        }
-        let f = &mut run.repos[p.repo];
-        f.locate_with_pointers += 1;
-        if !p.touches.iter().any(|(t, _)| follows(t, &paths, &names)) {
-            f.locate_not_followed += 1;
+            .take(FOLLOW_WINDOW)
+            .find_map(|(t, cwd)| touched_file(t, cwd, &repos[first.repo], &all));
+        let repeated = batch.iter().any(|p| p.repeated);
+        for p in batch {
+            follow(&mut run, p, next.clone(), repeated);
         }
     }
     for (r, f) in run.repos.iter_mut().enumerate() {
@@ -887,6 +921,32 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
     run.any = seen.iter().any(|s| *s);
     run.beacon = used.iter().any(|u| *u);
     Ok(run)
+}
+
+/// Records one `locate` call of a batch for the ranking score, with the batch's file touched
+/// next and repeat, and counts it for rule 4: followed when one of its batch's touches touches
+/// a file its answer named.
+fn follow(run: &mut Run, p: &Pending, next: Option<String>, repeated: bool) {
+    let lines = p.answer.as_deref().unwrap_or_default();
+    run.located.push(Located {
+        repo: p.repo,
+        cwd: p.cwd.clone(),
+        input: p.input.clone(),
+        failed: p.failed || p.answer.is_none(),
+        logged: ranked_files(lines),
+        next,
+        repeated,
+        batch: p.batch,
+    });
+    let (paths, names) = split_answer(lines);
+    if paths.is_empty() {
+        return;
+    }
+    let f = &mut run.repos[p.repo];
+    f.locate_with_pointers += 1;
+    if !p.touches.iter().any(|(t, _)| follows(t, &paths, &names)) {
+        f.locate_not_followed += 1;
+    }
 }
 
 /// Parses the transcripts in parallel. A file last written before the window holds no record
@@ -1432,7 +1492,7 @@ pub fn render(d: &Value) -> String {
     } else {
         let _ = writeln!(
             o,
-            "A `locate` answer with pointer lines where none of the next {FOLLOW_WINDOW} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) touches a file it named.\n"
+            "A `locate` answer with pointer lines where none of the next {FOLLOW_WINDOW} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) touches a file it named. The calls are counted from after the assistant message the `locate` was in (a call made in the same message could not see the answer); for the `locate` calls one message makes at once (a batch), as many as the batch has calls when that is more than {FOLLOW_WINDOW}.\n"
         );
         table(
             &mut o,

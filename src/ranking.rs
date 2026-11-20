@@ -65,11 +65,17 @@ impl Score {
     }
 }
 
-/// One repo's `locate` calls: the scores and why calls were skipped.
+/// One repo's `locate` calls: the scores and why calls were skipped. A batch (the `locate`
+/// calls of one assistant message) counts as one call everywhere but in `calls`, `batches` and
+/// `batched_calls`.
 #[derive(Default, Clone)]
 struct Figures {
+    /// Every `locate` call.
     calls: u64,
-    /// The call failed, or the log holds no answer.
+    /// Batches of two or more calls, and the calls in them.
+    batches: u64,
+    batched_calls: u64,
+    /// Every call of the batch failed, or the log holds no answer.
     no_answer: u64,
     /// None of the next file-touching calls named a file the index holds.
     no_follow_up: u64,
@@ -78,15 +84,15 @@ struct Figures {
     /// The call's folder is there, but its worktree is not among the index's synced ones (a
     /// subagent's worktree that no Beacon call ran in, say): no replay.
     not_indexed: u64,
-    /// The worktree's setup or the replayed `locate` failed.
+    /// The worktree's setup or the replayed `locate` of one of the batch's calls failed.
     replay_failed: u64,
     /// The logged answers of every scored call.
     logged: Score,
     /// The logged answers of the calls replayed, and the replays.
     logged_replayed: Score,
     replay: Score,
-    /// `locate` calls whose next tool call was another `locate`; of those replayed, how many
-    /// held the file touched next in the top 5, logged and replayed.
+    /// `locate` calls whose next tool call was a `locate` in another assistant message; of
+    /// those replayed, how many held the file touched next in the top 5, logged and replayed.
     repeats: u64,
     repeats_replayed: u64,
     repeats_logged_top5: u64,
@@ -96,6 +102,8 @@ struct Figures {
 impl Figures {
     fn sum(&mut self, o: &Figures) {
         self.calls += o.calls;
+        self.batches += o.batches;
+        self.batched_calls += o.batched_calls;
         self.no_answer += o.no_answer;
         self.no_follow_up += o.no_follow_up;
         self.worktree_gone += o.worktree_gone;
@@ -113,6 +121,8 @@ impl Figures {
     fn json(&self) -> Value {
         json!({
             "calls": self.calls,
+            "batches": self.batches,
+            "batched_calls": self.batched_calls,
             "skipped": {
                 "no_answer": self.no_answer,
                 "no_follow_up": self.no_follow_up,
@@ -136,6 +146,11 @@ impl Figures {
 /// The 1-based place of `file` among an answer's files.
 fn rank(files: &[String], file: &str) -> Option<usize> {
     files.iter().position(|f| f == file).map(|i| i + 1)
+}
+
+/// The best of a batch's ranks: the smallest, `None` when no answer holds the file.
+fn best(ranks: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    ranks.flatten().min()
 }
 
 /// The synced worktree a call ran in: the one whose root is the longest root of the repo
@@ -175,13 +190,24 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
 
     let mut per_repo = vec![Figures::default(); repos.len()];
     let mut views: HashMap<i64, Option<(Checkout, Repo)>> = HashMap::new();
-    // The calls to replay, with their worktree and the logged rank.
-    let mut jobs: Vec<(&Located, i64, Option<usize>)> = Vec::new();
-    for l in runs.iter().flat_map(|r| &r.located) {
+    // The batches to replay (their calls with an answer), with their worktree and the logged
+    // rank. A batch is scored as one call: the best rank of the file touched after it among
+    // its answers. Its calls share the folder, the file touched next and the repeat.
+    let mut jobs: Vec<(Vec<&Located>, i64, Option<usize>)> = Vec::new();
+    let batches = runs
+        .iter()
+        .flat_map(|r| r.located.chunk_by(|a, b| a.batch == b.batch));
+    for batch in batches {
+        let l = &batch[0];
         let f = &mut per_repo[l.repo];
-        f.calls += 1;
+        f.calls += batch.len() as u64;
+        if batch.len() > 1 {
+            f.batches += 1;
+            f.batched_calls += batch.len() as u64;
+        }
         f.repeats += u64::from(l.repeated);
-        if l.failed {
+        let answered: Vec<&Located> = batch.iter().filter(|c| !c.failed).collect();
+        if answered.is_empty() {
             f.no_answer += 1;
             continue;
         }
@@ -189,7 +215,7 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
             f.no_follow_up += 1;
             continue;
         };
-        let logged = rank(&l.logged, next);
+        let logged = best(answered.iter().map(|c| rank(&c.logged, next)));
         f.logged.add(logged);
         if !Path::new(&l.cwd).is_dir() {
             f.worktree_gone += 1;
@@ -203,36 +229,42 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
         views
             .entry(*id)
             .or_insert_with(|| misses::view_setup(home, store, root));
-        jobs.push((l, *id, logged));
+        jobs.push((answered, *id, logged));
     }
 
     // In parallel, one read-only connection per chunk; the calls of one worktree stay together
-    // so each connection's caches serve many calls.
+    // so each connection's caches serve many calls. A batch's replayed rank is the best of its
+    // calls' replays, `None` when one of them failed.
     let start = Instant::now();
     jobs.sort_by_key(|j| j.1);
     let chunk = jobs.len().div_ceil(rayon::current_num_threads()).max(1);
     let path = home.join("index.db");
-    let answers: Vec<Option<Vec<String>>> = jobs
+    let answers: Vec<Option<Option<usize>>> = jobs
         .par_chunks(chunk)
         .flat_map_iter(|part| {
             let store = Store::open_read_only(&path).ok().flatten();
             part.iter()
-                .map(|(l, id, _)| {
+                .map(|(calls, id, _)| {
                     let (c, r) = views[id].as_ref()?;
-                    replay(store.as_ref()?, c, r, &l.input)
+                    let next = calls[0].next.as_deref().unwrap_or_default();
+                    let mut ranks = Vec::new();
+                    for l in calls {
+                        ranks.push(rank(&replay(store.as_ref()?, c, r, &l.input)?, next));
+                    }
+                    Some(best(ranks.into_iter()))
                 })
                 .collect::<Vec<_>>()
         })
         .collect();
     let replay_ms = start.elapsed().as_millis() as u64;
-    let replays = jobs.len() as u64;
-    for ((l, _, logged), files) in jobs.iter().zip(answers) {
+    let replays = jobs.iter().map(|j| j.0.len() as u64).sum::<u64>();
+    for ((calls, _, logged), replayed) in jobs.iter().zip(answers) {
+        let l = calls[0];
         let f = &mut per_repo[l.repo];
-        let Some(files) = files else {
+        let Some(replayed) = replayed else {
             f.replay_failed += 1;
             continue;
         };
-        let replayed = rank(&files, l.next.as_deref().unwrap_or_default());
         f.logged_replayed.add(*logged);
         f.replay.add(replayed);
         if l.repeated {
@@ -325,7 +357,14 @@ pub fn render(d: &Value) -> String {
     let window = u(&d["follow_window"]);
     let _ = writeln!(
         o,
-        "For each `locate` call, the file the session touched next stands for the file it was looking for: the first file the index holds that one of the next {window} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) names. That is an approximation, not the right answer: a session may open a file for another reason, or get what it needed from the pointer line alone. Logged is the answer the session got; replay is the same query, kind, module and budget run now by this build's `locate` against the current index of the worktree the call ran in. Rank counts files, each once, in the order the answer names them; MRR is the mean of 1/rank, 0 when the file is missing. Repos with no `locate` call in the window are left out of the tables.\n"
+        "For each `locate` call, the file the session touched next stands for the file it was looking for: the first file the index holds that one of the next {window} calls that touch a file (Read, a shell read or search, Edit, Beacon's `read`) after the assistant message the call was in names (a call in the same message could not see the answer). That is an approximation, not the right answer: a session may open a file for another reason, or get what it needed from the pointer line alone. Logged is the answer the session got; replay is the same query, kind, module and budget run now by this build's `locate` against the current index of the worktree the call ran in. Rank counts files, each once, in the order the answer names them; MRR is the mean of 1/rank, 0 when the file is missing. Repos with no `locate` call in the window are left out of the tables.\n"
+    );
+    let _ = writeln!(
+        o,
+        "A batch, the `locate` calls one assistant message makes at once, counts as one call in the tables below but the locate calls column: the file touched next is the first one after the message, its rank the best among the batch's answers, and a `locate` in the same message is no repeat. {} of the {} `locate` calls were in {} batches of two or more.\n",
+        n(u(&d["total"]["batched_calls"])),
+        n(u(&d["total"]["calls"])),
+        n(u(&d["total"]["batches"]))
     );
 
     let _ = writeln!(o, "## Ranks\n");
@@ -392,13 +431,13 @@ pub fn render(d: &Value) -> String {
     );
     let _ = writeln!(
         o,
-        "Failed or no answer and no file touched after are not scored; worktree gone (the call's folder no longer exists), worktree not indexed (the folder is there, but the index holds no synced worktree for it: a subagent's worktree whose Beacon calls the session's own folder answered, say) and replay failed are scored as logged only.\n"
+        "Locate calls counts every call; the other columns count a batch once (failed or no answer: every call of the batch). Failed or no answer and no file touched after are not scored; worktree gone (the call's folder no longer exists), worktree not indexed (the folder is there, but the index holds no synced worktree for it: a subagent's worktree whose Beacon calls the session's own folder answered, say) and replay failed are scored as logged only.\n"
     );
 
     let _ = writeln!(o, "## locate straight after locate\n");
     let _ = writeln!(
         o,
-        "A `locate` call whose next tool call was another `locate`; of those replayed, how many answers held the file touched next in the top 5.\n"
+        "A `locate` call or batch whose next tool call was a `locate` in a later assistant message; of those replayed, how many answers held the file touched next in the top 5.\n"
     );
     table(
         &mut o,
@@ -441,6 +480,8 @@ mod tests {
         assert_eq!(rank(&files, "a"), Some(1));
         assert_eq!(rank(&files, "f"), Some(6));
         assert_eq!(rank(&files, "z"), None);
+        assert_eq!(best([None, Some(4), Some(2)].into_iter()), Some(2));
+        assert_eq!(best([None, None].into_iter()), None);
         let mut sc = Score::default();
         for r in [Some(1), Some(2), Some(4), Some(6), None] {
             sc.add(r);

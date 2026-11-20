@@ -964,6 +964,37 @@ impl Log {
         *last = v.to_string();
         self
     }
+
+    /// `locate` calls made at once in one assistant message, written as Claude Code writes
+    /// parallel tool uses: one line per tool use, all with the message's id, then the results.
+    fn batch(&mut self, calls: &[(&str, &str)]) -> &mut Log {
+        let message = format!("msg_batch_{}", self.lines.len());
+        let ids: Vec<String> = (0..calls.len())
+            .map(|i| format!("toolu_{}_{i}", self.lines.len()))
+            .collect();
+        for ((query, _), id) in calls.iter().zip(&ids) {
+            self.lines.push(
+                json!({
+                    "type": "assistant", "timestamp": self.ts, "cwd": self.cwd,
+                    "message": {"id": message,
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                        "content": [{"type": "tool_use", "id": id, "name": "mcp__beacon__locate",
+                                     "input": {"query": query}}]},
+                })
+                .to_string(),
+            );
+        }
+        for ((_, result), id) in calls.iter().zip(&ids) {
+            self.lines.push(
+                json!({
+                    "type": "user", "timestamp": self.ts, "cwd": self.cwd,
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": result}]},
+                })
+                .to_string(),
+            );
+        }
+        self
+    }
 }
 
 /// Runs `beacon misses --ranking --json`, asserts it succeeded, and returns the figures.
@@ -1170,6 +1201,8 @@ fn ranking_json_shape_and_text() {
     assert_eq!(
         keys(&v["repos"][0]),
         [
+            "batched_calls",
+            "batches",
             "calls",
             "logged",
             "logged_replayed",
@@ -1286,4 +1319,282 @@ fn ranking_a_removed_nested_worktree_counts_as_gone() {
     );
     assert_eq!(shop["logged"]["rank1"], json!(1));
     assert_eq!(shop["replay"]["calls"], json!(0));
+}
+
+/// The `locate` calls of one assistant message (a batch) are scored as one call against the
+/// first file touched after the batch, at the best rank among its answers; calls in separate
+/// messages are scored one by one as before; a `locate` in the same message is no repeat.
+#[test]
+fn ranking_scores_a_batch_as_one_call() {
+    let (dir, home) = folder("ranking-batch");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            (
+                "src/cart.ts",
+                "export function cartTotal() {\n  return 1;\n}\n",
+            ),
+            (
+                "src/tax.ts",
+                "export function taxRate() {\n  return 2;\n}\n",
+            ),
+            (
+                "src/order.ts",
+                "export function orderTotal() {\n  return 3;\n}\n",
+            ),
+        ],
+        false,
+    );
+    let logs = dir.join("logs");
+    let pointer = |path: &str| format!("{path}:1-3  function f()  [abc1234]");
+    let two = format!("{}\n{}", pointer("lib/a.ts"), pointer("src/cart.ts"));
+    let read = |path: &str| json!({"file_path": format!("{shop}/{path}"), "offset": 1, "limit": 3});
+    Log::new(&shop, 1)
+        // A batch of three; the file read next is second in the second answer: one call at
+        // rank 2.
+        .batch(&[
+            ("tax rate", &pointer("src/tax.ts")),
+            ("cart total", &two),
+            ("order total", &pointer("src/order.ts")),
+        ])
+        .call("Read", read("src/cart.ts"), "x")
+        // A batch of two where no answer names the file read next: one call, missing.
+        .batch(&[
+            ("cart", &pointer("src/cart.ts")),
+            ("tax", &pointer("src/tax.ts")),
+        ])
+        .call("Read", read("src/order.ts"), "x")
+        // Two calls in separate messages, as before: the first a repeat and missing, the
+        // second at rank 2.
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "order"}),
+            &pointer("src/order.ts"),
+        )
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "rate"}),
+            &format!("{}\n{}", pointer("lib/x.ts"), pointer("src/tax.ts")),
+        )
+        .call("Read", read("src/tax.ts"), "x")
+        // A batch of two followed by a `locate` in another message: one repeat (the batch),
+        // not two; both at rank 1.
+        .batch(&[
+            ("cartTotal", &pointer("src/cart.ts")),
+            ("cart totals", &pointer("src/cart.ts")),
+        ])
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "cart sum"}),
+            &pointer("src/cart.ts"),
+        )
+        .call("Read", read("src/cart.ts"), "x")
+        .write(&logs.join("s1.jsonl"));
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    let shop = repo_figures(&v, "shop");
+    assert_eq!(shop["calls"], json!(10), "{shop:#}");
+    assert_eq!(shop["batches"], json!(3));
+    assert_eq!(shop["batched_calls"], json!(7));
+    assert_eq!(
+        shop["skipped"],
+        json!({"no_answer": 0, "no_follow_up": 0, "worktree_gone": 0, "not_indexed": 0,
+               "replay_failed": 0})
+    );
+    // Six scored calls: rank 2, missing, missing, rank 2, rank 1, rank 1.
+    assert_eq!(
+        shop["logged"],
+        json!({"calls": 6, "rank1": 2, "top3": 4, "top5": 4, "anywhere": 4, "missing": 2,
+               "mrr": 0.5})
+    );
+    assert_eq!(shop["logged_replayed"], shop["logged"]);
+    assert_eq!(shop["replay"]["calls"], json!(6));
+    assert_eq!(shop["repeats"]["calls"], json!(2));
+    // Every call is replayed, each batch's calls too.
+    assert_eq!(v["replays"], json!(10));
+
+    let out = misses(&home, &["--ranking", "--logs", &logs.to_string_lossy()]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for want in [
+        "7 of the 10 `locate` calls were in 3 batches of two or more.",
+        "| shop | logged, every scored call | 6 | 2 (33.3%) |",
+        "| shop | 10 | 0 | 0 | 0 | 0 | 0 |",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+}
+
+/// Rule 4 for a batch: each call's answer is followed when one of the next max(5, batch size)
+/// file-touching calls after the batch touches a file it named; a touch between two calls of
+/// the batch does not count.
+#[test]
+fn a_batch_is_followed_by_the_touches_after_it() {
+    let (dir, home) = folder("follow-batch");
+    let names = ["a", "b", "c", "d", "e", "f", "x"];
+    let files: Vec<(String, String)> = names
+        .iter()
+        .map(|n| {
+            (
+                format!("src/{n}.ts"),
+                format!("export function {n}Thing() {{}}\n"),
+            )
+        })
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let shop = repo(&dir, &home, "shop", &files, false);
+    let logs = dir.join("logs");
+    let pointers: Vec<String> = names[..6]
+        .iter()
+        .map(|n| format!("src/{n}.ts:1-1  function {n}Thing()  [abc1234]"))
+        .collect();
+    let calls: Vec<(&str, &str)> = names[..6]
+        .iter()
+        .zip(&pointers)
+        .map(|(n, p)| (*n, p.as_str()))
+        .collect();
+    let mut log = Log::new(&shop, 1);
+    log.batch(&calls);
+    // Six touches after the batch: a, c, e and (sixth) f are followed; b only seventh, and d
+    // never. (Counted from each call with a window of 5, as before, f was not followed.)
+    for n in ["x", "a", "c", "e", "x", "f", "b"] {
+        log.call(
+            "Read",
+            json!({"file_path": format!("{shop}/src/{n}.ts"), "offset": 1, "limit": 1}),
+            "x",
+        );
+    }
+    log.write(&logs.join("s1.jsonl"));
+    // In lib, a batch of two with a Read of the first answer's file between its calls, in the
+    // same message, and none after: neither is followed (the window starts after the message).
+    let lib = repo(&dir, &home, "lib", &files, false);
+    let mut log = Log::new(&lib, 1);
+    log.batch(&[("a", &pointers[0]), ("b", &pointers[1])]);
+    let mut read: Value = serde_json::from_str(&log.lines[0]).unwrap();
+    read["message"]["content"][0] = json!({"type": "tool_use", "id": "toolu_between",
+        "name": "Read", "input": {"file_path": format!("{lib}/src/a.ts")}});
+    log.lines.insert(1, read.to_string());
+    log.write(&logs.join("s2.jsonl"));
+    let (text, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        repo_figures(&v, "shop")["locate"],
+        json!({"calls": 6, "with_pointers": 6, "not_followed": 2}),
+        "{v:#}"
+    );
+    assert_eq!(
+        repo_figures(&v, "lib")["locate"],
+        json!({"calls": 2, "with_pointers": 2, "not_followed": 2}),
+        "{v:#}"
+    );
+    assert!(
+        text.contains("The calls are counted from after the assistant message the `locate` was in"),
+        "{text}"
+    );
+}
+
+impl Log {
+    /// A `locate` call and, in the same assistant message, a parallel call of `tool`: both
+    /// lines with the message's id, then both results.
+    fn parallel(&mut self, query: &str, answer: &str, tool: &str, input: Value) -> &mut Log {
+        let n = self.lines.len();
+        let message = format!("msg_parallel_{n}");
+        let uses = [
+            ("mcp__beacon__locate", json!({ "query": query }), answer),
+            (tool, input, "x"),
+        ];
+        for (i, (name, input, _)) in uses.iter().enumerate() {
+            self.lines.push(
+                json!({
+                    "type": "assistant", "timestamp": self.ts, "cwd": self.cwd,
+                    "message": {"id": message,
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                        "content": [{"type": "tool_use", "id": format!("toolu_{n}_{i}"),
+                                     "name": name, "input": input}]},
+                })
+                .to_string(),
+            );
+        }
+        for (i, (_, _, result)) in uses.iter().enumerate() {
+            self.lines.push(
+                json!({
+                    "type": "user", "timestamp": self.ts, "cwd": self.cwd,
+                    "message": {"content": [{"type": "tool_result",
+                        "tool_use_id": format!("toolu_{n}_{i}"), "content": result}]},
+                })
+                .to_string(),
+            );
+        }
+        self
+    }
+}
+
+/// A call in the same assistant message as a `locate` was made before its answer arrived, so
+/// it is no touch, for a lone call as for a batch: the window starts after the message, in the
+/// ranking score and in rule 4.
+#[test]
+fn a_call_in_the_same_message_as_a_locate_is_no_touch() {
+    let (dir, home) = folder("same-message");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            (
+                "src/cart.ts",
+                "export function cartTotal() {\n  return 1;\n}\n",
+            ),
+            (
+                "src/tax.ts",
+                "export function taxRate() {\n  return 2;\n}\n",
+            ),
+            (
+                "src/order.ts",
+                "export function orderTotal() {\n  return 3;\n}\n",
+            ),
+        ],
+        false,
+    );
+    let logs = dir.join("logs");
+    let pointer = |path: &str| format!("{path}:1-3  function f()  [abc1234]");
+    let read = |path: &str| json!({"file_path": format!("{shop}/{path}"), "offset": 1, "limit": 3});
+    // A parallel Read of the first file the answer names, then a later Read of its second: the
+    // later one is the file touched next (rank 2), and it follows the answer.
+    Log::new(&shop, 1)
+        .parallel(
+            "cart total",
+            &format!("{}\n{}", pointer("src/tax.ts"), pointer("src/cart.ts")),
+            "Read",
+            read("src/tax.ts"),
+        )
+        .call("Read", read("src/cart.ts"), "x")
+        .write(&logs.join("s1.jsonl"));
+    // Only a parallel Read of the file the answer names: no file touched after, not followed.
+    Log::new(&shop, 1)
+        .parallel(
+            "order",
+            &pointer("src/order.ts"),
+            "Read",
+            read("src/order.ts"),
+        )
+        .write(&logs.join("s2.jsonl"));
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    let shop_figures = repo_figures(&v, "shop");
+    assert_eq!(shop_figures["calls"], json!(2), "{shop_figures:#}");
+    assert_eq!(shop_figures["batches"], json!(0));
+    assert_eq!(shop_figures["skipped"]["no_follow_up"], json!(1));
+    assert_eq!(
+        shop_figures["logged"],
+        json!({"calls": 1, "rank1": 0, "top3": 1, "top5": 1, "anywhere": 1, "missing": 0,
+               "mrr": 0.5})
+    );
+    let (_, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        repo_figures(&v, "shop")["locate"],
+        json!({"calls": 2, "with_pointers": 2, "not_followed": 1}),
+        "{v:#}"
+    );
 }
