@@ -1,7 +1,8 @@
 //! What the `PreToolUse` hook gets from the daemon: a short note beside a search for a name
 //! Beacon knows or a whole read of a large indexed file (`hint`), and the block appended to a
-//! subagent's prompt (`brief`, also `beacon brief`). Notes are capped per session in the
-//! daemon's memory, and each one sent is logged in the `touch` table. See
+//! subagent's prompt (`brief`, also `beacon brief`); and the read gate's deny of the first whole
+//! read or a repeat read of such a file (`hint` and `gate`, decision 0048). Notes are capped per
+//! session in the daemon's memory, and each one sent is logged in the `touch` table. See
 //! docs/decisions/0033-pre-tool-hook-hints-and-briefs.md.
 
 use crate::git::{self, Checkout};
@@ -40,10 +41,14 @@ const BRIEF_PATHS: usize = 64;
 const PROMPT_PREFIX: usize = 64 * 1024;
 /// Longest pointer body in a note or brief, in characters.
 const BODY_CHARS: usize = 100;
+/// Longest reason the read gate gives for holding back a whole read, in bytes, and the most
+/// symbols its outline names.
+pub const DENY_MAX: usize = 1500;
+const DENY_SYMBOLS: usize = 40;
 /// A session not seen for this long is dropped the next time any note is counted.
 const IDLE: Duration = Duration::from_secs(24 * 3600);
 
-const METHODS: &[&str] = &["hint", "brief"];
+const METHODS: &[&str] = &["hint", "brief", "gate"];
 
 pub fn is_method(method: &str) -> bool {
     METHODS.contains(&method)
@@ -141,7 +146,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // such a file by its absolute path, and so for a session whose folder is in no worktree:
     // its `read` answers for the worktree its tools serve, which may not be the file's.
     let (checkout, absolute) = match (method, &params["name"], holder) {
-        ("hint", Value::Null, Some(c))
+        ("hint" | "gate", Value::Null, Some(c))
             if c.root != checkout.root && c.common_dir == checkout.common_dir =>
         {
             (c, true)
@@ -177,7 +182,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             }
             Ask::Name(name)
         }
-        ("hint", _, _, Value::String(raw)) => {
+        ("hint" | "gate", _, _, Value::String(raw)) => {
             let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
                 return Ok(Value::Null);
             };
@@ -194,6 +199,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // A hook answers from the index as it is: a refresh could take longer than the hook waits;
     // the worktree is brought up to date after the answer instead.
     let mut unviewed = false;
+    let mut outline = None;
     let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
         let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
         if late() {
@@ -210,34 +216,42 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                     false => None,
                 }
             }
-            (Ask::Path(rel, shown), _) => {
-                // By the path the note shows: another worktree's file of the same name is
-                // another file.
-                let key = format!("path:{shown}");
-                match allowed(&key) {
-                    true => match read_note(store, &checkout, repo, rel, shown)? {
-                        ReadNote::Done(n) => n.map(|n| (n, Some(key))),
-                        ReadNote::Unviewed => {
-                            unviewed = true;
-                            None
-                        }
-                    },
-                    false => None,
+            (Ask::Path(rel, _), _) => {
+                match read_note(store, &checkout, repo, rel)? {
+                    ReadNote::Done(o) => outline = o,
+                    ReadNote::Unviewed => unviewed = true,
                 }
+                None
             }
             (_, None) => None,
         })
     })?;
     // A worktree with no view yet: the file is hashed with the store's lock released, and the
     // lock taken again only to look the hash up.
-    let found = match (&ask, unviewed) {
-        (Ask::Path(rel, shown), true) => match unviewed_hash(&checkout, rel, late)? {
-            Some(hash) => ops.with_inner(|inner| {
-                Ok(blob_note(&inner.store, rel, shown, &hash)?
-                    .map(|n| (n, Some(format!("path:{shown}")))))
-            })?,
-            None => None,
-        },
+    if let (Ask::Path(rel, _), true) = (&ask, unviewed)
+        && let Some(hash) = unviewed_hash(&checkout, rel, late)?
+    {
+        outline = ops.with_inner(|inner| blob_outline(&inner.store, &hash))?;
+    }
+    // The read gate (decision 0048), when the hook asks for it.
+    if let (Ask::Path(rel, shown), Some(session), Some(o)) = (&ask, session, &outline)
+        && let Some(answer) = gate(
+            ops, params, method, session, &checkout, rel, shown, o, &late,
+        )
+    {
+        ops.refresh_later(&checkout);
+        return Ok(answer);
+    }
+    let found = match &ask {
+        // By the path the note shows: another worktree's file of the same name is another file.
+        Ask::Path(rel, shown) if method == "hint" => {
+            let key = format!("path:{shown}");
+            outline
+                .filter(|_| session.is_some_and(|s| ops.hints.allowed(s, agent, &key)))
+                .and_then(|o| size_note(rel, shown, o.lines, &o.symbols))
+                .map(|n| (n, Some(key)))
+        }
+        Ask::Path(..) => None,
         _ => found,
     };
     // The hook answered from the index as it is; the next one should find it up to date.
@@ -473,22 +487,27 @@ fn search_note(store: &Store, repo: &Repo, code: &Code, name: &str) -> Result<Op
 
 /// What `read_note` found under the store's lock.
 pub(crate) enum ReadNote {
-    /// The note, or none.
-    Done(Option<String>),
+    /// The file's outline, or none.
+    Done(Option<Outline>),
     /// The worktree has no view yet: the file is to be hashed (`unviewed_hash`) with the lock
-    /// released, and its blob looked up (`blob_note`).
+    /// released, and its blob looked up (`blob_outline`).
     Unviewed,
 }
 
-/// The note beside a whole read of `path`, when it is an indexed code or test file larger than
-/// `LARGE_READ_BYTES`: its line count and its largest symbols (`largest`) with their lines,
-/// biggest first, within `NOTE_MAX` bytes. `shown` is the path the note tells `read` to take.
+/// What a read note and the read gate tell of a large indexed file: its line count and its
+/// symbols, in file order.
+pub(crate) struct Outline {
+    lines: usize,
+    symbols: Vec<StoredSymbol>,
+}
+
+/// The outline of `path` for a whole read's note or the read gate, when it is an indexed code
+/// or test file larger than `LARGE_READ_BYTES`.
 pub(crate) fn read_note(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
     path: &str,
-    shown: &str,
 ) -> Result<ReadNote> {
     if !matches!(store::kind_name(path).as_str(), "code" | "test") || repo.never_indexed(path) {
         return Ok(ReadNote::Done(None));
@@ -501,7 +520,7 @@ pub(crate) fn read_note(
     let files = store::files_shared(store, id)?;
     Ok(ReadNote::Done(
         match files.iter().find(|f| f.path == path) {
-            Some(f) => blob_note(store, path, shown, &f.hash)?,
+            Some(f) => blob_outline(store, &f.hash)?,
             None => None,
         },
     ))
@@ -541,9 +560,8 @@ fn worth_hashing(size: u64) -> bool {
     size > LARGE_READ_BYTES && size <= 2 * crate::index::MAX_SIZE as u64
 }
 
-/// The read note for `path` from the blob `hash`, when it is indexed and larger than
-/// `LARGE_READ_BYTES`.
-fn blob_note(store: &Store, path: &str, shown: &str, hash: &git::Hash) -> Result<Option<String>> {
+/// The outline of the blob `hash`, when it is indexed and larger than `LARGE_READ_BYTES`.
+fn blob_outline(store: &Store, hash: &git::Hash) -> Result<Option<Outline>> {
     let row: Option<(i64, i64, Option<i64>, Option<i64>)> = store
         .conn
         .query_row(
@@ -559,13 +577,117 @@ fn blob_note(store: &Store, path: &str, shown: &str, hash: &git::Hash) -> Result
         _ => return Ok(None),
     };
     let symbols = store::symbols_of(store, blob)?;
-    Ok(size_note(path, shown, lines, &symbols))
+    Ok(Some(Outline { lines, symbols }))
 }
 
 /// The text of a read note for `path` of `lines` lines and `symbols` (in file order), naming
 /// `shown` in the `read` example; `None` when there is no symbol to name or the note cannot fit
 /// in `NOTE_MAX` bytes.
 fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) -> Option<String> {
+    outline_text(path, shown, lines, symbols, READ_SYMBOLS, NOTE_MAX)
+}
+
+/// The reason the read gate gives for holding back the first whole read of `path`: the read
+/// note's text naming up to `DENY_SYMBOLS` symbols, and what to do instead, within `DENY_MAX`
+/// bytes; `None` when there is no symbol to name.
+fn deny_whole_text(path: &str, shown: &str, o: &Outline) -> Option<String> {
+    let advice = format!(
+        "Beacon held back this whole read to save context. Read the ranges you need with \
+         Beacon's read ({shown}#<symbol> or {shown}:<start>-<end>) or with Read's offset and \
+         limit. If you really need all of it, read the whole file again: the same read goes \
+         ahead the second time."
+    );
+    let room = DENY_MAX.checked_sub(advice.len() + 1)?;
+    let outline = outline_text(path, shown, o.lines, &o.symbols, DENY_SYMBOLS, room)?;
+    Some(format!("{outline}\n{advice}"))
+}
+
+/// The reason the read gate gives for holding back a repeat read of `lines` of `shown`.
+fn deny_repeat_text(shown: &str, lines: crate::rules::Lines) -> String {
+    format!(
+        "Beacon held back this read: you already read {} of {shown} in this session, and the \
+         file has not changed since. Use what you read then. If you really need it again, make \
+         the same read again: it goes ahead the second time.",
+        crate::gate::describe(lines)
+    )
+}
+
+/// The read gate's answer (decision 0048) for a read of `rel` (`shown` as the agent's `read`
+/// takes it) with the outline `o`: `{"deny": reason}` for the first whole read (the hook's
+/// `hint`) or a repeat read, null when the read goes ahead (a whole read the gate lets through
+/// already had its outline, so no note either). Each answer that holds a read back, and the read
+/// that goes ahead after a held-back whole read, is logged in `touch` (`gate-whole`,
+/// `gate-repeat`, `gate-then-whole`, `gate-then-ranged`). `None` when the gate does not apply:
+/// the hook did not ask for it (an older hook, or an agent whose definition cannot call
+/// Beacon's tools), the request names no lines, or the file cannot be read.
+#[allow(clippy::too_many_arguments)]
+fn gate(
+    ops: &Ops,
+    params: &Value,
+    method: &str,
+    session: &str,
+    checkout: &Checkout,
+    rel: &str,
+    shown: &str,
+    o: &Outline,
+    late: &impl Fn() -> bool,
+) -> Option<Value> {
+    if params["gate"].as_bool() != Some(true) {
+        return None;
+    }
+    let lines = crate::gate::from_value(&params["range"])?;
+    let full = format!("{}/{rel}", checkout.root);
+    let stamp = crate::gate::stamp(Path::new(&full))?;
+    let whole = match method {
+        "hint" => deny_whole_text(rel, shown, o),
+        _ => None,
+    };
+    let agent = params["agent"].as_str();
+    let verdict = ops.gates.check(
+        session,
+        agent.unwrap_or_default(),
+        &full,
+        stamp,
+        lines,
+        whole.is_some(),
+        Instant::now(),
+        late,
+    );
+    let (action, reason) = match (verdict, whole) {
+        (crate::gate::Verdict::DenyWhole, Some(text)) => ("gate-whole", Some(text)),
+        (crate::gate::Verdict::DenyRepeat, _) => {
+            ("gate-repeat", Some(deny_repeat_text(shown, lines)))
+        }
+        (crate::gate::Verdict::Pass(Some(follow)), _) => (follow, None),
+        _ => return Some(Value::Null),
+    };
+    let tool = params["tool"].as_str().unwrap_or_default();
+    let bytes = reason.as_ref().map(String::len);
+    let _ = ops.with_state(|state| {
+        crate::hook::record(
+            state,
+            session,
+            checkout,
+            tool,
+            action,
+            Some(rel),
+            bytes,
+            agent,
+        )
+    });
+    Some(reason.map_or(Value::Null, |r| serde_json::json!({ "deny": r })))
+}
+
+/// A read note's text for `path` of `lines` lines and `symbols`, naming at most `most` symbols
+/// within `max` bytes.
+fn outline_text(
+    path: &str,
+    shown: &str,
+    lines: usize,
+    symbols: &[StoredSymbol],
+    most: usize,
+    max: usize,
+) -> Option<String> {
     let (ranked, within) = largest(symbols, lines);
     let first = ranked.first()?;
     let within = within.map_or_else(String::new, |s| {
@@ -575,7 +697,7 @@ fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) ->
         "Beacon's read tool with {shown}#{} returns one symbol.",
         qualified(first)
     );
-    let mut count = ranked.len().min(READ_SYMBOLS);
+    let mut count = ranked.len().min(most);
     loop {
         let names: Vec<String> = ranked[..count]
             .iter()
@@ -589,8 +711,8 @@ fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) ->
             "Beacon: {path} has {lines} lines{within}. Largest symbols: {}{more}. {tail}",
             names.join(", ")
         );
-        if note.len() <= NOTE_MAX || count == 1 {
-            return (note.len() <= NOTE_MAX).then_some(note);
+        if note.len() <= max || count == 1 {
+            return (note.len() <= max).then_some(note);
         }
         count -= 1;
     }

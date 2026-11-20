@@ -1,8 +1,8 @@
 //! The commands Claude Code hooks run. `session_start` hands the branch's handoff to a new
 //! session; `post_tool` logs which files a session read, searched and edited, as paths and sizes
 //! only. Both write `<home>/state.db` directly, without the daemon. `pre_tool` asks a running
-//! daemon for a note beside a search or a whole read, or a brief for a subagent's prompt. None
-//! of them ever fails a session.
+//! daemon for a note beside a search or a whole read, the read gate's deny of a read (decision
+//! 0048), or a brief for a subagent's prompt. None of them ever fails a session.
 
 use crate::budget::DEFAULT_BUDGET;
 use crate::filekind::FileKind;
@@ -317,10 +317,11 @@ pub(crate) fn inside(c: &Checkout, cwd: &Path, raw: &str) -> Option<Option<Strin
 }
 
 /// For a `PreToolUse` hook input: the JSON that adds a note beside a search for a name Beacon
-/// knows or a whole read of a large indexed file, or that extends a subagent's prompt with what
-/// Beacon knows about the things it names; `None` when there is nothing to add. A call that is
-/// not a candidate returns before any connection; a candidate asks the home's daemon only if
-/// one is running, and gives up after `PRE_TOOL_WAIT`.
+/// knows or a whole read of a large indexed file, that holds back the first whole read or a
+/// repeat read of such a file (the read gate, decision 0048), or that extends a subagent's
+/// prompt with what Beacon knows about the things it names; `None` when there is nothing to
+/// add. A call that is not a candidate returns before any connection; a candidate asks the
+/// home's daemon only if one is running, and gives up after `PRE_TOOL_WAIT`.
 pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     let started = Instant::now();
     let v: Value = serde_json::from_str(input).ok()?;
@@ -337,12 +338,13 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             "input": ti,
             "cwd": cwd,
         });
-        ask_daemon(home, crate::caller::METHOD, params, || false, started);
+        ask_daemon(home, crate::caller::METHOD, params, |_| false, started);
         return None;
     }
     // Checked on the timed thread before the daemon is asked: a folder on a host that does not
     // answer can block for many seconds.
-    let mut skip: Box<dyn FnOnce() -> bool + Send> = Box::new(|| false);
+    let mut skip: Box<dyn FnOnce(&mut Value) -> bool + Send> = Box::new(|_| false);
+    let mut method = "hint";
     let mut params = match tool {
         "Agent" | "Task" => {
             let prompt = ti["prompt"].as_str()?;
@@ -352,22 +354,41 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             // A subagent whose definition cannot call Beacon's tools gets no brief.
             if let Some(name) = ti["subagent_type"].as_str() {
                 let (cwd, name) = (PathBuf::from(cwd), name.to_string());
-                skip = Box::new(move || {
+                skip = Box::new(move |_| {
                     let user = crate::agents::user_dir(None);
                     crate::agents::lacks_beacon(&cwd, user.as_deref(), &name)
                 });
             }
+            method = "brief";
             json!({ "text": prompt })
         }
         _ => match rules::search(tool, ti) {
             Some(search) => json!({ "name": search.name, "paths": search_paths(cwd, &search) }),
             None => {
-                let path = whole_read(cwd, rules::whole_read(tool, ti)?)?;
-                let file = path.clone();
-                skip = Box::new(move || {
-                    !std::fs::metadata(&file).is_ok_and(|m| m.len() > rules::LARGE_READ_BYTES)
+                let read = rules::file_read(tool, ti)?;
+                let path = read_path(cwd, &read)?;
+                // The whole reads of the shared rules get the gate's outline, or the note; any
+                // other read is only checked as a repeat.
+                let whole = rules::whole_read(tool, ti).is_some();
+                if !whole {
+                    method = "gate";
+                }
+                let (file, cwd) = (path.clone(), PathBuf::from(cwd));
+                let agent_type = v["agent_type"].as_str().map(String::from);
+                skip = Box::new(move |params| {
+                    if !std::fs::metadata(&file).is_ok_and(|m| m.len() > rules::LARGE_READ_BYTES) {
+                        return true;
+                    }
+                    // A subagent whose definition cannot call Beacon's tools is not told to use
+                    // them: no gate, the note as before.
+                    let gate = agent_type.is_none_or(|t| {
+                        let user = crate::agents::user_dir(None);
+                        !crate::agents::lacks_beacon(&cwd, user.as_deref(), &t)
+                    });
+                    params["gate"] = json!(gate);
+                    !gate && !whole
                 });
-                json!({ "path": path })
+                json!({ "path": path, "range": crate::gate::to_value(read.lines) })
             }
         },
     };
@@ -376,11 +397,17 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     params["agent"] = v["agent_id"].clone();
     params["tool"] = json!(tool);
     params["pid"] = json!(claude_pid());
-    let brief = matches!(tool, "Agent" | "Task");
-    let method = if brief { "brief" } else { "hint" };
     let answer = ask_daemon(home, method, params, skip, started)?;
+    if let Some(reason) = answer["deny"].as_str() {
+        let out = json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }});
+        return Some(out.to_string());
+    }
     let text = answer.as_str()?;
-    let out = if brief {
+    let out = if method == "brief" {
         let mut updated = ti.clone();
         updated["prompt"] = json!(format!("{}\n\n{text}", ti["prompt"].as_str()?));
         json!({"hookSpecificOutput": {
@@ -410,22 +437,22 @@ fn wait() -> Duration {
 /// One request to the home's daemon if one is running, never starting one; `None` on any
 /// failure or when no answer came within the wait counted from `started` (the request is left
 /// to a thread that ends with the process). Not when `skip`, which the thread runs first and
-/// within the wait (a whole read's file not larger than `rules::LARGE_READ_BYTES`, a subagent
-/// whose definition cannot call Beacon's tools), says so: a path on a host that does not answer
-/// can block for many seconds. The daemon is told how long the hook still waits, and answers
-/// nothing past it.
+/// within the wait (a read's file not larger than `rules::LARGE_READ_BYTES`, a subagent whose
+/// definition cannot call Beacon's tools), says so; it may also add to the request (whether the
+/// read gate applies): a path on a host that does not answer can block for many seconds. The
+/// daemon is told how long the hook still waits, and answers nothing past it.
 fn ask_daemon(
     home: &Path,
     method: &'static str,
     mut params: Value,
-    skip: impl FnOnce() -> bool + Send + 'static,
+    skip: impl FnOnce(&mut Value) -> bool + Send + 'static,
     started: Instant,
 ) -> Option<Value> {
     let home = home.to_path_buf();
     let wait = wait();
     let (done, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if skip() {
+        if skip(&mut params) {
             let _ = done.send(None);
             return;
         }
@@ -462,8 +489,23 @@ fn search_paths(cwd: &str, search: &rules::Search) -> Vec<String> {
     }
 }
 
-/// The path of a whole read of `raw` (relative to `cwd`) whose name is a code or test file's.
-fn whole_read(cwd: &str, raw: &str) -> Option<String> {
+/// The absolute path of the file a read names, taken from the folder its `cd`-like segments
+/// moved to, when its name is a code or test file's; `None` for a place the hook cannot follow
+/// (`cd -`, `~`, a variable).
+fn read_path(cwd: &str, read: &rules::FileRead) -> Option<String> {
+    let unknown = |w: &str| w.starts_with(['-', '~']) || w.contains(['$', '%', '`']);
+    if read.cd.iter().any(|d| unknown(d)) {
+        return None;
+    }
+    let base = read
+        .cd
+        .iter()
+        .fold(cwd.to_string(), |base, d| rules::absolute(&base, d));
+    code_file(&base, &read.path)
+}
+
+/// The path of `raw` (relative to `cwd`) when its name is a code or test file's.
+fn code_file(cwd: &str, raw: &str) -> Option<String> {
     let path = rules::absolute(cwd, raw);
     let name = path.rsplit('/').next()?;
     let kind = crate::filekind::classify(name);

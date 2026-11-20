@@ -1213,8 +1213,10 @@ fn locate_bytes(
 }
 
 /// Rows of the hooks' touch log since `since` in the tracked repos whose action is not one the
-/// hooks write today, counted per action. Nothing when the file, the table or the rows are
-/// absent, or the table cannot be read as expected.
+/// post-tool and session-start hooks write (the daemon's `hint` and `brief`, and the read
+/// gate's `gate-whole`, `gate-repeat`, `gate-then-whole` and `gate-then-ranged`, decision
+/// 0048), counted per action. Nothing when the file, the table or the rows are absent, or the
+/// table cannot be read as expected.
 fn note_actions(home: &Path, repos: &[Tracked], since: i64) -> Vec<(String, u64)> {
     let read = || -> Result<Vec<(String, u64)>> {
         let Some(state) = State::open_read_only(&home.join("state.db"))? else {
@@ -1553,7 +1555,7 @@ pub fn render(d: &Value) -> String {
             .collect();
         let _ = writeln!(
             o,
-            "Notes the hooks gave in the period, by action: {}.\n",
+            "Notes and read gates the hooks gave in the period, by action: {}.\n",
             line.join(", ")
         );
     }

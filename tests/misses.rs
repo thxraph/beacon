@@ -449,7 +449,9 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
         "{text}"
     );
     assert!(
-        text.contains("Notes the hooks gave in the period, by action: hint-search 2."),
+        text.contains(
+            "Notes and read gates the hooks gave in the period, by action: hint-search 2."
+        ),
         "{text}"
     );
     assert!(

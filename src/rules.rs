@@ -1,6 +1,7 @@
 //! What a tool call does, by the rules the pre-tool hook (`hook`, `hint`) and the misses report
-//! (`misses`) share: the one plain name a search looks for, and the one file a call reads whole.
-//! The built-in `Grep` and `Read`, and `Bash` and `PowerShell` as shells.
+//! (`misses`) share: the one plain name a search looks for, the one file a call reads whole, and
+//! (for the read gate, decision 0048) the one file a call reads and which of its lines. The
+//! built-in `Grep` and `Read`, and `Bash` and `PowerShell` as shells.
 //!
 //! "Large" is what each side can know: the hook compares the file's size on disk with
 //! [`LARGE_READ_BYTES`] before the call runs, the report the bytes the call returned. See
@@ -274,6 +275,230 @@ pub fn whole_read<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
     }
 }
 
+/// The lines the built-in `Read` returns when it is given no `limit`.
+pub const READ_DEFAULT_LINES: u64 = 2000;
+
+/// The part of a file a read takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lines {
+    /// All of it.
+    Whole,
+    /// Lines `start..=end`, counted from 1; `end` is `u64::MAX` for "to the end".
+    Range(u64, u64),
+    /// The last this many lines.
+    Tail(u64),
+}
+
+/// A read of one file, for the read gate (decision 0048).
+#[derive(Debug, PartialEq)]
+pub struct FileRead {
+    /// The file, as written, without its quotes.
+    pub path: String,
+    /// The folders the `cd`, `pushd` and `Set-Location` segments before the read moved to, in
+    /// order, as written.
+    pub cd: Vec<String>,
+    pub lines: Lines,
+}
+
+/// The one file a call reads and which lines: the built-in `Read` (`offset` and `limit`, else
+/// the whole file), or a shell command line that is `cd`-like segments joined by `&&` or `;`
+/// and then one `cat [options] FILE` (the whole file), `head [-n N | -N] FILE`,
+/// `tail [-n N | -N | -n +K] FILE` or `sed -n 'X,Yp' FILE` (also `Xp`, `X,$p`), with nothing
+/// after it: no pipe, redirection, background `&`, substitution or second command.
+pub fn file_read(tool: &str, input: &Value) -> Option<FileRead> {
+    match tool {
+        "Read" => {
+            let number = |k: &str| match &input[k] {
+                Value::Null => Some(None),
+                v => v.as_u64().map(Some),
+            };
+            let (offset, limit) = (number("offset")?, number("limit")?);
+            let lines = match (offset, limit) {
+                (None, None) => Lines::Whole,
+                (o, l) => {
+                    let start = o.unwrap_or(1).max(1);
+                    let n = l.unwrap_or(READ_DEFAULT_LINES).max(1);
+                    Lines::Range(start, start.saturating_add(n - 1))
+                }
+            };
+            let path = input["file_path"].as_str().filter(|p| !p.is_empty())?;
+            Some(FileRead {
+                path: path.to_string(),
+                cd: Vec::new(),
+                lines,
+            })
+        }
+        "Bash" | "PowerShell" => shell_read(input["command"].as_str()?),
+        _ => None,
+    }
+}
+
+fn shell_read(cmd: &str) -> Option<FileRead> {
+    let segments = plain_segments(cmd)?;
+    let (last, before) = segments.split_last()?;
+    let is_cd = |w: &str| {
+        ["cd", "pushd", "Set-Location"]
+            .iter()
+            .any(|c| w.eq_ignore_ascii_case(c))
+    };
+    let mut cd = Vec::new();
+    for seg in before {
+        match shell_words(seg).as_slice() {
+            [c] if is_cd(c) => cd.push("~".to_string()),
+            [c, dir] if is_cd(c) => cd.push(dir.clone()),
+            _ => return None,
+        }
+    }
+    let words = shell_words(last);
+    let lead = words.first()?;
+    let args = &words[1..];
+    let (lines, path) = match command_name(&[lead.as_str()]).as_str() {
+        "cat" => {
+            let files: Vec<&String> = args.iter().filter(|w| !is_option(w)).collect();
+            match files[..] {
+                [one] => (Lines::Whole, one),
+                _ => return None,
+            }
+        }
+        "head" | "tail" => {
+            let (count, path) = count_and_file(args)?;
+            let lines = match (lead_is(lead, "head"), count) {
+                (_, Count::Lines(0)) => return None,
+                (true, Count::Lines(n)) => Lines::Range(1, n),
+                (true, Count::From(_)) => return None,
+                (false, Count::Lines(n)) => Lines::Tail(n),
+                (false, Count::From(k)) => Lines::Range(k.max(1), u64::MAX),
+            };
+            (lines, path)
+        }
+        "sed" => sed_print(args)?,
+        _ => return None,
+    };
+    (!path.is_empty()).then(|| FileRead {
+        path: path.clone(),
+        cd,
+        lines,
+    })
+}
+
+/// Whether the command word `lead` names `name` (`command_name`).
+fn lead_is(lead: &str, name: &str) -> bool {
+    command_name(&[lead]) == name
+}
+
+/// Whether a shell word is an option: `-` and at least one more character.
+fn is_option(w: &str) -> bool {
+    w.len() > 1 && w.starts_with('-')
+}
+
+/// What `head` or `tail` was asked for: a line count, or (`tail -n +K`) from line `K` on.
+enum Count {
+    Lines(u64),
+    From(u64),
+}
+
+/// The line count (10 when none is given) and the one file of `head` or `tail` arguments:
+/// `-n N`, `-nN`, `-n+K`, `--lines=N`, `--lines N`, `-N`, and `-q`, `-v`; any other option
+/// (`-c` counts bytes, `-f` follows) gives `None`.
+fn count_and_file(args: &[String]) -> Option<(Count, &String)> {
+    let parse = |v: &str| match v.strip_prefix('+') {
+        Some(k) => k.parse().ok().map(Count::From),
+        None => v.parse().ok().map(Count::Lines),
+    };
+    let mut count = Count::Lines(10);
+    let mut file = None;
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        i += 1;
+        if w == "-n" || w == "--lines" {
+            count = parse(args.get(i)?)?;
+            i += 1;
+        } else if let Some(v) = w.strip_prefix("--lines=") {
+            count = parse(v)?;
+        } else if let Some(v) = w.strip_prefix("-n") {
+            count = parse(v)?;
+        } else if w == "-q" || w == "-v" {
+            // File name headers off or on: the lines read are the same.
+        } else if let Some(v) = w.strip_prefix('-').filter(|_| is_option(w)) {
+            count = Count::Lines(v.parse().ok()?);
+        } else if file.replace(w).is_some() {
+            return None;
+        }
+    }
+    Some((count, file?))
+}
+
+/// The lines and the one file of `sed` arguments that print one range and nothing else: `-n`
+/// (or `--quiet`, `--silent`) and one script `X,Yp`, `Xp` or `X,$p`, given as is or with `-e`.
+fn sed_print(args: &[String]) -> Option<(Lines, &String)> {
+    let (mut quiet, mut script, mut file) = (false, None, None);
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        i += 1;
+        match w.as_str() {
+            "-n" | "--quiet" | "--silent" => quiet = true,
+            "-e" => {
+                if script.replace(args.get(i)?).is_some() {
+                    return None;
+                }
+                i += 1;
+            }
+            _ if is_option(w) => return None,
+            _ if script.is_none() => script = Some(w),
+            _ if file.replace(w).is_some() => return None,
+            _ => {}
+        }
+    }
+    if !quiet {
+        return None;
+    }
+    let body = script?.strip_suffix('p')?;
+    let (from, to) = body.split_once(',').unwrap_or((body, body));
+    let start: u64 = from.parse().ok().filter(|&n| n > 0)?;
+    let end = match to {
+        "$" => u64::MAX,
+        n => n.parse().ok().filter(|&n| n >= start)?,
+    };
+    Some((Lines::Range(start, end), file?))
+}
+
+/// The segments of a command line joined by `&&` or `;`, outside quotes; `None` when it holds,
+/// outside single quotes, anything that runs or redirects more: `|`, `>`, `<`, a lone `&`, a
+/// newline, a backtick or `$(`.
+fn plain_segments(cmd: &str) -> Option<Vec<&str>> {
+    let bytes = cmd.as_bytes();
+    let mut out = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    let mut quote = None;
+    while let Some(&b) = bytes.get(i) {
+        match (quote, b) {
+            (Some(q), _) if b == q => quote = None,
+            (Some(b'"'), b'`') => return None,
+            (Some(b'"'), b'$') if bytes.get(i + 1) == Some(&b'(') => return None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'&') if bytes.get(i + 1) == Some(&b'&') => {
+                out.push(&cmd[start..i]);
+                i += 1;
+                start = i + 1;
+            }
+            (None, b';') => {
+                out.push(&cmd[start..i]);
+                start = i + 1;
+            }
+            (None, b'|' | b'>' | b'<' | b'&' | b'\n' | b'\r' | b'`') => return None,
+            (None, b'$') if bytes.get(i + 1) == Some(&b'(') => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    out.push(&cmd[start..]);
+    out.iter().all(|s| !s.trim().is_empty()).then_some(out)
+}
+
 /// `raw` as an absolute path with `/` separators, a relative one taken from `cwd`. Git Bash
 /// writes `d:/x` as `/d/x`; that is read back when `cwd` has a drive letter.
 pub fn absolute(cwd: &str, raw: &str) -> String {
@@ -496,6 +721,137 @@ mod tests {
         assert_eq!(bash("head a.ts"), None);
         let ps = json!({"command": "cat a.ts"});
         assert_eq!(whole_read("PowerShell", &ps), Some("a.ts"));
+    }
+
+    #[test]
+    fn file_reads_of_the_read_tool() {
+        let read = |v: Value| file_read("Read", &v).map(|r| (r.path, r.lines));
+        let p = || "/r/a.ts".to_string();
+        assert_eq!(
+            read(json!({"file_path": "/r/a.ts"})),
+            Some((p(), Lines::Whole))
+        );
+        assert_eq!(
+            read(json!({"file_path": "/r/a.ts", "offset": 100, "limit": 50})),
+            Some((p(), Lines::Range(100, 149)))
+        );
+        assert_eq!(
+            read(json!({"file_path": "/r/a.ts", "offset": 100})),
+            Some((p(), Lines::Range(100, 2099)))
+        );
+        assert_eq!(
+            read(json!({"file_path": "/r/a.ts", "limit": 40})),
+            Some((p(), Lines::Range(1, 40)))
+        );
+        assert_eq!(
+            read(json!({"file_path": "/r/a.ts", "offset": 0, "limit": 1})),
+            Some((p(), Lines::Range(1, 1)))
+        );
+        assert_eq!(read(json!({"file_path": "/r/a.ts", "offset": "x"})), None);
+        assert_eq!(read(json!({"file_path": ""})), None);
+        assert_eq!(file_read("Grep", &json!({"file_path": "/r/a.ts"})), None);
+    }
+
+    #[test]
+    fn file_reads_of_the_shell() {
+        let read =
+            |c: &str| file_read("Bash", &json!({ "command": c })).map(|r| (r.path, r.cd, r.lines));
+        let s = |p: &str, cd: &[&str], l: Lines| {
+            Some((p.to_string(), cd.iter().map(|d| d.to_string()).collect(), l))
+        };
+        let whole = Lines::Whole;
+        assert_eq!(read("cat src/a.ts"), s("src/a.ts", &[], whole));
+        assert_eq!(read("cat -n 'src/a b.ts'"), s("src/a b.ts", &[], whole));
+        assert_eq!(read("/usr/bin/cat.exe a.ts"), s("a.ts", &[], whole));
+        assert_eq!(read("head -n 50 a.ts"), s("a.ts", &[], Lines::Range(1, 50)));
+        assert_eq!(read("head -50 a.ts"), s("a.ts", &[], Lines::Range(1, 50)));
+        assert_eq!(read("head -n50 a.ts"), s("a.ts", &[], Lines::Range(1, 50)));
+        assert_eq!(
+            read("head --lines=5 a.ts"),
+            s("a.ts", &[], Lines::Range(1, 5))
+        );
+        assert_eq!(read("head a.ts"), s("a.ts", &[], Lines::Range(1, 10)));
+        assert_eq!(read("tail -n 30 a.ts"), s("a.ts", &[], Lines::Tail(30)));
+        assert_eq!(read("tail -30 a.ts"), s("a.ts", &[], Lines::Tail(30)));
+        assert_eq!(read("tail a.ts"), s("a.ts", &[], Lines::Tail(10)));
+        assert_eq!(
+            read("tail -n +200 a.ts"),
+            s("a.ts", &[], Lines::Range(200, u64::MAX))
+        );
+        assert_eq!(
+            read("sed -n '10,20p' a.ts"),
+            s("a.ts", &[], Lines::Range(10, 20))
+        );
+        assert_eq!(
+            read("sed -n 10,20p a.ts"),
+            s("a.ts", &[], Lines::Range(10, 20))
+        );
+        assert_eq!(
+            read("sed -n \"7p\" a.ts"),
+            s("a.ts", &[], Lines::Range(7, 7))
+        );
+        assert_eq!(
+            read("sed -n '300,$p' a.ts"),
+            s("a.ts", &[], Lines::Range(300, u64::MAX))
+        );
+        assert_eq!(
+            read("sed -n -e 1,5p \"src/x y.ts\""),
+            s("src/x y.ts", &[], Lines::Range(1, 5))
+        );
+        // `cd`-like segments before it, joined by `&&` or `;`.
+        assert_eq!(
+            read("cd packages/users && sed -n '1,40p' src/big.ts"),
+            s("src/big.ts", &["packages/users"], Lines::Range(1, 40))
+        );
+        assert_eq!(
+            read("cd 'C:/My Dir'; cd sub && cat a.ts"),
+            s("a.ts", &["C:/My Dir", "sub"], whole)
+        );
+        assert_eq!(
+            read("cd && head a.ts"),
+            s("a.ts", &["~"], Lines::Range(1, 10))
+        );
+        let ps = json!({"command": "Set-Location web; cat a.ts"});
+        assert_eq!(
+            file_read("PowerShell", &ps).map(|r| (r.path, r.cd, r.lines)),
+            s("a.ts", &["web"], whole)
+        );
+        // Anything that reads more, less, several files or runs something else: none.
+        for cmd in [
+            "cat a.ts b.ts",
+            "cat a.ts | head -5",
+            "cat a.ts > b.ts",
+            "head -n 5 a.ts 2>&1",
+            "cat a.ts &",
+            "cat a.ts && pnpm build",
+            "ls && cat a.ts",
+            "cat $(ls *.ts)",
+            "cat \"$(pick)\"",
+            "cat `pick`",
+            "cat a.ts\ncat b.ts",
+            "head -c 100 a.ts",
+            "head -n -5 a.ts",
+            "head -n 0 a.ts",
+            "head -n +5 a.ts",
+            "tail -f a.ts",
+            "tail -n 5 a.ts b.ts",
+            "sed '10,20p' a.ts",
+            "sed -n '/fn main/,/^}/p' a.ts",
+            "sed -n '10,20p;30,40p' a.ts",
+            "sed -n '20,10p' a.ts",
+            "sed -n '0,5p' a.ts",
+            "sed -i -n '1,5p' a.ts",
+            "sed -n '1,5p'",
+            "cat 'a.ts",
+            "cat",
+            "less a.ts",
+            "cd a b && cat a.ts",
+            "cd x && ",
+        ] {
+            assert_eq!(read(cmd), None, "{cmd}");
+        }
+        // Inside single quotes a `|`, `;` or `$` is the script's.
+        assert_eq!(read("cat 'a|b.ts'"), s("a|b.ts", &[], whole));
     }
 
     #[test]

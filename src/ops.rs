@@ -58,6 +58,8 @@ pub struct Ops {
     pub(crate) served: crate::served::Served,
     /// The notes the pre-tool hook sent each session.
     pub(crate) hints: crate::hint::Hints,
+    /// What each agent of each session read of large indexed files, for the read gate.
+    pub(crate) gates: crate::gate::Gates,
     /// The calls of Beacon's tools the pre-tool hook announced, with the caller's worktree.
     pub(crate) callers: crate::caller::Callers,
     /// `<home>/repos.toml` as last read, with the stamp it was read at.
@@ -179,6 +181,7 @@ impl Ops {
             trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
             served: Default::default(),
             hints: Default::default(),
+            gates: Default::default(),
             callers: Default::default(),
             list: Mutex::new(None),
             ui: Mutex::new(None),
@@ -294,12 +297,14 @@ impl Ops {
                 bail!("the request has no session");
             };
             let mut text = self.served.forget(session);
+            self.gates.forget(session);
             if let Some(root) = params["worktree"].as_str() {
                 text = format!("{text}; {}", self.served.forget_worktree(root));
             }
             for also in params["also"].as_array().into_iter().flatten() {
                 if let Some(s) = also.as_str() {
                     text = format!("{text}; {}", self.served.forget(s));
+                    self.gates.forget(s);
                 }
             }
             return Ok(Value::String(text));

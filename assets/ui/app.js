@@ -800,7 +800,7 @@
         grid([['Repo'], ['Sessions', 1], ['With a Beacon call', 1], ['Subagent runs', 1], ['With a Beacon call', 1], ['Beacon calls by tool']],
           rows((x) => [num(x.runs.main), num(x.runs.main_with_beacon), num(x.runs.subagent), num(x.runs.subagent_with_beacon), calls(x)])),
         r.note_actions.length
-          ? sentence('Notes the hooks gave, by action: ' + r.note_actions.map((a) => a.action + ' ' + num(a.count)).join(', ') + '.')
+          ? sentence('Notes and read gates the hooks gave, by action: ' + r.note_actions.map((a) => a.action + ' ' + num(a.count)).join(', ') + '.')
           : null),
       panel('Names searched for', top('top 20 by bytes returned'),
         r.top_names.length

@@ -630,6 +630,58 @@ fn note_of(printed: Option<Value>) -> Option<String> {
     Some(context)
 }
 
+/// The reason of the read gate's deny the hook printed, after checking the JSON is exactly the
+/// `PreToolUse` deny of the hooks reference (decision 0048).
+fn deny_of(printed: Option<Value>) -> Option<String> {
+    let v = printed?;
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        v,
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+            "permissionDecision": "deny", "permissionDecisionReason": reason}})
+    );
+    assert!(reason.len() <= 1500, "{reason}");
+    Some(reason)
+}
+
+/// The read gate's reason for holding back the first whole read: the outline, then what to do
+/// instead, naming the file as `shown`.
+fn whole_denied(outline: &str, shown: &str) -> String {
+    format!(
+        "{outline}\nBeacon held back this whole read to save context. Read the ranges you need \
+         with Beacon's read ({shown}#<symbol> or {shown}:<start>-<end>) or with Read's offset \
+         and limit. If you really need all of it, read the whole file again: the same read goes \
+         ahead the second time."
+    )
+}
+
+/// The deny of the first whole read of `big.ts` of `pre_setup`, naming it as `shown`: every one
+/// of its 15 functions, which the 600-byte note cuts to 8.
+fn big_denied(shown: &str) -> String {
+    let helpers: Vec<String> = (0..10)
+        .map(|i| format!("helper{i} {}-{}", 201 + 40 * i, 240 + 40 * i))
+        .collect();
+    let outline = format!(
+        "Beacon: packages/users/src/big.ts has 600 lines. Largest symbols: parseInput 1-40, \
+         renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, {}. Beacon's \
+         read tool with {shown}#parseInput returns one symbol.",
+        helpers.join(", ")
+    );
+    whole_denied(&outline, shown)
+}
+
+/// The read gate's reason for holding back a repeat read of `what` of `shown`.
+fn repeat_denied(what: &str, shown: &str) -> String {
+    format!(
+        "Beacon held back this read: you already read {what} of {shown} in this session, and the \
+         file has not changed since. Use what you read then. If you really need it again, make \
+         the same read again: it goes ahead the second time."
+    )
+}
+
 fn search(home: &Path, repo: &Path, session: &str, command: &str) -> Option<String> {
     let input = json!({"command": command, "description": "Search"});
     note_of(pre(home, &pre_input(session, None, repo, "Bash", input)))
@@ -713,27 +765,35 @@ fn pre_tool_notes_a_search_for_a_name_beacon_knows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0048: the first whole read of a large indexed code file by an agent is held back
+/// with the file's outline; the same read tried again goes ahead, with nothing added.
 #[test]
-fn pre_tool_notes_a_whole_read_of_a_large_code_file() {
+fn pre_tool_holds_back_the_first_whole_read_of_a_large_code_file() {
     let (dir, repo, home) = pre_setup("pre-read");
     let _guard = common::Guard(home.clone());
     let big = s(&repo.join("packages/users/src/big.ts"));
-    let want = "Beacon: packages/users/src/big.ts has 600 lines. Largest symbols: parseInput 1-40, \
-                renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, helper0 201-240, \
-                helper1 241-280, helper2 281-320 and 7 more. Beacon's read tool with \
-                packages/users/src/big.ts#parseInput returns one symbol.";
-    let read = |session: &str, input: Value| {
-        note_of(pre(&home, &pre_input(session, None, &repo, "Read", input)))
+    let want = big_denied("packages/users/src/big.ts");
+    let read =
+        |session: &str, input: Value| pre(&home, &pre_input(session, None, &repo, "Read", input));
+    let bash = |session: &str, command: &str| {
+        let input = json!({"command": command, "description": "Show"});
+        pre(&home, &pre_input(session, None, &repo, "Bash", input))
     };
-    assert_eq!(read("r1", json!({"file_path": big})).as_deref(), Some(want));
-    let cat = search(&home, &repo, "r2", "cat packages/users/src/big.ts");
-    assert_eq!(cat.as_deref(), Some(want));
-    let cat = search(&home, &repo, "r3", "cat 'packages/users/src/big.ts'");
-    assert_eq!(cat.as_deref(), Some(want));
-    // Ranged reads, narrow shell reads, small files and docs: nothing.
+    let whole = json!({"file_path": big});
+    assert_eq!(deny_of(read("r1", whole.clone())), Some(want.clone()));
+    assert_eq!(read("r1", whole.clone()), None);
+    let cat = "cat packages/users/src/big.ts";
+    assert_eq!(deny_of(bash("r2", cat)), Some(want.clone()));
+    assert_eq!(bash("r2", cat), None);
+    assert_eq!(
+        deny_of(bash("r3", "cat 'packages/users/src/big.ts'")),
+        Some(want.clone())
+    );
+    // Ranged reads, narrow shell reads, small files and docs, each the first time: nothing.
     assert_eq!(read("r4", json!({"file_path": big, "offset": 100})), None);
     assert_eq!(read("r4", json!({"file_path": big, "limit": 50})), None);
     let small = s(&repo.join("packages/other/src/small.ts"));
+    assert_eq!(read("r4", json!({"file_path": small})), None);
     assert_eq!(read("r4", json!({"file_path": small})), None);
     let md = s(&repo.join("docs/big.md"));
     assert_eq!(read("r4", json!({"file_path": md})), None);
@@ -746,24 +806,207 @@ fn pre_tool_notes_a_whole_read_of_a_large_code_file() {
         "tail packages/users/src/big.ts",
         "cat docs/big.md",
     ] {
-        assert_eq!(search(&home, &repo, "r4", command), None, "{command}");
+        assert_eq!(bash("r5", command), None, "{command}");
     }
-    let hints: Vec<Row> = rows(&home).into_iter().filter(|r| r.2 == "hint").collect();
-    assert_eq!(hints.len(), 3, "{hints:?}");
-    for r in &hints {
-        assert_eq!(r.3.as_deref(), Some("packages/users/src/big.ts"));
-        assert_eq!(r.4, Some(want.len() as i64));
+    // Each held-back read was logged with its path and size, and so was the whole read that
+    // went ahead after it; no note was given.
+    let gated: Vec<Row> = rows(&home)
+        .into_iter()
+        .filter(|r| r.2.starts_with("gate"))
+        .collect();
+    let path = Some("packages/users/src/big.ts".to_string());
+    let bytes = Some(want.len() as i64);
+    let row = |session: &str, tool: &str, action: &str, bytes| {
+        (
+            session.into(),
+            tool.into(),
+            action.into(),
+            path.clone(),
+            bytes,
+        )
+    };
+    assert_eq!(
+        gated,
+        [
+            row("r1", "Read", "gate-whole", bytes),
+            row("r1", "Read", "gate-then-whole", None),
+            row("r2", "Bash", "gate-whole", bytes),
+            row("r2", "Bash", "gate-then-whole", None),
+            row("r3", "Bash", "gate-whole", bytes),
+        ]
+    );
+    assert_eq!(rows(&home).iter().filter(|r| r.2 == "hint").count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Asks the hook `input` until it prints a deny, for at most fifteen seconds: after an edit, the
+/// refresh that follows an answer may leave the file's new content not indexed for a moment, and
+/// the gate holds back only a file whose content is indexed.
+fn until_denied(home: &Path, input: &str) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let denied = deny_of(pre(home, input));
+        if denied.is_some() || std::time::Instant::now() > deadline {
+            return denied;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Decision 0048: each agent of a session gets its own first whole read held back; an edit of
+/// the file, a compaction and a clear each make it the first again; a file of at most 16 KB is
+/// never held back.
+#[test]
+fn read_gate_holds_back_once_per_agent_and_file_version() {
+    let (dir, repo, home) = pre_setup("gate-agents");
+    let _guard = common::Guard(home.clone());
+    let path = repo.join("packages/users/src/big.ts");
+    let big = json!({"file_path": s(&path)});
+    let input =
+        |session: &str, agent: Option<&str>| pre_input(session, agent, &repo, "Read", big.clone());
+    let read = |session: &str, agent: Option<&str>| pre(&home, &input(session, agent));
+    assert!(deny_of(read("g1", None)).is_some());
+    assert_eq!(read("g1", None), None);
+    assert!(deny_of(read("g1", Some("agent-1"))).is_some());
+    assert_eq!(read("g1", Some("agent-1")), None);
+    assert_eq!(read("g1", None), None);
+    // The file edited: its first whole read again, for each agent.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}// one more line\n")).unwrap();
+    let denied = until_denied(&home, &input("g1", None)).unwrap();
+    assert!(denied.contains("parseInput 1-40"), "{denied}");
+    assert_eq!(read("g1", None), None);
+    // A compaction keeps the session's id: the session-start hook makes the daemon forget it.
+    let start = |session: &str, source: &str| {
+        let input = json!({"session_id": session, "cwd": s(&repo),
+            "hook_event_name": "SessionStart", "source": source});
+        common::hook(&home, "session-start", &input.to_string(), None);
+    };
+    start("g1", "compact");
+    assert!(deny_of(read("g1", None)).is_some());
+    // A clear gives the session a new id.
+    start("g2", "clear");
+    assert!(deny_of(read("g2", None)).is_some());
+    // A file of at most 16 KB: never.
+    let small = json!({"file_path": s(&repo.join("packages/other/src/small.ts"))});
+    for _ in 0..2 {
+        let input = pre_input("g1", None, &repo, "Read", small.clone());
+        assert_eq!(pre(&home, &input), None);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A whole read in a worktree no Beacon tool has run in gets its note at once, from the content
-/// git would store for the file; and a file of a worktree nested in the session's folder, as a
-/// subagent's under `.claude/worktrees/`, is noted from that worktree, named by its absolute
-/// path. Before, both got nothing: the first had no view yet, the second was looked up in the
-/// session folder's view.
+/// Decision 0048: a read of lines the agent already read from the same version of the file is
+/// held back once, through the built-in `Read` and the shell, after a `cd` too; the same read
+/// tried again goes ahead; another agent, and a changed file, read them anew.
 #[test]
-fn pre_tool_notes_a_whole_read_in_a_new_or_nested_worktree() {
+fn read_gate_holds_back_a_repeat_read_once() {
+    let (dir, repo, home) = pre_setup("gate-repeat");
+    let _guard = common::Guard(home.clone());
+    let path = repo.join("packages/users/src/big.ts");
+    let shown = "packages/users/src/big.ts";
+    let read = |input: &Value| pre(&home, &pre_input("q1", None, &repo, "Read", input.clone()));
+    let bash = |command: &str| {
+        let input = json!({"command": command, "description": "Show"});
+        pre(&home, &pre_input("q1", None, &repo, "Bash", input))
+    };
+    let ranged = json!({"file_path": s(&path), "offset": 100, "limit": 50});
+    assert_eq!(read(&ranged), None);
+    let want = repeat_denied("lines 100-149", shown);
+    assert_eq!(deny_of(read(&ranged)), Some(want));
+    assert_eq!(read(&ranged), None);
+    assert_eq!(read(&ranged), None);
+    let sed = "sed -n '110,120p' packages/users/src/big.ts";
+    assert_eq!(
+        deny_of(bash(sed)),
+        Some(repeat_denied("lines 110-120", shown))
+    );
+    assert_eq!(bash(sed), None);
+    assert_eq!(bash("head -n 20 packages/users/src/big.ts"), None);
+    assert_eq!(
+        deny_of(bash("cd packages/users && head -20 src/big.ts")),
+        Some(repeat_denied("lines 1-20", shown))
+    );
+    assert_eq!(bash("tail -n 30 packages/users/src/big.ts"), None);
+    assert_eq!(
+        deny_of(bash("tail -5 packages/users/src/big.ts")),
+        Some(repeat_denied("the last 5 lines", shown))
+    );
+    // A subagent never read them.
+    let input = pre_input("q1", Some("agent-1"), &repo, "Read", ranged.clone());
+    assert_eq!(pre(&home, &input), None);
+    // The file changed: the same lines go ahead, and are a repeat once read again.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("// one more line\n{text}")).unwrap();
+    assert_eq!(read(&ranged), None);
+    let input = pre_input("q1", None, &repo, "Read", ranged.clone());
+    assert!(until_denied(&home, &input).is_some());
+    let repeats: Vec<Row> = rows(&home)
+        .into_iter()
+        .filter(|r| r.2.starts_with("gate"))
+        .collect();
+    assert_eq!(repeats.len(), 5, "{repeats:?}");
+    assert!(
+        repeats
+            .iter()
+            .all(|r| r.2 == "gate-repeat" && r.3.as_deref() == Some(shown) && r.4.is_some())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0048: the gate never holds back a read of an agent whose definition cannot call
+/// Beacon's tools (it gets the note as before), in a paused repo, or without a daemon.
+#[test]
+fn read_gate_leaves_alone_agents_without_beacon_paused_repos_and_no_daemon() {
+    let (dir, repo, home) = pre_setup("gate-never");
+    let _guard = common::Guard(home.clone());
+    common::write(
+        &repo,
+        ".claude/agents/lister.md",
+        "---\nname: lister\ndescription: Lists things\ntools: Bash, Read, Grep\n---\nList.\n",
+    );
+    let file = s(&repo.join("packages/users/src/big.ts"));
+    let big = json!({"file_path": file});
+    let ranged = json!({"file_path": file, "offset": 1, "limit": 10});
+    let ask = |agent: &str, agent_type: &str, input: &Value| {
+        let mut v: Value =
+            serde_json::from_str(&pre_input("n1", Some(agent), &repo, "Read", input.clone()))
+                .unwrap();
+        v["agent_type"] = json!(agent_type);
+        pre(&home, &v.to_string())
+    };
+    let note = note_of(ask("agent-9", "lister", &big)).unwrap();
+    assert!(
+        note.starts_with("Beacon: packages/users/src/big.ts has 600 lines."),
+        "{note}"
+    );
+    assert_eq!(ask("agent-9", "lister", &big), None);
+    assert_eq!(ask("agent-9", "lister", &ranged), None);
+    assert_eq!(ask("agent-9", "lister", &ranged), None);
+    // An agent of a definition that can call them, beside it: held back.
+    assert!(deny_of(ask("agent-8", "Explore", &big)).is_some());
+    // A paused repo.
+    beacon_in(&repo, &home, &["repo", "pause", "."]);
+    let input = pre_input("n2", None, &repo, "Read", big.clone());
+    assert_eq!(pre(&home, &input), None);
+    beacon_in(&repo, &home, &["repo", "resume", "."]);
+    assert!(deny_of(pre(&home, &input)).is_some());
+    // No daemon.
+    common::stop(&home);
+    let input = pre_input("n3", None, &repo, "Read", big.clone());
+    assert_eq!(pre(&home, &input), None);
+    assert!(Client::connect_existing(&home).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A whole read in a worktree no Beacon tool has run in gets its outline at once, from the
+/// content git would store for the file; and a file of a worktree nested in the session's
+/// folder, as a subagent's under `.claude/worktrees/`, is outlined from that worktree, named by
+/// its absolute path. Before, both got nothing: the first had no view yet, the second was
+/// looked up in the session folder's view. Since decision 0048 the outline comes as the read
+/// gate's deny.
+#[test]
+fn pre_tool_outlines_a_whole_read_in_a_new_or_nested_worktree() {
     let (dir, repo, home) = pre_setup("pre-worktrees");
     let _guard = common::Guard(home.clone());
     let read = |cwd: &Path, session: &str, file: &Path| {
@@ -774,16 +1017,9 @@ fn pre_tool_notes_a_whole_read_in_a_new_or_nested_worktree() {
             "Read",
             json!({"file_path": s(file)}),
         );
-        note_of(pre(&home, &input))
+        deny_of(pre(&home, &input))
     };
-    let want = |shown: &str| {
-        format!(
-            "Beacon: packages/users/src/big.ts has 600 lines. Largest symbols: parseInput 1-40, \
-             renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, helper0 \
-             201-240, helper1 241-280, helper2 281-320 and 7 more. Beacon's read tool with \
-             {shown}#parseInput returns one symbol."
-        )
-    };
+    let want = big_denied;
     // A new worktree beside the repo, the session in it.
     let wt = dir.join("wt-new");
     git(&repo, &["worktree", "add", "-q", &s(&wt), "-b", "wt-new"]);
@@ -828,7 +1064,7 @@ fn pre_tool_notes_a_whole_read_in_a_new_or_nested_worktree() {
             "Read",
             json!({"file_path": s(&big)}),
         );
-        note = note_of(pre(&home, &input)).unwrap_or_default();
+        note = deny_of(pre(&home, &input)).unwrap_or_default();
         if note.contains("has 700 lines") || std::time::Instant::now() > deadline {
             break;
         }
@@ -872,24 +1108,28 @@ fn pre_tool_read_note_names_the_largest_symbols() {
     assert!(common::beacon(&repo, &home, &["index"]).status.success());
     let read = |session: &str, file: &str| {
         let input = json!({"file_path": s(&repo.join(file))});
-        note_of(pre(&home, &pre_input(session, None, &repo, "Read", input)))
+        deny_of(pre(&home, &pre_input(session, None, &repo, "Read", input)))
     };
-    assert_eq!(
-        read("l1", "packages/users/src/consts.ts").as_deref(),
-        Some(
-            "Beacon: packages/users/src/consts.ts has 340 lines. Largest symbols: bigOne 21-100, \
-             helperA 101-140, helperB 141-180, helperC 181-220, helperD 221-260, helperE 261-300, \
-             helperF 301-340, LIMIT_0 1-1 and 19 more. Beacon's read tool with \
-             packages/users/src/consts.ts#bigOne returns one symbol."
-        )
+    let limits: Vec<String> = (0..20)
+        .map(|i| format!("LIMIT_{i} {}-{}", i + 1, i + 1))
+        .collect();
+    let consts = format!(
+        "Beacon: packages/users/src/consts.ts has 340 lines. Largest symbols: bigOne 21-100, \
+         helperA 101-140, helperB 141-180, helperC 181-220, helperD 221-260, helperE 261-300, \
+         helperF 301-340, {}. Beacon's read tool with packages/users/src/consts.ts#bigOne returns \
+         one symbol.",
+        limits.join(", ")
     );
     assert_eq!(
-        read("l2", "packages/users/src/store.rs").as_deref(),
-        Some(
-            "Beacon: packages/users/src/store.rs has 351 lines. Largest symbols: Store.query \
-             48-350, Store.open 7-47, Store 2-4, VERSION 1-1. Beacon's read tool with \
-             packages/users/src/store.rs#Store.query returns one symbol."
-        )
+        read("l1", "packages/users/src/consts.ts"),
+        Some(whole_denied(&consts, "packages/users/src/consts.ts"))
+    );
+    let store = "Beacon: packages/users/src/store.rs has 351 lines. Largest symbols: Store.query \
+                 48-350, Store.open 7-47, Store 2-4, VERSION 1-1. Beacon's read tool with \
+                 packages/users/src/store.rs#Store.query returns one symbol.";
+    assert_eq!(
+        read("l2", "packages/users/src/store.rs"),
+        Some(whole_denied(store, "packages/users/src/store.rs"))
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -939,28 +1179,28 @@ fn pre_tool_from_outside_any_worktree_names_the_absolute_path() {
     );
     let root = beacon::git::identity(&nested).unwrap();
     let input = json!({"file_path": s(&nested.join("packages/users/src/big.ts"))});
-    let note = note_of(pre(
+    let note = deny_of(pre(
         &home,
         &pre_input("o1", Some("agent-1"), &dir, "Read", input),
     ))
     .unwrap();
-    let tail = format!(
-        "Beacon's read tool with {root}/packages/users/src/big.ts#parseInput returns one symbol."
+    assert_eq!(
+        note,
+        big_denied(&format!("{root}/packages/users/src/big.ts"))
     );
-    assert!(note.ends_with(&tail), "{note}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Fourth audit M1: a session whose folder is in no repo gets the note beside a whole read or a
-/// search of a file in a repo below it, and the logged row names that repo and, M5, the
-/// subagent that asked.
+/// Fourth audit M1: a session whose folder is in no repo gets the outline of a whole read (the
+/// read gate's deny since decision 0048) or the note beside a search of a file in a repo below
+/// it, and the logged row names that repo and, M5, the subagent that asked.
 #[test]
 fn m1_pre_tool_from_a_folder_outside_git_uses_the_repo_of_the_path() {
     let (dir, repo, home) = pre_setup("pre-parent");
     let _guard = common::Guard(home.clone());
     let big = s(&repo.join("packages/users/src/big.ts"));
     let read = json!({"file_path": big});
-    let note = note_of(pre(
+    let note = deny_of(pre(
         &home,
         &pre_input("p1", Some("agent-3"), &dir, "Read", read),
     ));
@@ -978,7 +1218,9 @@ fn m1_pre_tool_from_a_folder_outside_git_uses_the_repo_of_the_path() {
     );
     let conn = Connection::open(home.join("state.db")).unwrap();
     let logged: Vec<(String, Option<String>)> = conn
-        .prepare("SELECT worktree, agent FROM touch WHERE action = 'hint' ORDER BY id")
+        .prepare(
+            "SELECT worktree, agent FROM touch WHERE action IN ('hint', 'gate-whole') ORDER BY id",
+        )
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
@@ -1078,20 +1320,18 @@ fn pre_tool_notes_are_capped_per_session_and_agent() {
     assert_eq!(grep(None, "fnFoxtrot"), None);
     assert!(grep(Some("agent-1"), "fnFoxtrot").is_some());
     assert!(grep(Some("agent-2"), "fnGolf").is_some());
-    // The same file once per agent too.
+    // A whole read of a large file is held back once per agent (decision 0048), whatever the
+    // agent's notes; it counts none of them.
     let big = json!({"file_path": s(&repo.join("packages/users/src/big.ts"))});
-    let read = |agent: Option<&str>| {
-        note_of(pre(
-            &home,
-            &pre_input("other", agent, &repo, "Read", big.clone()),
-        ))
-    };
-    assert!(read(None).is_some());
+    let read =
+        |agent: Option<&str>| pre(&home, &pre_input("sess", agent, &repo, "Read", big.clone()));
+    assert!(deny_of(read(None)).is_some());
     assert_eq!(read(None), None);
-    assert!(read(Some("a")).is_some());
-    assert_eq!(read(Some("a")), None);
+    assert!(deny_of(read(Some("agent-2"))).is_some());
+    assert_eq!(read(Some("agent-2")), None);
+    assert!(grep(Some("agent-2"), "fnAlpha").is_some());
     let hints = rows(&home).into_iter().filter(|r| r.2 == "hint").count();
-    assert_eq!(hints, 10);
+    assert_eq!(hints, 9);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1438,18 +1678,22 @@ fn pre_tool_follows_the_shared_rules() {
             "{command}"
         );
     }
-    let note = search(&home, &repo, "z1", "cat -n packages/users/src/big.ts");
+    let bash = |session: &str, command: &str| {
+        let input = json!({"command": command});
+        deny_of(pre(&home, &pre_input(session, None, &repo, "Bash", input)))
+    };
+    let note = bash("z1", "cat -n packages/users/src/big.ts");
     assert!(note.is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has")));
     let ps = json!({"command": "rg formatRow"});
     let printed = pre(&home, &pre_input("z2", None, &repo, "PowerShell", ps));
     assert!(note_of(printed).is_some_and(|n| n.starts_with("Beacon knows formatRow:")));
     if cfg!(windows) {
         let full = s(&repo.join("packages/users/src/big.ts")).replace('\\', "/");
-        let bash = format!("/{}{}", full[..1].to_lowercase(), &full[2..]);
-        let note = search(&home, &repo, "z3", &format!("cat {bash}"));
+        let path = format!("/{}{}", full[..1].to_lowercase(), &full[2..]);
+        let note = bash("z3", &format!("cat {path}"));
         assert!(
             note.is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has")),
-            "{bash}"
+            "{path}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1552,7 +1796,7 @@ fn pre_tool_brings_the_worktree_up_to_date_afterwards() {
     let later = first.clone().or_else(|| until_changed(&home, &grep, None));
     assert!(later.is_some_and(|n| n.contains("packages/users/src/fresh.ts:1-1")));
     let read = pre_input("r{n}", None, &repo, "Read", json!({"file_path": s(&big)}));
-    let note = note_of(pre(&home, &read.replace("{n}", "x"))).unwrap();
+    let note = deny_of(pre(&home, &read.replace("{n}", "x"))).unwrap();
     assert!(note.contains("parseInput 101-140"), "{note}");
 
     // A worktree no Beacon tool has run in.

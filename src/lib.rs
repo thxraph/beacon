@@ -12,6 +12,7 @@ pub mod docs;
 pub mod doctor;
 pub mod filekind;
 pub mod fulltext;
+pub mod gate;
 pub mod git;
 pub mod graph;
 pub mod hint;
