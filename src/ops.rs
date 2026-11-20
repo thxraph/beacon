@@ -7,7 +7,7 @@ use crate::state::{Call, State};
 use crate::store::{self, Store};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -74,6 +74,9 @@ pub(crate) struct Inner {
     /// Per worktree root: when its last walk for untracked files started, as an instant and in
     /// Unix seconds (the time of the hooks' rows).
     walked: HashMap<String, (Instant, i64)>,
+    /// Worktree roots whose profile was reloaded since their last walk; a call that loads the
+    /// profile without refreshing leaves the walk to the next refresh.
+    profile_walk: HashSet<String>,
     walk_every: Duration,
     /// Set by `setup_walked` for the `setup` it calls.
     walk_now: bool,
@@ -660,28 +663,41 @@ impl Ops {
                 };
                 let req = serde_json::from_value(params.clone())?;
                 *full_bytes = Some(0);
-                let mut answer =
-                    self.served
-                        .read(session, again, &inner.store, &checkout, &repo, &req);
+                let before = self.served.snapshot(session);
+                let mut missed = Vec::new();
+                let mut answer = self.served.read(
+                    session,
+                    again,
+                    &inner.store,
+                    &checkout,
+                    &repo,
+                    &req,
+                    &mut missed,
+                );
                 // A target not in the view may be an untracked file made since the last walk:
-                // walk once and answer again if that found anything (decision 0047). Targets
-                // the first answer served are recorded as served, so they are served again.
-                let missed = match &answer {
-                    // With several targets, a failed one is a line of its own.
-                    Ok((text, _)) => text.split("\n\n").any(|piece| {
-                        !piece.contains('\n') && piece.ends_with(crate::read::NOT_A_FILE)
-                    }),
-                    Err(e) => format!("{e:#}").contains(crate::read::NOT_A_FILE),
-                };
-                if missed && !inner.walked_since(&checkout.root, started) {
+                // when one is a regular file on disk, walk once and answer again if that found
+                // anything (decision 0047).
+                let root = Path::new(&checkout.root);
+                let on_disk = missed
+                    .iter()
+                    .any(|p| std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_file()));
+                if on_disk && !inner.walked_since(&checkout.root, started) {
                     let generation = inner.store.generation;
                     crate::trace::add("read_walk", 1);
                     (repo, _) = inner.setup_walked(home, &checkout)?;
                     if inner.store.generation != generation {
-                        let again = again || answer.is_ok();
-                        answer =
-                            self.served
-                                .read(session, again, &inner.store, &checkout, &repo, &req);
+                        // What the first answer served is forgotten, so it is served again in
+                        // full; what earlier calls served is not (eighth audit W1a).
+                        self.served.restore(session, before);
+                        answer = self.served.read(
+                            session,
+                            again,
+                            &inner.store,
+                            &checkout,
+                            &repo,
+                            &req,
+                            &mut Vec::new(),
+                        );
                     }
                 }
                 let (text, bytes) = answer?;
@@ -733,6 +749,7 @@ impl Inner {
             store: Store::open(&home.join("index.db"))?,
             refreshed: HashMap::new(),
             walked: HashMap::new(),
+            profile_walk: HashSet::new(),
             walk_every,
             walk_now: false,
             touches: None,
@@ -793,6 +810,7 @@ impl Inner {
     pub(crate) fn forget_root(&mut self, root: &str) {
         self.refreshed.remove(root);
         self.walked.remove(root);
+        self.profile_walk.remove(root);
         self.repos.remove(root);
         self.schemas.forget(root);
         self.graphs.forget(root);
@@ -830,6 +848,7 @@ impl Inner {
         lap.lap("profile");
         if reloaded {
             self.indexed_at.remove(root);
+            self.profile_walk.insert(root.clone());
         }
         let stale = window.is_some_and(|w| {
             self.refreshed
@@ -843,7 +862,7 @@ impl Inner {
                 .as_ref()
                 .and_then(|l| l.profile.schema.source.as_deref());
             let unsynced = |p: &str| never(p) && source != Some(p);
-            let walk = self.walk_due(home, root, reloaded, walk_now);
+            let walk = self.walk_due(home, root, walk_now);
             let report = self.refresh(checkout, &unsynced, &never, walk)?;
             lap.lap("refresh");
             report
@@ -927,22 +946,16 @@ impl Inner {
 
     /// Why a refresh of the worktree `root` walks for untracked files now, `None` when it need
     /// not (decision 0047): asked to (`now`), its first walk in this daemon, its profile
-    /// reloaded, its last walk `walk_every` old or more, or a write the hooks recorded in it
-    /// since its last walk started.
-    fn walk_due(
-        &mut self,
-        home: &Path,
-        root: &str,
-        reloaded: bool,
-        now: bool,
-    ) -> Option<&'static str> {
+    /// reloaded since its last walk, its last walk `walk_every` old or more, or a write the
+    /// hooks recorded in it since its last walk started.
+    fn walk_due(&mut self, home: &Path, root: &str, now: bool) -> Option<&'static str> {
         if now {
             return Some("now");
         }
         let Some(&(at, secs)) = self.walked.get(root) else {
             return Some("first");
         };
-        if reloaded {
+        if self.profile_walk.contains(root) {
             Some("profile")
         } else if at.elapsed() >= self.walk_every {
             Some("age")
@@ -954,23 +967,29 @@ impl Inner {
     }
 
     /// Whether the hooks recorded, at or after `since` (Unix seconds), an edit in the worktree
-    /// `root` or a shell call from a folder in it. A file that cannot be asked counts as a write.
+    /// `root` or a shell call from a folder in it. No file means no write; a file that cannot be
+    /// opened or asked counts as a write, and a failed query drops the connection so the next
+    /// call opens it again.
     fn written(&mut self, home: &Path, root: &str, since: i64) -> bool {
         if self.touches.is_none() {
-            self.touches = State::open_read_only(&home.join("state.db")).ok().flatten();
+            match State::open_read_only(&home.join("state.db")) {
+                Ok(state) => self.touches = state,
+                Err(_) => return true,
+            }
         }
         let Some(state) = &self.touches else {
             return false;
         };
-        state
-            .conn()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM touch WHERE time >= ?1 AND worktree = ?2
-                 AND (action = 'edit' OR tool IN ('Bash', 'PowerShell')))",
-                rusqlite::params![since, root],
-                |r| r.get(0),
-            )
-            .unwrap_or(true)
+        let asked = state.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM touch WHERE time >= ?1 AND worktree = ?2
+             AND (action = 'edit' OR tool IN ('Bash', 'PowerShell')))",
+            rusqlite::params![since, root],
+            |r| r.get(0),
+        );
+        asked.unwrap_or_else(|_| {
+            self.touches = None;
+            true
+        })
     }
 
     /// Whether a walk for untracked files of the worktree `root` started at or after `t`.
@@ -1000,6 +1019,7 @@ impl Inner {
         crate::trace::add("walk", reason);
         if s.walked {
             self.walked.insert(checkout.root.clone(), (start, secs));
+            self.profile_walk.remove(&checkout.root);
         }
         let synced = start.elapsed().as_millis();
         let mut lap = crate::trace::Lap::start();

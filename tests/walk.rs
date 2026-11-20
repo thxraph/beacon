@@ -187,6 +187,80 @@ fn read_of_a_new_untracked_path_walks_and_answers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `read` for the session `walk-dedup` through the running daemon.
+fn read_in_session(home: &Path, repo: &Path, targets: Value) -> String {
+    let mut c = Client::connect_existing(home).unwrap().unwrap();
+    let params = json!({ "cwd": s(repo), "session": "walk-dedup", "targets": targets });
+    c.call("read", params)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn read_after_a_walk_keeps_what_earlier_calls_served() {
+    let (dir, repo, home) = setup("dedup");
+    let guard = Guard(home.clone());
+    locate(&repo, &home, "alpha");
+    let first = read_in_session(&home, &repo, json!(["src/a.ts"]));
+    assert!(first.contains("return 1;"), "{first}");
+    write(&repo, "src/new.ts", "export function newAfterDedup() {}\n");
+    // The retry after the walk still knows what earlier calls served (eighth audit W1a).
+    let out = read_in_session(&home, &repo, json!(["src/a.ts", "src/new.ts"]));
+    assert!(log(&home).contains("read_walk=1"), "{}", log(&home));
+    assert!(out.contains("already served"), "{out}");
+    assert!(!out.contains("return 1;"), "{out}");
+    assert!(out.contains("newAfterDedup"), "{out}");
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_of_a_path_not_on_disk_does_not_walk() {
+    let (dir, repo, home) = setup("missing");
+    let guard = Guard(home.clone());
+    locate(&repo, &home, "alpha");
+    for _ in 0..2 {
+        let out = beacon(&repo, &home, NEVER, &["read", "src/none.ts"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("src/none.ts is not a file in this worktree"),
+            "{out:?}"
+        );
+    }
+    // Nothing on disk to find: no walk (eighth audit W1b).
+    assert!(!log(&home).contains("read_walk"), "{}", log(&home));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_profile_reload_walks_even_when_a_call_without_refresh_saw_it_first() {
+    let (dir, repo, home) = setup("profile");
+    let guard = Guard(home.clone());
+    let profile = home.join("profiles/repo.toml");
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[exclude]\nnever_index = [\"gen/**\"]\n",
+    );
+    write(&repo, "gen/x.ts", "export function shownAfterReload() {}\n");
+    assert!(!locate(&repo, &home, "shownAfterReload").contains("gen/x.ts"));
+    std::fs::write(&profile, "[exclude]\nnever_index = []\n").unwrap();
+    // `status` loads the new profile without refreshing; the next refresh still walks for it
+    // (eighth audit W1c).
+    stdout(&beacon(&repo, &home, NEVER, &["status"]));
+    let out = locate(&repo, &home, "shownAfterReload");
+    assert!(out.contains("gen/x.ts"), "{out}");
+    assert!(log(&home).contains("walk=profile"), "{}", log(&home));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_write_in_another_worktree_walks_that_one_only() {
     let (dir, repo, home) = setup("other");

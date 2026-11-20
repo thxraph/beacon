@@ -700,3 +700,100 @@ fn the_count_does_not_read_an_ignored_folder() {
     // The worktree root (where gix starts a walk for the pathspec `m`), `m`, `m/.x`, `m/.x/y`.
     assert_eq!(traced(&line, "count_dirs"), 4, "{line}");
 }
+
+/// A sync that does not walk for untracked files (decision 0047).
+fn skip(store: &mut Store, c: &Checkout) -> store::SyncStats {
+    store::sync_except(store, c, &|_| false, false).unwrap()
+}
+
+/// Eighth audit W2b: without a walk, the last sync's untracked files are kept while they are
+/// regular files, rehashed when changed, and dropped when gone, replaced or newly excluded; a
+/// new one is not seen.
+#[test]
+fn a_sync_without_a_walk_checks_the_kept_untracked_files() {
+    let (dir, repo) = setup("kept", &[("a.txt", "a\n")]);
+    for f in ["gone.txt", "swap", "edit.txt", "never.txt"] {
+        write(&repo, f, "untracked\n");
+    }
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert_eq!(store::sync(&mut store, &c).unwrap().overlay, 4);
+
+    std::fs::remove_file(repo.join("gone.txt")).unwrap();
+    std::fs::remove_file(repo.join("swap")).unwrap();
+    write(&repo, "swap/inner.txt", "now a folder\n");
+    write(&repo, "edit.txt", "untracked, edited\n");
+    write(&repo, "new.txt", "new\n");
+    let s = store::sync_except(&mut store, &c, &|p| p == "never.txt", false).unwrap();
+    assert!(!s.walked && !s.index_reread, "{s:?}");
+    assert_eq!(s.files_read, 1);
+    let view = effective(&store, &c);
+    assert_eq!(
+        view.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["a.txt", "edit.txt"]
+    );
+    assert_eq!(view["edit.txt"], hash_object(&repo, "edit.txt"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Eighth audit W2b: a kept file `git add`ed changes the git index, so the sync rereads it and
+/// walks; the file is tracked.
+#[test]
+fn a_kept_file_added_to_the_git_index_becomes_tracked() {
+    let (dir, repo) = setup("kept-add", &[("a.txt", "a\n")]);
+    write(&repo, "added.txt", "added\n");
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert_eq!(store::sync(&mut store, &c).unwrap().overlay, 1);
+    git(&repo, &["add", "added.txt"]);
+    let s = skip(&mut store, &c);
+    assert!(s.walked && s.index_reread, "{s:?}");
+    assert_eq!((s.tracked, s.overlay), (2, 0));
+    assert_eq!(effective(&store, &c)["added.txt"], tracked(&c)["added.txt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Eighth audit W2b: without a walk, the left-out folders of the last sync stay left out.
+#[test]
+fn a_sync_without_a_walk_keeps_the_left_out_folders() {
+    let (dir, repo) = setup("kept-left-out", &[("a.txt", "a\n")]);
+    write_many(&repo, "big", 501);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert_eq!(store::sync(&mut store, &c).unwrap().left_out, ["big"]);
+    let s = skip(&mut store, &c);
+    assert!(!s.walked, "{s:?}");
+    assert_eq!(s.left_out, ["big"]);
+    let id = store.worktree_id(&c.root).unwrap().unwrap();
+    assert_eq!(store::worktree_info(&store, id).unwrap().left_out, ["big"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Eighth audit W2a: a kept file whose stat changed but that cannot be read (locked) keeps its
+/// row, so the next sync, walking or not, reads it once it can.
+#[cfg(windows)]
+#[test]
+fn a_kept_file_that_cannot_be_read_keeps_its_row_until_it_can() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (dir, repo) = setup("kept-locked", &[("a.txt", "a\n")]);
+    write(&repo, "locked.txt", "one\n");
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    store::sync(&mut store, &c).unwrap();
+    let old = effective(&store, &c)["locked.txt"];
+    write(&repo, "locked.txt", "two, and longer\n");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(repo.join("locked.txt"))
+        .unwrap();
+    skip(&mut store, &c);
+    assert_eq!(effective(&store, &c).get("locked.txt"), Some(&old));
+    drop(lock);
+    skip(&mut store, &c);
+    assert_eq!(
+        effective(&store, &c)["locked.txt"],
+        hash_object(&repo, "locked.txt")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
