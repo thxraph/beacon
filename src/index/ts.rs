@@ -52,6 +52,8 @@ struct Out {
     symbols: Vec<Symbol>,
     /// Node id to the symbol's position in `symbols`.
     owners: HashMap<usize, u32>,
+    /// The positions of the static methods.
+    statics: HashSet<u32>,
 }
 
 impl Out {
@@ -180,6 +182,9 @@ fn class(name: String, decl: Node, outer: Node, exported: bool, src: &[u8], out:
         if let Some(n) = member.child_by_field_name("name") {
             let mut s = with_body("method", node_text(src, n), member, member, exported, src);
             s.parent = Some(name.clone());
+            if is_static(member) {
+                out.statics.insert(out.symbols.len() as u32);
+            }
             out.push(member, s);
         }
     }
@@ -602,9 +607,9 @@ fn references(
     if wanted.is_empty() && owned.is_empty() {
         return Vec::new();
     }
-    // The methods each stored class declares, by the class's position (they follow it), and the
-    // first class of each name (decision 0051).
-    let mut methods: HashMap<u32, HashSet<&str>> = HashMap::new();
+    // The methods each stored class declares, each with whether it is static, by the class's
+    // position (they follow it), and the first class of each name (decision 0051).
+    let mut methods: HashMap<u32, HashSet<(&str, bool)>> = HashMap::new();
     let mut classes: HashMap<&str, u32> = HashMap::new();
     let mut class_at: Option<u32> = None;
     for (k, s) in out.symbols.iter().enumerate() {
@@ -616,7 +621,11 @@ fn references(
             (None, _) => class_at = None,
             (Some(_), "method") => {
                 if let Some(c) = class_at {
-                    methods.entry(c).or_default().insert(s.name.as_str());
+                    let is_static = out.statics.contains(&(k as u32));
+                    methods
+                        .entry(c)
+                        .or_default()
+                        .insert((s.name.as_str(), is_static));
                 }
             }
             _ => {}
@@ -630,9 +639,9 @@ fn references(
     let mut skip: HashSet<usize> = HashSet::new();
     // (depth, owner) of the symbols the walk is inside.
     let mut stack: Vec<(usize, u32)> = Vec::new();
-    // What `this` is in each function and class the walk is inside; an arrow function keeps the
-    // outer one.
-    let mut this_at: Vec<This> = Vec::new();
+    // (depth, what `this` is) from each function, class, class member, decorator and computed
+    // key of a class member the walk is inside; an arrow function keeps the outer one.
+    let mut this_at: Vec<(usize, This)> = Vec::new();
     let mut cursor = root.walk();
     let mut depth = 0usize;
     loop {
@@ -651,11 +660,13 @@ fn references(
             None => false,
         };
         let owner = stack.last().map(|(_, o)| *o);
-        match node.kind() {
+        let last = this_at.last().copied();
+        let this = match node.kind() {
             "function_declaration"
             | "generator_function_declaration"
             | "function_expression"
-            | "generator_function" => this_at.push((depth, false, None)),
+            | "generator_function"
+            | "decorator" => Some(This::Fresh),
             "class_declaration" | "abstract_class_declaration" | "class" => {
                 let class = out
                     .owners
@@ -663,13 +674,26 @@ fn references(
                     .copied()
                     .filter(|&o| out.symbols[o as usize].kind == "class")
                     .map(|o| (o, node));
-                this_at.push((depth, true, class));
+                Some(This::Class(class))
             }
-            // A method of an object literal; a class's sit two levels below it, in its body.
-            "method_definition" if !this_at.last().is_some_and(|t| t.1 && t.0 + 2 == depth) => {
-                this_at.push((depth, false, None))
+            // A class's members sit two levels below it, in its body.
+            "method_definition" | "public_field_definition" | "class_static_block" => match last {
+                Some((d, This::Class(class))) if d + 2 == depth => Some(match class {
+                    Some(class) => This::Member(class, is_static(node)),
+                    None => This::Fresh,
+                }),
+                // A method of an object literal.
+                _ if node.kind() == "method_definition" => Some(This::Fresh),
+                _ => None,
+            },
+            // A class member's computed key (an object literal's sees the outer `this`).
+            "computed_property_name" if matches!(last, Some((d, This::Member(..))) if d + 1 == depth) => {
+                Some(This::Fresh)
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(this) = this {
+            this_at.push((depth, this));
         }
         let mut descend = true;
         match node.kind() {
@@ -710,14 +734,17 @@ fn references(
                         } else {
                             None
                         };
-                        // `C.m`, `C` a class of the file that declares `m`: also a use of `C.m`.
+                        // `C.m`, `C` a class of the file that declares a static method `m`: also
+                        // a use of `C.m`.
                         let bound = owner.is_some_and(|o| owned.contains_key(&(o, name.as_str())))
                             || file_bound.contains(name.as_str());
                         if !namespace
                             && !bound
                             && let Some(c) = classes.get(name.as_str())
                             && let Some(m) = member_read(&mut cursor, src)
-                            && methods.get(c).is_some_and(|ms| ms.contains(m.as_str()))
+                            && methods
+                                .get(c)
+                                .is_some_and(|ms| ms.contains(&(m.as_str(), true)))
                         {
                             found.push(Use {
                                 owner,
@@ -735,27 +762,33 @@ fn references(
             }
             // `this.m` and `super.m` inside a stored class (decision 0051).
             "this" | "super" => {
-                if let Some(&(_, _, Some((c, class)))) = this_at.last()
+                if let Some(&(_, This::Member((c, class), is_static))) = this_at.last()
                     && let Some(m) = member_read(&mut cursor, src)
                 {
-                    let name = if node.kind() == "this" {
+                    // A method of the class of that name, static in a static member and an
+                    // instance one elsewhere.
+                    let declares = |k: &u32| {
                         methods
-                            .get(&c)
-                            .is_some_and(|ms| ms.contains(m.as_str()))
-                            .then(|| out.symbols[c as usize].name.clone())
+                            .get(k)
+                            .is_some_and(|ms| ms.contains(&(m.as_str(), is_static)))
+                    };
+                    // A binding the symbol declares itself would take the use over in the graph,
+                    // which resolves the symbol's bindings first: nothing is stored then.
+                    let rebound =
+                        |name: &str| owner.is_some_and(|o| owned.contains_key(&(o, name)));
+                    let name = if node.kind() == "this" {
+                        let name = &out.symbols[c as usize].name;
+                        (declares(&c) && !rebound(name)).then(|| name.clone())
                     } else {
-                        // `extends B`: a binding that is no namespace, or a class of the file
-                        // that declares `m`.
+                        // `extends B`, read at the class's level: a binding of the file that is
+                        // no namespace, or a class of the file that declares `m`.
                         heritage(class, src).filter(|b| {
-                            match owner.and_then(|o| owned.get(&(o, b.as_str()))) {
-                                Some(&namespace) => !namespace,
-                                None if file_bound.contains(b.as_str()) => {
+                            !rebound(b)
+                                && if file_bound.contains(b.as_str()) {
                                     wanted.get(b) == Some(&false)
+                                } else {
+                                    classes.get(b.as_str()).is_some_and(declares)
                                 }
-                                None => classes.get(b.as_str()).is_some_and(|k| {
-                                    methods.get(k).is_some_and(|ms| ms.contains(m.as_str()))
-                                }),
-                            }
                         })
                     };
                     if let Some(name) = name {
@@ -844,9 +877,26 @@ fn member_of(node: Node, src: &[u8]) -> Option<String> {
         .map(|p| node_text(src, p))
 }
 
-/// What `this` is from one function or class on: its depth in the walk, whether a class made
-/// it, and the stored class with its node (`None`: no class Beacon stores, or a function).
-type This<'t> = (usize, bool, Option<(u32, Node<'t>)>);
+/// What `this` is from one node of the walk on (decision 0051).
+#[derive(Clone, Copy)]
+enum This<'t> {
+    /// A function, an object literal's method, a decorator, a class member's computed key or a
+    /// member of a class Beacon does not store: `this.m` names nothing.
+    Fresh,
+    /// A class's body outside its members (its heritage, its methods' decorators): nothing; its
+    /// members get the stored class (its position and node), if any.
+    Class(Option<(u32, Node<'t>)>),
+    /// A member of a stored class, and whether it is static (a static method, field or block).
+    Member((u32, Node<'t>), bool),
+}
+
+/// Whether a class member is written `static`: a static method, field or block.
+fn is_static(member: Node) -> bool {
+    let mut cursor = member.walk();
+    member
+        .children(&mut cursor)
+        .any(|c| !c.is_named() && c.kind() == "static")
+}
 
 /// The member read from the node at `cursor` when it is the object of `x.m`, `x?.m` or `x['m']`
 /// (a string literal): `m`, a `#private` name as written. Reaches the parent through the cursor

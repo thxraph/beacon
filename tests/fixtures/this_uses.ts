@@ -83,3 +83,44 @@ export default class {
   }
   second() {}
 }
+
+export class Shadow extends Local {
+  a() {}
+  async b() {
+    const { Shadow } = await import('./other');
+    return [Shadow, this.a()];
+  }
+  async c() {
+    const { Local } = await import('./other');
+    return [Local, super.shared()];
+  }
+}
+
+export class Kinds extends Local {
+  static s() {
+    return [this.inst(), this.stat(), super.shared()];
+  }
+  inst() {
+    return [this.stat(), this.other(), Kinds.inst()];
+  }
+  other() {
+    return Kinds.stat();
+  }
+  static stat() {}
+  static field = this.stat() ?? this.inst();
+  instField = this.other() ?? this.stat();
+  static {
+    this.stat();
+    this.inst();
+  }
+}
+
+export class Decorated {
+  @dec(this.a) b() {}
+  a() {}
+  [this.a]() {}
+  @dec(this.a) field = 1;
+  m(@dec(this.a) p: number) {
+    return { [this.a()]: p };
+  }
+}

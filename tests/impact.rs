@@ -9,6 +9,7 @@ use beacon::impact::{Graph, Target, impact, resolve};
 use beacon::ops::Ops;
 use beacon::profile::Repo;
 use beacon::store::{self, Store};
+use beacon::symgraph::SymbolGraph;
 use common::{Guard, git, stdout, write};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -1064,15 +1065,15 @@ tests to run (1):
             approximate("restartReason")
         )
     );
-    // `super.start()` reaches the base class's method across the import; `Turns` is there by
-    // the approximate rule (it uses `Base` and its lines mention `start`).
+    // `super.start()` reaches the base class's method across the import. `Turns` uses `Base`,
+    // but only its method mentions `start` and that method is listed: the class is not
+    // (twelfth audit T4).
     assert_eq!(
         ask(&store, &c, &repo, &graph, "Base.start"),
         format!(
             "{}
 src/base.ts:2-4  Base.start()  [{base}]
-2 uses in 1 file:
-  src/turns.ts:7-24  Turns
+1 use in 1 file:
   src/turns.ts:8-11  Turns.handle
 tests to run (1):
   src/turns.test.ts  imports a user",
@@ -1104,7 +1105,15 @@ tests to run (1):
             approximate("handle")
         )
     );
-    // A member the class does not declare, and one its base does not: nothing.
+    // A member the class does not declare, and one its base does not: `Turns.missing` uses
+    // nothing (twelfth audit T6); its user is the test.
+    let sg = SymbolGraph::build(&store, &c, &graph).unwrap();
+    let at = sg.file_of("src/turns.ts").unwrap();
+    let k = sg.files()[at]
+        .symbols()
+        .position(|s| s.name == "missing")
+        .unwrap();
+    assert!(sg.uses(sg.symbol_node(at, k)).is_empty());
     let missing = ask(&store, &c, &repo, &graph, "Turns.missing");
     assert!(
         missing.contains("\n1 use in 1 file, 1 of them tests:\n  src/turns.test.ts\n"),
@@ -1112,6 +1121,75 @@ tests to run (1):
     );
     let nested = ask(&store, &c, &repo, &graph, "Turns.nested");
     assert!(nested.contains("\nnothing uses it"), "{nested}");
+}
+
+/// Twelfth audit T4: a class using the method's class stays among the approximate users when a
+/// member that is not listed on its own mentions the method (an inherited `this.start()`, which
+/// no edge reaches), or when its own lines do.
+#[test]
+fn a_class_user_stays_for_a_mention_no_listed_member_holds() {
+    let files = [
+        (
+            "src/base.ts",
+            "export class Base {\n  start() {\n    return 1;\n  }\n}\n",
+        ),
+        (
+            "src/users.ts",
+            "import { Base } from './base';
+export class Inherits extends Base {
+  go() {
+    return this.start();
+  }
+}
+export class Field extends Base {
+  first = 'start';
+}
+export class Quiet extends Base {
+  go() {
+    return 2;
+  }
+}
+",
+        ),
+    ];
+    let (_dir, root, home) = setup("class_user", &files);
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    let answer = ask(&store, &c, &repo, &graph, "Base.start");
+    assert!(
+        answer.contains(
+            "\n2 uses in 1 file:\n  src/users.ts:2-6  Inherits\n  src/users.ts:7-9  Field\n"
+        ),
+        "{answer}"
+    );
+}
+
+/// Twelfth audit T5: a method defined in a TypeScript class and in a Python class; the uses
+/// through this, super and the class's name are said to be TypeScript's.
+#[test]
+fn the_first_line_names_typescript_beside_another_language() {
+    let files = [
+        (
+            "src/cart.ts",
+            "export class Cart {\n  total() {\n    return 1;\n  }\n}\n",
+        ),
+        (
+            "src/cart.py",
+            "class Cart:\n    def total(self):\n        return 1\n",
+        ),
+    ];
+    let (_dir, root, home) = setup("mixed_first_line", &files);
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    let answer = ask(&store, &c, &repo, &graph, "Cart.total");
+    let first = answer.lines().next().unwrap();
+    assert!(
+        first.starts_with(
+            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name; from resolved imports"
+        ),
+        "{answer}"
+    );
+    assert!(answer.contains("src/cart.ts:2-4") && answer.contains("src/cart.py:2-3"));
 }
 
 // --- The uncommitted change (`impact --changed`) ---

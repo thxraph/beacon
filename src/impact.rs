@@ -537,9 +537,14 @@ pub fn impact_with(
             .join("\n");
         first = if resolved {
             seen
-        } else if langs.iter().any(|l| l.class_members()) {
+        } else if langs.iter().all(|l| l.class_members()) {
             format!(
                 "approximate: users of its class that mention {name}, and its uses through this, super and the class's name; {seen}"
+            )
+        } else if langs.iter().any(|l| l.class_members()) {
+            // Twelfth audit T5: other languages listed have no such uses.
+            format!(
+                "approximate: users of its class that mention {name}, and in TypeScript its uses through this, super and the class's name; {seen}"
             )
         } else {
             format!("approximate: users of its class that mention {name}; {seen}")
@@ -1550,6 +1555,11 @@ fn node_section(
         }
         let reader = texts.reader.as_ref().expect("opened above");
         let by_file = &mut texts.by_file;
+        let resolved = sg.used_by(id);
+        // The users listed on their own: the class's (they stay when they mention the name),
+        // the method's resolved ones, and the method itself, which its own lines name.
+        let mut listed: HashSet<u32> = users.iter().chain(resolved).copied().collect();
+        listed.insert(id);
         // A method refers to its own class often; it is no user of itself.
         users.retain(|&u| {
             if u == id {
@@ -1567,14 +1577,35 @@ fn node_section(
             match un.symbol {
                 Some(k) => {
                     let x = uf.symbol(k);
-                    lines_of(text, x.start, x.end).any(|l| mentions(l, name))
+                    // A class's members (its symbols inside its lines) count apart: a mention in
+                    // the class's own lines, or in a member not listed on its own (twelfth
+                    // audit T4).
+                    let members: Vec<(usize, usize, u32)> = uf
+                        .symbols()
+                        .enumerate()
+                        .filter(|(_, m)| {
+                            x.parent.is_none()
+                                && m.parent.as_deref() == Some(x.name.as_str())
+                                && m.start >= x.start
+                                && m.end <= x.end
+                        })
+                        .map(|(j, m)| (m.start, m.end, sg.symbol_node(un.file, j)))
+                        .collect();
+                    let ranges: Vec<(usize, usize)> =
+                        members.iter().map(|&(a, b, _)| (a, b)).collect();
+                    changed::own_lines(text, x.start, x.end, &ranges)
+                        .iter()
+                        .any(|l| mentions(l, name))
+                        || members.iter().any(|&(a, b, j)| {
+                            !listed.contains(&j) && lines_of(text, a, b).any(|l| mentions(l, name))
+                        })
                 }
                 None => mentions(text, name),
             }
         });
         // Its own resolved users (TypeScript's `this.m()`, `super.m()`, `C.m()`; decision 0051);
         // a method of another language has none.
-        users.extend(sg.used_by(id));
+        users.extend(resolved);
         users.sort_unstable();
         users.dedup();
     }

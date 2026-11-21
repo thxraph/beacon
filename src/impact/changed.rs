@@ -27,7 +27,7 @@ static BEFORE: Mutex<Option<HashMap<(String, Hash), Before>>> = Mutex::new(None)
 
 /// A container's own lines of `text` (`start..=end`, 1-based) outside its members' line
 /// ranges, blank lines left out, so a member added or removed does not change them.
-fn own_lines<'t>(
+pub(super) fn own_lines<'t>(
     text: &'t str,
     start: usize,
     end: usize,

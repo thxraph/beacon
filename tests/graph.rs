@@ -348,6 +348,55 @@ export class Child extends Local {
     assert!(sg.used_by(sg.symbol_node(base, 2)).is_empty());
 }
 
+/// Twelfth audit T1: a method that binds its class's name, or the name its class extends,
+/// through a dynamic import does not send `this.m` or `super.m` into the imported file.
+#[test]
+fn a_method_binding_the_class_name_takes_no_member_use_elsewhere() {
+    let files = [
+        (
+            "src/other.ts",
+            "export class Shadow {\n  a() {}\n}\nexport class Local {\n  shared() {}\n}\n",
+        ),
+        (
+            "src/cases.ts",
+            "class Local {
+  shared() {}
+}
+export class Shadow extends Local {
+  a() {}
+  async b() {
+    const { Shadow } = await import('./other');
+    return [Shadow, this.a()];
+  }
+  async c() {
+    const { Local } = await import('./other');
+    return [Local, super.shared()];
+  }
+}
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("shadow", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let i = sg.file_of("src/cases.ts").unwrap();
+    let method = |name: &str| {
+        let k = sg.files()[i]
+            .symbols()
+            .position(|s| s.name == name && s.parent.as_deref() == Some("Shadow"))
+            .expect(name);
+        let ids = sg.uses(sg.symbol_node(i, k));
+        ids.iter().map(|&t| label(&sg, t)).collect::<Vec<_>>()
+    };
+    // Only the bare read of the binding reaches the other file.
+    assert_eq!(method("b"), ["src/other.ts#Shadow"]);
+    assert_eq!(method("c"), ["src/other.ts#Local"]);
+    let other = sg.file_of("src/other.ts").unwrap();
+    for k in [1, 3] {
+        assert!(sg.used_by(sg.symbol_node(other, k)).is_empty());
+    }
+}
+
 #[test]
 fn a_dynamic_import_inside_a_symbol_binds_the_name_there_only() {
     let files = [

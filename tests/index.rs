@@ -1515,6 +1515,20 @@ fn uses_through_this_and_super() {
             ("default", None),
             ("first", Some("default")),
             ("second", Some("default")),
+            ("Shadow", None),
+            ("a", Some("Shadow")),
+            ("b", Some("Shadow")),
+            ("c", Some("Shadow")),
+            ("Kinds", None),
+            ("s", Some("Kinds")),
+            ("inst", Some("Kinds")),
+            ("other", Some("Kinds")),
+            ("stat", Some("Kinds")),
+            ("Decorated", None),
+            ("b", Some("Decorated")),
+            ("a", Some("Decorated")),
+            ("[this.a]", Some("Decorated")),
+            ("m", Some("Decorated")),
         ]
     );
     assert_eq!(
@@ -1552,6 +1566,29 @@ fn uses_through_this_and_super() {
             used(Some(17), "ns", Some("Thing")),
             // An anonymous default class.
             used(Some(20), "default", Some("second")),
+            // Twelfth audit T1: a method binding the class's name, or the name its class
+            // extends, keeps the binding's use; its `this.a()` and `super.shared()` give nothing,
+            // as the graph would resolve them through that binding.
+            used(Some(22), "Local", None),
+            used(Some(24), "Shadow", None),
+            used(Some(25), "Local", None),
+            // T2: a static field initializer and a static block reach static methods, an
+            // instance field initializer instance ones.
+            used(Some(26), "Kinds", Some("other")),
+            used(Some(26), "Kinds", Some("stat")),
+            used(Some(26), "Local", None),
+            // A static method: not the instance method `inst`, nor `super.shared()` (an
+            // instance method of `Local`).
+            used(Some(27), "Kinds", Some("stat")),
+            // An instance method: not the static `stat`; `Kinds.inst()` only the class.
+            used(Some(28), "Kinds", None),
+            used(Some(28), "Kinds", Some("other")),
+            // `Kinds.stat()`: a static method through the class's name.
+            used(Some(29), "Kinds", None),
+            used(Some(29), "Kinds", Some("stat")),
+            // T3: nothing from decorators (of a method, a field, a parameter) nor from a computed
+            // member key; an object literal's computed key inside a method sees the instance.
+            used(Some(35), "Decorated", Some("a")),
         ]
     );
 }
