@@ -27,6 +27,8 @@ cargo test
 
 One test: `cargo test <test name>`. One test file: `cargo test --test cli`.
 
+**Then `cargo clean`.** After any successful build, once its output has been used, run `cargo clean` where it was built: the main checkout, a builder's or reviewer's worktree, a scratch copy with its own `CARGO_TARGET_DIR` (or delete that folder). A sequence that uses one build several times (the checks, then the release binary for the page checks and the install) cleans at its end, not between its steps. The user's standing instruction since 2026-11-21: each version bump or Rust update starts a new set of test binaries (about 9 GB) under new hashes and cargo never removes the old ones, so 97 GB had piled up in the main checkout. A clean rebuild costs about 1 min 45 s for the release build and 1 min 30 s for the test build on the development machine. A failed build may keep its `target/` while it is being fixed, and is cleaned once it succeeds. On linuxbox the run folder's `trap` already removes the build.
+
 ## Cleaning up
 
 Whoever creates something temporary for the work removes it when that work is done, on this machine and on linuxbox, on failure as on success (the rule is in the user's global `CLAUDE.md`; it applies to the main session and every builder and reviewer). Before a session or a subagent reports back, it checks that nothing it started still runs and nothing it made is left, and says what it removed. Where Beacon's work creates temporary things:
@@ -35,10 +37,10 @@ Whoever creates something temporary for the work removes it when that work is do
 | --- | --- | --- |
 | This machine, `%TEMP%\beacon-*` | the tests' throwaway repos and homes, page-check homes, Edge profiles | the run that made them (the page runner does it on every exit; the Rust tests do not yet, see the handoff); delete leftovers when no test runs |
 | This machine, a scratch `BEACON_HOME` | any manual run of a build that is not the installed one | whoever started it: `beacon daemon --stop` with that home, then delete the folder |
-| This machine, `.claude/worktrees/<name>` and its branch | a builder's or reviewer's worktree | the builder or reviewer when it is done (`git worktree remove`), the main session after merging (`git branch -d`) |
+| This machine, `.claude/worktrees/<name>` and its branch | a builder's or reviewer's worktree (its `target/` is cleaned after each successful build, see [The checks](#the-checks)) | the builder or reviewer when it is done (`git worktree remove`), the main session after merging (`git branch -d`) |
 | This machine, `target/audit*` | reviewers' reports and scripts | the main session once the audit's findings are fixed and recorded in the decisions |
 | This machine, `~/.cargo/bin/beacon.old*.exe` | the previous build kept at an install, because a running MCP process may hold it | the next install deletes every one no process holds |
-| This machine, the main checkout's `target/` | every build and test run of the main session; each version bump or Rust update starts a new set of test binaries (about 9 GB) under new hashes and the old sets stay (97 GB had piled up by 2026-11-21) | the main session, `cargo clean` right after each install; a clean release build takes about 1 min 45 s and the test build about 1 min 30 s on this machine |
+| This machine, the main checkout's `target/` | every build and test run of the main session; each version bump or Rust update starts a new set of test binaries (about 9 GB) under new hashes and the old sets stay (97 GB had piled up by 2026-11-21) | whoever built there, `cargo clean` after any successful build once its output is used ([The checks](#the-checks)); a clean release build takes about 1 min 45 s and the test build about 1 min 30 s on this machine |
 
 Daemons: a daemon started from a shell inside a job now outlives that shell (decision 0039), so every test, check and manual run stops the daemons it started; check by executable path that none of your build is left.
 
