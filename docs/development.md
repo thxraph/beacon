@@ -38,6 +38,7 @@ Whoever creates something temporary for the work removes it when that work is do
 | This machine, `.claude/worktrees/<name>` and its branch | a builder's or reviewer's worktree | the builder or reviewer when it is done (`git worktree remove`), the main session after merging (`git branch -d`) |
 | This machine, `target/audit*` | reviewers' reports and scripts | the main session once the audit's findings are fixed and recorded in the decisions |
 | This machine, `~/.cargo/bin/beacon.old*.exe` | the previous build kept at an install, because a running MCP process may hold it | the next install deletes every one no process holds |
+| This machine, the main checkout's `target/` | every build and test run of the main session; each version bump or Rust update starts a new set of test binaries (about 9 GB) under new hashes and the old sets stay (97 GB had piled up by 2026-11-21) | the main session, `cargo clean` right after each install; a clean release build takes about 1 min 45 s and the test build about 1 min 30 s on this machine |
 
 Daemons: a daemon started from a shell inside a job now outlives that shell (decision 0039), so every test, check and manual run stops the daemons it started; check by executable path that none of your build is left.
 
