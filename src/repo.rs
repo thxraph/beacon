@@ -36,10 +36,16 @@ pub fn is_method(method: &str) -> bool {
 
 /// The repo's name: its profile's `[repo] name`, else the repository's folder name.
 pub fn name(home: &Path, checkout: &Checkout) -> String {
-    profile::find(home, checkout)
-        .ok()
-        .flatten()
-        .and_then(|l| l.profile.repo.name)
+    name_from(
+        profile::find(home, checkout).ok().flatten().as_ref(),
+        checkout,
+    )
+}
+
+/// `name` from the profile already looked up for the checkout.
+pub fn name_from(loaded: Option<&profile::Loaded>, checkout: &Checkout) -> String {
+    loaded
+        .and_then(|l| l.profile.repo.name.clone())
         .unwrap_or_else(|| profile::repo_name(&checkout.common_dir))
 }
 
@@ -325,7 +331,9 @@ impl Cx<'_> {
         let mut repos = Vec::new();
         for dir in self.known(&list)? {
             let checkout = self.checkout_of(&dir)?;
-            let (profile, profile_error, read_gate) = match profile::find(self.home, &checkout) {
+            let found = profile::find(self.home, &checkout);
+            let name = name_from(found.as_ref().ok().and_then(Option::as_ref), &checkout);
+            let (profile, profile_error, read_gate) = match found {
                 Ok(l) => (
                     l.as_ref().map(|l| l.file.to_string_lossy().into_owned()),
                     None,
@@ -342,7 +350,7 @@ impl Cx<'_> {
                 None => (0, 0),
             };
             repos.push(json!({
-                "name": name(self.home, &checkout),
+                "name": name,
                 "repo": dir,
                 "state": list.state(&dir).name(),
                 "exists": Path::new(&dir).is_dir(),
@@ -374,7 +382,7 @@ impl Cx<'_> {
                 && let Some(on) = l.profile.hooks.read_gate
             {
                 overrides.push(json!({
-                    "name": name(self.home, &checkout),
+                    "name": name_from(Some(&l), &checkout),
                     "repo": dir,
                     "read_gate": on,
                 }));
@@ -1036,10 +1044,7 @@ pub fn render(method: &str, v: &Value) -> String {
                     o["name"].as_str().unwrap_or_default(),
                 ));
             }
-            out.join(
-                "
-",
-            )
+            out.join("\n")
         }
         _ => v.to_string(),
     }

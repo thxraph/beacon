@@ -8,7 +8,7 @@ The list is `~/.beacon/repos.toml` (or `<BEACON_HOME>/repos.toml`):
 
 ```toml
 unlisted = "track"            # or "ignore"; a missing file or key means "track"
-read_gate = "on"              # or "off"; a missing file or key means "on"
+read_gate = "on"              # or "off" (true and false also work); a missing file or key means "on"
 
 [[repo]]
 path = "D:/work/shop/.git"    # the repository's common dir, as `beacon status` prints it
@@ -27,7 +27,7 @@ For a paused or ignored repo:
 - `beacon serve --mcp` sends no routing rule and an empty tool list, so the session does not carry Beacon at all. The MCP process reads the list when it starts: a pause or resume takes effect for sessions started afterwards. A session started in a folder that is in no repo gets the rule and the tools, since its repo is found per call ([architecture.md](architecture.md#the-mcp-process)); a call that lands on a paused or ignored repo answers its one line.
 - `beacon doctor` prints one line with the state.
 
-`read_gate` switches the read gate ([decision 0048](decisions/0048-read-gate.md): the pre-tool hook holds back an agent's first whole read of a large indexed code or test file, and a repeat read of lines it already has, once each) for every repo whose profile does not set `[hooks] read_gate` ([profile.md](profile.md)); a profile's value wins for its repo. Off, no read is held back and a whole read of such a file gets its outline as a note beside it, as before the gate. `beacon doctor` says the state for the repo it runs in.
+`read_gate` switches the read gate ([decision 0048](decisions/0048-read-gate.md): the pre-tool hook holds back an agent's first whole read of a large indexed code or test file, and a repeat read of lines it already has, once each) for every repo whose profile does not set `[hooks] read_gate` ([profile.md](profile.md)); a profile's value wins for its repo. The list also takes the profile's form, `read_gate = true` or `false`; `beacon repo read-gate` and the page write `"on"` or `"off"`. Off, no read is held back and a whole read of such a file gets its outline as a note beside it, as before the gate. `beacon doctor` says the state for the repo it runs in.
 
 Paths in the list are compared like a profile's `[repo] path`: `/` or `\`, a trailing `/` and case do not matter. Beacon edits the file keeping its comments and order, and replaces it atomically. The daemon reads it again when its size or modification time changes, so a hand edit counts on the next call.
 

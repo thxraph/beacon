@@ -468,21 +468,19 @@
       }
       const [u, g] = await Promise.all([api('repo.unlisted'), api('repo.read_gate')]);
       if (!mine()) return;
-      const choice = (value, title, text) => el('div', { class: 'choice' },
-        el('input', { type: 'radio', name: 'unlisted', id: 'unlisted-' + value, value: value, checked: u.policy === value,
-          onchange: () => attempt(box, async () => { await api('repo.unlisted', { policy: value }); route(); }) }),
-        el('label', { for: 'unlisted-' + value, text: title }),
+      // The radios of one group: the one for `checked` is checked; choosing one calls `choose`.
+      const radios = (group, checked, choose) => (value, title, text) => el('div', { class: 'choice' },
+        el('input', { type: 'radio', name: group, id: group + '-' + value, value: value, checked: checked === value,
+          onchange: () => attempt(box, async () => { await choose(value); route(); }) }),
+        el('label', { for: group + '-' + value, text: title }),
         el('span', { class: 'secondary', text: text }));
+      const choice = radios('unlisted', u.policy, (value) => api('repo.unlisted', { policy: value }));
       app.append(panel('Unlisted repos', null, el('div', { class: 'panel-body' },
         el('fieldset', {}, el('legend', { class: 'secondary', text: 'What Beacon does with a repo that is not in the list:' }),
           choice('track', 'Track', 'Beacon syncs and answers for any repo a session calls it from, and adds it to the index on first use.'),
           choice('ignore', 'Ignore', 'Beacon answers only for listed repos; sessions elsewhere get no tools and a one-line answer.')),
         el('p', { class: 'secondary' }, 'The list file: ', el('span', { class: 'path', text: u.file })))));
-      const gate = (value, title, text) => el('div', { class: 'choice' },
-        el('input', { type: 'radio', name: 'read-gate', id: 'read-gate-' + value, value: value, checked: g.read_gate === value,
-          onchange: () => attempt(box, async () => { await api('repo.read_gate', { value: value }); route(); }) }),
-        el('label', { for: 'read-gate-' + value, text: title }),
-        el('span', { class: 'secondary', text: text }));
+      const gate = radios('read-gate', g.read_gate, (value) => api('repo.read_gate', { value: value }));
       app.append(panel('Read gate', null, el('div', { class: 'panel-body' },
         el('fieldset', {}, el('legend', { class: 'secondary', text: 'For every repo whose profile does not set its own:' }),
           gate('on', 'On', 'An agent\'s first whole read of a large indexed file is held back with its outline, and a repeat read of lines it already has; each goes ahead when tried again.'),

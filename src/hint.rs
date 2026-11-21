@@ -204,13 +204,14 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // A read the gate is asked about is recorded even when the hook has stopped waiting, since
     // it then runs (ninth audit S3a): its outline gives the line count it is recorded by. Not
     // while the gate is switched off for the repo, by the profile kept in memory: the read then
-    // gets what it got before the gate.
+    // gets what it got before the gate, and a read other than a whole one (method `gate`) gets
+    // nothing, so its outline is not looked up (eleventh audit W1).
     let asks_gate = params["gate"].as_bool() == Some(true) && matches!(ask, Ask::Path(..));
     let mut gating = false;
     let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
         gating = asks_gate && crate::gate::enabled(&list, repo.profile.as_ref());
         let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
-        if late() && !gating {
+        if !gating && (late() || method == "gate") {
             return Ok(None);
         }
         Ok(match (&ask, code) {
@@ -225,10 +226,12 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 }
             }
             (Ask::Path(rel, _), _) => {
+                let mut lap = crate::trace::Lap::start();
                 match read_note(store, &checkout, repo, rel)? {
                     ReadNote::Done(o) => outline = o,
                     ReadNote::Unviewed => unviewed = true,
                 }
+                lap.lap("outline");
                 None
             }
             (_, None) => None,

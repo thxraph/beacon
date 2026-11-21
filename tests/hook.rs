@@ -2333,3 +2333,60 @@ fn read_gate_follows_the_profile_over_the_repo_list() {
     assert_eq!(daemon_pid(&home), pid);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Eleventh audit D1: a hand-written `read_gate = false` in the repo list (the profile's form)
+/// turns the gate off and the list still parses; `true` turns it on. W1: while it is off, a
+/// ranged read is answered without its outline being looked up (the trace has no `outline`).
+#[test]
+fn read_gate_takes_a_boolean_in_the_repo_list_and_looks_nothing_up_while_off() {
+    let (dir, repo, home) = pre_setup("gate-bool");
+    let _guard = common::Guard(home.clone());
+    // The daemon again, traced.
+    common::stop(&home);
+    let out = Command::new(common::exe())
+        .arg("status")
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TRACE", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let ranged = json!({"file_path": s(&repo.join("packages/users/src/big.ts")),
+        "offset": 100, "limit": 50});
+    let read = || pre(&home, &pre_input("b1", None, &repo, "Read", ranged.clone()));
+    // The trace lines of `gate` requests, and how many of them looked an outline up.
+    let gates = || {
+        let log = std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default();
+        let lines: Vec<String> = log
+            .lines()
+            .filter(|l| l.contains("trace gate "))
+            .map(str::to_string)
+            .collect();
+        let outlines = lines.iter().filter(|l| l.contains(" outline=")).count();
+        (lines.len(), outlines)
+    };
+
+    // On (no key): the first ranged read goes ahead, after its outline was looked up.
+    assert_eq!(read(), None);
+    assert_eq!(gates(), (1, 1));
+
+    let list = home.join("repos.toml");
+    let listed = std::fs::read_to_string(&list).unwrap();
+    std::fs::write(&list, format!("read_gate = false\n{listed}")).unwrap();
+    let said = beacon_in(&repo, &home, &["repo", "read-gate"]);
+    assert!(said.starts_with("read gate: off  ("), "{said}");
+    assert!(beacon_in(&repo, &home, &["repo", "list"]).contains("active"));
+    // Off: the same range again is no repeat, and no outline is looked up.
+    assert_eq!(read(), None);
+    assert_eq!(read(), None);
+    assert_eq!(gates(), (3, 1));
+    assert!(rows(&home).iter().all(|r| !r.2.starts_with("gate")));
+
+    // `true` turns it on: the range read while on before is a repeat.
+    std::fs::write(&list, format!("read_gate = true\n{listed}")).unwrap();
+    assert_eq!(
+        deny_of(read()),
+        Some(repeat_denied("lines 100-149", "packages/users/src/big.ts"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

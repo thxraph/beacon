@@ -582,24 +582,26 @@ fn read_gate_line(
     list: &crate::registry::List,
     profile: Option<&crate::profile::Loaded>,
 ) -> String {
-    let on = |b: bool| if b { "on" } else { "off" };
-    let global = list.read_gate.name();
-    match profile.and_then(|l| l.profile.hooks.read_gate) {
-        Some(b) => format!(
-            "read gate: {} for this repo (its profile's [hooks] read_gate; {global} in the repo list)",
-            on(b)
-        ),
-        None if list.read_gate == crate::registry::Switch::Off => {
-            "read gate: off (read_gate in the repo list)".to_string()
-        }
-        None => "read gate: on".to_string(),
+    let on = crate::gate::enabled(list, profile);
+    if profile.is_some_and(|l| l.profile.hooks.read_gate.is_some()) {
+        format!(
+            "read gate: {} for this repo (its profile's [hooks] read_gate; {} in the repo list)",
+            if on { "on" } else { "off" },
+            list.read_gate.name()
+        )
+    } else if on {
+        "read gate: on".to_string()
+    } else {
+        "read gate: off (read_gate in the repo list)".to_string()
     }
 }
 
 fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
+    let found = crate::profile::find(home, c);
+    let profile = found.as_ref().ok().and_then(Option::as_ref);
     match crate::registry::load(home) {
         Ok(list) => {
-            let name = crate::repo::name(home, c);
+            let name = crate::repo::name_from(profile, c);
             match crate::registry::refusal(&list, &c.common_dir, &name) {
                 Some(line) => println!("note: {line}"),
                 None => {
@@ -608,8 +610,8 @@ fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
                         crate::repo::state_line(&list, &c.common_dir)
                     ));
                     // A profile that does not parse is reported below.
-                    if let Ok(profile) = crate::profile::find(home, c) {
-                        r.ok(read_gate_line(&list, profile.as_ref()));
+                    if found.is_ok() {
+                        r.ok(read_gate_line(&list, profile));
                     }
                 }
             }
@@ -655,7 +657,7 @@ fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
             println!("note: {l}");
         }
     }
-    let loaded = match crate::profile::find(home, c) {
+    let loaded = match found {
         Ok(Some(l)) => l,
         Ok(None) => {
             r.problem("no profile", "run beacon init");

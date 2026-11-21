@@ -35,9 +35,9 @@ impl Policy {
     }
 }
 
-/// The read gate's switch (decision 0048, "The switch"): `read_gate = "on" | "off"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// The read gate's switch (decision 0048, "The switch"): `read_gate = "on" | "off"`, or `true`
+/// and `false` as the profile's `[hooks] read_gate` takes them (eleventh audit D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Switch {
     #[default]
     On,
@@ -58,6 +58,26 @@ impl Switch {
             "off" => Ok(Switch::Off),
             _ => bail!("read_gate must be \"on\" or \"off\", not {s:?}"),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for Switch {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Switch, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Text(String),
+        }
+        let switch = match Raw::deserialize(d) {
+            Ok(Raw::Bool(true)) => Some(Switch::On),
+            Ok(Raw::Bool(false)) => Some(Switch::Off),
+            Ok(Raw::Text(s)) => Switch::parse(&s).ok(),
+            Err(_) => None,
+        };
+        switch.ok_or_else(|| {
+            serde::de::Error::custom("read_gate must be \"on\", \"off\", true or false")
+        })
     }
 }
 
@@ -301,8 +321,28 @@ mod tests {
         assert!(parse("unlisted = \"maybe\"").is_err());
         assert_eq!(list.read_gate, Switch::On);
         assert_eq!(parse("read_gate = \"off\"").unwrap().read_gate, Switch::Off);
-        assert!(parse("read_gate = false").is_err());
         assert!(parse("read_gate = \"no\"").is_err());
+        assert!(parse("read_gate = 0").is_err());
+    }
+
+    /// Eleventh audit D1: the list also takes the profile's form of the switch, a boolean, so a
+    /// `read_gate = false` copied from a profile turns the gate off instead of breaking the list.
+    #[test]
+    fn the_read_gate_takes_a_boolean_too() {
+        let list = parse("read_gate = false\n[[repo]]\npath = \"D:/shop/.git\"\n").unwrap();
+        assert_eq!(list.read_gate, Switch::Off);
+        assert_eq!(list.state("D:/shop/.git"), State::Active);
+        assert_eq!(parse("read_gate = true").unwrap().read_gate, Switch::On);
+        // Written back as a word.
+        let h = home("boolean");
+        std::fs::write(file(&h), "read_gate = false\n").unwrap();
+        assert_eq!(load(&h).unwrap().read_gate, Switch::Off);
+        set_read_gate(&h, Switch::On).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(file(&h)).unwrap(),
+            "read_gate = \"on\"\n"
+        );
+        let _ = std::fs::remove_dir_all(&h);
         assert!(parse("[[repo]]\npath = \"x\"\nextra = 1\n").is_err());
     }
 
