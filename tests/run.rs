@@ -317,3 +317,178 @@ fn an_old_log_that_cannot_be_deleted_does_not_fail_the_run() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(stdout.ends_with(&out_lines(1..=1)), "{stdout}");
 }
+
+// --- `beacon run --json` (decision 0050) ---
+
+/// `beacon run --json <before> -- <fixture> <args>`: its exit status and its one JSON answer.
+fn run_json(home: &Path, before: &[&str], args: &[&str]) -> (Option<i32>, Value) {
+    let mut flags = vec!["--json"];
+    flags.extend_from_slice(before);
+    let (out, stdout) = run_fixture(home, &flags, args);
+    let answer = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout:?}"));
+    (out.status.code(), answer)
+}
+
+#[test]
+fn the_json_answer_of_a_failing_run() {
+    let home = home("json_failing");
+    let (code, v) = run_json(
+        &home,
+        &[],
+        &[
+            "--out",
+            "40",
+            "--fail-at",
+            "10",
+            "--fail-at",
+            "30",
+            "--line",
+            "Tests  1 failed | 96 passed (97)",
+            "--exit",
+            "1",
+        ],
+    );
+    // Answered: exit 0 whatever the command's own status.
+    assert_eq!(code, Some(0), "{v}");
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "v",
+            "command",
+            "exit_code",
+            "timed_out",
+            "duration_ms",
+            "failures",
+            "summary",
+            "tail",
+            "log",
+            "truncated"
+        ]
+    );
+    assert_eq!(v["v"], 1);
+    assert!(v["command"].as_str().unwrap().ends_with(" --exit 1"), "{v}");
+    assert_eq!(v["exit_code"], 1);
+    assert_eq!(v["timed_out"], false);
+    assert!(v["duration_ms"].as_u64().is_some());
+    let block = |from: usize, to: usize, fail: usize| -> String {
+        (from..=to)
+            .map(|i| match i == fail {
+                true => format!("out {i:05} FAILED: expected 1, got 2"),
+                false => format!("out {i:05}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // The summary line holds `failed`, so the trimming picks it too.
+    let last = "out 00039\nout 00040\nTests  1 failed | 96 passed (97)";
+    assert_eq!(
+        v["failures"],
+        serde_json::json!([block(8, 16, 10), block(28, 36, 30), last])
+    );
+    assert_eq!(v["summary"], "Tests 1 failed | 96 passed (97)");
+    assert!(
+        v["tail"]
+            .as_str()
+            .unwrap()
+            .ends_with("out 00040\nTests  1 failed | 96 passed (97)\n")
+    );
+    assert_eq!(v["truncated"], false);
+    let log = v["log"].as_str().unwrap();
+    assert!(!log.contains('\\'), "{log}");
+    assert!(log.contains("/logs/run-"), "{log}");
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 41);
+}
+
+#[test]
+fn a_passing_run_has_no_failures_and_a_long_output_is_capped() {
+    let home = home("json_caps");
+    let (code, v) = run_json(&home, &[], &["--out", "2000"]);
+    assert_eq!((code, &v["exit_code"]), (Some(0), &serde_json::json!(0)));
+    assert_eq!(v["failures"], serde_json::json!([]));
+    assert_eq!(v["summary"], Value::Null);
+    let tail = v["tail"].as_str().unwrap();
+    assert!(tail.chars().count() <= 4000, "{}", tail.len());
+    assert!(
+        tail.starts_with("out ") && tail.ends_with("out 02000\n"),
+        "{tail}"
+    );
+
+    // 60 failure blocks: 50 given, cut.
+    let mut args = vec!["--out".to_string(), "1200".to_string()];
+    for i in 0..60 {
+        args.extend(["--fail-at".to_string(), (10 + i * 20).to_string()]);
+    }
+    args.extend(["--exit".to_string(), "2".to_string()]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (_, v) = run_json(&home, &[], &args);
+    assert_eq!(v["failures"].as_array().unwrap().len(), 50);
+    assert_eq!(v["truncated"], true);
+}
+
+#[test]
+fn the_timeout_ends_the_command_and_what_it_started() {
+    let home = home("json_timeout");
+    let pid_file = home.join("sleeper.pid");
+    let start = std::time::Instant::now();
+    let (code, v) = run_json(
+        &home,
+        &["--timeout", "2"],
+        &[
+            "--out",
+            "2",
+            "--spawn-sleeper",
+            "--pid-file",
+            pid_file.to_str().unwrap(),
+            "--sleep-ms",
+            "30000",
+        ],
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(12));
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["timed_out"], true);
+    assert_eq!(v["exit_code"], Value::Null);
+    assert!(v["duration_ms"].as_u64().unwrap() >= 2000, "{v}");
+    assert_eq!(v["tail"], "out 00001\nout 00002\n");
+    // The process the command started is gone too.
+    let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while beacon::daemon::spawn::is_alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        !beacon::daemon::spawn::is_alive(pid),
+        "sleeper {pid} still runs"
+    );
+
+    // The text answer says so and exits 124.
+    let (out, stdout) = run_fixture(&home, &["--timeout", "1"], &["--sleep-ms", "30000"]);
+    assert_eq!(out.status.code(), Some(124), "{stdout}");
+    assert!(stdout.starts_with("timed out after "), "{stdout}");
+}
+
+#[test]
+fn json_errors_bad_arguments_and_a_missing_program() {
+    let home = home("json_errors");
+    for before in [
+        &["--json", "--timeout", "0"][..],
+        &["--json", "--budget", "5"],
+    ] {
+        let out = beacon_run(&home, before, &["x"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["v"], 1);
+        assert_eq!(v["error"]["code"], "invalid", "{v}");
+    }
+    let out = beacon_run(&home, &["--json"], &["beacon-no-such-program-xyz"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "failed", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot start beacon-no-such-program-xyz: "),
+        "{v}"
+    );
+}

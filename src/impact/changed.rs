@@ -1,10 +1,11 @@
-//! `impact --changed`: the symbols the working tree changed against `HEAD`, who uses them, and
-//! the tests to run. See docs/decisions/0032-impact-of-the-uncommitted-change.md.
+//! `impact --changed`: the symbols the working tree changed against `HEAD` (or `--base`), who
+//! uses them, and the tests to run, as text or JSON. See
+//! docs/decisions/0032-impact-of-the-uncommitted-change.md and 0050-json-for-dashboard.md.
 
 use super::{
     Graph, Section, Texts, file_head, importers_of_gone, inline_in, is_test_in, label, lines_of,
-    marker, node_section, push_cut, run_line, runnable, section, test_code_language, test_file_in,
-    tests_block,
+    marker, node_section, push_cut, run_commands, run_line, runnable, section, test_code_language,
+    test_file_in, tests_block,
 };
 use crate::git::{self, Checkout, Hash, SharedReader};
 use crate::index::{Extractor, MAX_SIZE, Symbol};
@@ -13,6 +14,7 @@ use crate::profile::Repo;
 use crate::store::{self, File, Store};
 use crate::symgraph::SymbolGraph;
 use anyhow::Result;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -96,6 +98,51 @@ pub(crate) fn against_head<'a>(head: &'a [(String, Hash)], files: &'a [File]) ->
     changes
 }
 
+/// Most files, symbols, tests, uses and users per symbol the JSON answer gives (decision 0050).
+const MAX_FILES: usize = 500;
+const MAX_SYMBOLS: usize = 1_000;
+const MAX_JSON_TESTS: usize = 200;
+const MAX_USES: usize = 100;
+const MAX_USERS: usize = 50;
+
+/// A changed or added symbol: its file in the symbol graph, its place there, whether it was
+/// added, and for a changed one the base's signature.
+struct Touched {
+    at: usize,
+    k: usize,
+    added: bool,
+    before: Option<String>,
+}
+
+/// What `impact --changed` found against the base: the one computation behind the text and the
+/// JSON (decision 0050).
+struct Found<'a> {
+    changes: Vec<Change<'a>>,
+    touched: Vec<Touched>,
+    /// The base's symbols the worktree lacks, with their paths.
+    removed: Vec<(&'a str, Symbol)>,
+    /// Changed paths answered by name only: not code or tests of a language with imports.
+    other: Vec<String>,
+    /// One section per `touched`, in its order.
+    symbol_sections: Vec<Section>,
+    /// One section per file answered as a file, most importers first.
+    file_sections: Vec<Section>,
+    /// The tests to run, with why each is there.
+    tests: Vec<(String, &'static str)>,
+    /// The `run:` lines.
+    run: Option<String>,
+    sg: Option<Arc<SymbolGraph>>,
+}
+
+/// The symbol sections, most users first, then the file sections.
+fn in_order<'s>(symbols: &'s [Section], files: &'s [Section]) -> Vec<&'s Section> {
+    let mut out: Vec<&Section> = symbols.iter().collect();
+    out.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
+    out.extend(files);
+    out
+}
+
+/// `impact --changed`, as text cut to `budget`: against `base` (any revision), else `HEAD`.
 pub(super) fn changed(
     store: &Store,
     checkout: &Checkout,
@@ -103,12 +150,194 @@ pub(super) fn changed(
     graph: &Graph,
     symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
     budget: usize,
+    base: Option<&str>,
 ) -> Result<String> {
     let files = store::files_shared(store, worktree(store, checkout)?)?;
-    let head = git::head_files(checkout)?;
-    let changes = against_head(&head, &files);
+    let before = match base {
+        Some(rev) => git::rev_files(checkout, rev)?.1,
+        None => git::head_files(checkout)?,
+    };
+    let against = base.unwrap_or("HEAD");
+    let found = find(store, checkout, repo, graph, symbols, &files, &before)?;
+    if found.changes.is_empty() {
+        return Ok(format!("nothing changed against {against}"));
+    }
+    Ok(text(&found, budget, against))
+}
+
+/// `impact --changed --json` (decision 0050): the same computation as the text, without a
+/// budget, with the caps of Dashboard's contract. `name` is the repo's name.
+pub(crate) fn changed_json(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    name: &str,
+    graph: &Graph,
+    symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
+    t: &super::Target,
+) -> Result<Value> {
+    let files = store::files_shared(store, worktree(store, checkout)?)?;
+    let head = git::head_id(checkout)?;
+    let (base, before) = match t.base.as_deref() {
+        Some(rev) => {
+            let (id, before) = git::rev_files(checkout, rev)?;
+            (Some(id), before)
+        }
+        None => (head.clone(), git::head_files(checkout)?),
+    };
+    let found = find(store, checkout, repo, graph, symbols, &files, &before)?;
+    let mut truncated = false;
+
+    // A deleted path and an added one of the same blob are a rename.
+    let mut added: HashMap<&Hash, Vec<usize>> = HashMap::new();
+    for (i, (_, before, now)) in found.changes.iter().enumerate().rev() {
+        if let (None, Some(f)) = (before, now) {
+            added.entry(&f.hash).or_default().push(i);
+        }
+    }
+    let mut from: HashMap<usize, &str> = HashMap::new();
+    let mut moved: HashSet<usize> = HashSet::new();
+    for (i, (path, before, now)) in found.changes.iter().enumerate() {
+        if let (Some(h), None) = (before, now)
+            && let Some(to) = added.get_mut(h).and_then(Vec::pop)
+        {
+            from.insert(to, path);
+            moved.insert(i);
+        }
+    }
+    let mut file_list: Vec<Value> = Vec::new();
+    for (i, &(path, before, now)) in found.changes.iter().enumerate() {
+        if moved.contains(&i) {
+            continue;
+        }
+        let status = match (before, now, from.get(&i)) {
+            (_, _, Some(_)) => "renamed",
+            (None, _, _) => "added",
+            (_, None, _) => "deleted",
+            _ => "modified",
+        };
+        let mut entry = json!({"path": path, "status": status});
+        if let Some(old) = from.get(&i) {
+            entry["from"] = json!(old);
+        }
+        if repo.never_indexed(path) || now.is_some_and(|f| !f.indexed) {
+            entry["indexed"] = json!(false);
+        }
+        file_list.push(entry);
+    }
+    if file_list.len() > MAX_FILES {
+        file_list.truncate(MAX_FILES);
+        truncated = true;
+    }
+
+    let mut symbol_list: Vec<Value> = Vec::new();
+    if let Some(g) = &found.sg {
+        for (t, section) in found.touched.iter().zip(&found.symbol_sections) {
+            let f = &g.files()[t.at];
+            let s = f.symbol(t.k);
+            let id = g.symbol_node(t.at, t.k);
+            let mut uses: Vec<Value> = g
+                .uses(id)
+                .iter()
+                .filter(|&&u| u != id)
+                .filter_map(|&u| {
+                    let n = g.node(u);
+                    let used = &g.files()[n.file];
+                    let x = used.symbol(n.symbol?);
+                    Some(json!({"path": used.path, "name": label(&x.name, x.parent.as_deref())}))
+                })
+                .collect();
+            if uses.len() > MAX_USES {
+                uses.truncate(MAX_USES);
+                truncated = true;
+            }
+            let users: Vec<Value> = section
+                .users
+                .iter()
+                .take(MAX_USERS)
+                .map(|(path, at)| match at {
+                    Some((label, start, end)) => {
+                        json!({"path": path, "name": label, "lines": [start, end]})
+                    }
+                    None => json!({"path": path, "name": null, "lines": null}),
+                })
+                .collect();
+            symbol_list.push(json!({
+                "path": f.path,
+                "name": label(&s.name, s.parent.as_deref()),
+                "kind": s.kind,
+                "change": if t.added { "added" } else { "modified" },
+                "lines": [s.start, s.end],
+                "signature": s.signature,
+                "signature_changed": t.before.as_ref().map(|b| *b != s.signature),
+                "uses": uses,
+                "users": users,
+                "users_truncated": section.users.len() > MAX_USERS,
+            }));
+        }
+    }
+    for (path, s) in &found.removed {
+        symbol_list.push(json!({
+            "path": path,
+            "name": label(&s.name, s.parent.as_deref()),
+            "kind": s.kind,
+            "change": "removed",
+            "lines": null,
+            "signature": s.signature,
+            "signature_changed": null,
+            "uses": null,
+            "users": [],
+            "users_truncated": false,
+        }));
+    }
+    symbol_list.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    if symbol_list.len() > MAX_SYMBOLS {
+        symbol_list.truncate(MAX_SYMBOLS);
+        truncated = true;
+    }
+    let mut tests: Vec<&str> = found.tests.iter().map(|t| t.0.as_str()).collect();
+    if tests.len() > MAX_JSON_TESTS {
+        tests.truncate(MAX_JSON_TESTS);
+        truncated = true;
+    }
+    Ok(json!({
+        "repo": name,
+        "worktree": checkout.root,
+        "head": head,
+        "base": base,
+        "files": file_list,
+        "symbols": symbol_list,
+        "tests": tests,
+        "run": found.run.as_deref().map(run_commands).unwrap_or_default(),
+        "truncated": truncated,
+    }))
+}
+
+/// Compares the view's `files` (in path order) with the base's (`git::head_files` or
+/// `git::rev_files`): the changed paths, the symbols changed, added and removed, their users
+/// and the tests to run.
+fn find<'a>(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    graph: &Graph,
+    symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
+    files: &'a [File],
+    base: &'a [(String, Hash)],
+) -> Result<Found<'a>> {
+    let changes = against_head(base, files);
     if changes.is_empty() {
-        return Ok("nothing changed against HEAD".to_string());
+        return Ok(Found {
+            changes,
+            touched: Vec::new(),
+            removed: Vec::new(),
+            other: Vec::new(),
+            symbol_sections: Vec::new(),
+            file_sections: Vec::new(),
+            tests: Vec::new(),
+            run: None,
+            sg: None,
+        });
     }
 
     let reader = SharedReader::open(checkout)?.reader();
@@ -121,9 +350,8 @@ pub(super) fn changed(
         .unwrap_or_default();
     let mut keep: HashMap<(String, Hash), Before> = HashMap::new();
     let mut sg: Option<Arc<SymbolGraph>> = None;
-    // (file of the symbol graph, symbol, added)
-    let mut touched: Vec<(usize, usize, bool)> = Vec::new();
-    let mut removed: Vec<String> = Vec::new();
+    let mut touched: Vec<Touched> = Vec::new();
+    let mut removed: Vec<(&str, Symbol)> = Vec::new();
     let mut outside: Vec<&str> = Vec::new();
     let mut other: Vec<String> = Vec::new();
     let mut changed_tests: Vec<&str> = Vec::new();
@@ -142,7 +370,7 @@ pub(super) fn changed(
             deleted.push(path);
         }
         // No symbols compared when nothing of its content may be read (`never_index`), when it
-        // is not indexed now (too large, or still pending), or when its `HEAD` content is over
+        // is not indexed now (too large, or still pending), or when its base content is over
         // the indexer's limit: it is answered as a file.
         let unread = repo.never_indexed(path)
             || now.is_some_and(|f| !f.indexed)
@@ -153,7 +381,7 @@ pub(super) fn changed(
             }
             continue;
         }
-        // The symbols at `HEAD`, with that text: kept from the last call, else extracted now.
+        // The symbols at the base, with that text: kept from the last call, else extracted now.
         let old_side: Before = match before {
             Some(h) => {
                 let key = (path.to_string(), *h);
@@ -201,7 +429,12 @@ pub(super) fn changed(
                 let key = (s.name.as_str(), s.parent.as_deref());
                 match by_key.get_mut(&key).and_then(Vec::pop) {
                     None => {
-                        touched.push((*at, k, true));
+                        touched.push(Touched {
+                            at: *at,
+                            k,
+                            added: true,
+                            before: None,
+                        });
                         any = true;
                     }
                     Some(o) => {
@@ -237,7 +470,12 @@ pub(super) fn changed(
                             }
                         });
                         if !same {
-                            touched.push((*at, k, false));
+                            touched.push(Touched {
+                                at: *at,
+                                k,
+                                added: false,
+                                before: Some(o.signature.clone()),
+                            });
                             any = true;
                         }
                     }
@@ -247,8 +485,7 @@ pub(super) fn changed(
         let mut gone: Vec<usize> = by_key.into_values().flatten().collect();
         gone.sort_unstable();
         for &k in &gone {
-            let s = &old[k];
-            removed.push(format!("{} ({path})", label(&s.name, s.parent.as_deref())));
+            removed.push((path, old[k].clone()));
         }
         // A file none of whose symbols changed, or that lost one (what used it still imports
         // the file), is answered as a file too. A changed test file is in the tests already.
@@ -270,7 +507,7 @@ pub(super) fn changed(
     {
         sg = Some(symbols()?);
     }
-    let is_test = |p: &str| is_test_in(&files, p) || test_file_in(sg.as_deref(), p);
+    let is_test = |p: &str| is_test_in(files, p) || test_file_in(sg.as_deref(), p);
     let inline_of = |p: &str| inline_in(sg.as_deref(), p);
 
     // One section per changed or added symbol, then per file changed outside its symbols.
@@ -280,21 +517,20 @@ pub(super) fn changed(
     };
     let mut symbol_sections: Vec<Section> = Vec::new();
     if let Some(g) = &sg {
-        for &(at, k, added) in &touched {
+        for t in &touched {
             let mut s = node_section(
                 checkout,
-                &files,
+                files,
                 graph,
                 g,
                 (&is_test, &inline_of),
-                g.symbol_node(at, k),
+                g.symbol_node(t.at, t.k),
                 &mut texts,
             )?;
-            s.count = format!("{}, {}", if added { "added" } else { "changed" }, s.count);
+            s.count = format!("{}, {}", if t.added { "added" } else { "changed" }, s.count);
             symbol_sections.push(s);
         }
     }
-    symbol_sections.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
     let head = |p: &str| file_head(repo, p);
     let mut file_sections: Vec<Section> = Vec::new();
     for &p in &outside {
@@ -303,21 +539,21 @@ pub(super) fn changed(
             head(p),
             p,
             graph.importers(p),
-            &files,
+            files,
             graph,
             (&is_test, &inline_of),
             inline,
         ));
     }
     // A deleted file: the files whose imports named it, which will now break, and its tests.
-    let mut gone = importers_of_gone(store, checkout, &files, &deleted)?;
+    let mut gone = importers_of_gone(store, checkout, files, &deleted)?;
     for &p in &deleted {
         let direct = gone.remove(p).unwrap_or_default();
         let mut s = section(
             head(p),
             p,
             direct,
-            &files,
+            files,
             graph,
             (&is_test, &inline_of),
             false,
@@ -326,44 +562,60 @@ pub(super) fn changed(
         file_sections.push(s);
     }
     file_sections.sort_by_key(|s| std::cmp::Reverse(s.list.len()));
-    let sections: Vec<Section> = symbol_sections.into_iter().chain(file_sections).collect();
 
     // Tests: the changed test files, then each section's, without repeats.
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut tests: Vec<(&str, &str)> = Vec::new();
+    let mut tests: Vec<(String, &'static str)> = Vec::new();
     for &p in &changed_tests {
-        if runnable(p, &files) && seen.insert(p) {
-            tests.push((p, "changed"));
+        if runnable(p, files) && seen.insert(p) {
+            tests.push((p.to_string(), "changed"));
         }
     }
-    for s in &sections {
+    for s in in_order(&symbol_sections, &file_sections) {
         for (p, why) in &s.tests {
             if seen.insert(p.as_str()) {
-                tests.push((p.as_str(), why));
+                tests.push((p.clone(), why));
             }
         }
     }
+    let paths: Vec<&str> = tests.iter().map(|t| t.0.as_str()).collect();
+    let run = run_line(checkout, repo, &paths, files);
+    Ok(Found {
+        changes,
+        touched,
+        removed,
+        other,
+        symbol_sections,
+        file_sections,
+        tests,
+        run,
+        sg,
+    })
+}
 
-    let (added, modified) = touched.iter().fold(
-        (0, 0),
-        |(a, m), t| {
-            if t.2 { (a + 1, m) } else { (a, m + 1) }
-        },
-    );
-    let n = changes.len();
+/// The text of `impact --changed` for what `find` found against `against`, cut to `budget`.
+fn text(found: &Found, budget: usize, against: &str) -> String {
+    let sections = in_order(&found.symbol_sections, &found.file_sections);
+    let removed: Vec<String> = found
+        .removed
+        .iter()
+        .map(|(path, s)| format!("{} ({path})", label(&s.name, s.parent.as_deref())))
+        .collect();
+    let added = found.touched.iter().filter(|t| t.added).count();
+    let modified = found.touched.len() - added;
+    let n = found.changes.len();
     let first = format!(
-        "{n} file{} changed against HEAD: {modified} symbol{} changed, {added} added, {} removed",
+        "{n} file{} changed against {against}: {modified} symbol{} changed, {added} added, {} removed",
         if n == 1 { "" } else { "s" },
         if modified == 1 { "" } else { "s" },
         removed.len()
     );
-    let mut tail = if tests.is_empty() {
+    let mut tail = if found.tests.is_empty() {
         vec!["no test covers the change".to_string()]
     } else {
-        tests_block(&tests)
+        tests_block(&found.tests)
     };
-    let paths: Vec<&str> = tests.iter().map(|t| t.0).collect();
-    tail.extend(run_line(checkout, repo, &paths, &files));
+    tail.extend(found.run.clone());
 
     // The first line and the tests are kept; the sections, then the removed and other lines,
     // share what the budget leaves, in that order. The room each cut needs for its `… N more`
@@ -378,10 +630,11 @@ pub(super) fn changed(
     } else {
         cut(sections.len()).len() + 1
     };
-    let lines: Vec<(&str, &Vec<String>)> = [("removed:", &removed), ("not TS/JS code:", &other)]
-        .into_iter()
-        .filter(|(_, items)| !items.is_empty())
-        .collect();
+    let lines: Vec<(&str, &Vec<String>)> =
+        [("removed:", &removed), ("not TS/JS code:", &found.other)]
+            .into_iter()
+            .filter(|(_, items)| !items.is_empty())
+            .collect();
     let least = |label: &str, n: usize| format!("{label} … {n} more").len() + 1;
     let set_aside = cut_room
         + lines
@@ -413,5 +666,5 @@ pub(super) fn changed(
         out.push(line);
     }
     out.extend(tail);
-    Ok(out.join("\n"))
+    out.join("\n")
 }

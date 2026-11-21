@@ -8,6 +8,7 @@ use crate::state::{State, utc};
 use anyhow::{Result, bail};
 use rusqlite::params;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 /// Days a dead end is kept after it is saved.
 pub const DEAD_END_DAYS: i64 = 14;
@@ -15,6 +16,8 @@ pub const DEAD_END_DAYS: i64 = 14;
 pub const MAX_TEXT: usize = 4000;
 /// Characters of a note's text shown by `--list`.
 const LIST_TEXT: usize = 120;
+/// Most notes `--list --json` gives (decision 0050).
+const MAX_JSON_NOTES: usize = 500;
 const CUT_MARK: &str = "\n… cut at the budget";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +63,9 @@ pub struct Note {
     pub module: Option<String>,
     pub text: String,
     pub pointers: Vec<String>,
+    pub expires: Option<i64>,
+    /// The Claude Code session that wrote it, when Claude Code gave its id (state step 8).
+    pub session: Option<String>,
 }
 
 /// The daemon's `note` request.
@@ -73,6 +79,14 @@ pub struct Request {
     pub list: bool,
     pub delete: Option<i64>,
     pub budget: Option<usize>,
+    /// With `list`: every live note as JSON, filtered by `branch` and `since` (unix seconds).
+    #[serde(default)]
+    pub json: bool,
+    pub branch: Option<String>,
+    pub since: Option<i64>,
+    /// The session id Claude Code gave the caller, set by the daemon; saved with the note.
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 /// Answers one `note` request for the checkout at unix time `now`.
@@ -108,13 +122,15 @@ pub fn handle(state: &State, c: &Checkout, r: &Request, now: i64) -> Result<Stri
             r.pointers.as_deref().unwrap_or_default(),
             budget,
             now,
+            r.session.as_deref(),
         )?,
     };
     Ok(dropped + &answer)
 }
 
-/// Saves a note and returns what `beacon note` prints: a confirmation, or for a handoff the
-/// branch's resume block. Expired notes are deleted first.
+/// Saves a note, with the Claude Code `session` that wrote it when known, and returns what
+/// `beacon note` prints: a confirmation, or for a handoff the branch's resume block. Expired
+/// notes are deleted first.
 #[allow(clippy::too_many_arguments)]
 pub fn save(
     state: &State,
@@ -125,6 +141,7 @@ pub fn save(
     pointers: &[String],
     budget: usize,
     now: i64,
+    session: Option<&str>,
 ) -> Result<String> {
     let module = module.map(str::trim).filter(|m| !m.is_empty());
     if kind == Kind::Handoff && module.is_some() {
@@ -146,8 +163,8 @@ pub fn save(
     let conn = state.conn();
     conn.execute("DELETE FROM note WHERE expires <= ?1", [now])?;
     conn.execute(
-        "INSERT INTO note(time, repo, branch, kind, module, text, pointers, expires)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO note(time, repo, branch, kind, module, text, pointers, expires, session)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             now,
             c.common_dir,
@@ -156,7 +173,8 @@ pub fn save(
             module,
             text,
             serde_json::to_string(pointers)?,
-            expires
+            expires,
+            session
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -201,6 +219,43 @@ pub fn list(
         notes.iter().map(list_line).collect::<Vec<_>>(),
         budget,
     ))
+}
+
+/// `note --list --json` (decision 0050): every live note of the repo `name`, newest first,
+/// only those of `r.branch` and written after `r.since` when given, at most 500.
+pub fn list_json(state: &State, c: &Checkout, name: &str, r: &Request, now: i64) -> Result<Value> {
+    let notes = query(
+        state,
+        "WHERE repo = ?1 AND (expires IS NULL OR expires > ?2)
+           AND (?3 IS NULL OR branch = ?3) AND (?4 IS NULL OR time > ?4)
+         ORDER BY time DESC, id DESC LIMIT ?5",
+        params![
+            c.common_dir,
+            now,
+            r.branch,
+            r.since,
+            MAX_JSON_NOTES as i64 + 1
+        ],
+    )?;
+    let truncated = notes.len() > MAX_JSON_NOTES;
+    let notes: Vec<Value> = notes
+        .iter()
+        .take(MAX_JSON_NOTES)
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "kind": n.kind.name(),
+                "branch": n.branch,
+                "module": n.module,
+                "text": n.text,
+                "pointers": n.pointers,
+                "time": crate::json::time(n.time),
+                "expires": n.expires.map(crate::json::time),
+                "session": n.session,
+            })
+        })
+        .collect();
+    Ok(json!({"repo": name, "notes": notes, "truncated": truncated}))
 }
 
 fn list_line(n: &Note) -> String {
@@ -304,7 +359,7 @@ fn cut(text: String, budget: usize) -> String {
 /// Notes matching `clause` (a `WHERE ...` with its `ORDER BY`).
 fn query(state: &State, clause: &str, p: impl rusqlite::Params) -> Result<Vec<Note>> {
     let mut stmt = state.conn().prepare(&format!(
-        "SELECT id, time, branch, kind, module, text, pointers FROM note {clause}"
+        "SELECT id, time, branch, kind, module, text, pointers, expires, session FROM note {clause}"
     ))?;
     let rows = stmt
         .query_map(p, |r| {
@@ -316,21 +371,27 @@ fn query(state: &State, clause: &str, p: impl rusqlite::Params) -> Result<Vec<No
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(id, time, branch, kind, module, text, pointers)| {
-            Ok(Note {
-                id,
-                time,
-                branch,
-                kind: Kind::parse(&kind)?,
-                module,
-                text,
-                pointers: serde_json::from_str(&pointers)?,
-            })
-        })
+        .map(
+            |(id, time, branch, kind, module, text, pointers, expires, session)| {
+                Ok(Note {
+                    id,
+                    time,
+                    branch,
+                    kind: Kind::parse(&kind)?,
+                    module,
+                    text,
+                    pointers: serde_json::from_str(&pointers)?,
+                    expires,
+                    session,
+                })
+            },
+        )
         .collect()
 }
 

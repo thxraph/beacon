@@ -3,7 +3,7 @@
 
 mod changed;
 
-pub(crate) use changed::against_head;
+pub(crate) use changed::{against_head, changed_json};
 
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::imports::Imports;
@@ -33,6 +33,9 @@ pub struct Target {
     /// The largest budget, after the default is worked out (MCP calls; decision 0045).
     #[serde(default)]
     pub cap: Option<usize>,
+    /// For `--changed`: the revision to compare against instead of `HEAD`.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 /// Which files import which, for one worktree's view.
@@ -390,6 +393,9 @@ pub(crate) fn file_at<'a>(
     None
 }
 
+/// An importer or user: its path and, for a symbol, its `Class.name` label and lines.
+type User = (String, Option<(String, usize, usize)>);
+
 /// What one file or symbol contributes to the answer.
 struct Section {
     /// Its path line, or a symbol's pointer line.
@@ -399,6 +405,8 @@ struct Section {
     count: String,
     /// Importers or users, non-test ones first.
     list: Vec<String>,
+    /// The same, each as its path and, for a symbol, its `Class.name` label and lines.
+    users: Vec<User>,
     /// Neither importers or users nor tests.
     nothing: bool,
     /// `imports` for a file, `uses` for a symbol.
@@ -470,7 +478,8 @@ pub fn impact_with(
 ) -> Result<String> {
     let budget = crate::budget::capped(t.budget.unwrap_or(repo.budget()), t.cap);
     if t.target.trim() == CHANGED {
-        return changed::changed(store, checkout, repo, graph, symbols, budget);
+        let base = t.base.as_deref();
+        return changed::changed(store, checkout, repo, graph, symbols, budget, base);
     }
     let files = store::files_shared(store, worktree(store, checkout)?)?;
     let raw = t.target.trim();
@@ -849,6 +858,24 @@ pub(crate) fn run_lines(
             "run the other tests with their own runner: {}",
             first(&other)
         ));
+    }
+    out
+}
+
+/// The commands of `run_lines`' lines (joined by newlines), for `impact --changed --json`:
+/// the test command's, then each Cargo, pytest and PHP command; the other tests' line names
+/// files, not a command, and gives none.
+fn run_commands(lines: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines.lines() {
+        if let Some(rest) = line.strip_prefix("run the Rust tests: ") {
+            out.extend(rest.split("; ").map(str::to_string));
+        } else if let Some(rest) = ["run: ", "run the Python tests: ", "run the PHP tests: "]
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+        {
+            out.push(rest.to_string());
+        }
     }
     out
 }
@@ -1376,6 +1403,11 @@ fn section(
         head,
         path: path.to_string(),
         count,
+        users: code
+            .iter()
+            .chain(&tests)
+            .map(|p| (p.to_string(), None))
+            .collect(),
         list: code.into_iter().chain(tests).map(str::to_string).collect(),
         nothing,
         verb: "imports",
@@ -1483,7 +1515,9 @@ fn symbol_section(
     (is_test, inline_of): TestCode,
     users: Vec<u32>,
 ) -> Section {
-    let mut users: Vec<(bool, &str, usize, String)> = users
+    // (test code, path, start, line, label and end)
+    type Using<'g> = (bool, &'g str, usize, String, Option<(String, usize)>);
+    let mut users: Vec<Using> = users
         .into_iter()
         .map(|id| {
             let u = sg.node(id);
@@ -1493,9 +1527,10 @@ fn symbol_section(
                     let s = f.symbol(k);
                     let label = label(&s.name, s.parent.as_deref());
                     let line = format!("{}:{}-{}  {label}", f.path, s.start, s.end);
-                    (sg.is_test_node(id), f.path.as_str(), s.start, line)
+                    let end = Some((label, s.end));
+                    (sg.is_test_node(id), f.path.as_str(), s.start, line, end)
                 }
-                None => (f.is_test(), f.path.as_str(), 0, f.path.clone()),
+                None => (f.is_test(), f.path.as_str(), 0, f.path.clone(), None),
             }
         })
         .collect();
@@ -1547,6 +1582,13 @@ fn symbol_section(
         head,
         path: path.to_string(),
         count,
+        users: users
+            .iter()
+            .map(|u| {
+                let at = u.4.clone().map(|(label, end)| (label, u.2, end));
+                (u.1.to_string(), at)
+            })
+            .collect(),
         list: users.into_iter().map(|u| u.3).collect(),
         nothing,
         verb: "uses",

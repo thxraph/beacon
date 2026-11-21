@@ -573,6 +573,7 @@ fn a_pack_with_every_section() {
         &[],
         800,
         note::now(),
+        None,
     )
     .unwrap();
     let long = ["word"; 80].join(" ");
@@ -585,6 +586,7 @@ fn a_pack_with_every_section() {
         &[],
         800,
         note::now(),
+        None,
     )
     .unwrap();
     note::save(
@@ -596,6 +598,7 @@ fn a_pack_with_every_section() {
         &[],
         800,
         note::now(),
+        None,
     )
     .unwrap();
     let cut: String = long.chars().take(199).collect();
@@ -716,6 +719,7 @@ fn a_pack_over_the_budget_is_cut_from_the_bottom() {
             &[],
             800,
             note::now(),
+            None,
         )
         .unwrap();
     }
@@ -1719,6 +1723,7 @@ fn a_pack_keeps_the_newest_decisions_that_fit() {
             &[],
             800,
             note::now(),
+            None,
         )
         .unwrap();
     }

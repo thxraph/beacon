@@ -8,14 +8,14 @@ anyhow = "1.0.104"
 clap = { version = "4", features = ["derive"] }
 dirs = "7.0.0"
 getrandom = "0.4.3"
-gix = { version = "0.90.0", default-features = false, features = ["status", "sha1", "parallel"] }
+gix = { version = "0.90.0", default-features = false, features = ["status", "sha1", "parallel", "revision"] }
 globset = "0.4.21"
 interprocess = "2.4.8"
 rayon = "1.12.0"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip", "raw_value"] }
-time = { version = "0.3.55", features = ["local-offset"] }
+time = { version = "0.3.55", features = ["local-offset", "parsing"] }
 toml = "1.2.1"
 toml_edit = "0.25.19"
 tree-sitter = "0.27.2"

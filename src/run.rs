@@ -1,7 +1,9 @@
 //! `beacon run`: runs a test or build command, keeps its full output in a log
-//! and prints a view of it cut to a token budget.
+//! and prints a view of it cut to a token budget, or with `--json` the result as JSON
+//! (decision 0050).
 use crate::budget::tokens;
 use crate::report::stamp;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,6 +22,13 @@ const TAIL: usize = 15;
 /// Lines kept before and after a line that looks like a failure.
 const BEFORE: usize = 2;
 const AFTER: usize = 6;
+/// The exit code `beacon run` gives when `--timeout` ended the command, as `timeout(1)` does.
+const TIMED_OUT: i32 = 124;
+/// Most failure blocks `--json` gives, and most characters of each.
+const MAX_FAILURES: usize = 50;
+const MAX_FAILURE_CHARS: usize = 2_000;
+/// Most characters of the output's end `--json` gives.
+const MAX_TAIL: usize = 4_000;
 /// Substrings that mark a line as a failure, for every tool alike.
 const FAILURE_MARKS: &[&str] = &[
     "FAIL",
@@ -33,10 +42,95 @@ const FAILURE_MARKS: &[&str] = &[
     "Traceback",
 ];
 
+/// Why the command could not start.
+#[derive(Debug)]
+struct CannotStart(String);
+
+impl std::fmt::Display for CannotStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CannotStart {}
+
+/// One finished run.
+struct Ran {
+    log: PathBuf,
+    /// The command's exit code; `None` when the time limit ended it.
+    code: Option<i32>,
+    success: bool,
+    elapsed: Duration,
+    /// The output, cleaned (`clean`).
+    text: String,
+}
+
 /// Runs `command` in the current folder, logs its output under `<home>/logs/`
-/// and prints the header and the trimmed view. Returns the exit code to use:
-/// the command's own, or 127 (after a message on stderr) if it cannot start.
-pub fn run(home: &Path, command: &[String], budget: usize) -> anyhow::Result<i32> {
+/// and prints the header and the trimmed view; with `timeout`, ends it and every
+/// process it started after that long. Returns the exit code to use: the
+/// command's own, 124 when the time limit ended it, or 127 (after a message on
+/// stderr) if it cannot start.
+pub fn run(
+    home: &Path,
+    command: &[String],
+    budget: usize,
+    timeout: Option<Duration>,
+) -> anyhow::Result<i32> {
+    let ran = match execute(home, command, timeout) {
+        Ok(ran) => ran,
+        Err(e) => match e.downcast_ref::<CannotStart>() {
+            Some(why) => {
+                eprintln!("beacon run: {why}");
+                return Ok(127);
+            }
+            None => return Err(e),
+        },
+    };
+    let seconds = ran.elapsed.as_secs_f64();
+    let ended = match ran.code {
+        Some(code) => format!("exit {code} after {seconds:.1} s"),
+        None => format!("timed out after {seconds:.1} s, ended with what it started"),
+    };
+    let header = format!(
+        "{ended}; {} lines; full log: {}",
+        ran.text.lines().count(),
+        ran.log.display()
+    );
+    let mut out = std::io::stdout().lock();
+    out.write_all(view(&header, &ran.text, ran.success, budget).as_bytes())?;
+    out.flush()?;
+    Ok(ran.code.unwrap_or(TIMED_OUT))
+}
+
+/// `beacon run --json`: the run as the JSON answer, or the `failed` error when the command
+/// cannot start or the log cannot be written.
+pub fn run_json(home: &Path, command: &[String], timeout: Option<Duration>) -> Value {
+    let ran = match execute(home, command, timeout) {
+        Ok(ran) => ran,
+        Err(e) => return crate::json::error(crate::json::Code::Failed, format!("{e:#}")),
+    };
+    let lines: Vec<&str> = ran.text.lines().collect();
+    let (failures, truncated) = match ran.success {
+        true => (Vec::new(), false),
+        false => failures(&lines),
+    };
+    crate::json::answer(json!({
+        "command": command.join(" "),
+        "exit_code": ran.code,
+        "timed_out": ran.code.is_none(),
+        "duration_ms": ran.elapsed.as_millis() as u64,
+        "failures": failures,
+        "summary": summary(&lines),
+        "tail": tail(&ran.text, MAX_TAIL),
+        "log": ran.log.to_string_lossy().replace('\\', "/"),
+        "truncated": truncated,
+    }))
+}
+
+/// Runs `command` in the current folder with its output logged under `<home>/logs/`; with
+/// `timeout`, in a process group of its own, ended with every process it started after that
+/// long (`bench::wait_limited`).
+fn execute(home: &Path, command: &[String], timeout: Option<Duration>) -> anyhow::Result<Ran> {
     let logs = home.join("logs");
     std::fs::create_dir_all(&logs)?;
     prune(&logs);
@@ -46,19 +140,20 @@ pub fn run(home: &Path, command: &[String], budget: usize) -> anyhow::Result<i32
     let file = std::fs::File::create(&log)?;
 
     let start = Instant::now();
-    let child = Command::new(program(&command[0]))
-        .args(&command[1..])
+    let mut cmd = Command::new(program(&command[0]));
+    cmd.args(&command[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match child {
+        .stderr(Stdio::piped());
+    if timeout.is_some() {
+        crate::bench::own_group(&mut cmd);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             drop(file);
             let _ = std::fs::remove_file(&log);
-            eprintln!("beacon run: cannot start {}: {e}", command[0]);
-            return Ok(127);
+            return Err(CannotStart(format!("cannot start {}: {e}", command[0])).into());
         }
     };
     let output = Arc::new(Mutex::new((Vec::new(), file)));
@@ -66,25 +161,102 @@ pub fn run(home: &Path, command: &[String], budget: usize) -> anyhow::Result<i32
         copy_lines(child.stdout.take().unwrap(), output.clone()),
         copy_lines(child.stderr.take().unwrap(), output.clone()),
     ];
-    let status = child.wait()?;
+    let status = match timeout {
+        Some(limit) => crate::bench::wait_limited(&mut child, start, limit)?,
+        None => Some(child.wait()?),
+    };
+    let elapsed = start.elapsed();
     let exited = Instant::now();
     while readers.iter().any(|r| !r.is_finished()) && exited.elapsed() < READER_GRACE {
         thread::sleep(Duration::from_millis(20));
     }
-    let seconds = start.elapsed().as_secs_f64();
     let output = std::mem::take(&mut output.lock().unwrap().0);
+    Ok(Ran {
+        log,
+        code: status.map(exit_code),
+        success: status.is_some_and(|s| s.success()),
+        elapsed,
+        text: clean(&output),
+    })
+}
 
-    let code = exit_code(status);
-    let text = clean(&output);
-    let header = format!(
-        "exit {code} after {seconds:.1} s; {} lines; full log: {}",
-        text.lines().count(),
-        log.display()
-    );
-    let mut out = std::io::stdout().lock();
-    out.write_all(view(&header, &text, status.success(), budget).as_bytes())?;
-    out.flush()?;
-    Ok(code)
+/// The failure blocks the trimmed view picks (`view`): each failure line with the lines
+/// around it, overlapping or touching blocks merged, each block's lines joined; at most
+/// `MAX_FAILURES` of at most `MAX_FAILURE_CHARS` characters, and whether any was cut.
+fn failures(lines: &[&str]) -> (Vec<String>, bool) {
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for (i, _) in lines.iter().enumerate().filter(|(_, l)| is_failure(l)) {
+        let (a, b) = (i.saturating_sub(BEFORE), (i + AFTER + 1).min(lines.len()));
+        match blocks.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => blocks.push((a, b)),
+        }
+    }
+    let mut cut = blocks.len() > MAX_FAILURES;
+    let out = blocks
+        .iter()
+        .take(MAX_FAILURES)
+        .map(|&(a, b)| {
+            let block = lines[a..b].join("\n");
+            cut |= block.chars().count() > MAX_FAILURE_CHARS;
+            block.chars().take(MAX_FAILURE_CHARS).collect()
+        })
+        .collect();
+    (out, cut)
+}
+
+/// The test runner's summary line, its spaces collapsed: vitest's and jest's `Tests` line,
+/// `cargo test`'s `test result:` (the last failed one, else the last), pytest's closing
+/// `== 1 failed, 2 passed in 0.1s ==` without its `=`; else `None`. The last one wins.
+pub fn summary(lines: &[&str]) -> Option<String> {
+    let flat = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    let counted = |l: &str| {
+        [
+            "passed",
+            "failed",
+            "skipped",
+            "total",
+            "error",
+            "no tests ran",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+    };
+    let cargo: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| l.starts_with("test result: "))
+        .collect();
+    if let Some(&last) = cargo.last() {
+        let failed = cargo.iter().rev().find(|l| l.contains("FAILED"));
+        return Some(flat(failed.copied().unwrap_or(last)));
+    }
+    for line in lines.iter().rev().map(|l| l.trim()) {
+        if (line.starts_with("Tests ") || line.starts_with("Tests:")) && counted(line) {
+            return Some(flat(line));
+        }
+        let inner = line.trim_matches('=').trim();
+        if line.starts_with('=') && line.ends_with('=') && inner.contains(" in ") && counted(inner)
+        {
+            return Some(flat(inner));
+        }
+    }
+    None
+}
+
+/// The last `max` characters of `text`, from the start of a line when the cut falls inside
+/// one.
+fn tail(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_string();
+    }
+    let start = text.char_indices().nth(n - max).map_or(0, |(i, _)| i);
+    let rest = &text[start..];
+    match rest.find('\n') {
+        Some(i) if i + 1 < rest.len() => rest[i + 1..].to_string(),
+        _ => rest.to_string(),
+    }
 }
 
 /// Appends whole lines from `r` to the buffer and the log as they arrive, so
@@ -352,6 +524,46 @@ mod tests {
         ] {
             assert!(!is_failure(no), "{no}");
         }
+    }
+
+    #[test]
+    fn the_summary_lines_of_vitest_jest_cargo_and_pytest() {
+        let of = |text: &str| summary(&text.lines().collect::<Vec<_>>());
+        let vitest = " ❯ src/a.test.ts (3 tests | 1 failed)\n\n Test Files  1 failed | 3 passed (4)\n      Tests  1 failed | 96 passed (97)\n   Start at  08:12:03\n   Duration  41.23s\n";
+        assert_eq!(of(vitest).unwrap(), "Tests 1 failed | 96 passed (97)");
+        let jest = "FAIL src/a.test.js\nTest Suites: 1 failed, 3 passed, 4 total\nTests:       1 failed, 96 passed, 97 total\nSnapshots:   0 total\nTime:        2.1 s\nRan all test suites.\n";
+        assert_eq!(of(jest).unwrap(), "Tests: 1 failed, 96 passed, 97 total");
+        let cargo = "running 2 tests\ntest a ... ok\ntest b ... FAILED\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\nerror: test failed, to rerun pass `--lib`\n";
+        assert_eq!(
+            of(cargo).unwrap(),
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+        );
+        // Several test binaries: the failed one, else the last.
+        let binaries = "test result: ok. 3 passed; 0 failed\ntest result: FAILED. 0 passed; 2 failed\ntest result: ok. 0 passed; 0 failed\n";
+        assert_eq!(
+            of(binaries).unwrap(),
+            "test result: FAILED. 0 passed; 2 failed"
+        );
+        let passing = "test result: ok. 3 passed; 0 failed\ntest result: ok. 1 passed; 0 failed\n";
+        assert_eq!(of(passing).unwrap(), "test result: ok. 1 passed; 0 failed");
+        let pytest = "=========== short test summary info ============\nFAILED tests/test_a.py::test_x - assert 1 == 2\n====== 1 failed, 96 passed, 2 skipped in 2.31s ======\n";
+        assert_eq!(
+            of(pytest).unwrap(),
+            "1 failed, 96 passed, 2 skipped in 2.31s"
+        );
+        assert_eq!(
+            of("== no tests ran in 0.01s ==\n").unwrap(),
+            "no tests ran in 0.01s"
+        );
+        assert_eq!(of("make: *** [all] Error 2\n"), None);
+        assert_eq!(of("Tests are fun\n"), None);
+    }
+
+    #[test]
+    fn the_tail_starts_on_a_line_and_counts_characters() {
+        assert_eq!(tail("a\nb\n", 10), "a\nb\n");
+        assert_eq!(tail("first line\nsecond\n", 9), "second\n");
+        assert_eq!(tail("ééééé", 3), "ééé");
     }
 
     #[test]

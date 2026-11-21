@@ -5,7 +5,8 @@
 use crate::report::{n, pct, percentile, table};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, params};
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -91,6 +92,14 @@ CREATE TABLE session_start(
 CREATE INDEX session_start_pid ON session_start(pid);
 CREATE INDEX session_start_parent ON session_start(parent);
 ",
+    // Decision 0050: the session that wrote a note, and whether a ledger row's session id came
+    // from Claude Code; older rows get it from the id's shape (Claude Code's 36 characters
+    // against Beacon's own 16 hex and `cli`).
+    "
+ALTER TABLE note ADD COLUMN session TEXT;
+ALTER TABLE ledger ADD COLUMN given INTEGER NOT NULL DEFAULT 0;
+UPDATE ledger SET given = 1 WHERE length(session) = 36;
+",
 ];
 
 pub struct State {
@@ -112,6 +121,8 @@ pub struct Call {
     pub ok: bool,
     /// For `read`: the bytes of the whole files its targets resolved to, each file once.
     pub full_bytes: Option<u64>,
+    /// Whether `session` is the id Claude Code gave (`CLAUDE_CODE_SESSION_ID`).
+    pub given: bool,
 }
 
 impl State {
@@ -164,8 +175,8 @@ impl State {
     pub fn record(&self, c: &Call) -> Result<()> {
         self.conn.execute(
             "INSERT INTO ledger(time, session, repo, worktree, tool, request_bytes, served_bytes,
-                 tokens, millis, ok, full_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 tokens, millis, ok, full_bytes, given)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 c.time,
                 c.session,
@@ -177,7 +188,8 @@ impl State {
                 c.tokens as i64,
                 c.millis as i64,
                 c.ok,
-                c.full_bytes.map(|b| b as i64)
+                c.full_bytes.map(|b| b as i64),
+                c.given
             ],
         )?;
         Ok(())
@@ -329,14 +341,15 @@ impl State {
         }))
     }
 
-    /// The `limit` sessions with the most recent calls at or after `since`, newest first.
+    /// The `limit` sessions with the most recent calls at or after `since`, newest first; the
+    /// command line's calls (`cli`) are no session.
     pub fn sessions(&self, since: i64, repo: Option<&str>, limit: usize) -> Result<Vec<Session>> {
         if !self.has_table("ledger")? {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
             "SELECT session, MIN(time), MAX(time), COUNT(*), SUM(tokens) FROM ledger
-             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2)
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND session != 'cli'
              GROUP BY session ORDER BY MAX(id) DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![since, repo, limit as i64], |r| {
@@ -349,6 +362,100 @@ impl State {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `beacon ledger --json` (decision 0050): each session with calls at or after `since`,
+    /// newest first, only those of `only` when it names any; the command line's calls (`cli`)
+    /// are no session. A file before step 8 has no `given`: it is read from the id's shape.
+    pub fn ledger_json(&self, home: &Path, since: i64, only: &[String]) -> Result<Value> {
+        if !self.has_table("ledger")? {
+            return Ok(json!({ "sessions": [] }));
+        }
+        let column = |name: &str| -> Result<bool> {
+            Ok(self.conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('ledger') WHERE name = ?1",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )? > 0)
+        };
+        let given = match column("given")? {
+            true => "MAX(given)",
+            false => "MAX(length(session) = 36)",
+        };
+        let full = match column("full_bytes")? {
+            true => "SUM(full_bytes)",
+            false => "NULL",
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT session, {given}, MIN(time), MAX(time), COUNT(*), SUM(tokens),
+                    SUM(served_bytes), {full},
+                    (SELECT repo FROM ledger l WHERE l.session = ledger.session
+                       AND l.time >= ?1 AND l.repo IS NOT NULL ORDER BY l.id DESC LIMIT 1)
+             FROM ledger WHERE time >= ?1 AND session != 'cli'
+             GROUP BY session ORDER BY MAX(id) DESC"
+        ))?;
+        let rows = stmt
+            .query_map([since], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut tools: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT session, tool, COUNT(*), SUM(tokens) FROM ledger
+             WHERE time >= ?1 AND session != 'cli' GROUP BY session, tool ORDER BY tool",
+        )?;
+        let by_tool = stmt.query_map([since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in by_tool {
+            let (session, tool, calls, tokens) = row?;
+            tools
+                .entry(session)
+                .or_default()
+                .insert(tool, json!({"calls": calls, "tokens": tokens}));
+        }
+        let mut names: HashMap<String, String> = HashMap::new();
+        let mut sessions = Vec::new();
+        for (session, given, first, last, calls, tokens, served, full, repo) in rows {
+            if !only.is_empty() && !only.contains(&session) {
+                continue;
+            }
+            let repo = repo.map(|dir| {
+                names
+                    .entry(dir.clone())
+                    .or_insert_with(|| crate::repo::name_of_dir(home, &dir))
+                    .clone()
+            });
+            let by_tool = tools.remove(&session).unwrap_or_default();
+            sessions.push(json!({
+                "session": session,
+                "given": given,
+                "repo": repo,
+                "first": crate::json::time(first),
+                "last": crate::json::time(last),
+                "calls": calls,
+                "tokens": tokens,
+                "served_bytes": served,
+                "full_bytes": full,
+                "by_tool": by_tool,
+            }));
+        }
+        Ok(json!({ "sessions": sessions }))
     }
 
     /// Whether the table exists (a read-only open cannot create it).
@@ -442,6 +549,7 @@ mod tests {
             millis: 7,
             ok,
             full_bytes: None,
+            given: false,
         }
     }
 
@@ -484,7 +592,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let ids: Vec<i64> = state
             .conn
             .prepare("SELECT id FROM ledger ORDER BY id")
@@ -545,7 +653,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let rows: i64 = state
             .conn
             .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
@@ -583,7 +691,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 7);
+        assert_eq!(count("PRAGMA user_version"), 8);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(
             count("SELECT COUNT(*) FROM note WHERE text = 'next: tests'"),
@@ -624,7 +732,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 7);
+        assert_eq!(count("PRAGMA user_version"), 8);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM note WHERE text = 'keep it'"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM touch WHERE path = 'a.ts'"), 1);
@@ -663,7 +771,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 7);
+        assert_eq!(count("PRAGMA user_version"), 8);
         assert_eq!(
             count("SELECT COUNT(*) FROM ledger WHERE full_bytes IS NULL"),
             1
@@ -714,7 +822,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 7);
+        assert_eq!(count("PRAGMA user_version"), 8);
         assert_eq!(count("SELECT COUNT(*) FROM touch"), 4);
         let last = |s: &str| crate::hook::last_worktree(&state, s).unwrap();
         assert_eq!(last("s1").as_deref(), Some("/c"));
@@ -763,7 +871,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 7);
+        assert_eq!(count("PRAGMA user_version"), 8);
         let last = |s: &str| crate::hook::last_worktree(&state, s).unwrap();
         // A row written before the step counts as the main agent's.
         assert_eq!(last("old").as_deref(), Some("/old"));
@@ -889,6 +997,72 @@ mod tests {
         );
         assert!(r.contains("| read | 2 | 107 | 0 | - |"), "{r}");
         assert!(!r.contains("only in"), "{r}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Step 8 (decision 0050): notes get `session`, ledger rows `given`, which rows written
+    /// before the step take from the id's shape: Claude Code's 36 characters, not Beacon's own
+    /// 16 hex or `cli`. Before the step is applied, a read-only open reads it the same way.
+    #[test]
+    fn step_8_adds_note_sessions_and_infers_given_for_old_rows() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-v7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        let v7 = Connection::open(&path).unwrap();
+        for step in &STEPS[..7] {
+            v7.execute_batch(step).unwrap();
+        }
+        v7.pragma_update(None, "user_version", 7).unwrap();
+        v7.execute(
+            "INSERT INTO note(time, repo, branch, kind, text, pointers)
+             VALUES (1, '/r/.git', 'main', 'decision', 'keep it', '[]')",
+            [],
+        )
+        .unwrap();
+        let old = State { conn: v7 };
+        let claude = "58843f75-578d-4897-b98e-5859350d9bf7";
+        for session in [claude, "0123456789abcdef", "cli"] {
+            record_v4(&old, &call(session, "locate", true));
+        }
+        drop(old);
+        let given = |state: &State| -> Vec<(String, bool)> {
+            let v = state.ledger_json(&dir, 0, &[]).unwrap();
+            v["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    (
+                        s["session"].as_str().unwrap().to_string(),
+                        s["given"].as_bool().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let expected = vec![
+            ("0123456789abcdef".to_string(), false),
+            (claude.to_string(), true),
+        ];
+        let ro = State::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(given(&ro), expected);
+        drop(ro);
+
+        let state = State::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("PRAGMA user_version"), 8);
+        assert_eq!(count("SELECT COUNT(*) FROM ledger WHERE given = 1"), 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM note WHERE text = 'keep it' AND session IS NULL"),
+            1
+        );
+        assert_eq!(given(&state), expected);
+        // A row recorded now keeps what the daemon said, whatever the id's shape.
+        let mut short = call("given-but-short", "read", true);
+        short.given = true;
+        state.record(&short).unwrap();
+        assert_eq!(given(&state)[0], ("given-but-short".to_string(), true));
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

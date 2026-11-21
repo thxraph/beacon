@@ -129,6 +129,7 @@ fn session_start_hands_over_the_handoff() {
         &["src/app.ts:1-1".to_string()],
         800,
         note::now(),
+        None,
     )
     .unwrap();
     let block = note::resume_block(&state, &c, 800, note::now())
@@ -415,6 +416,7 @@ fn ledger_shows_what_the_hooks_saw() {
             millis: 3,
             ok: true,
             full_bytes: None,
+            given: false,
         })
         .unwrap();
     let before = ledger(&home);

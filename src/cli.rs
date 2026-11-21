@@ -1,8 +1,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+/// `beacon --version`: Cargo's version and the git commit the binary was built from.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BEACON_BUILD"), ")");
+
 #[derive(Parser)]
-#[command(name = "beacon")]
+#[command(name = "beacon", version = VERSION)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -42,8 +45,11 @@ pub enum Command {
     /// Shows index freshness, blob counts and the daemon's state
     Status {
         /// Prints the bytes each table of the home's index file takes, read-only, instead
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, conflicts_with = "json")]
         sizes: bool,
+        /// Prints Beacon's version and build, the daemon's state and the repo's as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Finds code by text or identifier and returns ranked pointers
     Locate {
@@ -120,14 +126,26 @@ pub enum Command {
         /// The symbols the uncommitted change touched against HEAD, their users and tests
         #[arg(long)]
         changed: bool,
-        #[arg(long)]
+        /// With --changed: compare against this revision instead of HEAD
+        #[arg(long, requires = "changed")]
+        base: Option<String>,
+        #[arg(long, conflicts_with = "json")]
         budget: Option<u32>,
+        /// With --changed: print the answer as JSON, without a budget
+        #[arg(long, requires = "changed")]
+        json: bool,
     },
     /// Runs a test or build command and trims its output
     Run {
         /// Tokens the printed answer may use
-        #[arg(long, default_value_t = crate::budget::DEFAULT_BUDGET)]
+        #[arg(long, default_value_t = crate::budget::DEFAULT_BUDGET, conflicts_with = "json")]
         budget: usize,
+        /// Ends the command and every process it started after this many seconds
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        /// Print the result as JSON: exit code, failures, the runner's summary, the tail, the log
+        #[arg(long)]
+        json: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -147,11 +165,29 @@ pub enum Command {
         /// Deletes the note with this id
         #[arg(long, conflicts_with_all = ["kind", "text", "pointer", "module"])]
         delete: Option<i64>,
+        /// With --list: print every live note of the repo as JSON
+        #[arg(long, requires = "list", conflicts_with = "module")]
+        json: bool,
+        /// With --json: only the notes of this branch
+        #[arg(long, requires = "json")]
+        branch: Option<String>,
+        /// With --json: only the notes written after this time (ISO 8601)
+        #[arg(long, value_name = "TIME", requires = "json")]
+        since: Option<String>,
     },
     /// Prints token and call figures by tool and session
     Ledger {
-        #[arg(long, default_value_t = 14)]
+        #[arg(long, default_value_t = 14, conflicts_with = "json")]
         days: u32,
+        /// Print each session's figures as JSON
+        #[arg(long)]
+        json: bool,
+        /// With --json: only this session; repeatable
+        #[arg(long, requires = "json")]
+        session: Vec<String>,
+        /// With --json: the calls from this time on (ISO 8601); default the last 7 days
+        #[arg(long, value_name = "TIME", requires = "json")]
+        since: Option<String>,
     },
     /// Runs the task set with the tool on and off and prints the comparison
     Bench {

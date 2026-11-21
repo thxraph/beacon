@@ -1,7 +1,8 @@
 use beacon::cli::{Cli, Command, GraphCommand, HookEvent, NoteKind, RepoCommand, Stats};
+use beacon::json::Code;
 use beacon::report::iso;
 use clap::{CommandFactory, Parser, ValueEnum};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use time::{Duration, OffsetDateTime};
 
@@ -36,7 +37,27 @@ fn quiet_on_closed_pipe() {
 
 fn main() {
     quiet_on_closed_pipe();
-    match Cli::parse().command {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
+            // Asked for JSON: bad arguments are the contract's `invalid` answer.
+            let json = std::env::args()
+                .skip(1)
+                .take_while(|a| a != "--")
+                .any(|a| a == "--json");
+            if json && !matches!(e.kind(), DisplayHelp | DisplayVersion) {
+                let text = e.to_string();
+                let first = text.lines().next().unwrap_or_default();
+                emit(beacon::json::error(
+                    Code::Invalid,
+                    first.strip_prefix("error: ").unwrap_or(first),
+                ));
+            }
+            e.exit()
+        }
+    };
+    match cli.command {
         Command::Init {
             claude_dir,
             yes,
@@ -55,8 +76,9 @@ fn main() {
             exit_on_error("init", beacon::init::run(&opts))
         }
         Command::Index => exit_on_error("index", call("index", json!({}))),
-        Command::Status { sizes: true } => exit_on_error("status", print_sizes()),
-        Command::Status { sizes: false } => {
+        Command::Status { json: true, .. } => emit(status_json()),
+        Command::Status { sizes: true, .. } => exit_on_error("status", print_sizes()),
+        Command::Status { .. } => {
             let result = call("status", json!({}));
             println!("{}", daemon_status());
             exit_on_error("status", result)
@@ -127,18 +149,37 @@ fn main() {
         Command::Impact {
             target,
             changed,
+            base,
             budget,
+            json,
         } => {
             let target = if changed {
                 beacon::impact::CHANGED.to_string()
             } else {
                 target.unwrap_or_default()
             };
-            let params = json!({"target": target, "budget": budget});
+            let params = json!({"target": target, "budget": budget, "base": base});
+            if json {
+                emit(call_json("impact", params));
+            }
             exit_on_error("impact", call("impact", params))
         }
-        Command::Run { budget, command } => {
-            match beacon::home::dir().and_then(|home| beacon::run::run(&home, &command, budget)) {
+        Command::Run {
+            budget,
+            timeout,
+            json,
+            command,
+        } => {
+            let timeout = timeout.map(std::time::Duration::from_secs);
+            if json {
+                emit(match beacon::home::dir() {
+                    Ok(home) => beacon::run::run_json(&home, &command, timeout),
+                    Err(e) => beacon::json::error(Code::Failed, format!("{e:#}")),
+                });
+            }
+            match beacon::home::dir()
+                .and_then(|home| beacon::run::run(&home, &command, budget, timeout))
+            {
                 Ok(code) => std::process::exit(code),
                 Err(e) => {
                     eprintln!("beacon run: {e:#}");
@@ -153,7 +194,20 @@ fn main() {
             pointer,
             list,
             delete,
+            json,
+            branch,
+            since,
         } => {
+            if json {
+                let since = match since.as_deref().map(beacon::json::parse_time).transpose() {
+                    Ok(s) => s,
+                    Err(e) => emit(beacon::json::error(Code::Invalid, format!("{e:#}"))),
+                };
+                emit(call_json(
+                    "note",
+                    json!({"list": true, "branch": branch, "since": since}),
+                ));
+            }
             let usage = match kind {
                 Some(NoteKind::Handoff) if module.is_some() => Some("a handoff takes no --module"),
                 Some(NoteKind::Handoff) if text.is_none() && !pointer.is_empty() => {
@@ -176,7 +230,17 @@ fn main() {
                 "pointers": pointer, "list": list, "delete": delete});
             exit_on_error("note", call("note", params))
         }
-        Command::Ledger { days } => exit_on_error("ledger", ledger(days)),
+        Command::Ledger {
+            days,
+            json,
+            session,
+            since,
+        } => {
+            if json {
+                emit(ledger_json(&session, since.as_deref()));
+            }
+            exit_on_error("ledger", ledger(days))
+        }
         Command::Bench {
             suite,
             task,
@@ -243,6 +307,117 @@ fn main() {
         Command::Ui { no_open } => exit_on_error("ui", ui(no_open)),
         Command::Daemon { stop } => exit_on_error("daemon", daemon(stop)),
     }
+}
+
+/// Prints one JSON answer and exits: 1 for an error answer, else 0.
+fn emit(answer: Value) -> ! {
+    println!("{answer}");
+    std::process::exit(i32::from(beacon::json::is_error(&answer)))
+}
+
+/// Sends one request for the current folder's worktree to the daemon (starting it if needed)
+/// with `json` set, and returns its answer: the daemon gives the envelope, or the error answer
+/// when the folder is in no worktree or the daemon cannot be reached.
+fn call_json(method: &str, mut params: Value) -> Value {
+    let cwd = match std::env::current_dir() {
+        Ok(c) => c,
+        Err(e) => return beacon::json::error(Code::Failed, e),
+    };
+    if let Err(e) = beacon::git::discover_fast(&cwd) {
+        return beacon::json::error(Code::NotServed, format!("{e:#}"));
+    }
+    params["cwd"] = json!(cwd.to_string_lossy());
+    params["json"] = json!(true);
+    let home = match beacon::home::dir() {
+        Ok(h) => h,
+        Err(e) => return beacon::json::error(Code::Failed, format!("{e:#}")),
+    };
+    let mut client = match beacon::client::Client::connect(&home) {
+        Ok(c) => c,
+        Err(e) => return beacon::json::error(Code::Daemon, format!("{e:#}")),
+    };
+    match client.call(method, params) {
+        Ok(answer) => answer,
+        Err(e) if e.downcast_ref::<beacon::client::DaemonError>().is_some() => {
+            beacon::json::error(Code::Failed, format!("{e:#}"))
+        }
+        Err(e) => beacon::json::error(Code::Daemon, format!("{e:#}")),
+    }
+}
+
+/// `beacon status --json`: the build, whether the daemon runs (starting it if needed), and the
+/// current folder's repo with its state and when the daemon last brought it up to date.
+fn status_json() -> Value {
+    let home = match beacon::home::dir() {
+        Ok(h) => h,
+        Err(e) => return beacon::json::error(Code::Failed, format!("{e:#}")),
+    };
+    let mut client = beacon::client::Client::connect(&home);
+    let daemon = match &client {
+        Ok(c) if c.started => "started",
+        Ok(_) => "running",
+        Err(_) => "unreachable",
+    };
+    match status_repo(&home, client.as_mut().ok()) {
+        Ok(repo) => beacon::json::answer(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "build": env!("BEACON_BUILD"),
+            "daemon": daemon,
+            "repo": repo,
+        })),
+        Err(e) => beacon::json::error(Code::Failed, format!("{e:#}")),
+    }
+}
+
+/// The `repo` of `status --json`: `null` outside a worktree, else its name, its state in the
+/// repo list (`ignored`: unlisted while unlisted repos are ignored) and, for a served repo the
+/// daemon answers for, `indexed_at`.
+fn status_repo(
+    home: &std::path::Path,
+    client: Option<&mut beacon::client::Client>,
+) -> anyhow::Result<Value> {
+    use beacon::registry::{Policy, State};
+    let cwd = std::env::current_dir()?;
+    let Ok(checkout) = beacon::git::discover_fast(&cwd) else {
+        return Ok(Value::Null);
+    };
+    let list = beacon::registry::load(home)?;
+    let state = match (list.state(&checkout.common_dir), list.unlisted) {
+        (State::Unlisted, Policy::Ignore) => "ignored",
+        (s, _) => s.name(),
+    };
+    let indexed_at = match client {
+        Some(c) if list.serves(&checkout.common_dir) => c
+            .call(
+                "status",
+                json!({"cwd": cwd.to_string_lossy(), "json": true}),
+            )
+            .map_or(Value::Null, |v| v["indexed_at"].clone()),
+        _ => Value::Null,
+    };
+    Ok(json!({
+        "name": beacon::repo::name(home, &checkout),
+        "state": state,
+        "indexed_at": indexed_at,
+    }))
+}
+
+/// `beacon ledger --json`: each session's figures from `<home>/state.db`, read directly,
+/// from `since` (default the last 7 days); only `sessions` when any are given.
+fn ledger_json(sessions: &[String], since: Option<&str>) -> Value {
+    let since = match since {
+        Some(s) => match beacon::json::parse_time(s) {
+            Ok(t) => t,
+            Err(e) => return beacon::json::error(Code::Invalid, format!("{e:#}")),
+        },
+        None => OffsetDateTime::now_utc().unix_timestamp() - 7 * 86_400,
+    };
+    beacon::json::wrap(beacon::home::dir().and_then(|home| {
+        match beacon::state::State::open_read_only(&home.join("state.db"))? {
+            Some(state) => state.ledger_json(&home, since, sessions),
+            None => Ok(json!({"sessions": []})),
+        }
+    }))
 }
 
 fn exit_on_error(name: &str, result: anyhow::Result<()>) {

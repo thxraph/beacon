@@ -415,6 +415,7 @@ fn clear_without_a_daemon_changes_nothing() {
         &[],
         800,
         note::now(),
+        None,
     )
     .unwrap();
     drop(state);

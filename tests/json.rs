@@ -1,0 +1,734 @@
+//! The `--json` answers of Dashboard's contract v1 (decision 0050): `status`, `impact --changed`,
+//! `note --list` and `ledger` through the built binary, on synthetic repos with their own
+//! Beacon homes; each test stops its daemon in a guard. `run --json` is in tests/run.rs.
+
+mod common;
+
+use common::{Guard, beacon, exe, git, write};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const PROFILE: &str = "[tests]\ncommand = \"pnpm exec vitest run {files}\"\n";
+
+const MONEY: &str = "export function format(x: number): string {
+  return String(x);
+}
+
+export function parse(s: string): number {
+  return Number(s);
+}
+
+export class Wallet {
+  total(): number {
+    return 0;
+  }
+}
+";
+
+fn project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("src/money.ts", MONEY),
+        (
+            "src/cart.ts",
+            "import { format } from './money';\nexport const show = () => format(1);\n",
+        ),
+        (
+            "src/money.test.ts",
+            "import { parse } from './money';\ntest('p', () => parse('2'));\n",
+        ),
+        ("src/old.ts", "export const old = 1;\n"),
+        ("README.md", "# Shop\n"),
+    ]
+}
+
+/// A fresh folder holding `repo/` with `files` committed, and the Beacon home with the repo's
+/// profile; returns the folder, the repo and the home.
+fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, repo) = common::repo("json", name);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let home = dir.join("home");
+    write(&home, "profiles/repo.toml", PROFILE);
+    (dir, repo, home)
+}
+
+/// `beacon <args>` in `dir`: its exit code and the one JSON object it printed, on one line.
+fn answer(dir: &Path, home: &Path, args: &[&str]) -> (i32, Value) {
+    answer_with(dir, home, args, &[])
+}
+
+fn answer_with(dir: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
+    let out = Command::new(exe())
+        .args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{args:?}: {out:?}");
+    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["v"], 1, "{v}");
+    (out.status.code().unwrap(), v)
+}
+
+/// The error code of an answer that exited 1.
+fn error_code((code, v): (i32, Value)) -> String {
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"]["message"].as_str().is_some(), "{v}");
+    v["error"]["code"].as_str().unwrap().to_string()
+}
+
+/// The repo's common dir as Beacon names it.
+fn common_dir(repo: &Path) -> String {
+    beacon::git::identity(&repo.join(".git")).unwrap()
+}
+
+fn keys(v: &Value) -> Vec<&str> {
+    v.as_object().unwrap().keys().map(String::as_str).collect()
+}
+
+/// Whether `t` is an ISO 8601 UTC time with seconds: `2026-11-21T08:10:00Z`.
+fn is_time(t: &Value) -> bool {
+    t.as_str().is_some_and(|t| {
+        t.len() == 20 && t.ends_with('Z') && t.as_bytes()[10] == b'T' && t.as_bytes()[4] == b'-'
+    })
+}
+
+#[test]
+fn status_names_the_build_the_daemon_and_the_repo_state() {
+    let (dir, repo, home) = setup("status", &project());
+    let _guard = Guard(home.clone());
+    // Outside any repo: the daemon this call started, no repo.
+    let (code, v) = answer(&dir, &home, &["status", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(keys(&v), ["v", "version", "build", "daemon", "repo"]);
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    let version = String::from_utf8(beacon(&dir, &home, &["--version"]).stdout).unwrap();
+    let build = v["build"].as_str().unwrap();
+    assert!(!build.is_empty());
+    assert_eq!(
+        version.trim(),
+        format!("beacon {} ({build})", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(v["daemon"], "started");
+    assert_eq!(v["repo"], Value::Null);
+
+    // An unlisted repo is served by default: it is indexed, and says when.
+    let (code, v) = answer(&repo, &home, &["status", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["daemon"], "running");
+    assert_eq!(keys(&v["repo"]), ["name", "state", "indexed_at"]);
+    assert_eq!(v["repo"]["name"], "repo");
+    assert_eq!(v["repo"]["state"], "unlisted");
+    assert!(is_time(&v["repo"]["indexed_at"]), "{v}");
+
+    let list = |text: &str| write(&home, "repos.toml", text);
+    let entry = format!("[[repo]]\npath = \"{}\"\n", common_dir(&repo));
+    list(&entry);
+    let (_, v) = answer(&repo, &home, &["status", "--json"]);
+    assert_eq!(v["repo"]["state"], "active", "{v}");
+    assert!(is_time(&v["repo"]["indexed_at"]), "{v}");
+    list(&format!("{entry}paused = true\n"));
+    let (code, v) = answer(&repo, &home, &["status", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["repo"]["state"], "paused", "{v}");
+    assert_eq!(v["repo"]["indexed_at"], Value::Null);
+    list("unlisted = \"ignore\"\n");
+    let (code, v) = answer(&repo, &home, &["status", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["repo"]["state"], "ignored", "{v}");
+    assert_eq!(v["repo"]["indexed_at"], Value::Null);
+}
+
+/// The whole answer for a change of every kind against `HEAD`, pinned: a changed function, a
+/// changed method, an added function using another, a removed one (`uses: null`), a file
+/// moved unchanged (a rename) and a changed Markdown file.
+#[test]
+fn impact_changed_json_pinned_for_every_kind_of_change() {
+    let (_dir, repo, home) = setup("impact", &project());
+    let _guard = Guard(home.clone());
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        v,
+        json!({
+            "v": 1, "repo": "repo", "worktree": beacon::git::identity(&repo).unwrap(),
+            "head": head, "base": head, "files": [], "symbols": [], "tests": [], "run": [],
+            "truncated": false
+        })
+    );
+
+    write(
+        &repo,
+        "src/money.ts",
+        "export function format(x: number): string {
+  return String(x) + '!';
+}
+
+export function round(x: number): number {
+  return Number(format(x));
+}
+
+export class Wallet {
+  total(): number {
+    return 1;
+  }
+}
+",
+    );
+    std::fs::rename(repo.join("src/old.ts"), repo.join("src/renamed.ts")).unwrap();
+    write(&repo, "README.md", "# Shop\n\nMore.\n");
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let signature = |s: &str| s.to_string();
+    assert_eq!(
+        v,
+        json!({
+            "v": 1,
+            "repo": "repo",
+            "worktree": beacon::git::identity(&repo).unwrap(),
+            "head": head,
+            "base": head,
+            "files": [
+                {"path": "README.md", "status": "modified"},
+                {"path": "src/money.ts", "status": "modified"},
+                {"path": "src/renamed.ts", "status": "renamed", "from": "src/old.ts"}
+            ],
+            "symbols": [
+                {
+                    "path": "src/money.ts", "name": "format", "kind": "function",
+                    "change": "modified", "lines": [1, 3],
+                    "signature": signature("export function format(x: number): string"),
+                    "signature_changed": false, "uses": [],
+                    "users": [
+                        {"path": "src/cart.ts", "name": "show", "lines": [2, 2]},
+                        {"path": "src/money.ts", "name": "round", "lines": [5, 7]}
+                    ],
+                    "users_truncated": false
+                },
+                {
+                    "path": "src/money.ts", "name": "round", "kind": "function",
+                    "change": "added", "lines": [5, 7],
+                    "signature": signature("export function round(x: number): number"),
+                    "signature_changed": null,
+                    "uses": [{"path": "src/money.ts", "name": "format"}],
+                    "users": [], "users_truncated": false
+                },
+                {
+                    "path": "src/money.ts", "name": "Wallet.total", "kind": "method",
+                    "change": "modified", "lines": [10, 12],
+                    "signature": signature("total(): number"),
+                    "signature_changed": false, "uses": [], "users": [],
+                    "users_truncated": false
+                },
+                {
+                    "path": "src/money.ts", "name": "parse", "kind": "function",
+                    "change": "removed", "lines": null,
+                    "signature": signature("export function parse(s: string): number"),
+                    "signature_changed": null, "uses": null, "users": [],
+                    "users_truncated": false
+                },
+                {
+                    "path": "src/old.ts", "name": "old", "kind": "const",
+                    "change": "removed", "lines": null,
+                    "signature": signature("export const old = 1;"),
+                    "signature_changed": null, "uses": null, "users": [],
+                    "users_truncated": false
+                },
+                {
+                    "path": "src/renamed.ts", "name": "old", "kind": "const",
+                    "change": "added", "lines": [1, 1],
+                    "signature": signature("export const old = 1;"),
+                    "signature_changed": null, "uses": [], "users": [],
+                    "users_truncated": false
+                }
+            ],
+            "tests": ["src/money.test.ts"],
+            "run": ["pnpm exec vitest run src/money.test.ts"],
+            "truncated": false
+        })
+    );
+
+    // The text answer comes from the same computation and reads as before.
+    let text = String::from_utf8(beacon(&repo, &home, &["impact", "--changed"]).stdout).unwrap();
+    assert!(
+        text.starts_with("4 files changed against HEAD: 2 symbols changed, 2 added, 2 removed\n"),
+        "{text}"
+    );
+}
+
+/// `--base`: what was committed since the base, staged, changed and left untracked, against
+/// the base's tree; without it, against `HEAD`. A revision that names no commit is `bad_base`.
+#[test]
+fn impact_changed_against_a_base_takes_commits_staged_uncommitted_and_untracked() {
+    let (_dir, repo, home) = setup("base", &project());
+    let _guard = Guard(home.clone());
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    write(
+        &repo,
+        "src/cart.ts",
+        "import { format } from './money';\nexport const show = () => format(2);\n",
+    );
+    git(&repo, &["commit", "-q", "-am", "two"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    write(
+        &repo,
+        "src/money.ts",
+        &MONEY.replace("String(x)", "String(x) + '?'"),
+    );
+    git(&repo, &["add", "src/money.ts"]);
+    write(&repo, "src/old.ts", "export const old = 2;\n");
+    write(&repo, "src/extra.ts", "export const extra = 3;\n");
+
+    let paths = |v: &Value| -> Vec<(String, String)> {
+        v["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap().to_string(),
+                    f["status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let pair = |p: &str, s: &str| (p.to_string(), s.to_string());
+    let (code, v) = answer(
+        &repo,
+        &home,
+        &["impact", "--changed", "--base", &base[..10], "--json"],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        (v["head"].as_str(), v["base"].as_str()),
+        (Some(&*head), Some(&*base))
+    );
+    assert_eq!(
+        paths(&v),
+        [
+            pair("src/cart.ts", "modified"),
+            pair("src/extra.ts", "added"),
+            pair("src/money.ts", "modified"),
+            pair("src/old.ts", "modified")
+        ]
+    );
+    let changed: Vec<(&str, &str)> = v["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["change"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            ("show", "modified"),
+            ("extra", "added"),
+            ("format", "modified"),
+            ("old", "modified")
+        ]
+    );
+    // Any revision git resolves, as `HEAD~1`.
+    let (_, by_name) = answer(
+        &repo,
+        &home,
+        &["impact", "--changed", "--base", "HEAD~1", "--json"],
+    );
+    assert_eq!(by_name["files"], v["files"]);
+
+    let (_, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(
+        (v["head"].as_str(), v["base"].as_str()),
+        (Some(&*head), Some(&*head))
+    );
+    assert_eq!(
+        paths(&v),
+        [
+            pair("src/extra.ts", "added"),
+            pair("src/money.ts", "modified"),
+            pair("src/old.ts", "modified")
+        ]
+    );
+    // The text names the base.
+    let text = String::from_utf8(
+        beacon(&repo, &home, &["impact", "--changed", "--base", "HEAD~1"]).stdout,
+    )
+    .unwrap();
+    assert!(
+        text.starts_with("4 files changed against HEAD~1: "),
+        "{text}"
+    );
+
+    for rev in [
+        "no-such-rev",
+        "HEAD:src",
+        "0000000000000000000000000000000000000000",
+    ] {
+        let got = answer(
+            &repo,
+            &home,
+            &["impact", "--changed", "--base", rev, "--json"],
+        );
+        assert_eq!(error_code(got), "bad_base", "{rev}");
+    }
+}
+
+/// `not_served` for a folder in no repo, a paused repo and an ignored one; `invalid` for bad
+/// arguments; an unlisted repo is answered (the other tests' repos are all unlisted).
+#[test]
+fn impact_changed_json_errors() {
+    let (dir, repo, home) = setup("errors", &project());
+    let _guard = Guard(home.clone());
+    let ask = |at: &Path| answer(at, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(error_code(ask(&dir)), "not_served");
+    assert_eq!(ask(&repo).0, 0);
+    let entry = format!(
+        "[[repo]]\npath = \"{}\"\npaused = true\n",
+        common_dir(&repo)
+    );
+    write(&home, "repos.toml", &entry);
+    assert_eq!(error_code(ask(&repo)), "not_served");
+    write(&home, "repos.toml", "unlisted = \"ignore\"\n");
+    assert_eq!(error_code(ask(&repo)), "not_served");
+    let _ = std::fs::remove_file(home.join("repos.toml"));
+    for args in [
+        &["impact", "--json"][..],
+        &["impact", "--changed", "--json", "--budget", "9"],
+        &["impact", "--changed", "--json", "--no-such-flag"],
+        &["locate", "x", "--json"],
+    ] {
+        assert_eq!(
+            error_code(answer(&repo, &home, args)),
+            "invalid",
+            "{args:?}"
+        );
+    }
+}
+
+/// The caps: 500 files, 1,000 symbols, 100 uses and 50 users per symbol.
+#[test]
+fn impact_changed_json_caps_its_lists() {
+    // 501 pages committed, then each changed: an untracked folder that large would be left out
+    // of the view (decision 0023).
+    let pages: Vec<String> = (0..501).map(|i| format!("docs/p{i:03}.md")).collect();
+    let mut files: Vec<(&str, &str)> = pages.iter().map(|p| (p.as_str(), "# Page\n")).collect();
+    files.push((
+        "src/a_core.ts",
+        "export function core(): number {\n  return 1;\n}\n",
+    ));
+    let (_dir, repo, home) = setup("caps", &files);
+    let _guard = Guard(home.clone());
+    write(
+        &repo,
+        "src/a_core.ts",
+        "export function core(): number {\n  return 2;\n}\n",
+    );
+    let mut big = String::from(
+        "import { core } from './a_core';\nexport function all(): number {\n  return 0",
+    );
+    for i in 0..101 {
+        big.push_str(&format!(" + f{i:04}()"));
+    }
+    big.push_str(";\n}\n");
+    for i in 0..1001 {
+        big.push_str(&format!(
+            "export function f{i:04}(): number {{\n  return core();\n}}\n"
+        ));
+    }
+    write(&repo, "src/big.ts", &big);
+    for page in &pages {
+        write(&repo, page, "# Page, changed\n");
+    }
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["files"].as_array().unwrap().len(), 500);
+    let symbols = v["symbols"].as_array().unwrap();
+    assert_eq!(symbols.len(), 1000);
+    assert_eq!(symbols[0]["name"], "core");
+    assert_eq!(symbols[0]["users"].as_array().unwrap().len(), 50);
+    assert_eq!(symbols[0]["users_truncated"], true);
+    assert_eq!(symbols[1]["name"], "all");
+    assert_eq!(symbols[1]["uses"].as_array().unwrap().len(), 100);
+    assert_eq!(symbols[1]["users_truncated"], false);
+}
+
+/// Runs `beacon serve --mcp` in `repo` with `CLAUDE_CODE_SESSION_ID` set to `session` or
+/// cleared, and calls the `note` tool once with `args`.
+fn note_over_mcp(repo: &Path, home: &Path, session: Option<&str>, args: Value) {
+    let mut cmd = Command::new(exe());
+    cmd.args(["serve", "--mcp"])
+        .current_dir(repo)
+        .env("BEACON_HOME", home)
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(s) = session {
+        cmd.env("CLAUDE_CODE_SESSION_ID", s);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "note", "arguments": args}}),
+    ];
+    let mut stdin = child.stdin.take().unwrap();
+    for line in lines {
+        writeln!(stdin, "{line}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let replies = String::from_utf8(out.stdout).unwrap();
+    let reply: Value = serde_json::from_str(replies.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(reply["result"].get("isError"), None, "{reply}");
+}
+
+/// Notes keep the Claude Code session that wrote them; `note --list --json` gives the live
+/// ones newest first, by branch and time, at most 500; `ledger --json` gives each session's
+/// figures, the command line's calls left out.
+#[test]
+fn notes_and_the_ledger_as_json() {
+    let (_dir, repo, home) = setup("notes", &project());
+    let _guard = Guard(home.clone());
+    let claude = "58843f75-578d-4897-b98e-5859350d9bf7";
+    note_over_mcp(
+        &repo,
+        &home,
+        Some(claude),
+        json!({"kind": "decision", "text": "Carts sum lazily.", "module": "cart",
+            "pointers": ["src/cart.ts:2-2"]}),
+    );
+    note_over_mcp(
+        &repo,
+        &home,
+        None,
+        json!({"kind": "dead-end", "text": "Eager sums are slow."}),
+    );
+    // From the command line, even inside a Claude Code session: no session.
+    let (code, _) = answer_with(
+        &repo,
+        &home,
+        &["status", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", claude)],
+    );
+    assert_eq!(code, 0);
+    let saved = Command::new(exe())
+        .args(["note", "handoff", "Next: tests."])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("CLAUDE_CODE_SESSION_ID", claude)
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+
+    let (code, v) = answer(&repo, &home, &["note", "--list", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(keys(&v), ["v", "repo", "notes", "truncated"]);
+    assert_eq!(
+        (&v["repo"], &v["truncated"]),
+        (&json!("repo"), &json!(false))
+    );
+    let notes = v["notes"].as_array().unwrap();
+    let branch = git(&repo, &["branch", "--show-current"]);
+    let (handoff, dead_end, decision) = (&notes[0], &notes[1], &notes[2]);
+    assert_eq!(notes.len(), 3, "{v}");
+    assert_eq!(
+        keys(decision),
+        [
+            "id", "kind", "branch", "module", "text", "pointers", "time", "expires", "session"
+        ]
+    );
+    assert_eq!(decision["kind"], "decision");
+    assert_eq!(decision["branch"], json!(branch));
+    assert_eq!(decision["module"], "cart");
+    assert_eq!(decision["text"], "Carts sum lazily.");
+    assert_eq!(decision["pointers"], json!(["src/cart.ts:2-2"]));
+    assert!(is_time(&decision["time"]), "{decision}");
+    assert_eq!(decision["expires"], Value::Null);
+    assert_eq!(decision["session"], claude);
+    assert_eq!(dead_end["kind"], "dead-end");
+    assert_eq!(dead_end["module"], Value::Null);
+    assert!(is_time(&dead_end["expires"]), "{dead_end}");
+    assert_eq!(dead_end["session"], Value::Null);
+    assert_eq!(handoff["kind"], "handoff");
+    assert_eq!(handoff["session"], Value::Null);
+    assert!(handoff["id"].as_i64() > dead_end["id"].as_i64());
+
+    // Older notes, another branch's, an expired dead end and one past the cap, written directly.
+    let state = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    let dir = common_dir(&repo);
+    let insert = |time: i64, branch: &str, kind: &str, expires: Option<i64>| {
+        state
+            .execute(
+                "INSERT INTO note(time, repo, branch, kind, text, pointers, expires)
+                 VALUES (?1, ?2, ?3, ?4, 'old', '[]', ?5)",
+                rusqlite::params![time, dir, branch, kind, expires],
+            )
+            .unwrap();
+    };
+    insert(1_000_000_000, "feature", "decision", None);
+    insert(1_000_000_001, "feature", "dead-end", Some(1_000_000_002));
+    let (_, v) = answer(&repo, &home, &["note", "--list", "--json"]);
+    assert_eq!(v["notes"].as_array().unwrap().len(), 4, "{v}");
+    let (_, v) = answer(
+        &repo,
+        &home,
+        &["note", "--list", "--json", "--branch", "feature"],
+    );
+    assert_eq!(v["notes"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["notes"][0]["time"], "2001-09-09T01:46:40Z");
+    let (_, v) = answer(
+        &repo,
+        &home,
+        &[
+            "note",
+            "--list",
+            "--json",
+            "--since",
+            "2001-09-09T01:46:40Z",
+        ],
+    );
+    assert_eq!(v["notes"].as_array().unwrap().len(), 3, "{v}");
+    let got = answer(
+        &repo,
+        &home,
+        &["note", "--list", "--json", "--since", "today"],
+    );
+    assert_eq!(error_code(got), "invalid");
+    for i in 0..500 {
+        insert(1_100_000_000 + i, "feature", "decision", None);
+    }
+    let (_, v) = answer(&repo, &home, &["note", "--list", "--json"]);
+    assert_eq!(v["notes"].as_array().unwrap().len(), 500);
+    assert_eq!(v["truncated"], true);
+    drop(state);
+
+    // The ledger: the two MCP sessions, the given one known as given; no `cli`.
+    let (code, v) = answer(&repo, &home, &["ledger", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(keys(&v), ["v", "sessions"]);
+    let sessions = v["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{v}");
+    let given = &sessions[1];
+    assert_eq!(
+        keys(given),
+        [
+            "session",
+            "given",
+            "repo",
+            "first",
+            "last",
+            "calls",
+            "tokens",
+            "served_bytes",
+            "full_bytes",
+            "by_tool"
+        ]
+    );
+    assert_eq!(given["session"], claude);
+    assert_eq!(given["given"], true);
+    assert_eq!(given["repo"], "repo");
+    assert!(
+        is_time(&given["first"]) && is_time(&given["last"]),
+        "{given}"
+    );
+    assert_eq!(given["calls"], 1);
+    assert_eq!(given["full_bytes"], Value::Null);
+    assert_eq!(given["by_tool"]["note"]["calls"], 1);
+    assert!(given["served_bytes"].as_i64().unwrap() > 0);
+    assert_eq!(given["by_tool"]["note"]["tokens"], given["tokens"]);
+    let made_up = &sessions[0];
+    assert_eq!(made_up["given"], false);
+    assert_eq!(made_up["session"].as_str().unwrap().len(), 16);
+    let (_, v) = answer(&repo, &home, &["ledger", "--json", "--session", claude]);
+    assert_eq!(v["sessions"].as_array().unwrap().len(), 1, "{v}");
+    let (_, v) = answer(
+        &repo,
+        &home,
+        &["ledger", "--json", "--since", "2999-01-01T00:00:00Z"],
+    );
+    assert_eq!(v["sessions"], json!([]));
+    let got = answer(&repo, &home, &["ledger", "--json", "--since", "soon"]);
+    assert_eq!(error_code(got), "invalid");
+    let got = answer(&repo, &home, &["ledger", "--json", "--days", "3"]);
+    assert_eq!(error_code(got), "invalid");
+}
+
+#[test]
+fn the_ledger_without_a_state_file_has_no_sessions() {
+    let (dir, home) = common::folder("json", "empty_ledger");
+    let (code, v) = answer(&dir, &home, &["ledger", "--json"]);
+    assert_eq!((code, v), (0, json!({"v": 1, "sessions": []})));
+}
+
+/// Dashboard's speed target: `impact --changed --json` within 2 s on a warm daemon for a change
+/// of 50 files, in a repo of 2,000 TypeScript files that import each other. Prints the time;
+/// run with `--release`.
+#[test]
+#[ignore]
+fn timing_of_impact_changed_json_for_fifty_files() {
+    let (_dir, repo, home) = setup("timing", &[("README.md", "# Big\n")]);
+    let _guard = Guard(home.clone());
+    let file = |i: usize, body: &str| {
+        let module = i / 100;
+        let import = match i % 100 {
+            0 => String::new(),
+            _ => format!("import {{ f{} }} from './f{}';\n", i - 1, i - 1),
+        };
+        let call = match i % 100 {
+            0 => "x".to_string(),
+            _ => format!("f{}(x)", i - 1),
+        };
+        (
+            format!("src/m{module:02}/f{i}.ts"),
+            format!(
+                "{import}export function f{i}(x: number): number {{\n  return {call} + {body};\n}}\n\nexport class C{i} {{\n  run(): number {{\n    return f{i}(1);\n  }}\n}}\n"
+            ),
+        )
+    };
+    for i in 0..2000 {
+        let (path, text) = file(i, "1");
+        write(&repo, &path, &text);
+        if i % 50 == 0 {
+            write(
+                &repo,
+                &path.replace(".ts", ".test.ts"),
+                &format!("import {{ f{i} }} from './f{i}';\ntest('f', () => f{i}(1));\n"),
+            );
+        }
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "big"]);
+    // Warm: the daemon runs, the repo is indexed and its graphs are built.
+    assert_eq!(
+        answer(&repo, &home, &["impact", "--changed", "--json"]).0,
+        0
+    );
+    for i in (0..2000).step_by(40) {
+        let (path, text) = file(i, "2");
+        write(&repo, &path, &text);
+    }
+    let start = std::time::Instant::now();
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    let took = start.elapsed();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["files"].as_array().unwrap().len(), 50);
+    println!(
+        "impact --changed --json, 50 changed files of 2,000: {} ms, {} symbols, {} tests",
+        took.as_millis(),
+        v["symbols"].as_array().unwrap().len(),
+        v["tests"].as_array().unwrap().len()
+    );
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+}

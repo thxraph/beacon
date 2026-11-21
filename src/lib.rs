@@ -23,6 +23,7 @@ pub mod imports;
 pub mod index;
 pub mod init;
 pub mod ipc;
+pub mod json;
 pub mod locate;
 pub mod mcp;
 pub mod misses;

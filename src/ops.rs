@@ -334,6 +334,9 @@ impl Ops {
         // Moved to the caller's worktree: the answer names it (decision 0044, audit 7 K5).
         let (params, moved) = crate::caller::place(self, method, params);
         let session = params["session"].as_str().unwrap_or("cli").to_string();
+        let given = given_session(&params).is_some();
+        // From the command line's `--json` (decision 0050): the answer is the envelope.
+        let json = params["json"] == true;
         let mut args = params.clone();
         if let Some(m) = args.as_object_mut() {
             m.remove("cwd");
@@ -361,7 +364,8 @@ impl Ops {
         };
         let mut lap = crate::trace::Lap::start();
         let served = match &result {
-            Ok(v) => v.as_str().unwrap_or_default().to_string(),
+            Ok(Value::String(text)) => text.clone(),
+            Ok(v) => v.to_string(),
             Err(e) => format!("{e:#}"),
         };
         self.record(Call {
@@ -378,8 +382,12 @@ impl Ops {
             millis: start.elapsed().as_millis() as u64,
             ok: result.is_ok(),
             full_bytes,
+            given,
         });
         lap.lap("ledger");
+        if json {
+            return Ok(crate::json::wrap(result));
+        }
         result
     }
 
@@ -394,19 +402,25 @@ impl Ops {
         }
     }
 
-    /// Answers a `note` request from `<home>/state.db`, opening it if needed.
-    fn note(&self, checkout: &Checkout, params: Value) -> Result<String> {
+    /// Answers a `note` request from `<home>/state.db`, opening it if needed: text, or with
+    /// `json` the repo's live notes (decision 0050).
+    fn note(&self, checkout: &Checkout, params: Value) -> Result<Value> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(State::open(&self.home.join("state.db"))?);
         }
         let state = guard.as_ref().expect("opened above");
-        crate::note::handle(
-            state,
-            checkout,
-            &serde_json::from_value(params)?,
-            crate::note::now(),
-        )
+        let session = given_session(&params).map(str::to_string);
+        let mut r: crate::note::Request = serde_json::from_value(params)?;
+        r.session = session;
+        let now = crate::note::now();
+        if r.json {
+            let name = crate::repo::name(&self.home, checkout);
+            return crate::note::list_json(state, checkout, &name, &r, now);
+        }
+        Ok(Value::String(crate::note::handle(
+            state, checkout, &r, now,
+        )?))
     }
 
     /// Runs `f` on the worktree's store, profile and modules, what is kept for its graphs and
@@ -636,14 +650,18 @@ impl Ops {
             crate::caller::from_above(method, &mut params, &checkout);
         }
         let list = self.list()?;
+        let json = params["json"] == true;
         if method != "status"
             && let Some(line) = self.refusal(&list, &checkout)
         {
+            if json {
+                return Ok(crate::json::error(crate::json::Code::NotServed, line));
+            }
             return Ok(Value::String(line));
         }
         *checkout_out = Some(checkout.clone());
         if method == "note" {
-            return Ok(Value::String(self.note(&checkout, params)?));
+            return self.note(&checkout, params);
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
@@ -654,6 +672,22 @@ impl Ops {
         let home = &self.home;
         let text = match method {
             "index" => inner.index(home, &checkout)?,
+            // When the worktree was last brought up to date, after bringing it up to date as the
+            // tools do (decision 0050); `null` for a repo not served.
+            "status" if json => {
+                if self.refusal(&list, &checkout).is_some() {
+                    return Ok(serde_json::json!({ "indexed_at": null }));
+                }
+                inner.setup(home, &checkout, Some(self.window))?;
+                let at = inner.refreshed.get(&checkout.root).map(|(at, _)| {
+                    let then = std::time::SystemTime::now() - at.elapsed();
+                    let unix = then
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    crate::json::time(unix)
+                });
+                return Ok(serde_json::json!({ "indexed_at": at }));
+            }
             "status" => {
                 let (repo, _) = inner.setup(home, &checkout, None)?;
                 let state = crate::repo::state_line(&list, &checkout.common_dir);
@@ -747,6 +781,17 @@ impl Ops {
                 inner.prune_if_due()?;
                 let graphs = inner.graphs(&checkout)?;
                 let store = &inner.store;
+                if json {
+                    return crate::impact::changed_json(
+                        store,
+                        &checkout,
+                        &repo,
+                        &crate::repo::name(home, &checkout),
+                        &graphs.import,
+                        &mut || graphs.symbols(store, &checkout),
+                        &t,
+                    );
+                }
                 crate::impact::impact_with(
                     store,
                     &checkout,
@@ -1134,6 +1179,15 @@ impl Inner {
         }
         Ok(out)
     }
+}
+
+/// The session id Claude Code gave the MCP process the request came from: its `session`,
+/// unless the process said it had to make one up (`follow: false`). `None` from the command
+/// line and the hooks' own requests.
+fn given_session(params: &Value) -> Option<&str> {
+    params["session"]
+        .as_str()
+        .filter(|_| params["follow"] != false)
 }
 
 /// Whether a session whose folder `cwd` is in no worktree has Beacon's tools (decision 0010,

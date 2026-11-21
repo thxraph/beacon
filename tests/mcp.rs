@@ -237,7 +237,8 @@ fn a_session_through_the_mcp_process() {
     mcp.finish();
 
     // 6. `beacon note --list` shows the note; the ledger shows the session's four calls, with
-    // one for note, then a cli session.
+    // one for note; the command line's call counts in the tools' figures but is no session
+    // (decision 0050).
     let listed = beacon(&repo, &home, &["note", "--list"]);
     assert!(
         String::from_utf8_lossy(&listed.stdout).ends_with(
@@ -249,10 +250,7 @@ fn a_session_through_the_mcp_process() {
     let out = ledger(&dir, &home);
     assert_eq!(
         sessions(&out),
-        [
-            ("cli".into(), "1".into()),
-            ("test-session-1".into(), "4".into())
-        ],
+        [("test-session-1".into(), "4".into())],
         "{out}"
     );
     assert!(out.starts_with("5 calls, "), "{out}");
@@ -269,12 +267,10 @@ fn a_session_through_the_mcp_process() {
     let out = ledger(&dir, &home);
     assert_eq!(
         sessions(&out),
-        [
-            ("cli".into(), "2".into()),
-            ("test-session-1".into(), "4".into())
-        ],
+        [("test-session-1".into(), "4".into())],
         "{out}"
     );
+    assert!(out.starts_with("6 calls, "), "{out}");
 }
 
 #[test]

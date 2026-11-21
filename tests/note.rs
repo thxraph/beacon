@@ -33,7 +33,7 @@ fn co(dir: &Path) -> Checkout {
 }
 
 fn save(s: &State, c: &Checkout, kind: Kind, text: &str, now: i64) -> String {
-    note::save(s, c, kind, text, None, &[], 800, now).unwrap()
+    note::save(s, c, kind, text, None, &[], 800, now, None).unwrap()
 }
 
 fn list(s: &State, c: &Checkout, now: i64) -> String {
@@ -62,6 +62,7 @@ fn save_and_list_each_kind() {
         &[],
         800,
         T0 + 1,
+        None,
     );
     assert_eq!(tagged.unwrap(), "saved decision #2 for module budget");
     let dead = note::save(
@@ -73,6 +74,7 @@ fn save_and_list_each_kind() {
         &[],
         800,
         T0 + 2,
+        None,
     );
     assert_eq!(dead.unwrap(), "saved dead end #3, kept until 2026-11-28");
     let long = "word ".repeat(40);
@@ -221,15 +223,26 @@ fn delete_and_the_text_limits() {
     let _ = dir2;
 
     let ok = "é".repeat(4000);
-    assert!(note::save(&s, &c, Kind::Decision, &ok, None, &[], 800, T0).is_ok());
-    let err = note::save(&s, &c, Kind::Decision, &(ok + "x"), None, &[], 800, T0).unwrap_err();
+    assert!(note::save(&s, &c, Kind::Decision, &ok, None, &[], 800, T0, None).is_ok());
+    let err = note::save(
+        &s,
+        &c,
+        Kind::Decision,
+        &(ok + "x"),
+        None,
+        &[],
+        800,
+        T0,
+        None,
+    )
+    .unwrap_err();
     assert_eq!(
         err.to_string(),
         "the text is 4,001 characters; a note holds at most 4,000"
     );
-    let err = note::save(&s, &c, Kind::DeadEnd, "  ", None, &[], 800, T0).unwrap_err();
+    let err = note::save(&s, &c, Kind::DeadEnd, "  ", None, &[], 800, T0, None).unwrap_err();
     assert_eq!(err.to_string(), "a dead end needs text");
-    let err = note::save(&s, &c, Kind::Handoff, "x", Some("m"), &[], 800, T0).unwrap_err();
+    let err = note::save(&s, &c, Kind::Handoff, "x", Some("m"), &[], 800, T0, None).unwrap_err();
     assert_eq!(err.to_string(), "a handoff has no module");
 }
 
@@ -244,7 +257,18 @@ fn the_resume_block_with_pointers_dead_ends_and_the_budget_cut() {
         "docs/architecture.md".to_string(),
     ];
     let text = "Goal: notes.\nDone: the table.\nNext: the CLI.";
-    let saved = note::save(&s, &c, Kind::Handoff, text, None, &pointers, 800, T0 + 2).unwrap();
+    let saved = note::save(
+        &s,
+        &c,
+        Kind::Handoff,
+        text,
+        None,
+        &pointers,
+        800,
+        T0 + 2,
+        None,
+    )
+    .unwrap();
     let want = "handoff for branch main, saved 2026-11-14 00:00:02 UTC\n\
                 Goal: notes.\nDone: the table.\nNext: the CLI.\n\
                 pointers:\n\

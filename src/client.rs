@@ -33,6 +33,9 @@ pub struct Client {
     next_id: u64,
     /// The daemon's pid, when `connect` learned it.
     pid: Option<u32>,
+    /// Whether `connect` started the daemon it reached (none ran, or it replaced an older
+    /// build's).
+    pub started: bool,
 }
 
 /// Whether a daemon started from an executable with `daemon` stamp must be replaced by one
@@ -107,7 +110,8 @@ impl Client {
         // If another client's daemon won the race, wait for ours to give up, so it cannot
         // bind later (after that one stopped) and run with nobody knowing.
         let pid = client.call("ping", Value::Null)?["pid"].as_u64();
-        if pid != Some(u64::from(spawned)) {
+        client.started = pid == Some(u64::from(spawned));
+        if !client.started {
             let deadline = Instant::now() + WAIT;
             while spawn::is_alive(spawned) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
@@ -121,6 +125,7 @@ impl Client {
             conn: BufReader::new(conn),
             next_id: 1,
             pid: None,
+            started: false,
         }
     }
 

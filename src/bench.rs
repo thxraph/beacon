@@ -471,9 +471,7 @@ fn run_limited(
     input: Option<String>,
     limit: Duration,
 ) -> std::io::Result<Finished> {
-    // Its own process group, so the whole tree can be signalled at the limit.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    own_group(&mut c);
     let start = Instant::now();
     let mut child = c
         .stdin(if input.is_some() {
@@ -493,26 +491,43 @@ fn run_limited(
     }
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
-        }
-        if start.elapsed() >= limit {
-            timed_out = true;
-            kill_tree(&mut child);
-            break None;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
+    let status = wait_limited(&mut child, start, limit)?;
     let seconds = start.elapsed().as_secs_f64();
     Ok(Finished {
         stdout: collect(stdout),
         stderr: collect(stderr),
         code: status.and_then(|s| s.code()),
-        timed_out,
+        timed_out: status.is_none(),
         seconds,
     })
+}
+
+/// Puts the command to start in a process group of its own on Unix, so `kill_tree` can end
+/// the whole tree; on Windows `kill_tree` follows the process tree instead.
+pub(crate) fn own_group(c: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(c, 0);
+    #[cfg(not(unix))]
+    let _ = c;
+}
+
+/// Waits for `child`, started at `start`, until it has run for `limit`; then kills it and the
+/// processes it started (`kill_tree`, with the group from `own_group`) and gives `None`.
+pub(crate) fn wait_limited(
+    child: &mut Child,
+    start: Instant,
+    limit: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok(Some(st));
+        }
+        if start.elapsed() >= limit {
+            kill_tree(child);
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Kills `child` and the processes it started: on Unix its process group, on

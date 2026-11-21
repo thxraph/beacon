@@ -3,7 +3,9 @@
 //! `--fail-at L` (repeatable) makes stdout line L `out L FAILED: expected 1, got 2`,
 //! `--color` wraps each stdout line in a red colour code, `--exit S` exits with S,
 //! `--sleep-ms M` waits M ms before exiting, `--spawn-sleeper` first starts a copy of
-//! itself that holds stdout and stderr for 20 s and does not wait for it.
+//! itself that holds stdout and stderr for 20 s and does not wait for it, `--pid-file P`
+//! writes that copy's pid to the file P, `--line T` (repeatable) prints T on stdout after
+//! the numbered lines.
 use std::io::Write;
 
 fn main() {
@@ -18,14 +20,23 @@ fn main() {
     let err_lines = value("--err").first().copied().unwrap_or(0);
     let fail_at = value("--fail-at");
     let color = args.iter().any(|a| a == "--color");
+    let text = |flag: &str| {
+        args.windows(2)
+            .filter(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+            .collect::<Vec<_>>()
+    };
     if args.iter().any(|a| a == "--spawn-sleeper") {
         // Left running on purpose: it stands for a forgotten background process.
         #[allow(clippy::zombie_processes)]
-        std::process::Command::new(std::env::current_exe().unwrap())
+        let sleeper = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--sleep-ms", "20000"])
             .current_dir(std::env::temp_dir())
             .spawn()
             .unwrap();
+        if let Some(path) = text("--pid-file").first() {
+            std::fs::write(path, sleeper.id().to_string()).unwrap();
+        }
     }
 
     let mut out = std::io::stdout().lock();
@@ -37,6 +48,9 @@ fn main() {
         if color {
             line = format!("\x1b[31m{line}\x1b[0m");
         }
+        writeln!(out, "{line}").unwrap();
+    }
+    for line in text("--line") {
         writeln!(out, "{line}").unwrap();
     }
     out.flush().unwrap();

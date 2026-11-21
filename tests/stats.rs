@@ -47,6 +47,7 @@ fn call(time: i64, session: &str, repo: &str, tool: &str, tokens: usize, millis:
         millis,
         ok: true,
         full_bytes: None,
+        given: false,
     }
 }
 
@@ -198,7 +199,8 @@ fn activity_sessions_and_hook_figures() {
         .iter()
         .map(|s| s["session"].as_str().unwrap())
         .collect();
-    assert_eq!(recent, ["b", "cli", "a"]);
+    // The command line's calls are no session (decision 0050).
+    assert_eq!(recent, ["b", "a"]);
 
     for (session, tool, action, path, bytes) in [
         ("a", "SessionStart", "start", None, None),

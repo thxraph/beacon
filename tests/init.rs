@@ -799,6 +799,7 @@ fn the_installed_hooks_run() {
         &[],
         800,
         note::now(),
+        None,
     )
     .unwrap();
     drop(state);

@@ -131,8 +131,47 @@ pub fn head_files(c: &Checkout) -> Result<Vec<(String, Hash)>> {
     if repo.head()?.is_unborn() {
         return Ok(Vec::new());
     }
+    tree_files(&repo.head_tree()?)
+}
+
+/// `HEAD`'s commit as a full hex id; `None` when `HEAD` has no commit yet.
+pub fn head_id(c: &Checkout) -> Result<Option<String>> {
+    let repo = open(c)?;
+    if repo.head()?.is_unborn() {
+        return Ok(None);
+    }
+    Ok(Some(repo.head_id()?.to_string()))
+}
+
+/// A revision that names no commit in the worktree's repository.
+#[derive(Debug)]
+pub struct BadRev(pub String);
+
+impl std::fmt::Display for BadRev {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadRev {}
+
+/// The commit `rev` names (any revision git resolves) as a full hex id, and its tree's regular
+/// files as [`head_files`] gives them; [`BadRev`] when it names no commit.
+pub fn rev_files(c: &Checkout, rev: &str) -> Result<(String, Vec<(String, Hash)>)> {
+    let repo = open(c)?;
+    let commit = repo
+        .rev_parse_single(rev)
+        .ok()
+        .and_then(|id| id.object().ok())
+        .and_then(|o| o.peel_to_commit().ok())
+        .ok_or_else(|| BadRev(format!("{rev:?} names no commit in {}", c.root)))?;
+    Ok((commit.id.to_string(), tree_files(&commit.tree()?)?))
+}
+
+/// A tree's regular files with their blob hashes, in path order.
+fn tree_files(tree: &gix::Tree<'_>) -> Result<Vec<(String, Hash)>> {
     let mut out = Vec::new();
-    for e in repo.head_tree()?.traverse().breadthfirst.files()? {
+    for e in tree.traverse().breadthfirst.files()? {
         if e.mode.is_blob()
             && let Ok(path) = e.filepath.to_str()
         {
