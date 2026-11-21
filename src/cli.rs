@@ -171,7 +171,7 @@ pub enum Command {
         /// With --json: only the notes of this branch
         #[arg(long, requires = "json")]
         branch: Option<String>,
-        /// With --json: only the notes written after this time (ISO 8601)
+        /// With --json: only the notes written at or after this time (ISO 8601)
         #[arg(long, value_name = "TIME", requires = "json")]
         since: Option<String>,
     },

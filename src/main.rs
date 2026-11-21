@@ -41,8 +41,9 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
-            // Asked for JSON: bad arguments are the contract's `invalid` answer.
-            let json = std::env::args()
+            // Asked for JSON: bad arguments are the contract's `invalid` answer, also when one is
+            // not Unicode (tenth audit J4).
+            let json = std::env::args_os()
                 .skip(1)
                 .take_while(|a| a != "--")
                 .any(|a| a == "--json");
@@ -371,7 +372,8 @@ fn status_json() -> Value {
 
 /// The `repo` of `status --json`: `null` outside a worktree, else its name, its state in the
 /// repo list (`ignored`: unlisted while unlisted repos are ignored) and, for a served repo the
-/// daemon answers for, `indexed_at`.
+/// daemon answers for, `indexed_at`. A list that cannot be read is read as the default list, as
+/// the MCP process counts it as serving (tenth audit J5); the daemon then answers no time.
 fn status_repo(
     home: &std::path::Path,
     client: Option<&mut beacon::client::Client>,
@@ -381,7 +383,10 @@ fn status_repo(
     let Ok(checkout) = beacon::git::discover_fast(&cwd) else {
         return Ok(Value::Null);
     };
-    let list = beacon::registry::load(home)?;
+    let list = beacon::registry::load(home).unwrap_or_else(|e| {
+        eprintln!("beacon status: {e:#}");
+        beacon::registry::List::default()
+    });
     let state = match (list.state(&checkout.common_dir), list.unlisted) {
         (State::Unlisted, Policy::Ignore) => "ignored",
         (s, _) => s.name(),

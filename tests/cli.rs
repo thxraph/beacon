@@ -4,6 +4,10 @@ use common::{Guard, git};
 use std::path::Path;
 use std::process::{Command, Output};
 
+#[allow(dead_code)]
+#[path = "../build.rs"]
+mod build_script;
+
 fn beacon(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_beacon"))
         .args(args)
@@ -25,6 +29,27 @@ fn help_lists_every_command() {
         "ledger", "bench", "baseline", "doctor", "serve",
     ] {
         assert!(stdout.contains(name), "help is missing {name}");
+    }
+}
+
+/// `build.rs` runs again when HEAD's reflog or its branch's changes: git appends to them on every
+/// commit, also once the refs are packed and the branch has no file of its own, which left the
+/// embedded commit stale (tenth audit J1). Run in this repo's own checkout.
+#[test]
+fn the_build_script_watches_the_reflogs() {
+    let git_path = |name: &str| build_script::git(&["rev-parse", "--git-path", name]);
+    if build_script::git(&["rev-parse", "--git-dir"]).is_none() {
+        return; // not built from a git checkout
+    }
+    let watched = build_script::watched();
+    let head_log = git_path("logs/HEAD").unwrap();
+    assert!(Path::new(&head_log).exists(), "{head_log}");
+    assert!(watched.contains(&head_log), "{watched:?}");
+    if let Some(branch) = build_script::git(&["symbolic-ref", "-q", "HEAD"]) {
+        let log = git_path(&format!("logs/{branch}")).unwrap();
+        if Path::new(&log).exists() {
+            assert!(watched.contains(&log), "{watched:?}");
+        }
     }
 }
 

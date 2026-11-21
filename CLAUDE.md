@@ -225,12 +225,12 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `src/run.rs`: `beacon run`: runs a command (with `--timeout`, ended with what it started after that long), logs its full output under `logs/` and prints a view trimmed to the budget, or with `--json` the result with the runner's summary line.
 - `src/json.rs`: the `--json` answers of Dashboard's contract v1 (decision 0050): the envelope with `"v": 1`, the error codes, the time format and `--since`.
 - `build.rs`: embeds the git commit the binary is built from (`beacon --version`, `status --json`).
-- `tests/json.rs`: `status`, `impact --changed` (pinned, `--base`, renames, caps, errors), `note --list` and `ledger` as JSON through the binary, and the ignored 50-file timing.
+- `tests/json.rs`: `status` (also with a repo list that does not parse), `impact --changed` (pinned, `--base`, renames, each cap alone, every listed test in `run`, a file not read, errors), `note --list` and `ledger` as JSON through the binary, an argument that is not Unicode, and the ignored 50-file timing.
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs; it can start a sleeping child and write its pid.
 - `tests/run.rs`: `beacon run` tests, with `--json` and `--timeout`.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/common/mod.rs`: helpers the test files share: `exe`, `spawn_copy`, `beacon`, `hook` (with `HOOK_WAIT`), `git`, `write`, `folder`, `init`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
-- `tests/cli.rs`: tests that run the built binary.
+- `tests/cli.rs`: tests that run the built binary, and the files `build.rs` watches (it includes `build.rs` as a module).
 - `src/lib.rs`: the library crate's module list; `src/main.rs` and the tests use Beacon through it.
 - `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
 - `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, `--repo`, `--days`, the report and JSON; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, and replays writing nothing.

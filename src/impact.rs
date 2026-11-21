@@ -722,14 +722,26 @@ fn tests_block<S: AsRef<str>>(tests: &[(S, &str)]) -> Vec<String> {
 /// The `run:` line of `impact`: `run_lines` with the profile's test command; none without a
 /// command or without tests. `files` are in path order.
 fn run_line(checkout: &Checkout, repo: &Repo, tests: &[&str], files: &[File]) -> Option<String> {
+    let lines = runs(checkout, repo, tests, files, MAX_TESTS)?.lines();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The `Runs` of `tests` with the profile's test command, at most `max` tests in each command;
+/// none without a command or without tests. `files` are in path order.
+fn runs(
+    checkout: &Checkout,
+    repo: &Repo,
+    tests: &[&str],
+    files: &[File],
+    max: usize,
+) -> Option<Runs> {
     let cmd = repo.profile.as_ref()?.profile.tests.command.as_deref()?;
     if tests.is_empty() {
         return None;
     }
     let tests: Vec<(&str, Option<Imports>)> =
         tests.iter().map(|&p| (p, crate::imports::of(p))).collect();
-    let lines = run_lines(checkout, cmd, &tests, files);
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    Some(runs_of(checkout, cmd, &tests, files, max))
 }
 
 /// Whose tests a test file or a test command runs: Cargo's, Python's, PHP's, or any other
@@ -787,6 +799,55 @@ pub(crate) fn run_lines(
     tests: &[(&str, Option<Imports>)],
     files: &[File],
 ) -> Vec<String> {
+    runs_of(checkout, cmd, tests, files, MAX_TESTS).lines()
+}
+
+/// What `run_lines` says, before it is written as lines (tenth audit I4): the test command
+/// with its tests, the Rust tests' `cargo test` commands, the pytest and PHP commands, and the
+/// files of the other tests, which have no command.
+struct Runs {
+    own: Option<String>,
+    rust: Vec<String>,
+    python: Option<String>,
+    php: Option<String>,
+    other: Option<String>,
+}
+
+impl Runs {
+    /// The lines of `run_lines`.
+    fn lines(self) -> Vec<String> {
+        let mut out: Vec<String> = self.own.map(|c| format!("run: {c}")).into_iter().collect();
+        if !self.rust.is_empty() {
+            out.push(format!("run the Rust tests: {}", self.rust.join("; ")));
+        }
+        out.extend(self.python.map(|c| format!("run the Python tests: {c}")));
+        out.extend(self.php.map(|c| format!("run the PHP tests: {c}")));
+        out.extend(
+            self.other
+                .map(|files| format!("run the other tests with their own runner: {files}")),
+        );
+        out
+    }
+
+    /// The commands, for `impact --changed --json`: the test command's, then each Cargo,
+    /// pytest and PHP command; the other tests' files are no command and give none.
+    fn commands(self) -> Vec<String> {
+        let mut out: Vec<String> = self.own.into_iter().collect();
+        out.extend(self.rust);
+        out.extend(self.python);
+        out.extend(self.php);
+        out
+    }
+}
+
+/// `run_lines`' rule, each command naming at most `max` tests.
+fn runs_of(
+    checkout: &Checkout,
+    cmd: &str,
+    tests: &[(&str, Option<Imports>)],
+    files: &[File],
+    max: usize,
+) -> Runs {
     let runner = Runner::of_command(cmd);
     let whole = !cmd.contains("{files}");
     let django = manage_py_folder(cmd);
@@ -814,15 +875,13 @@ pub(crate) fn run_lines(
         }
     }
     let first = |list: &[String]| -> String {
-        let chosen: Vec<&str> = list.iter().take(MAX_TESTS).map(String::as_str).collect();
+        let chosen: Vec<&str> = list.iter().take(max).map(String::as_str).collect();
         chosen.join(" ")
     };
-    let mut out = Vec::new();
-    if !own.is_empty() || (whole && runner == Runner::Other) {
-        out.push(format!("run: {}", cmd.replace("{files}", &first(&own))));
-    }
+    let own = (!own.is_empty() || (whole && runner == Runner::Other))
+        .then(|| cmd.replace("{files}", &first(&own)));
     let mut commands: Vec<String> = Vec::new();
-    for p in rust.iter().filter(|p| runnable(p, files)).take(MAX_TESTS) {
+    for p in rust.iter().filter(|p| runnable(p, files)).take(max) {
         push_new(&mut commands, cargo_test(p, files));
     }
     // A module filter another one holds adds nothing (`store::tests::deeper::` beside
@@ -839,45 +898,20 @@ pub(crate) fn run_lines(
                 .any(|o| f.len() > o.len() && f.starts_with(o.as_str()))
         })
     });
-    if !commands.is_empty() {
-        out.push(format!("run the Rust tests: {}", commands.join("; ")));
-    }
-    if !py.is_empty() {
-        out.push(format!("run the Python tests: pytest {}", first(&py)));
-    }
-    if !php.is_empty() {
-        let program = if has_pest(checkout, files) {
+    let php_program = || {
+        if has_pest(checkout, files) {
             "vendor/bin/pest"
         } else {
             "vendor/bin/phpunit"
-        };
-        out.push(format!("run the PHP tests: {program} {}", first(&php)));
-    }
-    if !other.is_empty() {
-        out.push(format!(
-            "run the other tests with their own runner: {}",
-            first(&other)
-        ));
-    }
-    out
-}
-
-/// The commands of `run_lines`' lines (joined by newlines), for `impact --changed --json`:
-/// the test command's, then each Cargo, pytest and PHP command; the other tests' line names
-/// files, not a command, and gives none.
-fn run_commands(lines: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in lines.lines() {
-        if let Some(rest) = line.strip_prefix("run the Rust tests: ") {
-            out.extend(rest.split("; ").map(str::to_string));
-        } else if let Some(rest) = ["run: ", "run the Python tests: ", "run the PHP tests: "]
-            .iter()
-            .find_map(|p| line.strip_prefix(p))
-        {
-            out.push(rest.to_string());
         }
+    };
+    Runs {
+        own,
+        rust: commands,
+        python: (!py.is_empty()).then(|| format!("pytest {}", first(&py))),
+        php: (!php.is_empty()).then(|| format!("{} {}", php_program(), first(&php))),
+        other: (!other.is_empty()).then(|| first(&other)),
     }
-    out
 }
 
 /// Pushes `item` unless `list` holds it.

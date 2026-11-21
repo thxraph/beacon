@@ -26,11 +26,11 @@ pub fn pct(part: u64, whole: u64) -> String {
     format!("{:.1}%", part as f64 * 100.0 / whole as f64)
 }
 
-/// The current UTC time as `yyyymmddThhmmssZ`, for file and folder names.
-pub fn stamp() -> String {
-    let t = time::OffsetDateTime::now_utc();
+/// `t` as `YYYY-MM-DD<sep>HH:MM:SS`: the one date and time format the others here,
+/// `state::utc` and `json::time` are built on.
+pub fn ymd_hms(t: time::OffsetDateTime, sep: char) -> String {
     format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        "{:04}-{:02}-{:02}{sep}{:02}:{:02}:{:02}",
         t.year(),
         u8::from(t.month()),
         t.day(),
@@ -40,17 +40,22 @@ pub fn stamp() -> String {
     )
 }
 
+/// Unix seconds as `ymd_hms` in UTC; the epoch for a time out of range.
+pub fn unix_ymd_hms(unix: i64, sep: char) -> String {
+    let t =
+        time::OffsetDateTime::from_unix_timestamp(unix).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    ymd_hms(t, sep)
+}
+
+/// The current UTC time as `yyyymmddThhmmssZ`, for file and folder names.
+pub fn stamp() -> String {
+    let t = ymd_hms(time::OffsetDateTime::now_utc(), 'T');
+    format!("{}Z", t.replace(['-', ':'], ""))
+}
+
 /// ISO-8601 UTC with milliseconds, so it compares as a string with log timestamps.
 pub fn iso(t: time::OffsetDateTime) -> String {
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
+    format!("{}.000Z", ymd_hms(t, 'T'))
 }
 
 /// Bytes in plain words: MB from a megabyte, KB from a kilobyte, else bytes.
@@ -103,5 +108,22 @@ mod tests {
         assert_eq!(size(1000), "1,000 bytes");
         assert_eq!(size(16 * 1024), "16.0 KB");
         assert_eq!(size(5 * 1_048_576 + 1), "5.0 MB");
+    }
+
+    /// The time formats built on `ymd_hms` (tenth audit J6).
+    #[test]
+    fn the_time_formats() {
+        let t = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        assert_eq!(iso(t), "2023-11-14T22:13:20.000Z");
+        assert_eq!(crate::state::utc(1_700_000_000), "2023-11-14 22:13:20");
+        assert_eq!(crate::json::time(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(unix_ymd_hms(i64::MAX, ' '), "1970-01-01 00:00:00");
+        let s = stamp();
+        assert_eq!(s.len(), 16, "{s}");
+        assert!(s.chars().enumerate().all(|(i, c)| match i {
+            8 => c == 'T',
+            15 => c == 'Z',
+            _ => c.is_ascii_digit(),
+        }));
     }
 }

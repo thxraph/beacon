@@ -3,7 +3,9 @@
 
 use std::process::Command;
 
-fn git(args: &[&str]) -> Option<String> {
+/// `git <args>`'s output, trimmed; `None` when it fails or prints nothing. Public, as `watched`,
+/// for `tests/cli.rs`.
+pub fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     out.status
         .success()
@@ -14,18 +16,31 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     let build = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=BEACON_BUILD={build}");
-    // Run again when HEAD moves: its file, the branch it names, and the packed refs. Only files
-    // that exist are named, since a missing one would run this script on every build.
-    let mut watched = vec!["HEAD".to_string(), "packed-refs".to_string()];
-    watched.extend(git(&["symbolic-ref", "-q", "HEAD"]));
-    for name in watched {
-        if let Some(path) = git(&["rev-parse", "--git-path", &name])
-            && std::path::Path::new(&path).exists()
-        {
-            println!("cargo:rerun-if-changed={path}");
-        }
+    for path in watched() {
+        println!("cargo:rerun-if-changed={path}");
     }
     if git(&["rev-parse", "--git-dir"]).is_none() {
         println!("cargo:rerun-if-changed=build.rs");
     }
+}
+
+/// The files whose change may mean HEAD moved: its file, the branch it names, the packed refs,
+/// and the reflogs of HEAD and of that branch, which git appends to on every commit, checkout,
+/// reset and merge even once the branch lives only in the packed refs (tenth audit J1). Only
+/// files that exist are named, since a missing one would run this script on every build.
+pub fn watched() -> Vec<String> {
+    let mut names = vec![
+        "HEAD".to_string(),
+        "packed-refs".to_string(),
+        "logs/HEAD".to_string(),
+    ];
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        names.push(format!("logs/{branch}"));
+        names.push(branch);
+    }
+    names
+        .iter()
+        .filter_map(|name| git(&["rev-parse", "--git-path", name]))
+        .filter(|path| std::path::Path::new(path).exists())
+        .collect()
 }

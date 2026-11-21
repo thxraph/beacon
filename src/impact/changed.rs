@@ -3,9 +3,9 @@
 //! docs/decisions/0032-impact-of-the-uncommitted-change.md and 0050-json-for-dashboard.md.
 
 use super::{
-    Graph, Section, Texts, file_head, importers_of_gone, inline_in, is_test_in, label, lines_of,
-    marker, node_section, push_cut, run_commands, run_line, runnable, section, test_code_language,
-    test_file_in, tests_block,
+    Graph, Runs, Section, Texts, file_head, importers_of_gone, inline_in, is_test_in, label,
+    lines_of, marker, node_section, push_cut, run_line, runnable, runs, section,
+    test_code_language, test_file_in, tests_block,
 };
 use crate::git::{self, Checkout, Hash, SharedReader};
 use crate::index::{Extractor, MAX_SIZE, Symbol};
@@ -131,6 +131,8 @@ struct Found<'a> {
     tests: Vec<(String, &'static str)>,
     /// The `run:` lines.
     run: Option<String>,
+    /// The changed paths whose content was not read: no symbols compared.
+    unread: HashSet<&'a str>,
     sg: Option<Arc<SymbolGraph>>,
 }
 
@@ -220,7 +222,10 @@ pub(crate) fn changed_json(
         if let Some(old) = from.get(&i) {
             entry["from"] = json!(old);
         }
-        if repo.never_indexed(path) || now.is_some_and(|f| !f.indexed) {
+        if repo.never_indexed(path)
+            || now.is_some_and(|f| !f.indexed)
+            || found.unread.contains(path)
+        {
             entry["indexed"] = json!(false);
         }
         file_list.push(entry);
@@ -300,6 +305,9 @@ pub(crate) fn changed_json(
         tests.truncate(MAX_JSON_TESTS);
         truncated = true;
     }
+    // Every test listed is in a command, not only the text's first 20 (tenth audit I1).
+    let run =
+        runs(checkout, repo, &tests, &files, MAX_JSON_TESTS).map_or_else(Vec::new, Runs::commands);
     Ok(json!({
         "repo": name,
         "worktree": checkout.root,
@@ -308,7 +316,7 @@ pub(crate) fn changed_json(
         "files": file_list,
         "symbols": symbol_list,
         "tests": tests,
-        "run": found.run.as_deref().map(run_commands).unwrap_or_default(),
+        "run": run,
         "truncated": truncated,
     }))
 }
@@ -336,6 +344,7 @@ fn find<'a>(
             file_sections: Vec::new(),
             tests: Vec::new(),
             run: None,
+            unread: HashSet::new(),
             sg: None,
         });
     }
@@ -356,6 +365,7 @@ fn find<'a>(
     let mut other: Vec<String> = Vec::new();
     let mut changed_tests: Vec<&str> = Vec::new();
     let mut deleted: Vec<&str> = Vec::new();
+    let mut unread_paths: HashSet<&str> = HashSet::new();
     for &(path, before, now) in &changes {
         let kind = now.map_or_else(|| store::kind_name(path), |f| f.kind.clone());
         if now.is_some() && kind == "test" {
@@ -376,6 +386,7 @@ fn find<'a>(
             || now.is_some_and(|f| !f.indexed)
             || before.is_some_and(|h| reader.blob_size(h).is_ok_and(|n| n > MAX_SIZE as u64));
         if unread {
+            unread_paths.insert(path);
             if now.is_some() && kind != "test" {
                 outside.push(path);
             }
@@ -589,6 +600,7 @@ fn find<'a>(
         file_sections,
         tests,
         run,
+        unread: unread_paths,
         sg,
     })
 }

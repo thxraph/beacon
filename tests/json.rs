@@ -144,6 +144,49 @@ fn status_names_the_build_the_daemon_and_the_repo_state() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["repo"]["state"], "ignored", "{v}");
     assert_eq!(v["repo"]["indexed_at"], Value::Null);
+
+    // A list that does not parse still answers the build and the daemon; the repo is read with
+    // the default list, as the MCP process reads it, and the daemon, which refuses to answer
+    // from that list, gives no time (tenth audit J5).
+    list("[[repo\n");
+    let (code, v) = answer(&repo, &home, &["status", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(keys(&v), ["v", "version", "build", "daemon", "repo"]);
+    assert_eq!(v["build"], build);
+    assert_eq!(v["daemon"], "running");
+    assert_eq!(v["repo"]["name"], "repo");
+    assert_eq!(v["repo"]["state"], "unlisted", "{v}");
+    assert_eq!(v["repo"]["indexed_at"], Value::Null);
+}
+
+/// Bad arguments that are not Unicode are still one `invalid` answer, not a panic (tenth audit
+/// J4).
+#[test]
+fn a_bad_argument_that_is_not_unicode_is_invalid() {
+    let (dir, home) = common::folder("json", "unicode");
+    #[cfg(unix)]
+    let bad = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let bad = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800])
+    };
+    let out = Command::new(exe())
+        .args(["note", "--list", "--branch"])
+        .arg(&bad)
+        .arg("--json")
+        .current_dir(&dir)
+        .env("BEACON_HOME", &home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{out:?}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(error_code((out.status.code().unwrap(), v)), "invalid");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The whole answer for a change of every kind against `HEAD`, pinned: a changed function, a
@@ -460,6 +503,128 @@ fn impact_changed_json_caps_its_lists() {
     assert_eq!(symbols[1]["users_truncated"], false);
 }
 
+/// A repo with `src/core.ts` and `n` test files using it committed, then `core` changed.
+fn core_tested_by(name: &str, n: usize) -> (PathBuf, PathBuf, PathBuf) {
+    let tests: Vec<String> = (0..n).map(|i| format!("src/t{i:03}.test.ts")).collect();
+    let body = "import { core } from './core';\ntest('t', () => core());\n";
+    let mut files: Vec<(&str, &str)> = tests.iter().map(|t| (t.as_str(), body)).collect();
+    files.push((
+        "src/core.ts",
+        "export function core(): number {\n  return 1;\n}\n",
+    ));
+    let (dir, repo, home) = setup(name, &files);
+    write(
+        &repo,
+        "src/core.ts",
+        "export function core(): number {\n  return 2;\n}\n",
+    );
+    (dir, repo, home)
+}
+
+fn strings(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect()
+}
+
+/// `run` names every test `tests` lists, not the 20 the text's `run:` line names (tenth audit
+/// I1).
+#[test]
+fn impact_changed_json_runs_every_listed_test() {
+    let (_dir, repo, home) = core_tested_by("run25", 25);
+    let _guard = Guard(home.clone());
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let tests = strings(&v["tests"]);
+    assert_eq!(tests.len(), 25);
+    let run = strings(&v["run"]);
+    assert_eq!(run.len(), 1, "{v}");
+    let words: Vec<&str> = run[0].split(' ').collect();
+    assert_eq!(words[..4], ["pnpm", "exec", "vitest", "run"]);
+    for t in &tests {
+        assert!(words.contains(t), "{t} not in {}", run[0]);
+    }
+    assert_eq!(v["truncated"], false);
+    // The text's line still names the first 20.
+    let text = String::from_utf8(beacon(&repo, &home, &["impact", "--changed"]).stdout).unwrap();
+    let line = text.lines().find(|l| l.starts_with("run: ")).unwrap();
+    assert_eq!(line.matches(".test.ts").count(), 20, "{text}");
+}
+
+/// The tests cap alone sets `truncated`: 201 tests, 200 listed, each of them in `run` (tenth
+/// audit I1, I5).
+#[test]
+fn impact_changed_json_cuts_the_tests_at_200() {
+    let (_dir, repo, home) = core_tested_by("tests201", 201);
+    let _guard = Guard(home.clone());
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    let symbols = v["symbols"].as_array().unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0]["uses"].as_array().unwrap().len(), 0);
+    let tests = strings(&v["tests"]);
+    assert_eq!(tests.len(), 200);
+    assert_eq!(v["truncated"], true);
+    let run = strings(&v["run"]);
+    let words: Vec<&str> = run[0].split(' ').skip(4).collect();
+    assert_eq!(words, tests);
+}
+
+/// The uses cap alone sets `truncated` (tenth audit I5).
+#[test]
+fn impact_changed_json_cuts_the_uses_at_100() {
+    let many = |end: &str| {
+        let mut s = String::from("export function all(): number {\n  return 0");
+        for i in 0..101 {
+            s.push_str(&format!(" + f{i:03}()"));
+        }
+        s.push_str(&format!("{end};\n}}\n"));
+        for i in 0..101 {
+            s.push_str(&format!(
+                "export function f{i:03}(): number {{\n  return 1;\n}}\n"
+            ));
+        }
+        s
+    };
+    let (_dir, repo, home) = setup("uses101", &[("src/many.ts", &many(""))]);
+    let _guard = Guard(home.clone());
+    write(&repo, "src/many.ts", &many(" + 1"));
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    let symbols = v["symbols"].as_array().unwrap();
+    assert_eq!(symbols.len(), 1, "{v}");
+    assert_eq!(symbols[0]["name"], "all");
+    assert_eq!(symbols[0]["uses"].as_array().unwrap().len(), 100);
+    assert_eq!(v["tests"].as_array().unwrap().len(), 0);
+    assert_eq!(v["truncated"], true);
+}
+
+/// A deleted file whose committed content was over the indexer's limit is `"indexed": false`:
+/// no symbols were compared for it (tenth audit I3).
+#[test]
+fn impact_changed_json_marks_a_deleted_file_over_the_limit_unindexed() {
+    let big = format!(
+        "export const big = 1;\n{}",
+        "// a line of padding, forty bytes long\n".repeat(30_000)
+    );
+    let mut files = project();
+    files.push(("src/big.ts", &big));
+    let (_dir, repo, home) = setup("bigdeleted", &files);
+    let _guard = Guard(home.clone());
+    std::fs::remove_file(repo.join("src/big.ts")).unwrap();
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["files"],
+        json!([{"path": "src/big.ts", "status": "deleted", "indexed": false}])
+    );
+    assert_eq!(v["symbols"], json!([]));
+}
+
 /// Runs `beacon serve --mcp` in `repo` with `CLAUDE_CODE_SESSION_ID` set to `session` or
 /// cleared, and calls the `note` tool once with `args`.
 fn note_over_mcp(repo: &Path, home: &Path, session: Option<&str>, args: Value) {
@@ -597,6 +762,19 @@ fn notes_and_the_ledger_as_json() {
             "--json",
             "--since",
             "2001-09-09T01:46:40Z",
+        ],
+    );
+    // At or after the time (agreed with Dashboard, contract `60af9c9`; tenth audit J8).
+    assert_eq!(v["notes"].as_array().unwrap().len(), 4, "{v}");
+    let (_, v) = answer(
+        &repo,
+        &home,
+        &[
+            "note",
+            "--list",
+            "--json",
+            "--since",
+            "2001-09-09T01:46:41Z",
         ],
     );
     assert_eq!(v["notes"].as_array().unwrap().len(), 3, "{v}");

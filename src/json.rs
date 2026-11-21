@@ -68,17 +68,7 @@ pub fn wrap(result: anyhow::Result<Value>) -> Value {
 
 /// Unix seconds as ISO 8601 in UTC: `2026-11-21T08:10:00Z`.
 pub fn time(unix: i64) -> String {
-    let t =
-        time::OffsetDateTime::from_unix_timestamp(unix).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
+    format!("{}Z", crate::report::unix_ymd_hms(unix, 'T'))
 }
 
 /// Unix seconds of an RFC 3339 time (`2026-11-21T08:10:00Z`, any offset, fractions allowed).

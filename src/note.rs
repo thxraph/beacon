@@ -222,12 +222,12 @@ pub fn list(
 }
 
 /// `note --list --json` (decision 0050): every live note of the repo `name`, newest first,
-/// only those of `r.branch` and written after `r.since` when given, at most 500.
+/// only those of `r.branch` and written at or after `r.since` when given, at most 500.
 pub fn list_json(state: &State, c: &Checkout, name: &str, r: &Request, now: i64) -> Result<Value> {
     let notes = query(
         state,
         "WHERE repo = ?1 AND (expires IS NULL OR expires > ?2)
-           AND (?3 IS NULL OR branch = ?3) AND (?4 IS NULL OR time > ?4)
+           AND (?3 IS NULL OR branch = ?3) AND (?4 IS NULL OR time >= ?4)
          ORDER BY time DESC, id DESC LIMIT ?5",
         params![
             c.common_dir,

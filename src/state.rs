@@ -378,8 +378,10 @@ impl State {
                 |r| r.get::<_, i64>(0),
             )? > 0)
         };
+        // A row an older build's daemon writes after step 8 has no `given`: its id's shape
+        // tells it then too (tenth audit J7).
         let given = match column("given")? {
-            true => "MAX(given)",
+            true => "MAX(given OR length(session) = 36)",
             false => "MAX(length(session) = 36)",
         };
         let full = match column("full_bytes")? {
@@ -530,17 +532,7 @@ pub struct Session {
 
 /// `YYYY-MM-DD HH:MM:SS` for unix seconds.
 pub(crate) fn utc(t: i64) -> String {
-    let t =
-        time::OffsetDateTime::from_unix_timestamp(t).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
+    crate::report::unix_ymd_hms(t, ' ')
 }
 
 #[cfg(test)]
@@ -1074,6 +1066,11 @@ mod tests {
         short.given = true;
         state.record(&short).unwrap();
         assert_eq!(given(&state)[0], ("given-but-short".to_string(), true));
+        // A daemon of the older build still running writes rows without `given` after the step:
+        // a Claude Code id is given all the same (tenth audit J7).
+        let late = "11111111-2222-3333-4444-555555555555";
+        record_v4(&state, &call(late, "read", true));
+        assert_eq!(given(&state)[0], (late.to_string(), true));
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

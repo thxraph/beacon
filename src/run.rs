@@ -253,6 +253,9 @@ fn tail(text: &str, max: usize) -> String {
     }
     let start = text.char_indices().nth(n - max).map_or(0, |(i, _)| i);
     let rest = &text[start..];
+    if text.as_bytes()[start - 1] == b'\n' {
+        return rest.to_string();
+    }
     match rest.find('\n') {
         Some(i) if i + 1 < rest.len() => rest[i + 1..].to_string(),
         _ => rest.to_string(),
@@ -564,6 +567,8 @@ mod tests {
         assert_eq!(tail("a\nb\n", 10), "a\nb\n");
         assert_eq!(tail("first line\nsecond\n", 9), "second\n");
         assert_eq!(tail("ééééé", 3), "ééé");
+        // A cut on a line's start keeps that line (tenth audit J3).
+        assert_eq!(tail("aa\nbb\ncc\n", 6), "bb\ncc\n");
     }
 
     #[test]
