@@ -388,9 +388,7 @@ impl State {
         };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT session, {given}, MIN(time), MAX(time), COUNT(*), SUM(tokens),
-                    SUM(served_bytes), {full},
-                    (SELECT repo FROM ledger l WHERE l.session = ledger.session
-                       AND l.time >= ?1 AND l.repo IS NOT NULL ORDER BY l.id DESC LIMIT 1)
+                    SUM(served_bytes), {full}
              FROM ledger WHERE time >= ?1 AND session != 'cli'
              GROUP BY session ORDER BY MAX(id) DESC"
         ))?;
@@ -405,7 +403,6 @@ impl State {
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
                     r.get::<_, Option<i64>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -429,9 +426,23 @@ impl State {
                 .or_default()
                 .insert(tool, json!({"calls": calls, "tokens": tokens}));
         }
+        // Each session's repo: that of its latest call with one.
+        let mut repos: HashMap<String, String> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT session, repo FROM ledger
+             WHERE time >= ?1 AND session != 'cli' AND repo IS NOT NULL ORDER BY id",
+        )?;
+        let latest = stmt.query_map([since], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in latest {
+            let (session, repo) = row?;
+            repos.insert(session, repo);
+        }
         let mut names: HashMap<String, String> = HashMap::new();
         let mut sessions = Vec::new();
-        for (session, given, first, last, calls, tokens, served, full, repo) in rows {
+        for (session, given, first, last, calls, tokens, served, full) in rows {
+            let repo = repos.remove(&session);
             if !only.is_empty() && !only.contains(&session) {
                 continue;
             }
