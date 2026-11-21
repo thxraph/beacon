@@ -350,6 +350,7 @@ fn find<'a>(
     }
 
     let reader = SharedReader::open(checkout)?.reader();
+    let over_limit = |h: &Hash| reader.blob_size(h).is_ok_and(|n| n > MAX_SIZE as u64);
     let mut worktree_files = None;
     let mut extractor = Extractor::default();
     let mut kept = BEFORE
@@ -372,6 +373,11 @@ fn find<'a>(
             changed_tests.push(path);
         }
         if !(crate::imports::of(path).is_some() && (kind == "code" || kind == "test")) {
+            // A deleted one whose base content is over the indexer's limit was never read
+            // either (second look K2); its size alone tells.
+            if now.is_none() && before.is_some_and(over_limit) {
+                unread_paths.insert(path);
+            }
             other.push(path.to_string());
             continue;
         }
@@ -384,7 +390,7 @@ fn find<'a>(
         // the indexer's limit: it is answered as a file.
         let unread = repo.never_indexed(path)
             || now.is_some_and(|f| !f.indexed)
-            || before.is_some_and(|h| reader.blob_size(h).is_ok_and(|n| n > MAX_SIZE as u64));
+            || before.is_some_and(over_limit);
         if unread {
             unread_paths.insert(path);
             if now.is_some() && kind != "test" {

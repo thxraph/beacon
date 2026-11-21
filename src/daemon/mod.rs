@@ -270,15 +270,9 @@ pub fn write_log(log: &Path, msg: &str) {
         old.push(".1");
         let _ = std::fs::rename(log, old);
     }
-    let t = time::OffsetDateTime::now_utc();
     let line = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z {msg}\n",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
+        "{}Z {msg}\n",
+        crate::report::ymd_hms(time::OffsetDateTime::now_utc(), 'T')
     );
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -318,10 +312,14 @@ mod tests {
         let old = std::fs::metadata(dir.join("daemon.log.1")).unwrap().len();
         assert_eq!(old, LOG_LIMIT + 1);
         let new = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            new.ends_with("Z next\n") && new.lines().count() == 1,
-            "{new}"
-        );
+        // `YYYY-MM-DDTHH:MM:SSZ next`, as before `report::ymd_hms` wrote it (second look K3).
+        assert!(new.len() == 26 && new.ends_with("Z next\n"), "{new}");
+        assert!(new.bytes().take(19).enumerate().all(|(i, c)| match i {
+            4 | 7 => c == b'-',
+            10 => c == b'T',
+            13 | 16 => c == b':',
+            _ => c.is_ascii_digit(),
+        }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

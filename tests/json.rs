@@ -503,9 +503,12 @@ fn impact_changed_json_caps_its_lists() {
     assert_eq!(symbols[1]["users_truncated"], false);
 }
 
-/// A repo with `src/core.ts` and `n` test files using it committed, then `core` changed.
-fn core_tested_by(name: &str, n: usize) -> (PathBuf, PathBuf, PathBuf) {
-    let tests: Vec<String> = (0..n).map(|i| format!("src/t{i:03}.test.ts")).collect();
+/// A repo with `src/core.ts` and `n` test files using it committed (`src/<stem>000.test.ts`
+/// and on), then `core` changed.
+fn core_tested_by(name: &str, stem: &str, n: usize) -> (PathBuf, PathBuf, PathBuf) {
+    let tests: Vec<String> = (0..n)
+        .map(|i| format!("src/{stem}{i:03}.test.ts"))
+        .collect();
     let body = "import { core } from './core';\ntest('t', () => core());\n";
     let mut files: Vec<(&str, &str)> = tests.iter().map(|t| (t.as_str(), body)).collect();
     files.push((
@@ -533,7 +536,7 @@ fn strings(v: &Value) -> Vec<&str> {
 /// I1).
 #[test]
 fn impact_changed_json_runs_every_listed_test() {
-    let (_dir, repo, home) = core_tested_by("run25", 25);
+    let (_dir, repo, home) = core_tested_by("run25", "t", 25);
     let _guard = Guard(home.clone());
     let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
     assert_eq!(code, 0, "{v}");
@@ -557,7 +560,7 @@ fn impact_changed_json_runs_every_listed_test() {
 /// audit I1, I5).
 #[test]
 fn impact_changed_json_cuts_the_tests_at_200() {
-    let (_dir, repo, home) = core_tested_by("tests201", 201);
+    let (_dir, repo, home) = core_tested_by("tests201", "t", 201);
     let _guard = Guard(home.clone());
     let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
     assert_eq!(code, 0, "{v}");
@@ -569,8 +572,38 @@ fn impact_changed_json_cuts_the_tests_at_200() {
     assert_eq!(tests.len(), 200);
     assert_eq!(v["truncated"], true);
     let run = strings(&v["run"]);
+    assert_eq!(run.len(), 1, "{v}");
     let words: Vec<&str> = run[0].split(' ').skip(4).collect();
     assert_eq!(words, tests);
+}
+
+/// 200 tests with paths of 60 characters are more than one command line holds: `run` splits the
+/// test command into commands of at most 8,000 characters that together name every listed test,
+/// in order (second look K1). The text's `run:` line is one, with the first 20.
+#[test]
+fn impact_changed_json_splits_a_long_run_into_commands_of_8000_characters() {
+    let stem = "a-test-file-with-a-rather-long-monorepo-name-";
+    let (_dir, repo, home) = core_tested_by("longrun", stem, 201);
+    let _guard = Guard(home.clone());
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let tests = strings(&v["tests"]);
+    assert_eq!(tests.len(), 200);
+    assert!(tests.iter().all(|t| t.len() == 60), "{tests:?}");
+    let run = strings(&v["run"]);
+    assert_eq!(run.len(), 2, "{v}");
+    let mut named: Vec<&str> = Vec::new();
+    for command in &run {
+        assert!(command.chars().count() <= 8_000, "{}", command.len());
+        let words: Vec<&str> = command.split(' ').collect();
+        assert_eq!(words[..4], ["pnpm", "exec", "vitest", "run"]);
+        named.extend(&words[4..]);
+    }
+    assert_eq!(named, tests);
+    let text = String::from_utf8(beacon(&repo, &home, &["impact", "--changed"]).stdout).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("run")).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert_eq!(lines[0].matches(".test.ts").count(), 20, "{text}");
 }
 
 /// The uses cap alone sets `truncated` (tenth audit I5).
@@ -623,6 +656,28 @@ fn impact_changed_json_marks_a_deleted_file_over_the_limit_unindexed() {
         json!([{"path": "src/big.ts", "status": "deleted", "indexed": false}])
     );
     assert_eq!(v["symbols"], json!([]));
+}
+
+/// So is a deleted file over the limit in a language without imports, which goes to the files
+/// answered by name (second look K2).
+#[test]
+fn impact_changed_json_marks_a_deleted_markdown_file_over_the_limit_unindexed() {
+    let big = format!("# Big\n{}", "a line of padding\n".repeat(70_000));
+    let mut files = project();
+    files.push(("docs/big.md", &big));
+    let (_dir, repo, home) = setup("bigmd", &files);
+    let _guard = Guard(home.clone());
+    std::fs::remove_file(repo.join("docs/big.md")).unwrap();
+    std::fs::remove_file(repo.join("README.md")).unwrap();
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["files"],
+        json!([
+            {"path": "README.md", "status": "deleted"},
+            {"path": "docs/big.md", "status": "deleted", "indexed": false},
+        ])
+    );
 }
 
 /// Runs `beacon serve --mcp` in `repo` with `CLAUDE_CODE_SESSION_ID` set to `session` or

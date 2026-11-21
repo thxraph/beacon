@@ -803,41 +803,78 @@ pub(crate) fn run_lines(
 }
 
 /// What `run_lines` says, before it is written as lines (tenth audit I4): the test command
-/// with its tests, the Rust tests' `cargo test` commands, the pytest and PHP commands, and the
-/// files of the other tests, which have no command.
+/// with its tests, the Rust tests' `cargo test` commands, the pytest and PHP commands with
+/// theirs, and the files of the other tests, which have no command. Each command is a template
+/// whose `{files}` takes its tests joined by spaces.
 struct Runs {
-    own: Option<String>,
+    own: Option<(String, Vec<String>)>,
     rust: Vec<String>,
-    python: Option<String>,
-    php: Option<String>,
-    other: Option<String>,
+    python: Option<(String, Vec<String>)>,
+    php: Option<(String, Vec<String>)>,
+    other: Vec<String>,
 }
 
+/// The longest command `Runs::commands` makes from a list of tests, in characters, on every OS:
+/// under the 8,191 of a Windows command line run through cmd.exe, as `.cmd` shims (`pnpm`,
+/// `npx`) are (second look K1).
+const MAX_COMMAND: usize = 8_000;
+
 impl Runs {
-    /// The lines of `run_lines`.
+    /// The lines of `run_lines`: each command with all its tests.
     fn lines(self) -> Vec<String> {
-        let mut out: Vec<String> = self.own.map(|c| format!("run: {c}")).into_iter().collect();
+        let whole = |(cmd, list): (String, Vec<String>)| cmd.replace("{files}", &list.join(" "));
+        let mut out: Vec<String> = self
+            .own
+            .map(|c| format!("run: {}", whole(c)))
+            .into_iter()
+            .collect();
         if !self.rust.is_empty() {
             out.push(format!("run the Rust tests: {}", self.rust.join("; ")));
         }
-        out.extend(self.python.map(|c| format!("run the Python tests: {c}")));
-        out.extend(self.php.map(|c| format!("run the PHP tests: {c}")));
         out.extend(
-            self.other
-                .map(|files| format!("run the other tests with their own runner: {files}")),
+            self.python
+                .map(|c| format!("run the Python tests: {}", whole(c))),
         );
+        out.extend(self.php.map(|c| format!("run the PHP tests: {}", whole(c))));
+        if !self.other.is_empty() {
+            out.push(format!(
+                "run the other tests with their own runner: {}",
+                self.other.join(" ")
+            ));
+        }
         out
     }
 
     /// The commands, for `impact --changed --json`: the test command's, then each Cargo,
-    /// pytest and PHP command; the other tests' files are no command and give none.
+    /// pytest and PHP command; the other tests' files are no command and give none. A command
+    /// whose tests make it longer than `MAX_COMMAND` is split into several, in order, each as
+    /// long as fits (a test too long for any is a command alone).
     fn commands(self) -> Vec<String> {
-        let mut out: Vec<String> = self.own.into_iter().collect();
+        let mut out: Vec<String> = self.own.map(split).unwrap_or_default();
         out.extend(self.rust);
-        out.extend(self.python);
-        out.extend(self.php);
+        out.extend(self.python.map(split).unwrap_or_default());
+        out.extend(self.php.map(split).unwrap_or_default());
         out
     }
+}
+
+/// The command `cmd` with its `{files}` replaced by `list`, split into as few commands of at
+/// most `MAX_COMMAND` characters as the order allows; one command when `cmd` has no `{files}`.
+fn split((cmd, list): (String, Vec<String>)) -> Vec<String> {
+    let make = |chunk: &[String]| cmd.replace("{files}", &chunk.join(" "));
+    if !cmd.contains("{files}") {
+        return vec![make(&list)];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    for end in 1..=list.len() {
+        if end - start > 1 && make(&list[start..end]).chars().count() > MAX_COMMAND {
+            out.push(make(&list[start..end - 1]));
+            start = end - 1;
+        }
+    }
+    out.push(make(&list[start..]));
+    out
 }
 
 /// `run_lines`' rule, each command naming at most `max` tests.
@@ -874,12 +911,12 @@ fn runs_of(
             Runner::Other => push_new(&mut other, p.into()),
         }
     }
-    let first = |list: &[String]| -> String {
-        let chosen: Vec<&str> = list.iter().take(max).map(String::as_str).collect();
-        chosen.join(" ")
+    let first = |mut list: Vec<String>| -> Vec<String> {
+        list.truncate(max);
+        list
     };
     let own = (!own.is_empty() || (whole && runner == Runner::Other))
-        .then(|| cmd.replace("{files}", &first(&own)));
+        .then(|| (cmd.to_string(), first(own)));
     let mut commands: Vec<String> = Vec::new();
     for p in rust.iter().filter(|p| runnable(p, files)).take(max) {
         push_new(&mut commands, cargo_test(p, files));
@@ -908,9 +945,9 @@ fn runs_of(
     Runs {
         own,
         rust: commands,
-        python: (!py.is_empty()).then(|| format!("pytest {}", first(&py))),
-        php: (!php.is_empty()).then(|| format!("{} {}", php_program(), first(&php))),
-        other: (!other.is_empty()).then(|| first(&other)),
+        python: (!py.is_empty()).then(|| ("pytest {files}".to_string(), first(py))),
+        php: (!php.is_empty()).then(|| (format!("{} {{files}}", php_program()), first(php))),
+        other: first(other),
     }
 }
 
