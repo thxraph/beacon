@@ -280,6 +280,9 @@ pub fn whole_read<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
 
 /// The lines the built-in `Read` returns when it is given no `limit`.
 pub const READ_DEFAULT_LINES: u64 = 2000;
+/// `Read` cuts a line longer than this many characters (third look Y5; not stated on the docs
+/// page, taken as true since recording less only lets a repeat through).
+pub const READ_MAX_LINE_CHARS: usize = 2000;
 /// Claude Code's limits on what one call returns, from code.claude.com/docs/en/tools-reference
 /// ("Large files", "Output limits"), checked 2026-11-20. The built-in `Read` returns at most
 /// 25,000 tokens (`CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS`): a whole file over that gives its

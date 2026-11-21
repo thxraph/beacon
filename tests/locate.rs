@@ -1399,13 +1399,25 @@ fn rewrite_keeping_mtime(root: &Path, path: &str, content: &str) {
         .unwrap();
 }
 
+/// Writes `content` to `path` with a modification time 10 seconds ago: past the sync's racy
+/// window, so the sync keeps its stat and reuses its hash while the stat is unchanged.
+fn write_aged(root: &Path, path: &str, content: &str) {
+    write(root, path, content);
+    std::fs::File::options()
+        .write(true)
+        .open(root.join(path))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10))
+        .unwrap();
+}
+
 #[test]
 fn a_stale_reused_hash_is_dropped_when_read_or_indexing_finds_it() {
     let (dir, repo) = setup("stale_stat", &[("src/a.ts", "export const a = 1;\n")]);
     let mut store = open_store(&dir);
     let c = refresh(&mut store, &repo);
     // Read: the sync reuses the old hash of an untracked file rewritten with the same stat.
-    write(&repo, "src/u.ts", "export const u = 1;\n");
+    write_aged(&repo, "src/u.ts", "export const u = 1;\n");
     refresh(&mut store, &repo);
     rewrite_keeping_mtime(&repo, "src/u.ts", "export const u = 2;\n");
     refresh(&mut store, &repo);
@@ -1417,7 +1429,7 @@ fn a_stale_reused_hash_is_dropped_when_read_or_indexing_finds_it() {
             .ends_with("u = 2;")
     );
     // Indexing: a file rewritten between the sync and the indexing.
-    write(&repo, "src/v.ts", "export const v = 1;\n");
+    write_aged(&repo, "src/v.ts", "export const v = 1;\n");
     store::sync(&mut store, &c).unwrap();
     rewrite_keeping_mtime(&repo, "src/v.ts", "export const v = 2;\n");
     let first = beacon::index::index_worktree(&mut store, &c).unwrap();

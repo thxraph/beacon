@@ -15,7 +15,7 @@ pub struct SyncStats {
     pub left_out: Vec<String>,
     /// Overlay files read and hashed; the others kept their hash from the last sync.
     pub files_read: usize,
-    /// Whether the worktree's view changed.
+    /// Whether the worktree's view changed: a path or hash, not only a kept stat.
     pub changed: bool,
     /// Whether the sync walked for untracked files: asked to, or because the git index changed.
     pub walked: bool,
@@ -116,11 +116,12 @@ pub fn sync_except(
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let known: HashMap<String, (git::Hash, git::Stat)> = old
+    let known: HashMap<String, (git::Hash, Option<git::Stat>)> = old
         .iter()
         .filter_map(|(path, hash, size, mtime)| {
             let hash = hash.as_deref()?.try_into().ok()?;
-            Some((path.clone(), (hash, ((*size)? as u64, (*mtime)?))))
+            let stat = size.zip(*mtime).map(|(size, mtime)| (size as u64, mtime));
+            Some((path.clone(), (hash, stat)))
         })
         .collect();
     let old_left_out: Vec<String> = tx
@@ -153,7 +154,13 @@ pub fn sync_except(
             )
         })
         .collect();
-    let overlay_changed = new != old;
+    // Only a path or hash is a change of the view; a file touched with its content unchanged only
+    // gets its new stat (third look Y3).
+    let overlay_changed = new.len() != old.len()
+        || new
+            .iter()
+            .zip(&old)
+            .any(|(n, o)| (&n.0, &n.1) != (&o.0, &o.1));
     if overlay_changed {
         tx.execute(
             "DELETE FROM view WHERE worktree_id = ?1 AND source = ?2",
@@ -165,6 +172,14 @@ pub fn sync_except(
         )?;
         for (path, hash, size, mtime) in &new {
             put.execute(params![wt, path, OVERLAY, hash, size, mtime])?;
+        }
+    } else {
+        let mut put = tx.prepare(
+            "UPDATE view SET size = ?3, mtime = ?4 WHERE worktree_id = ?1 AND source = ?2
+             AND path = ?5",
+        )?;
+        for ((path, _, size, mtime), _) in new.iter().zip(&old).filter(|(n, o)| n != o) {
+            put.execute(params![wt, OVERLAY, size, mtime, path])?;
         }
     }
     if overlay.left_out != old_left_out {

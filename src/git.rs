@@ -149,16 +149,28 @@ pub const UNTRACKED_FOLDER_LIMIT: usize = 500;
 /// A working-tree file's size and modification time (nanoseconds since the Unix epoch).
 pub type Stat = (u64, i64);
 
+/// How much older than the start of [`overlay_with`] a file's modification time must be for its
+/// stat to be kept (nanoseconds): file clocks tick coarsely (up to 2 s on FAT and some network
+/// shares), so a write in the same tick as a read can leave the stat unchanged.
+const RACY_NANOS: i64 = 2_000_000_000;
+
+fn now_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64)
+}
+
 /// What differs between the working tree and the index.
 #[derive(Debug, Default)]
 pub struct Overlay {
-    /// Path, hash, and the file's stat when the hash came from reading the file: `Some(hash)`
-    /// for a modified or untracked file (hashed after git's clean conversion), `None` for a
-    /// deleted tracked file.
+    /// Path, hash, and the file's stat when it is known to describe that content: `Some(hash)`
+    /// for a modified or untracked file (after git's clean conversion), `None` for a deleted
+    /// tracked file.
     pub files: Vec<(String, Option<Hash>, Option<Stat>)>,
     /// Untracked folders left out as a whole, without a trailing `/`.
     pub left_out: Vec<String>,
-    /// Files read and hashed by this call; the others reused a known hash.
+    /// Files read and hashed by this call; the others reused a known hash or took the one git's
+    /// status computed.
     pub read: usize,
     /// Per left-out folder: what its count depended on.
     pub proofs: HashMap<String, Proof>,
@@ -167,8 +179,10 @@ pub struct Overlay {
 /// Every path whose working-tree state differs from the index. A path `never` accepts is
 /// neither read nor listed. A topmost untracked folder (one holding no tracked file, the way
 /// `git status` shows it) with more than [`UNTRACKED_FOLDER_LIMIT`] untracked, not ignored files
-/// is left out as a whole. A file whose stat equals its stat in `known` keeps its known hash;
-/// one that cannot be read keeps its known hash and stat.
+/// is left out as a whole. A modified tracked file gets the blob id git's status computed. Any
+/// other file whose stat equals its kept stat in `known` keeps its known hash; one that cannot
+/// be read keeps its known hash and stat. A stat is returned only when the file's modification
+/// time is more than `RACY_NANOS` before the call started.
 /// A folder with a proof in `proofs` (from [`Overlay::proofs`] of an earlier call) that still
 /// holds is left out again without being counted.
 ///
@@ -178,7 +192,7 @@ pub struct Overlay {
 pub fn overlay_with(
     c: &Checkout,
     never: &dyn Fn(&str) -> bool,
-    known: &HashMap<String, (Hash, Stat)>,
+    known: &HashMap<String, (Hash, Option<Stat>)>,
     proofs: &HashMap<String, Proof>,
     kept: Option<&[String]>,
 ) -> Result<Overlay> {
@@ -190,6 +204,7 @@ pub fn overlay_with(
     compared.remove_entries(|_, path, _| path.to_str().is_ok_and(never));
     let mut collect = Collect::default();
     lap.lap("git.open");
+    let settled_before = now_nanos() - RACY_NANOS;
     let status = repo.index_worktree_status(
         &compared,
         None::<&str>,
@@ -236,34 +251,51 @@ pub fn overlay_with(
         }
     }
 
-    // Keep the known hash of a file whose stat is unchanged, else hash the file as `git
-    // hash-object` would, its stat taken first. A modified tracked file too, though git's status
-    // hashed it: that hash comes with no stat taken before it, and the read gate tells an overlay
-    // row is the file on disk by its kept stat (second look X2).
-    let (mut pipeline, _) = repo.filter_pipeline(None)?;
+    // A modified tracked file takes the blob id git's status computed in this call. Any other
+    // keeps the known hash while its stat is unchanged, else is hashed as `git hash-object`
+    // would, its stat taken first. A stat is kept beside a hash only when it describes that
+    // content (the read gate takes a row whose kept stat is the file's as the file on disk,
+    // second look X2): older than this call's start by more than a file clock's tick, so git's
+    // status read the content the stat describes and no later write in the same tick can hide
+    // behind it (git's racy rule; third look Y1, Y4). A row without one is hashed again by the
+    // next sync, or takes status's id again.
+    let keep = |stat: Stat| (stat.1 < settled_before).then_some(stat);
     let root = Path::new(&c.root);
+    let found: Vec<(String, Found, Option<Stat>)> = {
+        use rayon::prelude::*;
+        found
+            .into_par_iter()
+            .map(|(path, found)| {
+                let stat = match found {
+                    Found::Gone => None,
+                    _ => file_stat(&root.join(&path)),
+                };
+                (path, found, stat)
+            })
+            .collect()
+    };
+    let (mut pipeline, _) = repo.filter_pipeline(None)?;
     out.files.reserve(found.len());
-    for (path, found) in found {
-        let (hash, stat) = match found {
-            Found::Gone => (None, None),
-            Found::ReadFile => match file_stat(&root.join(&path)) {
-                None => (None, None),
-                Some(stat) => match known.get(&path) {
-                    Some((h, old)) if *old == stat => (Some(*h), Some(stat)),
-                    _ => {
-                        out.read += 1;
-                        // A file that cannot be read now (a lock on Windows) keeps the row of
-                        // the last sync, whose stat differs, so the next sync tries again, also
-                        // one that does not walk (eighth audit W2a); another gets no row.
-                        let Ok(hash) = hash_file(&mut pipeline, &index, root, &path) else {
-                            if let Some((h, old)) = known.get(&path) {
-                                out.files.push((path, Some(*h), Some(*old)));
-                            }
-                            continue;
-                        };
-                        (hash, hash.map(|_| stat))
-                    }
-                },
+    for (path, found, stat) in found {
+        let (hash, stat) = match (found, stat) {
+            (Found::Gone, _) => (None, None),
+            (Found::Modified(id), stat) => (Some(id), stat.and_then(keep)),
+            (Found::ReadFile, None) => (None, None),
+            (Found::ReadFile, Some(stat)) => match known.get(&path) {
+                Some((h, Some(old))) if *old == stat => (Some(*h), Some(stat)),
+                _ => {
+                    out.read += 1;
+                    // A file that cannot be read now (a lock on Windows) keeps the row of the
+                    // last sync, whose stat differs or is not kept, so the next sync tries again,
+                    // also one that does not walk (eighth audit W2a); another gets no row.
+                    let Ok(hash) = hash_file(&mut pipeline, &index, root, &path) else {
+                        if let Some((h, old)) = known.get(&path) {
+                            out.files.push((path, Some(*h), *old));
+                        }
+                        continue;
+                    };
+                    (hash, hash.and(keep(stat)))
+                }
             },
         };
         out.files.push((path, hash, stat));
@@ -662,6 +694,8 @@ pub fn unchanged_blob(c: &Checkout, path: &str) -> Result<Option<Unchanged>> {
 enum Found {
     Gone,
     ReadFile,
+    /// A modified tracked file, with the blob id git's status computed for it.
+    Modified(Hash),
 }
 
 #[derive(Default)]
@@ -687,9 +721,12 @@ impl<'index> VisitEntry<'index> for Collect {
                     EntryStatus::Change(Change::Removed) => Found::Gone,
                     EntryStatus::Change(Change::Type { .. }) => Found::ReadFile,
                     EntryStatus::Change(Change::Modification {
-                        content_change: Some(_),
+                        content_change: Some(id),
                         ..
-                    }) if is_regular(entry.mode) => Found::ReadFile,
+                    }) if is_regular(entry.mode) => match hash_of(&id) {
+                        Ok(h) => Found::Modified(h),
+                        Err(_) => return,
+                    },
                     _ => return,
                 };
                 (rela_path, found)

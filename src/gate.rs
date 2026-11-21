@@ -6,7 +6,8 @@
 //! really needs it loses one turn and never gets stuck.
 
 use crate::rules::{
-    Lines, READ_DEFAULT_LINES, READ_MAX_BYTES, READ_MAX_WHOLE_BYTES, SHELL_MAX_CHARS,
+    Lines, READ_DEFAULT_LINES, READ_MAX_BYTES, READ_MAX_LINE_CHARS, READ_MAX_WHOLE_BYTES,
+    SHELL_MAX_CHARS,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -249,7 +250,8 @@ pub fn measure(path: &Path, size: u64, tool: &str, lines: Lines, plain: bool) ->
 /// disk, by Claude Code's documented limits, measured rather than estimated (second look X1): a
 /// whole `Read` of a file over `READ_DEFAULT_LINES` lines gives its first 2,000; `Read` numbers
 /// each line as `cat -n` does (`%6d` and a tab) and gives nothing over `READ_MAX_BYTES` of that
-/// (nor of a whole file over `READ_MAX_WHOLE_BYTES`); a shell gives at most `SHELL_MAX_CHARS`
+/// (nor of a whole file over `READ_MAX_WHOLE_BYTES`), and cuts a line over `READ_MAX_LINE_CHARS`
+/// characters, so a range holding one is not recorded; a shell gives at most `SHELL_MAX_CHARS`
 /// characters (in `PowerShell`, each line taken to end in CR LF). `plain` false (`cat` with an
 /// option): the shell's output is not the file's lines, and nothing is recorded. Recording less
 /// only lets a repeat through, never holds one back.
@@ -292,6 +294,17 @@ pub fn returned(tool: &str, lines: Lines, plain: bool, text: &[u8]) -> Returned 
             };
         }
         "Read" => {
+            // A line `Read` cuts was not read whole (third look Y5). Bytes, at least the
+            // characters however they are counted.
+            if part
+                .split(|b| *b == b'\n')
+                .any(|l| l.strip_suffix(b"\r").unwrap_or(l).len() > READ_MAX_LINE_CHARS)
+            {
+                return Returned {
+                    lines: None,
+                    cut: whole_read && total > READ_DEFAULT_LINES,
+                };
+            }
             let numbers: u64 = (first..=last)
                 .map(|n| (n.ilog10() as u64 + 1).max(6) + 1)
                 .sum();
@@ -612,6 +625,24 @@ mod tests {
             got(Some(r(700, 900)), false)
         );
         assert_eq!(read("Bash", r(2, 2), b"a\nb"), got(Some(r(2, 2)), false));
+        // Third look Y5: Read cuts a line over 2,000 characters, so a range holding one is not
+        // recorded; one of exactly 2,000 (CR LF not counted), or a range around it, is; a shell
+        // gives the long line whole.
+        let mut wide_line = text(10, 10);
+        wide_line.extend(text(1, 2002));
+        wide_line.extend(format!("{}\r\n", "y".repeat(2000)).as_bytes());
+        wide_line.extend(text(10, 10));
+        assert_eq!(read("Read", w, &wide_line), got(None, false));
+        assert_eq!(read("Read", r(5, 11), &wide_line), got(None, false));
+        assert_eq!(
+            read("Read", r(12, 22), &wide_line),
+            got(Some(r(12, 22)), false)
+        );
+        assert_eq!(
+            read("Read", r(1, 10), &wide_line),
+            got(Some(r(1, 10)), false)
+        );
+        assert_eq!(read("Bash", w, &wide_line), got(Some(w), false));
         assert_eq!(
             read("Bash", Lines::Tail(9), b"a\nb"),
             got(Some(Lines::Tail(9)), false)

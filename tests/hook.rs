@@ -935,6 +935,9 @@ fn read_gate_holds_back_once_per_agent_and_file_version() {
     assert_eq!(deny_of(read("g1", None)), Some(repeat_denied("all", shown)));
     assert_eq!(read("g1", None), None);
     // Once the view holds the new content, an agent's first whole read gets the new outline.
+    // Past the sync's racy window first: a stat whose modification time is within 2 s of the
+    // sync is not kept, and without it the outline is not taken as the file (third look Y4).
+    std::thread::sleep(std::time::Duration::from_millis(2500));
     beacon_in(&repo, &home, &["index"]);
     let denied = deny_of(read("g1", Some("agent-2"))).unwrap();
     assert!(
@@ -1262,7 +1265,9 @@ fn read_gate_tells_a_converted_file_is_current_by_its_kept_stat() {
     let edited = format!("{}{text}", short_function("prepended"));
     std::fs::write(&path, crlf(&edited)).unwrap();
     assert_eq!(read("x2"), None);
-    // Synced: held back with the new outline.
+    // Synced: held back with the new outline. Past the sync's racy window first: a stat whose
+    // modification time is within 2 s of the sync is not kept (third look Y4).
+    std::thread::sleep(std::time::Duration::from_millis(2500));
     beacon_in(&repo, &home, &["index"]);
     let denied = deny_of(read("x3")).unwrap();
     assert!(
@@ -1289,6 +1294,17 @@ fn read_gate_takes_back_a_deny_written_after_the_wait() {
     // A logged note first, so the daemon has `state.db` open before the lock is taken.
     assert!(search(&home, &repo, "u0", "rg formatRow").is_some());
     let lock = Connection::open(home.join("state.db")).unwrap();
+    // `touch.id` is AUTOINCREMENT: its sequence counts the rows written, deleted ones too.
+    let written = |c: &Connection| -> (i64, i64) {
+        c.query_row(
+            "SELECT (SELECT seq FROM sqlite_sequence WHERE name = 'touch'),
+                    (SELECT COUNT(*) FROM touch)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let before = written(&lock);
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let asked = std::thread::spawn({
         let (home, file, repo) = (home.clone(), file.clone(), s(&repo));
@@ -1306,6 +1322,12 @@ fn read_gate_takes_back_a_deny_written_after_the_wait() {
     lock.execute_batch("ROLLBACK").unwrap();
     assert_eq!(asked.join().unwrap(), Value::Null);
     assert!(rows(&home).iter().all(|r| !r.2.starts_with("gate")));
+    // The deny's row was written, then deleted.
+    let after = written(&lock);
+    assert!(
+        after.0 - before.0 > after.1 - before.1,
+        "{before:?} {after:?}"
+    );
     let input = pre_input("u1", None, &repo, "Read", json!({"file_path": file}));
     assert_eq!(
         deny_of(pre(&home, &input)),

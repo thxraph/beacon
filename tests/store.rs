@@ -509,13 +509,17 @@ fn never_index_files_are_not_read_by_the_sync() {
 fn unchanged_overlay_files_are_not_read_again() {
     let (dir, repo) = setup("reuse", &[("a.txt", "a\n")]);
     write_many(&repo, "new", 50);
+    // Past the racy window: a stat from it is not kept, so its file is hashed again (Y4).
+    for i in 0..50 {
+        age(&repo, &format!("new/f{i}.txt"), 10);
+    }
     let c = git::discover(&repo).unwrap();
     let mut store = open_store(&dir);
     assert_eq!(store::sync(&mut store, &c).unwrap().files_read, 50);
     let second = store::sync(&mut store, &c).unwrap();
     assert_eq!((second.files_read, second.overlay), (0, 50));
 
-    write(&repo, "new/f7.txt", "edited, and longer\n");
+    write_aged(&repo, "new/f7.txt", "edited, and longer\n", 5);
     let third = store::sync(&mut store, &c).unwrap();
     assert_eq!((third.files_read, third.new_blobs), (1, 1));
     assert_eq!(
@@ -525,6 +529,158 @@ fn unchanged_overlay_files_are_not_read_again() {
     std::fs::remove_file(repo.join("new/f8.txt")).unwrap();
     let fourth = store::sync(&mut store, &c).unwrap();
     assert_eq!((fourth.files_read, fourth.overlay), (0, 49));
+}
+
+/// Writes `content` to `path` in `repo`, its modification time set to `secs` seconds ago
+/// (outside the sync's racy window when more than 2).
+fn write_aged(repo: &Path, path: &str, content: &str, secs: u64) {
+    write(repo, path, content);
+    age(repo, path, secs);
+}
+
+/// Sets the modification time of `path` in `repo` to `secs` seconds ago.
+fn age(repo: &Path, path: &str, secs: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(repo.join(path))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// The size and modification time sync kept with the overlay row of `path`.
+fn kept_stat(store: &Store, c: &Checkout, path: &str) -> Option<git::Stat> {
+    let id = store.worktree_id(&c.root).unwrap().unwrap();
+    store::overlay_stat(store, id, path).unwrap()
+}
+
+/// `path`'s size and modification time on disk.
+fn stat_now(repo: &Path, path: &str) -> Option<git::Stat> {
+    git::file_stat(&repo.join(path))
+}
+
+/// Third look Y1: a modified tracked file rewritten with the same size and modification time
+/// takes the blob id git's status computed, not the hash kept with the unchanged stat.
+#[test]
+fn a_same_stat_rewrite_of_a_modified_tracked_file_is_seen() {
+    let (dir, repo) = setup("same-stat", &[("a.txt", "one\n")]);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    store::sync(&mut store, &c).unwrap();
+    write_aged(&repo, "a.txt", "AAAA\n", 60);
+    store::sync(&mut store, &c).unwrap();
+    assert_eq!(effective(&store, &c)["a.txt"], hash_object(&repo, "a.txt"));
+    let mtime = std::fs::metadata(repo.join("a.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    write(&repo, "a.txt", "BBBB\n");
+    std::fs::File::options()
+        .write(true)
+        .open(repo.join("a.txt"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let s = store::sync(&mut store, &c).unwrap();
+    assert!(s.changed, "{s:?}");
+    assert_eq!(effective(&store, &c)["a.txt"], hash_object(&repo, "a.txt"));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Third look Y1, Y2: a modified tracked file edited again is seen, and neither edit makes the
+/// sync read the file: git's status already hashed it. Unchanged, it is not read either.
+#[test]
+fn a_modified_tracked_file_takes_the_hash_of_git_status() {
+    let (dir, repo) = setup("modified-twice", &[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    store::sync(&mut store, &c).unwrap();
+    write_aged(&repo, "a.txt", "one changed\n", 60);
+    let first = store::sync(&mut store, &c).unwrap();
+    assert_eq!((first.files_read, first.overlay), (0, 1));
+    assert_eq!(effective(&store, &c)["a.txt"], hash_object(&repo, "a.txt"));
+    assert_eq!(kept_stat(&store, &c, "a.txt"), stat_now(&repo, "a.txt"));
+    let again = store::sync(&mut store, &c).unwrap();
+    assert!(!again.changed && again.files_read == 0, "{again:?}");
+    write_aged(&repo, "a.txt", "one changed twice\n", 30);
+    let second = store::sync(&mut store, &c).unwrap();
+    assert!(second.changed && second.files_read == 0, "{second:?}");
+    assert_eq!(effective(&store, &c)["a.txt"], hash_object(&repo, "a.txt"));
+    assert_eq!(kept_stat(&store, &c, "a.txt"), stat_now(&repo, "a.txt"));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Third look Y1: a `.gitattributes` rule added while a file is modified changes the blob git
+/// would store for it, with no change to the file.
+#[test]
+fn a_gitattributes_change_while_modified_updates_the_hash() {
+    let (dir, repo) = setup("attributes", &[("a.txt", "alpha\nbeta\n")]);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    store::sync(&mut store, &c).unwrap();
+    write_aged(&repo, "a.txt", "alpha\r\nBETA\r\n", 60);
+    store::sync(&mut store, &c).unwrap();
+    let crlf = hash_object(&repo, "a.txt");
+    assert_eq!(effective(&store, &c)["a.txt"], crlf);
+    write(&repo, ".gitattributes", "* text eol=lf\n");
+    store::sync(&mut store, &c).unwrap();
+    let lf = hash_object(&repo, "a.txt");
+    assert_ne!(lf, crlf);
+    assert_eq!(effective(&store, &c)["a.txt"], lf);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Third look Y3: a modified tracked file or an untracked one touched with its content unchanged
+/// is no change of the view; its row gets the new stat.
+#[test]
+fn a_touch_without_a_content_change_is_no_change() {
+    let (dir, repo) = setup("touch", &[("a.txt", "one\n")]);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    store::sync(&mut store, &c).unwrap();
+    write_aged(&repo, "a.txt", "one changed\n", 60);
+    write_aged(&repo, "new.txt", "new\n", 60);
+    assert!(store::sync(&mut store, &c).unwrap().changed);
+    for path in ["a.txt", "new.txt"] {
+        age(&repo, path, 30);
+    }
+    let s = store::sync(&mut store, &c).unwrap();
+    assert!(!s.changed, "{s:?}");
+    assert_eq!(s.files_read, 1, "only the untracked file is hashed again");
+    for path in ["a.txt", "new.txt"] {
+        assert_eq!(kept_stat(&store, &c, path), stat_now(&repo, path), "{path}");
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Third look Y4: a stat whose modification time is within 2 s of the sync's start is not kept
+/// (a write in the same tick could hide behind it); a later sync keeps it, which is no change.
+#[test]
+fn a_stat_from_the_racy_window_is_not_kept() {
+    let (dir, repo) = setup("racy", &[("a.txt", "one\n")]);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    store::sync(&mut store, &c).unwrap();
+    write(&repo, "a.txt", "one changed\n");
+    write(&repo, "new.txt", "new\n");
+    store::sync(&mut store, &c).unwrap();
+    assert_eq!(kept_stat(&store, &c, "a.txt"), None);
+    assert_eq!(kept_stat(&store, &c, "new.txt"), None);
+    assert_eq!(effective(&store, &c)["a.txt"], hash_object(&repo, "a.txt"));
+    for path in ["a.txt", "new.txt"] {
+        age(&repo, path, 10);
+    }
+    let s = store::sync(&mut store, &c).unwrap();
+    assert!(!s.changed, "{s:?}");
+    for path in ["a.txt", "new.txt"] {
+        assert_eq!(kept_stat(&store, &c, path), stat_now(&repo, path), "{path}");
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Run with `cargo test --release --test store -- --ignored --nocapture`.
@@ -543,6 +699,8 @@ fn sync_timing_with_a_huge_untracked_folder() {
     for j in 0..30 {
         write_many(&repo, &format!("work/w{j}"), 10);
     }
+    // Past the racy window, so the first sync keeps the stats (Y4).
+    std::thread::sleep(Duration::from_secs(3));
     let c = git::discover(&repo).unwrap();
     let mut store = open_store(&dir);
 
@@ -562,6 +720,56 @@ fn sync_timing_with_a_huge_untracked_folder() {
         (301, 300, 300)
     );
     assert_eq!((second.overlay, second.files_read), (300, 0));
+}
+
+/// The third look's case (Y2): 10,000 modified tracked 2.4 KB files and one modified 64 MB file.
+/// Run with `cargo test --release --test store -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn sync_timing_with_many_modified_files() {
+    let (dir, repo) = setup("modified", &[("seed.txt", "seed\n")]);
+    let line = "x".repeat(79) + "\n";
+    let body = line.repeat(30);
+    for i in 0..10_000 {
+        write(&repo, &format!("m{}/f{i}.txt", i % 100), &body);
+    }
+    let big = line.repeat((64 << 20) / line.len());
+    write(&repo, "big.txt", &big);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "many"]);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    store::sync(&mut store, &c).unwrap();
+    for i in 0..10_000 {
+        write(
+            &repo,
+            &format!("m{}/f{i}.txt", i % 100),
+            &(body.clone() + "edited\n"),
+        );
+    }
+    write(&repo, "big.txt", &(big.clone() + "edited\n"));
+    // Past the racy window, as files an agent edited a while ago are.
+    std::thread::sleep(Duration::from_secs(3));
+    let mut timed = |what: &str| {
+        let t = std::time::Instant::now();
+        let s = store::sync(&mut store, &c).unwrap();
+        println!(
+            "{what}: {} ms (files read {})",
+            t.elapsed().as_millis(),
+            s.files_read
+        );
+        s
+    };
+    assert_eq!(timed("first after editing all").overlay, 10_001);
+    for _ in 0..3 {
+        timed("steady");
+    }
+    write(&repo, "m7/f7.txt", &(body.clone() + "edited twice\n"));
+    timed("one more file edited");
+    write(&repo, "big.txt", &(big + "edited twice\n"));
+    timed("the 64 MB file edited");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A trace value of the sync, e.g. `count_dirs`.
