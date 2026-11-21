@@ -53,7 +53,7 @@ You need Rust (1.90 or newer, through rustup) and a C compiler: the Visual Studi
 cargo install --locked --path .    # builds and copies beacon to ~/.cargo/bin
 ```
 
-Step by step for each system, updating, and removing it: [docs/install.md](docs/install.md#1-build-and-install).
+Step by step for each system, updating, and removing it: [docs/install.md](docs/install.md#1-build-and-install). Already running Beacon? [docs/upgrading.md](docs/upgrading.md) says what to check when you install a newer build (`beacon --version` tells which one you have).
 
 ## Quick start
 
@@ -86,11 +86,13 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | `beacon init`, `beacon doctor` | Set a repo up; check the setup |
 | `beacon repo list`, `add`, `remove`, `pause`, `resume`, ... | The repos Beacon tracks: add, remove, pause and resume them, see their worktrees, edit what is left out |
 | `beacon ui` | Opens the page: repos, statistics, the Graph tab. Other computers on the local network can open it read-only, with the second link it prints (the LAN address, same token) ([docs/ui.md](docs/ui.md#on-the-lan)) |
-| `beacon index`, `beacon status` | Refresh the index for the current worktree; show what it holds |
+| `beacon index`, `beacon status [--json]` | Refresh the index for the current worktree; show what it holds (`--json`: version, build, daemon and repo state) |
+| `beacon --version` | The version and the commit the program was built from |
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
 | `beacon brief <text>` | What the pre-tool hook appends to a subagent's prompt that says this: the files and symbols it names that Beacon knows |
-| `beacon run -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail |
-| `beacon ledger` | Calls and tokens served, by tool and by session |
+| `beacon run [--timeout <s>] [--json] -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail; `--timeout` ends it and everything it started |
+| `beacon ledger [--session <id>] [--since <time>] [--json]` | Calls and tokens served, by tool and by session |
+| `beacon impact --changed [--base <rev>] [--json]`, `beacon note --list [--branch] [--since] [--json]` | The change against `HEAD` or any revision, symbol by symbol with users and tests; the repo's notes. With `--json`, the machine-readable answers Dashboard reads ([decision 0050](docs/decisions/0050-json-for-dashboard.md)) |
 | `beacon graph modules\|module\|file\|symbol\|find\|map\|changed ... [--json]` | The current worktree's module, file and symbol graphs: which module imports and uses which, a file's symbols and importers, what a symbol uses and what uses it, every file with its imports, and the files changed against `HEAD` |
 | `beacon stats overview\|activity\|baseline\|bench\|misses [--days N] [--repo R] [--json]` | The figures behind the page's statistics tabs: what Beacon holds, how it was used, the newest baseline, benchmark and misses reports |
 | `beacon misses [--days N] [--repo R] [--logs <dir>]` | From the session logs: searches for names Beacon knows, whole reads of large indexed files, repeat reads, `locate` answers not followed, and how much sessions in tracked repos used Beacon |
@@ -114,6 +116,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | Doc | For |
 | --- | --- |
 | [docs/install.md](docs/install.md) | Building and installing on Windows and Linux, setting Beacon up for a repo, updating and removing it |
+| [docs/upgrading.md](docs/upgrading.md) | Upgrading an existing install: the steps around each update and what changes, version by version |
 | [docs/profile.md](docs/profile.md) | The profile file, key by key |
 | [docs/ui.md](docs/ui.md) | The repo list, `beacon repo`, the page from `beacon ui` and who may use it (this machine; the LAN read-only) |
 | [docs/architecture.md](docs/architecture.md) | How each part works and what is stored where |

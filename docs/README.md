@@ -10,6 +10,7 @@
 | [profile.md](profile.md) | The per-repo profile file: its keys, where it is looked up, and the three module adapters |
 | [ui.md](ui.md) | The repo list (active, paused, unlisted), `beacon repo`, and the page from `beacon ui` with its access rules |
 | [install.md](install.md) | Building and installing on Windows and Linux (what you need, updating), setting Beacon up for a repo with `beacon init` and what it asks, `beacon doctor`, how to remove it |
+| [upgrading.md](upgrading.md) | Upgrading an existing install: which build you have (`beacon --version`), the steps around each update, and what changes underneath, version by version (state file steps, index rebuilds, when `beacon init` is needed, the read gate) |
 | [decisions/](decisions/) | Decision records, one file per decision (below) |
 
 The behaviour Beacon is meant to have is specified outside this repo, in the doc "Beacon spec v1". The docs here cover what has been built and decided since.

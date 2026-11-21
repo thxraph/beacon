@@ -250,6 +250,21 @@ Found sound by H: the hook never breaks a call (exit 0, empty stderr, at most on
 
 Result of the third audit: 68 findings and 2 seen outside the areas; 66 fixed, each bug with a test or page check that failed first. Left: M10 (records copied across transcript files: no evidence that they occur), W22a and W23 (above). Not fixed and known: `impact --changed` still runs under the daemon's one lock; a `tsconfig` that `never_index` matches is still read for its aliases; `beacon baseline` still writes its report in place and parses old files. Not done at all: the hook in a real Claude Code session, the page in a visible browser by a person, an integrated GPU.
 
+## After the third audit
+
+Built on the user's requests from 2026-11-16 on, each wave audited (reviewers, fixes, a second look, a third where a fix touched more than its finding) and checked on both systems before it was installed. The decisions hold the detail and what each audit left; [handoff.md](handoff.md) has the session-by-session record. From 2026-11-21 the Cargo version is raised at each install; [upgrading.md](upgrading.md) says what each version changes for an existing install.
+
+| Built | Decisions | Installed | Status |
+| --- | --- | --- | --- |
+| Rust, Python and Shell symbols; the Languages section | [0036](decisions/0036-rust-symbols.md), [0037](decisions/0037-python-symbols.md), [0038](decisions/0038-shell-symbols.md) | 2026-11-16 | Done |
+| The daemon outlives sessions; the page keeps its address | [0039](decisions/0039-daemon-outlives-sessions-and-stable-page.md) | 2026-11-17 | Done |
+| PHP symbols; imports and uses for Rust, Python and PHP (fourth to sixth audits) | [0040](decisions/0040-php-symbols.md), [0041](decisions/0041-imports-and-uses-for-more-languages.md) | 2026-11-17, 2026-11-18 | Done |
+| The CLAUDE.md section `init` offers; the page read-only on the LAN | [0042](decisions/0042-offer-the-claude-md-section.md), [0043](decisions/0043-page-read-only-on-the-lan.md) | 2026-11-18 | Done |
+| Answers for the caller's worktree; lenient answers; the ranking score; the whole-read note (seventh audit) | [0044](decisions/0044-answer-for-the-callers-worktree.md), [0045](decisions/0045-lenient-answers.md), [0046](decisions/0046-ranking-score.md) | 2026-11-20 | Done |
+| The untracked walk only after writes; agents without Beacon's tools; short words; parent-folder paths (eighth audit) | [0047](decisions/0047-untracked-walk-after-writes.md) | 2026-11-20 | Done |
+| The read gate (ninth audit, second and third looks); the hook's start-up measured | [0048](decisions/0048-read-gate.md), [0049](decisions/0049-hook-start-up.md) | 2026-11-21 | Done |
+| JSON output for Dashboard, `impact --changed --base`, `run --timeout`, `beacon --version` (tenth audit, second look); version 0.2.0 | [0050](decisions/0050-json-for-dashboard.md) | 2026-11-21 | Done |
+
 ## What was learned about monorepo
 
 The spec's draft profile was checked against the repo on 2026-11-13.

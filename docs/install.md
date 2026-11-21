@@ -39,7 +39,7 @@ Copy-Item target\release\beacon.exe "$b\beacon.exe"
 beacon ui --no-open                              # starts the new daemon and its page
 ```
 
-Delete `beacon.old.exe` once the sessions that started before the update have ended (Windows refuses while one still runs it; if one already exists, delete it or pick another name). Clients compare the program file's stamp, so running sessions switch to the new daemon on their next call. Each update may change the index format; the index then rebuilds itself on the next call in each repo (`beacon repo sync <folder>` does it now). An update may also change the hooks Beacon installs; run `beacon doctor` after it, and `beacon init` in a repo when it names it (since decision 0044, the `PreToolUse` matcher also covers Beacon's own tools).
+Before and after an update, [upgrading.md](upgrading.md) says what to check and what changes for your version. Delete `beacon.old.exe` once the sessions that started before the update have ended (Windows refuses while one still runs it; if one already exists, delete it or pick another name). Clients compare the program file's stamp, so running sessions switch to the new daemon on their next call. Each update may change the index format; the index then rebuilds itself on the next call in each repo (`beacon repo sync <folder>` does it now). An update may also change the hooks Beacon installs; run `beacon doctor` after it, and `beacon init` in a repo when it names it (since decision 0044, the `PreToolUse` matcher also covers Beacon's own tools).
 
 **The firewall.** The page that `beacon ui` serves also answers other computers on the local network, read-only. Windows Defender Firewall drops them until a rule allows the port; [ui.md](ui.md#on-the-lan) has the command to run as administrator. Nothing else needs a rule: the daemon's own connection is a local named pipe.
 
@@ -64,7 +64,7 @@ Delete `beacon.old.exe` once the sessions that started before the update have en
 
    The program is now `~/.cargo/bin/beacon`.
 
-**Updating on Linux.** Linux can replace a running program, so `git pull`, `beacon daemon --stop` and `cargo install --locked --path .` are enough; open sessions keep the old file until they end, and their next call starts the new daemon. The page: with no firewall in the way it answers other computers on the private network read-only (only private addresses and this machine's own links count as the LAN, so a machine with a public address does not serve it to the internet); with `ufw`, `sudo ufw allow <port>/tcp` opens the port `beacon ui` prints.
+**Updating on Linux.** Linux can replace a running program, so `git pull`, `beacon daemon --stop` and `cargo install --locked --path .` are enough; open sessions keep the old file until they end, and their next call starts the new daemon. Run `beacon status` once afterwards and see [upgrading.md](upgrading.md) for what changes with your version. The page: with no firewall in the way it answers other computers on the private network read-only (only private addresses and this machine's own links count as the LAN, so a machine with a public address does not serve it to the internet); with `ufw`, `sudo ufw allow <port>/tcp` opens the port `beacon ui` prints.
 
 ### Without installing
 
