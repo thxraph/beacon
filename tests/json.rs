@@ -606,6 +606,65 @@ fn impact_changed_json_splits_a_long_run_into_commands_of_8000_characters() {
     assert_eq!(lines[0].matches(".test.ts").count(), 20, "{text}");
 }
 
+/// Decision 0051: a changed method's `users` hold the method calling it through `this`, and the
+/// caller's `uses` the methods it reaches through `this` and `super`.
+#[test]
+fn impact_changed_json_lists_users_through_this_and_super() {
+    const TURNS: &str = "import { Base } from './base';
+
+export class Turns extends Base {
+  handle(n: number) {
+    return this.restartReason(n) + super.start();
+  }
+  restartReason(n: number) {
+    return n;
+  }
+}
+";
+    let (_dir, repo, home) = setup(
+        "this_uses",
+        &[
+            (
+                "src/base.ts",
+                "export class Base {\n  start() {\n    return 1;\n  }\n}\n",
+            ),
+            ("src/turns.ts", TURNS),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    write(
+        &repo,
+        "src/turns.ts",
+        &TURNS
+            .replace("return n;", "return n + 1;")
+            .replace("this.restartReason(n) +", "this.restartReason(n) * 2 +"),
+    );
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["symbols"],
+        json!([
+            {
+                "path": "src/turns.ts", "name": "Turns.handle", "kind": "method",
+                "change": "modified", "lines": [4, 6], "signature": "handle(n: number)",
+                "signature_changed": false,
+                "uses": [
+                    {"path": "src/base.ts", "name": "Base.start"},
+                    {"path": "src/turns.ts", "name": "Turns.restartReason"}
+                ],
+                "users": [], "users_truncated": false
+            },
+            {
+                "path": "src/turns.ts", "name": "Turns.restartReason", "kind": "method",
+                "change": "modified", "lines": [7, 9], "signature": "restartReason(n: number)",
+                "signature_changed": false, "uses": [],
+                "users": [{"path": "src/turns.ts", "name": "Turns.handle", "lines": [4, 6]}],
+                "users_truncated": false
+            }
+        ])
+    );
+}
+
 /// The uses cap alone sets `truncated` (tenth audit I5).
 #[test]
 fn impact_changed_json_cuts_the_uses_at_100() {

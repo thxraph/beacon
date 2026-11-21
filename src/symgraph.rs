@@ -295,6 +295,8 @@ impl SymbolGraph {
         for f in 0..g.files.len() {
             let u = data.uses[f];
             let count = g.files[f].symbols.len();
+            let class_members =
+                crate::imports::of(&g.files[f].path).is_some_and(|l| l.class_members());
             // Per binding, by the symbol it applies to (none: the whole file) and local name (its
             // index in the row's strings): the node a bare use reaches, and the file it names.
             type Bound = (Option<u32>, Option<usize>, bool);
@@ -366,6 +368,21 @@ impl SymbolGraph {
                             .find_map(|&(_, h)| data.find_top(&mut state, h, u.str(us.name))),
                     },
                 };
+                // A member of a class (TypeScript's `this.m`, `super.m`, `C.m`; decision 0051):
+                // the class's methods of that name, else nothing.
+                if class_members
+                    && let Some(m) = us.member
+                    && !binding.is_some_and(|b| b.2)
+                {
+                    if let Some(to) = to {
+                        data.class_methods(to, u.str(m), |t| {
+                            if t != from {
+                                edges.push((from, t));
+                            }
+                        });
+                    }
+                    continue;
+                }
                 if let Some(to) = to
                     && to != from
                 {
@@ -544,6 +561,37 @@ impl<'a> Data<'a> {
         let n = self.graph.node(id);
         n.symbol
             .is_some_and(|k| self.graph.files[n.file].symbol(k).kind == "function")
+    }
+
+    /// Each method named `member` of the class the node `id` stands for: the class itself, or the
+    /// first top-level class of its name in its file (`interface C` merged with `class C`). A
+    /// getter and its setter are both.
+    fn class_methods(&self, id: u32, member: &str, mut edge: impl FnMut(u32)) {
+        let n = self.graph.node(id);
+        let Some(k) = n.symbol else { return };
+        let f = &self.graph.files[n.file];
+        let s = f.symbol(k);
+        if s.parent.is_some() {
+            return;
+        }
+        let class = match s.kind.as_str() {
+            "class" => Some(k),
+            _ => f
+                .symbols()
+                .position(|x| x.parent.is_none() && x.kind == "class" && x.name == s.name),
+        };
+        let Some(c) = class else { return };
+        let name = f.symbol(c).name.as_str();
+        // A class's methods follow it.
+        for j in c + 1..f.symbols.len() {
+            let x = f.symbol(j);
+            if x.parent.as_deref() != Some(name) {
+                break;
+            }
+            if x.kind == "method" && x.name == member {
+                edge(self.graph.symbol_node(n.file, j));
+            }
+        }
     }
 
     /// The graph file a specifier written in `from` names, as the import graph resolved it, and

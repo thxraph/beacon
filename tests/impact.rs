@@ -687,7 +687,7 @@ fn symbols_project() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages";
 
 #[test]
 fn a_symbol_defined_in_two_files() {
@@ -713,7 +713,7 @@ nothing uses it and no test covers it"
     assert_eq!(
         ask(&store, &c, &r, &graph, "Wallet.total"),
         format!(
-            "approximate: users of its class that mention total; {RESOLVED}
+            "approximate: users of its class that mention total, and its uses through this, super and the class's name; {RESOLVED}
 src/money.ts:11-13  Wallet.total(): number  [{money}]
 1 use in 1 file:
   src/pay.ts:2-2  t
@@ -985,6 +985,133 @@ fn a_method_is_not_its_own_user_and_names_match_whole() {
         make.contains("\n2 uses in 2 files:\n  src/svc.ts:5-7  Svc.run\n  src/use.ts:5-7  prune"),
         "{make}"
     );
+}
+
+/// A class calling its own methods through `this`, and its base class's through `super`,
+/// across an import (decision 0051).
+fn turns_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "src/base.ts",
+            "export class Base {
+  start() {
+    return 1;
+  }
+}
+",
+        ),
+        (
+            "src/turns.ts",
+            "import { Base } from './base';
+
+export function restartReason(n: number) {
+  return n;
+}
+
+export class Turns extends Base {
+  handle(n: number) {
+    const later = () => this.restartReason(n);
+    return later() + super.start();
+  }
+  restartReason(n: number) {
+    return restartReason(n) + 1;
+  }
+  nested() {
+    function inner() {
+      return this.restartReason(1);
+    }
+    return inner;
+  }
+  missing() {
+    return this.notDeclared() + super.notInBase();
+  }
+}
+",
+        ),
+        (
+            "src/app.ts",
+            "import { Turns } from './turns';\nexport function boot() {\n  return new Turns().handle(1);\n}\n",
+        ),
+        (
+            "src/turns.test.ts",
+            "import { Turns } from './turns';\ntest('t', () => new Turns().missing());\n",
+        ),
+    ]
+}
+
+#[test]
+fn methods_used_through_this_and_super() {
+    let (_dir, root, home) = setup("this_uses", &turns_project());
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    let turns = &git(&root, &["hash-object", "src/turns.ts"])[..7];
+    let base = &git(&root, &["hash-object", "src/base.ts"])[..7];
+    let approximate = |name: &str| {
+        format!(
+            "approximate: users of its class that mention {name}, and its uses through this, super and the class's name; {RESOLVED}"
+        )
+    };
+    // Through `this` in an arrow function; not from the nested function's `this`.
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "Turns.restartReason"),
+        format!(
+            "{}
+src/turns.ts:12-14  Turns.restartReason(n: number)  [{turns}]
+1 use in 1 file:
+  src/turns.ts:8-11  Turns.handle
+tests to run (1):
+  src/turns.test.ts  same name",
+            approximate("restartReason")
+        )
+    );
+    // `super.start()` reaches the base class's method across the import; `Turns` is there by
+    // the approximate rule (it uses `Base` and its lines mention `start`).
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "Base.start"),
+        format!(
+            "{}
+src/base.ts:2-4  Base.start()  [{base}]
+2 uses in 1 file:
+  src/turns.ts:7-24  Turns
+  src/turns.ts:8-11  Turns.handle
+tests to run (1):
+  src/turns.test.ts  imports a user",
+            approximate("start")
+        )
+    );
+    // The function of the same name is used by the method that calls it, not by `this.…`.
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "restartReason"),
+        format!(
+            "{RESOLVED}
+src/turns.ts:3-5  function restartReason(n: number)  [{turns}]
+1 use in 1 file:
+  src/turns.ts:12-14  Turns.restartReason
+tests to run (1):
+  src/turns.test.ts  same name"
+        )
+    );
+    // The approximate users stay: `boot` uses the class and mentions `handle`.
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "Turns.handle"),
+        format!(
+            "{}
+src/turns.ts:8-11  Turns.handle(n: number)  [{turns}]
+1 use in 1 file:
+  src/app.ts:2-4  boot
+tests to run (1):
+  src/turns.test.ts  same name",
+            approximate("handle")
+        )
+    );
+    // A member the class does not declare, and one its base does not: nothing.
+    let missing = ask(&store, &c, &repo, &graph, "Turns.missing");
+    assert!(
+        missing.contains("\n1 use in 1 file, 1 of them tests:\n  src/turns.test.ts\n"),
+        "{missing}"
+    );
+    let nested = ask(&store, &c, &repo, &graph, "Turns.nested");
+    assert!(nested.contains("\nnothing uses it"), "{nested}");
 }
 
 // --- The uncommitted change (`impact --changed`) ---
@@ -1502,7 +1629,7 @@ fn typescript_answers_are_pinned_r7() {
             .unwrap()
             .to_string()
     };
-    const SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages";
+    const SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages";
     assert_eq!(
         ask("web/src/money.ts"),
         "web/src/money.ts
@@ -1530,7 +1657,7 @@ run: vitest run web/src/money.test.ts web/src/cart.spec.ts"
     assert_eq!(
         ask("Cart.total"),
         format!(
-            "approximate: users of its class that mention total; {SEEN}
+            "approximate: users of its class that mention total, and its uses through this, super and the class's name; {SEEN}
 web/src/cart.ts:3-5  Cart.total(): string  [e8b2be1]
 1 use in 1 file, 1 of them tests:
   web/src/cart.spec.ts

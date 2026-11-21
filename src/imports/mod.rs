@@ -51,11 +51,23 @@ impl Imports {
         }
     }
 
+    /// Whether a use with a member on a name that is no namespace stands for a method of the
+    /// class the name reaches (TypeScript's `this.m`, `super.m`, `C.m`; decision 0051), so a
+    /// method has resolved users. For the others the member of such a use is not looked at.
+    pub fn class_members(self) -> bool {
+        match self {
+            Imports::TypeScript => true,
+            Imports::Rust => false,
+            Imports::Python => false,
+            Imports::Php => false,
+        }
+    }
+
     /// The first line of `impact <symbol>`: what the answer is based on and what it cannot see.
     pub fn seen(self) -> &'static str {
         match self {
             Imports::TypeScript => {
-                "from resolved imports and re-exports; not seen: uses through an instance or object, aliases not in a tsconfig or jsconfig, external packages"
+                "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages"
             }
             Imports::Rust => {
                 "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates"

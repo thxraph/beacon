@@ -46,6 +46,10 @@ Off, no read is held back: a whole read of a large indexed file gets the outline
 
 **Nothing to migrate.** A `repos.toml` or a profile without the key keeps the gate on, as in 0.2.0. Going back to 0.2.0 after setting either key: remove it first, since 0.2.0 refuses a list or a profile with a key it does not know.
 
+## From 0.2.1 to 0.2.2
+
+**Every index rebuilds once.** In TypeScript and JavaScript, a method called through `this` or `super` (or a class's static method through its name) now counts as used by the method calling it ([decision 0051](decisions/0051-this-and-super-uses.md)), so `impact Class.method`, `impact --changed` and the graph list those users. The index format went from 16 to 17 for it: each repo's index rebuilds itself on its first call with the new build (a large repo takes 15 to 25 seconds once; `beacon repo sync <folder>` does it right away). Nothing else to do.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

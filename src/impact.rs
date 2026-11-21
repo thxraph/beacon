@@ -537,6 +537,10 @@ pub fn impact_with(
             .join("\n");
         first = if resolved {
             seen
+        } else if langs.iter().any(|l| l.class_members()) {
+            format!(
+                "approximate: users of its class that mention {name}, and its uses through this, super and the class's name; {seen}"
+            )
         } else {
             format!("approximate: users of its class that mention {name}; {seen}")
         };
@@ -1568,6 +1572,11 @@ fn node_section(
                 None => mentions(text, name),
             }
         });
+        // Its own resolved users (TypeScript's `this.m()`, `super.m()`, `C.m()`; decision 0051);
+        // a method of another language has none.
+        users.extend(sg.used_by(id));
+        users.sort_unstable();
+        users.dedup();
     }
     Ok(symbol_section(
         head, &gf.path, files, graph, sg, test_code, users,

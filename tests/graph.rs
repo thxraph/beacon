@@ -244,6 +244,110 @@ fn each_use_resolves_through_bindings_and_re_exports() {
     );
 }
 
+/// Decision 0051: `this.m`, `super.m` and `C.m` reach the class's methods of that name.
+#[test]
+fn members_through_this_super_and_the_class_name_reach_methods() {
+    let files = [
+        (
+            "src/base.ts",
+            "export class Base {\n  start() {\n    return 1;\n  }\n}\nexport function start() {\n  return 0;\n}\n",
+        ),
+        (
+            "src/shape.ts",
+            "import { Base } from './base';
+export interface Shape {
+  area(): number;
+}
+export class Shape extends Base {
+  scale = this.unit();
+  unit() {
+    return 1;
+  }
+  get size() {
+    return this.area();
+  }
+  set size(v: number) {
+    this.area();
+  }
+  area() {
+    return this.size + super.start() + Shape.make();
+  }
+  static make() {
+    return this.build();
+  }
+  static build() {
+    return 2;
+  }
+}
+class Local {
+  run() {}
+}
+export class Child extends Local {
+  run() {
+    return super.run() + this.size;
+  }
+}
+",
+        ),
+        (
+            "src/plain.js",
+            "export default class {\n  first() {\n    return this.second();\n  }\n  second() {}\n}\n",
+        ),
+    ];
+    let (_dir, repo, home) = setup("members", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    // The node of `Class.name` (the first of the name) in `path`.
+    let method = |path: &str, class: &str, name: &str| {
+        let i = sg.file_of(path).expect(path);
+        let k = sg.files()[i]
+            .symbols()
+            .position(|s| s.name == name && s.parent.as_deref() == Some(class))
+            .expect(name);
+        sg.symbol_node(i, k)
+    };
+    let labels = |ids: &[u32]| ids.iter().map(|&t| label(&sg, t)).collect::<Vec<_>>();
+    let shape = |name: &str| labels(sg.uses(method("src/shape.ts", "Shape", name)));
+    // A field initializer is the class's; `interface Shape` before the class changes nothing.
+    let i = sg.file_of("src/shape.ts").unwrap();
+    let class = sg.files()[i]
+        .symbols()
+        .position(|s| s.name == "Shape" && s.kind == "class")
+        .unwrap();
+    assert_eq!(
+        labels(sg.uses(sg.symbol_node(i, class))),
+        ["src/base.ts#Base", "src/shape.ts#Shape.unit"]
+    );
+    // A read of an accessor reaches the getter and the setter; `Shape.make()` is a use of the
+    // class too.
+    assert_eq!(shape("size"), ["src/shape.ts#Shape.area"]);
+    assert_eq!(
+        shape("area"),
+        [
+            "src/base.ts#Base.start",
+            "src/shape.ts#Shape",
+            "src/shape.ts#Shape.size",
+            "src/shape.ts#Shape.size",
+            "src/shape.ts#Shape.make"
+        ]
+    );
+    // Static methods through `this` and through the class's name.
+    assert_eq!(shape("make"), ["src/shape.ts#Shape.build"]);
+    // `super.run()` of a class of the file; `this.size` is no member of `Child`.
+    assert_eq!(
+        labels(sg.uses(method("src/shape.ts", "Child", "run"))),
+        ["src/shape.ts#Local.run"]
+    );
+    // JavaScript, an anonymous default class.
+    assert_eq!(
+        labels(sg.uses(method("src/plain.js", "default", "first"))),
+        ["src/plain.js#default.second"]
+    );
+    // The function `start` is not reached by `super.start()`.
+    let base = sg.file_of("src/base.ts").unwrap();
+    assert!(sg.used_by(sg.symbol_node(base, 2)).is_empty());
+}
+
 #[test]
 fn a_dynamic_import_inside_a_symbol_binds_the_name_there_only() {
     let files = [

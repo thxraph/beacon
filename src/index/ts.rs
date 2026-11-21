@@ -3,7 +3,7 @@
 use super::uses::{Binding, Export, Use, Uses};
 use super::{Extracted, Symbol, first_line, node_text, tidy};
 use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, Tree};
+use tree_sitter::{Node, Tree, TreeCursor};
 
 pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
     let statements = statements(tree.root_node());
@@ -602,18 +602,46 @@ fn references(
     if wanted.is_empty() && owned.is_empty() {
         return Vec::new();
     }
+    // The methods each stored class declares, by the class's position (they follow it), and the
+    // first class of each name (decision 0051).
+    let mut methods: HashMap<u32, HashSet<&str>> = HashMap::new();
+    let mut classes: HashMap<&str, u32> = HashMap::new();
+    let mut class_at: Option<u32> = None;
+    for (k, s) in out.symbols.iter().enumerate() {
+        match (&s.parent, s.kind) {
+            (None, "class") => {
+                class_at = Some(k as u32);
+                classes.entry(s.name.as_str()).or_insert(k as u32);
+            }
+            (None, _) => class_at = None,
+            (Some(_), "method") => {
+                if let Some(c) = class_at {
+                    methods.entry(c).or_default().insert(s.name.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
     let mut found: Vec<Use> = Vec::new();
+    // Members of a class through `this` and `super`: no name a symbol declares hides them.
+    let mut members: Vec<Use> = Vec::new();
     let mut declared: HashMap<Option<u32>, HashSet<String>> = HashMap::new();
     // Declaration names, not references.
     let mut skip: HashSet<usize> = HashSet::new();
     // (depth, owner) of the symbols the walk is inside.
     let mut stack: Vec<(usize, u32)> = Vec::new();
+    // What `this` is in each function and class the walk is inside; an arrow function keeps the
+    // outer one.
+    let mut this_at: Vec<This> = Vec::new();
     let mut cursor = root.walk();
     let mut depth = 0usize;
     loop {
         let node = cursor.node();
         while stack.last().is_some_and(|(d, _)| *d >= depth) {
             stack.pop();
+        }
+        while this_at.last().is_some_and(|t| t.0 >= depth) {
+            this_at.pop();
         }
         let is_owner = match out.owners.get(&node.id()) {
             Some(&o) => {
@@ -623,6 +651,26 @@ fn references(
             None => false,
         };
         let owner = stack.last().map(|(_, o)| *o);
+        match node.kind() {
+            "function_declaration"
+            | "generator_function_declaration"
+            | "function_expression"
+            | "generator_function" => this_at.push((depth, false, None)),
+            "class_declaration" | "abstract_class_declaration" | "class" => {
+                let class = out
+                    .owners
+                    .get(&node.id())
+                    .copied()
+                    .filter(|&o| out.symbols[o as usize].kind == "class")
+                    .map(|o| (o, node));
+                this_at.push((depth, true, class));
+            }
+            // A method of an object literal; a class's sit two levels below it, in its body.
+            "method_definition" if !this_at.last().is_some_and(|t| t.1 && t.0 + 2 == depth) => {
+                this_at.push((depth, false, None))
+            }
+            _ => {}
+        }
         let mut descend = true;
         match node.kind() {
             "import_statement" | "export_clause" | "comment" | "string" => descend = false,
@@ -662,10 +710,59 @@ fn references(
                         } else {
                             None
                         };
+                        // `C.m`, `C` a class of the file that declares `m`: also a use of `C.m`.
+                        let bound = owner.is_some_and(|o| owned.contains_key(&(o, name.as_str())))
+                            || file_bound.contains(name.as_str());
+                        if !namespace
+                            && !bound
+                            && let Some(c) = classes.get(name.as_str())
+                            && let Some(m) = member_read(&mut cursor, src)
+                            && methods.get(c).is_some_and(|ms| ms.contains(m.as_str()))
+                        {
+                            found.push(Use {
+                                owner,
+                                name: name.clone(),
+                                member: Some(m),
+                            });
+                        }
                         found.push(Use {
                             owner,
                             name,
                             member,
+                        });
+                    }
+                }
+            }
+            // `this.m` and `super.m` inside a stored class (decision 0051).
+            "this" | "super" => {
+                if let Some(&(_, _, Some((c, class)))) = this_at.last()
+                    && let Some(m) = member_read(&mut cursor, src)
+                {
+                    let name = if node.kind() == "this" {
+                        methods
+                            .get(&c)
+                            .is_some_and(|ms| ms.contains(m.as_str()))
+                            .then(|| out.symbols[c as usize].name.clone())
+                    } else {
+                        // `extends B`: a binding that is no namespace, or a class of the file
+                        // that declares `m`.
+                        heritage(class, src).filter(|b| {
+                            match owner.and_then(|o| owned.get(&(o, b.as_str()))) {
+                                Some(&namespace) => !namespace,
+                                None if file_bound.contains(b.as_str()) => {
+                                    wanted.get(b) == Some(&false)
+                                }
+                                None => classes.get(b.as_str()).is_some_and(|k| {
+                                    methods.get(k).is_some_and(|ms| ms.contains(m.as_str()))
+                                }),
+                            }
+                        })
+                    };
+                    if let Some(name) = name {
+                        members.push(Use {
+                            owner,
+                            name,
+                            member: Some(m),
                         });
                     }
                 }
@@ -712,14 +809,17 @@ fn references(
             if !cursor.goto_parent() {
                 found.retain(|u| {
                     let hidden = declared.get(&u.owner).is_some_and(|d| d.contains(&u.name));
-                    // A name that stands for the very symbol using it.
-                    let itself = u.owner.is_some_and(|o| {
-                        first.get(u.name.as_str()) == Some(&o)
-                            && !owned.contains_key(&(o, u.name.as_str()))
-                            && !file_bound.contains(u.name.as_str())
-                    });
+                    // A name that stands for the very symbol using it (`C.m` inside the class
+                    // `C` still uses `m`).
+                    let itself = u.member.is_none()
+                        && u.owner.is_some_and(|o| {
+                            first.get(u.name.as_str()) == Some(&o)
+                                && !owned.contains_key(&(o, u.name.as_str()))
+                                && !file_bound.contains(u.name.as_str())
+                        });
                     !hidden && !itself
                 });
+                found.append(&mut members);
                 found.sort();
                 found.dedup();
                 return found;
@@ -742,6 +842,49 @@ fn member_of(node: Node, src: &[u8]) -> Option<String> {
         .child_by_field_name(field)
         .filter(|p| p.kind() != "private_property_identifier")
         .map(|p| node_text(src, p))
+}
+
+/// What `this` is from one function or class on: its depth in the walk, whether a class made
+/// it, and the stored class with its node (`None`: no class Beacon stores, or a function).
+type This<'t> = (usize, bool, Option<(u32, Node<'t>)>);
+
+/// The member read from the node at `cursor` when it is the object of `x.m`, `x?.m` or `x['m']`
+/// (a string literal): `m`, a `#private` name as written. Reaches the parent through the cursor
+/// (`Node::parent` walks down from the root) and leaves the cursor on the node.
+fn member_read(cursor: &mut TreeCursor, src: &[u8]) -> Option<String> {
+    if cursor.field_name() != Some("object") {
+        return None;
+    }
+    let id = cursor.node().id();
+    if !cursor.goto_parent() {
+        return None;
+    }
+    let parent = cursor.node();
+    cursor.goto_first_child();
+    while cursor.node().id() != id && cursor.goto_next_sibling() {}
+    match parent.kind() {
+        "member_expression" => parent
+            .child_by_field_name("property")
+            .map(|p| node_text(src, p)),
+        "subscript_expression" => string_value(parent.child_by_field_name("index")?, src),
+        _ => None,
+    }
+}
+
+/// The name a class `extends` when it is a plain name: `class C extends B` gives `B`.
+fn heritage(class: Node, src: &[u8]) -> Option<String> {
+    let mut cursor = class.walk();
+    let heritage = class
+        .named_children(&mut cursor)
+        .find(|n| n.kind() == "class_heritage")?;
+    let mut cursor = heritage.walk();
+    let extends = heritage
+        .named_children(&mut cursor)
+        .find(|n| n.kind() == "extends_clause")?;
+    extends
+        .child_by_field_name("value")
+        .filter(|v| v.kind() == "identifier")
+        .map(|v| node_text(src, v))
 }
 
 fn field_is(parent: Node, field: &str, node: Node) -> bool {

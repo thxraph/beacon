@@ -1480,6 +1480,82 @@ fn uses_in_jsx() {
     );
 }
 
+/// Decision 0051: `this.m`, `super.m` and `C.m` are uses of the class's name with the member,
+/// for members the class declares as methods; what `this` is follows the language.
+#[test]
+fn uses_through_this_and_super() {
+    let got = Extractor::default().extract("this_uses.ts", &fixture("this_uses.ts"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("restartReason", None),
+            ("Turns", None),
+            ("handle", Some("Turns")),
+            ("restartReason", Some("Turns")),
+            ("describe", Some("Turns")),
+            ("optional", Some("Turns")),
+            ("quoted", Some("Turns")),
+            ("later", Some("Turns")),
+            ("#secret", Some("Turns")),
+            ("size", Some("Turns")),
+            ("size", Some("Turns")),
+            ("create", Some("Turns")),
+            ("make", Some("Turns")),
+            ("Local", None),
+            ("shared", Some("Local")),
+            ("Child", None),
+            ("run", Some("Child")),
+            ("FromNamespace", None),
+            ("run", Some("FromNamespace")),
+            ("default", None),
+            ("first", Some("default")),
+            ("second", Some("default")),
+        ]
+    );
+    assert_eq!(
+        got.uses.uses,
+        [
+            // The class: its heritage, and `this.m` in a field initializer.
+            used(Some(1), "Base", None),
+            used(Some(1), "Turns", Some("describe")),
+            // `super.m` through an import binding (resolved, or not, by the graph); `this.m`
+            // called, read, optional, through `['m']`, private, and in an arrow function; not
+            // `this[x]`, a member it does not declare (`missing`, the field `label`), nor in a
+            // nested function, class or object method. `restartReason()` is the function.
+            used(Some(2), "Base", Some("start")),
+            used(Some(2), "Turns", Some("#secret")),
+            used(Some(2), "Turns", Some("describe")),
+            used(Some(2), "Turns", Some("later")),
+            used(Some(2), "Turns", Some("optional")),
+            used(Some(2), "Turns", Some("quoted")),
+            used(Some(2), "Turns", Some("restartReason")),
+            used(Some(2), "restartReason", None),
+            // A method calling itself: recorded, no edge in the graph.
+            used(Some(3), "Turns", Some("restartReason")),
+            // A getter, a setter, a static method through `this`.
+            used(Some(9), "Turns", Some("describe")),
+            used(Some(10), "Turns", Some("optional")),
+            used(Some(11), "Turns", Some("make")),
+            // `Turns.create()` is also a use of the class; `Turns.absent()` only that.
+            used(Some(12), "Turns", None),
+            used(Some(12), "Turns", Some("create")),
+            used(Some(15), "Local", None),
+            // `super.m` of a class of the file: only a member it declares.
+            used(Some(16), "Local", Some("shared")),
+            used(Some(16), "ns", Some("make")),
+            // `extends ns.Thing`: its heritage is a namespace member; `super.run()` nothing.
+            used(Some(17), "ns", Some("Thing")),
+            // An anonymous default class.
+            used(Some(20), "default", Some("second")),
+        ]
+    );
+}
+
 #[test]
 fn dynamic_imports_and_require_give_bindings() {
     let got = Extractor::default().extract("dynamic.ts", &fixture("dynamic.ts"));
