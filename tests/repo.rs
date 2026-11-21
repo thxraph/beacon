@@ -606,6 +606,50 @@ fn folders_show_each_state() {
     assert!(out.ends_with("/src\ndeep/  1 files  indexed\n"), "{out}");
 }
 
+/// Decision 0048, "The switch": `beacon repo read-gate` prints the switch (on without the key),
+/// sets it keeping the list's comments, and names the repos whose profile sets their own.
+#[test]
+fn read_gate_prints_and_sets_the_switch() {
+    let (dir, home) = folder("read-gate");
+    let _guard = Guard(home.clone());
+    let shop = repo(&dir, "shop", &[("src/cart.ts", CART)]);
+    ok(&shop, &home, &["repo", "add"]);
+    let list = home.join("repos.toml");
+    let text = std::fs::read_to_string(&list).unwrap();
+    std::fs::write(&list, format!("# my list\n{text}")).unwrap();
+    let file = list.to_string_lossy().to_string();
+    assert_eq!(
+        ok(&dir, &home, &["repo", "read-gate"]),
+        format!("read gate: on  ({file})\n")
+    );
+    assert_eq!(
+        ok(&dir, &home, &["repo", "read-gate", "off"]),
+        format!("read gate: off  ({file})\n")
+    );
+    let text = std::fs::read_to_string(&list).unwrap();
+    assert!(text.starts_with("read_gate = \"off\"\n"), "{text}");
+    assert!(text.contains("# my list\n[[repo]]"), "{text}");
+    assert!(ok(&dir, &home, &["repo", "read-gate"]).starts_with("read gate: off  ("));
+    // A repo whose profile sets its own is named.
+    let profile = home.join("profiles/shop.toml");
+    let text = std::fs::read_to_string(&profile).unwrap();
+    std::fs::write(&profile, format!("{text}\n[hooks]\nread_gate = true\n")).unwrap();
+    assert_eq!(
+        ok(&dir, &home, &["repo", "read-gate", "on"]),
+        format!("read gate: on  ({file})\n  on for shop (its profile's [hooks] read_gate)\n")
+    );
+    let client = Client::connect_existing(&home).unwrap();
+    let listed = client.unwrap().call("repo.list", json!({})).unwrap();
+    assert_eq!(listed["read_gate"], json!("on"), "{listed}");
+    assert_eq!(listed["repos"][0]["read_gate"], json!(true), "{listed}");
+    assert_eq!(
+        beacon(&dir, &home, &["repo", "read-gate", "maybe"])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
 #[test]
 fn unlisted_prints_and_sets_the_policy() {
     let (dir, home) = folder("unlisted");

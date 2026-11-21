@@ -1,12 +1,12 @@
 //! The daemon methods behind `beacon repo` and the page: the repos Beacon knows, adding,
-//! removing, pausing and resuming them, their worktrees, their exclusions and folders, and the
-//! policy for unlisted repos. Each answers JSON; `render` turns it into the command's text.
-//! See docs/architecture.md#the-repo-list.
+//! removing, pausing and resuming them, their worktrees, their exclusions and folders, the
+//! policy for unlisted repos and the read gate's switch. Each answers JSON; `render` turns it
+//! into the command's text. See docs/architecture.md#the-repo-list.
 
 use crate::git::{self, Checkout};
 use crate::ops::{Inner, Ops};
 use crate::profile::{self, same_dir};
-use crate::registry::{self, List, Policy, State};
+use crate::registry::{self, List, Policy, State, Switch};
 use crate::store;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ pub const METHODS: &[&str] = &[
     "repo.exclude",
     "repo.folders",
     "repo.unlisted",
+    "repo.read_gate",
 ];
 
 /// Whether `method` is one of this module's.
@@ -131,6 +132,13 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                     "policy": ops.list()?.unlisted.name(),
                     "file": registry::file(home).to_string_lossy(),
                 }))
+            }
+            "repo.read_gate" => {
+                if let Some(v) = params["value"].as_str() {
+                    registry::set_read_gate(home, Switch::parse(v)?)?;
+                    ops.list_changed();
+                }
+                cx.read_gate()
             }
             "repo.list" => cx.list(),
             "repo.add" => cx.add(params),
@@ -317,9 +325,13 @@ impl Cx<'_> {
         let mut repos = Vec::new();
         for dir in self.known(&list)? {
             let checkout = self.checkout_of(&dir)?;
-            let (profile, profile_error) = match profile::find(self.home, &checkout) {
-                Ok(l) => (l.map(|l| l.file.to_string_lossy().into_owned()), None),
-                Err(e) => (None, Some(format!("{e:#}"))),
+            let (profile, profile_error, read_gate) = match profile::find(self.home, &checkout) {
+                Ok(l) => (
+                    l.as_ref().map(|l| l.file.to_string_lossy().into_owned()),
+                    None,
+                    l.and_then(|l| l.profile.hooks.read_gate),
+                ),
+                Err(e) => (None, Some(format!("{e:#}")), None),
             };
             let synced = self.synced(&dir)?;
             let (files, symbols) = match self.main_synced(&dir)? {
@@ -336,13 +348,43 @@ impl Cx<'_> {
                 "exists": Path::new(&dir).is_dir(),
                 "profile": profile,
                 "profile_error": profile_error,
+                "read_gate": read_gate,
                 "worktrees": synced.len(),
                 "files": files,
                 "symbols": symbols,
                 "last_call": self.last_call("repo", &dir),
             }));
         }
-        Ok(json!({"unlisted": list.unlisted.name(), "repos": repos}))
+        Ok(json!({
+            "unlisted": list.unlisted.name(),
+            "read_gate": list.read_gate.name(),
+            "repos": repos,
+        }))
+    }
+
+    /// The read gate's switch in the list, and the known repos whose profile sets their own
+    /// (`[hooks] read_gate`), by their main worktree's profile; a profile that does not parse
+    /// is left out.
+    fn read_gate(&mut self) -> Result<Value> {
+        let list = self.ops.list()?;
+        let mut overrides = Vec::new();
+        for dir in self.known(&list)? {
+            let checkout = self.checkout_of(&dir)?;
+            if let Ok(Some(l)) = profile::find(self.home, &checkout)
+                && let Some(on) = l.profile.hooks.read_gate
+            {
+                overrides.push(json!({
+                    "name": name(self.home, &checkout),
+                    "repo": dir,
+                    "read_gate": on,
+                }));
+            }
+        }
+        Ok(json!({
+            "read_gate": list.read_gate.name(),
+            "file": registry::file(self.home).to_string_lossy(),
+            "overrides": overrides,
+        }))
     }
 
     fn add(&mut self, params: &Value) -> Result<Value> {
@@ -981,6 +1023,24 @@ pub fn render(method: &str, v: &Value) -> String {
             out.join("\n")
         }
         "repo.unlisted" => format!("unlisted repos: {}  ({})", s("policy"), s("file")),
+        "repo.read_gate" => {
+            let mut out = vec![format!("read gate: {}  ({})", s("read_gate"), s("file"))];
+            for o in v["overrides"].as_array().into_iter().flatten() {
+                out.push(format!(
+                    "  {} for {} (its profile's [hooks] read_gate)",
+                    if o["read_gate"] == json!(true) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    o["name"].as_str().unwrap_or_default(),
+                ));
+            }
+            out.join(
+                "
+",
+            )
+        }
         _ => v.to_string(),
     }
 }

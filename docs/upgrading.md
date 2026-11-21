@@ -27,11 +27,24 @@ Running sessions need no restart: their next call starts the new daemon, and the
 
 **`beacon init` is needed only for hooks older than 2026-11-20.** Builds since 2026-11-20 already wrote the `PreToolUse` matcher that also covers Beacon's own tools ([decision 0044](decisions/0044-answer-for-the-callers-worktree.md)). `beacon doctor` says `PROBLEM` on that line if yours is older; `beacon init` in any repo fixes it for all of them (the settings are user-wide).
 
-**Agents meet the read gate** ([decision 0048](decisions/0048-read-gate.md)). In sessions that have Beacon's tools, the first time an agent reads a whole indexed code or test file over 16 KB, the read is refused and the agent gets the file's outline (its largest symbols with their lines) and the advice to read the ranges it needs. The same read tried again goes through, so no agent is ever stuck. A repeat read of lines the agent already has, from an unchanged file, is refused once the same way. Nothing is refused when the daemon is slow or absent, the repo is paused, the file is small, not indexed or not code, or the agent's definition has none of Beacon's tools. There is no setting to turn it off on its own: `beacon repo pause <repo>` stops all of Beacon for a repo, and `beacon init --uninstall` removes the hooks. `beacon misses` counts the refusals and what the agents did next.
+**Agents meet the read gate** ([decision 0048](decisions/0048-read-gate.md)). In sessions that have Beacon's tools, the first time an agent reads a whole indexed code or test file over 16 KB, the read is refused and the agent gets the file's outline (its largest symbols with their lines) and the advice to read the ranges it needs. The same read tried again goes through, so no agent is ever stuck. A repeat read of lines the agent already has, from an unchanged file, is refused once the same way. Nothing is refused when the daemon is slow or absent, the repo is paused, the file is small, not indexed or not code, or the agent's definition has none of Beacon's tools. From 0.3.0 it can be turned off on its own (below); in 0.2.0, `beacon repo pause <repo>` stops all of Beacon for a repo, and `beacon init --uninstall` removes the hooks. `beacon misses` counts the refusals and what the agents did next.
 
 **JSON output and new options** ([decision 0050](decisions/0050-json-for-dashboard.md)): `--json` on `status`, `impact --changed`, `run`, `note --list` and `ledger`; `impact --changed --base <rev>`; `run --timeout <seconds>`; `note --list --branch/--since`; `ledger --session/--since`. The text output is unchanged.
 
 **The ledger no longer lists command-line calls as a session.** Calls made from the command line (logged under the session `cli`) are left out of `beacon ledger`'s session table and of `beacon stats activity`'s recent sessions; they still count in the totals.
+
+## From 0.2.0 to 0.3.0
+
+**The read gate has a switch** ([decision 0048](decisions/0048-read-gate.md), "The switch"). To turn it off for every repo: `beacon repo read-gate off` (or the Read gate choice in the page's Settings, or `read_gate = "off"` at the top of `~/.beacon/repos.toml`). For one repo, in its profile ([profile.md](profile.md)):
+
+```toml
+[hooks]
+read_gate = false     # true turns it on for this repo while the list says off
+```
+
+Off, no read is held back: a whole read of a large indexed file gets the outline as a note beside it, as before 0.2.0. The running daemon takes either change on the next call; `beacon doctor` in a repo says which applies there.
+
+**Nothing to migrate.** A `repos.toml` or a profile without the key keeps the gate on, as in 0.2.0. Going back to 0.2.0 after setting either key: remove it first, since 0.2.0 refuses a list or a profile with a key it does not know.
 
 ## Between builds before 0.2.0
 

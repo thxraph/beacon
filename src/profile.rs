@@ -22,6 +22,7 @@ pub struct Profile {
     pub schema: Schema,
     pub tests: Tests,
     pub budgets: Budgets,
+    pub hooks: Hooks,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -93,6 +94,14 @@ pub struct Budgets {
     pub pack: Option<usize>,
     pub card: Option<usize>,
     pub task: Option<usize>,
+}
+
+/// What the hooks do for this repo.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Hooks {
+    /// The read gate (decision 0048) for this repo, over `read_gate` in the repo list.
+    pub read_gate: Option<bool>,
 }
 
 /// A profile file that applies to a checkout, with its exclusion globs compiled.

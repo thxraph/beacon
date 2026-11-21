@@ -48,6 +48,9 @@ answer = 800
 pack = 1500
 card = 400
 task = 1000
+
+[hooks]
+read_gate = false
 ```
 
 | Key | Meaning |
@@ -69,6 +72,7 @@ task = 1000
 | `budgets.pack` | The budget of `beacon pack`: the module list and a module pack (else 1500). |
 | `budgets.card` | The budget of an interface or contract card, `beacon pack <name> --card` (else 400). |
 | `budgets.task` | The budget of a task pack, `beacon pack <name>` when the name is a task pack (else 1000). |
+| `hooks.read_gate` | `true` or `false`: the read gate ([decision 0048](decisions/0048-read-gate.md)) for this repo, whatever `read_gate` in the repo list says ([ui.md](ui.md)). Without it the list decides (on when it says nothing). Any other value is an error, as for every key. |
 
 **Globs** are matched against repo-relative paths with `/`. `*` and `?` never cross a `/`; `**` does. A pattern is anchored at the repo root, so `.env*` matches `.env.local` but not `app/.env`; write `**/.env*` for every folder.
 

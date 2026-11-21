@@ -2199,3 +2199,137 @@ fn pre_tool_brings_the_worktree_up_to_date_afterwards() {
     assert!(note.is_some_and(|n| n.starts_with("Beacon knows formatRow:")));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The profile file `beacon status` names for the worktree `repo`.
+fn profile_file(repo: &Path, home: &Path) -> PathBuf {
+    let status = beacon_in(repo, home, &["status"]);
+    let line = status
+        .lines()
+        .find_map(|l| l.strip_prefix("profile: "))
+        .unwrap_or_else(|| panic!("no profile line in {status}"));
+    PathBuf::from(line)
+}
+
+/// The daemon's pid, from `ping`.
+fn daemon_pid(home: &Path) -> Value {
+    let mut c = Client::connect_existing(home).unwrap().unwrap();
+    c.call("ping", Value::Null).unwrap()["pid"].clone()
+}
+
+/// Decision 0048, "The switch": with `read_gate = "off"` in the repo list (set by
+/// `beacon repo read-gate off`, taken by the running daemon) no read is held back: a whole read
+/// gets the note it got before the gate, a repeat read nothing, and the gate records nothing, so
+/// on again it holds back the first whole read and takes no range read while off as a repeat.
+#[test]
+fn read_gate_switched_off_in_the_repo_list_holds_back_nothing() {
+    let (dir, repo, home) = pre_setup("gate-off");
+    let _guard = common::Guard(home.clone());
+    let pid = daemon_pid(&home);
+    let file = s(&repo.join("packages/users/src/big.ts"));
+    let big = json!({"file_path": file});
+    let ranged = json!({"file_path": file, "offset": 100, "limit": 50});
+    let read = |session: &str, input: &Value| {
+        pre(
+            &home,
+            &pre_input(session, None, &repo, "Read", input.clone()),
+        )
+    };
+    let said = beacon_in(&repo, &home, &["repo", "read-gate"]);
+    assert!(said.starts_with("read gate: on  ("), "{said}");
+    let said = beacon_in(&repo, &home, &["repo", "read-gate", "off"]);
+    assert!(said.starts_with("read gate: off  ("), "{said}");
+    assert!(said.ends_with("repos.toml)\n"), "{said}");
+    let said = beacon_in(&repo, &home, &["repo", "read-gate"]);
+    assert!(said.starts_with("read gate: off  ("), "{said}");
+
+    let note = note_of(read("o1", &big)).unwrap();
+    assert!(
+        note.starts_with("Beacon: packages/users/src/big.ts has 600 lines."),
+        "{note}"
+    );
+    assert_eq!(read("o1", &big), None);
+    assert_eq!(read("o1", &ranged), None);
+    assert_eq!(read("o1", &ranged), None);
+    let bash =
+        json!({"command": "sed -n '110,120p' packages/users/src/big.ts", "description": "Show"});
+    let sed = pre_input("o1", None, &repo, "Bash", bash);
+    assert_eq!(pre(&home, &sed), None);
+    assert_eq!(pre(&home, &sed), None);
+    assert!(
+        rows(&home).iter().all(|r| !r.2.starts_with("gate")),
+        "{:?}",
+        rows(&home)
+    );
+    assert_eq!(rows(&home).iter().filter(|r| r.2 == "hint").count(), 1);
+
+    // On again, in the same daemon.
+    beacon_in(&repo, &home, &["repo", "read-gate", "on"]);
+    assert_eq!(
+        deny_of(read("o1", &big)),
+        Some(big_denied("packages/users/src/big.ts"))
+    );
+    assert_eq!(read("o1", &ranged), None);
+    assert_eq!(
+        deny_of(read("o1", &ranged)),
+        Some(repeat_denied("lines 100-149", "packages/users/src/big.ts"))
+    );
+    assert_eq!(daemon_pid(&home), pid);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0048, "The switch": a repo's profile (`[hooks] read_gate`) decides over the repo
+/// list, for that repo only; the daemon follows hand edits of both without a restart.
+#[test]
+fn read_gate_follows_the_profile_over_the_repo_list() {
+    let (dir, repo, home) = pre_setup("gate-profile");
+    let _guard = common::Guard(home.clone());
+    let pid = daemon_pid(&home);
+    // A second repo in the same home with the same large file.
+    let other = dir.join("other");
+    common::init(&other);
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    std::fs::copy(
+        repo.join("packages/users/src/big.ts"),
+        other.join("src/big.ts"),
+    )
+    .unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", "one"]);
+    beacon_in(&other, &home, &["init", "--no-install"]);
+    let mine = profile_file(&repo, &home);
+    assert_ne!(mine, profile_file(&other, &home));
+    let text = std::fs::read_to_string(&mine).unwrap();
+    let whole = |at: &Path, session: &str, file: &str| {
+        let input = json!({"file_path": s(&at.join(file))});
+        pre(&home, &pre_input(session, None, at, "Read", input))
+    };
+    let here = |session: &str| whole(&repo, session, "packages/users/src/big.ts");
+    let there = |session: &str| whole(&other, session, "src/big.ts");
+
+    // On in the list, off in the profile: nothing held back in this repo, the other one gated.
+    std::fs::write(&mine, format!("{text}\n[hooks]\nread_gate = false\n")).unwrap();
+    let note = note_of(here("p1")).unwrap();
+    assert!(
+        note.starts_with("Beacon: packages/users/src/big.ts"),
+        "{note}"
+    );
+    assert!(deny_of(there("p2")).is_some());
+    let said = beacon_in(&repo, &home, &["repo", "read-gate"]);
+    assert!(
+        said.contains("\n  off for repo (its profile's [hooks] read_gate)"),
+        "{said}"
+    );
+
+    // Off in the list (a hand edit), on in the profile: only this repo gated.
+    let list = home.join("repos.toml");
+    let listed = std::fs::read_to_string(&list).unwrap();
+    std::fs::write(&list, format!("read_gate = \"off\"\n{listed}")).unwrap();
+    std::fs::write(&mine, format!("{text}\n[hooks]\nread_gate = true\n")).unwrap();
+    assert!(deny_of(here("p3")).is_some());
+    assert!(note_of(there("p4")).is_some());
+    // Without the key the list decides: off.
+    std::fs::write(&mine, &text).unwrap();
+    assert!(note_of(here("p5")).is_some());
+    assert_eq!(daemon_pid(&home), pid);
+    let _ = std::fs::remove_dir_all(&dir);
+}

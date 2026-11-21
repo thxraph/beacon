@@ -154,7 +154,8 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         _ => (checkout, outside),
     };
     let session = params["session"].as_str();
-    if let Some(line) = ops.refusal(&ops.list()?, &checkout) {
+    let list = ops.list()?;
+    if let Some(line) = ops.refusal(&list, &checkout) {
         return Ok(match session {
             None => Value::String(line),
             Some(_) => Value::Null,
@@ -201,9 +202,13 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let mut unviewed = false;
     let mut outline = None;
     // A read the gate is asked about is recorded even when the hook has stopped waiting, since
-    // it then runs (ninth audit S3a): its outline gives the line count it is recorded by.
-    let gating = params["gate"].as_bool() == Some(true) && matches!(ask, Ask::Path(..));
+    // it then runs (ninth audit S3a): its outline gives the line count it is recorded by. Not
+    // while the gate is switched off for the repo, by the profile kept in memory: the read then
+    // gets what it got before the gate.
+    let asks_gate = params["gate"].as_bool() == Some(true) && matches!(ask, Ask::Path(..));
+    let mut gating = false;
     let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
+        gating = asks_gate && crate::gate::enabled(&list, repo.profile.as_ref());
         let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
         if late() && !gating {
             return Ok(None);
@@ -236,8 +241,8 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     {
         outline = ops.with_inner(|inner| blob_outline(&inner.store, &hash, Source::File))?;
     }
-    // The read gate (decision 0048), when the hook asks for it.
-    if let (Ask::Path(rel, shown), Some(session), Some(o)) = (&ask, session, &outline)
+    // The read gate (decision 0048), when the hook asks for it and it is on for the repo.
+    if let (Ask::Path(rel, shown), Some(session), Some(o), true) = (&ask, session, &outline, gating)
         && let Some(answer) = gate(
             ops, params, method, session, &checkout, rel, shown, o, &late,
         )
@@ -699,7 +704,8 @@ fn current(checkout: &Checkout, rel: &str, full: &Path, o: &Outline) -> bool {
 /// that goes ahead after a held-back whole read, is logged in `touch` (`gate-whole`,
 /// `gate-repeat`, `gate-then-whole`, `gate-then-ranged`). `None` when the gate does not apply:
 /// the hook did not ask for it (an older hook, or an agent whose definition cannot call
-/// Beacon's tools), the request names no lines, or the file cannot be read.
+/// Beacon's tools), the request names no lines, or the file cannot be read. The caller does not
+/// call it while the gate is switched off for the repo (`gate::enabled`).
 ///
 /// A read that goes ahead is recorded as what the tool returns of it, measured from the file on
 /// disk (`gate::measure`, second look X1). A whole read is held back for its outline only when

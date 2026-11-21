@@ -84,7 +84,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | Command | What it does |
 | --- | --- |
 | `beacon init`, `beacon doctor` | Set a repo up; check the setup |
-| `beacon repo list`, `add`, `remove`, `pause`, `resume`, ... | The repos Beacon tracks: add, remove, pause and resume them, see their worktrees, edit what is left out |
+| `beacon repo list`, `add`, `remove`, `pause`, `resume`, ... | The repos Beacon tracks: add, remove, pause and resume them, see their worktrees, edit what is left out, switch the read gate (`read-gate on\|off`) |
 | `beacon ui` | Opens the page: repos, statistics, the Graph tab. Other computers on the local network can open it read-only, with the second link it prints (the LAN address, same token) ([docs/ui.md](docs/ui.md#on-the-lan)) |
 | `beacon index`, `beacon status [--json]` | Refresh the index for the current worktree; show what it holds (`--json`: version, build, daemon and repo state) |
 | `beacon --version` | The version and the commit the program was built from |

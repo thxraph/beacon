@@ -641,6 +641,46 @@ fn copy_claude(from: &Path, to: &Path) {
     }
 }
 
+/// Decision 0048, "The switch": `doctor` says the read gate's state for the repo and what sets
+/// it; a bad `[hooks] read_gate` is the profile's problem.
+#[test]
+fn doctor_says_the_read_gate_state() {
+    let dir = folder("doctor-gate");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &modular());
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let said = |want: &str| {
+        let (_, said) = doctor(&repo, &home, &claude);
+        assert!(said.contains(want), "no {want:?} in {said}");
+    };
+    said("\nok  read gate: on\n");
+    ok(beacon(&repo, &home, &claude, &["repo", "read-gate", "off"]));
+    said("\nok  read gate: off (read_gate in the repo list)\n");
+    let profiles: Vec<PathBuf> = std::fs::read_dir(home.join("profiles"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(profiles.len(), 1, "{profiles:?}");
+    let text = std::fs::read_to_string(&profiles[0]).unwrap();
+    std::fs::write(&profiles[0], format!("{text}\n[hooks]\nread_gate = true\n")).unwrap();
+    said(
+        "\nok  read gate: on for this repo (its profile's [hooks] read_gate; off in the repo list)\n",
+    );
+    std::fs::write(
+        &profiles[0],
+        format!("{text}\n[hooks]\nread_gate = \"no\"\n"),
+    )
+    .unwrap();
+    let (passed, out) = doctor(&repo, &home, &claude);
+    assert!(!passed, "{out}");
+    // `status` fails on the profile first, so the daemon's line names it.
+    assert!(out.contains("PROBLEM  the daemon cannot answer"), "{out}");
+    assert!(out.contains("read_gate = \"no\""), "{out}");
+    assert!(!out.contains("read gate:"), "{out}");
+}
+
 #[test]
 fn doctor_checks() {
     let dir = folder("doctor");

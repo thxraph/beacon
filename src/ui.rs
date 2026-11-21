@@ -49,7 +49,8 @@ pub const READ_ONLY_METHODS: &[&str] = &[
 ];
 
 /// The API methods only this machine may call: they change something, browse folders
-/// (`fs.list`), or both read and change (`repo.exclude`, `repo.unlisted`). Not used to decide
+/// (`fs.list`), or both read and change (`repo.exclude`, `repo.unlisted`, `repo.read_gate`;
+/// `repo.list` gives the unlisted policy and the read gate's switch to the LAN). Not used to decide
 /// anything (anything outside `READ_ONLY_METHODS` is closed to the LAN); a test checks that
 /// every API method is in exactly one of the two lists.
 pub const LOCAL_ONLY_METHODS: &[&str] = &[
@@ -62,6 +63,7 @@ pub const LOCAL_ONLY_METHODS: &[&str] = &[
     "repo.sync",
     "repo.exclude",
     "repo.unlisted",
+    "repo.read_gate",
 ];
 
 /// Every method `/api/` answers.

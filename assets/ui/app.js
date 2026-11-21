@@ -438,22 +438,35 @@
         box));
   }
 
+  // The repos whose profile sets the read gate for themselves ([hooks] read_gate), as a line.
+  function gateOverrides(repos) {
+    const set = repos.filter((r) => typeof r.read_gate === 'boolean');
+    return set.length ? el('p', { class: 'secondary', text: 'Set by their profile ([hooks] read_gate): ' +
+      set.map((r) => r.name + ' ' + (r.read_gate ? 'on' : 'off')).join(', ') + '.' }) : null;
+  }
+
   async function viewSettings() {
     const mine = current();
     const box = errorBox();
     app.replaceChildren(box);
     await attempt(box, async () => {
       if (readOnly) {
-        // repo.unlisted also sets the policy, so the read-only page reads it from repo.list.
+        // repo.unlisted and repo.read_gate also set what they give, so the read-only page reads
+        // both from repo.list.
         const list = await api('repo.list');
         if (!mine()) return;
         app.append(panel('Unlisted repos', null, el('div', { class: 'panel-body' },
           el('p', { text: list.unlisted === 'track'
             ? 'Beacon tracks a repo that is not in the list the first time a session in it calls Beacon.'
             : 'Beacon ignores a repo that is not in the list.' }))));
+        app.append(panel('Read gate', null, el('div', { class: 'panel-body' },
+          el('p', { text: list.read_gate === 'on'
+            ? 'The read gate is on: an agent\'s first whole read of a large indexed file, and a repeat read, are held back once.'
+            : 'The read gate is off: no read is held back.' }),
+          gateOverrides(list.repos))));
         return;
       }
-      const u = await api('repo.unlisted');
+      const [u, g] = await Promise.all([api('repo.unlisted'), api('repo.read_gate')]);
       if (!mine()) return;
       const choice = (value, title, text) => el('div', { class: 'choice' },
         el('input', { type: 'radio', name: 'unlisted', id: 'unlisted-' + value, value: value, checked: u.policy === value,
@@ -465,6 +478,16 @@
           choice('track', 'Track', 'Beacon syncs and answers for any repo a session calls it from, and adds it to the index on first use.'),
           choice('ignore', 'Ignore', 'Beacon answers only for listed repos; sessions elsewhere get no tools and a one-line answer.')),
         el('p', { class: 'secondary' }, 'The list file: ', el('span', { class: 'path', text: u.file })))));
+      const gate = (value, title, text) => el('div', { class: 'choice' },
+        el('input', { type: 'radio', name: 'read-gate', id: 'read-gate-' + value, value: value, checked: g.read_gate === value,
+          onchange: () => attempt(box, async () => { await api('repo.read_gate', { value: value }); route(); }) }),
+        el('label', { for: 'read-gate-' + value, text: title }),
+        el('span', { class: 'secondary', text: text }));
+      app.append(panel('Read gate', null, el('div', { class: 'panel-body' },
+        el('fieldset', {}, el('legend', { class: 'secondary', text: 'For every repo whose profile does not set its own:' }),
+          gate('on', 'On', 'An agent\'s first whole read of a large indexed file is held back with its outline, and a repeat read of lines it already has; each goes ahead when tried again.'),
+          gate('off', 'Off', 'No read is held back; a whole read of a large file gets its outline as a note beside it.')),
+        gateOverrides(g.overrides))));
     });
   }
 

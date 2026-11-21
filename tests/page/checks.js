@@ -908,6 +908,32 @@ module.exports = [
     },
   },
   {
+    // Decision 0048, "The switch": Settings shows the read gate's switch as On and Off beside the
+    // unlisted policy; choosing Off writes it to the repo list, and a repo whose profile sets its
+    // own is named under it.
+    name: 'settings read gate',
+    repos: ['small'],
+    async run(p, x, h) {
+      const prof = path.join(h.home, 'profiles', 'small.toml'), orig = fs.readFileSync(prof);
+      const checked = `(() => { const n = document.querySelector('input[name=read-gate]:checked'); return n ? n.value : null; })()`;
+      const said = () => h.beacon('repo', 'read-gate');
+      try {
+        fs.appendFileSync(prof, '\n[hooks]\nread_gate = true\n');
+        await x.open('#settings');
+        await p.waitFor(`!!document.getElementById('read-gate-on')`);
+        ok(await p.eval(checked) === 'on', 'the read gate starts on: ' + await p.eval(checked));
+        const foot = await p.eval(`[...document.querySelectorAll('.panel')].find((q) => q.querySelector('h2').textContent === 'Read gate').querySelector('p.secondary').textContent`);
+        ok(foot === 'Set by their profile ([hooks] read_gate): small on.', 'the repo that sets its own: ' + foot);
+        await p.eval(`document.getElementById('read-gate-off').click()`);
+        await p.waitFor(`(() => { const n = document.querySelector('input[name=read-gate]:checked'); return !!n && n.value === 'off'; })()`);
+        ok(/^read gate: off {2}\(/.test(said()), 'Off written to the list: ' + said());
+        await p.eval(`document.getElementById('read-gate-on').click()`);
+        await p.waitFor(`(() => { const n = document.querySelector('input[name=read-gate]:checked'); return !!n && n.value === 'on'; })()`);
+        ok(/^read gate: on {2}\(/.test(said()), 'On again: ' + said());
+      } finally { fs.writeFileSync(prof, orig); }
+    },
+  },
+  {
     // Decision 0043: opened from another computer (here: through this machine's LAN address, which
     // the daemon sees as a peer on the LAN) the page is read-only: it says so once, draws no
     // control that changes something or browses folders, and the Activity and Graph tabs (the
@@ -938,9 +964,9 @@ module.exports = [
       await p.waitFor(`${heading('Folders')} && !!document.querySelector('.crumbs')`);
       w = await writes();
       ok(!w.length && !(await p.eval(heading('Patterns'))), 'a repo: no Sync now, Forget, folder buttons or Patterns' + (w.length ? ': ' + w.join(', ') : ''));
-      await to('#settings', heading('Unlisted repos'));
+      await to('#settings', heading('Unlisted repos') + ' && ' + heading('Read gate'));
       w = await writes();
-      ok(!w.length, 'Settings: the policy as a sentence, no choice' + (w.length ? ': ' + w.join(', ') : ''));
+      ok(!w.length, 'Settings: the policy and the read gate as sentences, no choice' + (w.length ? ': ' + w.join(', ') : ''));
 
       // Activity: every period and the repo filter.
       await to('#activity', heading('Per tool'));

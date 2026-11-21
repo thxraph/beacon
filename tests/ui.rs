@@ -1057,6 +1057,7 @@ fn a_peer_on_the_lan_gets_the_page_read_only() {
             "fs.list" => json!({ "path": root }),
             "repo.add" => json!({ "path": root }),
             "repo.unlisted" => json!({"policy": "ignore"}),
+            "repo.read_gate" => json!({"value": "off"}),
             "repo.exclude" => json!({"repo": common, "never": ["src/**"]}),
             _ => json!({ "repo": common }),
         };
@@ -1073,6 +1074,8 @@ fn a_peer_on_the_lan_gets_the_page_read_only() {
     let after = page.api("repo.list", json!({}));
     assert_eq!(after["repos"][0]["state"], json!("active"), "{after}");
     assert_eq!(after["unlisted"], json!("track"), "{after}");
+    assert_eq!(after["read_gate"], json!("on"), "{after}");
+    assert_eq!(list["read_gate"], json!("on"), "{list}");
 
     // A read-only method by a path or a worktree root: refused, not a probe of the disk.
     for params in [
@@ -1128,6 +1131,56 @@ fn a_peer_on_the_lan_gets_the_page_read_only() {
     // This machine keeps every method.
     let paused = page.api("repo.pause", json!({ "repo": common }));
     assert_eq!(paused["state"], json!("paused"));
+}
+
+/// Decision 0048, "The switch": the page sets the read gate's switch through `repo.read_gate`,
+/// a method only this machine may call; `repo.list` gives the switch and each repo's own.
+#[test]
+fn the_page_sets_the_read_gate_from_this_machine_only() {
+    assert!(beacon::ui::LOCAL_ONLY_METHODS.contains(&"repo.read_gate"));
+    assert!(!beacon::ui::READ_ONLY_METHODS.contains(&"repo.read_gate"));
+    let (dir, home) = folder("ui", "read-gate");
+    let _guard = Guard(home.clone());
+    let shop = repo(&dir, "shop");
+    let page = open(&home);
+    page.api("repo.add", json!({"path": shop.to_string_lossy()}));
+    let g = page.api("repo.read_gate", json!({}));
+    assert_eq!(g["read_gate"], json!("on"), "{g}");
+    assert_eq!(g["overrides"], json!([]), "{g}");
+    let g = page.api("repo.read_gate", json!({"value": "off"}));
+    assert_eq!(g["read_gate"], json!("off"), "{g}");
+    let list = page.api("repo.list", json!({}));
+    assert_eq!(list["read_gate"], json!("off"), "{list}");
+    assert_eq!(list["repos"][0]["read_gate"], Value::Null, "{list}");
+    let text = std::fs::read_to_string(home.join("repos.toml")).unwrap();
+    assert!(text.contains("read_gate = \"off\""), "{text}");
+    // A bad value is an error and changes nothing.
+    let r = send(
+        page.port,
+        "POST",
+        "/api/repo.read_gate",
+        &[
+            ("Host", &page.host()),
+            ("Content-Type", "application/json"),
+            ("X-Beacon-Token", &page.token),
+        ],
+        json!({"value": "maybe"}).to_string().as_bytes(),
+    );
+    assert_eq!(r.json()["ok"], json!(false), "{}", r.body);
+    assert_eq!(
+        page.api("repo.read_gate", json!({}))["read_gate"],
+        json!("off")
+    );
+    // From the LAN: refused, and nothing changed.
+    let Some(ip) = lan_or_skip("the LAN request") else {
+        return;
+    };
+    let r = lan_call(ip, &page, "repo.read_gate", &json!({"value": "on"}));
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(
+        page.api("repo.read_gate", json!({}))["read_gate"],
+        json!("off")
+    );
 }
 
 /// Deny by default: every method `/api/` answers is either read-only (open to the LAN) or

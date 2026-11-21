@@ -1,5 +1,6 @@
 //! The list of repos Beacon tracks, `<home>/repos.toml`: the listed repos, whether each is
-//! paused, and what to do with a repo that is not listed. See docs/architecture.md#the-repo-list.
+//! paused, what to do with a repo that is not listed, and whether the read gate is on. See
+//! docs/architecture.md#the-repo-list.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -34,6 +35,32 @@ impl Policy {
     }
 }
 
+/// The read gate's switch (decision 0048, "The switch"): `read_gate = "on" | "off"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Switch {
+    #[default]
+    On,
+    Off,
+}
+
+impl Switch {
+    pub fn name(self) -> &'static str {
+        match self {
+            Switch::On => "on",
+            Switch::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Switch> {
+        match s {
+            "on" => Ok(Switch::On),
+            "off" => Ok(Switch::Off),
+            _ => bail!("read_gate must be \"on\" or \"off\", not {s:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -43,11 +70,14 @@ pub struct Entry {
     pub paused: bool,
 }
 
-/// The parsed list file. A missing file is the default: no entries, unlisted repos tracked.
+/// The parsed list file. A missing file is the default: no entries, unlisted repos tracked, the
+/// read gate on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct List {
     pub unlisted: Policy,
+    /// The read gate for every repo whose profile does not set `[hooks] read_gate`.
+    pub read_gate: Switch,
     #[serde(rename = "repo")]
     pub repos: Vec<Entry>,
 }
@@ -212,6 +242,14 @@ pub fn set_policy(home: &Path, policy: Policy) -> Result<()> {
     })
 }
 
+/// Sets the read gate's switch for every repo whose profile does not set its own.
+pub fn set_read_gate(home: &Path, switch: Switch) -> Result<()> {
+    edit(home, |doc| {
+        doc["read_gate"] = value(switch.name());
+        Ok(())
+    })
+}
+
 /// The one line a paused or ignored repo gets instead of an answer, or `None` when it is
 /// served.
 pub fn refusal(list: &List, common_dir: &str, name: &str) -> Option<String> {
@@ -261,6 +299,10 @@ mod tests {
         assert_eq!(list.state("D:/third/.git"), State::Unlisted);
         assert!(!list.serves("D:/third/.git"));
         assert!(parse("unlisted = \"maybe\"").is_err());
+        assert_eq!(list.read_gate, Switch::On);
+        assert_eq!(parse("read_gate = \"off\"").unwrap().read_gate, Switch::Off);
+        assert!(parse("read_gate = false").is_err());
+        assert!(parse("read_gate = \"no\"").is_err());
         assert!(parse("[[repo]]\npath = \"x\"\nextra = 1\n").is_err());
     }
 
@@ -275,12 +317,14 @@ mod tests {
         assert!(!set(&h, "D:/blog/.git", false).unwrap());
         assert!(set(&h, "d:/SHOP/.git", true).unwrap());
         set_policy(&h, Policy::Ignore).unwrap();
+        set_read_gate(&h, Switch::Off).unwrap();
         let text = std::fs::read_to_string(file(&h)).unwrap();
         assert!(text.starts_with("# my repos\n"), "{text}");
         assert!(text.contains("# the shop\n[[repo]]"), "{text}");
         assert!(text.find("D:/shop").unwrap() < text.find("D:/blog").unwrap());
         let list = load(&h).unwrap();
         assert_eq!(list.unlisted, Policy::Ignore);
+        assert_eq!(list.read_gate, Switch::Off);
         assert_eq!(list.state("D:/shop/.git"), State::Paused);
         assert_eq!(list.state("D:/blog/.git"), State::Active);
         assert!(remove(&h, "D:/shop/.git").unwrap());

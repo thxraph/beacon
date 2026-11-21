@@ -584,6 +584,10 @@ fn repo(command: RepoCommand) -> anyhow::Result<()> {
                 policy.and_then(|p| p.to_possible_value().map(|v| v.get_name().to_string()));
             ("repo.unlisted", json!({ "policy": policy }))
         }
+        RepoCommand::ReadGate { value } => {
+            let value = value.and_then(|v| v.to_possible_value().map(|v| v.get_name().to_string()));
+            ("repo.read_gate", json!({ "value": value }))
+        }
     };
     params["cwd"] = json!(std::env::current_dir()?.to_string_lossy());
     let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;

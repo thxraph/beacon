@@ -349,6 +349,11 @@ pub enum RepoCommand {
         #[arg(value_enum)]
         policy: Option<Unlisted>,
     },
+    /// Prints or sets the read gate for every repo whose profile does not set its own
+    ReadGate {
+        #[arg(value_enum)]
+        value: Option<OnOff>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -386,6 +391,14 @@ pub enum Stats {
     Bench,
     /// The newest `beacon misses` report's figures
     Misses,
+}
+
+#[derive(Clone, ValueEnum)]
+pub enum OnOff {
+    /// Hold back the first whole read of a large file and a repeat read, once each
+    On,
+    /// Never hold a read back
+    Off,
 }
 
 #[derive(Clone, ValueEnum)]

@@ -577,16 +577,41 @@ fn check_grammars(r: &mut Report) {
     }
 }
 
+/// The read gate's state for the repo (decision 0048, "The switch") and what sets it.
+fn read_gate_line(
+    list: &crate::registry::List,
+    profile: Option<&crate::profile::Loaded>,
+) -> String {
+    let on = |b: bool| if b { "on" } else { "off" };
+    let global = list.read_gate.name();
+    match profile.and_then(|l| l.profile.hooks.read_gate) {
+        Some(b) => format!(
+            "read gate: {} for this repo (its profile's [hooks] read_gate; {global} in the repo list)",
+            on(b)
+        ),
+        None if list.read_gate == crate::registry::Switch::Off => {
+            "read gate: off (read_gate in the repo list)".to_string()
+        }
+        None => "read gate: on".to_string(),
+    }
+}
+
 fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
     match crate::registry::load(home) {
         Ok(list) => {
             let name = crate::repo::name(home, c);
             match crate::registry::refusal(&list, &c.common_dir, &name) {
                 Some(line) => println!("note: {line}"),
-                None => r.ok(format!(
-                    "repo state: {}",
-                    crate::repo::state_line(&list, &c.common_dir)
-                )),
+                None => {
+                    r.ok(format!(
+                        "repo state: {}",
+                        crate::repo::state_line(&list, &c.common_dir)
+                    ));
+                    // A profile that does not parse is reported below.
+                    if let Ok(profile) = crate::profile::find(home, c) {
+                        r.ok(read_gate_line(&list, profile.as_ref()));
+                    }
+                }
             }
         }
         Err(e) => r.problem(

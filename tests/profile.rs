@@ -116,6 +116,27 @@ fn an_unknown_key_is_an_error_naming_it_and_the_file() {
     assert!(err.contains("nonsense"), "{err}");
 }
 
+/// Decision 0048, "The switch": `[hooks] read_gate` is a boolean; any other value is an error
+/// naming the key and the file, as other bad values are.
+#[test]
+fn the_read_gate_key_is_a_boolean() {
+    let (_dir, repo, home) = setup("read-gate", &[("src/a.ts", "export const a = 1;\n")]);
+    let c = git::discover(&repo).unwrap();
+    write(&repo, ".beacon.toml", "[hooks]\nread_gate = false\n");
+    let p = profile::find(&home, &c).unwrap().unwrap().profile;
+    assert_eq!(p.hooks.read_gate, Some(false));
+    write(&repo, ".beacon.toml", "[budgets]\nanswer = 900\n");
+    let p = profile::find(&home, &c).unwrap().unwrap().profile;
+    assert_eq!(p.hooks.read_gate, None);
+    write(&repo, ".beacon.toml", "[hooks]\nread_gate = \"off\"\n");
+    let err = format!("{:#}", profile::find(&home, &c).unwrap_err());
+    assert!(err.contains("read_gate"), "{err}");
+    assert!(err.contains(".beacon.toml"), "{err}");
+    write(&repo, ".beacon.toml", "[hooks]\ngate = true\n");
+    let err = format!("{:#}", profile::find(&home, &c).unwrap_err());
+    assert!(err.contains("gate"), "{err}");
+}
+
 #[test]
 fn every_key_of_the_full_example_parses() {
     let (_dir, repo, home) = setup("full", &[("src/a.ts", "export const a = 1;\n")]);

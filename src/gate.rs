@@ -3,7 +3,8 @@
 //! the first whole read of such a file (its outline goes back instead) and a repeat read of
 //! lines the agent already has from the same version of the file. Each read is held back at
 //! most once per agent and file version: the same read tried again passes, so an agent that
-//! really needs it loses one turn and never gets stuck.
+//! really needs it loses one turn and never gets stuck. A repo it is switched off for (`enabled`)
+//! is never held back and has nothing recorded here.
 
 use crate::rules::{
     Lines, READ_DEFAULT_LINES, READ_MAX_BYTES, READ_MAX_LINE_CHARS, READ_MAX_WHOLE_BYTES,
@@ -17,6 +18,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// A session not seen for this long is dropped the next time any session is checked.
 const IDLE: Duration = Duration::from_secs(24 * 3600);
+
+/// Whether the gate applies to a repo (decision 0048, "The switch"): its profile's
+/// `[hooks] read_gate`, else `read_gate` in the repo list (on when absent).
+pub fn enabled(list: &crate::registry::List, profile: Option<&crate::profile::Loaded>) -> bool {
+    profile
+        .and_then(|l| l.profile.hooks.read_gate)
+        .unwrap_or(list.read_gate == crate::registry::Switch::On)
+}
 
 /// A file's version as the gate tells it apart: its size and modification time on disk.
 pub type Stamp = (u64, Option<SystemTime>);
