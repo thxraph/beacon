@@ -1,0 +1,12 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-8.3.2, pluggy-1.5.0
+rootdir: /work/shop
+collected 5 items
+
+tests/test_cart.py .FF.E                                                 [100%]
+
+=========================== short test summary info ============================
+FAILED tests/test_cart.py::test_totals_the_prices - assert 41 == 42
+FAILED tests/test_cart.py::TestCoupon::test_applies[10] - AttributeError: 'NoneType' object has no attribute 'items'
+ERROR tests/test_cart.py::test_saves - ConnectionRefusedError: [Errno 111] Connection refused
+=================== 2 failed, 2 passed, 1 error in 0.08s ====================

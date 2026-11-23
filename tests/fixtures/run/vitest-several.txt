@@ -1,0 +1,63 @@
+
+ RUN  v5.1.0 /work/shop
+
+ ❯ src/cart.test.ts (5 tests | 4 failed) 20ms
+   ✓ cart > adds an item 2ms
+   × cart > totals the prices 6ms
+     → expected 41 to be 42 // Object.is equality
+   × cart > applies a coupon 3ms
+     → coupon.apply is not a function
+   × cart > rejects an empty code 1ms
+     → expected [Function] to throw an error
+   × cart > rejects a blank code 1ms
+     → expected [Function] to throw an error
+ ❯ src/price.test.ts (0 test)
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/price.test.ts [ src/price.test.ts ]
+Error: Failed to load url ./price (resolved id: ./price) in src/price.test.ts. Does the file exist?
+ ❯ src/price.test.ts:1:1
+      1| import { price } from './price'
+       | ^
+      2|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/cart.test.ts > cart > totals the prices
+AssertionError: expected 41 to be 42 // Object.is equality
+
+- Expected
++ Received
+
+- 42
++ 41
+
+ ❯ src/cart.test.ts:18:27
+     16|     cart.add({ price: 20 })
+     17|     cart.add({ price: 21 })
+     18|     expect(cart.total()).toBe(42)
+       |                          ^
+     19|   })
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯
+
+ FAIL  src/cart.test.ts > cart > applies a coupon
+TypeError: coupon.apply is not a function
+ ❯ src/cart.test.ts:25:12
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯
+
+ FAIL  src/cart.test.ts > cart > rejects an empty code
+ FAIL  src/cart.test.ts > cart > rejects a blank code
+AssertionError: expected [Function] to throw an error
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
+
+ Test Files  2 failed (2)
+      Tests  4 failed | 1 passed (5)
+   Start at  08:12:03
+   Duration  530ms (transform 40ms, setup 0ms, collect 25ms, tests 9ms, environment 0ms, prepare 80ms)
+

@@ -180,10 +180,29 @@ fn execute(home: &Path, command: &[String], timeout: Option<Duration>) -> anyhow
     })
 }
 
-/// The failure blocks the trimmed view picks (`view`): each failure line with the lines
-/// around it, overlapping or touching blocks merged, each block's lines joined; at most
+/// `--json`'s `failures`: one entry per failing test when the output is from a runner
+/// `summary` knows (`per_test`), else the blocks the trimmed view picks (`blocks`); at most
 /// `MAX_FAILURES` of at most `MAX_FAILURE_CHARS` characters, and whether any was cut.
 fn failures(lines: &[&str]) -> (Vec<String>, bool) {
+    let mut entries = per_test(lines);
+    if entries.is_empty() {
+        entries = blocks(lines);
+    }
+    let mut cut = entries.len() > MAX_FAILURES;
+    let out = entries
+        .iter()
+        .take(MAX_FAILURES)
+        .map(|entry| {
+            cut |= entry.chars().count() > MAX_FAILURE_CHARS;
+            entry.chars().take(MAX_FAILURE_CHARS).collect()
+        })
+        .collect();
+    (out, cut)
+}
+
+/// The failure blocks the trimmed view picks (`view`): each failure line with the lines
+/// around it, overlapping or touching blocks merged, each block's lines joined.
+fn blocks(lines: &[&str]) -> Vec<String> {
     let mut blocks: Vec<(usize, usize)> = Vec::new();
     for (i, _) in lines.iter().enumerate().filter(|(_, l)| is_failure(l)) {
         let (a, b) = (i.saturating_sub(BEFORE), (i + AFTER + 1).min(lines.len()));
@@ -192,17 +211,174 @@ fn failures(lines: &[&str]) -> (Vec<String>, bool) {
             _ => blocks.push((a, b)),
         }
     }
-    let mut cut = blocks.len() > MAX_FAILURES;
-    let out = blocks
+    blocks
         .iter()
-        .take(MAX_FAILURES)
-        .map(|&(a, b)| {
-            let block = lines[a..b].join("\n");
-            cut |= block.chars().count() > MAX_FAILURE_CHARS;
-            block.chars().take(MAX_FAILURE_CHARS).collect()
-        })
-        .collect();
-    (out, cut)
+        .map(|&(a, b)| lines[a..b].join("\n"))
+        .collect()
+}
+
+/// What a line is to `sections`.
+enum Mark {
+    /// A failing test's header: starts an entry.
+    Head,
+    /// Ends the open entry, and is in none.
+    End,
+    /// Belongs to the open entry, if any.
+    Body,
+}
+
+/// One entry per failing test, from the first runner whose failure headers the output holds:
+/// `cargo test` (`cargo_tests`), pytest (`pytest_tests`), jest (`jest_tests`), vitest
+/// (`vitest_tests`). Each entry runs from its header to the next header or the end of the
+/// failures section, without trailing blank lines, its first line's indent removed; an entry
+/// equal to an earlier one is left out. Empty when no runner's headers are found.
+fn per_test(lines: &[&str]) -> Vec<String> {
+    for runner in [cargo_tests, pytest_tests, jest_tests, vitest_tests] {
+        let ranges = runner(lines);
+        if ranges.is_empty() {
+            continue;
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (a, mut b) in ranges {
+            while b > a + 1 && lines[b - 1].trim().is_empty() {
+                b -= 1;
+            }
+            let entry = lines[a..b].join("\n").trim_start().to_string();
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+/// The line ranges `[start, end)` of the entries `mark` delimits: each from a `Head` line up
+/// to the next `Head` or `End` line, or the output's end.
+fn sections(lines: &[&str], mut mark: impl FnMut(&str) -> Mark) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut open = None;
+    for (i, line) in lines.iter().enumerate() {
+        match mark(line) {
+            Mark::Head => {
+                if let Some(a) = open.replace(i) {
+                    out.push((a, i));
+                }
+            }
+            Mark::End => {
+                if let Some(a) = open.take() {
+                    out.push((a, i));
+                }
+            }
+            Mark::Body => {}
+        }
+    }
+    if let Some(a) = open {
+        out.push((a, lines.len()));
+    }
+    out
+}
+
+/// `cargo test`: each `---- <test> stdout ----` up to the next one, the `failures:` list or
+/// `test result:`.
+fn cargo_tests(lines: &[&str]) -> Vec<(usize, usize)> {
+    sections(lines, |l| {
+        let t = l.trim();
+        if t.starts_with("---- ") && t.ends_with(" stdout ----") {
+            Mark::Head
+        } else if t == "failures:" || t.starts_with("test result: ") {
+            Mark::End
+        } else {
+            Mark::Body
+        }
+    })
+}
+
+/// pytest: each `____ <test> ____` section of the `FAILURES` and `ERRORS` parts, up to the
+/// next section or `=` banner; without such sections, each `FAILED` and `ERROR` line of the
+/// short test summary.
+fn pytest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
+    fn banner(l: &str) -> Option<&str> {
+        let t = l.trim();
+        let inner = t.trim_matches('=').trim();
+        (t.starts_with('=') && t.ends_with('=') && !inner.is_empty()).then_some(inner)
+    }
+    let mut inside = false;
+    let found = sections(lines, |l| {
+        if let Some(name) = banner(l) {
+            inside = name == "FAILURES" || name == "ERRORS";
+            return Mark::End;
+        }
+        // `____ test_x ____`, not the `_ _ _ _` between a traceback's frames.
+        let t = l.trim();
+        let name = t.trim_matches(['_', ' ']);
+        let section = t.starts_with('_') && t.ends_with('_') && t.contains(' ');
+        match inside && section && !name.is_empty() {
+            true => Mark::Head,
+            false => Mark::Body,
+        }
+    });
+    if !found.is_empty() {
+        return found;
+    }
+    let mut short = false;
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(name) = banner(l) {
+            short = name == "short test summary info";
+        } else if short && (l.starts_with("FAILED ") || l.starts_with("ERROR ")) {
+            out.push((i, i + 1));
+        }
+    }
+    out
+}
+
+/// jest: each `● <suite> › <test>` block (`● Test suite failed to run` too, `● Console` not),
+/// up to the next one, a file's `PASS` or `FAIL` line, or a line without indent (the
+/// summary).
+fn jest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
+    sections(lines, |l| {
+        let t = l.trim_start();
+        if t.starts_with("● ") && !t.starts_with("● Console") {
+            Mark::Head
+        } else if t.starts_with("FAIL ")
+            || t.starts_with("PASS ")
+            || !(t.is_empty() || l.starts_with(char::is_whitespace))
+        {
+            Mark::End
+        } else {
+            Mark::Body
+        }
+    })
+}
+
+/// vitest: after a `⎯⎯ Failed Tests N ⎯⎯` or `⎯⎯ Failed Suites N ⎯⎯` banner, each
+/// `FAIL  <file> > … > <test>` up to the next one, a `⎯` line or the `Test Files` summary.
+/// Headers printed one under the other (tests that failed with one error) share an entry.
+fn vitest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
+    let (mut inside, mut after_head) = (false, false);
+    sections(lines, |l| {
+        let t = l.trim();
+        let head = inside && t.starts_with("FAIL ");
+        let mark = if t.starts_with('⎯') {
+            let text = t.trim_matches('⎯').trim();
+            if text.starts_with(char::is_alphabetic) {
+                inside = text.starts_with("Failed ");
+            }
+            Mark::End
+        } else if t.starts_with("Test Files ") {
+            inside = false;
+            Mark::End
+        } else if head && !after_head {
+            Mark::Head
+        } else {
+            Mark::Body
+        };
+        if !t.is_empty() {
+            after_head = head;
+        }
+        mark
+    })
 }
 
 /// The test runner's summary line, its spaces collapsed: vitest's and jest's `Tests` line,
@@ -569,6 +745,209 @@ mod tests {
         assert_eq!(tail("ééééé", 3), "ééé");
         // A cut on a line's start keeps that line (tenth audit J3).
         assert_eq!(tail("aa\nbb\ncc\n", 6), "bb\ncc\n");
+    }
+
+    /// `failures` of a fixture under `tests/fixtures/run/`.
+    fn entries(text: &str) -> (Vec<String>, bool) {
+        failures(&text.lines().collect::<Vec<_>>())
+    }
+
+    /// No entry holds the preamble, the banners, the separators or the summary block.
+    fn none_of_the_frame(entries: &[String]) {
+        for e in entries {
+            for frame in [
+                "RUN ",
+                "/work/shop",
+                "Failed Tests",
+                "Failed Suites",
+                "⎯",
+                "Test Files",
+                "Tests ",
+                "Duration",
+                "test session starts",
+                "short test summary",
+                " passed in ",
+                "Test Suites:",
+                "running 3 tests",
+                "test result:",
+            ] {
+                assert!(!e.contains(frame), "{frame:?} in {e}");
+            }
+        }
+    }
+
+    const VITEST_ONE: &str = include_str!("../tests/fixtures/run/vitest-one.txt");
+    const VITEST_SEVERAL: &str = include_str!("../tests/fixtures/run/vitest-several.txt");
+
+    #[test]
+    fn vitest_gives_the_failing_test_with_its_diff_and_frame() {
+        let (got, cut) = entries(VITEST_ONE);
+        assert!(!cut);
+        let entry = [
+            "FAIL  src/cart.test.ts > cart > totals the prices",
+            "AssertionError: expected 41 to be 42 // Object.is equality",
+            "",
+            "- Expected",
+            "+ Received",
+            "",
+            "- 42",
+            "+ 41",
+            "",
+            " ❯ src/cart.test.ts:18:27",
+            "     16|     cart.add({ price: 20 })",
+            "     17|     cart.add({ price: 21 })",
+            "     18|     expect(cart.total()).toBe(42)",
+            "       |                          ^",
+            "     19|   })",
+            "     20| })",
+        ]
+        .join("\n");
+        assert_eq!(got, [entry]);
+        none_of_the_frame(&got);
+    }
+
+    #[test]
+    fn vitest_gives_one_entry_per_failing_test_and_suite() {
+        let (got, cut) = entries(VITEST_SEVERAL);
+        assert!(!cut);
+        assert_eq!(got.len(), 4, "{got:#?}");
+        assert!(got[0].starts_with("FAIL  src/price.test.ts [ src/price.test.ts ]\nError: "));
+        assert!(got[0].ends_with("\n      2|"), "{}", got[0]);
+        assert!(got[1].starts_with("FAIL  src/cart.test.ts > cart > totals the prices\n"));
+        assert!(got[1].contains("- 42\n+ 41\n\n ❯ src/cart.test.ts:18:27\n"));
+        assert!(got[1].ends_with("     19|   })"), "{}", got[1]);
+        // Without a code frame.
+        assert_eq!(
+            got[2],
+            "FAIL  src/cart.test.ts > cart > applies a coupon\nTypeError: coupon.apply is not a function\n ❯ src/cart.test.ts:25:12"
+        );
+        // Two tests that failed with one error share it.
+        assert_eq!(
+            got[3],
+            "FAIL  src/cart.test.ts > cart > rejects an empty code\n FAIL  src/cart.test.ts > cart > rejects a blank code\nAssertionError: expected [Function] to throw an error"
+        );
+        none_of_the_frame(&got);
+    }
+
+    #[test]
+    fn colour_codes_do_not_change_the_entries() {
+        let coloured = VITEST_SEVERAL
+            .replace(" FAIL ", "\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m")
+            .replace(
+                "AssertionError",
+                "\x1b[31m\x1b[1mAssertionError\x1b[22m\x1b[39m",
+            )
+            .replace("- 42", "\x1b[32m- 42\x1b[39m")
+            .replace("⎯⎯⎯⎯⎯⎯⎯ Failed", "\x1b[31m⎯⎯⎯⎯⎯⎯⎯ Failed")
+            .replace(" RUN ", "\x1b[46m RUN \x1b[49m");
+        assert_ne!(coloured, VITEST_SEVERAL);
+        let text = clean(coloured.as_bytes());
+        assert_eq!(entries(&text), entries(VITEST_SEVERAL));
+    }
+
+    #[test]
+    fn jest_gives_each_bullet_block_once() {
+        let (got, cut) = entries(include_str!("../tests/fixtures/run/jest.txt"));
+        assert!(!cut);
+        assert_eq!(got.len(), 3, "{got:#?}");
+        assert!(got[0].starts_with("● cart › totals the prices\n\n    expect(received)"));
+        assert!(got[0].contains("    Expected: 42\n    Received: 41\n"));
+        assert!(got[0].contains("    > 18 |     expect(cart.total()).toBe(42);\n"));
+        assert!(got[0].ends_with("      at Object.toBe (src/cart.test.js:18:26)"));
+        assert!(got[1].starts_with("● cart › applies a coupon\n\n    TypeError: "));
+        assert!(got[1].ends_with("(src/cart.test.js:24:12)"), "{}", got[1]);
+        assert!(got[2].starts_with("● Test suite failed to run\n\n    Cannot find module"));
+        assert!(got[2].ends_with("resolver.js:427:11)"), "{}", got[2]);
+        for e in &got {
+            assert!(
+                !e.contains("PASS") && !e.contains("FAIL") && !e.contains("✓"),
+                "{e}"
+            );
+            assert!(!e.contains("Summary of all failing tests"), "{e}");
+        }
+        none_of_the_frame(&got);
+    }
+
+    #[test]
+    fn cargo_test_gives_each_failing_test() {
+        let (got, cut) = entries(include_str!("../tests/fixtures/run/cargo.txt"));
+        assert!(!cut);
+        assert_eq!(
+            got,
+            [
+                "---- cart::tests::totals_the_prices stdout ----\n\nthread 'cart::tests::totals_the_prices' panicked at src/cart.rs:42:9:\nassertion `left == right` failed\n  left: 41\n right: 42\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+                "---- cart::tests::applies_a_coupon stdout ----\nadding the coupon\nthread 'cart::tests::applies_a_coupon' panicked at src/cart.rs:51:24:\ncalled `Option::unwrap()` on a `None` value",
+            ]
+        );
+        none_of_the_frame(&got);
+    }
+
+    #[test]
+    fn pytest_gives_each_section_else_the_short_summary() {
+        let (got, cut) = entries(include_str!("../tests/fixtures/run/pytest.txt"));
+        assert!(!cut);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(got[0].starts_with("____________________________ test_totals_the_prices ____"));
+        // Both frames of the traceback, across the `_ _ _` line between them.
+        assert!(
+            got[0].contains(">       assert cart.total() == 42\n\ntests/test_cart.py:9:\n_ _ _")
+        );
+        assert!(got[0].contains(">       assert sum(self.items) == 42\nE       assert 41 == 42\n"));
+        assert!(got[0].ends_with("shop/cart.py:14: AssertionError"));
+        assert!(got[1].starts_with("_________________________ TestCoupon.test_applies[10] ___"));
+        assert!(got[1].ends_with("--------\napplying 10"), "{}", got[1]);
+        none_of_the_frame(&got);
+
+        let (got, cut) = entries(include_str!("../tests/fixtures/run/pytest-short.txt"));
+        assert!(!cut);
+        assert_eq!(
+            got,
+            [
+                "FAILED tests/test_cart.py::test_totals_the_prices - assert 41 == 42",
+                "FAILED tests/test_cart.py::TestCoupon::test_applies[10] - AttributeError: 'NoneType' object has no attribute 'items'",
+                "ERROR tests/test_cart.py::test_saves - ConnectionRefusedError: [Errno 111] Connection refused",
+            ]
+        );
+    }
+
+    #[test]
+    fn per_test_entries_keep_the_caps() {
+        let mut text = String::from(" RUN  v5.1.0 /work/shop\n\n⎯⎯⎯ Failed Tests 60 ⎯⎯⎯\n\n");
+        for i in 0..60 {
+            text.push_str(&format!(
+                " FAIL  src/a.test.ts > t{i}\nAssertionError: {i}\n\n"
+            ));
+            text.push_str(&format!("⎯⎯⎯[{}/60]⎯\n\n", i + 1));
+        }
+        text.push_str(" Test Files  1 failed (1)\n      Tests  60 failed (60)\n");
+        let (got, cut) = entries(&text);
+        assert_eq!((got.len(), cut), (50, true));
+        assert_eq!(got[49], "FAIL  src/a.test.ts > t49\nAssertionError: 49");
+
+        let long = format!(
+            "⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  src/a.test.ts > t\n{}\n⎯⎯⎯[1/1]⎯\n",
+            "é".repeat(3_000)
+        );
+        let (got, cut) = entries(&long);
+        assert_eq!((got[0].chars().count(), cut), (MAX_FAILURE_CHARS, true));
+    }
+
+    #[test]
+    fn an_unknown_runner_keeps_the_trimmed_blocks() {
+        let out = numbered(60, &[10, 40]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(failures(&lines), (blocks(&lines), false));
+        assert_eq!(blocks(&lines).len(), 2);
+        assert!(blocks(&lines)[0].starts_with("line 8\nline 9\nline 10 FAILED"));
+        // vitest's `FAIL` lines without its banner, `●` alone in a line's middle: not
+        // recognised.
+        let lines = [
+            "x",
+            " FAIL  src/a.test.ts > t",
+            "AssertionError: 1",
+            "a ● b",
+        ];
+        assert_eq!(per_test(&lines), Vec::<String>::new());
     }
 
     #[test]

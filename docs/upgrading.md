@@ -50,6 +50,8 @@ Off, no read is held back: a whole read of a large indexed file gets the outline
 
 **Every index rebuilds once.** In TypeScript and JavaScript, a method called through `this` or `super` (or a class's static method through its name) now counts as used by the method calling it ([decision 0051](decisions/0051-this-and-super-uses.md)), so `impact Class.method`, `impact --changed` and the graph list those users. The index format went from 16 to 17 for it: each repo's index rebuilds itself on its first call with the new build (a large repo takes 15 to 25 seconds once; `beacon repo sync <folder>` does it right away). Nothing else to do.
 
+**`run --json` gives one failure per test** in later 0.2.2 builds (tell them apart by the commit `beacon --version` prints): for vitest and jest, `cargo test` and pytest, each entry of `failures` is one failing test from its header, without the runner's preamble or summary block ([decision 0050](decisions/0050-json-for-dashboard.md), "Failures per test"). Nothing to do on upgrade.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

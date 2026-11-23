@@ -427,6 +427,58 @@ fn a_passing_run_has_no_failures_and_a_long_output_is_capped() {
 }
 
 #[test]
+fn vitest_failures_are_one_entry_per_test_without_preamble_or_summary() {
+    let home = home("json_vitest");
+    // vitest's output in colour, printed by the fixture line by line.
+    let coloured = include_str!("fixtures/run/vitest-several.txt")
+        .replace(" FAIL ", "\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m")
+        .replace(" RUN ", "\x1b[46m RUN \x1b[49m")
+        .replace("AssertionError", "\x1b[31mAssertionError\x1b[39m");
+    let mut args = Vec::new();
+    for line in coloured.lines() {
+        args.extend(["--line", line]);
+    }
+    args.extend(["--exit", "1"]);
+    let (code, v) = run_json(&home, &[], &args);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["summary"], "Tests 4 failed | 1 passed (5)");
+    assert_eq!(v["truncated"], false);
+    let failures: Vec<&str> = v["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    let heads: Vec<&str> = failures.iter().map(|f| f.lines().next().unwrap()).collect();
+    assert_eq!(
+        heads,
+        [
+            "FAIL  src/price.test.ts [ src/price.test.ts ]",
+            "FAIL  src/cart.test.ts > cart > totals the prices",
+            "FAIL  src/cart.test.ts > cart > applies a coupon",
+            "FAIL  src/cart.test.ts > cart > rejects an empty code",
+        ]
+    );
+    assert!(failures[1].contains("AssertionError: expected 41 to be 42"));
+    assert!(failures[1].contains("- 42\n+ 41"));
+    assert!(failures[1].contains("18|     expect(cart.total()).toBe(42)"));
+    for f in &failures {
+        assert!(!f.contains('\x1b'), "{f}");
+        for frame in [
+            "RUN ",
+            "/work/shop",
+            "Failed Tests",
+            "⎯",
+            "Test Files",
+            "Duration",
+        ] {
+            assert!(!f.contains(frame), "{frame:?} in {f}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn the_timeout_ends_the_command_and_what_it_started() {
     let home = home("json_timeout");
     let pid_file = home.join("sleeper.pid");

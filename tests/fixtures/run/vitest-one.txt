@@ -1,0 +1,35 @@
+
+ RUN  v5.1.0 /work/shop
+
+ ❯ src/cart.test.ts (3 tests | 1 failed) 14ms
+   ✓ cart > adds an item 2ms
+   ✓ cart > removes an item 1ms
+   × cart > totals the prices 6ms
+     → expected 41 to be 42 // Object.is equality
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/cart.test.ts > cart > totals the prices
+AssertionError: expected 41 to be 42 // Object.is equality
+
+- Expected
++ Received
+
+- 42
++ 41
+
+ ❯ src/cart.test.ts:18:27
+     16|     cart.add({ price: 20 })
+     17|     cart.add({ price: 21 })
+     18|     expect(cart.total()).toBe(42)
+       |                          ^
+     19|   })
+     20| })
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 2 passed (3)
+   Start at  08:12:03
+   Duration  412ms (transform 31ms, setup 0ms, collect 22ms, tests 6ms, environment 0ms, prepare 70ms)
+

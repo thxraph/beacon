@@ -1,0 +1,67 @@
+ PASS  src/math.test.js
+ FAIL  src/cart.test.js
+  cart
+    ✓ adds an item (2 ms)
+    ✕ totals the prices (4 ms)
+    ✕ applies a coupon (1 ms)
+
+  ● cart › totals the prices
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 42
+    Received: 41
+
+      16 |     cart.add({ price: 20 });
+      17 |     cart.add({ price: 21 });
+    > 18 |     expect(cart.total()).toBe(42);
+         |                          ^
+      19 |   });
+      20 | });
+
+      at Object.toBe (src/cart.test.js:18:26)
+
+  ● cart › applies a coupon
+
+    TypeError: coupon.apply is not a function
+
+      23 |   it('applies a coupon', () => {
+    > 24 |     coupon.apply(cart);
+         |            ^
+
+      at Object.apply (src/cart.test.js:24:12)
+
+ FAIL  src/price.test.js
+  ● Test suite failed to run
+
+    Cannot find module './price' from 'src/price.test.js'
+
+    > 1 | const { price } = require('./price');
+        | ^
+
+      at Resolver._throwModNotFoundError (node_modules/jest-resolve/build/resolver.js:427:11)
+
+Summary of all failing tests
+ FAIL  src/cart.test.js
+  ● cart › totals the prices
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 42
+    Received: 41
+
+      16 |     cart.add({ price: 20 });
+      17 |     cart.add({ price: 21 });
+    > 18 |     expect(cart.total()).toBe(42);
+         |                          ^
+      19 |   });
+      20 | });
+
+      at Object.toBe (src/cart.test.js:18:26)
+
+
+Test Suites: 2 failed, 1 passed, 3 total
+Tests:       2 failed, 4 passed, 6 total
+Snapshots:   0 total
+Time:        1.42 s
+Ran all test suites.

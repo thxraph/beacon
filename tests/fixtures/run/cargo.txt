@@ -1,0 +1,32 @@
+   Compiling shop v0.1.0 (/work/shop)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.20s
+     Running unittests src/lib.rs (target/debug/deps/shop-1a2b3c4d5e6f7a8b)
+
+running 3 tests
+test cart::tests::adds_an_item ... ok
+test cart::tests::totals_the_prices ... FAILED
+test cart::tests::applies_a_coupon ... FAILED
+
+failures:
+
+---- cart::tests::totals_the_prices stdout ----
+
+thread 'cart::tests::totals_the_prices' panicked at src/cart.rs:42:9:
+assertion `left == right` failed
+  left: 41
+ right: 42
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- cart::tests::applies_a_coupon stdout ----
+adding the coupon
+thread 'cart::tests::applies_a_coupon' panicked at src/cart.rs:51:24:
+called `Option::unwrap()` on a `None` value
+
+
+failures:
+    cart::tests::applies_a_coupon
+    cart::tests::totals_the_prices
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--lib`
