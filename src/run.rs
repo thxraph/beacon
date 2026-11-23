@@ -213,9 +213,26 @@ fn failures(lines: &[&str]) -> (Vec<String>, bool) {
 /// chained traceback's final exception), the last lines that fit, else (jest's and vitest's
 /// message, diff and code frame) the first, and `… N lines left out` for the rest. When not
 /// even the line next to the header fits, it is cut on a character to the room left, keeping
-/// its end with `end`, else its start; a header that does not fit keeps its start.
+/// its end with `end`, else its start; a header that does not fit keeps its start. With `end`,
+/// a trailer the runner prints after the failure (`trailer`) is left out first, as one
+/// `… N lines left out` line at the end, and the rule applies to the part before it, unless
+/// that part is only the header.
 fn clip(entry: &str, max: usize, end: bool) -> String {
     let lines: Vec<&str> = entry.lines().collect();
+    if let Some(t) = lines
+        .iter()
+        .position(|l| end && trailer(l))
+        .filter(|&t| t > 1)
+    {
+        let gap = skipped(lines.len() - t);
+        let room = max.saturating_sub(gap.chars().count() + 1);
+        let part = lines[..t].join("\n");
+        let part = match part.chars().count() <= room {
+            true => part,
+            false => clip(&part, room, end),
+        };
+        return format!("{part}\n{gap}");
+    }
     let mut order = lines[1..].to_vec();
     if end {
         order.reverse();
@@ -254,6 +271,19 @@ fn clip(entry: &str, max: usize, end: bool) -> String {
         kept.extend(gap);
     }
     kept.join("\n")
+}
+
+/// Whether `line` starts what `cargo test` and pytest print after a test's failure: the
+/// backtrace `RUST_BACKTRACE` asks for (`stack backtrace:`), or a pytest section of captured
+/// output (`----- Captured stdout call -----`, `Captured stderr setup`, `Captured log
+/// teardown`, …: pytest's `sep("-", …)`, at least one dash on each side).
+fn trailer(line: &str) -> bool {
+    let title = line.trim_matches('-');
+    line == "stack backtrace:"
+        || line.starts_with('-')
+            && line.ends_with('-')
+            && title.starts_with(" Captured ")
+            && title.ends_with(' ')
 }
 
 /// The line that stands for `n` lines left out.
@@ -1380,6 +1410,78 @@ mod tests {
             "{e}"
         );
         assert!(e.ends_with("default.py:941: IntegrityError"), "{e}");
+    }
+
+    #[test]
+    fn a_long_captured_log_after_the_e_lines_is_left_out_first() {
+        let mut body = String::from(
+            "____ test_sync ____\n\n    def test_sync():\n>       assert sync() == 3\nE       assert 2 == 3\n\ntests/test_sync.py:7: AssertionError\n------------------------------ Captured log call -------------------------------\n",
+        );
+        for i in 0..40 {
+            body.push_str(&format!("WARNING  shop.sync:sync.py:{i} retrying the upload of batch {i:03} after a server timeout\n"));
+        }
+        assert_eq!(
+            one_cut_entry(&pytest_run(&body)),
+            "____ test_sync ____\n\n    def test_sync():\n>       assert sync() == 3\nE       assert 2 == 3\n\ntests/test_sync.py:7: AssertionError\n… 41 lines left out"
+        );
+    }
+
+    #[test]
+    fn a_long_backtrace_after_the_panic_is_left_out_first() {
+        let panic = "thread 'db::tests::migrates' panicked at src/db.rs:88:5:\nassertion `left == right` failed\n  left: 3\n right: 4";
+        let mut trace = String::from("stack backtrace:\n");
+        for i in 0..60 {
+            trace.push_str(&format!(
+                "  {i:2}: shop::db::migrate::step_{i}\n             at ./src/db/migrate.rs:{i}:9\n"
+            ));
+        }
+        trace.push_str("note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.");
+        let test = "db::tests::migrates";
+        assert_eq!(
+            one_cut_entry(&cargo_run(test, &format!("{panic}\n{trace}"))),
+            format!("---- {test} stdout ----\n{panic}\n… 122 lines left out")
+        );
+
+        // A long output before the panic too: the header, a gap, the output's end and the
+        // panic, a gap.
+        let mut log = String::new();
+        for i in 0..60 {
+            log.push_str(&format!(
+                "2026-11-23T08:12:03Z DEBUG sqlx::query: applying migration step {i:03}\n"
+            ));
+        }
+        let e = one_cut_entry(&cargo_run(test, &format!("{log}{panic}\n{trace}")));
+        assert!(
+            e.starts_with(&format!("---- {test} stdout ----\n… ")),
+            "{e}"
+        );
+        assert!(
+            e.ends_with(&format!(
+                "migration step 059\n{panic}\n… 122 lines left out"
+            )),
+            "{e}"
+        );
+
+        // Only the header before the backtrace: the last lines that fit, as before.
+        let e = one_cut_entry(&cargo_run(test, &trace));
+        assert!(
+            e.starts_with(&format!("---- {test} stdout ----\n… ")),
+            "{e}"
+        );
+        assert!(e.ends_with("for a verbose backtrace."), "{e}");
+    }
+
+    #[test]
+    fn an_entry_with_a_short_trailer_within_the_cap_stays_whole() {
+        let body = "____ test_sync ____\n\n>       assert sync() == 3\nE       assert 2 == 3\n\ntests/test_sync.py:7: AssertionError\n----------------------------- Captured stdout call -----------------------------\nloaded 2 rows\n------------------------------ Captured log call -------------------------------\nWARNING  shop.sync:sync.py:12 one row skipped\n";
+        let (got, cut) = entries(&pytest_run(body));
+        assert!(!cut);
+        assert_eq!(got, [body.trim_end()]);
+
+        let panic = "thread 't' panicked at src/a.rs:9:5:\nexplicit panic\nstack backtrace:\n   0: a::t\n             at ./src/a.rs:9:5\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.";
+        let (got, cut) = entries(&cargo_run("t", panic));
+        assert!(!cut);
+        assert_eq!(got, [format!("---- t stdout ----\n{panic}")]);
     }
 
     #[test]
