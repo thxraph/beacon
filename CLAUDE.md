@@ -230,6 +230,7 @@ Rewrite the first three sections so they always describe the present. Only add t
 - `tests/json.rs`: `status` (also with a repo list that does not parse), `impact --changed` (pinned, `--base`, renames, each cap alone, every listed test in `run`, a file not read, errors), `note --list` and `ledger` as JSON through the binary, an argument that is not Unicode, and the ignored 50-file timing.
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs; it can start a sleeping child and write its pid.
 - `tests/run.rs`: `beacon run` tests, with `--json` and `--timeout`.
+- `tests/fixtures/run/`: hand-written synthetic outputs of vitest, jest, cargo test and pytest for the per-test `failures` of `run --json`.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 - `tests/common/mod.rs`: helpers the test files share: `exe`, `spawn_copy`, `beacon`, `hook` (with `HOOK_WAIT`), `git`, `write`, `folder`, `init`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
 - `tests/cli.rs`: tests that run the built binary, and the files `build.rs` watches (it includes `build.rs` as a module).
