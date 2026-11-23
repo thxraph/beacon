@@ -182,22 +182,103 @@ fn execute(home: &Path, command: &[String], timeout: Option<Duration>) -> anyhow
 
 /// `--json`'s `failures`: one entry per failing test when the output is from a runner
 /// `summary` knows (`per_test`), else the blocks the trimmed view picks (`blocks`); at most
-/// `MAX_FAILURES` of at most `MAX_FAILURE_CHARS` characters, and whether any was cut.
+/// `MAX_FAILURES` of at most `MAX_FAILURE_CHARS` characters, and whether any was cut. A longer
+/// entry is shortened around its failure (`shorten`), a longer block cut at its end.
 fn failures(lines: &[&str]) -> (Vec<String>, bool) {
     let mut entries = per_test(lines);
-    if entries.is_empty() {
+    let tests = !entries.is_empty();
+    if !tests {
         entries = blocks(lines);
     }
     let mut cut = entries.len() > MAX_FAILURES;
     let out = entries
-        .iter()
+        .into_iter()
         .take(MAX_FAILURES)
         .map(|entry| {
-            cut |= entry.chars().count() > MAX_FAILURE_CHARS;
-            entry.chars().take(MAX_FAILURE_CHARS).collect()
+            if entry.chars().count() <= MAX_FAILURE_CHARS {
+                return entry;
+            }
+            cut = true;
+            match tests {
+                true => shorten(&entry, MAX_FAILURE_CHARS),
+                false => entry.chars().take(MAX_FAILURE_CHARS).collect(),
+            }
         })
         .collect();
     (out, cut)
+}
+
+/// A per-test entry over `max` characters cut to at most `max` (thirteenth audit R1): its
+/// header line, then the lines that carry the failure (`carries_failure`, each with `BEFORE`
+/// lines before and `AFTER` after), then the other lines from the top while they fit, every
+/// run of lines left out as `… N lines left out`. A failure line that does not fit whole is
+/// cut to the room left, and nothing comes after it.
+fn shorten(entry: &str, max: usize) -> String {
+    let lines: Vec<&str> = entry.lines().collect();
+    let gap = |n: usize| match n {
+        0 => 0,
+        n => format!("… {n} lines left out").chars().count() + 1,
+    };
+    let mut keys = BTreeSet::from([0]);
+    for (i, _) in lines.iter().enumerate().filter(|(_, l)| carries_failure(l)) {
+        keys.extend(i.saturating_sub(BEFORE)..(i + AFTER + 1).min(lines.len()));
+    }
+    let rest = (0..lines.len()).filter(|i| !keys.contains(i));
+    let order: Vec<(usize, bool)> = keys
+        .iter()
+        .map(|&i| (i, true))
+        .chain(rest.map(|i| (i, false)))
+        .collect();
+    // The characters written, each line and gap line counted with a newline; the last line
+    // has none, so the room is `max + 1`.
+    let mut used = gap(lines.len());
+    let mut kept: BTreeSet<usize> = BTreeSet::new();
+    let mut part = None;
+    for (i, key) in order {
+        let from = kept.range(..i).next_back().map_or(0, |&p| p + 1);
+        let to = kept.range(i..).next().copied().unwrap_or(lines.len());
+        let without = used + gap(i - from) + gap(to - i - 1) - gap(to - from);
+        let size = lines[i].chars().count() + 1;
+        if without + size <= max + 1 {
+            used = without + size;
+            kept.insert(i);
+            continue;
+        }
+        if key && without < max {
+            part = Some((i, max - without));
+            kept.insert(i);
+        }
+        break;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut next = 0;
+    for &i in &kept {
+        if i > next {
+            out.push(format!("… {} lines left out", i - next));
+        }
+        out.push(match part {
+            Some((p, room)) if p == i => lines[i].chars().take(room).collect(),
+            _ => lines[i].to_string(),
+        });
+        next = i + 1;
+    }
+    if lines.len() > next {
+        out.push(format!("… {} lines left out", lines.len() - next));
+    }
+    out.join("\n")
+}
+
+/// Whether a line of a per-test entry carries the failure, for `shorten`: a failure line
+/// (`is_failure`), pytest's `E` lines and its failing `>` line (jest's code frame line too),
+/// vitest's code frame (`❯ <file>:<line>:<column>`), jest's `expect(…)` and a diff's
+/// `- Expected`.
+fn carries_failure(line: &str) -> bool {
+    let t = line.trim_start();
+    is_failure(line)
+        || line.starts_with("E ")
+        || ["> ", "❯ ", "expect(", "- Expected"]
+            .iter()
+            .any(|p| t.starts_with(p))
 }
 
 /// The failure blocks the trimmed view picks (`view`): each failure line with the lines
@@ -227,30 +308,49 @@ enum Mark {
     Body,
 }
 
-/// One entry per failing test, from the first runner whose failure headers the output holds:
+/// One entry per failing test, from every runner whose failure headers the output holds:
 /// `cargo test` (`cargo_tests`), pytest (`pytest_tests`), jest (`jest_tests`), vitest
-/// (`vitest_tests`). Each entry runs from its header to the next header or the end of the
-/// failures section, without trailing blank lines, its first line's indent removed; an entry
-/// equal to an earlier one is left out. Empty when no runner's headers are found.
+/// (`vitest_tests`), in output order (an entry that starts inside an earlier one is left out),
+/// at most `MAX_FAILURES + 1`, enough to tell the list was cut. Each entry runs from its
+/// header to the next header or the end of the failures section, without trailing blank
+/// lines, its first line's indent removed, and without pytest-xdist's worker line under the
+/// header (it names the interpreter's absolute path). Empty when no runner's headers are found.
 fn per_test(lines: &[&str]) -> Vec<String> {
-    for runner in [cargo_tests, pytest_tests, jest_tests, vitest_tests] {
-        let ranges = runner(lines);
-        if ranges.is_empty() {
-            continue;
+    let mut ranges: Vec<(usize, usize)> = [cargo_tests, pytest_tests, jest_tests, vitest_tests]
+        .iter()
+        .flat_map(|runner| runner(lines))
+        .collect();
+    ranges.sort_by_key(|&(a, _)| a);
+    let mut end = 0;
+    ranges.retain(|&(a, b)| {
+        let keep = a >= end;
+        if keep {
+            end = b;
         }
-        let mut out: Vec<String> = Vec::new();
-        for (a, mut b) in ranges {
+        keep
+    });
+    ranges
+        .into_iter()
+        .take(MAX_FAILURES + 1)
+        .map(|(a, mut b)| {
             while b > a + 1 && lines[b - 1].trim().is_empty() {
                 b -= 1;
             }
-            let entry = lines[a..b].join("\n").trim_start().to_string();
-            if !out.contains(&entry) {
-                out.push(entry);
-            }
-        }
-        return out;
-    }
-    Vec::new()
+            let body = &lines[a + 1..b];
+            let worker = body.first().is_some_and(|l| xdist_worker(l));
+            std::iter::once(lines[a].trim_start())
+                .chain(body[usize::from(worker)..].iter().copied())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect()
+}
+
+/// pytest-xdist's `[gw0] linux -- Python 3.12.3 /path/to/python` line.
+fn xdist_worker(line: &str) -> bool {
+    line.strip_prefix("[gw")
+        .and_then(|l| l.split_once("] "))
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The line ranges `[start, end)` of the entries `mark` delimits: each from a `Head` line up
@@ -279,34 +379,63 @@ fn sections(lines: &[&str], mut mark: impl FnMut(&str) -> Mark) -> Vec<(usize, u
     out
 }
 
-/// `cargo test`: each `---- <test> stdout ----` up to the next one, the `failures:` list or
-/// `test result:`.
+/// `cargo test`: after a `failures:` line, each `---- <test> stdout ----` up to the next one,
+/// the `failures:` list or `test result:`. `successes:` (`--show-output`'s passing tests) and
+/// `test result:` end that part.
 fn cargo_tests(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut inside = false;
     sections(lines, |l| {
         let t = l.trim();
-        if t.starts_with("---- ") && t.ends_with(" stdout ----") {
-            Mark::Head
-        } else if t == "failures:" || t.starts_with("test result: ") {
+        if t == "failures:" || t == "successes:" || t.starts_with("test result: ") {
+            inside = t == "failures:";
             Mark::End
+        } else if inside && t.starts_with("---- ") && t.ends_with(" stdout ----") {
+            Mark::Head
         } else {
             Mark::Body
         }
     })
 }
 
+/// The name in a `=`-framed line (`==== FAILURES ====` gives `FAILURES`), for pytest's
+/// banners.
+fn banner(l: &str) -> Option<&str> {
+    let t = l.trim();
+    let inner = t.trim_matches('=').trim();
+    (t.starts_with('=') && t.ends_with('=') && !inner.is_empty()).then_some(inner)
+}
+
+/// Whether a banner's name is one of pytest's own, which end its `FAILURES` and `ERRORS` parts;
+/// a test's captured output can print other `=` lines.
+fn pytest_banner(name: &str) -> bool {
+    matches!(
+        name,
+        "FAILURES" | "ERRORS" | "PASSES" | "XFAILURES" | "XPASSES"
+    ) || name.ends_with(" summary info")
+        || name.starts_with("warnings summary")
+        || (name.starts_with("slowest ") && name.ends_with("durations"))
+        || closing(name)
+}
+
 /// pytest: each `____ <test> ____` section of the `FAILURES` and `ERRORS` parts, up to the
-/// next section or `=` banner; without such sections, each `FAILED` and `ERROR` line of the
+/// next section, one of pytest's own `=` banners (`pytest_banner`) or `-q`'s closing counts
+/// line, which has no banner; without such sections, each `FAILED` and `ERROR` line of the
 /// short test summary.
 fn pytest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
-    fn banner(l: &str) -> Option<&str> {
-        let t = l.trim();
-        let inner = t.trim_matches('=').trim();
-        (t.starts_with('=') && t.ends_with('=') && !inner.is_empty()).then_some(inner)
-    }
     let mut inside = false;
     let found = sections(lines, |l| {
-        if let Some(name) = banner(l) {
+        if let Some(name) = banner(l).filter(|&n| !inside || pytest_banner(n)) {
             inside = name == "FAILURES" || name == "ERRORS";
+            return Mark::End;
+        }
+        // `2 failed, 2 passed in 0.08s`, the last line of `pytest -q -rN`.
+        let quiet = l.starts_with(char::is_numeric)
+            && closing(l)
+            && l.rsplit_once(" in ")
+                .and_then(|(_, s)| s.split_once('s'))
+                .is_some_and(|(n, _)| n.parse::<f64>().is_ok());
+        if inside && quiet {
+            inside = false;
             return Mark::End;
         }
         // `____ test_x ____`, not the `_ _ _ _` between a traceback's frames.
@@ -333,13 +462,24 @@ fn pytest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
     out
 }
 
-/// jest: each `● <suite> › <test>` block (`● Test suite failed to run` too, `● Console` not),
-/// up to the next one, a file's `PASS` or `FAIL` line, or a line without indent (the
-/// summary).
+/// jest: each `● <suite> › <test>` block (`● Test suite failed to run` too, `● Console` and
+/// the `● Validation Warning:` kind not), up to the next one, a file's `PASS` or `FAIL` line,
+/// or a line without indent (the summary). The blocks jest repeats under `Summary of all
+/// failing tests`, up to `Test Suites:`, are skipped.
 fn jest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut repeat = false;
     sections(lines, |l| {
         let t = l.trim_start();
-        if t.starts_with("● ") && !t.starts_with("● Console") {
+        if t.starts_with("Summary of all failing tests") {
+            repeat = true;
+        } else if t.starts_with("Test Suites:") {
+            repeat = false;
+        }
+        if !repeat
+            && t.starts_with("● ")
+            && !t.starts_with("● Console")
+            && !t.ends_with(" Warning:")
+        {
             Mark::Head
         } else if t.starts_with("FAIL ")
             || t.starts_with("PASS ")
@@ -353,15 +493,17 @@ fn jest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
 }
 
 /// vitest: after a `⎯⎯ Failed Tests N ⎯⎯` or `⎯⎯ Failed Suites N ⎯⎯` banner, each
-/// `FAIL  <file> > … > <test>` up to the next one, a `⎯` line or the `Test Files` summary.
-/// Headers printed one under the other (tests that failed with one error) share an entry.
+/// `FAIL  <file> > … > <test>` up to the next one, a `⎯` line with text (a banner, the `[1/3]`
+/// separators) or the `Test Files` summary; a bare `⎯` line (before an error's `Serialized
+/// Error:`) is in the entry. Headers printed one under the other (tests that failed with one
+/// error) share an entry.
 fn vitest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
     let (mut inside, mut after_head) = (false, false);
     sections(lines, |l| {
         let t = l.trim();
         let head = inside && t.starts_with("FAIL ");
-        let mark = if t.starts_with('⎯') {
-            let text = t.trim_matches('⎯').trim();
+        let bar = t.starts_with('⎯').then(|| t.trim_matches('⎯').trim());
+        let mark = if let Some(text) = bar.filter(|text| !text.is_empty()) {
             if text.starts_with(char::is_alphabetic) {
                 inside = text.starts_with("Failed ");
             }
@@ -386,18 +528,6 @@ fn vitest_tests(lines: &[&str]) -> Vec<(usize, usize)> {
 /// `== 1 failed, 2 passed in 0.1s ==` without its `=`; else `None`. The last one wins.
 pub fn summary(lines: &[&str]) -> Option<String> {
     let flat = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
-    let counted = |l: &str| {
-        [
-            "passed",
-            "failed",
-            "skipped",
-            "total",
-            "error",
-            "no tests ran",
-        ]
-        .iter()
-        .any(|w| l.contains(w))
-    };
     let cargo: Vec<&str> = lines
         .iter()
         .map(|l| l.trim())
@@ -411,13 +541,30 @@ pub fn summary(lines: &[&str]) -> Option<String> {
         if (line.starts_with("Tests ") || line.starts_with("Tests:")) && counted(line) {
             return Some(flat(line));
         }
-        let inner = line.trim_matches('=').trim();
-        if line.starts_with('=') && line.ends_with('=') && inner.contains(" in ") && counted(inner)
-        {
+        if let Some(inner) = banner(line).filter(|&i| closing(i)) {
             return Some(flat(inner));
         }
     }
     None
+}
+
+/// Whether a line holds a runner's counts (`passed`, `failed`, …).
+fn counted(l: &str) -> bool {
+    [
+        "passed",
+        "failed",
+        "skipped",
+        "total",
+        "error",
+        "no tests ran",
+    ]
+    .iter()
+    .any(|w| l.contains(w))
+}
+
+/// Whether a line reads as pytest's closing counts (`2 failed, 1 passed in 0.08s`).
+fn closing(l: &str) -> bool {
+    l.contains(" in ") && counted(l)
 }
 
 /// The last `max` characters of `text`, from the start of a line when the cut falls inside
@@ -924,12 +1071,14 @@ mod tests {
         assert_eq!((got.len(), cut), (50, true));
         assert_eq!(got[49], "FAIL  src/a.test.ts > t49\nAssertionError: 49");
 
+        // A failure line longer than the room is cut on a character.
         let long = format!(
-            "⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  src/a.test.ts > t\n{}\n⎯⎯⎯[1/1]⎯\n",
+            "⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  src/a.test.ts > t\nAssertionError: {}\n⎯⎯⎯[1/1]⎯\n",
             "é".repeat(3_000)
         );
         let (got, cut) = entries(&long);
         assert_eq!((got[0].chars().count(), cut), (MAX_FAILURE_CHARS, true));
+        assert!(got[0].starts_with("FAIL  src/a.test.ts > t\nAssertionError: éé"));
     }
 
     #[test]
@@ -948,6 +1097,195 @@ mod tests {
             "a ● b",
         ];
         assert_eq!(per_test(&lines), Vec::<String>::new());
+    }
+
+    const CARGO: &str = include_str!("../tests/fixtures/run/cargo.txt");
+
+    /// A pytest run's frame around `body`, the lines of its `FAILURES` part.
+    fn pytest_run(body: &str) -> String {
+        format!(
+            "============================= test session starts ==============================\nrootdir: /work/shop\ncollected 4 items\n\ntests/test_io.py FFF.                                                    [100%]\n\n=================================== FAILURES ===================================\n{body}=========================== short test summary info ============================\nFAILED tests/test_io.py::test_import - assert 2 == 3\n========================= 3 failed, 1 passed in 0.05s ==========================\n"
+        )
+    }
+
+    #[test]
+    fn a_cargo_entry_over_the_cap_keeps_the_panic() {
+        let mut text = String::from(
+            "running 1 test\ntest db::tests::migrates ... FAILED\n\nfailures:\n\n---- db::tests::migrates stdout ----\n",
+        );
+        for i in 0..60 {
+            text.push_str(&format!(
+                "2026-11-23T08:12:03Z DEBUG sqlx::query: applying migration step {i:03} of the schema\n"
+            ));
+        }
+        text.push_str("thread 'db::tests::migrates' panicked at src/db.rs:88:5:\nassertion `left == right` failed\n  left: 3\n right: 4\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    db::tests::migrates\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n");
+        let (got, cut) = entries(&text);
+        assert!(cut);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        let e = &got[0];
+        assert!(e.chars().count() <= MAX_FAILURE_CHARS, "{}", e.len());
+        // The header, the output from the top while it fits, then the panic with the two
+        // lines before it.
+        assert!(e.starts_with("---- db::tests::migrates stdout ----\n2026-11-23T08:12:03Z DEBUG sqlx::query: applying migration step 000 of the schema\n"));
+        assert!(
+            e.ends_with(" lines left out\n2026-11-23T08:12:03Z DEBUG sqlx::query: applying migration step 058 of the schema\n2026-11-23T08:12:03Z DEBUG sqlx::query: applying migration step 059 of the schema\nthread 'db::tests::migrates' panicked at src/db.rs:88:5:\nassertion `left == right` failed\n  left: 3\n right: 4\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_pytest_entry_over_the_cap_keeps_the_e_lines() {
+        let mut body = String::from(
+            "______________________________ test_monthly_report _______________________________\n\n    def test_monthly_report():\n",
+        );
+        for i in 0..44 {
+            body.push_str(&format!("        rows.append(Row(sku=\"A-{i:04}\", qty=3, price=Decimal(\"12.50\"), region=\"north\"))\n"));
+        }
+        body.push_str("        report = Report(rows)\n>       assert report.total() == 4200\nE       assert 4100 == 4200\nE        +  where 4100 = <bound method Report.total of <shop.report.Report object at 0x7f00>>()\n\ntests/test_report.py:52: AssertionError\n");
+        let (got, cut) = entries(&pytest_run(&body));
+        assert!(cut);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        let e = &got[0];
+        assert!(e.chars().count() <= MAX_FAILURE_CHARS, "{}", e.len());
+        assert!(e.starts_with("______________________________ test_monthly_report ____"));
+        assert!(e.contains(" lines left out\n"), "{e}");
+        assert!(
+            e.contains("\n>       assert report.total() == 4200\nE       assert 4100 == 4200\n"),
+            "{e}"
+        );
+        assert!(
+            e.ends_with("\n\ntests/test_report.py:52: AssertionError"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_test_printing_an_equals_banner_does_not_end_pytest_failures() {
+        let body = "____ test_import ____\n\n    def test_import():\n>       assert load(\"orders.csv\") == 3\nE       assert 2 == 3\n\ntests/test_io.py:4: AssertionError\n----- Captured stdout call -----\n=== loading orders.csv ===\n2 rows\n____ test_totals ____\n\n>       assert total() == 42\nE       assert 41 == 42\n\ntests/test_io.py:8: AssertionError\n____ test_coupon ____\n\n>       assert coupon() is not None\nE       assert None is not None\n\ntests/test_io.py:12: AssertionError\n";
+        let (got, cut) = entries(&pytest_run(body));
+        assert!(!cut);
+        assert_eq!(got.len(), 3, "{got:#?}");
+        assert!(
+            got[0].ends_with("-----\n=== loading orders.csv ===\n2 rows"),
+            "{}",
+            got[0]
+        );
+        assert!(got[1].starts_with("____ test_totals ____\n"));
+        assert!(
+            got[2].ends_with("tests/test_io.py:12: AssertionError"),
+            "{}",
+            got[2]
+        );
+        none_of_the_frame(&got);
+    }
+
+    #[test]
+    fn mixed_output_keeps_every_runners_failures_in_order() {
+        let (got, _) = entries(&format!("{CARGO}{VITEST_ONE}"));
+        let (cargo, vitest) = (entries(CARGO).0, entries(VITEST_ONE).0);
+        assert_eq!(got, [&cargo[..], &vitest[..]].concat());
+        assert_eq!(got.len(), 3);
+        // A line shaped like cargo's header in another runner's output is no failure.
+        assert_eq!(
+            entries(&format!("---- fetch stdout ----\n{VITEST_ONE}")).0,
+            vitest
+        );
+    }
+
+    #[test]
+    fn cargo_show_output_gives_only_the_failing_tests() {
+        let text = "running 3 tests\ntest cart::tests::adds ... ok\ntest cart::tests::removes ... ok\ntest cart::tests::totals ... FAILED\n\nsuccesses:\n\n---- cart::tests::adds stdout ----\nadded 1 item\n\n---- cart::tests::removes stdout ----\nremoved 1 item\n\n\nsuccesses:\n    cart::tests::adds\n    cart::tests::removes\n\nfailures:\n\n---- cart::tests::totals stdout ----\nthread 'cart::tests::totals' panicked at src/cart.rs:42:9:\nassertion `left == right` failed\n  left: 41\n right: 42\n\n\nfailures:\n    cart::tests::totals\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        assert_eq!(
+            entries(text).0,
+            [
+                "---- cart::tests::totals stdout ----\nthread 'cart::tests::totals' panicked at src/cart.rs:42:9:\nassertion `left == right` failed\n  left: 41\n right: 42"
+            ]
+        );
+    }
+
+    #[test]
+    fn jest_suites_failing_alike_stay_two_entries() {
+        let suite = |file: &str| {
+            format!(
+                " FAIL  {file}\n  ● Test suite failed to run\n\n    SyntaxError: src/money.js: Unexpected token (3:14)\n\n    > 3 |   n * 100;;\n        |              ^\n\n"
+            )
+        };
+        let text = format!(
+            "{}{}Test Suites: 2 failed, 2 total\nTests:       0 total\n",
+            suite("src/a.test.js"),
+            suite("src/b.test.js")
+        );
+        let (got, cut) = entries(&text);
+        assert!(!cut);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert_eq!(got[0], got[1]);
+        assert!(got[0].starts_with("● Test suite failed to run\n\n    SyntaxError: "));
+    }
+
+    #[test]
+    fn many_failing_tests_stop_at_the_cap_quickly() {
+        let mut text = String::from(" FAIL  src/a.test.js\n");
+        for i in 0..10_000 {
+            text.push_str(&format!(
+                "  ● a › t{i:05}\n\n    expect(received).toBe(expected)\n\n"
+            ));
+        }
+        text.push_str("Test Suites: 1 failed, 1 total\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let start = Instant::now();
+        let (got, cut) = failures(&lines);
+        let took = start.elapsed();
+        assert_eq!((got.len(), cut), (MAX_FAILURES, true));
+        assert_eq!(
+            got[49],
+            "● a › t00049\n\n    expect(received).toBe(expected)"
+        );
+        assert!(took < Duration::from_millis(200), "{took:?}");
+    }
+
+    #[test]
+    fn pytest_xdist_worker_lines_are_left_out() {
+        let body = "____ test_totals ____\n[gw0] linux -- Python 3.12.3 /home/u/shop/.venv/bin/python3\n\n>       assert total() == 42\nE       assert 41 == 42\n\ntests/test_io.py:8: AssertionError\n";
+        assert_eq!(
+            entries(&pytest_run(body)).0,
+            [
+                "____ test_totals ____\n\n>       assert total() == 42\nE       assert 41 == 42\n\ntests/test_io.py:8: AssertionError"
+            ]
+        );
+    }
+
+    #[test]
+    fn vitest_serialized_error_stays_in_its_entry() {
+        let text = "⎯⎯⎯ Failed Tests 2 ⎯⎯⎯\n\n FAIL  src/a.test.ts > a > reads\nError: boom\n ❯ src/a.test.ts:3:11\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\nSerialized Error: { code: 'E_BOOM' }\n⎯⎯⎯[1/2]⎯\n\n FAIL  src/a.test.ts > a > writes\nError: bang\n\n⎯⎯⎯[2/2]⎯\n\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n";
+        let (got, _) = entries(text);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(
+            got[0].ends_with("\nSerialized Error: { code: 'E_BOOM' }"),
+            "{}",
+            got[0]
+        );
+        assert_eq!(got[1], "FAIL  src/a.test.ts > a > writes\nError: bang");
+    }
+
+    #[test]
+    fn jest_config_warnings_are_no_entries() {
+        let text = "● Validation Warning:\n\n  Unknown option \"testPathPattern\" with value \"x\" was found.\n  This is probably a typing mistake.\n\n● Deprecation Warning:\n\n  Option \"setupTestFrameworkScriptFile\" was replaced.\n\n FAIL  src/cart.test.js\n  ● cart › totals\n\n    expect(received).toBe(expected)\n\nTest Suites: 1 failed, 1 total\n";
+        assert_eq!(
+            entries(text).0,
+            ["● cart › totals\n\n    expect(received).toBe(expected)"]
+        );
+    }
+
+    #[test]
+    fn pytest_quiet_counts_line_ends_the_last_entry() {
+        let text = ".F.F                                                                     [100%]\n=================================== FAILURES ===================================\n____ test_a ____\n\n>       assert 1 == 2\nE       assert 1 == 2\n\ntests/test_x.py:2: AssertionError\n____ test_b ____\n\n>       assert 3 == 4\nE       assert 3 == 4\n\ntests/test_x.py:5: AssertionError\n2 failed, 2 passed in 0.08s\n";
+        let (got, _) = entries(text);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(
+            got[1].ends_with("tests/test_x.py:5: AssertionError"),
+            "{}",
+            got[1]
+        );
     }
 
     #[test]
