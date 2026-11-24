@@ -1,6 +1,6 @@
 # Upgrading Beacon
 
-What to do when you already run Beacon and install a newer build, and what changes underneath. The steps for building and replacing the program are in [install.md](install.md) ("Updating on Windows", "Updating on Linux"); this page says what to check around them, version by version.
+What to do when you already run Beacon and install a newer build, and what changes underneath. The steps for building and replacing the program are in [install.md](install.md#9-updating); this page says what to check around them, version by version.
 
 ## Which build you have
 

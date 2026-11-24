@@ -1,3 +1,7 @@
+## Asked to install Beacon or set it up for a repo?
+
+Follow [docs/install.md](docs/install.md), section "Install with Claude Code" (updates: [docs/upgrading.md](docs/upgrading.md)). There, building and installing the program, running `beacon init` in the person's repo and indexing it ARE the job: `init` and the index write only to `~/.beacon/` and, after the person's yes, Claude Code's user settings and user-level `CLAUDE.md`, never into their repo. Ask the person before either of those is written. Everything below is for developing Beacon itself.
+
 ## 1. Think Before Coding
 Don't assume. Don't hide confusion. Surface tradeoffs.
 Before implementing:
@@ -63,19 +67,19 @@ Beacon is a local context server that tells a coding agent where to look in a la
 - Format check: `cargo fmt --check`
 - Lint: `cargo clippy --all-targets -- -D warnings`
 
-A change is done when the format check, the lint and the tests pass on Windows and on Linux.
+A change is done when the format check, the lint and the tests pass on Windows and on Linux (the Linux checks on any Linux machine; the maintainer's is below).
 
-## Rules for this repo
+## Rules for working on Beacon
 
-- Work on `dev`. Branch from `dev` and merge back into `dev`; never commit to `main`.
-- Push `dev` to `origin` after every commit or merge on it, without asking (standing instruction of the user, 2026-11-16: "always push to dev automatically"). Builders do not push their branches; only `dev` is pushed. `main` is merged or pushed only when the user asks.
-- GitHub (remote `github`, https://github.com/thxraph/beacon.git, added 2026-11-24 on top of the Gitea `origin`): push only `main`, and only when the user says so. Never push `dev` or any other branch there.
-- Run `cargo clean` after any successful build, in the main checkout and in every worktree, once its output has been used (standing instruction of the user, 2026-11-21, after 97 GB of `target/` had piled up). A sequence that uses one build several times (checks, then the release binary for the page checks and the install) cleans at its end. See [docs/development.md](docs/development.md#cleaning-up).
+How to apply them, and the reasons: [docs/development.md](docs/development.md).
+
+- Work on `dev`. Branch from `dev` and merge back into `dev`; never commit to `main`. (Contributing from GitHub, which carries `main` only: fork, branch from `main`, open a pull request.)
+- Run `cargo clean` after any successful build, in the main checkout and in every worktree, once its output has been used (standing instruction of the user, 2026-11-21). A sequence that uses one build several times (checks, then the release binary for the page checks and the install) cleans at its end. See [docs/development.md](docs/development.md#cleaning-up).
 - Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1) `src/bench.rs` (shell helper), `src/run.rs` (program lookup, signal exit status) and `src/desktop.rs` (browser opener, Windows drives, the page's exclusive listener, the machine's name, the interface prefixes, the firewall rule, file permissions and hard links, whether paths ignore case (`PATHS_IGNORE_CASE`), the command that moves a file over another). Store paths repo-relative with `/`.
 - Beacon's own state lives in `~/.beacon/`. It never writes into a repo it indexes; `beacon bench` makes worktrees only from the suite's own copy of a repo.
 - No real session-log content and no code from indexed repos goes into this repo; test fixtures are synthetic.
 - Add a dependency in the change that first uses it.
-- Every other repo on this machine (monorepo and the rest) is read-only: never create, install, check out or run anything inside one (docs/decisions/0003).
+- Every other repo on this machine is read-only: never create, install, check out or run anything inside one (docs/decisions/0003). The one exception: when the person asks you to set Beacon up for one of their repos, running `beacon init` and other `beacon` commands in it is that job (top of this file); still write nothing into it.
 - Standing rule (the user, 2026-11-16): nothing moves into a repo Beacon tracks. No file is written, generated, copied or moved into one, by Beacon, by a session or by a builder: no checks, probes, fixtures, reports or tooling. The one exception is this repo, the project's own, which is tracked too and receives its code, tests and docs as usual.
 
 ## Documentation
@@ -92,11 +96,12 @@ Read the doc that matches the task before changing code:
 | [docs/handoff.md](docs/handoff.md) | Starting any session (current state, next steps, open questions) |
 | [docs/build-plan.md](docs/build-plan.md) | Choosing what to build next, or finishing a wave (update its status) |
 | [docs/architecture.md](docs/architecture.md) | Changing a module, the transcript rules, or what is stored where |
-| [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, running the checks on Linux, running the page checks (`tests/page/`), or cleaning up what a run left (where temporary things go and who removes them) |
+| [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, running the checks on Linux, running the page checks (`tests/page/`), writing docs and decisions with a change, or cleaning up what a run left (where temporary things go and who removes them) |
+| [docs/adding-a-language.md](docs/adding-a-language.md) | Adding a language or changing what an extractor reads (symbols, imports and uses, the index format bump, the tests to add) |
 | [docs/benchmark.md](docs/benchmark.md) | Running `beacon baseline` or `beacon bench`, or adding or validating a benchmark task |
 | [docs/profile.md](docs/profile.md) | Writing or changing a repo's profile, or changing how modules, exclusions or budgets are read |
 | [docs/ui.md](docs/ui.md) | Changing the repo list, `beacon repo`, paused or ignored repos, or the page from `beacon ui` and its access rules |
-| [docs/install.md](docs/install.md) | Setting Beacon up for a repo or changing what `beacon init` or `beacon doctor` do |
+| [docs/install.md](docs/install.md) | Installing Beacon or setting it up for a repo (also when a person asks you to), or changing what `beacon init` or `beacon doctor` do |
 | [docs/upgrading.md](docs/upgrading.md) | Installing a new build for an existing user, or making a change that an upgrade must handle (a state file step, an index format change, new hook entries); raise the Cargo version at each install and add the version's section |
 | [docs/layout.md](docs/layout.md) | Looking for which file holds what, or adding, moving or removing a source or test file (add its line there) |
 | [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page, 0040 PHP symbols, 0041 imports and uses for more languages, 0042 the CLAUDE.md section `init` offers, 0043 the page read-only on the LAN, 0044 answer for the caller's worktree, 0045 lenient answers (unknown module names, the MCP answer cap, schema discovery, a handoff's module), 0046 the ranking score and the ledger's hook line, 0047 the untracked walk only after writes, 0048 the read gate, 0049 the hook's start-up, 0050 JSON output for Dashboard, 0051 uses through this and super, 0052 the new page, 0053 the upgrade command, 0054 Taskapp's look for the page |

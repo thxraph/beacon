@@ -6,11 +6,12 @@
 | [build-plan.md](build-plan.md) | The milestones M0 to M5 and the work added after them, split into waves, with what each wave builds, how it is checked and where it stands |
 | [architecture.md](architecture.md) | How Beacon is built: the modules that exist today, the data they read and write, and what the spec adds next |
 | [layout.md](layout.md) | Which file holds what: every source, test and example file and every fixture folder, one line each, grouped by area (kept complete by `tests/docs_layout.rs`) |
-| [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions, where runs leave temporary things and who removes them |
+| [development.md](development.md) | How to work on Beacon: ground rules, branches, the checks on Windows and Linux, docs and decisions with each change, test conventions, where runs leave temporary things and who removes them; then the maintainer's own setup (remotes, briefs and builders, the Linux machine) |
+| [adding-a-language.md](adding-a-language.md) | Adding a language step by step: text only, symbols, imports and uses; the files to touch in order, the index format bump, the tests and the docs, with PHP as the worked example |
 | [benchmark.md](benchmark.md) | The baseline report and the benchmark: suite layout, the monorepo suite, how a task is written and validated, what a run costs |
 | [profile.md](profile.md) | The per-repo profile file: its keys, where it is looked up, and the three module adapters |
 | [ui.md](ui.md) | The repo list (active, paused, unlisted), `beacon repo`, and the page from `beacon ui` with its access rules |
-| [install.md](install.md) | Building and installing on Windows and Linux (what you need, updating), setting Beacon up for a repo with `beacon init` and what it asks, `beacon doctor`, how to remove it |
+| [install.md](install.md) | Installing Beacon: the one prompt that lets Claude Code do it all and the steps it follows; what you need on Windows and Linux, building and installing, setting a repo up with `beacon init` and what it asks, the first index, `beacon doctor`, the page, checking it in Claude Code, more repos, updating, removing it |
 | [upgrading.md](upgrading.md) | Upgrading an existing install: which build you have (`beacon --version`), the steps around each update, and what changes underneath, version by version (state file steps, index rebuilds, when `beacon init` is needed, the read gate) |
 | [decisions/](decisions/) | Decision records, one file per decision (below) |
 

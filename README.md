@@ -20,7 +20,7 @@ What its use shows so far (from the session logs and `beacon stats`): sessions c
 | SQL | `CREATE` statements, and the schema dump `schema` reads |
 | Markdown | sections by heading, for `locate --kind docs` |
 
-Other text files are found by `locate`'s text search.
+Other text files are found by `locate`'s text search. Adding a language: [docs/adding-a-language.md](docs/adding-a-language.md).
 
 ## What the agent gets
 
@@ -47,26 +47,29 @@ Beside the tools, three Claude Code hooks: one hands a session the branch's hand
 
 ## Install
 
-You need Rust (1.90 or newer, through rustup) and a C compiler: the Visual Studio Build Tools with "Desktop development with C++" on Windows, `build-essential` (or your distribution's `gcc`) on Linux. Then, in a checkout of this repository:
+Open Claude Code in a clone of this repository and ask:
 
 ```
-cargo install --locked --path .    # builds and copies beacon to ~/.cargo/bin
+Install Beacon from this checkout and set it up for my repo at <path to your repo>. Follow docs/install.md.
 ```
 
-Step by step for each system, updating, and removing it: [docs/install.md](docs/install.md#1-build-and-install). Already running Beacon? [docs/upgrading.md](docs/upgrading.md) says what to check when you install a newer build (`beacon --version` tells which one you have).
+It checks the prerequisites, builds and installs the program, indexes your repo, shows you what it would add to Claude Code's settings and asks before installing it. [docs/install.md](docs/install.md) lists the steps it follows; each can be done by hand. Already running Beacon? [docs/upgrading.md](docs/upgrading.md) says what to check when you install a newer build (`beacon --version` tells which one you have).
 
 ## Quick start
 
+By hand, with Rust 1.90 or newer and a C compiler ([what you need](docs/install.md#1-what-you-need)):
+
 ```
+cargo install --locked --path .    # in this checkout: builds and copies beacon to ~/.cargo/bin
 cd path/to/your/repo
 beacon init          # proposes a profile, indexes, and asks before touching Claude Code's settings
 beacon doctor        # checks everything is in place
 beacon ui            # the page: activity, repos, the graph, savings, settings
 ```
 
-`beacon init` asks before it writes anything into Claude Code's settings, backs the files up first, and `beacon init --uninstall` takes its entries out again. It then offers, as a separate question that says exactly what changes, a short section for your own `~/.claude/CLAUDE.md` that tells sessions to use Beacon; it writes nothing there unless you answer yes. To see what `init` would do without touching your real settings, [docs/install.md](docs/install.md#2-try-it-against-a-throwaway-folder-first) shows how to run it against a throwaway folder.
+`beacon init` asks before it writes anything into Claude Code's settings, backs the files up first, and `beacon init --uninstall` takes its entries out again; a separate question offers a short section for your own `~/.claude/CLAUDE.md` ([details](docs/install.md#3-set-up-a-repo-with-beacon-init)). Then start a new Claude Code session in the repo: `/mcp` lists `beacon`.
 
-Then try it by hand:
+Try the tools by hand:
 
 ```
 beacon locate "invitation expiry"
@@ -116,7 +119,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 
 | Doc | For |
 | --- | --- |
-| [docs/install.md](docs/install.md) | Building and installing on Windows and Linux, setting Beacon up for a repo, updating and removing it |
+| [docs/install.md](docs/install.md) | Installing with Claude Code or by hand on Windows and Linux, setting Beacon up for a repo, updating and removing it |
 | [docs/upgrading.md](docs/upgrading.md) | Upgrading an existing install: the steps around each update and what changes, version by version |
 | [docs/profile.md](docs/profile.md) | The profile file, key by key |
 | [docs/ui.md](docs/ui.md) | The repo list, `beacon repo`, the page from `beacon ui` and who may use it (this machine; the LAN read-only) |
@@ -125,7 +128,8 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | [docs/handoff.md](docs/handoff.md) | Current state, next steps, open questions |
 | [docs/build-plan.md](docs/build-plan.md) | What was built, in what order, and how each piece was checked |
 | [docs/decisions/](docs/decisions/) | Why things are the way they are, one record per decision |
-| [docs/development.md](docs/development.md) | How work is done in this repo: branches, checks on both systems, the page checks, cleaning up |
+| [docs/development.md](docs/development.md) | How to work on Beacon: branches, checks on both systems, tests, the page checks, docs and decisions, cleaning up |
+| [docs/adding-a-language.md](docs/adding-a-language.md) | Adding a language, step by step: text only, symbols, imports and uses |
 
 The behaviour is specified in the doc "Beacon spec v1".
 
@@ -137,4 +141,4 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-A change is done when all three pass on Windows and on Linux. Work happens on the `dev` branch; see [CLAUDE.md](CLAUDE.md) and [docs/development.md](docs/development.md).
+A change is done when all three pass on Windows and on Linux. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/development.md](docs/development.md); [CLAUDE.md](CLAUDE.md) holds the rules every Claude Code session working on Beacon follows.
