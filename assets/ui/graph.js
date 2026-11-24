@@ -211,13 +211,15 @@ window.beaconGraph = function (h) {
       // not depend on it.
       paint(draw, once) {
         // Observer calls are gathered into one relayout per frame. Behind the 3D view the
-        // drawing waits until it is shown.
+        // drawing waits until it is shown. While the lists' handle is dragged the relayout waits
+        // for its release (`held`): a module graph of 1,000 modules took up to 0.8 s each time.
         let done = svg.clientWidth ? size() : null, frame = 0;
         if (done) { draw(); if (once) return; }
         const watch = new ResizeObserver(() => {
           if (frame) return;
-          frame = requestAnimationFrame(() => {
+          frame = requestAnimationFrame(function relayout() {
             frame = 0;
+            if (held) { held.add(relayout); return; }
             if (!svg.isConnected) { watch.disconnect(); return; }
             const now = size();
             if (!svg.clientWidth || (done && Math.abs(now[0] - done[0]) < 3 && Math.abs(now[1] - done[1]) < 3)) return;
@@ -638,22 +640,25 @@ window.beaconGraph = function (h) {
     fold.addEventListener('click', () => { const shut = sec.classList.toggle('shut'); fold.setAttribute('aria-expanded', String(!shut)); });
     const long = items.length > LONG;
     const sorts = long && o.sorts && o.sorts.length > 1 ? o.sorts : null;
-    let q = '', order = sorts ? sorts[0][1] : null;
+    // `q` the filter's text, `re` it as a case-insensitive pattern: the match is found in the
+    // text itself, so the mark keeps its place where lower-casing changes a text's length.
+    let q = '', re = null, order = sorts ? sorts[0][1] : null;
     const pick = sorts ? el('select', { class: 'gsort', 'aria-label': 'Order of ' + o.title }, sorts.map(([t], i) => el('option', { value: i, text: t }))) : null;
     if (pick) pick.addEventListener('change', () => { order = sorts[pick.value][1]; fill(); });
     const filter = long ? el('input', { type: 'search', class: 'gfilter', placeholder: 'Filter ' + num(items.length) + ' ' + o.title.toLowerCase(),
       'aria-label': 'Filter ' + o.title, autocomplete: 'off', spellcheck: 'false' }) : null;
     if (filter) {
-      filter.addEventListener('input', () => { q = filter.value.trim().toLowerCase(); fill(); });
-      filter.addEventListener('keydown', (e) => { if (e.key === 'Escape' && filter.value) { e.stopPropagation(); filter.value = ''; q = ''; fill(); } });
+      const ask = (text) => { q = text.trim(); re = q ? new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu') : null; fill(); };
+      filter.addEventListener('input', () => ask(filter.value));
+      filter.addEventListener('keydown', (e) => { if (e.key === 'Escape' && filter.value) { e.stopPropagation(); filter.value = ''; ask(''); } });
     }
     const ul = el('ul', { class: 'plain glist' });
     const top = Math.max(1, ...items.map((it) => it.weight || 0));
     const hasWeight = items.some((it) => it.weight !== undefined);
     // The text with the filter's match marked.
     const marked = (text) => {
-      const i = q ? text.toLowerCase().indexOf(q) : -1;
-      return i < 0 ? [text] : [text.slice(0, i), el('mark', { text: text.slice(i, i + q.length) }), text.slice(i + q.length)];
+      const m = re ? re.exec(text) : null;
+      return m ? [text.slice(0, m.index), el('mark', { text: m[0] }), text.slice(m.index + m[0].length)] : [text];
     };
     function row(it) {
       // A choice from the list keeps its row where it was, whatever the lists above it become.
@@ -680,7 +685,7 @@ window.beaconGraph = function (h) {
     }
     function fill() {
       c.hub.clear();
-      let shown = q ? items.filter((it) => it.text.toLowerCase().includes(q) || (o.grouped && it.group.toLowerCase().includes(q))) : items;
+      let shown = re ? items.filter((it) => re.test(it.text) || (o.grouped && re.test(it.group))) : items;
       if (order) shown = shown.slice().sort(order);
       count.textContent = q ? num(shown.length) + ' of ' + num(items.length) : num(total);
       const rows = [];
@@ -702,36 +707,54 @@ window.beaconGraph = function (h) {
   }
 
   // The width of the lists: dragged on the handle between the drawing and the lists, or with the
-  // arrow keys on it, from 280 to 560 px; kept in localStorage.
-  const SIDE = 'beacon-graph-lists', SIDE_MIN = 280, SIDE_MAX = 560;
-  let sideW = 360;
+  // arrow keys on it, from 280 to 560 px; kept in localStorage. The width shown is the one chosen
+  // (`sideW`) as far as the room allows: beside the drawing, the drawing keeps 460 px; over the
+  // full window, the top row keeps 460 px left of the lists (G1 of the fourth audit); never under
+  // 280 px. The choice itself is kept as it is, and the handle moves from the width shown.
+  const SIDE = 'beacon-graph-lists', SIDE_MIN = 280, SIDE_MAX = 560, ROOM = 460;
+  let sideW = 360, shownW = 360;
   try { const w = Number(localStorage.getItem(SIDE)); if (w >= SIDE_MIN && w <= SIDE_MAX) sideW = w; } catch (e) { /* the default */ }
+  // The 2D relayouts asked for during a drag of the handle, run at its release.
+  let held = null;
   function setSide(w, keep) {
     sideW = Math.round(Math.min(SIDE_MAX, Math.max(SIDE_MIN, w)));
-    app.style.setProperty('--gside-w', sideW + 'px');
-    for (const g of app.querySelectorAll('.ghandle')) g.setAttribute('aria-valuenow', String(sideW));
+    const body = app.querySelector('.gbody');
+    const room = full ? innerWidth : (body && body.clientWidth ? body.clientWidth - 10 : innerWidth);
+    shownW = Math.max(SIDE_MIN, Math.min(sideW, room - ROOM));
+    app.style.setProperty('--gside-w', shownW + 'px');
+    for (const g of app.querySelectorAll('.ghandle')) g.setAttribute('aria-valuenow', String(shownW));
     if (keep) try { localStorage.setItem(SIDE, String(sideW)); } catch (e) { /* kept for this page only */ }
   }
   function handle() {
     const g = el('div', { class: 'ghandle', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Width of the lists',
-      'aria-valuemin': SIDE_MIN, 'aria-valuemax': SIDE_MAX, 'aria-valuenow': sideW, title: 'Drag, or use the arrow keys, to change the width of the lists' });
+      'aria-valuemin': SIDE_MIN, 'aria-valuemax': SIDE_MAX, 'aria-valuenow': shownW, title: 'Drag, or use the arrow keys, to change the width of the lists' });
     let drag = null;
     g.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
-      drag = { x: e.clientX, w: sideW };
+      drag = { x: e.clientX, w: shownW };
+      held = new Set();
       g.setPointerCapture(e.pointerId);
       g.classList.add('drag');
     });
     g.addEventListener('pointermove', (e) => { if (drag) setSide(drag.w - (e.clientX - drag.x)); });
-    const end = () => { if (!drag) return; drag = null; g.classList.remove('drag'); setSide(sideW, true); };
+    const end = () => {
+      if (!drag) return;
+      drag = null;
+      g.classList.remove('drag');
+      setSide(sideW, true);
+      const waiting = held;
+      held = null;
+      for (const f of waiting) f();
+    };
     g.addEventListener('pointerup', end);
     g.addEventListener('lostpointercapture', end);
+    // The value is the lists' width: Home the narrowest, End the widest (the window splitter pattern).
     g.addEventListener('keydown', (e) => {
-      const d = { ArrowLeft: 20, ArrowRight: -20, Home: SIDE_MAX - sideW, End: SIDE_MIN - sideW }[e.key];
-      if (d === undefined) return;
+      const w = { ArrowLeft: shownW + 20, ArrowRight: shownW - 20, Home: SIDE_MIN, End: SIDE_MAX }[e.key];
+      if (w === undefined) return;
       e.preventDefault();
-      setSide(sideW + d, true);
+      setSide(w, true);
     });
     return g;
   }
@@ -739,19 +762,37 @@ window.beaconGraph = function (h) {
   const columns = (body, drawn, aside) => body.replaceChildren(drawn, handle(), aside);
 
   // On a wide window the tab takes the window's height and the page does not scroll: #app is as
-  // tall as the window below its top (app.css, `--gapp-top`), measured again when the window or
-  // the page's top changes.
+  // tall as the window below its top (app.css, `--gapp-top`). Measured again, at most once a
+  // frame, when the window changes size or anything above #app does: each element child of
+  // <body> but #app, and the children of one laid out with `display: contents` (the header), so
+  // no shell class is named. Not measured in the full window, where #app is fixed at the top;
+  // measured at once when it ends. The width shown for the lists follows the window too.
+  function measureTop() {
+    if (full || app.dataset.view !== 'graph') return;
+    app.style.setProperty('--gapp-top', Math.ceil(app.getBoundingClientRect().top + scrollY) + 'px');
+  }
   let measure = 0;
   function fitHeight() {
     if (measure) return;
     measure = requestAnimationFrame(() => {
       measure = 0;
-      if (app.dataset.view !== 'graph') return;
-      app.style.setProperty('--gapp-top', Math.round(app.getBoundingClientRect().top + scrollY) + 'px');
+      measureTop();
+      if (app.dataset.view === 'graph') setSide(sideW);
     });
   }
   window.addEventListener('resize', fitHeight);
-  new ResizeObserver(fitHeight).observe(document.body);
+  // Set up at the tab's first view, once the page's styles apply (`display: contents` is read).
+  let above = null;
+  function watchAbove() {
+    if (above) return;
+    above = new ResizeObserver(fitHeight);
+    for (const n of document.body.children) {
+      if (n === app) continue;
+      // Their border boxes: a padding or border that grows moves #app too.
+      if (getComputedStyle(n).display === 'contents') for (const k of n.children) above.observe(k, { box: 'border-box' });
+      else above.observe(n, { box: 'border-box' });
+    }
+  }
 
   // ---- the view ----
   // The top row (repo picker, search box, breadcrumb) stays while the tab does; only the
@@ -788,6 +829,9 @@ window.beaconGraph = function (h) {
     document.documentElement.classList.toggle('gfull', on);
     document.documentElement.classList.remove('glists');
     document.querySelector('body > header').inert = on;
+    // The room for the lists changes with the layout; #app's top is measured before the next paint.
+    setSide(sideW);
+    measureTop();
   }
   // In the full window the top row, the loading line and the overlay buttons (or the 2D note)
   // lie over the top of the drawing: how far down from the top of `node` they reach, which the
@@ -822,6 +866,7 @@ window.beaconGraph = function (h) {
     if (kept) { while (top.node.nextSibling) top.node.nextSibling.remove(); app.append(box, body); }
     else app.replaceChildren(top.node, box, body);
     setSide(sideW);
+    watchAbove();
     fitHeight();
     // The map needs 3D: with the 2D drawing it shows the module graph and says so.
     let level = params.get('level') || 'map';

@@ -912,6 +912,33 @@ module.exports = [
       await x.settle();
       const w4 = await width();
       ok(w0 === 360 && w1 === 400 && w2 === 500 && w3 === 560 && w4 === 560, 'the column: ' + w0 + ', two ArrowLeft ' + w1 + ', dragged 100 px ' + w2 + ', dragged far ' + w3 + ' (560 at most), after a reload ' + w4);
+      // Home and End: the narrowest and the widest lists (the separator's value is their width).
+      await p.eval(`document.querySelector('.ghandle').focus()`);
+      await p.key('Home');
+      const home = await p.eval(`document.querySelector('.ghandle').getAttribute('aria-valuenow') + ' ' + Math.round(document.querySelector('aside.gside').getBoundingClientRect().width)`);
+      await p.key('End');
+      const end = await p.eval(`document.querySelector('.ghandle').getAttribute('aria-valuenow') + ' ' + Math.round(document.querySelector('aside.gside').getBoundingClientRect().width)`);
+      ok(home === '280 280' && end === '560 560', 'Home gives the narrowest lists (' + home + '), End the widest (' + end + ')');
+      // What is above #app changes height: the tab follows, both ways (found without the shell's classes).
+      const app = `(() => { const a = document.getElementById('app').getBoundingClientRect(); return { gap: Math.round((innerHeight - a.bottom) * 10) / 10, page: document.documentElement.scrollHeight - innerHeight }; })()`;
+      await p.eval(`(() => { const a = document.getElementById('app').getBoundingClientRect();
+        window.__above = [...document.querySelectorAll('body > header *')].filter((n) => { const r = n.getBoundingClientRect(); return r.height > 0 && r.bottom <= a.top + 1 && r.right > a.left && r.left < a.right && getComputedStyle(n).display !== 'contents'; })
+          .sort((m, n) => n.getBoundingClientRect().bottom - m.getBoundingClientRect().bottom)[0];
+        __above.style.paddingBottom = '46px'; })()`);
+      await sleep(300);
+      const grown = await p.eval(app);
+      await p.eval(`__above.style.paddingBottom = ''`);
+      await sleep(300);
+      const shrunk = await p.eval(app);
+      ok(Math.abs(grown.gap) < 1 && grown.page === 0 && Math.abs(shrunk.gap) < 1 && shrunk.page === 0, 'what is above the tab grows by 46 px, then shrinks: the tab ends at the bottom of the window ' + JSON.stringify([grown, shrunk]));
+      // A move inside the full window, then leaving it: the page never scrolls, frame by frame.
+      await x.click('.gbar button', 'Full');
+      await sleep(300);
+      await x.to('#graph?repo=' + R + '&level=modules&target=core');
+      await x.settle();
+      const frames = await p.eval(`new Promise((done) => { const out = []; [...document.querySelectorAll('.gbar button')].find((b) => b.textContent === 'Full').click();
+        const tick = () => { out.push(document.documentElement.scrollHeight - innerHeight); if (out.length < 6) requestAnimationFrame(tick); else done(out); }; tick(); })`);
+      ok(frames.every((d) => d === 0), 'a move in the full window, then leaving it: the page is as tall as the window on every frame: ' + frames.join(' '));
       // ? shows how to read the drawing; Escape hides it.
       await x.click('.gbar button', '?');
       const help = await p.eval(`(() => { const n = document.querySelector('.ghelp'); return { shown: n.checkVisibility(), text: [...n.querySelectorAll('p')].filter((q) => q.checkVisibility()).map((q) => q.textContent).join(' '),
@@ -936,6 +963,36 @@ module.exports = [
       await sleep(600);
       s = await p.eval(layout);
       ok(s.page > 0 && s.scrolled > 0 && s.overflow === 'visible' && s.canvas === 520, 'at 900 px the page scrolls, the drawing is 520 px high: ' + JSON.stringify(s));
+      // The widest lists (560 px, chosen above) on a window with less room: shown narrower, the choice kept.
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 800, deviceScaleFactor: 1, mobile: false });
+      await sleep(600);
+      const room = await p.eval(`(() => { const b = document.querySelector('.gbody').clientWidth, c = document.querySelector('.gcanvas').getBoundingClientRect().width;
+        return { body: b, canvas: Math.round(c), want: Math.min(460, b - 10 - 280) - 2, now: document.querySelector('.ghandle').getAttribute('aria-valuenow'), kept: localStorage.getItem('beacon-graph-lists') }; })()`);
+      ok(room.canvas >= room.want && room.kept === '560' && Number(room.now) < 560, 'at 1000 px with the lists at 560: the drawing ' + room.canvas + ' px wide (at least ' + room.want + '), the lists ' + room.now + ', the choice kept: ' + room.kept);
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 820, height: 700, deviceScaleFactor: 1, mobile: false });
+      await sleep(400);
+      await x.click('.gbar button', 'Full');
+      await sleep(300);
+      await x.click('.gbar button', 'Lists');
+      await sleep(300);
+      await p.eval(slid);
+      for (const [sel, text] of [['.gcrumbs a', null], ['#graph-find', null], ['#graph-repo', null]]) {
+        const hit = await p.eval(hits(sel, text));
+        ok(hit === true, 'at 820 px, Full and Lists with 560 chosen: nothing lies over ' + sel + (hit === true ? '' : ': ' + hit));
+      }
+      const all = await p.eval(`[...document.querySelectorAll('.gcrumbs a')].map((a) => { const r = a.getBoundingClientRect(), e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return a.contains(e); }).every(Boolean)`);
+      ok(all, 'at 820 px with the lists open every part of the breadcrumb is free');
+      await x.click('.gbar button', 'Full');
+      // The filter marks the match itself, also after a character whose lower case is longer.
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await p.eval(`window.__stub['graph.module'] = () => ({ worktree: 'w', module: { name: 'm', kind: null, files: 13, symbols: 13 },
+        files: Array.from({ length: 13 }, (_, i) => ({ path: i ? 'm/f' + i + '.ts' : 'm/\\u0130x/foo.ts', kind: 'code', symbols: 1, in: 1, out: 1 })),
+        edges: Array.from({ length: 12 }, (_, i) => [i, i + 1]), outside: [], more: 0 })`);
+      await x.to('#graph?repo=' + R + '&level=module&target=m');
+      await x.settle();
+      await p.eval(`(() => { const i = document.querySelector('input.gfilter'); i.value = 'foo'; i.dispatchEvent(new Event('input')); })()`);
+      const mark = await p.eval(`[...document.querySelectorAll('.glsec li mark')].map((m) => m.textContent).join(',')`);
+      ok(mark === 'foo', 'the filter foo on a path with a dotted capital I before it marks: ' + mark);
     },
   },
   {
