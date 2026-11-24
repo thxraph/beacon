@@ -223,7 +223,9 @@ pub struct Overlay {
 /// be read keeps its known hash and stat. A stat is returned only when the file's modification
 /// time is more than `RACY_NANOS` before the call started.
 /// A folder with a proof in `proofs` (from [`Overlay::proofs`] of an earlier call) that still
-/// holds is left out again without being counted.
+/// holds is left out again without being counted. An untracked folder `covered` accepts (the
+/// profile's `never_index` covers it as a whole) is neither walked, counted nor left out: none
+/// of its files can enter the view anyway.
 ///
 /// With `kept` there is no walk for untracked files and no count (decision 0047): the untracked
 /// files are the paths of `kept` (the last overlay's) that the index does not hold and that are
@@ -231,6 +233,7 @@ pub struct Overlay {
 pub fn overlay_with(
     c: &Checkout,
     never: &dyn Fn(&str) -> bool,
+    covered: &dyn Fn(&str) -> bool,
     known: &HashMap<String, (Hash, Option<Stat>)>,
     proofs: &HashMap<String, Proof>,
     kept: Option<&[String]>,
@@ -280,7 +283,7 @@ pub fn overlay_with(
             lap.lap("git.kept");
             kept
         }
-        None => walk_untracked(c, &repo, &index, proofs, &mut out)?,
+        None => walk_untracked(c, &repo, &index, covered, proofs, &mut out)?,
     };
     let mut lap = crate::trace::Lap::start();
     crate::trace::add("untracked", untracked.len());
@@ -352,6 +355,7 @@ fn walk_untracked(
     c: &Checkout,
     repo: &gix::Repository,
     index: &gix::index::State,
+    covered: &dyn Fn(&str) -> bool,
     proofs: &HashMap<String, Proof>,
     out: &mut Overlay,
 ) -> Result<Vec<String>> {
@@ -373,6 +377,10 @@ fn walk_untracked(
     let mut untracked = walk.files;
     let globals = Proof::globals(repo);
     for folder in walk.folders {
+        // Before the proof: a folder the profile now covers is dropped, not left out again.
+        if covered(&folder) {
+            continue;
+        }
         if let Some(proof) = proofs.get(&folder)
             && proof.holds(&globals)
         {
@@ -381,7 +389,10 @@ fn walk_untracked(
             out.left_out.push(folder);
             continue;
         }
-        let mut count = Count::default();
+        let mut count = Count {
+            files: Vec::new(),
+            covered,
+        };
         let pattern = format!(":(literal){folder}");
         let opts = walk_options(repo)?.empty_patterns_match_prefix(true);
         let walked = repo.dirwalk(index, [pattern.as_str()], &interrupt, opts, &mut count)?;
@@ -819,13 +830,13 @@ impl gix::dir::walk::Delegate for Untracked {
 }
 
 /// Collects the untracked, not ignored files of one folder, stopping once there are more than
-/// [`UNTRACKED_FOLDER_LIMIT`].
-#[derive(Default)]
-struct Count {
+/// [`UNTRACKED_FOLDER_LIMIT`]; a folder in it that `covered` accepts is not entered.
+struct Count<'a> {
     files: Vec<String>,
+    covered: &'a dyn Fn(&str) -> bool,
 }
 
-impl gix::dir::walk::Delegate for Count {
+impl gix::dir::walk::Delegate for Count<'_> {
     fn emit(&mut self, entry: gix::dir::EntryRef<'_>, _: Option<DirStatus>) -> Action {
         if entry.status == DirStatus::Untracked
             && entry.disk_kind == Some(DirKind::File)
@@ -841,7 +852,8 @@ impl gix::dir::walk::Delegate for Count {
 
     /// Never into an ignored folder: with a pathspec, gix would walk into one the pathspec
     /// matches (as git does for an ignored path named on the command line), and nothing in it
-    /// counts, since git cannot re-include a file below an excluded folder.
+    /// counts, since git cannot re-include a file below an excluded folder. Nor into a folder
+    /// the profile's `never_index` covers, whose files never enter the view.
     fn can_recurse(
         &mut self,
         entry: gix::dir::EntryRef<'_>,
@@ -849,6 +861,7 @@ impl gix::dir::walk::Delegate for Count {
         worktree_root_is_repository: bool,
     ) -> bool {
         !matches!(entry.status, DirStatus::Ignored(_))
+            && !entry.rela_path.to_str().is_ok_and(|p| (self.covered)(p))
             && entry.status.can_recurse(
                 entry.disk_kind,
                 entry.pathspec_match,

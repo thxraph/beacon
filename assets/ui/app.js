@@ -709,7 +709,7 @@
       chip: items ? (items.length ? WATCH : OK) : null,
       sub: !items ? 'from the index' : items.length ? items[0].name + ': ' + items[0].text : 'nothing to fix' });
   }
-  // What the Overview showed, from `stats.overview`: Needs attention above the cards, the index
+  // What the Overview showed, from `stats.overview`: Needs attention above the repo table, the index
   // and the languages under them.
   async function indexPart(box, more, attention, mine) {
     await attempt(box, async () => {
@@ -717,12 +717,169 @@
       if (!mine()) return;
       const panels = indexPanels(o);
       if (o.attention.length) {
-        attention.replaceChildren(card({ title: 'Needs attention' }, el('div', { class: 'panel-body' }, el('ul', { class: 'plain attention' },
-          o.attention.map((a) => el('li', {}, el('strong', { text: a.name }), ' ', el('span', { text: a.text })))))));
+        attention.replaceChildren(attentionCard(o.attention, box, mine));
         attention.hidden = false;
+        restoreFocus();
+      } else if (refocus === 'att-title') {
+        // The last line went: the focus goes to the view's heading, not to the page's body.
+        refocus = null;
+        const h = document.getElementById('view-title');
+        h.tabIndex = -1;
+        h.focus();
       }
       more.append(...panels);
     });
+  }
+  // Needs attention (`stats.overview`'s `attention`): each line with the button that fixes it and
+  // the command that does the same under it, and Fix all in the head (decision 0052). A fix runs
+  // its `fix` steps; a removal asks first; Open profile opens the repo. Read-only: no button.
+  const ATT = {
+    pending: { label: 'Index now', busy: 'Indexing…', glyph: 'i', tone: 'info' },
+    worktree_gone: { label: 'Forget it', busy: 'Forgetting…', glyph: '!', tone: 'warn' },
+    left_out: { label: 'Keep it out', busy: 'Saving…', glyph: '!', tone: 'warn',
+      hint: 'In the repo you can gitignore it, delete it, or track part of it. Beacon does not change the repo.' },
+    folder_gone: { label: 'Remove from Beacon', busy: 'Removing…', glyph: '!', tone: 'bad' },
+    profile: { label: 'Open profile', glyph: '!', tone: 'bad' },
+  };
+  // What tells one line from another across two answers.
+  const attKey = (a) => [a.kind, norm(a.repo), norm(a.root), a.folder || ''].join('|');
+  function attentionCard(items, box, mine) {
+    const fixable = (a) => !!(a.fix && a.fix.length);
+    const lines = new Map();
+    const list = el('ul', { class: 'att-list' });
+    const count = el('span', { class: 'att-count' });
+    const sum = el('span', { class: 'att-sum' });
+    const all = readOnly ? null : el('button', { type: 'button', class: 'primary', id: 'att-fix-all', onclick: () => fixAll() });
+    // Where the focus goes when the control that held it goes away (audit F3).
+    const title = el('h2', { id: 'att-title', tabindex: '-1', text: 'Needs attention' });
+    let busy = false;
+    const left = () => items.filter((a) => lines.has(a));
+    // The button of the first line with one after `a`, else of the first line with one.
+    function nextButton(a) {
+      const l = left().filter((b) => lines.get(b).button), i = items.indexOf(a);
+      const b = l.find((x) => items.indexOf(x) > i) || l[0];
+      return b ? lines.get(b).button : null;
+    }
+    function update() {
+      const l = left(), f = l.filter(fixable).length;
+      count.textContent = num(l.length);
+      sum.textContent = !readOnly && l.length > f ? num(l.length - f) + ' needs you' : '';
+      if (all) {
+        all.textContent = 'Fix all (' + f + ')';
+        all.hidden = !f;
+        all.disabled = busy;
+      }
+      for (const s of lines.values()) if (s.button) s.button.disabled = busy;
+      if (!l.length) list.replaceChildren(el('li', { class: 'att-clear', text: 'Nothing needs attention.' }));
+    }
+    function lower(text) { return /^The /.test(text) ? 't' + text.slice(1) : text; }
+    async function run(a) {
+      const s = lines.get(a), t = ATT[a.kind];
+      const had = s.li.contains(document.activeElement);
+      s.error.textContent = '';
+      s.act.replaceChildren(el('span', { class: 'att-state', role: 'status', text: t.busy }));
+      if (had) title.focus();
+      try {
+        for (const step of a.fix) await api(step.method, step.params);
+      } catch (e) {
+        // A fix's prune also drops every other worktree whose folder is gone, so a line can go
+        // with another's fix: it counts as fixed when a new answer no longer holds it.
+        const o = await api('stats.overview').catch(() => null);
+        if (!o || o.attention.some((b) => attKey(b) === attKey(a))) {
+          s.act.replaceChildren(s.button);
+          s.error.textContent = e.message;
+          if (had) s.button.focus();
+          return false;
+        }
+      }
+      s.li.classList.add('att-done');
+      s.icon.textContent = '✓';
+      s.act.replaceChildren(el('span', { class: 'att-state att-ok', role: 'status', text: 'Fixed' }));
+      await new Promise((r) => setTimeout(r, 900));
+      const moved = had && document.activeElement === title;
+      s.li.remove();
+      lines.delete(a);
+      update();
+      if (moved) (nextButton(a) || title).focus();
+      return true;
+    }
+    // Runs the fixes one at a time. When every one succeeded the view loads again; when one
+    // failed the card stays as it is, with each failed line's error under it (audit F3).
+    async function runAll(todo) {
+      busy = true;
+      update();
+      title.focus();
+      const failed = [];
+      for (const a of todo) if (lines.has(a) && !(await run(a))) failed.push(a);
+      busy = false;
+      update();
+      if (failed.length) lines.get(failed[0]).button.focus();
+      else if (mine()) { refocus = 'att-title'; route(); }
+    }
+    async function fixOne(a) {
+      if (a.kind === 'profile') { location.hash = '#repo/' + encodeURIComponent(a.repo); return; }
+      if (a.kind === 'folder_gone') {
+        // Asks first, as the repo card's Remove does.
+        await attempt(box, async () => {
+          const r = (await repoList()).repos.find((x) => norm(x.repo) === norm(a.repo));
+          removeRepo(r || { name: a.name, repo: a.repo, worktrees: 0, profile: null });
+        });
+        return;
+      }
+      busy = true;
+      update();
+      const done = await run(a);
+      busy = false;
+      update();
+      if (done && mine()) { refocus = 'att-title'; route(); }
+    }
+    function fixAll() {
+      const todo = left().filter(fixable), manual = left().filter((a) => !fixable(a));
+      const what = (a) => (a.kind === 'folder_gone'
+        ? 'Remove ' + a.name + ' from Beacon: deletes its index data, keeps its profile.'
+        : ATT[a.kind].label + ': ' + a.name + ', ' + lower(a.text));
+      const yours = (a) => (a.kind === 'profile'
+        ? 'the profile of ' + a.name + ' does not parse; Open profile shows it.'
+        : a.name + ': ' + lower(a.text));
+      const go = el('button', { type: 'button', class: 'primary', text: 'Fix ' + todo.length });
+      go.addEventListener('click', () => { dialog.close(); runAll(todo); });
+      openDialog('Fix all',
+        el('p', { text: 'This does, one after the other:' }),
+        el('ul', { class: 'att-plan' }, todo.map((a) => el('li', { text: what(a) }))),
+        manual.length ? el('p', { class: 'secondary', text: 'Left for you: ' + manual.map(yours).join(' ') }) : null,
+        el('div', { class: 'row' }, go, el('button', { type: 'button', text: 'Cancel', onclick: () => dialog.close() })));
+      go.focus();
+    }
+    for (const a of items) {
+      const t = ATT[a.kind] || { glyph: '!', tone: 'warn' };
+      const s = {
+        icon: el('span', { class: 'att-icon', 'aria-hidden': 'true', text: t.glyph }),
+        act: el('div', { class: 'att-act' }),
+        error: el('p', { class: 'att-error', role: 'alert' }),
+        button: null,
+      };
+      if (!readOnly && t.label && (fixable(a) || a.kind === 'profile')) {
+        s.button = el('button', { type: 'button', class: a.kind === 'folder_gone' ? 'danger' : null, text: t.label,
+          'aria-label': t.label + ': ' + a.name, onclick: () => fixOne(a) });
+        s.act.append(s.button);
+      }
+      s.li = el('li', { class: 'att-' + t.tone }, s.icon,
+        el('div', { class: 'att-text' },
+          el('strong', { text: a.name }), ' ', el('span', { class: 'att-msg', text: a.text }),
+          t.hint ? el('span', { class: 'att-hint', text: t.hint }) : null,
+          fixable(a) ? el('code', { class: 'att-cmd', text: a.fix.map((x) => x.command).join('; ') }) : null,
+          s.error),
+        s.act);
+      lines.set(a, s);
+      list.append(s.li);
+    }
+    update();
+    return el('section', { class: 'panel att-card', 'aria-labelledby': 'att-title' },
+      el('div', { class: 'panel-head att-head' },
+        el('div', { class: 'att-title' }, title, count),
+        readOnly ? null : el('div', { class: 'end' }, sum, all)),
+      list,
+      readOnly ? null : el('p', { class: 'att-foot', text: 'Fixes run on this machine’s daemon. A line comes back if its problem does.' }));
   }
   // One repo's row: its name and common dir, state, figures (the tokens never loaded from
   // `stats.savings`, all days, against the most of any repo), and on this machine Pause or

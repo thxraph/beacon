@@ -116,6 +116,33 @@ fn an_unknown_key_is_an_error_naming_it_and_the_file() {
     assert!(err.contains("nonsense"), "{err}");
 }
 
+/// Decision 0023 (2026-11-24): a folder is covered by `never_index` when a pattern `<glob>/**`
+/// has a `<glob>` matching it or a folder above it; a pattern for some files covers no folder.
+#[test]
+fn never_index_covers_a_folder_through_a_pattern_ending_in_two_stars() {
+    let l = profile::from_text(
+        Path::new("p.toml"),
+        "[exclude]\nnever_index = [\"big/**\", \"**/cache/**\", \"[[]id]/**\", \"*.pem\", \"src/*.gen/**\"]\n",
+    )
+    .unwrap();
+    for covered in [
+        "big",
+        "big/x/y",
+        "cache",
+        "a/b/cache",
+        "a/cache/z",
+        "[id]",
+        "src/a.gen",
+    ] {
+        assert!(l.never_covers(covered), "{covered}");
+    }
+    for not in ["bigger", "a", "x.pem", "id", "src", "src/a/b.gen"] {
+        assert!(!l.never_covers(not), "{not}");
+    }
+    let all = profile::from_text(Path::new("p.toml"), "[exclude]\nnever_index = [\"**\"]\n");
+    assert!(all.unwrap().never_covers("any/folder"));
+}
+
 /// Decision 0048, "The switch": `[hooks] read_gate` is a boolean; any other value is an error
 /// naming the key and the file, as other bad values are.
 #[test]

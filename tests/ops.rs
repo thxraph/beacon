@@ -417,6 +417,59 @@ fn a_slow_request_traces_itself() {
     assert_eq!(traces(&home, "test.sleep").len(), 1);
 }
 
+/// Decision 0023, 2026-11-24 (audit F1 of the fix-now wave): a profile written for another repo
+/// reloads every worktree's profile, but one whose `never_index` stayed the same keeps its
+/// left-out folders' proofs, so its next walk rechecks the folder instead of counting it; a
+/// change to its own `never_index` makes the folder counted again.
+#[test]
+fn a_left_out_folder_keeps_its_proof_when_another_profile_changes() {
+    let (_dir, repo, home) = setup("proof-kept", &[("a.txt", "a\n")]);
+    let _guard = Guard(home.clone());
+    for i in 0..600 {
+        write(&repo, &format!("big/f{i}.txt"), "x\n");
+    }
+    let index = || {
+        let out = command(&repo, &home, "2000", &["index"])
+            .env("BEACON_TRACE", "1")
+            .output()
+            .unwrap();
+        assert!(stdout(&out).contains("left out big/"));
+    };
+    // (rechecked, count_dirs) of the last `index`.
+    let last = || {
+        let line = traces(&home, "index").pop().unwrap();
+        let field = |k: &str| {
+            line.split_whitespace()
+                .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                .unwrap_or_else(|| panic!("no {k} in {line}"))
+                .to_string()
+        };
+        (field("rechecked"), field("count_dirs"))
+    };
+    let kept = || ("1".to_string(), "0".to_string());
+    index();
+    index();
+    assert_eq!(last(), kept());
+    write(
+        &home,
+        "profiles/other.toml",
+        "[repo]\npath = \"Z:/nowhere/.git\"\n",
+    );
+    index();
+    assert_eq!(last(), kept());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[exclude]\nnever_index = [\"other/**\"]\n",
+    );
+    index();
+    let (rechecked, count_dirs) = last();
+    assert!(
+        rechecked == "0" && count_dirs != "0",
+        "{rechecked} {count_dirs}"
+    );
+}
+
 /// Decision 0014, 2026-11-24: the first prune runs on the background thread after the
 /// answer, not inside the call that found it due.
 #[test]

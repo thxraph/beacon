@@ -100,27 +100,39 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
         .collect();
     let mut attention = Vec::new();
     let mut gone = Vec::new();
+    // The repos Beacon serves (decision 0027): `repo.sync` refuses the others.
+    let mut unserved = HashSet::new();
+    let ignored = list["unlisted"] == json!("ignore");
     for r in &repos {
         let dir = r["repo"].as_str().unwrap_or_default().to_string();
         let name = r["name"].as_str().unwrap_or_default().to_string();
-        *by_state
-            .entry(r["state"].as_str().unwrap_or_default().to_string())
-            .or_default() += 1;
+        let state = r["state"].as_str().unwrap_or_default();
+        *by_state.entry(state.to_string()).or_default() += 1;
+        if state == "paused" || (state == "unlisted" && ignored) {
+            unserved.insert(same_dir(&dir));
+        }
         if r["exists"] == json!(false) {
+            let fix = step(
+                "repo.remove",
+                json!({"repo": dir}),
+                format!("beacon repo remove {}", arg(&name)),
+            );
             attention.push(concern(
+                "folder_gone",
                 &dir,
                 &name,
-                format!(
-                    "The folder of {name} is gone ({dir}); `beacon repo remove {name}` drops it."
-                ),
+                format!("The folder of {name} is gone ({dir})."),
+                Some(vec![fix]),
             ));
             gone.push(same_dir(&dir));
         }
         if let Some(e) = r["profile_error"].as_str() {
             let mut c = concern(
+                "profile",
                 &dir,
                 &name,
                 format!("The profile of {name} does not parse: {e}"),
+                None,
             );
             // Marks the sentence as a profile's error, which `ui::strip_source` replaces for
             // another computer (second look W1).
@@ -135,6 +147,12 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             .cloned()
             .unwrap_or_else(|| crate::repo::name_of_dir(home, dir))
     };
+    let served = |dir: &str| !unserved.contains(&same_dir(dir));
+    // What the store holds that needs attention, turned into items after the store is let go:
+    // the fixes look profiles up through `repo`, which takes the store itself.
+    let mut left_out: Vec<(String, String, String)> = Vec::new();
+    let mut pending: Vec<(String, i64)> = Vec::new();
+    let mut pending_roots: Vec<(String, String)> = Vec::new();
     let (totals, by_lang) = ops.with_inner(|inner| {
         let conn = &inner.store.conn;
         let count = |sql: &str| -> Result<u64> {
@@ -146,16 +164,23 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             .collect::<rusqlite::Result<_>>()?;
         for (root, dir) in &worktrees {
             if !Path::new(root).is_dir() && !gone.contains(&same_dir(dir)) {
-                attention.push(concern(
+                let fix = step(
+                    "repo.forget",
+                    json!({"root": root}),
+                    format!("beacon repo forget {}", arg(root)),
+                );
+                let mut c = concern(
+                    "worktree_gone",
                     dir,
                     &name_of(dir),
-                    format!(
-                        "The worktree {root} is gone; the next cleanup drops it, or `beacon repo forget {root}` does now."
-                    ),
-                ));
+                    format!("The worktree {root} is gone; the next cleanup drops it."),
+                    Some(vec![fix]),
+                );
+                c["root"] = json!(root);
+                attention.push(c);
             }
         }
-        let left_out: Vec<(String, String, String)> = conn
+        left_out = conn
             .prepare(
                 "SELECT w.root, r.common_dir, l.path FROM left_out l
                  JOIN worktree w ON w.id = l.worktree_id JOIN repo r ON r.id = w.repo_id
@@ -163,17 +188,7 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (root, dir, folder) in left_out {
-            attention.push(concern(
-                &dir,
-                &name_of(&dir),
-                format!(
-                    "{root}: {folder}/ is left out of the index for size (more than {} untracked files).",
-                    crate::git::UNTRACKED_FOLDER_LIMIT
-                ),
-            ));
-        }
-        let pending: Vec<(String, i64)> = conn
+        pending = conn
             .prepare(
                 "SELECT r.common_dir, COUNT(DISTINCT b.id) FROM blob b
                  JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
@@ -182,17 +197,15 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (dir, c) in pending {
-            let name = name_of(&dir);
-            attention.push(concern(
-                &dir,
-                &name,
-                format!(
-                    "{} contents of {name} are still to index; the next call in it indexes them, or `beacon repo sync <worktree>` does now.",
-                    n(c as u64)
-                ),
-            ));
-        }
+        pending_roots = conn
+            .prepare(
+                "SELECT DISTINCT r.common_dir, w.root FROM blob b
+                 JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
+                 JOIN repo r ON r.id = w.repo_id
+                 WHERE b.state = 0 ORDER BY w.root",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         if attention_only {
             return Ok((Value::Null, Vec::new()));
         }
@@ -227,6 +240,82 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             .collect::<rusqlite::Result<_>>()?;
         Ok((totals, by_lang))
     })?;
+    // Per repo: whether the profile `repo.exclude` edits is a home profile or none; per worktree:
+    // whether its own profile is (audit L2: looked up once each).
+    let mut main_editable: HashMap<String, Option<bool>> = HashMap::new();
+    let mut root_editable: HashMap<String, Option<bool>> = HashMap::new();
+    for (root, dir, folder) in left_out {
+        let name = name_of(&dir);
+        let mut text = format!(
+            "{root}: {folder}/ is left out of the index for size (more than {} untracked files).",
+            crate::git::UNTRACKED_FOLDER_LIMIT
+        );
+        let pattern = crate::profile::folder_pattern(&folder);
+        // A worktree or repo that is gone has its own line, whose fix drops this one (audit F2).
+        let here = Path::new(&root).is_dir() && !gone.contains(&same_dir(&dir));
+        let editable = if here {
+            let main = *main_editable
+                .entry(same_dir(&dir))
+                .or_insert_with(|| main_profile_editable(ops, &dir));
+            let own = *root_editable
+                .entry(same_dir(&root))
+                .or_insert_with(|| own_profile_editable(ops.home(), &dir, &root));
+            main.zip(own).map(|(m, o)| m && o)
+        } else {
+            None
+        };
+        if editable == Some(false) {
+            text.push_str(&format!(
+                " Its profile is the repo's own .beacon.toml, which Beacon does not change; add {pattern} to its never_index to keep the folder out."
+            ));
+        }
+        let fix = (served(&dir) && editable == Some(true)).then(|| {
+            vec![
+                step(
+                    "repo.exclude",
+                    json!({"repo": dir, "never": [pattern]}),
+                    format!(
+                        "beacon repo exclude {} --never {}",
+                        arg(&name),
+                        arg(&pattern)
+                    ),
+                ),
+                step(
+                    "repo.sync",
+                    json!({"root": root}),
+                    format!("beacon repo sync {}", arg(&root)),
+                ),
+            ]
+        });
+        let mut c = concern("left_out", &dir, &name, text, fix);
+        c["root"] = json!(root);
+        c["folder"] = json!(folder);
+        attention.push(c);
+    }
+    for (dir, c) in pending {
+        let name = name_of(&dir);
+        let fix: Vec<Value> = pending_roots
+            .iter()
+            .filter(|(d, root)| d == &dir && served(d) && Path::new(root).is_dir())
+            .map(|(_, root)| {
+                step(
+                    "repo.sync",
+                    json!({"root": root}),
+                    format!("beacon repo sync {}", arg(root)),
+                )
+            })
+            .collect();
+        attention.push(concern(
+            "pending",
+            &dir,
+            &name,
+            format!(
+                "{} contents of {name} are still to index; the next call in it indexes them.",
+                n(c as u64)
+            ),
+            (!fix.is_empty()).then_some(fix),
+        ));
+    }
     if attention_only {
         return Ok(json!({ "attention": attention }));
     }
@@ -285,8 +374,65 @@ fn languages(by_lang: Vec<(String, u64)>) -> (Vec<Value>, Vec<Value>, usize) {
     )
 }
 
-fn concern(dir: &str, name: &str, text: String) -> Value {
-    json!({"repo": dir, "name": name, "text": text})
+/// One thing that needs attention: its kind (`folder_gone`, `profile`, `worktree_gone`,
+/// `left_out`, `pending`), the repo, the sentence, and the steps that fix it in order, or null
+/// when there is no fix to run.
+fn concern(kind: &str, dir: &str, name: &str, text: String, fix: Option<Vec<Value>>) -> Value {
+    json!({"kind": kind, "repo": dir, "name": name, "text": text, "fix": fix})
+}
+
+/// One step of a fix: the daemon method, its params, and the command that does the same.
+fn step(method: &str, params: Value, command: String) -> Value {
+    json!({"method": method, "params": params, "command": command})
+}
+
+/// An argument of a command shown for typing, the same in bash and PowerShell (audit L1): as it
+/// is when it holds only characters neither shell reads specially; else in single quotes, which
+/// both take literally; a value holding a single quote in double quotes when it holds none of
+/// the characters either shell expands there (`$`, a backtick, `"`, `\`, `!`); else, as no form
+/// means the same in both, in bash's single quotes (`'\''` for each quote).
+fn arg(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@+,=".contains(c);
+    // PowerShell also takes the typographic quotes as quotes.
+    let single = |c: char| "'\u{2018}\u{2019}\u{201a}\u{201b}".contains(c);
+    let expands = |c: char| "$`\"\\!\u{201c}\u{201d}\u{201e}".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else if !s.chars().any(single) {
+        format!("'{s}'")
+    } else if !s.chars().any(expands) {
+        format!("\"{s}\"")
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Whether the profile `repo.exclude` edits for the repo `dir` (its main checkout's, lookup
+/// order of decision 0013) is a home profile or none: `Some(false)` when it is the repo's own
+/// `.beacon.toml`, which Beacon never writes (`repo.exclude` would copy it to the home and edit
+/// the copy, which from then on hides the in-repo file); `None` when a profile does not parse
+/// or the repo cannot be found.
+fn main_profile_editable(ops: &Ops, dir: &str) -> Option<bool> {
+    let main = crate::repo::main_checkout(ops, None, dir).ok()?;
+    home_or_none(ops.home(), &main)
+}
+
+/// As [`main_profile_editable`], for the profile of the worktree `root` itself, whose own
+/// `.beacon.toml` (lookup step 3) can differ from the main checkout's.
+fn own_profile_editable(home: &Path, dir: &str, root: &str) -> Option<bool> {
+    let here = crate::git::Checkout {
+        common_dir: dir.to_string(),
+        root: root.to_string(),
+        index_file: PathBuf::new(),
+    };
+    home_or_none(home, &here)
+}
+
+/// Whether the profile that applies to `c` is a home profile or none; `None` when one does not
+/// parse.
+fn home_or_none(home: &Path, c: &crate::git::Checkout) -> Option<bool> {
+    let found = crate::profile::find(home, c).ok()?;
+    Some(found.is_none_or(|l| l.file.starts_with(home.join("profiles"))))
 }
 
 /// The offset days are cut at: the machine's local offset now when `time` can tell it (it
@@ -1218,6 +1364,13 @@ pub fn render(method: &str, v: &Value) -> String {
                         a["name"].as_str().unwrap_or_default(),
                         a["text"].as_str().unwrap_or_default()
                     ));
+                    let fix: Vec<String> = arr(&a["fix"])
+                        .iter()
+                        .filter_map(|s| s["command"].as_str().map(str::to_string))
+                        .collect();
+                    if !fix.is_empty() {
+                        o.push_str(&format!("\n  fix: {}", fix.join("; ")));
+                    }
                 }
             }
         }
@@ -1631,5 +1784,17 @@ mod tests {
         assert_eq!(text_only[1], json!({"ext": "rs", "contents": 5}));
         assert_eq!(text_only[2], json!({"ext": "x00", "contents": 1}));
         assert_eq!(more, 4);
+    }
+
+    /// Audit L1: a shown argument means the same in bash and PowerShell.
+    #[test]
+    fn shown_arguments_are_quoted_for_both_shells() {
+        assert_eq!(arg("C:/work/shop"), "C:/work/shop");
+        assert_eq!(arg("big/**"), "'big/**'");
+        assert_eq!(arg("$tmp/**"), "'$tmp/**'");
+        assert_eq!(arg("my repo"), "'my repo'");
+        assert_eq!(arg("it's"), "\"it's\"");
+        assert_eq!(arg("it's $x"), r"'it'\''s $x'");
+        assert_eq!(arg(""), "''");
     }
 }
