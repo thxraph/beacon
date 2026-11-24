@@ -194,10 +194,13 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        // `CROSS JOIN` keeps `blob` the outer loop, so `b.state = 0` leaves few rows to look up
+        // in `view` by hash; otherwise SQLite may scan all of `view` and test `EFFECTIVE` on
+        // every row (no index on `blob.state`).
         pending = conn
             .prepare(&format!(
                 "SELECT r.common_dir, COUNT(DISTINCT b.id) FROM blob b
-                 JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
+                 CROSS JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
                  JOIN repo r ON r.id = w.repo_id
                  WHERE b.state = 0 AND {EFFECTIVE} GROUP BY r.common_dir ORDER BY r.common_dir"
             ))?
@@ -206,7 +209,7 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
         pending_roots = conn
             .prepare(&format!(
                 "SELECT DISTINCT r.common_dir, w.root FROM blob b
-                 JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
+                 CROSS JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
                  JOIN repo r ON r.id = w.repo_id
                  WHERE b.state = 0 AND {EFFECTIVE} ORDER BY w.root"
             ))?
@@ -235,7 +238,7 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             // Those an effective view holds: the committed content of a file modified in every
             // worktree that holds it waits, and is in `contents` only.
             "pending": count(&format!(
-                "SELECT COUNT(DISTINCT b.id) FROM blob b JOIN view v ON v.hash = b.hash
+                "SELECT COUNT(DISTINCT b.id) FROM blob b CROSS JOIN view v ON v.hash = b.hash
                  WHERE b.state = {} AND {EFFECTIVE}",
                 store::NOT_INDEXED
             ))?,
