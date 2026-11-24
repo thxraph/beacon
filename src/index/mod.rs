@@ -1,6 +1,7 @@
 //! Fills symbols, import edges, uses, Markdown sections and full-text rows for every blob of a
 //! worktree that the store has not indexed yet.
 
+mod check;
 pub mod md;
 mod php;
 mod php_uses;
@@ -24,8 +25,20 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+pub use check::check;
+
 /// Files larger than this are skipped.
 pub(crate) const MAX_SIZE: usize = 1024 * 1024;
+/// A content whose syntax tree is deeper than this (the root at depth 1) gets no symbols,
+/// imports or uses, only its text row: no extractor walks it, so none can overflow a stack or
+/// take quadratic time on it, present or future. Real code stays far below (this repo's own
+/// Rust, TypeScript and JavaScript reach 43, a minified bundle's comma sequences are flat): a
+/// TypeScript `else if` chain of 990 branches (two levels each) or a sum of 1,990 terms (one
+/// each) fits, one of 1,000 branches (depth 2,006) or 2,000 terms (2,003) does not and keeps
+/// its text row only. A naive recursive walk of a tree this deep takes 0.45 MB of stack in a
+/// release build and 0.77 MB in a debug build, within a 2 MB thread's stack (rayon's and the
+/// daemon's) with room for frames twice as large.
+pub const MAX_DEPTH: usize = 2_000;
 /// A NUL byte in this many leading bytes marks a file as binary.
 const BINARY_PROBE: usize = 8000;
 /// Blobs read and parsed in parallel, then written in one transaction.
@@ -232,11 +245,42 @@ fn lang(path: &str) -> String {
 
 impl Extractor {
     /// Symbols and imports of a file, chosen by its extension; empty when there is no grammar
-    /// (Markdown's sections are read apart).
+    /// (Markdown's sections are read apart) or its syntax tree is deeper than `MAX_DEPTH`.
     pub fn extract(&mut self, path: &str, src: &[u8]) -> Extracted {
-        let Some(g) = grammar(path) else {
-            return Extracted::default();
+        self.extract_within(path, src).unwrap_or_default()
+    }
+
+    /// Like `extract`, but `None` for a content whose syntax tree is deeper than `MAX_DEPTH`,
+    /// which `extract` cannot tell from a file with nothing in it.
+    pub fn extract_within(&mut self, path: &str, src: &[u8]) -> Option<Extracted> {
+        let Some((g, tree)) = self.parse(path, src) else {
+            return Some(Extracted::default());
         };
+        let log = PANIC_LOG.get().map(PathBuf::as_path);
+        // No extractor walks a tree deeper than `MAX_DEPTH`: the content keeps its text row.
+        if too_deep(log, path, src, &tree) {
+            return None;
+        }
+        // A panic in one file's extraction leaves that content without symbols and rows, and
+        // the rest of the worktree indexed (fifth audit U2); the daemon's log says so (V12).
+        let got = contained(log, path, src, || Self::from_tree(g, &tree, src));
+        #[cfg(debug_assertions)]
+        if let Err(broken) = check::check(&got, src) {
+            panic!("the extraction of {path} breaks an invariant of `Extracted`: {broken}");
+        }
+        Some(got)
+    }
+
+    /// Whether `src` at `path` has a syntax tree deeper than `MAX_DEPTH`, so `extract` gives it
+    /// nothing; parsed, not extracted, and not logged.
+    pub fn is_too_deep(&mut self, path: &str, src: &[u8]) -> bool {
+        self.parse(path, src)
+            .is_some_and(|(_, tree)| deeper_than(&tree, MAX_DEPTH))
+    }
+
+    /// The grammar of `path` and the tree of `src`; `None` without a tree-sitter grammar.
+    fn parse(&mut self, path: &str, src: &[u8]) -> Option<(Grammar, tree_sitter::Tree)> {
+        let g = grammar(path)?;
         let language: tree_sitter::Language = match g {
             Grammar::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
@@ -246,19 +290,13 @@ impl Extractor {
             // HTML around `<?php` blocks is text; the PHP-only grammar has no HTML.
             Grammar::Php => tree_sitter_php::LANGUAGE_PHP.into(),
             Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
-            Grammar::Markdown => return Extracted::default(),
+            Grammar::Markdown => return None,
         };
         self.parser
             .set_language(&language)
             .expect("grammar matches the tree-sitter version");
-        let Some(tree) = self.parser.parse(src, None) else {
-            return Extracted::default();
-        };
-        // A panic in one file's extraction leaves that content without symbols and rows, and
-        // the rest of the worktree indexed (fifth audit U2); the daemon's log says so (V12).
-        contained(PANIC_LOG.get().map(PathBuf::as_path), path, src, || {
-            Self::from_tree(g, &tree, src)
-        })
+        let tree = self.parser.parse(src, None)?;
+        Some((g, tree))
     }
 
     fn from_tree(g: Grammar, tree: &tree_sitter::Tree, src: &[u8]) -> Extracted {
@@ -634,48 +672,101 @@ fn write(
     Ok(())
 }
 
-/// Where a contained extraction panic is written: the daemon's `daemon.log`, set when it starts
-/// (`log_panics_to`); nowhere in any other process.
+/// Where a contained extraction panic or a content too deep to extract is written: the daemon's
+/// `daemon.log`, set when it starts (`log_panics_to`); nowhere in any other process.
 static PANIC_LOG: OnceLock<PathBuf> = OnceLock::new();
 
-/// Writes each contained extraction panic of this process to `log` (fifth audit V12).
+/// Writes each contained extraction panic (fifth audit V12) and each content too deep to
+/// extract of this process to `log`.
 pub fn log_panics_to(log: PathBuf) {
     let _ = PANIC_LOG.set(log);
 }
 
-/// What `extract` gives, or nothing when it panics. A panic is written to `log`, when there is
-/// one, as one line with `path` and the panic's message, at most once per content (`src`): the
-/// content keeps no rows and is not extracted again until it changes, so nothing else would
-/// tell why a file has no symbols.
+/// Writes the line `line` gives to `log`, when there is one, at most once per content (`src`):
+/// a content left without symbols keeps no rows and is not extracted again until it changes,
+/// so nothing else would tell why a file has no symbols.
+fn log_once(log: Option<&Path>, src: &[u8], line: impl FnOnce() -> String) {
+    /// The contents whose line was written, by hash.
+    static WRITTEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    let Some(log) = log else {
+        return;
+    };
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(src);
+    let first = match WRITTEN.lock() {
+        Ok(mut written) => written.insert(h.finish()),
+        Err(_) => true,
+    };
+    if first {
+        crate::daemon::write_log(log, &line());
+    }
+}
+
+/// Whether `tree` is deeper than `MAX_DEPTH`; if so, written to `log` once per content as one
+/// line with `path` (`log_once`).
+fn too_deep(log: Option<&Path>, path: &str, src: &[u8], tree: &tree_sitter::Tree) -> bool {
+    if !deeper_than(tree, MAX_DEPTH) {
+        return false;
+    }
+    log_once(log, src, || {
+        format!(
+            "extraction skipped: {path}: its syntax tree is deeper than {MAX_DEPTH} levels, so it \
+             has its text row only"
+        )
+    });
+    true
+}
+
+/// Whether a node of `tree` lies deeper than `limit` (the root at depth 1), by one cursor walk
+/// without recursion. A subtree whose node count leaves it unable to reach the limit is not
+/// entered, so a usual file costs a look at a few nodes per level, and a deep one a walk down
+/// to the limit.
+fn deeper_than(tree: &tree_sitter::Tree, limit: usize) -> bool {
+    let mut cursor = tree.walk();
+    let mut depth = 1;
+    loop {
+        // Its deepest node is at most `descendant_count - 1` levels below it (the count holds
+        // the node itself and is stored, not counted).
+        if depth + cursor.node().descendant_count() - 1 > limit && cursor.goto_first_child() {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+/// What `extract` gives, or nothing when it panics. A panic is written to `log` as one line
+/// with `path` and the panic's message, once per content (`log_once`).
 fn contained<T: Default>(
     log: Option<&Path>,
     path: &str,
     src: &[u8],
     extract: impl FnOnce() -> T,
 ) -> T {
-    /// The contents whose panic was written, by hash.
-    static WRITTEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
     let panic = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(extract)) {
         Ok(got) => return got,
         Err(panic) => panic,
     };
-    if let Some(log) = log {
-        let mut h = std::hash::DefaultHasher::new();
-        h.write(src);
-        let first = match WRITTEN.lock() {
-            Ok(mut written) => written.insert(h.finish()),
-            Err(_) => true,
-        };
-        if first {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("a panic without a message");
-            let msg = scrub(msg, &String::from_utf8_lossy(src));
-            crate::daemon::write_log(log, &format!("extraction panicked: {path}: {msg}"));
-        }
-    }
+    log_once(log, src, || {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("a panic without a message");
+        let msg = scrub(msg, &String::from_utf8_lossy(src));
+        format!("extraction panicked: {path}: {msg}")
+    });
     T::default()
 }
 
@@ -768,6 +859,108 @@ mod tests {
         );
         assert!(!text.contains("secret_body_v12"), "{text}");
         assert!(lines[1].ends_with(" extraction panicked: src/odd.rs: plain"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The depth of `tree` by a walk of every node, to check `deeper_than`'s shortcut against.
+    fn full_depth(tree: &tree_sitter::Tree) -> usize {
+        let mut cursor = tree.walk();
+        let (mut depth, mut max) = (1, 1);
+        loop {
+            if cursor.goto_first_child() {
+                depth += 1;
+                max = max.max(depth);
+                continue;
+            }
+            loop {
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return max;
+                }
+                depth -= 1;
+            }
+        }
+    }
+
+    fn parse_ts(src: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    /// A tree is deeper than a limit exactly when its deepest node is below it, whatever the
+    /// subtrees the walk skips by their node count.
+    #[test]
+    fn the_depth_pass_tells_a_tree_deeper_than_the_limit() {
+        let sources = [
+            String::new(),
+            include_str!("../../tests/fixtures/sample.ts").to_string(),
+            include_str!("../../tests/fixtures/uses.ts").to_string(),
+            format!("const a = {}1{};\n", "[".repeat(50), "]".repeat(50)),
+            // The deep part after a long shallow one, and inside the last top-level statement.
+            format!(
+                "{}export function f() {{ const a = {}1{}; }}\n",
+                "const x = 1;\n".repeat(200),
+                "(".repeat(300),
+                ")".repeat(300)
+            ),
+        ];
+        for src in &sources {
+            let tree = parse_ts(src);
+            let depth = full_depth(&tree);
+            assert!(depth > 1 || src.is_empty(), "{depth}");
+            for limit in [1, depth - 1, depth, depth + 1, 4 * depth] {
+                assert_eq!(
+                    deeper_than(&tree, limit.max(1)),
+                    depth > limit.max(1),
+                    "depth {depth}, limit {limit}"
+                );
+            }
+        }
+    }
+
+    /// A content too deep to extract keeps nothing but its text row, and the log says so once
+    /// per content, with the path and no file content.
+    #[test]
+    fn a_content_too_deep_is_logged_once_per_content() {
+        let dir = std::env::temp_dir().join(format!("beacon-depth-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("daemon.log");
+        let _ = std::fs::remove_file(&log);
+        let deep = format!(
+            "const secret_body_depth = {}1{};\n",
+            "[".repeat(MAX_DEPTH),
+            "]".repeat(MAX_DEPTH)
+        );
+        let tree = parse_ts(&deep);
+        for _ in 0..2 {
+            assert!(too_deep(Some(&log), "src/deep.ts", deep.as_bytes(), &tree));
+        }
+        let shallow = "const a = [[1]];\n";
+        assert!(!too_deep(
+            Some(&log),
+            "src/ok.ts",
+            shallow.as_bytes(),
+            &parse_ts(shallow)
+        ));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.trim_end().ends_with(&format!(
+                " extraction skipped: src/deep.ts: its syntax tree is deeper than {MAX_DEPTH} \
+                 levels, so it has its text row only"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("secret_body_depth"), "{text}");
+        assert_eq!(
+            Extractor::default().extract("src/deep.ts", deep.as_bytes()),
+            Extracted::default()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

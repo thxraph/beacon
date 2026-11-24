@@ -18,6 +18,10 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         &mut imports_found,
         &mut declarators,
     );
+    // Each specifier once, where first written (decision 0041): two `require('./x')` had been
+    // two import edges.
+    let mut seen: HashSet<String> = HashSet::with_capacity(imports_found.len());
+    imports_found.retain(|s| seen.insert(s.clone()));
     let mut uses = Uses::default();
     for st in &statements {
         if st.kind() == "import_statement" {

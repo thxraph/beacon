@@ -1229,24 +1229,30 @@ macro_rules! private { () => {} }
 
 /// Fourth audit L3: the attributes and doc comments above each item are found without walking
 /// back from the root per item, so 4,000 nested modules (10.6 s in a release build before) take
-/// milliseconds. The bound is loose: a debug build on a busy machine.
+/// milliseconds. The bound is loose: a debug build on a busy machine. Since the depth limit
+/// (2026-11-24) the modules nest as deep as `index::MAX_DEPTH` allows (two levels of the tree
+/// each); 4,000 of them give nothing.
 #[test]
 fn deeply_nested_rust_modules_are_extracted_in_linear_time() {
-    let depth = 4_000;
-    let mut src = String::new();
-    for _ in 0..depth {
-        src.push_str("/// A level.\n#[cfg(all())]\nmod a {\n");
-    }
-    for _ in 0..depth {
-        src.push_str("}\n");
-    }
+    let nested = |depth: usize| {
+        let mut src = String::new();
+        for _ in 0..depth {
+            src.push_str("/// A level.\n#[cfg(all())]\nmod a {\n");
+        }
+        for _ in 0..depth {
+            src.push_str("}\n");
+        }
+        src
+    };
+    let depth = index::MAX_DEPTH / 2 - 10;
     let started = std::time::Instant::now();
-    let rows = symbols("deep.rs", src.as_bytes());
+    let rows = symbols("deep.rs", nested(depth).as_bytes());
     let took = started.elapsed();
     assert_eq!(rows.len(), depth);
     assert!(rows.iter().all(|r| r.7.as_deref() == Some("A level.")));
     assert_eq!((rows[1].4, rows[1].3.as_str()), (5, "mod a"));
     assert!(took.as_secs() < 2, "{depth} nested modules took {took:?}");
+    assert!(symbols("deep.rs", nested(4_000).as_bytes()).is_empty());
 }
 
 #[test]
@@ -1340,6 +1346,20 @@ const notLiteral = require(name);
             "{path}"
         );
     }
+}
+
+/// Found by `index::check` (2026-11-24): a specifier written twice is one import edge, where
+/// first written, as decision 0041 asks of every language.
+#[test]
+fn a_specifier_written_twice_is_one_import_edge() {
+    let src = r#"import { a } from "./a";
+const cjs = require('./cjs');
+const { fromCjs } = require('./cjs');
+export { b } from "./a";
+const lazy = () => import("./cjs");
+"#;
+    let got = Extractor::default().extract("m.ts", src.as_bytes()).imports;
+    assert_eq!(got, ["./a", "./cjs"]);
 }
 
 // --- Uses: import bindings, exports, and what each symbol refers to ---
@@ -1787,24 +1807,37 @@ fn uses_of_a_file_with_a_syntax_error() {
     );
 }
 
+/// Second audit P1, and since the depth limit (2026-11-24): a pattern as deep as
+/// `index::MAX_DEPTH` allows (two levels of the tree per object level, one per array level) is
+/// extracted; 30,000 levels give nothing, and no overflow.
 #[test]
 fn a_pattern_nested_deeper_than_the_stack_does_not_overflow_it() {
-    let depth = 30_000;
-    let object = format!(
-        "export function f({}a{}) {{}}\nexport function after() {{}}\n",
-        "{a:".repeat(depth),
-        "}".repeat(depth)
-    );
-    let array = format!(
-        "const {}a{} = x;\nconst {}b{} = require('./b');\nexport function after() {{}}\n",
-        "[".repeat(depth),
-        "]".repeat(depth),
-        "[".repeat(depth),
-        "]".repeat(depth)
-    );
-    for src in [object, array] {
+    let object = |depth: usize| {
+        format!(
+            "export function f({}a{}) {{}}\nexport function after() {{}}\n",
+            "{a:".repeat(depth),
+            "}".repeat(depth)
+        )
+    };
+    let array = |depth: usize| {
+        format!(
+            "const {}a{} = x;\nconst {}b{} = require('./b');\nexport function after() {{}}\n",
+            "[".repeat(depth),
+            "]".repeat(depth),
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    for src in [
+        object(index::MAX_DEPTH / 2 - 10),
+        array(index::MAX_DEPTH - 20),
+    ] {
         let got = Extractor::default().extract("deep.ts", src.as_bytes());
         assert!(got.symbols.iter().any(|s| s.name == "after"));
+    }
+    for src in [object(30_000), array(30_000)] {
+        let got = Extractor::default().extract("deep.ts", src.as_bytes());
+        assert_eq!(got, index::Extracted::default());
     }
 }
 
@@ -1975,21 +2008,29 @@ pub fn pick(k: Kind) -> usize {
     assert_eq!(got.uses.uses, [used(Some(2), "a", None)]);
 }
 
+/// As deep as `index::MAX_DEPTH` allows (one level of the tree per level here) each form is
+/// extracted; 30,000 levels give nothing (the depth limit, 2026-11-24), and no overflow.
 #[test]
 fn rust_nested_deeper_than_the_stack_does_not_overflow_it() {
-    let depth = 30_000;
-    let path = format!("use {}x;\npub fn after() {{}}\n", "a::".repeat(depth));
-    let parens = format!(
-        "pub fn f() {{ {}x{} }}\npub fn after() {{}}\n",
-        "(".repeat(depth),
-        ")".repeat(depth)
-    );
-    let tokens = format!(
-        "pub fn f() {{ m!({}x{}); }}\npub fn after() {{}}\n",
-        "(".repeat(depth),
-        ")".repeat(depth)
-    );
-    for src in [path, parens, tokens] {
+    let sources = |depth: usize| {
+        let path = format!("use {}x;\npub fn after() {{}}\n", "a::".repeat(depth));
+        let parens = format!(
+            "pub fn f() {{ {}x{} }}\npub fn after() {{}}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let tokens = format!(
+            "pub fn f() {{ m!({}x{}); }}\npub fn after() {{}}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        [path, parens, tokens]
+    };
+    for src in sources(30_000) {
+        let got = Extractor::default().extract("deep.rs", src.as_bytes());
+        assert_eq!(got, index::Extracted::default());
+    }
+    for src in sources(index::MAX_DEPTH - 20) {
         let got = Extractor::default().extract("deep.rs", src.as_bytes());
         assert!(got.symbols.iter().any(|s| s.name == "after"));
     }
@@ -2333,25 +2374,37 @@ pub struct Opts {
 }
 
 /// Fifth audit U7: a deep `use` tree, a deep path and deep inline modules cost time and storage
-/// bounded by the depth, not its square.
+/// bounded by the depth, not its square. Since the depth limit (2026-11-24) each nests as deep
+/// as `index::MAX_DEPTH` allows (two levels of the tree per level of the `use` tree and the
+/// modules, one per segment of the path), and 8,000 levels give nothing.
 #[test]
 fn rust_deep_use_trees_and_paths_are_bounded_u7() {
-    let depth = 8_000;
-    let tree = format!(
-        "use crate::a::{{{}c{}}};\npub fn after() {{}}\n",
-        "b, a::{".repeat(depth),
-        "}".repeat(depth)
-    );
-    let path = format!(
-        "pub fn f() {{ crate::{}x(); }}\npub fn after() {{}}\n",
-        "a::".repeat(depth)
-    );
-    let mods = format!(
-        "{}pub fn inner() {{ self::x(); }}{}\npub fn after() {{}}\n",
-        "mod a { ".repeat(depth),
-        " }".repeat(depth)
-    );
-    for src in [tree, path, mods] {
+    let tree = |depth: usize| {
+        format!(
+            "use crate::a::{{{}c{}}};\npub fn after() {{}}\n",
+            "b, a::{".repeat(depth),
+            "}".repeat(depth)
+        )
+    };
+    let path = |depth: usize| {
+        format!(
+            "pub fn f() {{ crate::{}x(); }}\npub fn after() {{}}\n",
+            "a::".repeat(depth)
+        )
+    };
+    let mods = |depth: usize| {
+        format!(
+            "{}pub fn inner() {{ self::x(); }}{}\npub fn after() {{}}\n",
+            "mod a { ".repeat(depth),
+            " }".repeat(depth)
+        )
+    };
+    for src in [tree(8_000), path(8_000), mods(8_000)] {
+        let got = Extractor::default().extract("src/deep.rs", src.as_bytes());
+        assert_eq!(got, index::Extracted::default());
+    }
+    let (two, one) = (index::MAX_DEPTH / 2 - 10, index::MAX_DEPTH - 20);
+    for src in [tree(two), path(one), mods(two)] {
         let start = std::time::Instant::now();
         let got = Extractor::default().extract("src/deep.rs", src.as_bytes());
         assert!(got.symbols.iter().any(|s| s.name == "after"));

@@ -1255,6 +1255,53 @@ run: pnpm exec vitest run src/money.test.ts src/cart.test.ts src/other.test.ts"
     );
 }
 
+/// Audit 14 E1: a changed file one side of which (`HEAD` or the working tree) is deeper than
+/// `index::MAX_DEPTH` has no symbols to compare on that side; it is answered as a file, as one
+/// over the size limit is (`"indexed": false`), never with every symbol added or removed.
+#[test]
+fn a_changed_file_over_the_depth_limit_on_one_side_is_answered_as_a_file_e1() {
+    let deep = format!(
+        "{MONEY}\nexport const table = {}1{};\n",
+        "[".repeat(2_500),
+        "]".repeat(2_500)
+    );
+    let (_dir, repo, home) = setup("changed_deep", &symbols_project());
+    write(&home, "profiles/repo.toml", PROFILE);
+    let ops = Ops::open(&home).unwrap();
+    let check = |ops: &Ops| {
+        assert_eq!(
+            changed(ops, &repo, None),
+            "1 file changed against HEAD: 0 symbols changed, 0 added, 0 removed
+src/money.ts
+imported by 4 files, 1 of them tests:
+  src/cart.ts
+  src/other.ts
+  src/pay.ts
+  src/money.test.ts
+tests to run (3):
+  src/money.test.ts  same name
+  src/cart.test.ts  imports an importer
+  src/other.test.ts  imports an importer
+run: pnpm exec vitest run src/money.test.ts src/cart.test.ts src/other.test.ts"
+        );
+        let params = json!({"cwd": repo.to_string_lossy(), "target": "--changed", "json": true});
+        let v = ops.handle("impact", params).unwrap();
+        assert_eq!(
+            v["files"],
+            json!([{"path": "src/money.ts", "status": "modified", "indexed": false}]),
+            "{v}"
+        );
+        assert_eq!(v["symbols"], json!([]), "{v}");
+    };
+    // A shallow `HEAD`, a working tree over the limit.
+    write(&repo, "src/money.ts", &deep);
+    check(&ops);
+    // The reverse: `HEAD` over the limit, the working tree shallow again.
+    git(&repo, &["commit", "-q", "-am", "deep"]);
+    write(&repo, "src/money.ts", MONEY);
+    check(&ops);
+}
+
 #[test]
 fn changed_files_of_every_kind() {
     let mut files = symbols_project();

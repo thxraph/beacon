@@ -981,24 +981,34 @@ fn the_run_line_hands_php_tests_only_to_a_php_command() {
 // --- Sixth audit ---
 
 /// H1: an include path nested deeper than the stack is read with a loop, and one climbing more
-/// than 32 folders gives nothing; the usual forms still resolve.
+/// than 32 folders gives nothing; the usual forms still resolve. Since the depth limit
+/// (2026-11-24) each nests as deep as `beacon::index::MAX_DEPTH` allows (one level of the tree
+/// per parenthesis, three per `dirname(`), and 20,000 levels give nothing.
 #[test]
 fn a_deeply_nested_include_path_does_not_overflow_the_stack_h1() {
-    let n = 20_000;
-    let parens = format!(
-        "<?php\nrequire {}__DIR__{} . '/x.php';\nfunction after() {{}}\n",
-        "(".repeat(n),
-        ")".repeat(n)
-    );
-    let dirnames = format!(
-        "<?php\nrequire {}__DIR__{} . '/x.php';\nfunction after() {{}}\n",
-        "dirname(".repeat(n),
-        ")".repeat(n)
-    );
-    let got = Extractor::default().extract("app/a.php", parens.as_bytes());
+    let parens = |n: usize| {
+        format!(
+            "<?php\nrequire {}__DIR__{} . '/x.php';\nfunction after() {{}}\n",
+            "(".repeat(n),
+            ")".repeat(n)
+        )
+    };
+    let dirnames = |n: usize| {
+        format!(
+            "<?php\nrequire {}__DIR__{} . '/x.php';\nfunction after() {{}}\n",
+            "dirname(".repeat(n),
+            ")".repeat(n)
+        )
+    };
+    for src in [parens(20_000), dirnames(20_000)] {
+        let got = Extractor::default().extract("app/a.php", src.as_bytes());
+        assert_eq!(got, beacon::index::Extracted::default());
+    }
+    let limit = beacon::index::MAX_DEPTH;
+    let got = Extractor::default().extract("app/a.php", parens(limit - 20).as_bytes());
     assert!(got.symbols.iter().any(|s| s.name == "after"));
     assert_eq!(got.imports, ["./x.php"]);
-    let got = Extractor::default().extract("app/a.php", dirnames.as_bytes());
+    let got = Extractor::default().extract("app/a.php", dirnames(limit / 3 - 10).as_bytes());
     assert!(got.symbols.iter().any(|s| s.name == "after"));
     assert!(got.imports.is_empty(), "{:?}", got.imports);
     let src = "<?php\nrequire dirname(__DIR__, 2) . '/x.php';\nrequire ((dirname(dirname(__FILE__)))) . '/y.php';\nrequire dirname(__DIR__, 9223372036854775807) . '/z.php';\nrequire dirname(__DIR__, 33) . '/w.php';\n";
