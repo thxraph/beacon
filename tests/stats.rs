@@ -1025,6 +1025,106 @@ fn contents_the_profile_never_indexes_are_counted_apart_and_need_no_attention() 
     assert_eq!(v["attention"], json!([]));
 }
 
+/// Decision 0052 (2026-11-24): the committed content of a file modified in the working tree is
+/// shadowed by its overlay row, so the indexer never indexes it while the file stays modified; it
+/// is not still to index, for Needs attention, the totals, `beacon status` and `beacon doctor`.
+#[test]
+fn the_committed_content_of_a_modified_file_is_not_still_to_index() {
+    let (dir, home) = folder("stats", "shadowed");
+    let shop = repo(&dir, "shop");
+    // Modified before the first sync: its committed content is never indexed.
+    write(
+        &shop,
+        "src/cart.ts",
+        "export function cartTotal() {\n  return 2;\n}\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let cwd = json!({"cwd": shop.to_string_lossy()});
+    ops.handle("index", cwd.clone()).unwrap();
+    let synced = ops
+        .handle("repo.sync", json!({"root": root_of(&shop)}))
+        .unwrap();
+    assert!(synced.to_string().contains("0 left pending"), "{synced}");
+    let conn = Connection::open(home.join("index.db")).unwrap();
+    let states: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT v.source, b.state FROM view v JOIN blob b ON b.hash = v.hash
+             WHERE v.path = 'src/cart.ts' ORDER BY v.source",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(states, [(0, 0), (1, 1)]);
+
+    assert_eq!(attention(&ops), Vec::<Value>::new());
+    let v = ops.handle("stats.overview", json!({})).unwrap();
+    let t = &v["totals"];
+    assert_eq!(
+        (&t["contents"], &t["indexed"], &t["pending"]),
+        (&json!(3), &json!(2), &json!(0)),
+        "{v}"
+    );
+    let status = ops.handle("status", cwd).unwrap();
+    let status = status.as_str().unwrap();
+    assert!(status.contains(", 0 not yet indexed"), "{status}");
+}
+
+/// The same content shadowed in one worktree and in another's effective view: only that other
+/// worktree is synced to index it.
+#[test]
+fn contents_still_to_index_are_synced_only_where_an_effective_view_holds_them() {
+    let (dir, home) = folder("stats", "shadowedlinked");
+    let shop = repo(&dir, "shop");
+    let linked = dir.join("shop-linked");
+    git(&shop, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    write(
+        &shop,
+        "src/cart.ts",
+        "export function cartTotal() {\n  return 2;\n}\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    index(&ops, &shop);
+    index(&ops, &linked);
+    drop(ops);
+    // As the store is once the linked worktree's view is synced but before its contents are
+    // indexed: the committed content's rows dropped and its state back to 0. A new `Ops` has
+    // not seen the linked worktree indexed.
+    let conn = Connection::open(home.join("index.db")).unwrap();
+    let id: i64 = conn
+        .query_row(
+            "SELECT DISTINCT b.id FROM blob b JOIN view v ON v.hash = b.hash
+             WHERE v.path = 'src/cart.ts' AND v.source = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for sql in [
+        "DELETE FROM symbol WHERE blob_id = ?1",
+        "DELETE FROM import_edge WHERE blob_id = ?1",
+        "DELETE FROM uses WHERE blob_id = ?1",
+        "DELETE FROM doc_section WHERE blob_id = ?1",
+        "DELETE FROM text_fts WHERE rowid = ?1",
+        "UPDATE blob SET state = 0 WHERE id = ?1",
+    ] {
+        conn.execute(sql, [id]).unwrap();
+    }
+    let ops = Ops::open(&home).unwrap();
+    let items = attention(&ops);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["kind"], json!("pending"));
+    let linked_root = root_of(&linked);
+    assert_eq!(
+        items[0]["fix"],
+        json!([{"method": "repo.sync", "params": {"root": linked_root},
+                "command": format!("beacon repo sync {linked_root}")}])
+    );
+    ops.handle("repo.sync", json!({"root": linked_root}))
+        .unwrap();
+    assert_eq!(attention(&ops), Vec::<Value>::new());
+}
+
 /// Writes `big/` with one file more than the limit into `repo`, untracked.
 fn big_folder(repo: &Path) {
     for i in 0..=beacon::git::UNTRACKED_FOLDER_LIMIT {

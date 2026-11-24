@@ -78,6 +78,12 @@ fn part_of(name: &str) -> usize {
     }
 }
 
+/// The condition that keeps a `view v` row of its worktree's effective view (decision 0005): an
+/// overlay row, or an index row no overlay row of the same path shadows. The indexer indexes
+/// only these, so a content only shadowed rows hold is not still to index.
+const EFFECTIVE: &str = "(v.source = 1 OR NOT EXISTS (SELECT 1 FROM view o
+    WHERE o.worktree_id = v.worktree_id AND o.source = 1 AND o.path = v.path))";
+
 /// `stats.overview`; with `attention_only`, only `attention`: the page's count of the items, which
 /// skips the index file's pages (`dbstat` reads every one), the totals and the languages.
 fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
@@ -188,22 +194,25 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        // `CROSS JOIN` keeps `blob` the outer loop, so `b.state = 0` leaves few rows to look up
+        // in `view` by hash; otherwise SQLite may scan all of `view` and test `EFFECTIVE` on
+        // every row (no index on `blob.state`).
         pending = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT r.common_dir, COUNT(DISTINCT b.id) FROM blob b
-                 JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
+                 CROSS JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
                  JOIN repo r ON r.id = w.repo_id
-                 WHERE b.state = 0 GROUP BY r.common_dir ORDER BY r.common_dir",
-            )?
+                 WHERE b.state = 0 AND {EFFECTIVE} GROUP BY r.common_dir ORDER BY r.common_dir"
+            ))?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         pending_roots = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT DISTINCT r.common_dir, w.root FROM blob b
-                 JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
+                 CROSS JOIN view v ON v.hash = b.hash JOIN worktree w ON w.id = v.worktree_id
                  JOIN repo r ON r.id = w.repo_id
-                 WHERE b.state = 0 ORDER BY w.root",
-            )?
+                 WHERE b.state = 0 AND {EFFECTIVE} ORDER BY w.root"
+            ))?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if attention_only {
@@ -220,15 +229,19 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
         let totals = json!({
             "worktrees": worktrees.len(),
             // The effective views: overlay rows win over index rows, deleted paths are absent.
-            "files": count(
-                "SELECT COUNT(*) FROM view v WHERE v.hash IS NOT NULL AND (v.source = 1 OR NOT EXISTS
-                     (SELECT 1 FROM view o WHERE o.worktree_id = v.worktree_id AND o.source = 1
-                      AND o.path = v.path))",
-            )?,
+            "files": count(&format!(
+                "SELECT COUNT(*) FROM view v WHERE v.hash IS NOT NULL AND {EFFECTIVE}"
+            ))?,
             "contents": states.iter().sum::<u64>(),
             "indexed": states[store::INDEXED as usize],
             "skipped": states[store::SKIPPED as usize],
-            "pending": states[store::NOT_INDEXED as usize],
+            // Those an effective view holds: the committed content of a file modified in every
+            // worktree that holds it waits, and is in `contents` only.
+            "pending": count(&format!(
+                "SELECT COUNT(DISTINCT b.id) FROM blob b CROSS JOIN view v ON v.hash = b.hash
+                 WHERE b.state = {} AND {EFFECTIVE}",
+                store::NOT_INDEXED
+            ))?,
             // Kept from indexing by the profile's `never_index`: neither pending nor attention.
             "excluded": states[store::EXCLUDED as usize],
             "symbols": count("SELECT COUNT(*) FROM symbol")?,

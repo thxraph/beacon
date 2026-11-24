@@ -170,11 +170,11 @@ The figures: repos (and how many are active, paused and unlisted), files indexed
 | --- | --- |
 | Worktrees synced | Rows of the index's `worktree` table |
 | Files in views | Paths in all synced worktrees' effective views, summed over worktrees (a file in two worktrees counts twice) |
-| Distinct contents | Rows of `blob`: each distinct file content once, however many worktrees hold it; split into indexed, skipped (binary, too large) and still to index |
+| Distinct contents | Rows of `blob`: each distinct file content once, however many worktrees hold it; split into indexed, skipped (binary, too large), never indexed by the profile and still to index (a content of some worktree's effective view; the committed content of a file modified in every worktree that holds it waits, and is in none of the parts) |
 | Symbols, doc sections | Rows of `symbol` and `doc_section` (per distinct content) |
 | Languages | One row per language the indexer parses (`index::LANGUAGES`, the single list): name, extensions, what Beacon reads (`symbols, imports, uses` for TypeScript, TSX and JavaScript; `symbols` for Rust, Python and PHP; `functions` for Shell; `CREATE statements` for SQL; `sections by heading` for Markdown) and its indexed distinct contents (`blob.lang`). Under it, `Text only (lines found by locate, no symbols):` the other extensions with indexed contents, most first, at most 10 and `… N more`; nothing when there are none. `beacon stats overview` prints the same table and line |
 | The index | The pages of `index.db` by table (`dbstat`, write-ahead log included), grouped into search text, symbols, symbol uses, doc sections, views, the rest and free pages; tiles for the totals above, one stacked bar and a table. The file on disk can be smaller while pages sit in the write-ahead log |
-| Needs attention | One line per problem, with its repo: a repo folder or a worktree that is gone, a folder left out for size (more than 500 untracked files), a profile that does not parse, contents still to index; each with what fixes it ([Needs attention](#needs-attention)). Shown only when there is something; "Nothing needs attention." for the moment between Fix all clearing the last line and the view loading again |
+| Needs attention | One line per problem, with its repo: a repo folder or a worktree that is gone, a folder left out for size (more than 500 untracked files), a profile that does not parse, contents still to index (of an effective view: the committed content of a modified file is not); each with what fixes it ([Needs attention](#needs-attention)). Shown only when there is something; "Nothing needs attention." for the moment between Fix all clearing the last line and the view loading again |
 
 #### Needs attention
 
