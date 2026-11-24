@@ -188,15 +188,13 @@ fn markdown_is_indexed_once_per_blob_and_only_searched_as_docs() {
              docs/copy.markdown:5-8  Guide > Install  [{h}]"
         )
     );
+    // The sub-sections hold `guide` only in their parent's heading: not candidates (decision
+    // 0011, 2026-11-24).
     assert_eq!(
         docs(&store, &c, "guide"),
         format!(
             "docs/guide.md:1-11  Guide  [{h}]\n\
-             docs/copy.markdown:1-11  Guide  [{h}]\n\
-             docs/guide.md:5-8  Guide > Install  [{h}]\n\
-             docs/guide.md:9-11  Guide > Usage  [{h}]\n\
-             docs/copy.markdown:5-8  Guide > Install  [{h}]\n\
-             docs/copy.markdown:9-11  Guide > Usage  [{h}]"
+             docs/copy.markdown:1-11  Guide  [{h}]"
         )
     );
     assert_eq!(docs(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
@@ -532,5 +530,68 @@ fn short_words_cover_only_whole_words() {
         lines[1].starts_with("docs/specs/hr-programme-spec.md:1-5  Programme  ["),
         "{out}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SHORT_DECISION: &str = "# 0001: Locate ranking
+
+- **Date:** 2026-11-14
+
+## Context
+
+The ranking was slow.
+
+## Decision
+
+Rank by coverage; ranking ties go to names.
+
+## Consequences
+
+Nothing else.
+";
+
+/// A guide whose top section is longer than 60 lines.
+fn long_guide() -> String {
+    let mut text = "# Locate ranking guide\n\nintro\n\n## Setup\n\nnothing\n\n## Scoring\n\n\
+                    ranking by coverage\nranking by score\n\n## Appendix\n\n"
+        .to_string();
+    for i in 0..70 {
+        text.push_str(&format!("filler line {i}\n"));
+    }
+    text
+}
+
+/// A6: a term only in an ancestor's heading makes no candidate, and a section with the
+/// sections inside it that tie with it gives one line: itself when short, else its best one.
+#[test]
+fn one_line_per_branch_of_a_document() {
+    let (dir, repo) = setup(
+        "branches",
+        &[
+            ("docs/decisions/0001-ranking.md", SHORT_DECISION),
+            ("docs/long.md", &long_guide()),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let (short, long) = (
+        hash7(&repo, "docs/decisions/0001-ranking.md"),
+        hash7(&repo, "docs/long.md"),
+    );
+    assert_eq!(
+        docs(&store, &c, "ranking"),
+        format!(
+            "docs/long.md:9-13  Locate ranking guide > Scoring  [{long}]\n\
+             docs/decisions/0001-ranking.md:1-15  0001: Locate ranking  [{short}]"
+        )
+    );
+    // A heading of its own that holds another term: no tie, so both stay.
+    let out = docs(&store, &c, "ranking setup");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("docs/long.md:5-8  Locate ranking guide > Setup  ["),
+        "{out}"
+    );
+    assert!(out.contains("Locate ranking guide > Scoring"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }

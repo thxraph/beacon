@@ -440,13 +440,14 @@ pub fn target_path(raw: &str) -> String {
     }
 }
 
-/// The symbol nodes `raw` names (`name` or `Class.method`), found exactly (case included): for a
-/// plain name the top-level symbols when there are any, else methods. Exported first, then by
-/// path and line. Also whether they are top-level symbols, so their users are resolved ones.
-/// `impact` and `graph.symbol` both look names up here.
+/// The symbol nodes `raw` names (`name`, or a qualified name `locate::qualified` splits:
+/// `Class.method`, `Type::item`, `Class#m`, `$obj->m`, `Ns\Class`), found exactly (case
+/// included): for a plain name the top-level symbols when there are any, else methods. Exported
+/// first, then by path and line. Also whether they are top-level symbols, so their users are
+/// resolved ones. `impact` and `graph.symbol` both look names up here.
 pub fn named(sg: &SymbolGraph, raw: &str) -> (Vec<u32>, bool) {
-    let (parent, name) = match raw.rsplit_once('.') {
-        Some((p, n)) => (Some(p), n),
+    let (parent, name) = match crate::locate::qualified(raw) {
+        Some(q) => (q.parent, q.name),
         None => (None, raw),
     };
     // (not top-level, not exported, path, start, node)
@@ -519,7 +520,7 @@ pub fn impact_with(
         if definers.is_empty() {
             return Ok(format!("no file or symbol matches {raw}"));
         }
-        let name = raw.rsplit_once('.').map_or(raw, |(_, n)| n);
+        let name = crate::locate::qualified(raw).map_or(raw, |q| q.name);
         // What the language of each defining file shown sees, one line each in their order
         // (fifth audit R5); a file with no imports (SQL) is answered as TypeScript's is.
         let mut langs: Vec<Imports> = Vec::new();

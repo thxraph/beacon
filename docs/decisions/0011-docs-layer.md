@@ -22,3 +22,16 @@ Wave 2.2 adds the docs layer: `locate --kind docs` must point an agent at the pa
 - The trigram table grows with every Markdown file. A generated repo of 100 Markdown files, 1.44 MB in all (20 sections each, lines of random words and numbers), gave a 3.4 MB index file after a checkpoint and vacuum: about 2.3 MB per MB of Markdown, nearly all of it the trigram table. Prose repeats trigrams more than that random text, so real docs should cost less. A repo with large generated docs may want them classified as generated.
 - A heading-like line inside an HTML block or an indented list item is taken as a heading; a setext heading is not. Both are rare in the target repos and cheap to change later.
 - A Markdown file under a test folder is classified as a test, so it gets a search row but no sections.
+
+## 2026-11-24: one line per branch of a document
+
+**Context.** A 24-line docs answer spent 15 lines on three decision files, each as its whole range (1-37) and then each of its sections (6-9, 10-22, ...): a term in a document's title made every section under it a candidate by its trail, and the sections tied with the title on coverage.
+
+**Decision.**
+
+- A section whose trail holds a term only in its ancestors' headings is no candidate by its trail. It still is one by its own lines or by the path (the file's first section), and then keeps the trail's score and coverage as before.
+- After ranking, a section and the sections inside its range with the same coverage (both counts of the sort) give one line, at the place of the best of them: the outermost section when it is at most 60 lines (`SHORT_SECTION`), else the best of the others. A section inside it with more terms in its trail does not tie and keeps its own line.
+
+**Evidence** (a synthetic replay, not the user's logs: a scratch home holding a clone of this repo at ff8540e and one session log of 48 `locate` calls written for the purpose, 34 for code and 14 with `kind: docs`, each followed by a read of the file it is about; `beacon misses --ranking`, the "replay now" row, the `dev` build and this one on the same index). Rank 1 18 → 32, top 3 33 → 44, top 5 36 → 46, missing 12 → 2, MRR 0.532 → 0.795. No query ranked its file lower. The user's own logs were not replayed (the builder never runs Beacon against the real home). Docs ranks stayed the same but one (`lenient answers`, 5 → 4); `locate ranking` now names decisions 0046 and 0008 on one line each instead of five and four, and `json dashboard` names decision 0050 once (its `Decision` section, the decision being 103 lines) instead of six times, so the 800-token answers reach other files.
+
+**Consequences.** The `Guide` example of `tests/docs.rs` answers its two top sections only: `Guide > Install` and `Guide > Usage` held `guide` only through their parent. A long document's tied sections other than the best are dropped from the answer; `read` of the kept pointer, or a narrower query, reaches them. Sections that tie with each other while the section holding them is no candidate (three sections of one decision matched by their own lines) still give a line each.

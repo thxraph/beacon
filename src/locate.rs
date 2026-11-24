@@ -2,13 +2,16 @@
 
 use crate::budget::cut;
 use crate::git::{Checkout, Reader};
+use crate::index::uses::{Row, WHOLE_FILE};
 use crate::modules::Module;
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSymbol};
 use anyhow::{Result, anyhow};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +56,8 @@ struct Hit {
     /// The hit's own text, as written, besides its path; used to count the terms it covers.
     own: String,
     covered: usize,
+    /// Test code in a code file ([`TestCode`]): after the other hits of equal coverage.
+    test: bool,
 }
 
 /// The worktree's row id, or an error saying it was never indexed.
@@ -106,6 +111,83 @@ pub(crate) struct Scope {
     pub note: String,
     /// `note`, then `modules: a, b` when the query picked modules, one per line; else empty.
     pub head: String,
+    /// For code and tests, a one-word query read as a qualified name ([`qualified`]): the
+    /// parent and the name a stage-1 hit has. Its parts are then the terms.
+    pub exact: Option<Exact>,
+}
+
+/// The parent (none after a namespace) and the name a stage-1 hit of a qualified name has.
+pub(crate) type Exact = (Option<String>, String);
+
+/// The separators of a qualified name: `Type::item`, `$obj->m`, `Class.method`, `Class#m`,
+/// `Ns\Class`.
+const SEPARATORS: [&str; 5] = ["::", "->", ".", "#", "\\"];
+
+/// A word read as a qualified name (decision 0008, 2026-11-24).
+pub struct Qualified<'a> {
+    /// The last segment before the last separator: the parent a symbol named `name` must have.
+    /// None when that separator is `\`, which ends a namespace, not a class.
+    pub parent: Option<&'a str>,
+    pub name: &'a str,
+    /// Every segment that is not empty, in order.
+    pub parts: Vec<&'a str>,
+}
+
+/// `word` split on the separators of a qualified name (`SymbolGraph::build`,
+/// `Imports::class_members`, `Cart.total`, `$this->save`, `Cart#total`, `App\Models\User`), or
+/// `None` when it holds none, holds whitespace or ends with one. `locate` and `impact` read
+/// names with it.
+pub fn qualified(word: &str) -> Option<Qualified<'_>> {
+    if word.contains(char::is_whitespace) {
+        return None;
+    }
+    let b = word.as_bytes();
+    let (mut segments, mut last) = (Vec::new(), None);
+    let (mut i, mut start) = (0, 0);
+    while i < b.len() {
+        match SEPARATORS.iter().find(|s| b[i..].starts_with(s.as_bytes())) {
+            Some(s) => {
+                segments.push(&word[start..i]);
+                last = Some(*s);
+                i += s.len();
+                start = i;
+            }
+            None => i += 1,
+        }
+    }
+    let name = &word[start..];
+    if last.is_none() || name.is_empty() {
+        return None;
+    }
+    let parent = if last == Some("\\") {
+        None
+    } else {
+        segments.iter().rev().find(|s| !s.is_empty()).copied()
+    };
+    let mut parts: Vec<&str> = segments.into_iter().filter(|s| !s.is_empty()).collect();
+    parts.push(name);
+    Some(Qualified {
+        parent,
+        name,
+        parts,
+    })
+}
+
+/// The query `text` read as a qualified name, with its parts as terms, unless it is no single
+/// qualified word, a path of the view holds it (`index.ts`, `src\cli.rs`: a file name stays a
+/// path), or its parts give no term.
+fn exact_of(text: &str, all: &[File]) -> Option<(Exact, Vec<String>)> {
+    let word = one_word(text.trim());
+    let q = qualified(word)?;
+    let lower = word.replace('\\', "/").to_lowercase();
+    if all.iter().any(|f| f.path.to_lowercase().contains(&lower)) {
+        return None;
+    }
+    let terms = terms_of(&q.parts.join(" "));
+    if terms.is_empty() {
+        return None;
+    }
+    Some(((q.parent.map(str::to_string), q.name.to_string()), terms))
 }
 
 /// The files a `module` restricts a query to.
@@ -196,11 +278,18 @@ pub(crate) fn scope(
     q: &Query,
     kind: &str,
 ) -> Result<Scope> {
-    let terms = terms_of(&q.text);
+    let mut terms = terms_of(&q.text);
     let mut lap = crate::trace::Lap::start();
     let all = store::files_shared(store, worktree(store, checkout)?)?;
     crate::trace::add("view_files", all.len());
     lap.lap("files");
+    let exact = match kind {
+        "docs" => None,
+        _ => exact_of(&q.text, &all).map(|(exact, parts)| {
+            terms = parts;
+            exact
+        }),
+    };
     let (within, note) = match &q.module {
         Some(name) => within(repo, &all, name),
         None => (Within::All, String::new()),
@@ -256,6 +345,7 @@ pub(crate) fn scope(
         picked,
         note,
         head,
+        exact,
     })
 }
 
@@ -439,12 +529,116 @@ pub(crate) fn picks(m: &Module, terms: &[String]) -> bool {
     terms.iter().all(|t| holds(&hay, &lower, t))
 }
 
+/// One kind's answer, and whether it holds a pointer (else it says nothing was found).
+pub(crate) struct Answer {
+    pub text: String,
+    pub found: bool,
+}
+
+/// The head line of an answer from tests after code found nothing, and of one from docs after
+/// code and tests found nothing (decision 0008, 2026-11-24).
+const FROM_TESTS: &str = "nothing in code; from tests:";
+const FROM_DOCS: &str = "nothing in code or tests; from docs:";
+
 pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Result<String> {
-    let want = match q.kind.unwrap_or_default() {
-        Kind::Code => "code",
-        Kind::Tests => "test",
-        Kind::Docs => return crate::docs::locate(store, checkout, repo, q),
+    let code = match q.kind {
+        Some(Kind::Docs) => return crate::docs::locate(store, checkout, repo, q),
+        Some(Kind::Tests) => return Ok(ranked(store, checkout, repo, q, "test", "")?.text),
+        Some(Kind::Code) => return Ok(ranked(store, checkout, repo, q, "code", "")?.text),
+        None => ranked(store, checkout, repo, q, "code", "")?,
     };
+    if code.found {
+        return Ok(code.text);
+    }
+    // No kind asked and nothing in code: the same query for tests, then docs.
+    let tests = ranked(store, checkout, repo, q, "test", FROM_TESTS)?;
+    if tests.found {
+        return Ok(tests.text);
+    }
+    let docs = crate::docs::answer(store, checkout, repo, q, FROM_DOCS)?;
+    Ok(if docs.found { docs.text } else { code.text })
+}
+
+/// Test code inside a Rust file (decision 0008, 2026-11-24): the items the blob's `uses` row
+/// lists as test code (`#[cfg(test)]`, `#[test]`) with all they hold, or the whole file
+/// (`#![cfg(test)]`), and the items of a module named `tests` or `test`. Other languages keep
+/// their tests in test files, which `kind: code` never returns.
+#[derive(Default)]
+struct TestCode {
+    rust: bool,
+    whole: bool,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl TestCode {
+    fn of(store: &Store, blob: i64, path: &str) -> Result<TestCode> {
+        let mut tc = TestCode {
+            rust: path.ends_with(".rs"),
+            ..TestCode::default()
+        };
+        if !tc.rust {
+            return Ok(tc);
+        }
+        let data: Option<Vec<u8>> = store
+            .conn
+            .prepare_cached("SELECT data FROM uses WHERE blob_id = ?1")?
+            .query_row([blob], |r| r.get(0))
+            .optional()?;
+        let row = match data {
+            Some(data) => Row::decode(&data)?,
+            None => return Ok(tc),
+        };
+        if row.tests.is_empty() {
+            return Ok(tc);
+        }
+        // `Uses::tests` names symbols by their position in the order the indexer wrote them.
+        let symbols = store::symbols_by_blob(store, &[blob])?;
+        let written = symbols.get(&blob).map_or(&[][..], |s| &s[..]);
+        for &k in &row.tests {
+            if k == WHOLE_FILE {
+                tc.whole = true;
+            } else if let Some((_, _, s)) = written.get(k as usize) {
+                tc.ranges.push((s.start, s.end));
+            }
+        }
+        Ok(tc)
+    }
+
+    /// The blob's test code from `tests`, looked up on first need when `code`; none otherwise.
+    fn cached<'t>(
+        tests: &'t mut HashMap<i64, TestCode>,
+        store: &Store,
+        code: bool,
+        blob: i64,
+        path: &str,
+    ) -> Result<&'t TestCode> {
+        Ok(match tests.entry(blob) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(if code {
+                TestCode::of(store, blob, path)?
+            } else {
+                TestCode::default()
+            }),
+        })
+    }
+
+    fn holds(&self, s: &StoredSymbol) -> bool {
+        self.whole
+            || self.rust && matches!(s.parent.as_deref(), Some("tests" | "test"))
+            || self.ranges.iter().any(|&(a, b)| a <= s.start && s.end <= b)
+    }
+}
+
+/// `locate` for code or tests (`want`), with `title` as a line before the pointers when not
+/// empty.
+fn ranked(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    q: &Query,
+    want: &str,
+    title: &str,
+) -> Result<Answer> {
     let Scope {
         terms,
         budget,
@@ -453,20 +647,28 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         long,
         picked,
         note,
-        head,
+        mut head,
+        exact,
     } = scope(store, checkout, repo, q, want)?;
     let mut lap = crate::trace::Lap::start();
     let whole = q.text.trim();
     let one = one_word(whole);
+    let exact = exact.as_ref().map(|(p, n)| (p.as_deref(), n.as_str()));
     let mut hits = Vec::new();
     let mut rows = 0;
     let blobs: Vec<i64> = by_blob.keys().copied().collect();
+    // Per blob, its test code; looked up only in code, where tests rank after the rest.
+    let mut tests: HashMap<i64, TestCode> = HashMap::new();
+    let code = want == "code";
 
     // Stages 1 and 2: symbol names.
     let mut seen = HashSet::new();
     let mut lookups: Vec<&str> = terms.iter().map(String::as_str).collect();
     if !whole.is_empty() && !whole.contains(char::is_whitespace) {
         lookups.push(whole);
+    }
+    if let Some((_, name)) = exact {
+        lookups.push(name);
     }
     for text in lookups {
         let found = store::symbols_named_like_in(store, &blobs, text)?;
@@ -478,11 +680,16 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             if !seen.insert((s.blob_id, s.start, s.name.clone(), s.parent.clone())) {
                 continue;
             }
-            let Some((stage1, score)) = name_score(&s, whole, one, &terms) else {
+            let Some((stage1, score)) = name_score(&s, whole, one, exact, &terms) else {
                 continue;
             };
+            let path = &files[at[0]].path;
+            let test = TestCode::cached(&mut tests, store, code, s.blob_id, path)?.holds(&s);
             for &file in at {
-                hits.push(symbol_hit(&s, file, stage1, score));
+                hits.push(Hit {
+                    test,
+                    ..symbol_hit(&s, file, stage1, score)
+                });
             }
         }
     }
@@ -490,8 +697,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     crate::trace::add("symbol_rows", rows);
     lap.lap("symbols");
 
-    // Stage 3: text. A short symbol in a file read here also covers the terms on its own lines.
-    let mut body: HashMap<(i64, usize, usize), u64> = HashMap::new();
+    // Stage 3: text. A short symbol in a file read here also covers the terms on its own lines,
+    // and every symbol the terms in the comment lines right above it.
+    let mut body: HashMap<(i64, usize, usize), (u64, u64)> = HashMap::new();
     if !long.is_empty() {
         let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long)?;
         lap.lap("fulltext");
@@ -501,8 +709,15 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             let masks = line_masks(&text, &terms);
             let at = &by_blob[&blob];
             let path = &files[at[0]].path;
-            let (found, inside) = text_hits(&text, &symbols, &masks, &terms, path);
-            body.extend(inside.into_iter().map(|(s, e, m)| ((blob, s, e), m)));
+            let tc = TestCode::cached(&mut tests, store, code, blob, path)?;
+            let test: Vec<bool> = symbols.iter().map(|s| tc.holds(s)).collect();
+            let (found, inside) =
+                text_hits(&text, &symbols, (&test, tc.whole), &masks, &terms, path);
+            body.extend(
+                inside
+                    .into_iter()
+                    .map(|(s, e, m, d)| ((blob, s, e), (m, d))),
+            );
             for &file in at {
                 hits.extend(found.iter().map(|h| Hit { file, ..h.clone() }));
             }
@@ -529,6 +744,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
                 body: "file".to_string(),
                 own: String::new(),
                 covered: 0,
+                test: false,
             });
         }
     }
@@ -537,15 +753,15 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         let path = &files[h.file].path;
         h.score += place_bonus(path, &terms, picked[h.file]);
         if terms.len() >= 2 {
-            let inside = body
+            let (inside, doc) = body
                 .get(&(files[h.file].blob_id, h.start, h.end))
                 .copied()
-                .unwrap_or(0);
-            h.covered = coverage(&terms, &h.own, path, inside);
+                .unwrap_or((0, 0));
+            h.covered = coverage(&terms, &h.own, path, inside, doc);
         }
     }
     hits.sort_by(|a, b| {
-        let key = |h: &Hit| (Reverse(h.stage1), Reverse(h.covered));
+        let key = |h: &Hit| (Reverse(h.stage1), Reverse(h.covered), h.test);
         let rank = |h: &Hit| (h.score, h.exported, &files[h.file], h.start);
         key(a).cmp(&key(b)).then(by_rank(rank(a), rank(b)))
     });
@@ -555,25 +771,48 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     lap.lap("score");
 
     if hits.is_empty() {
-        return Ok(noted(&note, format!("nothing found for \"{whole}\"")));
+        let text = noted(&note, format!("nothing found for \"{whole}\""));
+        return Ok(Answer { text, found: false });
     }
     let lines = hits.iter().map(|h| {
         let f = &files[h.file];
         pointer::format(&f.path, h.start, h.end, &h.body, &f.hash)
     });
-    let out = cut(&head, lines, budget);
+    if !title.is_empty() {
+        head = noted(&head, title.to_string());
+    }
+    let text = cut(&head, lines, budget);
     lap.lap("format");
-    Ok(out)
+    Ok(Answer { text, found: true })
 }
 
 /// Whether the symbol is a stage-1 hit, and its score; `None` when its name matches nothing.
-fn name_score(s: &StoredSymbol, whole: &str, one: &str, terms: &[String]) -> Option<(bool, i32)> {
+/// `exact` is the parent and name of a query read as a qualified name: a symbol of that name
+/// whose parent is that one (any, without one) is a stage-1 hit.
+fn name_score(
+    s: &StoredSymbol,
+    whole: &str,
+    one: &str,
+    exact: Option<(Option<&str>, &str)>,
+    terms: &[String],
+) -> Option<(bool, i32)> {
     if s.name == whole || s.name == one {
         return Some((true, 100));
     }
     let name = s.name.to_lowercase();
     if name == whole.to_lowercase() || name == one.to_lowercase() {
         return Some((true, 90));
+    }
+    if let Some((parent, want)) = exact {
+        let parent_is = |same: &dyn Fn(&str, &str) -> bool| {
+            parent.is_none_or(|p| s.parent.as_deref().is_some_and(|sp| same(sp, p)))
+        };
+        if s.name == want && parent_is(&|a, b| a == b) {
+            return Some((true, 100));
+        }
+        if name == want.to_lowercase() && parent_is(&|a, b| a.to_lowercase() == b.to_lowercase()) {
+            return Some((true, 90));
+        }
     }
     let chars: Vec<char> = s.name.chars().collect();
     let (best, base) = terms
@@ -622,6 +861,7 @@ fn symbol_hit(s: &StoredSymbol, file: usize, stage1: bool, score: i32) -> Hit {
         body: pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref()),
         own: own_text(s),
         covered: 0,
+        test: false,
     }
 }
 
@@ -658,37 +898,93 @@ fn body_counts(s: &StoredSymbol) -> bool {
     s.end - s.start < SHORT_LINES && s.kind != "const" && s.kind != "static"
 }
 
-/// How many distinct terms are in `own`, in `path` ([`holds`]) or (by index) in the `inside`
-/// mask; the mask counts only when `own` or `path` holds a term already.
-fn coverage(terms: &[String], own: &str, path: &str, inside: u64) -> usize {
+/// How many distinct terms are in `own`, in `path` ([`holds`]) or (by index) in the `doc` or
+/// `inside` masks; `doc` (the comment lines above a symbol) counts as its own text, `inside`
+/// only when `own`, `path` or `doc` holds a term already.
+fn coverage(terms: &[String], own: &str, path: &str, inside: u64, doc: u64) -> usize {
     let (own_lower, path_lower) = (own.to_lowercase(), path.to_lowercase());
-    let has = |t: &str| holds(own, &own_lower, t) || holds(path, &path_lower, t);
-    let anchored = terms.iter().any(|t| has(t));
+    let bit = |mask: u64, i: usize| i < 64 && mask & 1 << i != 0;
+    let has =
+        |i: usize, t: &str| holds(own, &own_lower, t) || holds(path, &path_lower, t) || bit(doc, i);
+    let anchored = terms.iter().enumerate().any(|(i, t)| has(i, t));
     let inside = if anchored { inside } else { 0 };
     let distinct: HashSet<&String> = terms
         .iter()
         .enumerate()
-        .filter(|&(i, t)| has(t) || (i < 64 && inside & 1 << i != 0))
+        .filter(|&(i, t)| has(i, t) || bit(inside, i))
         .map(|(_, t)| t)
         .collect();
     distinct.len()
 }
 
-/// The text stage for one file: at most three hits, best first, and with two or more terms the
-/// body of each symbol whose body counts: (start, end, terms on its own lines). A matching line
-/// belongs to the smallest symbol around it. With two or more terms, a hit covering more of them
-/// (in its own text, or in its body) comes first.
+/// Most comment lines above a symbol that count for it.
+const DOC_LINES: usize = 30;
+
+/// The prefixes that start a comment line in the language `path` is written in, by its
+/// extension; none for the others.
+fn comment_marks(path: &str) -> &'static [&'static str] {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => &["//", "/*", "*"],
+        "php" => &["//", "/*", "*", "#"],
+        "py" | "pyi" | "sh" | "bash" => &["#"],
+        "sql" => &["--"],
+        _ => &[],
+    }
+}
+
+/// The symbol (by index) whose comment lines line `n` (1-based) is in: the unbroken run of
+/// comment lines, at most [`DOC_LINES`], that ends on the line before the symbol starts; of
+/// several starting there, the smallest.
+fn doc_owner(lines: &[&str], marks: &[&str], symbols: &[StoredSymbol], n: usize) -> Option<usize> {
+    let comment = |k: usize| {
+        lines
+            .get(k - 1)
+            .is_some_and(|l| marks.iter().any(|m| l.trim_start().starts_with(m)))
+    };
+    let mut next = n;
+    while comment(next) {
+        next += 1;
+        if next - n > DOC_LINES {
+            return None;
+        }
+    }
+    if next == n {
+        return None;
+    }
+    symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.start == next)
+        .min_by_key(|(_, s)| s.end)
+        .map(|(k, _)| k)
+}
+
+/// A symbol's start and end lines, the terms on its own lines (when its body counts) and the
+/// terms on its comment lines, as `line_masks` gives them.
+type Body = (usize, usize, u64, u64);
+
+/// The text stage for one file: at most three hits, best first, and with two or more terms
+/// each [`Body`] holding a term. A matching line belongs to the smallest
+/// symbol around it, or to the symbol below when it is in that symbol's comment lines
+/// ([`doc_owner`]) and inside the same symbols. With two or more terms, a hit covering more of
+/// them (in its own text, its comment lines or its body) comes first; then, of equal coverage,
+/// those that are not test code (`test`: per symbol, and whether the whole file is).
 fn text_hits(
     text: &str,
     symbols: &[StoredSymbol],
+    test: (&[bool], bool),
     masks: &[u64],
     terms: &[String],
     path: &str,
-) -> (Vec<Hit>, Vec<(usize, usize, u64)>) {
+) -> (Vec<Hit>, Vec<Body>) {
     let by_cover = terms.len() >= 2;
-    let mut in_symbol: HashMap<usize, (usize, u64)> = HashMap::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let marks = comment_marks(path);
+    // Per symbol: matching lines, and the terms on its own lines and on its comment lines.
+    let mut in_symbol: HashMap<usize, (usize, u64, u64)> = HashMap::new();
     let mut out = Vec::new();
-    for ((i, line), &mask) in text.lines().enumerate().zip(masks) {
+    for ((i, line), &mask) in lines.iter().enumerate().zip(masks) {
         if mask == 0 {
             continue;
         }
@@ -699,16 +995,26 @@ fn text_hits(
             .filter(|(_, s)| s.start <= n && n <= s.end)
             .min_by_key(|(_, s)| (s.end - s.start, Reverse(s.start)))
             .map(|(k, _)| k);
+        let below = doc_owner(&lines, marks, symbols, n).filter(|&d| {
+            smallest.is_none_or(|k| {
+                symbols[k].start <= symbols[d].start && symbols[d].end <= symbols[k].end
+            })
+        });
+        if let Some(k) = below {
+            let e = in_symbol.entry(k).or_default();
+            *e = (e.0 + 1, e.1, e.2 | mask);
+            continue;
+        }
         match smallest {
             Some(k) => {
                 let e = in_symbol.entry(k).or_default();
-                *e = (e.0 + 1, e.1 | mask);
+                *e = (e.0 + 1, e.1 | mask, e.2);
             }
             None => {
                 let shown: String = line.trim().chars().take(LINE_CHARS).collect();
                 let own = shown.clone();
                 let covered = if by_cover {
-                    coverage(terms, &own, path, 0)
+                    coverage(terms, &own, path, 0, 0)
                 } else {
                     0
                 };
@@ -722,20 +1028,19 @@ fn text_hits(
                     body: shown,
                     own,
                     covered,
+                    test: test.1,
                 });
             }
         }
     }
     let mut bodies = Vec::new();
-    for (k, (count, mask)) in in_symbol {
+    for (k, (count, mask, doc)) in in_symbol {
         let s = &symbols[k];
         let own = own_text(s);
-        let inside = if by_cover && body_counts(s) {
-            bodies.push((s.start, s.end, mask));
-            mask
-        } else {
-            0
-        };
+        let inside = if by_cover && body_counts(s) { mask } else { 0 };
+        if by_cover && inside | doc != 0 {
+            bodies.push((s.start, s.end, inside, doc));
+        }
         out.push(Hit {
             stage1: false,
             score: 35 + (3 * (count as i32 - 1)).min(15),
@@ -750,24 +1055,67 @@ fn text_hits(
                 s.doc.as_deref(),
             ),
             covered: if by_cover {
-                coverage(terms, &own, path, inside)
+                coverage(terms, &own, path, inside, doc)
             } else {
                 0
             },
             own,
+            test: test.0[k],
         });
     }
-    out.sort_by_key(|h| (Reverse(h.covered), Reverse(h.score), h.start));
+    out.sort_by_key(|h| (Reverse(h.covered), h.test, Reverse(h.score), h.start));
     out.truncate(TEXT_PER_FILE);
     (out, bodies)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::holds;
+    use super::{holds, qualified};
 
     fn has(hay: &str, term: &str) -> bool {
         holds(hay, &hay.to_lowercase(), term)
+    }
+
+    #[test]
+    fn a_qualified_name_splits_into_parent_name_and_parts() {
+        fn split(w: &str) -> Option<(Option<&str>, &str, Vec<&str>)> {
+            qualified(w).map(|q| (q.parent, q.name, q.parts))
+        }
+        for (word, parent, name, parts) in [
+            (
+                "SymbolGraph::build",
+                Some("SymbolGraph"),
+                "build",
+                vec!["SymbolGraph", "build"],
+            ),
+            ("Cart.total", Some("Cart"), "total", vec!["Cart", "total"]),
+            ("$this->save", Some("$this"), "save", vec!["$this", "save"]),
+            ("Cart#total", Some("Cart"), "total", vec!["Cart", "total"]),
+            ("a::b.c", Some("b"), "c", vec!["a", "b", "c"]),
+            (
+                "App\\Models\\User",
+                None,
+                "User",
+                vec!["App", "Models", "User"],
+            ),
+            (
+                "App\\User::find",
+                Some("User"),
+                "find",
+                vec!["App", "User", "find"],
+            ),
+            (
+                "crate::store::files",
+                Some("store"),
+                "files",
+                vec!["crate", "store", "files"],
+            ),
+        ] {
+            assert_eq!(split(word), Some((parent, name, parts)), "{word}");
+        }
+        for word in ["plain", "Cart.", "a b.c", ""] {
+            assert!(qualified(word).is_none(), "{word}");
+        }
     }
 
     #[test]

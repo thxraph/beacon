@@ -733,12 +733,16 @@ export function cartTotalLabel() {
         find(&store, &c, "where is archived"),
         find(&store, &c, "archived")
     );
-    // Inner punctuation stays: `Cart.total` is one term, found in the text as written.
+    // Inner punctuation stays: `Cart.total` is a qualified name, its method first, then the
+    // parts as terms (decision 0008, 2026-11-24; before, one term found in the text as written).
+    let out = find(&store, &c, "Cart.total?");
     assert!(
-        first_line(&find(&store, &c, "Cart.total?"))
-            .starts_with("src/cart.ts:6-8  function cartTotalLabel()"),
-        "{}",
-        find(&store, &c, "Cart.total?")
+        first_line(&out).starts_with("src/cart.ts:2-4  Cart.total(): number"),
+        "{out}"
+    );
+    assert!(
+        out.contains("src/cart.ts:6-8  function cartTotalLabel()"),
+        "{out}"
     );
     // A one-word query with its ends cleaned is still a stage-1 match.
     assert!(
@@ -891,12 +895,23 @@ fn text_search_finds_substrings_and_checks_the_text() {
     assert!(first_line(&find(&store, &c, "\"retry-limit\"]")).starts_with("src/limits.ts:1-3"));
     // Three characters, between parentheses.
     assert!(first_line(&find(&store, &c, "qzx")).starts_with("src/log.ts:1-3  function report()"));
-    // Markdown with --kind docs; never for the default kind.
+    // Markdown with --kind docs; never for `kind: code`, and for no kind only when code and
+    // tests have nothing (decision 0008, 2026-11-24).
     assert!(
         first_line(&find_kind(&store, &c, "Frobnic", Kind::Docs))
             .starts_with("docs/guide.md:3-5  Guide > Settings")
     );
-    assert_eq!(find(&store, &c, "frobnic"), "nothing found for \"frobnic\"");
+    assert_eq!(
+        find_kind(&store, &c, "frobnic", Kind::Code),
+        "nothing found for \"frobnic\""
+    );
+    assert_eq!(
+        find(&store, &c, "frobnic"),
+        format!(
+            "nothing in code or tests; from docs:\ndocs/guide.md:3-5  Guide > Settings  [{}]",
+            hash7(&repo, "docs/guide.md")
+        )
+    );
     // Absent, and present only as trigrams.
     assert_eq!(find(&store, &c, "nowhere"), "nothing found for \"nowhere\"");
     assert_eq!(find(&store, &c, "session"), "nothing found for \"session\"");
@@ -1846,5 +1861,241 @@ fn a_short_word_matches_names_and_paths_only_at_word_edges() {
     // Three characters: still inside words.
     let out = find(&store, &c, "thr");
     assert!(out.contains("function throughThree()"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A3: with no kind asked, a query code has no hit for is answered from tests, then docs, under
+/// one head line; an explicit kind and an answer from code stay as they were.
+#[test]
+fn nothing_in_code_falls_through_to_tests_then_docs() {
+    let (dir, repo) = setup(
+        "fallthrough",
+        &[
+            ("src/app.ts", "export function shipIt() {}\n"),
+            ("src/app.test.ts", "function onlyInTests() {}\n"),
+            ("docs/notes.md", "# Release\n\nfrobnicate the gizmo\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h = |file: &str| hash7(&repo, file);
+    assert_eq!(
+        find(&store, &c, "shipIt"),
+        format!("src/app.ts:1-1  function shipIt()  [{}]", h("src/app.ts"))
+    );
+    assert_eq!(
+        find(&store, &c, "onlyInTests"),
+        format!(
+            "nothing in code; from tests:\nsrc/app.test.ts:1-1  function onlyInTests()  [{}]",
+            h("src/app.test.ts")
+        )
+    );
+    assert_eq!(
+        find(&store, &c, "frobnicate"),
+        format!(
+            "nothing in code or tests; from docs:\ndocs/notes.md:1-3  Release  [{}]",
+            h("docs/notes.md")
+        )
+    );
+    assert_eq!(find(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
+    // An explicit kind does not fall through.
+    assert_eq!(
+        find_kind(&store, &c, "onlyInTests", Kind::Code),
+        "nothing found for \"onlyInTests\""
+    );
+    // The line about a module that is no module comes first.
+    let module = Query {
+        module: Some("cart".into()),
+        ..query("onlyInTests")
+    };
+    let out = locate(&store, &c, &Repo::default(), &module).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].starts_with("this repo has no modules"), "{out}");
+    assert_eq!(lines[1], "nothing in code; from tests:", "{out}");
+    assert!(lines[2].starts_with("src/app.test.ts:1-1"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const QUALIFIED_RS: &str = "pub struct SymbolGraph {}
+
+impl SymbolGraph {
+    pub fn build() -> SymbolGraph {
+        SymbolGraph {}
+    }
+}
+
+pub struct Other {}
+
+impl Other {
+    pub fn build() -> Other {
+        Other {}
+    }
+}
+
+pub fn build() {}
+";
+
+const QUALIFIED_PHP: &str = "<?php
+namespace App\\Models;
+
+class User
+{
+    public function find() {}
+}
+
+class Order
+{
+    public function find() {}
+}
+";
+
+/// A4: a one-word query split on `.`, `::`, `->`, `#` or `\` finds the name with that parent
+/// first; a parent no symbol has leaves the parts as terms; a dotted file name stays a path.
+#[test]
+fn a_qualified_name_finds_the_member_of_its_parent_first() {
+    let (dir, repo) = setup(
+        "qualified",
+        &[
+            ("src/graph.rs", QUALIFIED_RS),
+            ("src/Models/User.php", QUALIFIED_PHP),
+            ("src/cart.ts", CART),
+            ("src/user.service.ts", "export function serve() {}\n"),
+            ("src/service.ts", "export function userService() {}\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for q in [
+        "SymbolGraph::build",
+        "SymbolGraph.build",
+        "SymbolGraph#build",
+    ] {
+        let out = find(&store, &c, q);
+        assert!(
+            first_line(&out).starts_with("src/graph.rs:4-6  pub fn SymbolGraph.build()"),
+            "{q}: {out}"
+        );
+    }
+    let out = find(&store, &c, "Other::build");
+    assert!(
+        first_line(&out).starts_with("src/graph.rs:12-14  pub fn Other.build()"),
+        "{out}"
+    );
+    for q in ["Cart.total", "Cart::total", "Cart#total", "cart.total()"] {
+        let out = find(&store, &c, q);
+        assert!(
+            first_line(&out).starts_with("src/cart.ts:8-10  Cart.total(): number"),
+            "{q}: {out}"
+        );
+    }
+    let out = find(&store, &c, "User->find");
+    assert!(first_line(&out).contains("User.find()"), "{out}");
+    // A namespace is no parent: the class of that name comes first.
+    let out = find(&store, &c, "App\\Models\\User");
+    assert!(
+        first_line(&out).starts_with("src/Models/User.php:4-7  class User"),
+        "{out}"
+    );
+    // A module path: no symbol has the parent `graph`, so the parts are terms and the
+    // functions named `build` in `src/graph.rs` cover both.
+    let out = find(&store, &c, "graph::build");
+    assert!(first_line(&out).starts_with("src/graph.rs:"), "{out}");
+    assert!(first_line(&out).contains("build()"), "{out}");
+    // A file name with dots stays a path.
+    let out = find(&store, &c, "user.service.ts");
+    assert!(
+        first_line(&out).starts_with("src/user.service.ts:1-1  file"),
+        "{out}"
+    );
+    assert!(!out.contains("src/service.ts"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const GATE_RS: &str = "/// A whole read held back by the gate.
+/// It keeps context small.
+pub fn hold_back(path: &str) -> bool {
+    path.is_empty()
+}
+
+// zebrafish notes
+
+pub fn later() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn whole_read_held_back_once() {
+        let held = \"whole read held back\";
+        assert!(!held.is_empty(), \"whole read held back\");
+    }
+
+    #[test]
+    fn whole_read_held_back_twice() {
+        let held = \"whole read held back\";
+        assert!(!held.is_empty(), \"whole read held back\");
+    }
+
+    #[test]
+    fn whole_read_held_back_thrice() {
+        let held = \"whole read held back\";
+        assert!(!held.is_empty(), \"whole read held back\");
+    }
+}
+";
+
+/// A5: matching comment lines right above a symbol count for it, and test code inside a code
+/// file ranks after the code of equal coverage.
+#[test]
+fn doc_comments_count_for_their_symbol_and_inline_tests_rank_after() {
+    let (dir, repo) = setup(
+        "doc-comments",
+        &[
+            ("src/gate.rs", GATE_RS),
+            (
+                "src/note.ts",
+                "export class Note {\n  // Counts the frobs\n  // of each note.\n  count(): number {\n    return 1;\n  }\n}\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for q in ["whole read held back", "held back"] {
+        let out = find(&store, &c, q);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines[0].starts_with("src/gate.rs:3-5  pub fn hold_back(path: &str) -> bool"),
+            "{q}: {out}"
+        );
+        assert!(!out.contains("src/gate.rs:1-1"), "{q}: {out}");
+        assert!(
+            out.contains("tests.whole_read_held_back_once"),
+            "{q}: {out}"
+        );
+    }
+    // A single term: the test functions named after it still come after the code.
+    let out = find(&store, &c, "held");
+    assert!(
+        first_line(&out).starts_with("src/gate.rs:3-5  pub fn hold_back"),
+        "{out}"
+    );
+    // A comment a blank line keeps from the symbol stays a line of its own.
+    let out = find(&store, &c, "zebrafish");
+    assert!(
+        first_line(&out).starts_with("src/gate.rs:7-7  // zebrafish notes"),
+        "{out}"
+    );
+    // A comment above a method inside its class counts for the method.
+    let out = find(&store, &c, "frobs");
+    assert!(
+        first_line(&out).starts_with("src/note.ts:4-6  Note.count(): number"),
+        "{out}"
+    );
+    // In tests, nothing is held back.
+    let tests = find_kind(&store, &c, "whole_read_held_back_once", Kind::Code);
+    assert!(
+        first_line(&tests).starts_with("src/gate.rs:13-17  fn tests.whole_read_held_back_once()"),
+        "{tests}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
