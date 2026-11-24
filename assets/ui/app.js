@@ -28,10 +28,10 @@
 
   // A call belongs to the route that made it: route() aborts the calls of the route it leaves,
   // so they free the browser's connections, and an aborted call never settles, so nothing that
-  // waits on it runs.
+  // waits on it runs. `kept`: the call belongs to the page instead (the Repos tab's count).
   let calls = new AbortController();
-  async function api(method, params) {
-    const signal = calls.signal;
+  async function api(method, params, kept) {
+    const signal = kept ? new AbortController().signal : calls.signal;
     let res;
     try {
       res = await fetch('/api/' + method, {
@@ -49,6 +49,7 @@
     if (signal.aborted) return new Promise(() => {});
     if (!body) throw new Error('the daemon answered ' + res.status);
     if (!body.ok) throw new Error(body.error || 'the daemon answered ' + res.status);
+    if (method === 'stats.overview') seenOverview(body.result);
     return body.result;
   }
 
@@ -107,10 +108,18 @@
         o.extra ? el('div', { class: 'end' }, o.extra) : null),
       ...body);
   }
-  // A view's heading: its title, a sentence under it, and controls at its right.
-  const viewHead = (title, lede, ...extra) => el('div', { class: 'view-head' },
-    el('div', {}, el('h1', { text: title }), lede ? el('p', { class: 'lede', text: lede }) : null),
-    extra.length ? el('div', { class: 'btns' }, extra) : null);
+  // The view's header under the top bar (Taskapp's page header): the crumbs line, `Beacon` then
+  // `crumbs` (text or nodes; the title when null), the title, and the view's controls at its
+  // right (`tools`: the period picker, the repo select, buttons). route() sets it to the tab's
+  // title and no controls; a view sets it again when it draws.
+  const crumbsLine = document.getElementById('crumbs');
+  const titleLine = document.getElementById('view-title');
+  const headTools = document.getElementById('head-tools');
+  function viewHead(title, crumbs, ...tools) {
+    crumbsLine.replaceChildren(...['Beacon'].concat(crumbs || [title]).flatMap((c, i) => (i ? [' · ', c] : [c])));
+    titleLine.textContent = title;
+    headTools.replaceChildren(...tools.flat().filter(Boolean));
+  }
   // Every route() starts a new generation. A view takes `current()` when it starts and checks
   // it after every answer, so a late answer never draws into, or changes the address of, a
   // tab that was left.
@@ -154,21 +163,21 @@
   // The daemon's last `daemon` answer, for Settings.
   let daemonInfo = null;
 
-  // ---- the status bar and the rail ----
-  // The line in the status bar: read-only from another computer, or on this machine the page's
-  // address on the LAN with a button that copies it, token included.
+  // ---- the top bar ----
+  // From another computer, the line under the bar says the page is read-only; on this machine,
+  // when it has an address on the LAN, the bar has Copy LAN link, which copies that address with
+  // its token (Settings shows it too).
   function access(daemon) {
     const line = document.getElementById('access');
-    if (daemon.read_only) {
-      line.replaceChildren('Read-only: open the page on ' + (daemon.machine || 'the machine Beacon runs on') + ' to change things.');
-    } else if (daemon.lan) {
-      if (line.dataset.lan === daemon.lan) return;
-      line.dataset.lan = daemon.lan;
-      line.replaceChildren('On the LAN, read-only: ', el('span', { class: 'mono', text: daemon.lan.replace(/\?.*$/, '') }), ' ', copyButton(daemon.lan, 'Copy link', 'link'));
-    } else {
-      line.replaceChildren();
-    }
-    line.hidden = !line.childNodes.length;
+    const copy = document.getElementById('lan-copy');
+    line.hidden = !daemon.read_only;
+    line.textContent = daemon.read_only ? 'Read-only: open the page on ' + (daemon.machine || 'the machine Beacon runs on') + ' to change things.' : '';
+    const lan = daemon.read_only ? null : daemon.lan;
+    if (copy.dataset.lan === (lan || '')) return;
+    copy.dataset.lan = lan || '';
+    const button = lan ? copyButton(lan, 'Copy LAN link', 'ghost') : null;
+    if (button) button.title = 'Copy the read-only address for other computers on the network: ' + lan.replace(/\?.*$/, '') + ' and its token';
+    copy.replaceChildren(...(button ? [button] : []));
   }
   // A button that copies `text` (an address with its token) to the clipboard.
   function copyButton(text, label, kind) {
@@ -178,44 +187,69 @@
     });
     return copy;
   }
+  // The bar's build and the daemon's state (Taskapp's Live pill), with the pid, uptime and home in
+  // its tooltip (Settings shows them too).
   async function header() {
+    const state = document.getElementById('daemon-state');
     try {
       const daemon = await api('daemon');
       daemonInfo = daemon;
-      document.getElementById('version').textContent = 'Beacon ' + daemon.version + (daemon.build ? ' · build ' + daemon.build.slice(0, 7) : '');
-      document.getElementById('daemon-dot').className = 'dot up';
-      document.getElementById('daemon-state').textContent = 'Daemon running';
-      document.getElementById('address').textContent = location.host;
-      document.getElementById('daemon-info').replaceChildren(
-        el('div', { text: 'pid ' + daemon.pid + ' · up ' + uptime(daemon.uptime_seconds) }),
-        el('div', { class: 'mono', text: daemon.home }));
+      const version = document.getElementById('version');
+      version.textContent = daemon.version + (daemon.build ? ' · ' + daemon.build.slice(0, 7) : '');
+      version.title = 'Beacon ' + daemon.version + (daemon.build ? ', build ' + daemon.build : '') + ', serving this page at ' + location.host;
+      state.className = 'live up';
+      state.textContent = 'Daemon';
+      state.title = 'The daemon is running: pid ' + daemon.pid + ', up ' + uptime(daemon.uptime_seconds) + ', home ' + daemon.home;
       access(daemon);
-      // The rail's count of repos, on whichever view the page opens (audit 15 U5); the views
-      // that load `repo.list` keep it current.
-      if (!document.getElementById('repo-count').textContent) repoList().catch(() => {});
     } catch (e) {
-      document.getElementById('daemon-dot').className = 'dot down';
-      document.getElementById('daemon-state').textContent = 'Daemon not reachable';
-      document.getElementById('daemon-info').textContent = e.message;
+      state.className = 'live down';
+      state.textContent = 'No daemon';
+      state.title = 'The daemon does not answer: ' + e.message;
     }
   }
-  // `repo.list`, also giving the rail its count of repos.
-  async function repoList() {
-    const list = await api('repo.list');
-    document.getElementById('repo-count').textContent = num(list.repos.length);
-    return list;
+  const repoList = () => api('repo.list');
+  // Every answer of `stats.overview` gives the Repos tab its count of Needs attention items
+  // (none shown when there are none) and the Repos view its figure.
+  let lastAttention = null;
+  function seenOverview(o) {
+    if (!o || !Array.isArray(o.attention)) return;
+    lastAttention = o.attention;
+    const n = o.attention.length;
+    const count = document.getElementById('attention-count');
+    count.textContent = n ? num(n) : '';
+    count.title = n ? num(n) + (n === 1 ? ' item needs' : ' items need') + ' attention' : '';
+    const tile = document.getElementById('kpi-attention');
+    if (tile) tile.replaceWith(attentionKpi(o.attention));
   }
 
-  // The period picker in the status bar, for the views that use it: `options` are [days,
-  // label]; choosing one calls `choose(days)`. route() hides it again.
-  const periodBox = document.getElementById('period');
-  let refocus = null;
-  function picker(options, value, choose) {
-    periodBox.replaceChildren(...options.map(([d, label]) => el('button', { type: 'button', id: 'period-' + d,
-      'aria-pressed': String(value === d), text: label,
-      onclick: () => { if (value !== d) { refocus = 'period-' + d; choose(d); } } })));
-    periodBox.hidden = false;
+  // Find (the bar's button, Ctrl K): the Graph tab's search box, opening the tab first. The box
+  // comes with the tab's first answer, so it is waited for, until another move or 15 s.
+  function find() {
+    const focus = () => {
+      const box = document.getElementById('graph-find');
+      if (!box || box.disabled || !box.getClientRects().length) return false;
+      box.focus();
+      box.select();
+      return true;
+    };
+    const there = app.dataset.view === 'graph';
+    if (there && focus()) return;
+    if (!there) location.hash = '#graph';
+    const asked = generation + (there ? 0 : 1), end = Date.now() + 15000;
+    const wait = () => { if (generation <= asked && Date.now() < end && !focus()) setTimeout(wait, 100); };
+    setTimeout(wait, 100);
   }
+  document.getElementById('find').addEventListener('click', find);
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') { e.preventDefault(); find(); }
+  });
+
+  // The period picker in the view's header, for the views that use it: `options` are [days,
+  // label]; choosing one calls `choose(days)`.
+  let refocus = null;
+  const picker = (options, value, choose) => el('div', { id: 'period', class: 'range', role: 'group', 'aria-label': 'Period' },
+    options.map(([d, label]) => el('button', { type: 'button', id: 'period-' + d, 'aria-pressed': String(value === d), text: label,
+      onclick: () => { if (value !== d) { refocus = 'period-' + d; choose(d); } } })));
   // After a view drew its controls again for a choice, the focus goes back to that control.
   function restoreFocus() {
     if (!refocus) return;
@@ -238,7 +272,7 @@
     });
     node.addEventListener('mouseleave', hideTip);
   }
-  // A colour key: `cls` is one of the chart marks (m-served, m-saved, m-blue, m-warn).
+  // A colour key: `cls` is one of the chart marks (m-sent, m-saved, m-accent, m-warn).
   const key = (cls, extra) => el('span', { class: 'key ' + cls + (extra ? ' ' + extra : ''), 'aria-hidden': 'true' });
   const keyed = (cls, text, extra) => el('span', {}, key(cls, extra), text);
 
@@ -382,6 +416,23 @@
     return el('div', { class: 'tile' }, el('span', { class: 'label', text: label }),
       el('span', { class: 'value', text: value }), sub ? el('span', { class: 'sub', text: sub }) : null);
   }
+  // A view's row of figures (Taskapp's dashboard tiles) and one figure of it: its label, a chip
+  // with a judgement when the figure has one (OK, WATCH, ACT NOW), the value with an optional
+  // unit, and a line under it.
+  const kpis = (...tiles) => el('section', { class: 'kpis', 'aria-label': 'Figures' }, tiles);
+  const OK = ['ok', 'OK'], WATCH = ['warn', 'Watch'], ACT = ['bad', 'Act now'];
+  function kpi(o) {
+    return el('div', { class: 'kpi', id: o.id },
+      el('div', { class: 'top' }, el('span', { class: 'label', text: o.label }), o.chip ? el('span', { class: 'chip ' + o.chip[0], text: o.chip[1] }) : null),
+      el('div', { class: 'v', title: o.title }, o.value, o.unit ? el('small', { text: o.unit }) : null),
+      el('div', { class: 'sub', title: o.sub, text: o.sub }));
+  }
+  // A share as a thin bar and its figure (Taskapp's progress): `value` of `max`, in the mark `cls`.
+  function prog(value, max, cls, text) {
+    const fill = el('b', { class: cls });
+    fill.style.width = (max > 0 ? Math.max(value > 0 ? 1 : 0, Math.min(100, value * 100 / max)) : 0) + '%';
+    return el('span', { class: 'prog' }, el('i', { 'aria-hidden': 'true' }, fill), text);
+  }
   // A table: `head` is [label, numeric?]; `rows` are arrays of cells (strings or nodes).
   function grid(head, rows) {
     return el('div', { class: 'scroll' }, el('table', {},
@@ -398,8 +449,8 @@
       el('tbody', {}, items.map((it) => el('tr', {},
         el('th', { scope: 'row' }, it.label),
         el('td', { class: 'bar' }, sv('svg', { viewBox: '0 0 100 10', preserveAspectRatio: 'none', role: 'img', 'aria-label': it.label + ': ' + it.text },
-          sv('rect', { width: 100, height: 10, fill: '#1b2d41' }),
-          sv('rect', { width: Math.max(it.value ? 0.5 : 0, it.value * 100 / max), height: 10, class: it.cls || 'm-blue' }, svTitle(it.label + ': ' + it.text)))),
+          sv('rect', { width: 100, height: 10, class: 'm-track' }),
+          sv('rect', { width: Math.max(it.value ? 0.5 : 0, it.value * 100 / max), height: 10, class: it.cls || 'm-sent' }, svTitle(it.label + ': ' + it.text)))),
         el('td', { class: 'num', text: it.text }),
         el('td', { class: 'num', text: share(it.value, total) }))))));
   }
@@ -422,22 +473,14 @@
     });
     return { extra: toggle, body: [chart, table] };
   }
-  // A path for a bar from the baseline `yb` up to `top`, its top corners rounded when `round`.
-  function barPath(x, top, w, yb, round) {
-    const r = round ? Math.min(4, w / 2, yb - top) : 0;
-    return 'M' + x + ',' + yb + ' V' + (top + r) + ' Q' + x + ',' + top + ' ' + (x + r) + ',' + top +
-      ' H' + (x + w - r) + ' Q' + (x + w) + ',' + top + ' ' + (x + w) + ',' + (top + r) + ' V' + yb + ' Z';
-  }
   // Bars per day, the `series` ([{key, cls, label}]) stacked from the base with a 2 px gap of
   // the surface between them; `extra(d)` adds lines to a day's tooltip. The last day is today.
-  // `W` is the drawing's width for the panel it sits in (430 for 5 columns of 12, 600 for 7,
-  // 1000 for 12), so its text keeps about one size.
+  // `W` is the drawing's width (`chartWidth`), so its text keeps about one size.
   function dayBars(days, series, aria, extra, W) {
-    W = W || 600;
     const H = W > 700 ? 260 : 220, L = 46, R = 6, T = 14, B = 26, ph = H - T - B;
     const total = (d) => series.reduce((a, s) => a + d[s.key], 0);
     const max = niceMax(Math.max(1, ...days.map(total)));
-    const step = (W - L - R) / days.length, bw = Math.max(1, Math.min(36, step * 0.6));
+    const step = (W - L - R) / days.length, bw = Math.max(1, Math.min(46, step * 0.56));
     const s = sv('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': aria + '; Show as table gives the numbers' });
     // Every series counts whole things: no tick between whole numbers (audit 15 U5).
     for (const f of [0, 0.5, 1].filter((g) => Number.isInteger(max * g))) {
@@ -454,7 +497,7 @@
       parts.forEach((se, k) => {
         if (k) y -= 2;
         const h = Math.max(1, d[se.key] * ph / max);
-        g.append(sv('path', { class: 'bar ' + se.cls, d: barPath(x, y - h, bw, y, k === parts.length - 1) }));
+        g.append(sv('rect', { class: 'bar ' + se.cls, x: x, y: y - h, width: bw, height: h }));
         y -= h;
       });
       const today = i === days.length - 1;
@@ -467,16 +510,17 @@
     });
     return el('div', { class: 'chart-box' }, s);
   }
-  // The tools' response times on a log scale: the median, 90th and 99th percentile per tool.
-  function latencyChart(tools) {
+  // The tools' answer times on a log scale: the median (amber), 90th (blue) and 99th percentile
+  // (a ring) per tool.
+  function latencyChart(tools, W) {
     const rows = tools.slice().sort((a, b) => a.median_ms - b.median_ms || (a.tool < b.tool ? -1 : 1));
-    const W = 600, rowH = 34, L = 78, R = 26, T = 30, H = T + rows.length * rowH + 6;
+    const rowH = 30, L = 64, R = 24, T = 28, H = T + rows.length * rowH + 6;
     const top = Math.max(10, ...rows.map((r) => r.p99_ms));
     const hi = Math.pow(10, Math.ceil(Math.log10(top)));
     // From the decade under the fastest median, so the scale is not half empty.
     const lo = Math.min(hi / 10, Math.pow(10, Math.floor(Math.log10(Math.max(1, Math.min(...rows.map((r) => r.median_ms)))))));
     const X = (v) => L + (W - L - R) * Math.log10(Math.max(lo, v) / lo) / Math.log10(hi / lo);
-    const s = sv('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Response time by tool; Show as table gives the numbers' });
+    const s = sv('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Answer time by tool; Show as table gives the numbers' });
     for (let v = lo; v <= hi; v *= 10) {
       for (const t of [v, 3 * v]) {
         if (t > hi) continue;
@@ -490,14 +534,19 @@
         sv('text', { class: 'tool-name', x: 0, y: y + 4 }, r.tool),
         sv('line', { class: 'whisker', x1: X(r.median_ms), x2: X(r.p99_ms), y1: y, y2: y }),
         sv('circle', { class: 'm-ring', cx: X(r.p99_ms), cy: y, r: 4.5 }),
-        sv('circle', { class: 'm-blue', cx: X(r.p90_ms), cy: y, r: 5, stroke: 'var(--card)', 'stroke-width': 2 }),
-        sv('circle', { class: 'm-served', cx: X(r.median_ms), cy: y, r: 6, stroke: 'var(--card)', 'stroke-width': 2 }));
+        sv('circle', { class: 'm-sent', cx: X(r.p90_ms), cy: y, r: 5, stroke: 'var(--page)', 'stroke-width': 2 }),
+        sv('circle', { class: 'm-accent', cx: X(r.median_ms), cy: y, r: 6, stroke: 'var(--page)', 'stroke-width': 2 }));
       tipOn(g, [r.tool + ' · ' + num(r.calls) + ' calls', 'median ' + num(r.median_ms) + ' ms', '90th ' + num(r.p90_ms) + ' ms', '99th ' + num(r.p99_ms) + ' ms']);
       s.append(g);
     });
-    return el('div', { class: 'chart-box' },
-      el('div', { class: 'keys' }, keyed('m-served', 'Median', 'dot-key'), keyed('m-blue', '90th', 'dot-key'), keyed('', '99th', 'ring')), s);
+    return el('div', {},
+      el('div', { class: 'keys' }, keyed('m-accent', 'Median', 'dot-key'), keyed('m-sent', '90th', 'dot-key'), keyed('', '99th', 'ring')),
+      el('div', { class: 'chart-box' }, s));
   }
+  // The width of a chart in a panel `span` columns of 12 wide (all 12 in a narrow window), as the
+  // page is laid out when it is drawn: the views run edge to edge, so a fixed width would scale
+  // the text with the window.
+  const chartWidth = (span) => Math.max(320, Math.round(app.clientWidth * (innerWidth <= 1000 ? 12 : span) / 12) - 30);
   // What the period covers, in words.
   const periodWords = (days) => (days === 0 ? 'all recorded days' : days === 1 ? 'today' : 'the last ' + days + ' days');
 
@@ -508,16 +557,18 @@
     const mine = current();
     const box = errorBox();
     const rerender = (id) => { refocus = id; route(); };
-    picker(ACT_PERIODS, act.days, (d) => { act.days = d; route(); });
     const repoSelect = el('select', { id: 'activity-repo', class: 'btn', 'aria-label': 'Repo' }, el('option', { value: '', text: 'All repos' }));
     repoSelect.addEventListener('change', () => { act.repo = repoSelect.value; rerender('activity-repo'); });
+    const scope = el('span', { text: 'All repos' });
+    viewHead('Activity', ['Activity', scope], repoSelect, picker(ACT_PERIODS, act.days, (d) => { act.days = d; route(); }));
     const body = el('div', { class: 'grid' });
-    app.replaceChildren(viewHead('Activity', 'How often sessions call Beacon, how fast it answers, and which calls failed.', repoSelect), box, body);
+    app.replaceChildren(box, body);
     restoreFocus();
     await attempt(box, async () => {
       const [list, a] = await Promise.all([repoList(), api('stats.activity', { days: act.days, repo: act.repo || null })]);
       if (!mine()) return;
       for (const r of list.repos) repoSelect.append(el('option', { value: r.repo, text: r.name, selected: r.repo === act.repo }));
+      if (a.repo) scope.textContent = a.repo.name;
       const period = periodWords(act.days);
       const where = a.repo ? ' in ' + a.repo.name : ', all repos';
       const zone = 'Days end at midnight ' + (a.zone === 'local' ? 'local time' : 'UTC') + '.';
@@ -525,25 +576,21 @@
         const tools = Object.values(d.tools);
         return { date: d.date, calls: tools.reduce((x, t) => x + t.calls, 0), tokens: tools.reduce((x, t) => x + t.tokens, 0), sessions: d.sessions, failed: d.failed };
       });
+      app.insertBefore(activityFigures(a), body);
       const dayTable = (cols) => el('div', { class: 'table-scroll' }, grid([['Day'], ...cols.map((c) => [c[0], 1])],
         days.slice().reverse().map((d) => [d.date, ...cols.map((c) => num(d[c[1]]))])));
       if (!a.totals.calls) {
         body.append(card({ title: 'Calls per day', span: 12 }, sentence('No Beacon tool was called ' + (act.days === 1 ? 'today' : 'in ' + period) + (a.repo ? ' in ' + a.repo.name : '') + '.')));
       } else {
-        const calls = chartAndTable(dayBars(days, [{ key: 'calls', cls: 'm-blue', label: 'calls' }], 'Calls per day',
-          (d) => [num(d.tokens) + ' tokens served']), dayTable([['Calls', 'calls'], ['Tokens served', 'tokens'], ['Sessions', 'sessions'], ['Failed', 'failed']]));
-        const sessions = chartAndTable(dayBars(days, [{ key: 'sessions', cls: 'm-blue', label: 'sessions' }], 'Sessions per day', null, 430),
-          dayTable([['Sessions', 'sessions']]));
+        const calls = chartAndTable(dayBars(days, [{ key: 'calls', cls: 'm-sent', label: 'calls' }], 'Calls per day',
+          (d) => [num(d.tokens) + ' tokens served', num(d.sessions) + ' sessions', num(d.failed) + ' failed'], chartWidth(7)),
+        dayTable([['Calls', 'calls'], ['Tokens served', 'tokens'], ['Sessions', 'sessions'], ['Failed', 'failed']]));
         const tools = a.tools.filter((t) => t.calls);
-        const latency = chartAndTable(latencyChart(tools), grid([['Tool'], ['Calls', 1], ['Median ms', 1], ['90th ms', 1], ['99th ms', 1]],
+        const latency = chartAndTable(latencyChart(tools, chartWidth(5)), grid([['Tool'], ['Calls', 1], ['Median ms', 1], ['90th ms', 1], ['99th ms', 1]],
           tools.map((t) => [t.tool, num(t.calls), num(t.median_ms), num(t.p90_ms), num(t.p99_ms)])));
-        const failed = chartAndTable(dayBars(days, [{ key: 'failed', cls: 'm-warn', label: 'failed calls' }], 'Failed calls per day', null, 430),
-          dayTable([['Failed', 'failed'], ['Calls', 'calls']]));
         body.append(
-          card({ title: 'Calls per day', sub: 'Every tool call' + where + '.', span: 7, extra: calls.extra }, ...calls.body),
-          card({ title: 'Sessions per day', sub: 'Sessions that called Beacon at least once.', span: 5, extra: sessions.extra }, ...sessions.body),
-          card({ title: 'Response time by tool', sub: 'Median, 90th and 99th percentile, in milliseconds in the handler, on a log scale.', span: 7, extra: latency.extra }, ...latency.body),
-          card({ title: 'Failed calls per day', sub: 'Calls answered with an error.', span: 5, extra: failed.extra }, ...failed.body));
+          card({ title: 'Calls per day', sub: 'Every tool call' + where + '; its table adds sessions and failed calls.', span: 7, extra: calls.extra }, ...calls.body),
+          card({ title: 'Answer time by tool', sub: 'Milliseconds in the handler, log scale.', span: 5, extra: latency.extra }, ...latency.body));
       }
       body.append(
         card({ title: 'Per tool', span: 12, extra: cmd('beacon stats activity --days ' + act.days) },
@@ -557,13 +604,29 @@
         hooksPanel(a.hooks, period));
     });
   }
+  // Activity's figures, from `stats.activity`. The slowest tool's 99th percentile is OK under
+  // 250 ms (where the daemon starts tracing a request as slow), WATCH under a second, ACT NOW
+  // from there; failed calls are OK at none, WATCH under 5 % of the calls, ACT NOW from there.
+  function activityFigures(a) {
+    const t = a.totals;
+    const slow = a.tools.filter((x) => x.calls).sort((x, y) => y.p99_ms - x.p99_ms)[0];
+    const failed = t.calls ? t.failed / t.calls : 0;
+    return kpis(
+      kpi({ label: 'Calls', value: num(t.calls), sub: num(Math.round(t.calls / Math.max(1, a.per_day.length))) + ' a day · command line included' }),
+      kpi({ label: 'Sessions', value: num(a.sessions.count), sub: 'that called a Beacon tool' }),
+      kpi({ label: 'Tokens served', value: short(t.tokens), title: num(t.tokens) + ' tokens', sub: 'in the answers of every tool' }),
+      kpi({ label: 'Slowest 99th percentile', value: slow ? num(slow.p99_ms) : '-', unit: slow ? 'ms' : null,
+        sub: slow ? slow.tool + ' · median ' + num(slow.median_ms) + ' ms' : 'no call', chip: slow ? (slow.p99_ms < 250 ? OK : slow.p99_ms < 1000 ? WATCH : ACT) : null }),
+      kpi({ label: 'Failed calls', value: num(t.failed), sub: t.calls ? share(t.failed, t.calls) + ' of the calls' : 'no call',
+        chip: t.calls ? (!t.failed ? OK : failed < 0.05 ? WATCH : ACT) : null }));
+  }
   function hooksPanel(h, period) {
     const title = 'What still goes around Beacon';
     if (!h.recorded) return card({ title: title, span: 12 }, sentence(h.reason));
     const o = h.opened;
     const opened = [
       { label: 'Beacon read', value: o.beacon_read, cls: 'm-saved' },
-      { label: 'Built-in Read', value: o.built_in_read, cls: 'm-blue' },
+      { label: 'Built-in Read', value: o.built_in_read, cls: 'm-sent' },
       { label: 'Shell commands (cat, sed, head, ...)', value: o.shell_read, cls: 'm-grey' },
     ].map((x) => Object.assign(x, { text: num(x.value) + ' bytes' }));
     const total = opened.reduce((a, x) => a + x.value, 0);
@@ -600,31 +663,49 @@
     const mine = current();
     const box = errorBox();
     const add = el('button', { type: 'button', class: 'primary btn', text: 'Add folder', onclick: addFolder });
-    const lede = el('p', { class: 'lede' });
-    const head = viewHead('Repos', null, readOnly ? null : add);
-    head.firstChild.append(lede);
-    const cards = el('div', { class: 'cards' });
+    const meta = el('span', { class: 'meta' });
+    viewHead('Repos', null, meta, readOnly ? null : add);
+    const figures = el('div', { hidden: true });
+    const repos = el('div', { hidden: true });
     const attention = el('div', { hidden: true });
     const indexBox = errorBox();
     const more = el('div', { class: 'grid' });
-    app.replaceChildren(head, box, attention, cards, indexBox, more);
-    // The index and the languages load apart (audit 15 U4): an error there leaves the cards and
+    app.replaceChildren(box, figures, attention, repos, indexBox, more);
+    // The index and the languages load apart (audit 15 U4): an error there leaves the repos and
     // their Pause and Remove, which fix such states, and shows in the index's own place.
     indexPart(indexBox, more, attention, mine);
     await attempt(box, async () => {
-      // The never-loaded figures are a part of the cards; their failure leaves the cards whole.
+      // The never-loaded figures are a part of the table; their failure leaves the table whole.
       const [list, s] = await Promise.all([repoList(), api('stats.savings', { days: 0 }).catch(() => null)]);
       if (!mine()) return;
       const kept = new Map(s ? s.repos.filter((x) => x.repo).map((x) => [norm(x.repo), x.never_loaded]) : []);
       const count = (state) => list.repos.filter((r) => r.state === state).length;
-      lede.textContent = num(list.repos.length) + ' repos: ' + num(count('active')) + ' active, ' + num(count('paused')) + ' paused, ' +
-        num(count('unlisted')) + ' unlisted. Unlisted repos are ' +
-        (list.unlisted === 'track' ? 'tracked the first time a session in them calls Beacon.' : 'ignored.');
-      if (!list.repos.length) {
-        cards.append(el('p', { class: 'secondary', text: 'No repos yet. Add a folder, or call Beacon from a session in a repo.' }));
-      }
-      for (const r of list.repos) cards.append(repoCard(r, kept.get(norm(r.repo)), box));
+      const sum = (k) => list.repos.reduce((a, r) => a + (r[k] || 0), 0);
+      const states = num(count('active')) + ' active · ' + num(count('paused')) + ' paused · ' + num(count('unlisted')) + ' unlisted';
+      meta.textContent = states;
+      figures.replaceWith(kpis(
+        kpi({ label: 'Repos', value: num(list.repos.length), sub: states }),
+        kpi({ label: 'Files indexed', value: num(sum('files')), sub: 'in the main worktrees\' views' }),
+        kpi({ label: 'Symbols', value: num(sum('symbols')), sub: num(sum('worktrees')) + ' worktrees synced' }),
+        kpi({ label: 'Index file', value: daemonInfo ? bytes(daemonInfo.index_bytes) : '-', sub: 'index.db, for every repo' }),
+        attentionKpi(lastAttention)));
+      const max = Math.max(0, ...kept.values());
+      repos.replaceChildren(card({ title: 'Repos', sub: 'Unlisted repos are ' + (list.unlisted === 'track' ? 'tracked the first time a session in them calls Beacon.' : 'ignored.') },
+        list.repos.length
+          ? el('div', { class: 'scroll' }, el('table', { class: 'repos-table' },
+            el('thead', {}, el('tr', {}, [['Repo'], ['State'], ['Files', 1], ['Symbols', 1], ['Worktrees', 1], ['Last call'], ['Never loaded']].concat(readOnly ? [] : [['']])
+              .map(([h, n]) => el('th', { scope: 'col', class: n ? 'num' : null, text: h })))),
+            el('tbody', {}, list.repos.map((r) => repoRow(r, kept.get(norm(r.repo)), max, box)))))
+          : sentence('No repos yet. Add a folder, or call Beacon from a session in a repo.')));
+      repos.hidden = false;
     });
+  }
+  // Needs attention as a figure of the Repos view, from the last `stats.overview` answer
+  // (`items`; null until one came): OK at none, WATCH otherwise.
+  function attentionKpi(items) {
+    return kpi({ id: 'kpi-attention', label: 'Needs attention', value: items ? num(items.length) : '-',
+      chip: items ? (items.length ? WATCH : OK) : null,
+      sub: !items ? 'from the index' : items.length ? items[0].name + ': ' + items[0].text : 'nothing to fix' });
   }
   // What the Overview showed, from `stats.overview`: Needs attention above the cards, the index
   // and the languages under them.
@@ -641,11 +722,11 @@
       more.append(...panels);
     });
   }
-  // One repo's card: its state, its figures (the tokens never loaded from `stats.savings`, all
-  // days), and on this machine Pause or Resume, Sync, Profile and Remove.
-  function repoCard(r, never, box) {
+  // One repo's row: its name and common dir, state, figures (the tokens never loaded from
+  // `stats.savings`, all days, against the most of any repo), and on this machine Pause or
+  // Resume, Sync, Profile and Remove.
+  function repoRow(r, never, max, box) {
     const open = () => { location.hash = '#repo/' + encodeURIComponent(r.repo); };
-    const fig = (label, value, cls, title) => el('div', { class: 'fig' }, el('span', { text: label }), el('b', { class: cls, title: title, text: value }));
     let buttons = null;
     if (!readOnly) {
       const pause = el('button', { type: 'button', class: 'btn', text: r.state === 'paused' ? 'Resume' : 'Pause' });
@@ -664,25 +745,23 @@
           try { await api('repo.sync', { root: root }); route(); } finally { sync.disabled = false; sync.textContent = 'Sync'; }
         }));
       }
-      buttons = el('div', { class: 'btns' }, pause, sync,
+      buttons = el('td', {}, el('div', { class: 'actions' }, pause, sync,
         el('button', { type: 'button', class: 'btn', text: 'Profile', onclick: open }),
-        el('button', { type: 'button', class: 'btn', text: 'Remove', onclick: () => removeRepo(r) }));
+        el('button', { type: 'button', class: 'btn', text: 'Remove', onclick: () => removeRepo(r) })));
     }
-    return el('article', { class: 'repo-card' },
-      el('div', { class: 'top' },
-        el('div', {}, el('h2', { class: 'title' }, el('button', { type: 'button', class: 'link', text: r.name, onclick: open })),
-          el('div', { class: 'path', text: r.repo })),
-        el('div', { class: 'row' }, badge(r.state), r.exists ? null : badge('folder missing', 'missing'),
-          r.profile_error ? badge('profile error', 'missing') : null)),
-      fig('Files indexed', num(r.files)),
-      fig('Symbols', num(r.symbols)),
-      fig('Worktrees', num(r.worktrees)),
-      fig('Last call', r.last_call ? stamp(r.last_call) : 'never'),
-      fig('Tokens never loaded', never ? short(never) : '-', never ? 'kept' : null, never ? num(never) + ' tokens' : null),
+    return el('tr', { class: 'repo-row' },
+      el('th', { scope: 'row' }, el('button', { type: 'button', class: 'link', text: r.name, onclick: open }), el('div', { class: 'path', text: r.repo })),
+      el('td', {}, el('div', { class: 'row' }, el('span', { class: 'rstate ' + r.state, text: r.state }),
+        r.exists ? null : badge('folder missing', 'missing'), r.profile_error ? badge('profile error', 'missing') : null)),
+      el('td', { class: 'num', text: num(r.files) }),
+      el('td', { class: 'num', text: num(r.symbols) }),
+      el('td', { class: 'num', text: num(r.worktrees) }),
+      el('td', { class: 'secondary', text: r.last_call ? stamp(r.last_call) : 'never' }),
+      el('td', { class: 'never', title: never ? num(never) + ' tokens' : null }, never ? prog(never, max, 'm-saved', short(never)) : '-'),
       buttons);
   }
   // What the Overview showed: the index's totals and size by part, and the languages.
-  const PART_COLORS = ['#3987e5', '#199e70', '#c98500', '#7fb6f2', '#5fc9a4', '#5b7189', '#33475d'];
+  const PART_COLORS = ['#3f86de', '#23a370', '#f0a93a', '#8fb8ef', '#7fd0b0', '#6b7479', '#343b41'];
   function indexPanels(o) {
     const t = o.totals;
     const parts = o.index.parts;
@@ -694,7 +773,7 @@
       if (!p.bytes) return;
       const w = p.bytes * 1000 / total;
       bar.append(sv('rect', { x: x, width: Math.max(w, 2), height: 18, fill: PART_COLORS[i],
-        stroke: '#132233', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' },
+        stroke: '#0b0d0f', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' },
       svTitle(p.name + ': ' + num(p.bytes) + ' bytes (' + share(p.bytes, total) + ')')));
       x += w;
     });
@@ -722,7 +801,9 @@
   async function viewRepo(dir) {
     const mine = current();
     const box = errorBox();
-    app.replaceChildren(el('p', {}, el('a', { href: '#repos', text: '← Repos' })), box);
+    const back = () => el('a', { href: '#repos', text: 'Repos' });
+    viewHead('Repo', [back()]);
+    app.replaceChildren(box);
     await attempt(box, async () => {
       // Read-only: no repo.exclude (it also edits), so no profile text and no patterns.
       const [list, ex] = await Promise.all([repoList(), readOnly ? null : api('repo.exclude', { repo: dir })]);
@@ -731,10 +812,11 @@
       if (!r) throw new Error('Beacon does not know ' + dir + ' any more.');
       const worktrees = await worktreesPanel(r, ex), folders = await foldersPanel(r, ex);
       if (!mine()) return;
+      viewHead(r.name, [back(), r.name]);
       app.append(
-        el('div', { class: 'view-head' }, el('div', {}, el('h1', { text: r.name }), el('p', { class: 'path', text: r.repo }))),
         card({ title: 'Profile and figures' },
           el('div', { class: 'panel-body' },
+            el('p', { class: 'path', text: r.repo }),
             el('dl', { class: 'facts' },
               el('div', {}, el('dt', { class: 'label', text: 'State' }), el('dd', {}, badge(r.state))),
               el('div', {}, el('dt', { class: 'label', text: 'Worktrees' }), el('dd', { text: num(r.worktrees) })),
@@ -857,12 +939,12 @@
   async function viewSavings() {
     const mine = current();
     const box = errorBox();
-    picker(SAV_PERIODS, sav.days, (d) => { sav.days = d; route(); });
-    const hero = el('div', { class: 'hero' });
+    viewHead('Savings', null, picker(SAV_PERIODS, sav.days, (d) => { sav.days = d; route(); }));
+    const hero = el('div', { class: 'hero', hidden: true });
     const body = el('div', { class: 'grid' });
     const usage = el('div', { class: 'stack' });
     const bench = el('div', { class: 'stack' });
-    app.replaceChildren(hero, box, body, usage, bench);
+    app.replaceChildren(box, hero, body, usage, bench);
     restoreFocus();
     // The three parts load apart, so a report that cannot be read leaves the figures above it.
     tokenUse(usage, mine);
@@ -878,51 +960,39 @@
     const period = s.days === 1 ? 'today' : s.days === 0 ? 'since the first call' : 'in the last ' + s.days + ' days';
     const first = s.per_day[0], last = s.per_day[s.per_day.length - 1];
     const range = s.per_day.length === 1 ? dayName(last.date) : dayName(first.date) + ' to ' + dayName(last.date);
-    const big = el('div', { class: 'big', id: 'savings-never', title: num(t.never_loaded) + ' tokens', text: short(t.never_loaded) });
+    const figure = (label, value, sub, title) => el('div', {}, el('span', { class: 'label', text: label }),
+      el('div', { class: 'v', title: title, text: value }), el('div', { class: 'sub', text: sub }));
     hero.replaceChildren(
-      el('h1', { text: 'What your agents didn\'t have to read' }),
-      el('p', { class: 'lede', text: 'When an agent asked Beacon for code, it got the lines it needed instead of whole files. ' +
-        'The amber part of the bar is what Beacon\'s read sent; the green part never reached a context window.' }),
-      el('div', { class: 'figures' },
-        el('div', {}, big, el('div', { class: 'big-label', text: 'tokens never loaded, ' + range })),
-        el('div', {}, el('div', { class: 'side-fig', text: t.whole ? Math.round(t.never_loaded * 100 / t.whole) + '%' : '-' }),
-          el('div', { class: 'side-label', text: 'less than reading the whole files' })),
-        el('div', {}, el('div', { class: 'side-fig', text: num(t.sessions) }),
-          el('div', { class: 'side-label', text: 'sessions in ' + num(t.repos) + (t.repos === 1 ? ' repo' : ' repos') })),
-        el('div', {}, el('div', { class: 'side-fig', text: short(t.tokens) }),
-          el('div', { class: 'side-label', text: 'tokens Beacon sent, all tools' }))),
-      t.whole ? beam(t) : el('p', { class: 'secondary', text: 'No read call ' + period + ' recorded the size of its files, so there is nothing to compare yet.' }));
+      el('div', {}, el('span', { class: 'label', text: 'Tokens never loaded · ' + range }),
+        el('div', { class: 'big', id: 'savings-never', title: num(t.never_loaded) + ' tokens' }, short(t.never_loaded), el('small', { text: 'tokens' })),
+        t.whole ? beam(t) : el('p', { class: 'note', text: 'No read call ' + period + ' recorded the size of its files, so there is nothing to compare yet.' })),
+      figure('Less than whole files', t.whole ? Math.round(t.never_loaded * 100 / t.whole) + ' %' : '-', 'what agents did not have to read'),
+      figure('Sessions', num(t.sessions), 'in ' + num(t.repos) + (t.repos === 1 ? ' repo' : ' repos')),
+      figure('Tokens Beacon sent', short(t.tokens), 'all tools', num(t.tokens) + ' tokens'));
+    hero.hidden = false;
 
     const days = chartAndTable(
-      dayBars(s.per_day, [{ key: 'sent', cls: 'm-served', label: 'sent' }, { key: 'never_loaded', cls: 'm-saved', label: 'never loaded' }],
-        'Tokens per day, sent and never loaded', (d) => ['whole files ' + num(d.whole)], 1000),
+      dayBars(s.per_day, [{ key: 'sent', cls: 'm-sent', label: 'sent' }, { key: 'never_loaded', cls: 'm-saved', label: 'never loaded' }],
+        'Tokens per day, sent and never loaded', (d) => ['whole files ' + num(d.whole)], chartWidth(7)),
       el('div', { class: 'table-scroll' }, grid([['Day'], ['Sent', 1], ['Never loaded', 1], ['Whole files', 1], ['Never loaded, share', 1]],
         s.per_day.slice().reverse().map((d) => [d.date, num(d.sent), num(d.never_loaded), num(d.whole), share(d.never_loaded, d.whole)]))));
     const max = Math.max(1, ...s.repos.map((r) => r.never_loaded));
-    const repoRows = s.repos.map((r) => {
-      const mini = el('span', { class: 'minibar m-saved', 'aria-hidden': 'true' });
-      mini.style.width = Math.round(90 * r.never_loaded / max) + 'px';
-      return [el('div', {}, el('div', { class: 'repo-name', text: r.name || 'outside any repo' }), r.repo ? el('div', { class: 'path', text: r.repo }) : null),
-        num(r.sessions), short(r.tokens), el('span', {}, short(r.never_loaded), r.never_loaded ? mini : null)];
-    });
-    const toolMax = Math.max(1, ...s.tools.map((x) => x.calls));
-    const toolRows = s.tools.map((x) => {
-      const fill = el('span', { class: 'fill m-blue' });
-      fill.style.width = Math.max(1.5, 100 * x.calls / toolMax) + '%';
-      return el('div', { class: 'tool-row' }, el('span', { class: 'name', text: x.tool }),
-        el('span', { class: 'track', title: num(x.calls) + ' calls' }, fill),
-        el('span', { class: 'v' }, num(x.calls) + ' calls', el('br'), short(x.tokens) + ' tokens'));
-    });
+    const repoRows = s.repos.map((r) => [
+      el('div', {}, el('div', { class: 'repo-name', text: r.name || 'outside any repo' }), r.repo ? el('div', { class: 'path', text: r.repo }) : null),
+      num(r.sessions), short(r.tokens), prog(r.never_loaded, max, 'm-saved', short(r.never_loaded))]);
+    const calls = s.tools.reduce((a, x) => a + x.calls, 0);
+    const toolRows = s.tools.map((x) => [el('span', { class: 'mono', text: x.tool }), num(x.calls), short(x.tokens),
+      prog(x.calls, calls, 'm-sent', share(x.calls, calls))]);
     body.replaceChildren(
-      card({ title: 'Tokens per day', span: 12, sub: 'Bar height is what the whole files would have cost; the amber part is what Beacon sent.', extra: days.extra },
-        el('div', { class: 'keys' }, keyed('m-served', 'Sent'), keyed('m-saved', 'Never loaded')), ...days.body),
-      card({ title: 'By repo', span: 7, sub: 'Tokens never loaded, against all Beacon sent there.' },
-        s.repos.length ? grid([['Repo'], ['Sessions', 1], ['Sent, all tools', 1], ['Never loaded', 1]], repoRows)
+      card({ title: 'Tokens per day', span: 7, sub: 'Bar height is what the whole files would have cost.', extra: days.extra },
+        el('div', { class: 'keys' }, keyed('m-sent', 'Sent'), keyed('m-saved', 'Never loaded')), ...days.body),
+      card({ title: 'By repo', span: 5, sub: 'Never loaded, against all Beacon sent there.' },
+        s.repos.length ? grid([['Repo'], ['Sessions', 1], ['Sent', 1], ['Never loaded']], repoRows)
           : sentence('No session called Beacon ' + period + '.')),
-      gatePanel(s.gate, list, period),
       card({ title: 'Calls by tool', span: 7, sub: 'How agents use Beacon, and what each tool sent.' },
-        toolRows.length ? el('div', { class: 'tools' }, toolRows) : sentence('No call ' + period + '.')),
-      card({ title: 'How this is counted', span: 5, extra: cmd('beacon stats savings --days ' + s.days) },
+        toolRows.length ? grid([['Tool'], ['Calls', 1], ['Tokens sent', 1], ['Share of calls']], toolRows) : sentence('No call ' + period + '.')),
+      gatePanel(s.gate, list, period),
+      card({ title: 'How this is counted', span: 12, extra: cmd('beacon stats savings --days ' + s.days) },
         el('div', { class: 'panel-body' },
           el('p', { class: 'note', text: '"Never loaded" is the size of the whole files each read named, less what Beacon sent, at 4 bytes a token. ' +
             'It is an upper bound: an agent without Beacon might have read a range too. It counts read only; the turns locate saves over ' +
@@ -930,18 +1000,18 @@
           el('p', { class: 'note', text: 'Source: the ledger in state.db, one row per tool call' + (s.first ? ', the first on ' + stamp(s.first) : '') +
             '. Days end at midnight ' + (s.zone === 'local' ? 'local time' : 'UTC') + '.' }))));
   }
-  // The bar of the whole files `read` named: what it sent, then what never loaded.
+  // The bar of the whole files `read` named: what it sent (blue), then what never loaded (green).
   function beam(t) {
-    const lit = el('div', { class: 'lit' }), rest = el('div', { class: 'kept' });
-    const p = Math.min(100, t.sent * 100 / t.whole);
-    lit.style.width = p + '%';
-    rest.style.left = 'calc(' + p + '% + 2px)';
+    const lit = el('i', { class: 'lit' }), rest = el('i', { class: 'kept' });
+    lit.style.flex = '0 0 ' + Math.min(100, t.sent * 100 / t.whole) + '%';
+    rest.style.flex = '1 1 0';
     return el('div', {},
       el('div', { class: 'beam', role: 'img', 'aria-label': 'Whole files named by read calls: ' + num(t.whole) + ' tokens. Beacon sent ' +
         num(t.sent) + '; ' + num(t.never_loaded) + ' were never loaded.' }, lit, rest),
       el('div', { class: 'beam-labels' },
-        el('span', {}, key('m-served'), el('b', { text: short(t.sent) }), ' sent by read'),
-        el('span', {}, key('m-saved'), el('b', { text: short(t.never_loaded) }), ' never loaded · whole files would have been ', el('b', { text: short(t.whole) }))));
+        el('span', {}, key('m-sent'), 'sent ', el('b', { text: short(t.sent) })),
+        el('span', {}, key('m-saved'), 'never loaded ', el('b', { text: short(t.never_loaded) })),
+        el('span', { class: 'meta', text: 'of ' + short(t.whole) + ' in the whole files' })));
   }
   // The read gate's counts: whole reads held back and what came next (decision 0048).
   function gatePanel(g, list, period) {
@@ -1113,31 +1183,47 @@
     return set.length ? el('p', { class: 'overrides', text: 'Set by their profile ([hooks] read_gate): ' +
       set.map((r) => r.name + ' ' + (r.read_gate ? 'on' : 'off')).join(', ') + '.' }) : null;
   }
-  // One setting: its title and text at the left, its control at the right.
+  // One setting: its title and text at the left, its control at the right; settings come in
+  // groups, each a section with its title.
   const setting = (title, texts, control) => el('section', { class: 'setting' },
     el('div', {}, el('h2', { text: title }), texts), control);
+  const group = (title, ...rows) => el('section', { class: 'panel' }, el('div', { class: 'panel-head' }, el('h2', { text: title })), rows);
   const GATE_TEXT = 'Holds back an agent\'s first whole read of a large indexed file and gives it the file\'s outline instead, ' +
     'and a repeat read of lines it already has. The same read tried again always goes through. A repo\'s profile can set its own.';
+  // What the old status bar and the rail's foot showed: the build and the page's address, the
+  // daemon's pid, uptime and home.
+  function pageAndState() {
+    const d = daemonInfo;
+    return [
+      setting('Address and build', [el('p', { text: d ? 'Beacon ' + d.version + (d.build ? ', build ' + d.build : '') + ', serving it at ' + location.host + '.' : 'Served at ' + location.host + '.' })], null),
+      group('Where Beacon keeps its state', setting('Home', d ? [el('p', {}, el('span', { class: 'path', text: d.home })),
+        el('p', { class: 'facts', text: 'index file ' + bytes(d.index_bytes) + ' · daemon pid ' + d.pid + ' · up ' + uptime(d.uptime_seconds) })] : [], null)),
+    ];
+  }
   async function viewSettings() {
     const mine = current();
     const box = errorBox();
-    const list = el('div', { class: 'settings' });
-    app.replaceChildren(viewHead('Settings', null), box, list);
+    viewHead('Settings', null);
+    app.replaceChildren(box);
     await attempt(box, async () => {
       if (readOnly) {
         // repo.unlisted and repo.read_gate also set what they give, so the read-only page reads
         // both from repo.list.
         const l = await repoList();
         if (!mine()) return;
-        list.append(
-          setting('Read gate', [el('p', { class: 'state-text', text: l.read_gate === 'on'
-            ? 'The read gate is on: an agent\'s first whole read of a large indexed file, and a repeat read, are held back once.'
-            : 'The read gate is off: no read is held back.' }), el('p', { text: GATE_TEXT }), gateOverrides(l.repos)], null),
-          setting('Repos that aren\'t listed', [el('p', { class: 'state-text', text: l.unlisted === 'track'
-            ? 'Beacon tracks a repo that is not in the list the first time a session in it calls Beacon.'
-            : 'Beacon ignores a repo that is not in the list.' })], null),
-          setting('This page on the local network', [el('p', { text: 'You opened it from another computer, so it is read-only. ' +
-            'Open it on ' + ((daemonInfo && daemonInfo.machine) || 'the machine Beacon runs on') + ' to change things.' })], null));
+        const [page, state] = pageAndState();
+        app.append(
+          group('Agents',
+            setting('Read gate', [el('p', { class: 'state-text', text: l.read_gate === 'on'
+              ? 'The read gate is on: an agent\'s first whole read of a large indexed file, and a repeat read, are held back once.'
+              : 'The read gate is off: no read is held back.' }), el('p', { text: GATE_TEXT }), gateOverrides(l.repos)], null),
+            setting('Repos that aren\'t listed', [el('p', { class: 'state-text', text: l.unlisted === 'track'
+              ? 'Beacon tracks a repo that is not in the list the first time a session in it calls Beacon.'
+              : 'Beacon ignores a repo that is not in the list.' })], null)),
+          group('The page', page,
+            setting('This page on the local network', [el('p', { text: 'You opened it from another computer, so it is read-only. ' +
+              'Open it on ' + ((daemonInfo && daemonInfo.machine) || 'the machine Beacon runs on') + ' to change things.' })], null)),
+          state);
         return;
       }
       const [u, g] = await Promise.all([api('repo.unlisted'), api('repo.read_gate')]);
@@ -1153,22 +1239,22 @@
         onclick: () => { if (u.policy !== value) attempt(box, async () => { refocus = 'unlisted-' + value; await api('repo.unlisted', { policy: value }); route(); }); } });
       const port = location.port;
       const lan = daemonInfo && daemonInfo.lan;
-      list.append(
-        setting('Read gate', [el('p', { class: 'state-text', text: g.read_gate === 'on' ? 'On for every repo whose profile does not set its own.' : 'Off for every repo whose profile does not set its own: a whole read of a large file gets its outline as a note beside it.' }),
-          el('p', { text: GATE_TEXT }), gateOverrides(g.overrides)], sw),
-        setting('Repos that aren\'t listed', [el('p', { text: 'What Beacon does the first time a session works in a repo that is not in the list. Track: it syncs and answers there and adds the repo to the index. Ignore: sessions there get no tools and a one-line answer.' }),
-          el('p', { class: 'small' }, 'The list file: ', el('span', { class: 'path', text: u.file }))],
-        el('div', { class: 'seg2', role: 'group', 'aria-label': 'Unlisted repos' }, choose('track', 'Track'), choose('ignore', 'Ignore'))),
-        setting('This page on the local network', [
-          el('p', { text: lan
-            ? 'Other computers on the network can open it read-only with the same link: ' + lan.replace(/\?.*$/, '') + ' and its token.'
-            : 'This machine has no address on a private network, so the page is served on this machine only.' }),
-          lan ? el('p', { text: 'On Windows, the firewall drops them until a rule allows port ' + port + ' on the network profile in use; docs/ui.md has the command. Anyone who can see the link can open the read-only page.' }) : null],
-        lan ? copyButton(lan, 'Copy LAN link', 'btn') : null),
-        setting('Where Beacon keeps its state', daemonInfo ? [
-          el('p', { class: 'small' }, 'Home: ', el('span', { class: 'path', text: daemonInfo.home })),
-          el('p', { class: 'small' }, 'Index file: ' + bytes(daemonInfo.index_bytes)),
-        ] : [], null));
+      const [page, state] = pageAndState();
+      app.append(
+        group('Agents',
+          setting('Read gate', [el('p', { class: 'state-text', text: g.read_gate === 'on' ? 'On for every repo whose profile does not set its own.' : 'Off for every repo whose profile does not set its own: a whole read of a large file gets its outline as a note beside it.' }),
+            el('p', { text: GATE_TEXT }), gateOverrides(g.overrides)], sw),
+          setting('Repos that aren\'t listed', [el('p', { text: 'What Beacon does the first time a session works in a repo that is not in the list. Track: it syncs and answers there and adds the repo to the index. Ignore: sessions there get no tools and a one-line answer.' }),
+            el('p', { class: 'facts' }, 'The list file: ', el('span', { class: 'path', text: u.file }))],
+          el('div', { class: 'seg2', role: 'group', 'aria-label': 'Unlisted repos' }, choose('track', 'Track'), choose('ignore', 'Ignore')))),
+        group('The page', page,
+          setting('This page on the local network', [
+            el('p', { text: lan
+              ? 'Other computers on the network can open it read-only with the same link: ' + lan.replace(/\?.*$/, '') + ' and its token.'
+              : 'This machine has no address on a private network, so the page is served on this machine only.' }),
+            lan ? el('p', { text: 'On Windows, the firewall drops them until a rule allows port ' + port + ' on the network profile in use; docs/ui.md has the command. Anyone who can see the link can open the read-only page.' }) : null],
+          lan ? copyButton(lan, 'Copy LAN link', 'btn') : null)),
+        state);
       restoreFocus();
     });
   }
@@ -1178,6 +1264,7 @@
 
   // ---- routing ----
   const TABS = ['activity', 'repos', 'graph', 'savings', 'settings'];
+  const TITLES = { activity: 'Activity', repos: 'Repos', graph: 'Graph', savings: 'Savings', settings: 'Settings' };
   // The tabs of earlier pages, for old bookmarks: what they showed is in these views now.
   const MOVED = { overview: 'repos', tokens: 'savings', benchmark: 'savings' };
   function route() {
@@ -1185,8 +1272,6 @@
     calls.abort();
     calls = new AbortController();
     hideTip();
-    periodBox.hidden = true;
-    periodBox.replaceChildren();
     let hash = location.hash || '#activity';
     // A repo's address; a malformed one (`#repo/%`) shows the default tab.
     let dir = null;
@@ -1206,6 +1291,7 @@
       else a.removeAttribute('aria-current');
     }
     app.dataset.view = tab;
+    viewHead(TITLES[tab], null);
     header();
     if (!token) {
       app.replaceChildren(el('p', { class: 'error', text: 'This page needs the address beacon ui prints. Run beacon ui to open it.' }));
@@ -1223,5 +1309,7 @@
   ready.then(() => {
     window.addEventListener('hashchange', route);
     route();
+    // The Repos tab's count on whichever view the page opens; the Repos view asks for it itself.
+    if (token && !(app.dataset.view === 'repos' && !location.hash.startsWith('#repo/'))) api('stats.overview', {}, true).catch(() => {});
   });
 })();

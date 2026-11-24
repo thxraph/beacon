@@ -9,27 +9,26 @@
 </head>
 <body>
 <header class="shell">
-  <aside class="rail" aria-label="Beacon">
-    <div class="brand">
-      <svg aria-hidden="true" width="28" height="28" viewBox="0 0 28 28"><rect width="28" height="28" rx="7" fill="#182b40"></rect><path d="M11 22h6l-1.2-9h-3.6z" fill="#e9eef3"></path><rect x="11.5" y="9.5" width="5" height="3.2" rx=".8" fill="#f5b83d"></rect><path d="M16.6 10.4 26 7v7z" fill="#f5b83d" opacity=".55"></path><path d="M11.4 10.4 2 7v7z" fill="#f5b83d" opacity=".3"></path><rect x="9.5" y="22" width="9" height="2" rx="1" fill="#93a6b9"></rect></svg>
-      <span class="brand-name">Beacon</span>
-    </div>
-    <nav class="tabs" aria-label="Views">
+  <nav class="topbar" aria-label="Beacon">
+    <div class="logo"><span class="mark" aria-hidden="true"></span><span class="wm"><b>Beacon</b><span>Context server</span></span></div>
+    <div class="tabs">
       <a class="tab" href="#activity" data-tab="activity">Activity</a>
-      <a class="tab" href="#repos" data-tab="repos">Repos <small id="repo-count"></small></a>
+      <a class="tab" href="#repos" data-tab="repos">Repos <span class="cnt" id="attention-count"></span></a>
       <a class="tab" href="#graph" data-tab="graph">Graph</a>
       <a class="tab" href="#savings" data-tab="savings">Savings</a>
       <a class="tab" href="#settings" data-tab="settings">Settings</a>
-    </nav>
-    <div class="foot" id="daemon-info"></div>
-  </aside>
-  <div class="status">
-    <span class="pill"><span id="daemon-dot" class="dot" aria-hidden="true"></span><span id="daemon-state">Connecting to the daemon</span></span>
-    <span id="version" class="secondary"></span>
-    <span id="address" class="secondary mono"></span>
-    <span id="access" class="secondary" hidden></span>
-    <span class="spacer"></span>
-    <div id="period" class="range" role="group" aria-label="Period" hidden></div>
+    </div>
+    <div class="tright">
+      <button type="button" class="searchbtn" id="find" title="Find a symbol or file in the Graph tab (Ctrl K)" aria-label="Find a symbol or file (Ctrl K)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg><span class="w">Find a symbol or file</span><span class="k" aria-hidden="true"><kbd>Ctrl</kbd><kbd>K</kbd></span></button>
+      <span class="ver" id="version"></span>
+      <span id="lan-copy" class="lan-copy"></span>
+      <span class="live" id="daemon-state">Daemon</span>
+    </div>
+  </nav>
+  <p id="access" class="access" hidden></p>
+  <div class="phead">
+    <div class="t"><div class="pcrumbs label" id="crumbs"></div><h1 id="view-title"></h1></div>
+    <div class="r" id="head-tools"></div>
   </div>
 </header>
 <main id="app"></main>

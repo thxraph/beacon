@@ -134,12 +134,15 @@ async function launch(a, o) {
   if (o.reduced) await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
   for (const s of [INSTRUMENT].concat(o.init || [])) await send('Page.addScriptToEvaluateOnNewDocument', { source: s });
   if (a.assets) {
-    await send('Fetch.enable', { patterns: ['graph3d.js', 'graph.js', 'app.css', 'app.js'].map((f) => ({ urlPattern: '*/' + f })) });
+    // The scripts, the stylesheet and the fonts. The page itself still comes from the binary:
+    // served from here, its calls to the daemon on the LAN address failed in Edge (2026-11-24).
+    const TYPES = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2' };
+    await send('Fetch.enable', { patterns: ['graph3d.js', 'graph.js', 'app.css', 'app.js', 'fonts/*'].map((f) => ({ urlPattern: '*/' + f })) });
     handlers.push(async (msg) => {
       if (msg.method !== 'Fetch.requestPaused') return;
       const file = path.join(a.assets, new URL(msg.params.request.url).pathname.slice(1));
       await send('Fetch.fulfillRequest', { requestId: msg.params.requestId, responseCode: 200, body: fs.readFileSync(file).toString('base64'),
-        responseHeaders: [{ name: 'Content-Type', value: file.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8' },
+        responseHeaders: [{ name: 'Content-Type', value: TYPES[path.extname(file)] },
           { name: 'Content-Security-Policy', value: "default-src 'self'; frame-ancestors 'none'" }, { name: 'Cache-Control', value: 'no-store' }] });
     });
   }

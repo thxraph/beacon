@@ -80,6 +80,8 @@ Off, no read is held back: a whole read of a large indexed file gets the outline
 
 **The page** ([decision 0052](decisions/0052-new-page.md)): Activity, Repos, Graph (unchanged, 2D and 3D), Savings (tokens agents did not have to read; also `beacon stats savings`), Settings. Overview's figures are in Repos, Token use and Benchmark at the bottom of Savings; old bookmarks (`#overview`, `#tokens`, `#benchmark`) open the right view.
 
+**Later 0.2.5 builds** ([decision 0054](decisions/0054-taskapp-look.md)): the page looks like Taskapp (its colours, IBM Plex fonts served with the page, a top bar with the five tabs in place of the left rail and the status bar, a row of figures on Activity and Repos, the Repos view as a table). Nothing to migrate: the address, its token and every bookmark keep working, and the views show the same things. The build, pid, uptime and home are in Settings and in the top bar's tooltips; Ctrl K opens the Graph tab's search.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:
