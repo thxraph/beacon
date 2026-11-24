@@ -600,6 +600,23 @@ fn overview_counts_the_index_and_says_what_needs_attention() {
         text.starts_with("The worktree ") && text.contains("is gone"),
         "{text}"
     );
+
+    // The page's count asks for the attention only (decision 0054): the same items, nothing
+    // else; `repo.list` without counts, which it uses, leaves the counts null.
+    let only = ops
+        .handle("stats.overview", json!({"attention_only": true}))
+        .unwrap();
+    assert_eq!(only, json!({"attention": v["attention"]}), "{only}");
+    let list = ops.handle("repo.list", json!({"counts": false})).unwrap();
+    let r = &list["repos"][0];
+    assert_eq!(r["name"], json!("shop"), "{list}");
+    assert_eq!(
+        (&r["files"], &r["symbols"], &r["last_call"], &r["worktrees"]),
+        (&Value::Null, &Value::Null, &Value::Null, &json!(2)),
+        "{list}"
+    );
+    let full = ops.handle("repo.list", json!({})).unwrap();
+    assert_eq!(full["repos"][0]["files"], json!(2), "{full}");
 }
 
 #[test]

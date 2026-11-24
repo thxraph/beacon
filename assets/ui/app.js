@@ -240,7 +240,9 @@
     setTimeout(wait, 100);
   }
   document.getElementById('find').addEventListener('click', find);
+  // Not while a dialog is open: the tab would change under it (fourth work order of the audit).
   document.addEventListener('keydown', (e) => {
+    if (dialog.open) return;
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') { e.preventDefault(); find(); }
   });
 
@@ -1309,7 +1311,8 @@
   ready.then(() => {
     window.addEventListener('hashchange', route);
     route();
-    // The Repos tab's count on whichever view the page opens; the Repos view asks for it itself.
-    if (token && !(app.dataset.view === 'repos' && !location.hash.startsWith('#repo/'))) api('stats.overview', {}, true).catch(() => {});
+    // The Repos tab's count on whichever view the page opens, from the cheap form of
+    // stats.overview (no index pages, totals or languages); the Repos view asks for the whole.
+    if (token && !(app.dataset.view === 'repos' && !location.hash.startsWith('#repo/'))) api('stats.overview', { attention_only: true }, true).catch(() => {});
   });
 })();

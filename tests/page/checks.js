@@ -1038,6 +1038,7 @@ module.exports = [
       const fonts = await p.eval(`(async () => { const out = []; for (const fam of ['IBM Plex Sans', 'IBM Plex Mono']) for (const w of [400, 500, 600]) { const l = await document.fonts.load(w + ' 13px "' + fam + '"'); out.push(fam + ' ' + w + ':' + l.filter((x) => x.status === 'loaded').length); } return out; })()`);
       const body = await p.eval(`getComputedStyle(document.body).fontFamily + ' | ' + getComputedStyle(document.querySelector('.tab')).fontFamily`);
       ok(fonts.every((x) => /:1$/.test(x)) && /^"IBM Plex Sans"/.test(body) && /\| "IBM Plex Mono"/.test(body), 'the fonts load: ' + fonts.join(', ') + '; ' + body.slice(0, 60));
+      ok(await p.eval(`getComputedStyle(document.querySelector('.cmd')).color`) === 'rgb(133, 142, 147)', 'command lines in --muted, readable on the page');
       await p.eval(`document.activeElement && document.activeElement.blur(); window.scrollTo(0, 0)`);
       const order = [];
       for (let i = 0; i < 5; i++) {
@@ -1060,6 +1061,17 @@ module.exports = [
       await p.waitFor(`[...document.querySelectorAll('.setting h2')].some((q) => q.textContent === 'Where Beacon keeps its state' || q.textContent === 'Home')`);
       const info = await p.eval(`[...document.querySelectorAll('.setting')].map((q) => q.textContent).join(' | ')`);
       ok(/Beacon [0-9.]+, build [0-9a-f]+, serving it at 127\.0\.0\.1:[0-9]+\./.test(info) && /daemon pid [0-9]+ · up /.test(info) && info.includes(h.home), 'Settings: the build, the address, pid, uptime and home: ' + info.slice(0, 80));
+      // From 1,001 px up the bar stays one row: the tabs clear of Find, Find 28 px high, Copy LAN
+      // link (when the machine has a LAN address) on one line, nothing wider than the window.
+      for (const W of [1001, 1050, 1150, 1201, 1250]) {
+        await p.send('Emulation.setDeviceMetricsOverride', { width: W, height: 900, deviceScaleFactor: 1, mobile: false });
+        await sleep(300);
+        const b = await p.eval(`(() => { const tabs = [...document.querySelectorAll('.tab')], f = document.getElementById('find').getBoundingClientRect(), c = document.querySelector('#lan-copy button'), r = document.createRange();
+          if (c) r.selectNodeContents(c);
+          return { tab: Math.round(tabs[tabs.length - 1].getBoundingClientRect().right), find: Math.round(f.left), findH: Math.round(f.height), wide: document.documentElement.scrollWidth > innerWidth,
+            copyLines: c ? r.getClientRects().length : null, bar: Math.round(document.querySelector('.topbar').getBoundingClientRect().height) }; })()`);
+        ok(b.tab <= b.find && b.findH === 28 && !b.wide && (b.copyLines === null || b.copyLines === 1) && b.bar === 48, W + ' px: the bar on one row, its tabs clear of Find: ' + JSON.stringify(b));
+      }
       await p.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 900, deviceScaleFactor: 1, mobile: false });
       await p.eval(`location.hash = '#activity'`);
       await p.waitFor(`document.querySelectorAll('.kpis .kpi').length === 5`);
@@ -1067,7 +1079,16 @@ module.exports = [
       const st = await p.eval(`(() => { const b = document.querySelector('.topbar').getBoundingClientRect(), m = document.getElementById('app').getBoundingClientRect(), k = [...document.querySelectorAll('.kpis .kpi')].map((q) => Math.round(q.getBoundingClientRect().top)), s = document.getElementById('find').getBoundingClientRect();
         return { bar: Math.round(b.height), above: b.bottom <= m.top, wide: document.documentElement.scrollWidth > innerWidth, find: Math.round(s.width), rows: [...new Set(k)].length, version: getComputedStyle(document.getElementById('version')).display }; })()`);
       ok(st.bar === 48 && st.above && !st.wide && st.find === 28 && st.rows === 3 && st.version === 'none', 'at 800 px one 48 px bar above the page, Find as an icon, the figures two to a row: ' + JSON.stringify(st));
-      // Ctrl K opens the Graph tab with its search box focused.
+      // Ctrl K does nothing while a dialog is open; closed, it opens the Graph tab with its search
+      // box focused.
+      await p.eval(`location.hash = '#repos'`);
+      await p.waitFor(`[...document.querySelectorAll('#head-tools button')].some((b) => b.textContent === 'Add folder')`);
+      await x.click('#head-tools button', 'Add folder');
+      await p.waitFor(`document.getElementById('dialog').open`);
+      await p.key('k', 2);
+      await sleep(500);
+      ok(await p.eval(`location.hash === '#repos' && document.getElementById('dialog').open`), 'Ctrl K with the Add folder dialog open changes nothing: ' + await x.hash());
+      await p.eval(`document.getElementById('dialog').close()`);
       await p.key('k', 2);
       await p.waitFor(`document.activeElement && document.activeElement.id === 'graph-find'`, 60000).catch(() => {});
       ok(await p.eval(`(document.activeElement || {}).id`) === 'graph-find' && /^#graph/.test(await x.hash()), 'Ctrl K: ' + await x.hash() + ', focus on ' + await p.eval(`(document.activeElement || {}).id`));

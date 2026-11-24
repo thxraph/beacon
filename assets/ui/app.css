@@ -70,7 +70,7 @@ code, pre, .mono, kbd { font-family: var(--mono); }
 .logo .wm { display: flex; flex-direction: column; line-height: 1; }
 .logo .wm b { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
 .logo .wm span { margin-top: 4px; font: 8.5px var(--mono); letter-spacing: 0.2em; text-transform: uppercase; color: var(--muted); }
-.tabs { display: flex; align-items: stretch; min-width: 0; }
+.tabs { flex: none; display: flex; align-items: stretch; }
 .tab { position: relative; display: flex; align-items: center; justify-content: center; gap: 7px; min-width: 92px; padding: 0 16px; border-right: 1px solid var(--border);
   font: 500 11px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--secondary); text-decoration: none; white-space: nowrap; }
 .tab:hover { background: var(--raised); color: var(--text); }
@@ -79,9 +79,13 @@ code, pre, .mono, kbd { font-family: var(--mono); }
 .tab:focus-visible { outline-offset: -2px; }
 .cnt { min-width: 16px; height: 16px; padding: 0 4px; display: inline-grid; place-items: center; background: var(--warn-soft); color: var(--warn); font-size: 9.5px; letter-spacing: 0; }
 .cnt:empty { display: none; }
-.tright { margin-left: auto; display: flex; align-items: center; gap: 8px; padding: 0 12px; }
-.searchbtn { display: flex; align-items: center; gap: 8px; width: 220px; height: 28px; padding: 0 9px; border: 1px solid var(--border); background: var(--page); color: var(--muted); font: 12px var(--sans); cursor: pointer; }
+/* Only Find gives way when the bar is short of room; the rest keeps its width on one line. */
+.tright { margin-left: auto; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 12px; }
+.tright > :not(.searchbtn) { flex: none; white-space: nowrap; }
+.searchbtn { flex: 0 1 220px; min-width: 28px; overflow: hidden; white-space: nowrap; display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 9px; border: 1px solid var(--border); background: var(--page); color: var(--muted); font: 12px var(--sans); cursor: pointer; }
 .searchbtn:hover { border-color: var(--border-2); color: var(--secondary); }
+.searchbtn svg { flex: none; }
+.searchbtn .w { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .searchbtn .k { margin-left: auto; display: flex; gap: 2px; }
 kbd { display: inline-flex; height: 17px; min-width: 17px; align-items: center; justify-content: center; border: 1px solid var(--border-2); padding: 0 4px; font-size: 9.5px; color: var(--muted); }
 .ver { font: 10.5px var(--mono); color: var(--muted); white-space: nowrap; }
@@ -218,7 +222,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
 .stack > .tiles { border: 0; }
 
 /* ---- charts ---- */
-.cmd { font: 10.5px var(--mono); color: var(--faint); }
+.cmd { font: 10.5px var(--mono); color: var(--muted); }
 .chart-box { position: relative; padding: 10px 14px 12px; }
 .chart { width: 100%; height: auto; display: block; overflow: visible; }
 .chart text { font: 10.5px var(--mono); fill: var(--muted); }
@@ -316,12 +320,15 @@ button.switch:hover:not(:disabled) { background: var(--raised); }
 button.switch[aria-checked="true"]:hover:not(:disabled) { background: var(--good-soft); }
 @media (prefers-reduced-motion: reduce) { button.switch, button.switch::after { transition: none; } }
 
-/* ---- narrow windows: the bar tightens, figures two to a row, one column ---- */
-@media (max-width: 1000px) {
+/* ---- narrow windows: under 1,200 px the bar tightens (the full bar needs about 1,180 px
+   with Copy LAN link); under 1,000 px figures two to a row, one column ---- */
+@media (max-width: 1200px) {
   .tab { min-width: 0; padding: 0 11px; }
   .logo { padding: 0 12px 0 10px; }
   .logo .wm, .searchbtn .w, .searchbtn .k, .ver { display: none; }
-  .searchbtn { width: 28px; padding: 0; justify-content: center; }
+  .searchbtn { flex: none; width: 28px; padding: 0; justify-content: center; }
+}
+@media (max-width: 1000px) {
   .kpis { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kpi:last-child:nth-child(odd) { grid-column: span 2; }
   .span-7, .span-5 { grid-column: span 12; }
@@ -331,7 +338,7 @@ button.switch[aria-checked="true"]:hover:not(:disabled) { background: var(--good
   .prog i { width: 60px; }
 }
 @media (max-width: 720px) {
-  .tabs { overflow-x: auto; scrollbar-width: none; }
+  .tabs { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .tab { padding: 0 9px; letter-spacing: 0.08em; }
   .tright { padding: 0 8px; gap: 6px; }
   .lan-copy { display: none; }

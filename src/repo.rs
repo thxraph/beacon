@@ -164,7 +164,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 }
                 cx.read_gate()
             }
-            "repo.list" => cx.list(),
+            "repo.list" => cx.list(params["counts"] != json!(false)),
             "repo.add" => cx.add(params),
             "repo.remove" => cx.remove(params),
             "repo.pause" => cx.pause(params, true),
@@ -344,7 +344,9 @@ impl Cx<'_> {
         Ok(())
     }
 
-    fn list(&mut self) -> Result<Value> {
+    /// `repo.list`. Without `counts` (`stats.overview`'s attention-only form), a repo's files,
+    /// symbols and last call are null: counting a large view's files is most of the answer's time.
+    fn list(&mut self, counts: bool) -> Result<Value> {
         let list = self.ops.list()?;
         let mut repos = Vec::new();
         for dir in self.known(&list)? {
@@ -360,12 +362,13 @@ impl Cx<'_> {
                 Err(e) => (None, Some(format!("{e:#}")), None),
             };
             let synced = self.synced(&dir)?;
-            let (files, symbols) = match self.main_synced(&dir)? {
-                Some(s) => (
-                    store::files_shared(&self.inner.store, s.id)?.len(),
-                    store::worktree_info(&self.inner.store, s.id)?.symbols,
+            let (files, symbols) = match counts.then(|| self.main_synced(&dir)).transpose()? {
+                Some(Some(s)) => (
+                    json!(store::files_shared(&self.inner.store, s.id)?.len()),
+                    json!(store::worktree_info(&self.inner.store, s.id)?.symbols),
                 ),
-                None => (0, 0),
+                Some(None) => (json!(0), json!(0)),
+                None => (Value::Null, Value::Null),
             };
             repos.push(json!({
                 "name": name,
@@ -378,7 +381,7 @@ impl Cx<'_> {
                 "worktrees": synced.len(),
                 "files": files,
                 "symbols": symbols,
-                "last_call": self.last_call("repo", &dir),
+                "last_call": if counts { json!(self.last_call("repo", &dir)) } else { Value::Null },
             }));
         }
         Ok(json!({

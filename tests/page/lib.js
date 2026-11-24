@@ -101,7 +101,16 @@ async function launch(a, o) {
   else if (process.platform === 'win32') flags.push('--use-angle=d3d11', '--enable-gpu', '--ignore-gpu-blocklist');
   flags.push('about:blank');
   const proc = spawn(EDGE, flags, { stdio: 'ignore' });
-  const exited = new Promise((r) => proc.on('exit', r));
+  // Every DevTools call still waiting fails when the browser or its socket goes away, so a
+  // check that awaits one fails instead of leaving Node with nothing to do (it would exit 0
+  // before the summary). `gone` says why, once it went.
+  let gone = null;
+  const waiting = new Map();
+  const fail = (why) => {
+    if (!gone) gone = why;
+    for (const [i, w] of waiting) { waiting.delete(i); clearTimeout(w.timer); w.rej(new Error(w.method + ': ' + gone)); }
+  };
+  const exited = new Promise((r) => proc.on('exit', (code) => { fail('the browser exited (' + code + ')'); r(); }));
   let port = null;
   for (let i = 0; i < 150 && !port; i++) {
     await sleep(100);
@@ -111,19 +120,29 @@ async function launch(a, o) {
   const list = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
   const ws = new WebSocket(list.find((t) => t.type === 'page').webSocketDebuggerUrl);
   await new Promise((res) => ws.addEventListener('open', res));
+  ws.addEventListener('close', () => fail('the DevTools socket closed'));
+  ws.addEventListener('error', () => fail('the DevTools socket failed'));
   let id = 0;
-  const waiting = new Map(), handlers = [], logs = [];
+  const handlers = [], logs = [];
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.id && waiting.has(msg.id)) {
-      const { res, rej } = waiting.get(msg.id);
+      const { res, rej, timer } = waiting.get(msg.id);
       waiting.delete(msg.id);
+      clearTimeout(timer);
       if (msg.error) rej(new Error(JSON.stringify(msg.error))); else res(msg.result);
       return;
     }
     for (const h of handlers) h(msg);
   });
-  const send = (method, params) => new Promise((res, rej) => { const i = ++id; waiting.set(i, { res, rej }); ws.send(JSON.stringify({ id: i, method, params: params || {} })); });
+  // A call with no answer in 2 minutes (longer than any check waits for one thing) fails.
+  const send = (method, params) => new Promise((res, rej) => {
+    if (gone) { rej(new Error(method + ': ' + gone)); return; }
+    const i = ++id;
+    const timer = setTimeout(() => { if (waiting.delete(i)) rej(new Error(method + ': no answer in 120 s')); }, 120000);
+    waiting.set(i, { res, rej, timer, method });
+    ws.send(JSON.stringify({ id: i, method, params: params || {} }));
+  });
   handlers.push((msg) => {
     if (msg.method === 'Runtime.exceptionThrown') logs.push('exception: ' + (msg.params.exceptionDetails.exception ? msg.params.exceptionDetails.exception.description : msg.params.exceptionDetails.text));
     if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'warning')) logs.push(msg.params.type + ': ' + msg.params.args.map((x) => x.value !== undefined ? x.value : x.description).join(' '));
@@ -143,7 +162,8 @@ async function launch(a, o) {
       const file = path.join(a.assets, new URL(msg.params.request.url).pathname.slice(1));
       await send('Fetch.fulfillRequest', { requestId: msg.params.requestId, responseCode: 200, body: fs.readFileSync(file).toString('base64'),
         responseHeaders: [{ name: 'Content-Type', value: TYPES[path.extname(file)] },
-          { name: 'Content-Security-Policy', value: "default-src 'self'; frame-ancestors 'none'" }, { name: 'Cache-Control', value: 'no-store' }] });
+          { name: 'Content-Security-Policy', value: "default-src 'self'; frame-ancestors 'none'" }, { name: 'Cache-Control', value: 'no-store' }] })
+        .catch((e) => { if (!gone) throw e; });
     });
   }
   const p = {
