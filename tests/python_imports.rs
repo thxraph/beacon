@@ -428,19 +428,27 @@ def pick(k: Kind) -> int:
     assert_eq!(uses_of(&got, "g"), [named("f", None)]);
 }
 
+/// As deep as `beacon::index::MAX_DEPTH` allows (one level of the tree per level here) each
+/// form is extracted; 30,000 levels give nothing (the depth limit, 2026-11-24), and no overflow.
 #[test]
 fn python_nested_deeper_than_the_stack_does_not_overflow_it() {
-    let depth = 30_000;
-    let chain = format!(
-        "import a\ndef f():\n    return a{}\ndef after():\n    pass\n",
-        ".b".repeat(depth)
-    );
-    let parens = format!(
-        "def f():\n    return {}x{}\ndef after():\n    pass\n",
-        "(".repeat(depth),
-        ")".repeat(depth)
-    );
-    for src in [chain, parens] {
+    let sources = |depth: usize| {
+        let chain = format!(
+            "import a\ndef f():\n    return a{}\ndef after():\n    pass\n",
+            ".b".repeat(depth)
+        );
+        let parens = format!(
+            "def f():\n    return {}x{}\ndef after():\n    pass\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        [chain, parens]
+    };
+    for src in sources(30_000) {
+        let got = Extractor::default().extract("deep.py", src.as_bytes());
+        assert_eq!(got, beacon::index::Extracted::default());
+    }
+    for src in sources(beacon::index::MAX_DEPTH - 20) {
         let got = Extractor::default().extract("deep.py", src.as_bytes());
         assert!(got.symbols.iter().any(|s| s.name == "after"));
     }
@@ -1107,10 +1115,12 @@ run: python manage.py test polls.tests polls.tests.test_views"
 
 /// P4 and P6: deeply nested comprehensions and many imports with their chains take linear
 /// time (a comprehension's scope read through `Node::parent`, and each import and chain
-/// scanning every module path, were quadratic).
+/// scanning every module path, were quadratic). Since the depth limit (2026-11-24) the
+/// comprehensions nest as deep as `beacon::index::MAX_DEPTH` allows (one level of the tree each);
+/// deeper gives nothing (`tests/extractor_safety.rs`).
 #[test]
 fn nested_comprehensions_and_many_imports_take_linear_time_p4_p6() {
-    let depth = 10_000;
+    let depth = beacon::index::MAX_DEPTH - 20;
     let nested = format!(
         "def f(xs):\n    return {}x{}\n\n\ndef after():\n    pass\n",
         "[".repeat(depth),
