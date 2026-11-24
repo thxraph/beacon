@@ -4,7 +4,7 @@
 use crate::budget::cut;
 use crate::git::Checkout;
 use crate::locate::{
-    PICKED_BONUS, Query, Scope, TEXT_PER_FILE, holds, noted, one_word, scope, worktree,
+    Answer, PICKED_BONUS, Query, Scope, TEXT_PER_FILE, holds, noted, one_word, scope, worktree,
 };
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
@@ -17,10 +17,23 @@ struct Cand {
     file: usize,
     section: StoredSection,
     score: i32,
+    /// Its own evidence: whether its own (last) heading holds a term, and its matching lines.
+    own: (bool, i32),
 }
 
 /// Ranked pointers to sections of the worktree's Markdown files, cut to the budget.
 pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Result<String> {
+    Ok(answer(store, checkout, repo, q, "")?.text)
+}
+
+/// [`locate`], with `title` as a line before the pointers when not empty.
+pub(crate) fn answer(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    q: &Query,
+    title: &str,
+) -> Result<Answer> {
     let Scope {
         terms,
         budget,
@@ -29,7 +42,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
         long,
         picked,
         note,
-        head,
+        mut head,
+        ..
     } = scope(store, checkout, repo, q, "docs")?;
     let whole = q.text.trim();
     // The heading equal to the query counts as typed, and a one-word query with its ends cleaned.
@@ -47,6 +61,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             file,
             section: section.clone(),
             score,
+            own: (false, 0),
         });
         c.score = c.score.max(score);
     };
@@ -55,6 +70,9 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     let mut lap = crate::trace::Lap::start();
     let mut rows = 0;
     let mut seen = HashSet::new();
+    // The trail's score of a section whose own heading holds no term, by blob and start: not a
+    // candidate by its trail, it keeps that score when its own lines make it one.
+    let mut by_ancestors: HashMap<(i64, usize), i32> = HashMap::new();
     for t in &terms {
         let found = store::sections_with_trail_like(store, wt, t)?;
         rows += found.len();
@@ -76,6 +94,10 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             } else {
                 50 + 10 * (n - 1)
             };
+            if covered_in(last_heading(&s.trail)).is_empty() {
+                by_ancestors.insert((s.blob_id, s.start), score);
+                continue;
+            }
             for &file in at {
                 add(file, &s, score);
             }
@@ -87,6 +109,8 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
 
     // Text: each matching line counts for the section whose own range holds it.
     let mut line_terms: HashMap<(i64, usize), HashSet<usize>> = HashMap::new();
+    // Per section, by blob and start: its matching lines.
+    let mut own_lines: HashMap<(i64, usize), i32> = HashMap::new();
     if !long.is_empty() {
         let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long)?;
         lap.lap("fulltext");
@@ -116,6 +140,7 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
                     .or_default()
                     .extend(covered_in(line));
             }
+            own_lines.extend(counts.iter().map(|(&k, &c)| ((blob, sections[k].start), c)));
             let mut hits: Vec<(i32, usize)> = counts
                 .into_iter()
                 .map(|(k, c)| (35 + (3 * (c - 1)).min(15), k))
@@ -150,9 +175,17 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
     let mut ranked: Vec<((usize, usize), Cand)> = cands
         .into_values()
         .map(|mut c| {
+            if let Some(&trail) = by_ancestors.get(&(c.section.blob_id, c.section.start)) {
+                c.score = c.score.max(trail);
+            }
             if picked[c.file] {
                 c.score += PICKED_BONUS;
             }
+            let at = (c.section.blob_id, c.section.start);
+            c.own = (
+                !covered_in(last_heading(&c.section.trail)).is_empty(),
+                own_lines.get(&at).copied().unwrap_or(0),
+            );
             let mut covered = covered_in(&c.section.trail);
             let named = covered.len();
             covered.extend(covered_in(&files[c.file].path));
@@ -181,18 +214,93 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
             .then(a.section.start.cmp(&b.section.start))
     });
 
+    let ranked = one_per_branch(ranked);
     crate::trace::add("hits", ranked.len());
     lap.lap("score");
     if ranked.is_empty() {
-        return Ok(noted(&note, format!("nothing found for \"{whole}\"")));
+        let text = noted(&note, format!("nothing found for \"{whole}\""));
+        return Ok(Answer { text, found: false });
     }
-    let lines = ranked.iter().map(|(_, c)| {
+    let lines = ranked.iter().map(|c| {
         let (f, s) = (&files[c.file], &c.section);
         pointer::format(&f.path, s.start, s.end, &s.trail, &f.hash)
     });
-    let out = cut(&head, lines, budget);
+    if !title.is_empty() {
+        head = noted(&head, title.to_string());
+    }
+    let text = cut(&head, lines, budget);
     lap.lap("format");
-    Ok(out)
+    Ok(Answer { text, found: true })
+}
+
+/// Longest section, in lines, that a branch's line may be while other sections of the branch
+/// are candidates too.
+const SHORT_SECTION: usize = 60;
+
+/// The ranked sections with one line per branch (decision 0011, 2026-11-24, audit 14 Q2). A
+/// branch is a section and the candidates inside it with the same coverage (`ranked`'s key),
+/// headed by the outermost of them. Each branch gives exactly one line, at the place of its best
+/// ranked section: the section with the most evidence of its own (a term in its own heading,
+/// then the most matching lines of its own, then rank), the head excepted when it is longer than
+/// [`SHORT_SECTION`] lines and the branch has other sections (a long head is never answered whole
+/// in their place). Then no line is listed that contains, or lies inside, a line listed before it.
+fn one_per_branch(ranked: Vec<((usize, usize), Cand)>) -> Vec<Cand> {
+    let mut by_file: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, (_, c)) in ranked.iter().enumerate() {
+        by_file.entry(c.file).or_default().push(i);
+    }
+    let holds = |a: &StoredSection, b: &StoredSection| a.start < b.start && b.end <= a.end;
+    // Each section's branch head: the outermost section holding it with the same coverage.
+    let head: Vec<usize> = ranked
+        .iter()
+        .enumerate()
+        .map(|(i, (key, c))| {
+            by_file[&c.file]
+                .iter()
+                .copied()
+                .filter(|&j| ranked[j].0 == *key && holds(&ranked[j].1.section, &c.section))
+                .min_by_key(|&j| ranked[j].1.section.start)
+                .unwrap_or(i)
+        })
+        .collect();
+    // Per branch, in rank order: its sections.
+    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, &h) in head.iter().enumerate() {
+        members.entry(h).or_default().push(i);
+    }
+    let keep: HashMap<usize, usize> = members
+        .iter()
+        .map(|(&h, list)| {
+            let s = &ranked[h].1.section;
+            let long_head = list.len() > 1 && s.end - s.start >= SHORT_SECTION;
+            let best = list
+                .iter()
+                .copied()
+                .filter(|&i| !(i == h && long_head))
+                .max_by_key(|&i| (ranked[i].1.own, Reverse(i)))
+                .unwrap_or(h);
+            (h, best)
+        })
+        .collect();
+    // Each branch's line goes where its best ranked section ranked.
+    let mut ranked: Vec<Option<Cand>> = ranked.into_iter().map(|(_, c)| Some(c)).collect();
+    let mut out: Vec<Cand> = Vec::new();
+    let mut done = HashSet::new();
+    for &h in &head {
+        if !done.insert(h) {
+            continue;
+        }
+        let Some(c) = ranked[keep[&h]].take() else {
+            continue;
+        };
+        let nested = out.iter().any(|k| {
+            k.file == c.file && (holds(&k.section, &c.section) || holds(&c.section, &k.section))
+        });
+        if !nested {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The last heading of a trail.

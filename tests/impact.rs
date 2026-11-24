@@ -1931,3 +1931,57 @@ fn the_run_line_keeps_each_test_in_its_own_runner_p7_h2() {
         format!("run: just test\n{RUST}\n{PY}\n{PHP}")
     );
 }
+
+/// A4: a symbol named as `Type::item`, `Class#m`, `$obj->m` or `Ns\Class` is found as
+/// `Class.method` and `name` are (the split `locate` uses).
+#[test]
+fn qualified_names_find_the_same_symbols() {
+    let (_dir, root, home) = setup(
+        "qualified",
+        &[
+            (
+                "src/svc.ts",
+                "export class Svc {\n  static make() {\n    return new Svc();\n  }\n  run() {\n    return Svc.make();\n  }\n}\n",
+            ),
+            (
+                "src/use.ts",
+                "import { Svc } from './svc';\nexport function go() {\n  return new Svc().run();\n}\n",
+            ),
+        ],
+    );
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    let run = ask(&store, &c, &repo, &graph, "Svc.run");
+    assert!(run.contains("src/use.ts:2-4  go"), "{run}");
+    for q in ["Svc::run", "Svc#run", "Svc->run", "Lib\\Svc.run"] {
+        assert_eq!(ask(&store, &c, &repo, &graph, q), run, "{q}");
+    }
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "App\\Svc"),
+        ask(&store, &c, &repo, &graph, "Svc")
+    );
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "Nope::run"),
+        "no file or symbol matches Nope::run"
+    );
+}
+
+/// Audit 14 N2: a `#` that starts a part belongs to the name, so TypeScript's private members
+/// are found by `P.#secret` and `#secret`.
+#[test]
+fn a_private_member_is_found_by_its_name() {
+    let (_dir, root, home) = setup(
+        "private",
+        &[(
+            "src/p.ts",
+            "export class P {\n  #secret() {\n    return 1;\n  }\n  run() {\n    return this.#secret();\n  }\n}\n",
+        )],
+    );
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    for q in ["P.#secret", "#secret"] {
+        let out = ask(&store, &c, &repo, &graph, q);
+        assert!(out.contains("src/p.ts:2-4  P.#secret()"), "{q}: {out}");
+        assert!(out.contains("  src/p.ts:5-7  P.run"), "{q}: {out}");
+    }
+}

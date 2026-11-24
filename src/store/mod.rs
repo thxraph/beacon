@@ -143,6 +143,9 @@ pub struct Store {
     /// An indexed blob's symbols never change; a prune that removes blobs clears it, since a
     /// removed blob's id can be given to a new blob.
     symbols: RefCell<HashMap<i64, Arc<Vec<NamedSymbol>>>>,
+    /// Per indexed blob id: its test code from its `uses` row ([`test_ranges`]), kept and
+    /// cleared as `symbols` is.
+    tests: RefCell<HashMap<i64, Arc<TestRanges>>>,
     /// Per worktree id: what each folder the last sync left out was left out on.
     pub(crate) proofs: HashMap<i64, HashMap<String, crate::git::Proof>>,
 }
@@ -202,6 +205,7 @@ impl Store {
             generation: 0,
             files: Default::default(),
             symbols: Default::default(),
+            tests: Default::default(),
             proofs: HashMap::new(),
         })
     }
@@ -227,6 +231,7 @@ impl Store {
             generation: 0,
             files: Default::default(),
             symbols: Default::default(),
+            tests: Default::default(),
             proofs: HashMap::new(),
         }))
     }
@@ -236,6 +241,7 @@ impl Store {
         self.generation += 1;
         if removed {
             self.symbols.get_mut().clear();
+            self.tests.get_mut().clear();
         }
     }
 
@@ -443,6 +449,47 @@ pub fn symbols_by_blob(
         .iter()
         .filter_map(|b| cache.get(b).map(|s| (*b, s.clone())))
         .collect())
+}
+
+/// A blob's test code as its `uses` row lists it: all of it (`#![cfg(test)]`), and the lines of
+/// each item listed (`#[cfg(test)]`, `#[test]`), which hold all inside them.
+#[derive(Debug, Default)]
+pub struct TestRanges {
+    pub whole: bool,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+/// The test code of the indexed blob `blob` (none without a `uses` row), kept in memory after
+/// the first call: a blob's row never changes.
+pub fn test_ranges(store: &Store, blob: i64) -> Result<Arc<TestRanges>> {
+    if let Some(t) = store.tests.borrow().get(&blob) {
+        return Ok(t.clone());
+    }
+    let data: Option<Vec<u8>> = store
+        .conn
+        .prepare_cached("SELECT data FROM uses WHERE blob_id = ?1")?
+        .query_row([blob], |r| r.get(0))
+        .optional()?;
+    let mut t = TestRanges::default();
+    let row = match data {
+        Some(data) => crate::index::uses::Row::decode(&data)?,
+        None => Default::default(),
+    };
+    if !row.tests.is_empty() {
+        // `Uses::tests` names symbols by their position in the order the indexer wrote them.
+        let symbols = symbols_by_blob(store, &[blob])?;
+        let written = symbols.get(&blob).map_or(&[][..], |s| &s[..]);
+        for &k in &row.tests {
+            if k == crate::index::uses::WHOLE_FILE {
+                t.whole = true;
+            } else if let Some((_, _, s)) = written.get(k as usize) {
+                t.ranges.push((s.start, s.end));
+            }
+        }
+    }
+    let t = Arc::new(t);
+    store.tests.borrow_mut().insert(blob, t.clone());
+    Ok(t)
 }
 
 /// Puts the symbols of each indexed blob of `blobs` not yet in memory there, in row id order:

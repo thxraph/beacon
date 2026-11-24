@@ -733,12 +733,16 @@ export function cartTotalLabel() {
         find(&store, &c, "where is archived"),
         find(&store, &c, "archived")
     );
-    // Inner punctuation stays: `Cart.total` is one term, found in the text as written.
+    // Inner punctuation stays: `Cart.total` is a qualified name, its method first, then the
+    // parts as terms (decision 0008, 2026-11-24; before, one term found in the text as written).
+    let out = find(&store, &c, "Cart.total?");
     assert!(
-        first_line(&find(&store, &c, "Cart.total?"))
-            .starts_with("src/cart.ts:6-8  function cartTotalLabel()"),
-        "{}",
-        find(&store, &c, "Cart.total?")
+        first_line(&out).starts_with("src/cart.ts:2-4  Cart.total(): number"),
+        "{out}"
+    );
+    assert!(
+        out.contains("src/cart.ts:6-8  function cartTotalLabel()"),
+        "{out}"
     );
     // A one-word query with its ends cleaned is still a stage-1 match.
     assert!(
@@ -891,12 +895,23 @@ fn text_search_finds_substrings_and_checks_the_text() {
     assert!(first_line(&find(&store, &c, "\"retry-limit\"]")).starts_with("src/limits.ts:1-3"));
     // Three characters, between parentheses.
     assert!(first_line(&find(&store, &c, "qzx")).starts_with("src/log.ts:1-3  function report()"));
-    // Markdown with --kind docs; never for the default kind.
+    // Markdown with --kind docs; never for `kind: code`, and for no kind only when code and
+    // tests have nothing (decision 0008, 2026-11-24).
     assert!(
         first_line(&find_kind(&store, &c, "Frobnic", Kind::Docs))
             .starts_with("docs/guide.md:3-5  Guide > Settings")
     );
-    assert_eq!(find(&store, &c, "frobnic"), "nothing found for \"frobnic\"");
+    assert_eq!(
+        find_kind(&store, &c, "frobnic", Kind::Code),
+        "nothing found for \"frobnic\""
+    );
+    assert_eq!(
+        find(&store, &c, "frobnic"),
+        format!(
+            "nothing in code or tests; from docs:\ndocs/guide.md:3-5  Guide > Settings  [{}]",
+            hash7(&repo, "docs/guide.md")
+        )
+    );
     // Absent, and present only as trigrams.
     assert_eq!(find(&store, &c, "nowhere"), "nothing found for \"nowhere\"");
     assert_eq!(find(&store, &c, "session"), "nothing found for \"session\"");
@@ -1846,5 +1861,456 @@ fn a_short_word_matches_names_and_paths_only_at_word_edges() {
     // Three characters: still inside words.
     let out = find(&store, &c, "thr");
     assert!(out.contains("function throughThree()"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A3: with no kind asked, a query code has no hit for is answered from tests, then docs, under
+/// one head line; an explicit kind and an answer from code stay as they were.
+#[test]
+fn nothing_in_code_falls_through_to_tests_then_docs() {
+    let (dir, repo) = setup(
+        "fallthrough",
+        &[
+            ("src/app.ts", "export function shipIt() {}\n"),
+            ("src/app.test.ts", "function onlyInTests() {}\n"),
+            ("docs/notes.md", "# Release\n\nfrobnicate the gizmo\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let h = |file: &str| hash7(&repo, file);
+    assert_eq!(
+        find(&store, &c, "shipIt"),
+        format!("src/app.ts:1-1  function shipIt()  [{}]", h("src/app.ts"))
+    );
+    assert_eq!(
+        find(&store, &c, "onlyInTests"),
+        format!(
+            "nothing in code; from tests:\nsrc/app.test.ts:1-1  function onlyInTests()  [{}]",
+            h("src/app.test.ts")
+        )
+    );
+    assert_eq!(
+        find(&store, &c, "frobnicate"),
+        format!(
+            "nothing in code or tests; from docs:\ndocs/notes.md:1-3  Release  [{}]",
+            h("docs/notes.md")
+        )
+    );
+    assert_eq!(find(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
+    // An explicit kind does not fall through.
+    assert_eq!(
+        find_kind(&store, &c, "onlyInTests", Kind::Code),
+        "nothing found for \"onlyInTests\""
+    );
+    // The line about a module that is no module comes first.
+    let module = Query {
+        module: Some("cart".into()),
+        ..query("onlyInTests")
+    };
+    let out = locate(&store, &c, &Repo::default(), &module).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].starts_with("this repo has no modules"), "{out}");
+    assert_eq!(lines[1], "nothing in code; from tests:", "{out}");
+    assert!(lines[2].starts_with("src/app.test.ts:1-1"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const QUALIFIED_RS: &str = "pub struct SymbolGraph {}
+
+impl SymbolGraph {
+    pub fn build() -> SymbolGraph {
+        SymbolGraph {}
+    }
+}
+
+pub struct Other {}
+
+impl Other {
+    pub fn build() -> Other {
+        Other {}
+    }
+}
+
+pub fn build() {}
+";
+
+const QUALIFIED_PHP: &str = "<?php
+namespace App\\Models;
+
+class User
+{
+    public function find() {}
+}
+
+class Order
+{
+    public function find() {}
+}
+";
+
+/// A4: a one-word query split on `.`, `::`, `->`, `#` or `\` finds the name with that parent
+/// first; a parent no symbol has leaves the parts as terms; a dotted file name stays a path.
+#[test]
+fn a_qualified_name_finds_the_member_of_its_parent_first() {
+    let (dir, repo) = setup(
+        "qualified",
+        &[
+            ("src/graph.rs", QUALIFIED_RS),
+            ("src/Models/User.php", QUALIFIED_PHP),
+            ("src/cart.ts", CART),
+            ("src/user.service.ts", "export function serve() {}\n"),
+            ("src/service.ts", "export function userService() {}\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for q in [
+        "SymbolGraph::build",
+        "SymbolGraph.build",
+        "SymbolGraph#build",
+    ] {
+        let out = find(&store, &c, q);
+        assert!(
+            first_line(&out).starts_with("src/graph.rs:4-6  pub fn SymbolGraph.build()"),
+            "{q}: {out}"
+        );
+    }
+    let out = find(&store, &c, "Other::build");
+    assert!(
+        first_line(&out).starts_with("src/graph.rs:12-14  pub fn Other.build()"),
+        "{out}"
+    );
+    for q in ["Cart.total", "Cart::total", "Cart#total", "cart.total()"] {
+        let out = find(&store, &c, q);
+        assert!(
+            first_line(&out).starts_with("src/cart.ts:8-10  Cart.total(): number"),
+            "{q}: {out}"
+        );
+    }
+    let out = find(&store, &c, "User->find");
+    assert!(first_line(&out).contains("User.find()"), "{out}");
+    // A namespace is no parent: the class of that name comes first.
+    let out = find(&store, &c, "App\\Models\\User");
+    assert!(
+        first_line(&out).starts_with("src/Models/User.php:4-7  class User"),
+        "{out}"
+    );
+    // A module path: no symbol has the parent `graph`, so the parts are terms and the
+    // functions named `build` in `src/graph.rs` cover both.
+    let out = find(&store, &c, "graph::build");
+    assert!(first_line(&out).starts_with("src/graph.rs:"), "{out}");
+    assert!(first_line(&out).contains("build()"), "{out}");
+    // A file name with dots stays a path.
+    let out = find(&store, &c, "user.service.ts");
+    assert!(
+        first_line(&out).starts_with("src/user.service.ts:1-1  file"),
+        "{out}"
+    );
+    assert!(!out.contains("src/service.ts"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const GATE_RS: &str = "/// A whole read held back by the gate.
+/// It keeps context small.
+pub fn hold_back(path: &str) -> bool {
+    path.is_empty()
+}
+
+// zebrafish notes
+
+pub fn later() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn whole_read_held_back_once() {
+        let held = \"whole read held back\";
+        assert!(!held.is_empty(), \"whole read held back\");
+    }
+
+    #[test]
+    fn whole_read_held_back_twice() {
+        let held = \"whole read held back\";
+        assert!(!held.is_empty(), \"whole read held back\");
+    }
+
+    #[test]
+    fn whole_read_held_back_thrice() {
+        let held = \"whole read held back\";
+        assert!(!held.is_empty(), \"whole read held back\");
+    }
+}
+";
+
+/// A5: matching comment lines right above a symbol count for it, and test code inside a code
+/// file ranks after the code of equal coverage.
+#[test]
+fn doc_comments_count_for_their_symbol_and_inline_tests_rank_after() {
+    let (dir, repo) = setup(
+        "doc-comments",
+        &[
+            ("src/gate.rs", GATE_RS),
+            (
+                "src/note.ts",
+                "export class Note {\n  // Counts the frobs\n  // of each note.\n  count(): number {\n    return 1;\n  }\n}\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for q in ["whole read held back", "held back"] {
+        let out = find(&store, &c, q);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines[0].starts_with("src/gate.rs:3-5  pub fn hold_back(path: &str) -> bool"),
+            "{q}: {out}"
+        );
+        assert!(!out.contains("src/gate.rs:1-1"), "{q}: {out}");
+        assert!(
+            out.contains("tests.whole_read_held_back_once"),
+            "{q}: {out}"
+        );
+    }
+    // A single term: the test functions named after it still come after the code.
+    let out = find(&store, &c, "held");
+    assert!(
+        first_line(&out).starts_with("src/gate.rs:3-5  pub fn hold_back"),
+        "{out}"
+    );
+    // A comment a blank line keeps from the symbol stays a line of its own.
+    let out = find(&store, &c, "zebrafish");
+    assert!(
+        first_line(&out).starts_with("src/gate.rs:7-7  // zebrafish notes"),
+        "{out}"
+    );
+    // A comment above a method inside its class counts for the method.
+    let out = find(&store, &c, "frobs");
+    assert!(
+        first_line(&out).starts_with("src/note.ts:4-6  Note.count(): number"),
+        "{out}"
+    );
+    // A test function named exactly by the query is a stage-1 hit: still first in code.
+    let tests = find_kind(&store, &c, "whole_read_held_back_once", Kind::Code);
+    assert!(
+        first_line(&tests).starts_with("src/gate.rs:13-17  fn tests.whole_read_held_back_once()"),
+        "{tests}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N1: a dotted word with a numeric part, or whose parts leave no term of 3 or more
+/// characters, stays one word: code finds it as written, with no fall-through head line.
+#[test]
+fn a_version_or_decimal_stays_one_word() {
+    let (dir, repo) = setup(
+        "dotted-literals",
+        &[
+            (
+                "src/version.ts",
+                "export function apiBase() {\n  return \"/api/v1.2/items\";\n}\n",
+            ),
+            (
+                "src/ratio.ts",
+                "export function shrink(x: number) {\n  return x * 0.75;\n}\n",
+            ),
+            (
+                "src/release.ts",
+                "export function releases() {\n  return [\"v2.10\", \"10.0.1\"];\n}\n",
+            ),
+            (
+                "docs/notes.md",
+                "# Notes\n\nv1.2 and 0.75 and v2.10 and 10.0.1\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for (q, want) in [
+        ("v1.2", "src/version.ts:1-3  function apiBase()"),
+        ("0.75", "src/ratio.ts:1-3  function shrink(x: number)"),
+        ("v2.10", "src/release.ts:1-3  function releases()"),
+        ("10.0.1", "src/release.ts:1-3  function releases()"),
+    ] {
+        let out = find(&store, &c, q);
+        assert!(first_line(&out).starts_with(want), "{q}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N5: a Rust module file named `tests.rs` or `test.rs` is test code as a whole, as
+/// the items of a module named `tests` are.
+#[test]
+fn a_test_module_in_its_own_file_ranks_after_the_code() {
+    let (dir, repo) = setup(
+        "out-of-line-tests",
+        &[
+            (
+                "src/foo.rs",
+                "pub fn real() {}\n\n#[cfg(test)]\nmod tests;\n",
+            ),
+            (
+                "src/foo/tests.rs",
+                "pub fn make_glorp_fixture() {}\n\n#[test]\nfn glorp_case() {}\n",
+            ),
+            ("src/zzzzzzzz/zz.rs", "pub fn make_glorp_value() {}\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "glorp");
+    assert!(
+        first_line(&out).starts_with("src/zzzzzzzz/zz.rs:1-1  pub fn make_glorp_value()"),
+        "{out}"
+    );
+    assert!(out.contains("make_glorp_fixture"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N6: a run of comment lines longer than 30 lines counts for no symbol; its matching
+/// lines stay lines of their own.
+#[test]
+fn a_comment_run_longer_than_thirty_lines_counts_for_nothing() {
+    let mut licence: String = (1..=40)
+        .map(|i| {
+            if i == 1 || i == 35 {
+                "// licence zorblat terms\n".to_string()
+            } else {
+                format!("// licence line {i}\n")
+            }
+        })
+        .collect();
+    licence.push_str("pub fn second() -> u32 {\n    2\n}\n");
+    let (dir, repo) = setup("long-comment", &[("src/lic.rs", &licence)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "zorblat");
+    assert!(!out.contains("fn second"), "{out}");
+    assert!(
+        first_line(&out).starts_with("src/lic.rs:1-1  // licence zorblat terms"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N7: test code the `uses` row lists (a `#[cfg(test)]` module of another name, a
+/// top-level `#[test]`, a file under `#![cfg(test)]`) ranks after the code of equal coverage.
+#[test]
+fn test_code_from_the_uses_row_ranks_after_the_code() {
+    let (dir, repo) = setup(
+        "uses-row-tests",
+        &[
+            (
+                "src/frob.rs",
+                "#[cfg(test)]\nmod checks {\n    #[test]\n    fn frob_one() {}\n}\n\n#[test]\nfn frob_top() {}\n\npub fn frob_two() -> u32 {\n    2\n}\n",
+            ),
+            ("src/frob_all.rs", "#![cfg(test)]\n\npub fn frob_six() {}\n"),
+            ("src/zzzz/deep/frob_code.rs", "fn frob_eight() {}\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "frob");
+    let lines: Vec<&str> = out.lines().collect();
+    let at = |name: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("{name} not in {out}"))
+    };
+    for code in ["frob_two", "frob_eight"] {
+        for test in ["checks.frob_one", "frob_top", "frob_six"] {
+            assert!(at(code) < at(test), "{code} before {test}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N4: the symbol stage on 4,000 Rust files, each with an inline test module. Prints
+/// its median and least time for each query (the trace's `symbols` lap); run with
+/// `cargo test --release --test locate -- --ignored --nocapture rust_inline_tests_timing`.
+#[test]
+#[ignore]
+fn rust_inline_tests_timing() {
+    let files: Vec<(String, String)> = (0..4000)
+        .map(|i| {
+            (
+                format!("src/m{}/thing{i}.rs", i % 40),
+                format!(
+                    "/// Builds thing {i}.\npub fn build{i}() -> u32 {{\n    {i}\n}}\n\npub struct Item{i};\n\nimpl Item{i} {{\n    pub fn new() -> Self {{\n        Item{i}\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn builds_item() {{\n        assert_eq!(super::build{i}(), {i});\n    }}\n}}\n"
+                ),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let (dir, repo) = setup("rust-timing", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for q in ["build", "new", "build works", "builds item"] {
+        find(&store, &c, q);
+        // The symbol stage's lap from the trace, over 15 calls.
+        let mut times: Vec<f64> = (0..15)
+            .map(|_| {
+                beacon::trace::begin();
+                find(&store, &c, q);
+                let line = beacon::trace::end().unwrap();
+                let lap = line
+                    .split_whitespace()
+                    .find_map(|w| w.strip_prefix("symbols="));
+                lap.unwrap().parse().unwrap()
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{q:>12}: symbol stage median {:.1} ms, min {:.1} ms",
+            times[7], times[0]
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 Q1: a qualified name whose parts are all short still finds its definition first;
+/// a literal such as `v1.x`, whose parts give no term of 3 or more characters, is still found
+/// as written by the text stage.
+#[test]
+fn a_short_qualified_name_finds_its_definition() {
+    let (dir, repo) = setup(
+        "short-qualified",
+        &[
+            (
+                "src/db.ts",
+                "export class Db {\n  id() {\n    return 1;\n  }\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod fs {\n    pub fn rm(p: &str) {}\n}\n\npub mod io {\n    pub fn ok() -> u8 {\n        1\n    }\n}\n",
+            ),
+            ("src/main.rs", "fn main() {\n    crate::fs::rm(\"a\");\n}\n"),
+            (
+                "src/ver.ts",
+                "export function apiX() {\n  return \"/api/v1.x/items\";\n}\n",
+            ),
+            (
+                "docs/notes.md",
+                "# Notes\n\nDb.id, Db#id, io::ok, fs::rm and v1.x\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for (q, want) in [
+        ("Db.id", "src/db.ts:2-4  Db.id()"),
+        ("Db#id", "src/db.ts:2-4  Db.id()"),
+        ("io::ok", "src/lib.rs:6-8  pub fn io.ok() -> u8"),
+        ("fs::rm", "src/lib.rs:2-2  pub fn fs.rm(p: &str)"),
+        ("v1.x", "src/ver.ts:1-3  function apiX()"),
+    ] {
+        let out = find(&store, &c, q);
+        assert!(first_line(&out).starts_with(want), "{q}: {out}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

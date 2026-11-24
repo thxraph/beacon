@@ -188,15 +188,13 @@ fn markdown_is_indexed_once_per_blob_and_only_searched_as_docs() {
              docs/copy.markdown:5-8  Guide > Install  [{h}]"
         )
     );
+    // The sub-sections hold `guide` only in their parent's heading: not candidates (decision
+    // 0011, 2026-11-24).
     assert_eq!(
         docs(&store, &c, "guide"),
         format!(
             "docs/guide.md:1-11  Guide  [{h}]\n\
-             docs/copy.markdown:1-11  Guide  [{h}]\n\
-             docs/guide.md:5-8  Guide > Install  [{h}]\n\
-             docs/guide.md:9-11  Guide > Usage  [{h}]\n\
-             docs/copy.markdown:5-8  Guide > Install  [{h}]\n\
-             docs/copy.markdown:9-11  Guide > Usage  [{h}]"
+             docs/copy.markdown:1-11  Guide  [{h}]"
         )
     );
     assert_eq!(docs(&store, &c, "zzzz"), "nothing found for \"zzzz\"");
@@ -530,6 +528,188 @@ fn short_words_cover_only_whole_words() {
     );
     assert!(
         lines[1].starts_with("docs/specs/hr-programme-spec.md:1-5  Programme  ["),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SHORT_DECISION: &str = "# 0001: Locate ranking
+
+- **Date:** 2026-11-14
+
+## Context
+
+The ranking was slow.
+
+## Decision
+
+Rank by coverage; ranking ties go to names.
+
+## Consequences
+
+Nothing else.
+";
+
+/// A guide whose top section is longer than 60 lines.
+fn long_guide() -> String {
+    let mut text = "# Locate ranking guide\n\nintro\n\n## Setup\n\nnothing\n\n## Scoring\n\n\
+                    ranking by coverage\nranking by score\n\n## Appendix\n\n"
+        .to_string();
+    for i in 0..70 {
+        text.push_str(&format!("filler line {i}\n"));
+    }
+    text
+}
+
+/// A6: a term only in an ancestor's heading makes no candidate, and a section with the
+/// sections inside it that tie with it gives one line: itself when short, else its best one.
+#[test]
+fn one_line_per_branch_of_a_document() {
+    let (dir, repo) = setup(
+        "branches",
+        &[
+            ("docs/decisions/0001-ranking.md", SHORT_DECISION),
+            ("docs/long.md", &long_guide()),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let (short, long) = (
+        hash7(&repo, "docs/decisions/0001-ranking.md"),
+        hash7(&repo, "docs/long.md"),
+    );
+    assert_eq!(
+        docs(&store, &c, "ranking"),
+        format!(
+            "docs/long.md:9-13  Locate ranking guide > Scoring  [{long}]\n\
+             docs/decisions/0001-ranking.md:1-15  0001: Locate ranking  [{short}]"
+        )
+    );
+    // A heading of its own that holds another term: no tie, so both stay.
+    let out = docs(&store, &c, "ranking setup");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("docs/long.md:5-8  Locate ranking guide > Setup  ["),
+        "{out}"
+    );
+    assert!(out.contains("Locate ranking guide > Scoring"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A guide of 95 lines: `Setup` has one line naming a widget, `Widget internals detail` names it
+/// in its heading, `Tuning` has eight lines naming it.
+fn widget_guide() -> String {
+    let mut text = "# Widget guide\n\nintro\n\n## Setup\n\none widget line\n\n\
+                    ## Widget internals detail\n\ndetails\n\n## Tuning\n\n"
+        .to_string();
+    for i in 0..8 {
+        text.push_str(&format!("tune the widget, step {i}\n"));
+    }
+    text.push_str("\n## Appendix\n\n");
+    while text.lines().count() < 95 {
+        text.push_str("filler\n");
+    }
+    text
+}
+
+/// Audit 14 N3 and Q2: a long branch gives one line, its section with the most evidence of its
+/// own: `Widget internals detail` names the term in its heading, so it is kept over `Tuning` (8
+/// matching lines) and `Setup` (1), and the long guide is not answered whole.
+#[test]
+fn a_long_branch_keeps_its_best_section_and_named_sections() {
+    let (dir, repo) = setup("widget", &[("docs/guide.md", &widget_guide())]);
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let out = docs(&store, &c, "widget");
+    assert!(
+        out.contains("Widget guide > Widget internals detail"),
+        "{out}"
+    );
+    assert!(!out.contains("Widget guide > Setup"), "{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lines `filler` until `text` has `lines` lines.
+fn pad(text: &mut String, lines: usize) {
+    while text.lines().count() < lines {
+        text.push_str("filler\n");
+    }
+}
+
+/// Audit 14 Q2, Beacon's `hook`: a long chapter whose sections all name the term gives one line,
+/// a section inside it, and no section nested in another listed one.
+#[test]
+fn a_long_named_chapter_gives_one_line() {
+    let mut text = "# Architecture\n\nintro\n\n## Daemon\n\nruns alone\n\n## Hooks\n\n\
+                    Claude Code runs the hook commands.\n\n\
+                    ### `beacon hook session-start` and post-tool\n\n"
+        .to_string();
+    for i in 0..6 {
+        text.push_str(&format!("the hook logs step {i}\n"));
+    }
+    text.push_str("\n### `beacon hook pre-tool`\n\nthe hook asks the daemon\n");
+    pad(&mut text, 50);
+    text.push_str("\n#### What the hook prints and logs\n\nthe hook prints a note\n");
+    pad(&mut text, 85);
+    let (dir, repo) = setup("hook", &[("docs/arch.md", &text)]);
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let out = docs(&store, &c, "hook");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        out.starts_with("docs/arch.md:13-")
+            && out.contains("Architecture > Hooks > `beacon hook session-start` and post-tool"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 Q2, Beacon's `bench`: in a long document, the section whose heading names the term
+/// is the line kept, before a sibling with more matching lines whose heading does not.
+#[test]
+fn a_section_whose_heading_names_the_term_is_kept() {
+    let mut text = "# Baseline and benchmark\n\nintro\n\n## Baseline\n\nbaseline text\n\n\
+                    ## Benchmark\n\nrun the bench\nthe bench writes results\n\n\
+                    ### Settings (bench.toml)\n\nkeys of the bench file\n\n## The suite\n\n"
+        .to_string();
+    for i in 0..8 {
+        text.push_str(&format!("bench task {i}\n"));
+    }
+    pad(&mut text, 80);
+    let (dir, repo) = setup("bench", &[("docs/benchmark.md", &text)]);
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let out = docs(&store, &c, "bench");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("docs/benchmark.md:9-")
+            && lines[0].contains("Baseline and benchmark > Benchmark  ["),
+        "{out}"
+    );
+    assert!(!out.contains("Settings (bench.toml)"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 Q2, the nested widget guide: the named section with the most lines of its own is
+/// the line kept, not the whole guide nor its weakest sub-section.
+#[test]
+fn a_nested_named_section_is_kept_over_its_head_and_child() {
+    let mut text = "# Widget guide\n\nintro\n\n## Widget internals\n\n".to_string();
+    for i in 0..4 {
+        text.push_str(&format!("widget part {i}\n"));
+    }
+    text.push_str("\n### Misc\n\na widget aside\n");
+    pad(&mut text, 84);
+    text.push_str("\n## Appendix\n\n");
+    pad(&mut text, 127);
+    let (dir, repo) = setup("nested-widget", &[("docs/guide.md", &text)]);
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let out = docs(&store, &c, "widget");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        out.starts_with("docs/guide.md:5-85  Widget guide > Widget internals  ["),
         "{out}"
     );
     let _ = std::fs::remove_dir_all(&dir);
