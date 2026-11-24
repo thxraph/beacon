@@ -424,6 +424,25 @@ fn a_call_from_a_paused_repo_is_not_moved() {
     let (text, failed) = mcp.call_id("locate", input, Some("tu-p"));
     assert!(!failed, "{text}");
     assert!(text.starts_with("src/cart.ts:"), "{text}");
+    // Audit 14 C1: the record from the paused repo still names the agent, so `read` keeps its
+    // dedup there, while the call stays in the MCP process's repo.
+    let input = json!({"target": "src/cart.ts:1-3"});
+    let mut answers = Vec::new();
+    for id in ["tu-r1", "tu-r2"] {
+        pre(&home, "s5", None, Some(id), &paused, "read", input.clone());
+        let (text, failed) = mcp.call_id("read", input.clone(), Some(id));
+        assert!(!failed, "{text}");
+        assert!(text.starts_with("src/cart.ts:1-3  ["), "{text}");
+        answers.push(text);
+    }
+    assert!(answers[0].contains("export class Cart"), "{}", answers[0]);
+    assert!(
+        answers[1].ends_with(
+            "already served to this session, unchanged; pass again=true to get it anyway"
+        ),
+        "{}",
+        answers[1]
+    );
     let _ = std::fs::remove_dir_all(paused.parent().unwrap());
 }
 

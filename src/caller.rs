@@ -48,7 +48,7 @@ struct Record {
     /// `digest` of the input, for the pairing without an id.
     input: u64,
     /// The worktree root of the caller's folder, in a served repo; empty when the folder is in
-    /// no worktree, where the record only names the agent.
+    /// no worktree or in a repo not served, where the record only names the agent.
     root: String,
     /// The hook input's `agent_id`, empty for the main agent: whose `read` dedup the call
     /// counts in (decision 0020).
@@ -167,11 +167,12 @@ fn digest(v: &Value) -> u64 {
 }
 
 /// The daemon's `caller`: records that `session`'s agent `agent` (none: the main agent) makes
-/// the call `id` of `tool` with `input` from the folder `cwd`, when that folder is in a worktree
-/// of a served repo or in no worktree (a record that only names the agent, for `read`'s dedup),
-/// and the hook still waits by `wait_ms`, counted from when this handler started (time spent
-/// connecting or queued before it is not counted, so this catches a slow handler only): past it
-/// the forward may already have been answered (second look KK2). Answers whether it kept it.
+/// the call `id` of `tool` with `input` from the folder `cwd`, with the worktree root when that
+/// folder is in a worktree of a served repo; in no worktree, or in a repo not served, the record
+/// has no root and only names the agent, for `read`'s dedup. Kept when the hook still waits by
+/// `wait_ms`, counted from when this handler started (time spent connecting or queued before it
+/// is not counted, so this catches a slow handler only): past it the forward may already have
+/// been answered (second look KK2). Answers whether it kept it.
 pub(crate) fn handle(ops: &Ops, params: &Value) -> Result<Value> {
     let arrived = Instant::now();
     let (Some(session), Some(tool), Some(cwd)) = (
@@ -182,9 +183,8 @@ pub(crate) fn handle(ops: &Ops, params: &Value) -> Result<Value> {
         bail!("the request needs session, tool and cwd");
     };
     let root = match crate::git::discover_fast(Path::new(cwd)) {
-        Err(_) => String::new(),
         Ok(c) if ops.list()?.serves(&c.common_dir) => c.root,
-        Ok(_) => return Ok(json!(false)),
+        _ => String::new(),
     };
     // Counted from the start of this handler, not from when the hook sent the request.
     let wait = params["wait_ms"].as_u64().map(Duration::from_millis);

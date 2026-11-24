@@ -39,7 +39,26 @@ impl Mcp {
 
     /// As `start`; `project` sets or clears `CLAUDE_PROJECT_DIR`.
     fn start_with(dir: &Path, home: &Path, session: Option<&str>, project: Option<&Path>) -> Mcp {
+        Mcp::spawn(dir, home, session, project, None)
+    }
+
+    /// As `start`, with `initialize` waiting up to 10 s for the daemon's `offers`
+    /// (`BEACON_TEST_OFFERS_WAIT_MS`), for tests that assert its answer on a busy machine.
+    fn start_waiting(dir: &Path, home: &Path, session: &str) -> Mcp {
+        Mcp::spawn(dir, home, Some(session), None, Some("10000"))
+    }
+
+    fn spawn(
+        dir: &Path,
+        home: &Path,
+        session: Option<&str>,
+        project: Option<&Path>,
+        offers_wait: Option<&str>,
+    ) -> Mcp {
         let mut cmd = Command::new(exe());
+        if let Some(ms) = offers_wait {
+            cmd.env("BEACON_TEST_OFFERS_WAIT_MS", ms);
+        }
         cmd.args(["serve", "--mcp"])
             .current_dir(dir)
             .env("BEACON_HOME", home)
@@ -1591,7 +1610,7 @@ fn a_repo_without_modules_or_a_schema_gets_four_tools() {
     let (dir, repo, home) = setup("offers-four");
     let _guard = Guard(home.clone());
     assert!(beacon(&repo, &home, &["index"]).status.success());
-    let mut mcp = Mcp::start(&repo, &home, Some("s-four"));
+    let mut mcp = Mcp::start_waiting(&repo, &home, "s-four");
     let init = mcp.initialize();
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert_eq!(instructions, beacon::mcp::instructions(&["schema", "pack"]));
@@ -1637,7 +1656,7 @@ fn a_repo_with_modules_and_a_schema_gets_six_tools_and_the_whole_rule() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "two"]);
     assert!(beacon(&repo, &home, &["index"]).status.success());
-    let mut mcp = Mcp::start(&repo, &home, Some("s-six"));
+    let mut mcp = Mcp::start_waiting(&repo, &home, "s-six");
     let init = mcp.initialize();
     assert_eq!(
         init["result"]["instructions"].as_str().unwrap(),
@@ -1657,23 +1676,20 @@ fn a_repo_with_modules_and_a_schema_gets_six_tools_and_the_whole_rule() {
     );
 }
 
-/// A daemon that does not answer `offers` within the wait: `initialize` does not wait for it
-/// and every tool is offered, with the whole rule.
-#[test]
-fn a_daemon_that_does_not_answer_in_time_leaves_every_tool() {
-    let (_dir, repo, home) = setup("offers-late");
+/// Runs a stand-in daemon for a fresh home whose `offers` answers `offers()` (other methods
+/// null) and checks that the MCP process offers every tool and the whole rule: with the real
+/// wait, or with `long` the 10 s one (`Mcp::start_waiting`), so the answer surely arrives.
+fn every_tool_with(name: &str, offers: fn() -> anyhow::Result<Value>, long: bool) {
+    let (_dir, repo, home) = setup(name);
     let _guard = Guard(home.clone());
     let h = home.clone();
     let daemon = std::thread::spawn(move || {
         beacon::daemon::run(
             &h,
             Default::default(),
-            |method, _| {
-                if method == "offers" {
-                    std::thread::sleep(Duration::from_secs(3));
-                    return Ok(json!({"pack": false, "schema": false}));
-                }
-                Ok(Value::Null)
+            move |method, _| match method {
+                "offers" => offers(),
+                _ => Ok(Value::Null),
             },
             || {},
         )
@@ -1683,11 +1699,16 @@ fn a_daemon_that_does_not_answer_in_time_leaves_every_tool() {
         assert!(Instant::now() < deadline, "the stand-in did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut mcp = Mcp::start(&repo, &home, Some("s-late"));
+    let mut mcp = match long {
+        true => Mcp::start_waiting(&repo, &home, name),
+        false => Mcp::start(&repo, &home, Some(name)),
+    };
     let start = Instant::now();
     let init = mcp.initialize();
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(2), "initialize took {took:?}");
+    if !long {
+        assert!(took < Duration::from_secs(2), "initialize took {took:?}");
+    }
     assert_eq!(
         init["result"]["instructions"].as_str().unwrap(),
         beacon::mcp::ROUTING_RULE
@@ -1700,4 +1721,65 @@ fn a_daemon_that_does_not_answer_in_time_leaves_every_tool() {
     let mut c = Client::connect_existing(&home).unwrap().unwrap();
     c.call("shutdown", Value::Null).unwrap();
     daemon.join().unwrap().unwrap();
+}
+
+/// A daemon that does not answer `offers` within the real wait (300 ms): `initialize` does not
+/// wait for it and every tool is offered, with the whole rule.
+#[test]
+fn a_daemon_that_does_not_answer_in_time_leaves_every_tool() {
+    every_tool_with(
+        "offers-late",
+        || {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(json!({"pack": false, "schema": false}))
+        },
+        false,
+    );
+}
+
+/// `offers` answering `null` (a worktree never synced) or an error (an older daemon without
+/// the method): every tool and the whole rule.
+#[test]
+fn an_offers_answer_of_null_or_an_error_leaves_every_tool() {
+    every_tool_with("offers-null", || Ok(Value::Null), true);
+    every_tool_with(
+        "offers-error",
+        || Err(anyhow::anyhow!("unknown method offers")),
+        true,
+    );
+}
+
+/// Audit 14 C2: a schema committed after the last refresh is found by `offers`, which refreshes
+/// when the stored view leaves a tool out, so the session gets `schema`.
+#[test]
+fn a_schema_added_after_the_last_refresh_is_offered() {
+    let (_dir, repo, home) = setup("offers-later");
+    let _guard = Guard(home.clone());
+    // A daemon whose refresh window is 0 ms, so its refresh does not wait for the window.
+    let out = Command::new(exe())
+        .arg("index")
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_REFRESH_MS", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    common::write(
+        &repo,
+        "db/schema.sql",
+        "CREATE TABLE items (id integer PRIMARY KEY);\n",
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "schema"]);
+    let mut mcp = Mcp::start_waiting(&repo, &home, "s-later");
+    let init = mcp.initialize();
+    assert_eq!(
+        init["result"]["instructions"].as_str().unwrap(),
+        beacon::mcp::instructions(&["pack"])
+    );
+    assert_eq!(
+        tool_names(&mut mcp),
+        ["locate", "read", "note", "schema", "impact"]
+    );
+    mcp.finish();
 }

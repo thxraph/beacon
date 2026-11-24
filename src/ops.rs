@@ -694,18 +694,27 @@ impl Ops {
                 let state = crate::repo::state_line(&list, &checkout.common_dir);
                 inner.status(&checkout, &repo, &state)?
             }
-            // Which of `pack` and `schema` can work here, from the stored view without a
-            // refresh, for the MCP process's tool list (decision 0010); `null` before the first
-            // sync, which says nothing yet.
+            // Which of `pack` and `schema` can work here, for the MCP process's tool list
+            // (decision 0010): from the stored view, and when that leaves one out, again after
+            // the refresh the tools do (audit 14 C2); `null` before the first sync, which says
+            // nothing yet.
             "offers" => {
-                let (repo, _) = inner.setup(home, &checkout, None)?;
-                if inner.store.worktree_id(&checkout.root)?.is_none() {
-                    return Ok(Value::Null);
+                let mut offers = Value::Null;
+                for window in [None, Some(self.window)] {
+                    let (repo, _) = inner.setup(home, &checkout, window)?;
+                    if inner.store.worktree_id(&checkout.root)?.is_none() {
+                        return Ok(Value::Null);
+                    }
+                    let schema =
+                        crate::schema::offered(&inner.store, &mut inner.schemas, &checkout, &repo)?;
+                    let pack =
+                        self.with_state(|s| crate::pack::offered(s, &checkout, &repo, home))?;
+                    offers = serde_json::json!({ "pack": pack, "schema": schema });
+                    if pack && schema {
+                        break;
+                    }
                 }
-                let schema =
-                    crate::schema::offered(&inner.store, &mut inner.schemas, &checkout, &repo)?;
-                let pack = self.with_state(|s| crate::pack::offered(s, &checkout, &repo, home))?;
-                return Ok(serde_json::json!({ "pack": pack, "schema": schema }));
+                return Ok(offers);
             }
             "locate" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;

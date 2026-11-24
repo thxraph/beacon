@@ -23,6 +23,15 @@ const OPTIONAL: [(&str, &str, &str); 2] = [
 /// is offered.
 const OFFERS_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// How long `initialize` waits for `offers`: `OFFERS_WAIT`, or for tests that assert the
+/// daemon's answer on a busy machine, the milliseconds in `BEACON_TEST_OFFERS_WAIT_MS`.
+fn offers_wait() -> std::time::Duration {
+    std::env::var("BEACON_TEST_OFFERS_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(OFFERS_WAIT, std::time::Duration::from_millis)
+}
+
 /// Protocol revisions with the `initialize` handshake, newest first. The tool messages this
 /// server uses are the same in all of them.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -461,7 +470,7 @@ impl Server {
     }
 
     /// The tools the daemon says cannot work in the session's repo (its `offers`, decision
-    /// 0010), asked only of a daemon already running and waited for at most `OFFERS_WAIT`;
+    /// 0010), asked only of a daemon already running and waited for at most `offers_wait`;
     /// none, so every tool is offered, without an answer by then. The request is left to a
     /// thread that ends with its answer or the process.
     fn offers(&self) -> Vec<&'static str> {
@@ -478,7 +487,7 @@ impl Server {
                 .and_then(|mut c| c.call("offers", params).ok());
             let _ = done.send(answer);
         });
-        match wait.recv_timeout(OFFERS_WAIT) {
+        match wait.recv_timeout(offers_wait()) {
             Ok(Some(answer)) => left_out(&answer),
             _ => Vec::new(),
         }
