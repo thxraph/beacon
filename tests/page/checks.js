@@ -921,15 +921,15 @@ module.exports = [
       await p.waitFor(`!!document.querySelector('.repo-card') && [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index')`);
       const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
       const [list, sav] = await Promise.all(['repo.list', 'stats.savings'].map((m) => p.eval(`fetch('/api/${m}', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: JSON.stringify({ days: 0 }) }).then((r) => r.json()).then((j) => j.result)`)));
-      const card = await p.eval(`(() => { const c = document.querySelector('.repo-card'); return { name: c.querySelector('h2').textContent, figs: Object.fromEntries([...c.querySelectorAll('.fig')].map((f) => [f.children[0].textContent, f.children[1].textContent])),
+      const card = await p.eval(`(() => { const c = [...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small'); return { name: c.querySelector('h2').textContent, figs: Object.fromEntries([...c.querySelectorAll('.fig')].map((f) => [f.children[0].textContent, f.children[1].textContent])),
         buttons: [...c.querySelectorAll('.btns button')].map((b) => b.textContent), state: c.querySelector('.badge').textContent }; })()`);
-      const r = list.repos[0], never = sav.repos.find((y) => y.repo && y.repo.toLowerCase() === r.repo.toLowerCase());
+      const r = list.repos.find((y) => y.name === 'small'), never = sav.repos.find((y) => y.repo && y.repo.toLowerCase() === r.repo.toLowerCase());
       ok(card.name === r.name && card.state === r.state && card.figs['Files indexed'] === r.files.toLocaleString('en-US') && card.figs['Symbols'] === r.symbols.toLocaleString('en-US'),
         'the card of ' + r.name + ': ' + JSON.stringify(card.figs) + ', ' + card.state);
       ok(!!never && never.never_loaded > 0 && card.figs['Tokens never loaded'] !== '-', 'tokens never loaded on the card: ' + card.figs['Tokens never loaded'] + ' for ' + (never ? never.never_loaded : 'no row'));
       ok(card.buttons.join(',') === 'Pause,Sync,Profile,Remove', 'the card\'s buttons on this machine: ' + card.buttons.join(','));
       ok(await p.eval(`document.getElementById('repo-count').textContent`) === String(list.repos.length), 'the rail counts the repos: ' + await p.eval(`document.getElementById('repo-count').textContent`));
-      await x.click('.repo-card .btns button', 'Profile');
+      await p.eval(`[...[...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small').querySelectorAll('button')].find((b) => b.textContent === 'Profile').click()`);
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Folders')`);
       ok(/^#repo\//.test(await x.hash()) && await p.eval(`!!document.querySelector('pre.text')`), 'Profile opens the repo with its profile: ' + (await x.hash()).slice(0, 40));
     },
