@@ -5,6 +5,7 @@
 | [handoff.md](handoff.md) | Running session log: current state, next steps, open questions. Read it first. |
 | [build-plan.md](build-plan.md) | The milestones M0 to M5 and the work added after them, split into waves, with what each wave builds, how it is checked and where it stands |
 | [architecture.md](architecture.md) | How Beacon is built: the modules that exist today, the data they read and write, and what the spec adds next |
+| [layout.md](layout.md) | Which file holds what: every source, test and example file and every fixture folder, one line each, grouped by area (kept complete by `tests/docs_layout.rs`) |
 | [development.md](development.md) | How work is done here: branches, briefs and builders, the checks on Windows and Linux, test conventions, where runs leave temporary things and who removes them |
 | [benchmark.md](benchmark.md) | The baseline report and the benchmark: suite layout, the monorepo suite, how a task is written and validated, what a run costs |
 | [profile.md](profile.md) | The per-repo profile file: its keys, where it is looked up, and the three module adapters |
