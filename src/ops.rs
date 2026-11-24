@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default for `BEACON_REFRESH_MS`.
@@ -27,6 +27,17 @@ const WALK_MARGIN: Duration = Duration::from_secs(2);
 
 /// The automatic refresh prunes the store at most this often.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// A request that takes this long or longer writes its trace line to `daemon.log` even
+/// without `BEACON_TRACE=1` (decision 0024).
+pub(crate) const SLOW: Duration = Duration::from_millis(250);
+
+/// The background thread waits at most this long for no request to be in progress before it
+/// takes the store's lock anyway (decision 0047, audit 14 S2). A burst of calls passes well
+/// within it, and the walks it serves fall due only every 30 seconds; past it, requests
+/// that keep overlapping wait for one walk on the lock, as they did when the walk ran inside
+/// a request, instead of putting it off for as long as they go on.
+const IDLE_WAIT: Duration = Duration::from_secs(1);
 
 /// The second line of the error a session gets when its folder is in no worktree and the
 /// hooks have not seen it in one.
@@ -52,8 +63,11 @@ pub struct Ops {
     window: Duration,
     /// `BEACON_WALK_MS`: how old the last walk for untracked files may get.
     walk_every: Duration,
-    /// `BEACON_TRACE=1`: one trace line per request in `<home>/daemon.log`.
+    /// `BEACON_TRACE=1`: one trace line per request in `<home>/daemon.log`, not only for the
+    /// requests that took `SLOW` or longer.
     trace: bool,
+    /// `BEACON_TEST_SLEEP` set (tests only): the method `test.sleep` exists.
+    test_sleep: bool,
     /// What each session was served by `read`.
     pub(crate) served: crate::served::Served,
     /// The notes the pre-tool hook sent each session.
@@ -69,9 +83,60 @@ pub struct Ops {
     pub(crate) started: Instant,
     /// The daemon's request gate, shared by the socket and the page.
     pub gate: Arc<crate::daemon::Gate>,
-    /// Worktrees the pre-tool hook asked about, to bring up to date outside its requests.
-    later: Mutex<Vec<Checkout>>,
-    later_added: Condvar,
+    /// Worktrees to bring up to date on the background thread, outside the requests.
+    later: Arc<Later>,
+}
+
+/// The worktrees `Ops::refresh_queued` brings up to date after the answers: the ones the
+/// pre-tool hook asked about, those whose walk for untracked files a request left because it
+/// was due only by age, and those whose request found the prune due (decisions 0014 and 0047).
+#[derive(Default)]
+pub(crate) struct Later {
+    queue: Mutex<Queue>,
+    added: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    checkouts: Vec<Checkout>,
+    /// Per worktree root: how many times `repo forget` or `repo remove` dropped it.
+    dropped: HashMap<String, u64>,
+}
+
+impl Later {
+    /// Queues the worktree, once however often it is asked for before the thread takes it.
+    fn push(&self, checkout: &Checkout) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !queue.checkouts.iter().any(|c| c.root == checkout.root) {
+            queue.checkouts.push(checkout.clone());
+            self.added.notify_one();
+        }
+    }
+
+    /// Waits for the next queued worktree; with how many times its root had been dropped then.
+    fn pop(&self) -> (Checkout, u64) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while queue.checkouts.is_empty() {
+            queue = self.added.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+        let checkout = queue.checkouts.remove(0);
+        let dropped = queue.dropped.get(&checkout.root).copied().unwrap_or(0);
+        (checkout, dropped)
+    }
+
+    /// For a worktree `repo forget` or `repo remove` dropped: takes it out of the queue, and
+    /// makes the thread skip it if it took it already (audit 14 S1).
+    fn drop_root(&self, root: &str) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.checkouts.retain(|c| c.root != root);
+        *queue.dropped.entry(root.to_string()).or_default() += 1;
+    }
+
+    /// Whether `root` was dropped since `pop` gave it with `dropped`.
+    fn dropped_since(&self, root: &str, dropped: u64) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.dropped.get(root).copied().unwrap_or(0) != dropped
+    }
 }
 
 pub(crate) struct Inner {
@@ -87,6 +152,10 @@ pub(crate) struct Inner {
     walk_every: Duration,
     /// Set by `setup_walked` for the `setup` it calls.
     walk_now: bool,
+    /// Set by `setup_queued` for the `setup` it calls: the background thread's refresh.
+    queued: bool,
+    /// Shared with `Ops`: the background thread's queue.
+    later: Arc<Later>,
     /// `<home>/state.db` opened read-only, for the writes the hooks recorded; opened when first
     /// needed and while there is none.
     touches: Option<State>,
@@ -179,6 +248,7 @@ impl Ops {
             window: Duration::from_millis(ms),
             walk_every: Duration::from_millis(walk_ms),
             trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
+            test_sleep: std::env::var_os("BEACON_TEST_SLEEP").is_some(),
             served: Default::default(),
             hints: Default::default(),
             gates: Default::default(),
@@ -187,8 +257,7 @@ impl Ops {
             ui: Mutex::new(None),
             started: Instant::now(),
             gate: Default::default(),
-            later: Mutex::new(Vec::new()),
-            later_added: Condvar::new(),
+            later: Default::default(),
         })
     }
 
@@ -235,63 +304,100 @@ impl Ops {
     /// Queues the worktree to be brought up to date by `refresh_queued`, once however often it
     /// is asked for before that runs.
     pub(crate) fn refresh_later(&self, checkout: &Checkout) {
-        let mut later = self.later.lock().unwrap_or_else(|e| e.into_inner());
-        if !later.iter().any(|c| c.root == checkout.root) {
-            later.push(checkout.clone());
-            self.later_added.notify_one();
+        self.later.push(checkout);
+    }
+
+    /// Brings each queued worktree up to date as the tools do, at most once per refresh window
+    /// except that a walk for untracked files due by age runs whatever the window, then prunes
+    /// the store when that is due; while its repo is served. Runs for the daemon's life on a
+    /// thread of its own, each refresh once no request is in progress (so it starts after the
+    /// answer of the request that queued it) or `IDLE_WAIT` has passed, and through the request
+    /// gate, so a stopping daemon waits for it. A worktree `repo forget` or `repo remove`
+    /// dropped after it was queued is skipped; a failure is written to `daemon.log`.
+    pub fn refresh_queued(&self) {
+        loop {
+            let (checkout, dropped) = self.later.pop();
+            let waited = Instant::now();
+            while !self.gate.idle() && waited.elapsed() < IDLE_WAIT {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let result = self.gate.call("refresh", || {
+                self.traced("refresh", || {
+                    if self.refusal(&self.list()?, &checkout).is_none() {
+                        self.with_inner(|inner| {
+                            inner.setup_queued(&self.home, &checkout, self.window, dropped)
+                        })?;
+                    }
+                    Ok(Value::Null)
+                })
+            });
+            if let Some(Err(e)) = result {
+                crate::daemon::write_log(
+                    &self.home.join("daemon.log"),
+                    &format!("error: background refresh {}: {e:#}", checkout.root),
+                );
+            }
         }
     }
 
-    /// Brings each queued worktree up to date as the tools do, at most once per refresh window,
-    /// while its repo is served; runs for the daemon's life on a thread of its own, each refresh
-    /// through the request gate so a stopping daemon waits for it.
-    pub fn refresh_queued(&self) {
-        loop {
-            let checkout = {
-                let mut later = self.later.lock().unwrap_or_else(|e| e.into_inner());
-                while later.is_empty() {
-                    later = self
-                        .later_added
-                        .wait(later)
-                        .unwrap_or_else(|e| e.into_inner());
-                }
-                later.remove(0)
-            };
-            self.gate.call("refresh", || {
-                if self.refusal(&self.list()?, &checkout).is_none() {
-                    self.with_repo(&checkout, true, |_, _| Ok(()))?;
-                }
-                Ok(Value::Null)
-            });
+    /// The store and the in-memory caches, locked, with `index.db` opened if needed; the
+    /// trace's `lock` is the wait for the lock and the opening.
+    fn lock_inner(&self) -> Result<MutexGuard<'_, Option<Inner>>> {
+        let mut lap = crate::trace::Lap::start();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(Inner::open(
+                &self.home,
+                self.walk_every,
+                self.later.clone(),
+            )?);
         }
+        lap.lap("lock");
+        Ok(guard)
     }
 
     /// Runs `f` on the store and the in-memory caches, opening `index.db` if needed.
     pub(crate) fn with_inner<T>(&self, f: impl FnOnce(&mut Inner) -> Result<T>) -> Result<T> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(Inner::open(&self.home, self.walk_every)?);
-        }
-        f(guard.as_mut().expect("opened above"))
+        f(self.lock_inner()?.as_mut().expect("opened by lock_inner"))
     }
 
     pub fn handle(&self, method: &str, params: Value) -> Result<Value> {
-        if self.trace {
-            crate::trace::begin();
-        }
+        self.traced(method, || self.serve(method, params))
+    }
+
+    /// Runs `f`, collecting its trace, and writes the line `trace <what> total=<ms>…` to
+    /// `daemon.log` when `f` took `SLOW` or longer, or always with `BEACON_TRACE=1`.
+    fn traced<T>(&self, what: &str, f: impl FnOnce() -> T) -> T {
+        crate::trace::begin();
         let start = Instant::now();
-        let result = self.serve(method, params);
-        if let Some(pairs) = crate::trace::end() {
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let out = f();
+        let took = start.elapsed();
+        if let Some(pairs) = crate::trace::end()
+            && (self.trace || took >= SLOW)
+        {
+            let ms = took.as_secs_f64() * 1000.0;
             crate::daemon::write_log(
                 &self.home.join("daemon.log"),
-                &format!("trace {method} total={ms:.1}{pairs}"),
+                &format!("trace {what} total={ms:.1}{pairs}"),
             );
         }
-        result
+        out
     }
 
     fn serve(&self, method: &str, params: Value) -> Result<Value> {
+        // Tests only: holds the request `ms` long, with `lock: true` holding the store's lock.
+        if method == "test.sleep" && self.test_sleep {
+            let ms = Duration::from_millis(params["ms"].as_u64().unwrap_or_default());
+            if params["lock"] == true {
+                self.with_inner(|_| {
+                    std::thread::sleep(ms);
+                    Ok(())
+                })?;
+            } else {
+                std::thread::sleep(ms);
+            }
+            return Ok(Value::Null);
+        }
         if method == "forget" {
             let Some(session) = params["session"].as_str() else {
                 bail!("the request has no session");
@@ -341,6 +447,7 @@ impl Ops {
         if let Some(m) = args.as_object_mut() {
             m.remove("cwd");
             m.remove("session");
+            m.remove("agent");
         }
         let mut checkout = None;
         let mut full_bytes = None;
@@ -432,25 +539,10 @@ impl Ops {
     ) -> Result<T> {
         self.with_inner(|inner| {
             let (repo, _) = inner.setup(&self.home, checkout, Some(self.window))?;
-            inner.prune_if_due()?;
+            inner.prune_later(checkout);
             let graphs = inner.graphs(checkout)?;
             let symbols = graphs.symbols(&inner.store, checkout)?;
             f(&inner.store, &repo, &graphs, &symbols)
-        })
-    }
-
-    /// Runs `f` on the worktree's store and its profile and modules; with `refresh`, after
-    /// refreshing it as the tools do.
-    pub(crate) fn with_repo<T>(
-        &self,
-        checkout: &Checkout,
-        refresh: bool,
-        f: impl FnOnce(&Store, &Repo) -> Result<T>,
-    ) -> Result<T> {
-        self.with_inner(|inner| {
-            let window = refresh.then_some(self.window);
-            let (repo, _) = inner.setup(&self.home, checkout, window)?;
-            f(&inner.store, &repo)
         })
     }
 
@@ -663,12 +755,8 @@ impl Ops {
         if method == "note" {
             return self.note(&checkout, params);
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(Inner::open(&self.home, self.walk_every)?);
-        }
-        let inner = guard.as_mut().expect("opened above");
-        lap.lap("lock");
+        let mut guard = self.lock_inner()?;
+        let inner = guard.as_mut().expect("opened by lock_inner");
         let home = &self.home;
         let text = match method {
             "index" => inner.index(home, &checkout)?,
@@ -693,17 +781,41 @@ impl Ops {
                 let state = crate::repo::state_line(&list, &checkout.common_dir);
                 inner.status(&checkout, &repo, &state)?
             }
+            // Which of `pack` and `schema` can work here, for the MCP process's tool list
+            // (decision 0010): from the stored view, and when that leaves one out, again after
+            // the refresh the tools do (audit 14 C2); `null` before the first sync, which says
+            // nothing yet.
+            "offers" => {
+                let mut offers = Value::Null;
+                for window in [None, Some(self.window)] {
+                    let (repo, _) = inner.setup(home, &checkout, window)?;
+                    if inner.store.worktree_id(&checkout.root)?.is_none() {
+                        return Ok(Value::Null);
+                    }
+                    let schema =
+                        crate::schema::offered(&inner.store, &mut inner.schemas, &checkout, &repo)?;
+                    let pack =
+                        self.with_state(|s| crate::pack::offered(s, &checkout, &repo, home))?;
+                    offers = serde_json::json!({ "pack": pack, "schema": schema });
+                    if pack && schema {
+                        break;
+                    }
+                }
+                return Ok(offers);
+            }
             "locate" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
-                inner.prune_if_due()?;
+                inner.prune_later(&checkout);
                 let q = serde_json::from_value(params)?;
                 crate::locate::locate(&inner.store, &checkout, &repo, &q)?
             }
             "read" => {
                 let started = Instant::now();
                 let (mut repo, _) = inner.setup(home, &checkout, Some(self.window))?;
-                inner.prune_if_due()?;
+                inner.prune_later(&checkout);
                 let session = params["session"].as_str().unwrap_or(crate::served::CLI);
+                // Set when the call was paired with the pre-tool hook's record (decision 0020).
+                let agent = params["agent"].as_str();
                 let again = match &params["again"] {
                     Value::Null => false,
                     Value::Bool(b) => *b,
@@ -715,6 +827,7 @@ impl Ops {
                 let mut missed = Vec::new();
                 let mut answer = self.served.read(
                     session,
+                    agent,
                     again,
                     &inner.store,
                     &checkout,
@@ -740,9 +853,10 @@ impl Ops {
                         // What the first answer served is forgotten, so it is served again in
                         // full; what earlier calls served is not (eighth audit W1a), unless a
                         // forget came in meanwhile (second look X1).
-                        self.served.undo(session, undo);
+                        self.served.undo(session, agent, undo);
                         answer = self.served.read(
                             session,
+                            agent,
                             again,
                             &inner.store,
                             &checkout,
@@ -778,7 +892,7 @@ impl Ops {
                 } else {
                     inner.setup(home, &checkout, Some(self.window))?
                 };
-                inner.prune_if_due()?;
+                inner.prune_later(&checkout);
                 let graphs = inner.graphs(&checkout)?;
                 let store = &inner.store;
                 if json {
@@ -808,7 +922,7 @@ impl Ops {
 }
 
 impl Inner {
-    fn open(home: &Path, walk_every: Duration) -> Result<Inner> {
+    fn open(home: &Path, walk_every: Duration, later: Arc<Later>) -> Result<Inner> {
         Ok(Inner {
             store: Store::open(&home.join("index.db"))?,
             refreshed: HashMap::new(),
@@ -816,6 +930,8 @@ impl Inner {
             profile_walk: HashSet::new(),
             walk_every,
             walk_now: false,
+            queued: false,
+            later,
             touches: None,
             repos: HashMap::new(),
             pruned: None,
@@ -882,17 +998,22 @@ impl Inner {
         self.codes.remove(root);
     }
 
-    /// Removes the worktree's view from the store and forgets it in memory; the next call from
-    /// it syncs it afresh. Returns whether it was synced.
+    /// Removes the worktree's view from the store and forgets it in memory, and out of the
+    /// background thread's queue; the next call from it syncs it afresh. Returns whether it
+    /// was synced.
     pub(crate) fn drop_worktree(&mut self, root: &str) -> Result<bool> {
         self.forget_root(root);
+        self.later.drop_root(root);
         store::drop_worktree(&mut self.store, root)
     }
 
     /// The worktree's profile and modules, after refreshing it unless `window` is `None` or it
     /// was refreshed less than `window` ago; with the refresh's report, empty if there was
-    /// none. A refresh walks for untracked files only when `walk_due` says so. The profile is reloaded when a profile file was added, changed or removed,
-    /// and the modules are recomputed when the profile or the effective view changed.
+    /// none. A refresh walks for untracked files only when `walk_due` says so, and a walk due
+    /// only by age is queued for the background thread instead, unless this is that thread's
+    /// refresh or `walk_every` is zero (decision 0047). The profile is reloaded when a profile
+    /// file was added, changed or removed, and the modules are recomputed when the profile or
+    /// the effective view changed.
     fn setup(
         &mut self,
         home: &Path,
@@ -901,6 +1022,7 @@ impl Inner {
     ) -> Result<(Arc<Repo>, String)> {
         let mut lap = crate::trace::Lap::start();
         let walk_now = std::mem::take(&mut self.walk_now);
+        let queued = std::mem::take(&mut self.queued);
         let root = &checkout.root;
         let stamp = profile::stamp(home, checkout);
         let cached = self.repos.get(root).filter(|c| c.stamp == stamp);
@@ -914,11 +1036,20 @@ impl Inner {
             self.indexed_at.remove(root);
             self.profile_walk.insert(root.clone());
         }
+        // A walk due by age that a request left for the background thread; with `walk_every`
+        // zero none is left.
+        let aged = || {
+            !self.walk_every.is_zero()
+                && self
+                    .walked
+                    .get(root)
+                    .is_some_and(|(at, _)| at.elapsed() >= self.walk_every)
+        };
         let stale = window.is_some_and(|w| {
             self.refreshed
                 .get(root)
                 .is_none_or(|(at, _)| at.elapsed() >= w)
-        });
+        }) || (queued && aged());
         let report = if stale {
             let never = |p: &str| loaded.as_ref().is_some_and(|l| l.never_indexed(p));
             // The schema source is read through the view whatever `never_index` says.
@@ -926,8 +1057,14 @@ impl Inner {
                 .as_ref()
                 .and_then(|l| l.profile.schema.source.as_deref());
             let unsynced = |p: &str| never(p) && source != Some(p);
-            let walk = self.walk_due(home, root, walk_now);
-            let report = self.refresh(checkout, &unsynced, &never, walk)?;
+            let mut walk = self.walk_due(home, root, walk_now);
+            // Left to the background thread, which starts once this request has answered.
+            let later = walk == Some("age") && !queued && !self.walk_every.is_zero();
+            if later {
+                self.later.push(checkout);
+                walk = None;
+            }
+            let report = self.refresh(checkout, &unsynced, &never, walk, later)?;
             lap.lap("refresh");
             report
         } else {
@@ -994,12 +1131,41 @@ impl Inner {
         Ok(p)
     }
 
-    /// Prunes when this daemon has not pruned yet or last did an hour ago or more.
-    fn prune_if_due(&mut self) -> Result<()> {
-        if self.pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
-            self.prune()?;
+    /// Whether this daemon has not pruned yet or last did an hour ago or more.
+    fn prune_due(&self) -> bool {
+        self.pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY)
+    }
+
+    /// Queues the worktree for the background thread when the prune is due, so it runs after
+    /// the answer (decision 0014).
+    fn prune_later(&self, checkout: &Checkout) {
+        if self.prune_due() {
+            self.later.push(checkout);
         }
-        Ok(())
+    }
+
+    /// The background thread's refresh of a queued worktree (`Ops::refresh_queued`): as the
+    /// tools do, except that a walk due by age runs now whatever the window, and not at all
+    /// when `repo forget` or `repo remove` dropped the worktree since the thread took it with
+    /// `dropped`; then the prune when it is due, even when the refresh failed.
+    fn setup_queued(
+        &mut self,
+        home: &Path,
+        checkout: &Checkout,
+        window: Duration,
+        dropped: u64,
+    ) -> Result<()> {
+        let refreshed = if self.later.dropped_since(&checkout.root, dropped) {
+            Ok(())
+        } else {
+            self.queued = true;
+            self.setup(home, checkout, Some(window)).map(|_| ())
+        };
+        let pruned = match self.prune_due() {
+            true => self.prune().map(|_| ()),
+            false => Ok(()),
+        };
+        refreshed.and(pruned)
     }
 
     /// As `setup`, refreshing now and walking for untracked files whatever `walk_due` says.
@@ -1010,8 +1176,9 @@ impl Inner {
 
     /// Why a refresh of the worktree `root` walks for untracked files now, `None` when it need
     /// not (decision 0047): asked to (`now`), its first walk in this daemon, its profile
-    /// reloaded since its last walk, its last walk `walk_every` old or more, or a write the
-    /// hooks recorded in it since its last walk started.
+    /// reloaded since its last walk, a write the hooks recorded in it since its last walk
+    /// started, or its last walk `walk_every` old or more. A write comes before the age, since
+    /// a walk due only by age may wait for the background thread.
     fn walk_due(&mut self, home: &Path, root: &str, now: bool) -> Option<&'static str> {
         if now {
             return Some("now");
@@ -1021,10 +1188,10 @@ impl Inner {
         };
         if self.profile_walk.contains(root) {
             Some("profile")
-        } else if at.elapsed() >= self.walk_every {
-            Some("age")
         } else if self.written(home, root, secs) {
             Some("write")
+        } else if at.elapsed() >= self.walk_every {
+            Some("age")
         } else {
             None
         }
@@ -1064,13 +1231,15 @@ impl Inner {
     /// Syncs the worktree's view and indexes its new blobs; the sync does not read a file
     /// `unsynced` accepts (nor give it an overlay row), the indexer one `never` accepts, and
     /// looks for untracked files when `walk` gives a reason or the git index changed (trace
-    /// `walk=index`). Returns what `beacon index` prints.
+    /// `walk=index`); `later` says a walk due by age was queued instead (trace `walk=later`).
+    /// Returns what `beacon index` prints.
     fn refresh(
         &mut self,
         checkout: &Checkout,
         unsynced: &dyn Fn(&str) -> bool,
         never: &dyn Fn(&str) -> bool,
         walk: Option<&'static str>,
+        later: bool,
     ) -> Result<String> {
         let start = Instant::now();
         let secs = crate::note::now();
@@ -1078,6 +1247,7 @@ impl Inner {
         let reason = match (walk, s.walked) {
             (Some(why), _) => why,
             (None, true) => "index",
+            (None, false) if later => "later",
             (None, false) => "skip",
         };
         crate::trace::add("walk", reason);

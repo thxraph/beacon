@@ -336,12 +336,64 @@ fn without_ids_a_record_pairs_by_session_tool_and_input() {
         "read",
         input.clone(),
     );
-    let (text, failed) = mcp.call("read", input);
+    let (text, failed) = mcp.call("read", input.clone());
     assert!(!failed, "{text}");
     assert!(
         from(&text, &wts[0]).contains("export const only = 1;"),
         "{text}"
     );
+    // Paired by its input, not by its id: the call counts for no agent's `read` dedup, so the
+    // same call again is served in full (decision 0020).
+    pre(
+        &home,
+        "s4",
+        Some("a1"),
+        None,
+        &wts[0],
+        "read",
+        input.clone(),
+    );
+    assert_eq!(mcp.call("read", input), (text, false));
+}
+
+/// Decision 0020: a subagent in its own worktree, paired by the tool-use id, is sent the
+/// source once and then the marker; the main agent and another subagent reading the same
+/// lines there are sent the source, since they never got them.
+#[test]
+fn dedup_follows_the_agent_paired_by_id() {
+    let (_dir, repo, wts, home) = setup("dedup", &["agent-a"]);
+    let _guard = Guard(home.clone());
+    let mut mcp = Mcp::start(&repo, &home, "s6");
+    mcp.call("locate", json!({"query": "Cart"}));
+    let input = json!({"target": "src/cart.ts"});
+    let mut n = 0;
+    let mut read = |mcp: &mut Mcp, agent: Option<&str>| {
+        n += 1;
+        let id = format!("tu{n}");
+        pre(
+            &home,
+            "s6",
+            agent,
+            Some(&id),
+            &wts[0],
+            "read",
+            input.clone(),
+        );
+        let (text, failed) = mcp.call_id("read", input.clone(), Some(&id));
+        assert!(!failed, "{text}");
+        from(&text, &wts[0]).to_string()
+    };
+    let first = read(&mut mcp, Some("a1"));
+    assert!(first.contains("total()"), "{first}");
+    let repeat = read(&mut mcp, Some("a1"));
+    assert!(
+        repeat.ends_with(
+            "already served to this session, unchanged; pass again=true to get it anyway"
+        ),
+        "{repeat}"
+    );
+    assert_eq!(read(&mut mcp, None), first);
+    assert_eq!(read(&mut mcp, Some("a2")), first);
 }
 
 /// A call from a worktree of a paused repo is not recorded: it is answered as before.
@@ -372,6 +424,25 @@ fn a_call_from_a_paused_repo_is_not_moved() {
     let (text, failed) = mcp.call_id("locate", input, Some("tu-p"));
     assert!(!failed, "{text}");
     assert!(text.starts_with("src/cart.ts:"), "{text}");
+    // Audit 14 C1: the record from the paused repo still names the agent, so `read` keeps its
+    // dedup there, while the call stays in the MCP process's repo.
+    let input = json!({"target": "src/cart.ts:1-3"});
+    let mut answers = Vec::new();
+    for id in ["tu-r1", "tu-r2"] {
+        pre(&home, "s5", None, Some(id), &paused, "read", input.clone());
+        let (text, failed) = mcp.call_id("read", input.clone(), Some(id));
+        assert!(!failed, "{text}");
+        assert!(text.starts_with("src/cart.ts:1-3  ["), "{text}");
+        answers.push(text);
+    }
+    assert!(answers[0].contains("export class Cart"), "{}", answers[0]);
+    assert!(
+        answers[1].ends_with(
+            "already served to this session, unchanged; pass again=true to get it anyway"
+        ),
+        "{}",
+        answers[1]
+    );
     let _ = std::fs::remove_dir_all(paused.parent().unwrap());
 }
 
