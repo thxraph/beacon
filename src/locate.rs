@@ -175,9 +175,10 @@ pub fn qualified(word: &str) -> Option<Qualified<'_>> {
 
 /// The query `text` read as a qualified name, with its parts as terms, unless it is no single
 /// qualified word, a path of the view holds it (`index.ts`, `src\cli.rs`: a file name stays a
-/// path), a part is all digits (`v2.10`, `0.75`, `10.0.1`: a version or a number), or its
-/// parts give no term of 3 or more characters while the word has 3 or more (`v1.2`): those stay
-/// one word, which the text stage looks for as written.
+/// path), a part is all digits (`v1.2`, `v2.10`, `0.75`, `10.0.1`: a version or a number; those
+/// stay one word, which the text stage looks for as written), or its parts give no term. When
+/// the parts give no term of 3 or more characters (`Db.id`, `fs::rm`, `v1.x`), the word, lower
+/// case, is a term too, so the text stage still looks for it as written (audit 14 Q1).
 fn exact_of(text: &str, all: &[File]) -> Option<(Exact, Vec<String>)> {
     let word = one_word(text.trim());
     let q = qualified(word)?;
@@ -191,10 +192,13 @@ fn exact_of(text: &str, all: &[File]) -> Option<(Exact, Vec<String>)> {
     if all.iter().any(|f| f.path.to_lowercase().contains(&lower)) {
         return None;
     }
-    let terms = terms_of(&q.parts.join(" "));
-    let long = |t: &str| t.chars().count() >= 3;
-    if terms.is_empty() || !terms.iter().any(|t| long(t)) && long(word) {
+    let mut terms = terms_of(&q.parts.join(" "));
+    if terms.is_empty() {
         return None;
+    }
+    let long = |t: &str| t.chars().count() >= 3;
+    if !terms.iter().any(|t| long(t)) && long(word) {
+        terms.push(word.to_lowercase());
     }
     Some(((q.parent.map(str::to_string), q.name.to_string()), terms))
 }

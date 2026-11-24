@@ -233,74 +233,71 @@ pub(crate) fn answer(
     Ok(Answer { text, found: true })
 }
 
-/// Longest section, in lines, that stands for the sections inside it that tie with it.
+/// Longest section, in lines, that a branch's line may be while other sections of the branch
+/// are candidates too.
 const SHORT_SECTION: usize = 60;
 
-/// The ranked sections with one line per branch (decision 0011, 2026-11-24): a section and the
-/// sections inside it with the same coverage (`ranked`'s key) give one line, at the place of
-/// the best of them: the section itself when it is at most [`SHORT_SECTION`] lines, else the
-/// one inside with the most evidence of its own (a term in its own heading, then its own
-/// matching lines; audit 14 N3). A section whose own heading holds a term is never folded into
-/// one around it: it heads its own branch.
+/// The ranked sections with one line per branch (decision 0011, 2026-11-24, audit 14 Q2). A
+/// branch is a section and the candidates inside it with the same coverage (`ranked`'s key),
+/// headed by the outermost of them. Each branch gives exactly one line, at the place of its best
+/// ranked section: the section with the most evidence of its own (a term in its own heading,
+/// then the most matching lines of its own, then rank), the head excepted when it is longer than
+/// [`SHORT_SECTION`] lines and the branch has other sections (a long head is never answered whole
+/// in their place). Then no line is listed that contains, or lies inside, a line listed before it.
 fn one_per_branch(ranked: Vec<((usize, usize), Cand)>) -> Vec<Cand> {
     let mut by_file: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, (_, c)) in ranked.iter().enumerate() {
         by_file.entry(c.file).or_default().push(i);
     }
-    let holds = |a: usize, b: usize| {
-        let (a, b) = (&ranked[a].1.section, &ranked[b].1.section);
-        a.start < b.start && b.end <= a.end
-    };
-    // Each section's branch: the nearest section holding it with the same coverage whose own
-    // heading holds a term, else the outermost one with the same coverage, else itself.
-    let root: Vec<usize> = ranked
+    let holds = |a: &StoredSection, b: &StoredSection| a.start < b.start && b.end <= a.end;
+    // Each section's branch head: the outermost section holding it with the same coverage.
+    let head: Vec<usize> = ranked
         .iter()
         .enumerate()
         .map(|(i, (key, c))| {
-            if c.own.0 {
-                return i;
-            }
-            let holders: Vec<usize> = by_file[&c.file]
+            by_file[&c.file]
                 .iter()
                 .copied()
-                .filter(|&j| ranked[j].0 == *key && holds(j, i))
-                .collect();
-            let start = |j: &usize| ranked[*j].1.section.start;
-            let named = holders.iter().filter(|&&j| ranked[j].1.own.0);
-            named
-                .max_by_key(|j| start(j))
-                .or_else(|| holders.iter().min_by_key(|j| start(j)))
-                .copied()
+                .filter(|&j| ranked[j].0 == *key && holds(&ranked[j].1.section, &c.section))
+                .min_by_key(|&j| ranked[j].1.section.start)
                 .unwrap_or(i)
         })
         .collect();
     // Per branch, in rank order: its sections.
     let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (i, &r) in root.iter().enumerate() {
-        members.entry(r).or_default().push(i);
+    for (i, &h) in head.iter().enumerate() {
+        members.entry(h).or_default().push(i);
     }
     let keep: HashMap<usize, usize> = members
         .iter()
-        .map(|(&r, list)| {
-            let s = &ranked[r].1.section;
-            let short = s.end - s.start < SHORT_SECTION;
-            // The first in rank order of those with the most evidence of their own.
-            let best_inside = list
+        .map(|(&h, list)| {
+            let s = &ranked[h].1.section;
+            let long_head = list.len() > 1 && s.end - s.start >= SHORT_SECTION;
+            let best = list
                 .iter()
                 .copied()
-                .filter(|&i| i != r)
-                .rev()
-                .max_by_key(|&i| ranked[i].1.own);
-            (r, if short { r } else { best_inside.unwrap_or(r) })
+                .filter(|&i| !(i == h && long_head))
+                .max_by_key(|&i| (ranked[i].1.own, Reverse(i)))
+                .unwrap_or(h);
+            (h, best)
         })
         .collect();
-    // Each branch's line goes where its best section ranked.
+    // Each branch's line goes where its best ranked section ranked.
     let mut ranked: Vec<Option<Cand>> = ranked.into_iter().map(|(_, c)| Some(c)).collect();
-    let mut out = Vec::new();
+    let mut out: Vec<Cand> = Vec::new();
     let mut done = HashSet::new();
-    for &r in &root {
-        if done.insert(r) {
-            out.extend(ranked[keep[&r]].take());
+    for &h in &head {
+        if !done.insert(h) {
+            continue;
+        }
+        let Some(c) = ranked[keep[&h]].take() else {
+            continue;
+        };
+        let nested = out.iter().any(|k| {
+            k.file == c.file && (holds(&k.section, &c.section) || holds(&c.section, &k.section))
+        });
+        if !nested {
+            out.push(c);
         }
     }
     out

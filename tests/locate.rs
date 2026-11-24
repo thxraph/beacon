@@ -2272,3 +2272,45 @@ fn rust_inline_tests_timing() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Audit 14 Q1: a qualified name whose parts are all short still finds its definition first;
+/// a literal such as `v1.x`, whose parts give no term of 3 or more characters, is still found
+/// as written by the text stage.
+#[test]
+fn a_short_qualified_name_finds_its_definition() {
+    let (dir, repo) = setup(
+        "short-qualified",
+        &[
+            (
+                "src/db.ts",
+                "export class Db {\n  id() {\n    return 1;\n  }\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod fs {\n    pub fn rm(p: &str) {}\n}\n\npub mod io {\n    pub fn ok() -> u8 {\n        1\n    }\n}\n",
+            ),
+            ("src/main.rs", "fn main() {\n    crate::fs::rm(\"a\");\n}\n"),
+            (
+                "src/ver.ts",
+                "export function apiX() {\n  return \"/api/v1.x/items\";\n}\n",
+            ),
+            (
+                "docs/notes.md",
+                "# Notes\n\nDb.id, Db#id, io::ok, fs::rm and v1.x\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for (q, want) in [
+        ("Db.id", "src/db.ts:2-4  Db.id()"),
+        ("Db#id", "src/db.ts:2-4  Db.id()"),
+        ("io::ok", "src/lib.rs:6-8  pub fn io.ok() -> u8"),
+        ("fs::rm", "src/lib.rs:2-2  pub fn fs.rm(p: &str)"),
+        ("v1.x", "src/ver.ts:1-3  function apiX()"),
+    ] {
+        let out = find(&store, &c, q);
+        assert!(first_line(&out).starts_with(want), "{q}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
