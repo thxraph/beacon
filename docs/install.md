@@ -27,19 +27,31 @@ Beacon is one program, `beacon` (`beacon.exe` on Windows), built from this repos
 
    `--locked` builds the dependency versions in `Cargo.lock`, the ones the checks ran with (without it Cargo picks newer ones). The program is now `%USERPROFILE%\.cargo\bin\beacon.exe`.
 
-**Updating on Windows.** A running program cannot be replaced, and every open Claude Code session that uses Beacon runs `beacon serve --mcp` from the installed file. So stop the daemon, move the old file aside, then install:
+**Updating on Windows.** Build, then let the new build install itself ([decision 0053](decisions/0053-upgrade-command.md)):
 
 ```powershell
 cd beacon; git pull
 cargo build --release
+target\release\beacon.exe upgrade --dry-run    # optional: prints the steps, changes nothing
+target\release\beacon.exe upgrade
+```
+
+`beacon upgrade` replaces the program Claude Code's settings run (else `~/.cargo/bin/beacon.exe`; `--to <path>` names another, `--claude-dir` as for `init`), one step per line: it copies `state.db` to `~/.beacon/state-<version>-backup-<date>/` first when the new build moves it to a new version (one way: older builds then refuse it), stops the daemon, deletes the `beacon.old*.exe` files no process still runs, renames the installed `beacon.exe` to the first free `beacon.old.exe`, `beacon.old2.exe`, ... (a running program cannot be replaced, and every open Claude Code session runs `beacon serve --mcp` from it, but it can be renamed), copies itself in, runs the installed program once (the antivirus scans a new program at its first start, [decision 0049](decisions/0049-hook-start-up.md)), starts the daemon with its page at its old address when `beacon ui` was ever run, prints `beacon doctor`'s lines, starts re-indexing every listed repo in the background when the index format changed, and prints the versions installed before and now. If the installed program does not run (an antivirus quarantine, for example), it puts the old one back, starts it, and fails saying so. Before any step it refuses: a `BEACON_HOME` that names another folder than `~/.beacon` (run it without one; the installed program serves your own home), a `--to` that is a folder or not a file named `beacon.exe`, settings it cannot read or that run Beacon by a command that is not an absolute path (name the program with `--to`), installing over itself, and a `state.db` newer than the build (go back to the newer build, or restore a backup first).
+
+Before and after an update, [upgrading.md](upgrading.md) says what to check and what changes for your version. Clients compare the program file's stamp, so running sessions switch to the new daemon on their next call. An update may change the hooks Beacon installs; when doctor names them, run `beacon init` in a repo (since decision 0044, the `PreToolUse` matcher also covers Beacon's own tools).
+
+By hand, the fallback (for example to install a build that has no `upgrade` command):
+
+```powershell
 beacon daemon --stop
 $b = "$env:USERPROFILE\.cargo\bin"
 Rename-Item "$b\beacon.exe" "beacon.old.exe"     # allowed while sessions still run it
 Copy-Item target\release\beacon.exe "$b\beacon.exe"
 beacon ui --no-open                              # starts the new daemon and its page
+beacon doctor
 ```
 
-Before and after an update, [upgrading.md](upgrading.md) says what to check and what changes for your version. Delete `beacon.old.exe` once the sessions that started before the update have ended (Windows refuses while one still runs it; if one already exists, delete it or pick another name). Clients compare the program file's stamp, so running sessions switch to the new daemon on their next call. Each update may change the index format; the index then rebuilds itself on the next call in each repo (`beacon repo sync <folder>` does it now). An update may also change the hooks Beacon installs; run `beacon doctor` after it, and `beacon init` in a repo when it names it (since decision 0044, the `PreToolUse` matcher also covers Beacon's own tools).
+Copy `state.db` aside first when the new build moves it to a new version ([upgrading.md](upgrading.md)), delete `beacon.old.exe` once the sessions that started before the update have ended (Windows refuses while one still runs it; if one already exists, delete it or pick another name), and run `beacon repo sync <folder>` per repo after an index format change, or let each index rebuild on its first call.
 
 **The firewall.** The page that `beacon ui` serves also answers other computers on the local network, read-only. Windows Defender Firewall drops them until a rule allows the port; [ui.md](ui.md#on-the-lan) has the command to run as administrator. Nothing else needs a rule: the daemon's own connection is a local named pipe.
 
@@ -64,11 +76,11 @@ Before and after an update, [upgrading.md](upgrading.md) says what to check and 
 
    The program is now `~/.cargo/bin/beacon`.
 
-**Updating on Linux.** Linux can replace a running program, so `git pull`, `beacon daemon --stop` and `cargo install --locked --path .` are enough; open sessions keep the old file until they end, and their next call starts the new daemon. Run `beacon status` once afterwards and see [upgrading.md](upgrading.md) for what changes with your version. The page: with no firewall in the way it answers other computers on the private network read-only (only private addresses and this machine's own links count as the LAN, so a machine with a public address does not serve it to the internet); with `ufw`, `sudo ufw allow <port>/tcp` opens the port `beacon ui` prints.
+**Updating on Linux.** `git pull`, `cargo build --release`, then `target/release/beacon upgrade` (`--dry-run` first to see the steps), as on Windows. The old program is kept as `~/.cargo/bin/beacon.old` (one, replaced at the next upgrade) so you can go back; open sessions keep running the old file until they end, and their next call uses the new daemon. By hand: `beacon daemon --stop`, `cargo install --locked --path .`, `beacon doctor`, with the same care for `state.db` and the index. See [upgrading.md](upgrading.md) for what changes with your version. The page: with no firewall in the way it answers other computers on the private network read-only (only private addresses and this machine's own links count as the LAN, so a machine with a public address does not serve it to the internet); with `ufw`, `sudo ufw allow <port>/tcp` opens the port `beacon ui` prints.
 
 ### Without installing
 
-`cargo build --release` alone gives `target/release/beacon` (`beacon.exe` on Windows). It works, called by its full path, but then `init` registers that path: a later build in the checkout replaces the program sessions are running (on Windows the build fails while one runs it), and moving the checkout breaks the registration until `beacon init` is run again.
+`cargo build --release` alone gives `target/release/beacon` (`beacon.exe` on Windows). A program under a `target/debug` or `target/release` folder refuses your own Beacon home ([decision 0053](decisions/0053-upgrade-command.md)): every command but `upgrade`, `--version` and `help` fails with one line saying so, and its hooks do nothing, unless `BEACON_HOME` names another folder (an absolute path). This keeps a development build from replacing your daemon or moving `state.db` to a version the installed build refuses. So run it with a scratch `BEACON_HOME` (section 2), or install it with `beacon upgrade`; registering it with `init` works only with `BEACON_HOME` set in Claude Code's environment too, and a later build in the checkout then replaces the program sessions are running (on Windows the build fails while one runs it).
 
 ## 2. Try it against a throwaway folder first
 

@@ -4,12 +4,28 @@
 //! page's listener on every address (IPv6 and IPv4) that nothing else can share, the machine's
 //! name, its interfaces' addresses and on-link prefixes, and the firewall rules `beacon doctor`
 //! reads; and, for `beacon init`'s CLAUDE.md step,
-//! a file's hard-link count.
+//! a file's hard-link count; whether paths are compared without regard to case; and, for
+//! `beacon upgrade`, the command that moves one file over another.
 
 use anyhow::{Result, bail};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Whether the system compares file paths without regard to case (Windows), for paths that do
+/// not exist and so cannot be compared canonical.
+pub const PATHS_IGNORE_CASE: bool = cfg!(windows);
+
+/// The command that moves `from` over the existing file `to` in this system's usual shell, for
+/// a line `beacon upgrade` prints: PowerShell's `Move-Item -Force` on Windows (its `mv` refuses
+/// a target that exists), `mv -f` elsewhere.
+pub fn replace_command(from: &Path, to: &Path) -> String {
+    let (from, to) = (from.display(), to.display());
+    match cfg!(windows) {
+        true => format!("Move-Item -Force \"{from}\" \"{to}\""),
+        false => format!("mv -f \"{from}\" \"{to}\""),
+    }
+}
 
 /// How many names (hard links) the file of `meta` has. On Linux the system says; Windows
 /// behaviour is left as it was, so there it is 1.

@@ -46,7 +46,8 @@ pub fn needs_restart(daemon: &ExeStamp, own: &ExeStamp) -> bool {
 
 impl Client {
     /// Connects to the home's daemon, starting one from the current executable if none is
-    /// running, and replacing it if it runs an older build.
+    /// running, and replacing it if it runs an older build; in the user's own home only when it
+    /// runs from the same program file, else an error.
     pub fn connect(home: &Path) -> Result<Client> {
         Client::connect_exe(home, &own_exe()?)
     }
@@ -62,6 +63,21 @@ impl Client {
             .context("the daemon's ping has no exe_stamp")?;
         if !needs_restart(&theirs, &own) {
             return Ok(client);
+        }
+        // The user's own home is served by the installed program: a client run from another file
+        // (a build under `target/`, a copy) never replaces its daemon (decision 0053). A daemon
+        // too old to say its file is replaced as before.
+        if let Some(theirs) = ping["exe"].as_str()
+            && crate::home::is_users(home)
+            && !crate::home::same_path(Path::new(theirs), exe)
+        {
+            bail!(
+                "the Beacon daemon for {} runs {theirs}, another program file than this one ({}); \
+                 only a client of the same file replaces it: stop it first with `beacon daemon \
+                 --stop`, or give this one a scratch BEACON_HOME",
+                home.display(),
+                exe.display()
+            );
         }
         // Another client may be replacing it too; either way, wait for the old process to
         // exit. Its name can be free before that (on Linux as soon as it stops listening),
@@ -151,6 +167,35 @@ impl Client {
         }
         Ok(resp["result"].take())
     }
+}
+
+/// Asks the home's daemon, if one runs, to stop, and waits up to 15 seconds for it to exit; the
+/// line `beacon daemon --stop` prints, and whether no daemon runs any more.
+pub fn stop(home: &Path) -> Result<(String, bool)> {
+    let Some(mut c) = Client::connect_existing(home)? else {
+        return Ok((
+            format!("no Beacon daemon is running for {}", home.display()),
+            true,
+        ));
+    };
+    let pid = c.call("ping", Value::Null)?["pid"].as_u64();
+    c.call("shutdown", Value::Null)?;
+    // It exits once its requests in progress have ended.
+    if pid.is_none_or(|p| process_exited(p as u32)) {
+        return Ok((
+            format!("stopped the Beacon daemon for {}", home.display()),
+            true,
+        ));
+    }
+    Ok((
+        format!(
+            "asked the Beacon daemon for {} to stop; it is still finishing requests after 15 \
+             seconds (pid {})",
+            home.display(),
+            pid.unwrap_or_default()
+        ),
+        false,
+    ))
 }
 
 /// Waits up to 15 seconds for the process `pid` to exit; false if it still runs.

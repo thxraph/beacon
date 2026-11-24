@@ -80,6 +80,9 @@ fn suite(name: &str, request: &str, on_args: &str) -> PathBuf {
 
 fn bench(suite: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_beacon"))
+        // A build under target/ needs a home that is not the user's (decision 0053); bench
+        // never creates it.
+        .env("BEACON_HOME", suite.join("beacon-home"))
         .arg("bench")
         .arg("--suite")
         .arg(suite)

@@ -87,6 +87,8 @@ struct State {
     log: PathBuf,
     started: Instant,
     stamp: ExeStamp,
+    /// The program file it was started from, as it was named then (decision 0053).
+    exe: PathBuf,
     handler: Box<Handler>,
     gate: Arc<Gate>,
 }
@@ -120,6 +122,7 @@ pub fn run(
         log,
         started: Instant::now(),
         stamp: ExeStamp::current()?,
+        exe: std::env::current_exe()?,
         handler: Box::new(handler),
         gate,
     });
@@ -252,6 +255,7 @@ fn respond(state: &State, line: &str) -> Option<(Value, bool)> {
             "pid": std::process::id(),
             "uptime_seconds": state.started.elapsed().as_secs(),
             "exe_stamp": state.stamp,
+            "exe": state.exe.to_string_lossy(),
             "version": env!("CARGO_PKG_VERSION"),
         })),
         method => (state.handler)(method, params),

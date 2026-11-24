@@ -245,6 +245,22 @@ pub enum Command {
         #[arg(long)]
         claude_dir: Option<PathBuf>,
     },
+    /// Installs this build over the installed Beacon: backs up state.db when this build moves it
+    /// to a new version, stops the daemon, keeps the old program aside, starts the new daemon and
+    /// runs doctor
+    Upgrade {
+        /// The program file to replace. Default: the one Claude Code's settings run, else
+        /// ~/.cargo/bin/beacon
+        #[arg(long, value_name = "PATH")]
+        to: Option<PathBuf>,
+        /// The Claude Code configuration folder whose settings name the installed program, and
+        /// that doctor checks, as for `beacon init`
+        #[arg(long)]
+        claude_dir: Option<PathBuf>,
+        /// Print the steps without doing them
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Runs the stdio MCP process an agent session starts
     Serve {
         #[arg(long, required = true)]

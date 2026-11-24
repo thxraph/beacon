@@ -43,11 +43,7 @@ fn main() {
             use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
             // Asked for JSON: bad arguments are the contract's `invalid` answer, also when one is
             // not Unicode (tenth audit J4).
-            let json = std::env::args_os()
-                .skip(1)
-                .take_while(|a| a != "--")
-                .any(|a| a == "--json");
-            if json && !matches!(e.kind(), DisplayHelp | DisplayVersion) {
+            if asks_json() && !matches!(e.kind(), DisplayHelp | DisplayVersion) {
                 let text = e.to_string();
                 let first = text.lines().next().unwrap_or_default();
                 emit(beacon::json::error(
@@ -58,6 +54,17 @@ fn main() {
             e.exit()
         }
     };
+    // A build under `target/` refuses the user's own home (decision 0053); the hooks stay
+    // silent instead (their `home::dir` fails), and `upgrade` is how such a build installs.
+    if !matches!(cli.command, Command::Upgrade { .. } | Command::Hook { .. })
+        && let Err(e) = beacon::home::guard()
+    {
+        if asks_json() {
+            emit(beacon::json::error(Code::Failed, format!("{e:#}")));
+        }
+        eprintln!("beacon: {e:#}");
+        std::process::exit(1);
+    }
     match cli.command {
         Command::Init {
             claude_dir,
@@ -293,6 +300,18 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Command::Upgrade {
+            to,
+            claude_dir,
+            dry_run,
+        } => exit_on_error(
+            "upgrade",
+            beacon::upgrade::run(&beacon::upgrade::Options {
+                to,
+                claude_dir,
+                dry_run,
+            }),
+        ),
         Command::Serve { .. } => {
             exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve))
         }
@@ -308,6 +327,14 @@ fn main() {
         Command::Ui { no_open } => exit_on_error("ui", ui(no_open)),
         Command::Daemon { stop } => exit_on_error("daemon", daemon(stop)),
     }
+}
+
+/// Whether the command line asks for JSON (`--json` before any `--`).
+fn asks_json() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .take_while(|a| a != "--")
+        .any(|a| a == "--json")
 }
 
 /// Prints one JSON answer and exits: 1 for an error answer, else 0.
@@ -524,24 +551,7 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
             move || beacon::ui::resume(&page),
         );
     }
-    match beacon::client::Client::connect_existing(&home)? {
-        Some(mut c) => {
-            let pid = c.call("ping", serde_json::Value::Null)?["pid"].as_u64();
-            c.call("shutdown", serde_json::Value::Null)?;
-            // It exits once its requests in progress have ended.
-            if pid.is_none_or(|p| beacon::client::process_exited(p as u32)) {
-                println!("stopped the Beacon daemon for {}", home.display());
-            } else {
-                println!(
-                    "asked the Beacon daemon for {} to stop; it is still finishing requests \
-                     after 15 seconds (pid {})",
-                    home.display(),
-                    pid.unwrap_or_default()
-                );
-            }
-        }
-        None => println!("no Beacon daemon is running for {}", home.display()),
-    }
+    println!("{}", beacon::client::stop(&home)?.0);
     Ok(())
 }
 
