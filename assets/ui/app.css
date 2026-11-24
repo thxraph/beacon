@@ -208,8 +208,6 @@ td.bar svg { width: 100%; height: 10px; display: block; }
 .seg button + button { border-left: none; }
 .seg button[aria-pressed="true"], .gbar > button[aria-pressed="true"] { border-color: var(--accent); background: #2c2414; }
 .table-scroll { max-height: 320px; overflow: auto; }
-ul.attention li { padding: 6px 0; border-bottom: 1px solid var(--row); }
-ul.attention li:last-child { border-bottom: none; }
 .controls { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
 
 /* Savings: the hero beam, the read gate's flow, the tools. */
@@ -417,4 +415,41 @@ html.gfull.glists .gside { position: fixed; top: 0; right: 0; bottom: 0; z-index
   html.gfull.glists .gtop, html.gfull.glists .gtop + p, html.gfull.glists .goverlay, html.gfull.glists .gcanvas.is3d .g3d-note { max-width: calc(100vw - 16px); }
   html.gfull.glists .gbar { margin-right: 8px; }
   html.gfull.glists .gside { position: relative; inset: auto; grid-area: 2 / 1 / 5 / 2; width: auto; min-height: 0; margin: 8px 8px 8px; border: 1px solid var(--border); }
+}
+
+/* Repos: Needs attention (decision 0052). A strip with a coloured left edge, square corners,
+   a square icon box per line and its fix at the right; only this card's own classes (att-). */
+.att-card { border-left: 3px solid var(--warn); border-radius: 0; }
+.att-card button, .att-card .att-icon { border-radius: 0; }
+.att-head { align-items: center; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.att-title { display: flex; align-items: baseline; gap: 8px; }
+.att-count { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.att-sum { font-size: 12px; color: var(--muted); }
+.att-head .end { display: flex; align-items: center; gap: 10px; }
+.att-list { list-style: none; margin: 0; padding: 0; }
+.att-list > li { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 10px 18px; border-bottom: 1px solid var(--row); }
+.att-list > li:last-child { border-bottom: none; }
+.att-list > li.att-clear { display: block; color: var(--good); }
+.att-list > li.att-done { background: rgba(63, 191, 127, 0.07); }
+.att-icon { width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid; font: 600 12px var(--mono); }
+.att-warn .att-icon { color: var(--warn); border-color: rgba(224, 161, 58, 0.6); background: rgba(224, 161, 58, 0.1); }
+.att-bad .att-icon { color: #f08a84; border-color: rgba(232, 98, 92, 0.6); background: rgba(232, 98, 92, 0.1); }
+.att-info .att-icon { color: var(--link); border-color: rgba(91, 156, 240, 0.6); background: rgba(91, 156, 240, 0.1); }
+.att-done .att-icon { color: var(--good); border-color: rgba(63, 191, 127, 0.6); background: rgba(63, 191, 127, 0.12); }
+.att-text { min-width: 0; }
+.att-text strong { font-weight: 600; }
+.att-msg { color: var(--secondary); overflow-wrap: anywhere; }
+.att-hint { display: block; margin-top: 3px; font-size: 12px; color: var(--muted); }
+.att-cmd { display: block; margin-top: 3px; font-family: var(--mono); font-size: 11px; color: var(--faint); overflow-wrap: anywhere; }
+.att-error { margin: 4px 0 0; font-size: 12px; color: var(--warn); white-space: pre-wrap; }
+.att-error:empty { display: none; }
+.att-act { display: flex; gap: 6px; align-items: center; justify-self: end; }
+.att-state { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--secondary); white-space: nowrap; }
+.att-state.att-ok { color: var(--good); }
+.att-foot { margin: 0; padding: 8px 18px; border-top: 1px solid var(--border); font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.att-plan { margin: 6px 0 10px; padding-left: 18px; }
+.att-plan li { margin: 4px 0; }
+@media (max-width: 600px) {
+  .att-list > li { grid-template-columns: 30px minmax(0, 1fr); }
+  .att-act { grid-column: 2; justify-self: start; }
 }

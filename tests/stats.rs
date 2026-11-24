@@ -1008,6 +1008,240 @@ fn contents_the_profile_never_indexes_are_counted_apart_and_need_no_attention() 
     assert_eq!(v["attention"], json!([]));
 }
 
+/// Writes `big/` with one file more than the limit into `repo`, untracked.
+fn big_folder(repo: &Path) {
+    for i in 0..=beacon::git::UNTRACKED_FOLDER_LIMIT {
+        write(repo, &format!("big/f{i}.txt"), "x\n");
+    }
+}
+
+fn index(ops: &Ops, root: &Path) {
+    ops.handle("index", json!({"cwd": root.to_string_lossy()}))
+        .unwrap();
+}
+
+fn attention(ops: &Ops) -> Vec<Value> {
+    let v = ops.handle("stats.overview", json!({})).unwrap();
+    v["attention"].as_array().unwrap().clone()
+}
+
+/// The root of a worktree as Beacon stores it: the folder's identity with `/`.
+fn root_of(path: &Path) -> String {
+    beacon::git::discover(path).unwrap().root
+}
+
+/// Decision 0052 (2026-11-24): each line of Needs attention says what fixes it, as daemon
+/// steps with the command that does the same; running the steps clears every line, and
+/// nothing is written into the repo.
+#[test]
+fn attention_items_carry_their_fix_and_the_fixes_clear_them() {
+    let (dir, home) = folder("stats", "fixes");
+    let shop = repo(&dir, "shop");
+    let linked = dir.join("shop-linked");
+    git(&shop, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let old = repo(&dir, "old");
+    big_folder(&shop);
+    let ops = Ops::open(&home).unwrap();
+    for root in [&shop, &linked, &old] {
+        index(&ops, root);
+    }
+    // A second walk: the left-out folder now has a proof, which the fix must not trust.
+    index(&ops, &shop);
+    let (shop_root, linked_root) = (root_of(&shop), root_of(&linked));
+    std::fs::remove_dir_all(&linked).unwrap();
+    std::fs::remove_dir_all(&old).unwrap();
+
+    let items = attention(&ops);
+    let kinds: Vec<&str> = items.iter().map(|a| a["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["folder_gone", "worktree_gone", "left_out"],
+        "{items:?}"
+    );
+    let shop_dir = items[2]["repo"].as_str().unwrap().to_string();
+    let gone = &items[0];
+    assert_eq!(gone["name"], json!("old"));
+    assert_eq!(
+        gone["text"],
+        json!(format!(
+            "The folder of old is gone ({}).",
+            gone["repo"].as_str().unwrap()
+        ))
+    );
+    assert_eq!(
+        gone["fix"],
+        json!([{"method": "repo.remove", "params": {"repo": gone["repo"]},
+                "command": "beacon repo remove old"}])
+    );
+    let wt = &items[1];
+    assert_eq!(wt["root"], json!(linked_root));
+    assert_eq!(
+        wt["fix"],
+        json!([{"method": "repo.forget", "params": {"root": linked_root},
+                "command": format!("beacon repo forget {linked_root}")}])
+    );
+    let left = &items[2];
+    assert_eq!(
+        (&left["root"], &left["folder"]),
+        (&json!(shop_root), &json!("big"))
+    );
+    assert_eq!(
+        left["fix"],
+        json!([
+            {"method": "repo.exclude", "params": {"repo": shop_dir, "never": ["big/**"]},
+             "command": "beacon repo exclude shop --never \"big/**\""},
+            {"method": "repo.sync", "params": {"root": shop_root},
+             "command": format!("beacon repo sync {shop_root}")},
+        ])
+    );
+    let text = beacon::stats::render(
+        "stats.overview",
+        &ops.handle("stats.overview", json!({})).unwrap(),
+    );
+    assert!(
+        text.contains("\n  fix: beacon repo exclude shop --never \"big/**\"; beacon repo sync "),
+        "{text}"
+    );
+
+    // Contents still to index: one `repo.sync` per worktree that holds them.
+    let conn = Connection::open(home.join("index.db")).unwrap();
+    conn.execute(
+        "UPDATE blob SET state = 0 WHERE id = (SELECT MIN(id) FROM blob WHERE state = 1)",
+        [],
+    )
+    .unwrap();
+    let items = attention(&ops);
+    // `old` holds the same contents, but its folder is gone: nothing to sync there.
+    let pending = |name: &str| {
+        items
+            .iter()
+            .find(|a| a["kind"] == json!("pending") && a["name"] == json!(name))
+            .unwrap()
+    };
+    assert_eq!(pending("old")["fix"], Value::Null);
+    let pending = pending("shop");
+    assert_eq!(
+        pending["text"],
+        json!("1 contents of shop are still to index; the next call in it indexes them.")
+    );
+    assert_eq!(
+        pending["fix"],
+        json!([{"method": "repo.sync", "params": {"root": shop_root},
+                "command": format!("beacon repo sync {shop_root}")}])
+    );
+    conn.execute("UPDATE blob SET state = 1 WHERE state = 0", [])
+        .unwrap();
+
+    let status = git(
+        &shop,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    );
+    // One fix at a time, from a fresh answer each time: a fix's prune also drops every other
+    // worktree whose folder is gone, so a line can go with another's fix.
+    for _ in 0..3 {
+        let Some(item) = attention(&ops).into_iter().next() else {
+            break;
+        };
+        for step in item["fix"].as_array().unwrap() {
+            let (method, params) = (step["method"].as_str().unwrap(), step["params"].clone());
+            ops.handle(method, params)
+                .unwrap_or_else(|e| panic!("{method}: {e:#}"));
+        }
+    }
+    assert_eq!(attention(&ops), Vec::<Value>::new());
+    // The exclusion went to the home profile; the repo holds what it held.
+    let profiles: Vec<String> = std::fs::read_dir(home.join("profiles"))
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        profiles.iter().any(|p| p.contains("\"big/**\"")),
+        "{profiles:?}"
+    );
+    assert!(!shop.join(".beacon.toml").exists());
+    assert_eq!(
+        git(
+            &shop,
+            &["status", "--porcelain", "--untracked-files=normal"]
+        ),
+        status
+    );
+    let worktrees = ops
+        .handle("repo.worktrees", json!({"repo": shop_dir}))
+        .unwrap();
+    assert_eq!(
+        worktrees["worktrees"][0]["left_out"],
+        json!([]),
+        "{worktrees}"
+    );
+}
+
+/// Decision 0013's lookup order: when the profile that applies is the repo's own `.beacon.toml`,
+/// a left-out folder gets no fix (Beacon never writes into the repo, and a home copy would hide
+/// the in-repo file from then on) and says why; with a home profile it gets its fix.
+#[test]
+fn a_left_out_folder_under_an_in_repo_profile_has_no_fix() {
+    let (dir, home) = folder("stats", "in-repo-profile");
+    let tools = repo(&dir, "tools");
+    std::fs::write(tools.join(".beacon.toml"), "[exclude]\nsearch = []\n").unwrap();
+    big_folder(&tools);
+    let ops = Ops::open(&home).unwrap();
+    index(&ops, &tools);
+    let items = attention(&ops);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["kind"], json!("left_out"));
+    assert_eq!(items[0]["fix"], Value::Null);
+    let text = items[0]["text"].as_str().unwrap();
+    assert!(
+        text.ends_with(
+            " Its profile is the repo's own .beacon.toml, which Beacon does not change; add big/** to its never_index to keep the folder out."
+        ),
+        "{text}"
+    );
+
+    let common = items[0]["repo"].as_str().unwrap();
+    write(
+        &home,
+        "profiles/tools.toml",
+        &format!("[repo]\npath = \"{common}\"\n"),
+    );
+    let items = attention(&ops);
+    let fix = items[0]["fix"].as_array().unwrap();
+    assert_eq!(fix[0]["method"], json!("repo.exclude"), "{items:?}");
+    assert!(!items[0]["text"].as_str().unwrap().contains(".beacon.toml"));
+}
+
+/// Decision 0023 (2026-11-24): a profile change drops the proofs of the left-out folders, so a
+/// folder `never_index` now covers inside one is no longer counted at the next walk, and a
+/// covered folder is not reported at all.
+#[test]
+fn never_index_covering_part_of_a_left_out_folder_counts_it_again() {
+    let (dir, home) = folder("stats", "cover-inside");
+    let shop = repo(&dir, "shop");
+    for i in 0..600 {
+        write(&shop, &format!("copies/a/f{i}.txt"), "x\n");
+    }
+    write(&shop, "copies/b/one.txt", "x\n");
+    let ops = Ops::open(&home).unwrap();
+    index(&ops, &shop);
+    index(&ops, &shop);
+    let items = attention(&ops);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["folder"], json!("copies"));
+    let common = items[0]["repo"].as_str().unwrap().to_string();
+    write(
+        &home,
+        "profiles/shop.toml",
+        &format!("[repo]\npath = \"{common}\"\n[exclude]\nnever_index = [\"copies/a/**\"]\n"),
+    );
+    index(&ops, &shop);
+    assert_eq!(attention(&ops), Vec::<Value>::new());
+    let status = ops
+        .handle("status", json!({"cwd": shop.to_string_lossy()}))
+        .unwrap();
+    assert!(!status.as_str().unwrap().contains("left out"), "{status}");
+}
+
 /// The ledger's `repo` and `worktree` are empty for a call that failed before a repo was found
 /// (a `read` from a folder in no repo): every `stats.*` method and the ledger report still
 /// answer, and such a call is in no repo's figures.

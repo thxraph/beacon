@@ -111,12 +111,25 @@ pub struct Loaded {
     pub profile: Profile,
     search: GlobSet,
     never: GlobSet,
+    /// The folder part `<glob>` of each `never_index` pattern `<glob>/**`, and `**` for `**`.
+    never_folders: GlobSet,
 }
 
 impl Loaded {
     /// Whether the file's content must never be read, indexed or returned.
     pub fn never_indexed(&self, path: &str) -> bool {
         self.never.is_match(path)
+    }
+
+    /// Whether `never_index` covers the repo-relative folder as a whole: a pattern `<glob>/**`
+    /// (or `**`) whose `<glob>` matches the folder or a folder above it, so nothing under it is
+    /// ever read. The sync does not walk or count such an untracked folder (decision 0023).
+    pub fn never_covers(&self, folder: &str) -> bool {
+        folder
+            .match_indices('/')
+            .map(|(i, _)| &folder[..i])
+            .chain([folder])
+            .any(|f| self.never_folders.is_match(f))
     }
 
     /// Whether `locate` must leave the file out.
@@ -170,10 +183,20 @@ pub fn parse(file: &Path) -> Result<Loaded> {
 pub fn from_text(file: &Path, text: &str) -> Result<Loaded> {
     let what = || ProfileError(file.to_path_buf());
     let profile: Profile = toml::from_str(text).with_context(what)?;
+    let folders: Vec<String> = profile
+        .exclude
+        .never_index
+        .iter()
+        .filter_map(|p| match p.strip_suffix("/**") {
+            Some(f) if !f.is_empty() => Some(f.to_string()),
+            _ => (p == "**").then(|| p.clone()),
+        })
+        .collect();
     Ok(Loaded {
         file: file.to_path_buf(),
         search: glob_set(&profile.exclude.search).with_context(what)?,
         never: glob_set(&profile.exclude.never_index).with_context(what)?,
+        never_folders: glob_set(&folders).with_context(what)?,
         profile,
     })
 }

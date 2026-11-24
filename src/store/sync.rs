@@ -23,18 +23,20 @@ pub struct SyncStats {
 
 /// Brings the worktree's view up to date with git, in one transaction.
 pub fn sync(store: &mut Store, checkout: &Checkout) -> Result<SyncStats> {
-    sync_except(store, checkout, &|_| false, true)
+    sync_except(store, checkout, &|_| false, &|_| false, true)
 }
 
 /// Like [`sync`], but a modified or untracked file whose path `never` accepts is not read and
-/// gets no overlay row. Without `walk`, unless the git index changed since the last sync (a
-/// checkout, reset, merge, add or `rm --cached` may leave untracked files), the untracked files
-/// are not looked for: those of the last sync are kept while they are still there, and so are
-/// its left-out folders (decision 0047).
+/// gets no overlay row, and an untracked folder `covered` accepts is not walked, counted or left
+/// out (the profile's `never_index` covers it whole). Without `walk`, unless the git index
+/// changed since the last sync (a checkout, reset, merge, add or `rm --cached` may leave
+/// untracked files), the untracked files are not looked for: those of the last sync are kept
+/// while they are still there, and so are its left-out folders (decision 0047).
 pub fn sync_except(
     store: &mut Store,
     checkout: &Checkout,
     never: &dyn Fn(&str) -> bool,
+    covered: &dyn Fn(&str) -> bool,
     walk: bool,
 ) -> Result<SyncStats> {
     let mut lap = crate::trace::Lap::start();
@@ -132,12 +134,19 @@ pub fn sync_except(
     let walk = walk || index_reread;
     let overlay = if walk {
         let proofs = store.proofs.remove(&wt).unwrap_or_default();
-        let overlay = git::overlay_with(checkout, never, &known, &proofs, None)?;
+        let overlay = git::overlay_with(checkout, never, covered, &known, &proofs, None)?;
         store.proofs.insert(wt, overlay.proofs.clone());
         overlay
     } else {
         let kept: Vec<String> = old.iter().map(|r| r.0.clone()).collect();
-        let mut overlay = git::overlay_with(checkout, never, &known, &HashMap::new(), Some(&kept))?;
+        let mut overlay = git::overlay_with(
+            checkout,
+            never,
+            covered,
+            &known,
+            &HashMap::new(),
+            Some(&kept),
+        )?;
         overlay.left_out.clone_from(&old_left_out);
         overlay
     };
