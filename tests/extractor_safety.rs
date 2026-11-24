@@ -1,7 +1,8 @@
 //! The safety net under every extractor (decision 0041, 2026-11-24): what each returns passes
 //! `index::check` on every fixture of `tests/fixtures/`, and deep nesting of each grammar's own
 //! nestable constructs, 3,000, 6,000 and 20,000 levels, neither crashes nor takes more than
-//! linear time, and leaves the content its text row only (`index::MAX_DEPTH`). A new language
+//! linear time, and leaves the content its text row only (`index::MAX_DEPTH`); as deep as the
+//! limit allows, each is extracted on a 2 MB stack in linear time. A new language
 //! adds its fixtures and its rows to `deep_cases`; the first two tests fail until it does.
 
 mod common;
@@ -209,24 +210,99 @@ fn every_language_has_deep_cases() {
 }
 
 /// The time of extracting `src` at `path` (and splitting it into sections when it is
-/// Markdown), with what was extracted checked.
-fn timed(name: &str, path: &str, src: &str) -> (Duration, index::Extracted) {
+/// Markdown), with what was extracted checked, and the sections.
+fn timed(name: &str, path: &str, src: &str) -> (Duration, index::Extracted, Vec<md::Section>) {
     let started = Instant::now();
     let got = Extractor::default().extract(path, src.as_bytes());
-    if md::is_markdown(path) {
-        md::sections(src);
-    }
+    let sections = if md::is_markdown(path) {
+        md::sections(src)
+    } else {
+        Vec::new()
+    };
     let took = started.elapsed();
     if let Err(broken) = index::check(&got, src.as_bytes()) {
         panic!("{name}: {broken}");
     }
-    (took, got)
+    (took, got, sections)
 }
 
-/// The deep cases of the languages named, at 3,000, 6,000 and 20,000 levels: no crash on the
-/// test thread's stack, the check passes, time grows linearly (20,000 levels take at most ten
-/// times as long as 3,000, where quadratic time would take 44 times, plus half a second for a
-/// busy machine), and a tree deeper than `MAX_DEPTH` gives nothing.
+/// A definition of `after` in the language of `path`, put after a deep input.
+fn after(path: &str) -> &'static str {
+    match path.rsplit_once('.').unwrap().1 {
+        "rs" => "\nfn after() {}\n",
+        "py" => "\ndef after():\n    pass\n",
+        "php" => "\nfunction after() {}\n",
+        "sh" => "\nafter() { true; }\n",
+        "sql" => "\nCREATE TABLE after (id int);\n",
+        "md" => "\n# after\n",
+        _ => "\nfunction after() {}\n",
+    }
+}
+
+/// The case's text at `n` levels with `after` after it.
+fn with_after(path: &str, text: fn(usize) -> String, n: usize) -> String {
+    format!("{}{}", text(n), after(path))
+}
+
+/// The most levels of a case whose tree is still within `MAX_DEPTH`, by bisection: within at
+/// that many, over at one more.
+fn deepest_within(path: &str, text: fn(usize) -> String) -> usize {
+    let mut ex = Extractor::default();
+    let over =
+        |ex: &mut Extractor, n: usize| ex.is_too_deep(path, with_after(path, text, n).as_bytes());
+    let (mut lo, mut hi) = (1, MAX_DEPTH);
+    assert!(!over(&mut ex, lo) && over(&mut ex, hi), "{path}");
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if over(&mut ex, mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lo
+}
+
+/// The best of three times of extracting the case at `n` levels, on a thread with a 2 MB stack
+/// (rayon's and the daemon's), with `after` found.
+fn extracted_on_2_mb(
+    name: &'static str,
+    path: &'static str,
+    text: fn(usize) -> String,
+    n: usize,
+) -> Duration {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let src = with_after(path, text, n);
+            let mut best = Duration::MAX;
+            for _ in 0..3 {
+                let (took, got, _) = timed(name, path, &src);
+                assert!(
+                    got.symbols.iter().any(|s| s.name == "after"),
+                    "{name} at {n} levels: {:?}",
+                    got.symbols
+                );
+                best = best.min(took);
+            }
+            best
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// The deep cases of the languages named.
+///
+/// Over the limit, at 3,000, 6,000 and 20,000 levels: no crash on the test thread's stack, the
+/// check passes, a tree deeper than `MAX_DEPTH` gives nothing, and the time, which is then the
+/// parse and the depth pass (and Markdown's sections), grows linearly (20,000 levels at most ten
+/// times 3,000, where quadratic time would take 44 times, plus half a second for a busy
+/// machine). Markdown's sections are all there.
+///
+/// Within the limit: at the most levels whose tree is within `MAX_DEPTH`, the extractor runs on
+/// a 2 MB stack and finds `after`, and takes at most six times as long as at a third of those
+/// levels (three times for linear time, nine for quadratic), plus 100 ms.
 fn deep_inputs_are_safe(languages: &[&str]) {
     let mut ran = 0;
     for (name, path, text) in deep_cases() {
@@ -236,17 +312,46 @@ fn deep_inputs_are_safe(languages: &[&str]) {
         ran += 1;
         let mut times = Vec::new();
         for n in [3_000, 6_000, 20_000] {
-            let (took, got) = timed(name, path, &text(n));
+            let (took, got, sections) = timed(name, path, &text(n));
             assert_eq!(
                 got,
                 index::Extracted::default(),
                 "{name} at {n} levels is deeper than {MAX_DEPTH} and gives nothing"
             );
+            match name {
+                "Markdown sections" => {
+                    assert_eq!(sections.len(), n, "{name}");
+                    let last = sections.last().unwrap();
+                    // Level 1 every sixth heading: the last one's trail starts there.
+                    let top = n - 1 - (n - 1) % 6;
+                    let trail: Vec<String> = (top..n).map(|i| format!("Level {i}")).collect();
+                    assert_eq!(last.trail, trail.join(" > "), "{name}");
+                }
+                "Markdown quotes" => {
+                    assert_eq!(sections.len(), 1, "{name}");
+                    assert_eq!(
+                        (sections[0].trail.as_str(), sections[0].end_line),
+                        ("Top", 3)
+                    );
+                }
+                _ => {}
+            }
             times.push(took);
         }
         assert!(
             times[2] <= times[0] * 10 + Duration::from_millis(500),
             "{name}: {times:?} for 3,000, 6,000 and 20,000 levels"
+        );
+        if md::is_markdown(path) {
+            continue;
+        }
+        let deepest = deepest_within(path, text);
+        let third = extracted_on_2_mb(name, path, text, deepest / 3);
+        let whole = extracted_on_2_mb(name, path, text, deepest);
+        assert!(
+            whole <= third * 6 + Duration::from_millis(100),
+            "{name}: {third:?} at {} levels, {whole:?} at {deepest}",
+            deepest / 3
         );
     }
     assert!(ran > 0, "no deep case for {languages:?}");
@@ -275,68 +380,6 @@ fn deep_php_is_safe() {
 #[test]
 fn deep_shell_sql_and_markdown_are_safe() {
     deep_inputs_are_safe(&["Shell", "SQL", "Markdown"]);
-}
-
-/// A definition of `after` in the language of `path`, put after a deep input.
-fn after(path: &str) -> &'static str {
-    match path.rsplit_once('.').unwrap().1 {
-        "rs" => {
-            "
-fn after() {}
-"
-        }
-        "py" => {
-            "
-def after():
-    pass
-"
-        }
-        "php" => {
-            "
-function after() {}
-"
-        }
-        "sh" => {
-            "
-after() { true; }
-"
-        }
-        "sql" => {
-            "
-CREATE TABLE after (id int);
-"
-        }
-        "md" => {
-            "
-# after
-"
-        }
-        _ => {
-            "
-function after() {}
-"
-        }
-    }
-}
-
-/// Just under the limit, each tree-sitter case is still extracted, and checked: the function
-/// after the nesting is found.
-#[test]
-fn nesting_just_under_the_limit_is_extracted() {
-    let parsed: Vec<Deep> = deep_cases()
-        .into_iter()
-        .filter(|(_, path, _)| !md::is_markdown(path))
-        .collect();
-    for (name, path, text) in parsed {
-        // Every construct takes one to three levels of the tree per level of nesting.
-        let src = format!("{}{}", text(MAX_DEPTH / 3 - 10), after(path));
-        let (_, got) = timed(name, path, &src);
-        assert!(
-            got.symbols.iter().any(|s| s.name == "after"),
-            "{name}: {:?}",
-            got.symbols
-        );
-    }
 }
 
 /// A content too deep to extract is indexed with its text row, which full-text search finds,

@@ -32,8 +32,10 @@ pub(crate) const MAX_SIZE: usize = 1024 * 1024;
 /// A content whose syntax tree is deeper than this (the root at depth 1) gets no symbols,
 /// imports or uses, only its text row: no extractor walks it, so none can overflow a stack or
 /// take quadratic time on it, present or future. Real code stays far below (this repo's own
-/// Rust, TypeScript and JavaScript reach 43); a 1,000-branch `else if` chain or a 2,000-term
-/// concatenation fits. A naive recursive walk of a tree this deep takes 0.45 MB of stack in a
+/// Rust, TypeScript and JavaScript reach 43, a minified bundle's comma sequences are flat): a
+/// TypeScript `else if` chain of 990 branches (two levels each) or a sum of 1,990 terms (one
+/// each) fits, one of 1,000 branches (depth 2,006) or 2,000 terms (2,003) does not and keeps
+/// its text row only. A naive recursive walk of a tree this deep takes 0.45 MB of stack in a
 /// release build and 0.77 MB in a debug build, within a 2 MB thread's stack (rayon's and the
 /// daemon's) with room for frames twice as large.
 pub const MAX_DEPTH: usize = 2_000;
@@ -245,9 +247,40 @@ impl Extractor {
     /// Symbols and imports of a file, chosen by its extension; empty when there is no grammar
     /// (Markdown's sections are read apart) or its syntax tree is deeper than `MAX_DEPTH`.
     pub fn extract(&mut self, path: &str, src: &[u8]) -> Extracted {
-        let Some(g) = grammar(path) else {
-            return Extracted::default();
+        self.extract_within(path, src).unwrap_or_default()
+    }
+
+    /// Like `extract`, but `None` for a content whose syntax tree is deeper than `MAX_DEPTH`,
+    /// which `extract` cannot tell from a file with nothing in it.
+    pub fn extract_within(&mut self, path: &str, src: &[u8]) -> Option<Extracted> {
+        let Some((g, tree)) = self.parse(path, src) else {
+            return Some(Extracted::default());
         };
+        let log = PANIC_LOG.get().map(PathBuf::as_path);
+        // No extractor walks a tree deeper than `MAX_DEPTH`: the content keeps its text row.
+        if too_deep(log, path, src, &tree) {
+            return None;
+        }
+        // A panic in one file's extraction leaves that content without symbols and rows, and
+        // the rest of the worktree indexed (fifth audit U2); the daemon's log says so (V12).
+        let got = contained(log, path, src, || Self::from_tree(g, &tree, src));
+        #[cfg(debug_assertions)]
+        if let Err(broken) = check::check(&got, src) {
+            panic!("the extraction of {path} breaks an invariant of `Extracted`: {broken}");
+        }
+        Some(got)
+    }
+
+    /// Whether `src` at `path` has a syntax tree deeper than `MAX_DEPTH`, so `extract` gives it
+    /// nothing; parsed, not extracted, and not logged.
+    pub fn is_too_deep(&mut self, path: &str, src: &[u8]) -> bool {
+        self.parse(path, src)
+            .is_some_and(|(_, tree)| deeper_than(&tree, MAX_DEPTH))
+    }
+
+    /// The grammar of `path` and the tree of `src`; `None` without a tree-sitter grammar.
+    fn parse(&mut self, path: &str, src: &[u8]) -> Option<(Grammar, tree_sitter::Tree)> {
+        let g = grammar(path)?;
         let language: tree_sitter::Language = match g {
             Grammar::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
@@ -257,27 +290,13 @@ impl Extractor {
             // HTML around `<?php` blocks is text; the PHP-only grammar has no HTML.
             Grammar::Php => tree_sitter_php::LANGUAGE_PHP.into(),
             Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
-            Grammar::Markdown => return Extracted::default(),
+            Grammar::Markdown => return None,
         };
         self.parser
             .set_language(&language)
             .expect("grammar matches the tree-sitter version");
-        let Some(tree) = self.parser.parse(src, None) else {
-            return Extracted::default();
-        };
-        let log = PANIC_LOG.get().map(PathBuf::as_path);
-        // No extractor walks a tree deeper than `MAX_DEPTH`: the content keeps its text row.
-        if too_deep(log, path, src, &tree) {
-            return Extracted::default();
-        }
-        // A panic in one file's extraction leaves that content without symbols and rows, and
-        // the rest of the worktree indexed (fifth audit U2); the daemon's log says so (V12).
-        let got = contained(log, path, src, || Self::from_tree(g, &tree, src));
-        #[cfg(debug_assertions)]
-        if let Err(broken) = check::check(&got, src) {
-            panic!("the extraction of {path} breaks an invariant of `Extracted`: {broken}");
-        }
-        got
+        let tree = self.parser.parse(src, None)?;
+        Some((g, tree))
     }
 
     fn from_tree(g: Grammar, tree: &tree_sitter::Tree, src: &[u8]) -> Extracted {
