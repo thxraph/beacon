@@ -235,6 +235,10 @@ fn overview(ops: &Ops) -> Result<Value> {
             .collect::<rusqlite::Result<_>>()?;
         Ok((totals, by_lang))
     })?;
+    // Per repo: whether the profile `repo.exclude` edits is a home profile or none; per worktree:
+    // whether its own profile is (audit L2: looked up once each).
+    let mut main_editable: HashMap<String, Option<bool>> = HashMap::new();
+    let mut root_editable: HashMap<String, Option<bool>> = HashMap::new();
     for (root, dir, folder) in left_out {
         let name = name_of(&dir);
         let mut text = format!(
@@ -242,7 +246,19 @@ fn overview(ops: &Ops) -> Result<Value> {
             crate::git::UNTRACKED_FOLDER_LIMIT
         );
         let pattern = crate::profile::folder_pattern(&folder);
-        let editable = keep_out_editable(ops, &dir, &root);
+        // A worktree or repo that is gone has its own line, whose fix drops this one (audit F2).
+        let here = Path::new(&root).is_dir() && !gone.contains(&same_dir(&dir));
+        let editable = if here {
+            let main = *main_editable
+                .entry(same_dir(&dir))
+                .or_insert_with(|| main_profile_editable(ops, &dir));
+            let own = *root_editable
+                .entry(same_dir(&root))
+                .or_insert_with(|| own_profile_editable(ops.home(), &dir, &root));
+            main.zip(own).map(|(m, o)| m && o)
+        } else {
+            None
+        };
         if editable == Some(false) {
             text.push_str(&format!(
                 " Its profile is the repo's own .beacon.toml, which Beacon does not change; add {pattern} to its never_index to keep the folder out."
@@ -362,37 +378,53 @@ fn step(method: &str, params: Value, command: String) -> Value {
     json!({"method": method, "params": params, "command": command})
 }
 
-/// An argument of a command shown for typing: as it is when it holds only characters no shell
-/// reads specially, else in double quotes.
+/// An argument of a command shown for typing, the same in bash and PowerShell (audit L1): as it
+/// is when it holds only characters neither shell reads specially; else in single quotes, which
+/// both take literally; a value holding a single quote in double quotes when it holds none of
+/// the characters either shell expands there (`$`, a backtick, `"`, `\`, `!`); else, as no form
+/// means the same in both, in bash's single quotes (`'\''` for each quote).
 fn arg(s: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@+,=".contains(c);
+    // PowerShell also takes the typographic quotes as quotes.
+    let single = |c: char| "'\u{2018}\u{2019}\u{201a}\u{201b}".contains(c);
+    let expands = |c: char| "$`\"\\!\u{201c}\u{201d}\u{201e}".contains(c);
     if !s.is_empty() && s.chars().all(plain) {
         s.to_string()
-    } else {
+    } else if !s.chars().any(single) {
+        format!("'{s}'")
+    } else if !s.chars().any(expands) {
         format!("\"{s}\"")
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
-/// Whether `repo.exclude` may keep a folder of the worktree `root` out: `Some(true)` when the
-/// profile it would edit, and the worktree's own, is a home profile or none (lookup order of
-/// decision 0013); `Some(false)` when either is the repo's own `.beacon.toml`, which Beacon
-/// never writes (`repo.exclude` would copy it to the home and edit the copy, which from then on
-/// hides the in-repo file); `None` when a profile does not parse or the repo cannot be found.
-fn keep_out_editable(ops: &Ops, dir: &str, root: &str) -> Option<bool> {
+/// Whether the profile `repo.exclude` edits for the repo `dir` (its main checkout's, lookup
+/// order of decision 0013) is a home profile or none: `Some(false)` when it is the repo's own
+/// `.beacon.toml`, which Beacon never writes (`repo.exclude` would copy it to the home and edit
+/// the copy, which from then on hides the in-repo file); `None` when a profile does not parse
+/// or the repo cannot be found.
+fn main_profile_editable(ops: &Ops, dir: &str) -> Option<bool> {
     let main = crate::repo::main_checkout(ops, None, dir).ok()?;
+    home_or_none(ops.home(), &main)
+}
+
+/// As [`main_profile_editable`], for the profile of the worktree `root` itself, whose own
+/// `.beacon.toml` (lookup step 3) can differ from the main checkout's.
+fn own_profile_editable(home: &Path, dir: &str, root: &str) -> Option<bool> {
     let here = crate::git::Checkout {
         common_dir: dir.to_string(),
         root: root.to_string(),
         index_file: PathBuf::new(),
     };
-    let profiles = ops.home().join("profiles");
-    let mut editable = true;
-    for c in [&main, &here] {
-        if let Some(l) = crate::profile::find(ops.home(), c).ok()? {
-            editable &= l.file.starts_with(&profiles);
-        }
-    }
-    Some(editable)
+    home_or_none(home, &here)
+}
+
+/// Whether the profile that applies to `c` is a home profile or none; `None` when one does not
+/// parse.
+fn home_or_none(home: &Path, c: &crate::git::Checkout) -> Option<bool> {
+    let found = crate::profile::find(home, c).ok()?;
+    Some(found.is_none_or(|l| l.file.starts_with(home.join("profiles"))))
 }
 
 /// The offset days are cut at: the machine's local offset now when `time` can tell it (it
@@ -1744,5 +1776,17 @@ mod tests {
         assert_eq!(text_only[1], json!({"ext": "rs", "contents": 5}));
         assert_eq!(text_only[2], json!({"ext": "x00", "contents": 1}));
         assert_eq!(more, 4);
+    }
+
+    /// Audit L1: a shown argument means the same in bash and PowerShell.
+    #[test]
+    fn shown_arguments_are_quoted_for_both_shells() {
+        assert_eq!(arg("C:/work/shop"), "C:/work/shop");
+        assert_eq!(arg("big/**"), "'big/**'");
+        assert_eq!(arg("$tmp/**"), "'$tmp/**'");
+        assert_eq!(arg("my repo"), "'my repo'");
+        assert_eq!(arg("it's"), "\"it's\"");
+        assert_eq!(arg("it's $x"), r"'it'\''s $x'");
+        assert_eq!(arg(""), "''");
     }
 }

@@ -1035,9 +1035,18 @@ impl Inner {
         if reloaded {
             self.indexed_at.remove(root);
             self.profile_walk.insert(root.clone());
-            // A left-out folder's proof holds for the count under the old `never_index`, which
-            // may have left out less of it (decision 0023).
-            if let Some(id) = self.store.worktree_id(root)? {
+            // A left-out folder's proof holds for the count under the `never_index` (and schema
+            // source) it was made with, which may have left out less of it (decision 0023): the
+            // proofs go when those changed, or when nothing was kept to compare with. Another
+            // profile written in the home changes the stamp only, and keeps them.
+            fn what(p: Option<&profile::Loaded>) -> Option<(&Vec<String>, &Option<String>)> {
+                p.map(|l| (&l.profile.exclude.never_index, &l.profile.schema.source))
+            }
+            let same = self
+                .repos
+                .get(root)
+                .is_some_and(|c| what(c.repo.profile.as_ref()) == what(loaded.as_ref()));
+            if !same && let Some(id) = self.store.worktree_id(root)? {
                 self.store.proofs.remove(&id);
             }
         }

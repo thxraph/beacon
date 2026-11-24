@@ -1089,7 +1089,7 @@ fn attention_items_carry_their_fix_and_the_fixes_clear_them() {
         left["fix"],
         json!([
             {"method": "repo.exclude", "params": {"repo": shop_dir, "never": ["big/**"]},
-             "command": "beacon repo exclude shop --never \"big/**\""},
+             "command": "beacon repo exclude shop --never 'big/**'"},
             {"method": "repo.sync", "params": {"root": shop_root},
              "command": format!("beacon repo sync {shop_root}")},
         ])
@@ -1099,7 +1099,7 @@ fn attention_items_carry_their_fix_and_the_fixes_clear_them() {
         &ops.handle("stats.overview", json!({})).unwrap(),
     );
     assert!(
-        text.contains("\n  fix: beacon repo exclude shop --never \"big/**\"; beacon repo sync "),
+        text.contains("\n  fix: beacon repo exclude shop --never 'big/**'; beacon repo sync "),
         "{text}"
     );
 
@@ -1209,6 +1209,39 @@ fn a_left_out_folder_under_an_in_repo_profile_has_no_fix() {
     let fix = items[0]["fix"].as_array().unwrap();
     assert_eq!(fix[0]["method"], json!("repo.exclude"), "{items:?}");
     assert!(!items[0]["text"].as_str().unwrap().contains(".beacon.toml"));
+}
+
+/// Audit F2 of the fix-now wave: a left-out folder of a worktree that is gone gets no fix (its
+/// worktree's Forget it drops it), so running every fix writes no pattern into a profile.
+#[test]
+fn a_left_out_folder_of_a_gone_worktree_has_no_fix() {
+    let (dir, home) = folder("stats", "gone-left-out");
+    let shop = repo(&dir, "shop");
+    let linked = dir.join("shop-linked");
+    git(&shop, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    big_folder(&linked);
+    let ops = Ops::open(&home).unwrap();
+    index(&ops, &shop);
+    index(&ops, &linked);
+    std::fs::remove_dir_all(&linked).unwrap();
+    let items = attention(&ops);
+    let kinds: Vec<&str> = items.iter().map(|a| a["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["worktree_gone", "left_out"], "{items:?}");
+    assert_eq!(items[1]["fix"], Value::Null);
+    for _ in 0..3 {
+        let Some(item) = attention(&ops).into_iter().find(|a| !a["fix"].is_null()) else {
+            break;
+        };
+        for step in item["fix"].as_array().unwrap() {
+            ops.handle(step["method"].as_str().unwrap(), step["params"].clone())
+                .unwrap();
+        }
+    }
+    assert_eq!(attention(&ops), Vec::<Value>::new());
+    let profiles = std::fs::read_dir(home.join("profiles"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(profiles, 0);
 }
 
 /// Decision 0023 (2026-11-24): a profile change drops the proofs of the left-out folders, so a

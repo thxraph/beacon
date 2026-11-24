@@ -636,6 +636,13 @@
       if (o.attention.length) {
         attention.replaceChildren(attentionCard(o.attention, box, mine));
         attention.hidden = false;
+        restoreFocus();
+      } else if (refocus === 'att-title') {
+        // The last line went: the focus goes to the view's heading, not to the page's body.
+        refocus = null;
+        const h = app.querySelector('h1');
+        h.tabIndex = -1;
+        h.focus();
       }
       more.append(...panels);
     });
@@ -660,8 +667,16 @@
     const count = el('span', { class: 'att-count' });
     const sum = el('span', { class: 'att-sum' });
     const all = readOnly ? null : el('button', { type: 'button', class: 'primary', id: 'att-fix-all', onclick: () => fixAll() });
+    // Where the focus goes when the control that held it goes away (audit F3).
+    const title = el('h2', { id: 'att-title', tabindex: '-1', text: 'Needs attention' });
     let busy = false;
     const left = () => items.filter((a) => lines.has(a));
+    // The button of the first line with one after `a`, else of the first line with one.
+    function nextButton(a) {
+      const l = left().filter((b) => lines.get(b).button), i = items.indexOf(a);
+      const b = l.find((x) => items.indexOf(x) > i) || l[0];
+      return b ? lines.get(b).button : null;
+    }
     function update() {
       const l = left(), f = l.filter(fixable).length;
       count.textContent = num(l.length);
@@ -677,8 +692,10 @@
     function lower(text) { return /^The /.test(text) ? 't' + text.slice(1) : text; }
     async function run(a) {
       const s = lines.get(a), t = ATT[a.kind];
+      const had = s.li.contains(document.activeElement);
       s.error.textContent = '';
       s.act.replaceChildren(el('span', { class: 'att-state', role: 'status', text: t.busy }));
+      if (had) title.focus();
       try {
         for (const step of a.fix) await api(step.method, step.params);
       } catch (e) {
@@ -688,6 +705,7 @@
         if (!o || o.attention.some((b) => attKey(b) === attKey(a))) {
           s.act.replaceChildren(s.button);
           s.error.textContent = e.message;
+          if (had) s.button.focus();
           return false;
         }
       }
@@ -695,18 +713,25 @@
       s.icon.textContent = '✓';
       s.act.replaceChildren(el('span', { class: 'att-state att-ok', role: 'status', text: 'Fixed' }));
       await new Promise((r) => setTimeout(r, 900));
+      const moved = had && document.activeElement === title;
       s.li.remove();
       lines.delete(a);
       update();
+      if (moved) (nextButton(a) || title).focus();
       return true;
     }
+    // Runs the fixes one at a time. When every one succeeded the view loads again; when one
+    // failed the card stays as it is, with each failed line's error under it (audit F3).
     async function runAll(todo) {
       busy = true;
       update();
-      for (const a of todo) if (lines.has(a)) await run(a);
+      title.focus();
+      const failed = [];
+      for (const a of todo) if (lines.has(a) && !(await run(a))) failed.push(a);
       busy = false;
       update();
-      if (mine()) route();
+      if (failed.length) lines.get(failed[0]).button.focus();
+      else if (mine()) { refocus = 'att-title'; route(); }
     }
     async function fixOne(a) {
       if (a.kind === 'profile') { location.hash = '#repo/' + encodeURIComponent(a.repo); return; }
@@ -723,7 +748,7 @@
       const done = await run(a);
       busy = false;
       update();
-      if (done && mine()) route();
+      if (done && mine()) { refocus = 'att-title'; route(); }
     }
     function fixAll() {
       const todo = left().filter(fixable), manual = left().filter((a) => !fixable(a));
@@ -768,7 +793,7 @@
     update();
     return el('section', { class: 'panel att-card', 'aria-labelledby': 'att-title' },
       el('div', { class: 'panel-head att-head' },
-        el('div', { class: 'att-title' }, el('h2', { id: 'att-title', text: 'Needs attention' }), count),
+        el('div', { class: 'att-title' }, title, count),
         readOnly ? null : el('div', { class: 'end' }, sum, all)),
       list,
       readOnly ? null : el('p', { class: 'att-foot', text: 'Fixes run on this machine’s daemon. A line comes back if its problem does.' }));

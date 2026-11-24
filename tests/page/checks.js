@@ -1204,7 +1204,7 @@ module.exports = [
         l.broken && l.broken.button === 'Open profile', 'a button per line: ' + JSON.stringify(Object.values(l).map((y) => y.name + ' ' + y.button)));
       const cmds = Object.fromEntries(o.attention.map((a) => [a.name, (a.fix || []).map((s) => s.command).join('; ')]));
       ok(['gone', 'small', 'keepout', 'broken'].every((n) => l[n].cmd === cmds[n]) && l.gone.cmd === 'beacon repo remove gone' &&
-        /^beacon repo exclude keepout --never "big\/\*\*"; beacon repo sync \S+keepout$/.test(l.keepout.cmd) && l.broken.cmd === '',
+        /^beacon repo exclude keepout --never 'big\/\*\*'; beacon repo sync \S+keepout$/.test(l.keepout.cmd) && l.broken.cmd === '',
         'the command under each line: ' + JSON.stringify(cmds));
       ok(l.keepout.hint === 'In the repo you can gitignore it, delete it, or track part of it. Beacon does not change the repo.', 'the left-out folder\'s hint: ' + l.keepout.hint);
       const head = await p.eval(`({ all: document.getElementById('att-fix-all').textContent, sum: document.querySelector('.att-sum').textContent, count: document.querySelector('.att-count').textContent })`);
@@ -1228,8 +1228,23 @@ module.exports = [
         plan.items.some((t) => t.startsWith('Forget it: small, the worktree ')) && plan.items.some((t) => t.startsWith('Keep it out: keepout, ')) &&
         plan.text.includes('Left for you: the profile of broken does not parse; Open profile shows it.') && plan.go.includes('Fix 3'),
       'Fix all lists what it does: ' + JSON.stringify(plan.items));
+      // Keep it out's sync fails (stubbed): its error stays under its line after the run, the
+      // card is not loaded again, and the focus is on its button.
+      await p.eval(`window.__stub['repo.sync'] = () => { throw new Error('stubbed'); }`);
       await x.click('#dialog button', 'Fix 3');
-      await p.waitFor(`(() => { const ls = [...document.querySelectorAll('.att-list > li strong')]; return ls.length === 1 && ls[0].textContent === 'broken' && !document.querySelector('.att-state'); })()`, 60000);
+      const settled = `(() => { const ls = [...document.querySelectorAll('.att-list > li strong')].map((q) => q.textContent).join(); return ls === %s && !document.querySelector('.att-state'); })()`;
+      await p.waitFor(settled.replace('%s', JSON.stringify('broken,keepout')), 60000);
+      await sleep(1500);
+      const failed = await p.eval(`(() => { const li = [...document.querySelectorAll('.att-list > li')].find((q) => q.querySelector('strong').textContent === 'keepout');
+        const a = document.activeElement; return { error: li.querySelector('.att-error').textContent, focus: a === document.body ? 'body' : a.textContent, lines: document.querySelectorAll('.att-list > li').length }; })()`);
+      ok(failed.error === 'the daemon does not answer; run beacon ui again' && failed.focus === 'Keep it out' && failed.lines === 2,
+        'a failed fix keeps its error after Fix all, the focus on its button: ' + JSON.stringify(failed));
+      // A single fix: Keep it out again; the view loads again and the focus stays in the card.
+      await p.eval(`delete window.__stub['repo.sync']`);
+      await p.eval(`(() => { const b = [...document.querySelectorAll('.att-act button')].find((q) => q.textContent === 'Keep it out'); b.focus(); b.click(); })()`);
+      await p.waitFor(settled.replace('%s', JSON.stringify('broken')), 60000);
+      const focus = await p.eval(`(() => { const a = document.activeElement; return a === document.body ? 'body' : a.id || a.textContent; })()`);
+      ok(focus === 'att-title', 'after a single fix the focus is on the heading of the card: ' + focus);
       const seen = await p.eval('window.__att || []');
       ok(['Forgetting…', 'Saving…', 'Removing…', 'Fixed'].every((s) => seen.includes(s)), 'each line showed its progress: ' + seen.join(', '));
       const after = await overview();
