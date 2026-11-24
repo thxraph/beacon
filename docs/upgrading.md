@@ -13,16 +13,23 @@ Builds before 0.2.0 have no `--version` (they answer `unexpected argument '--ver
 ## The steps, every time
 
 1. Build: `cargo build --release` in the checkout.
-2. From a repo, run `target/release/beacon upgrade --dry-run` (`target\release\beacon.exe` on Windows) and read the steps it prints: which program it replaces (the one Claude Code's settings run, else `~/.cargo/bin/beacon`), whether it backs up `state.db`, and whether it re-indexes. Then run it without `--dry-run` ([install.md](install.md), [decision 0053](decisions/0053-upgrade-command.md)). It does what used to be done by hand:
-   - When the new build moves the state file to a version older builds refuse (below), it first copies `~/.beacon/state.db` to `~/.beacon/state-<old version>-backup-<date>/state.db`, one consistent file. To go back to the old build: stop the daemon, delete `state.db`, `state.db-wal` and `state.db-shm`, and put the copy in their place. The index needs no copy; it rebuilds itself.
-   - It stops the daemon, keeps the old program aside on Windows (`beacon.old.exe`, or `beacon.old2.exe` and on while an older one still runs) and deletes the earlier ones nothing runs any more, and copies itself in.
-   - It runs the installed program once: that first start of a new file is the slow one, since on Windows the antivirus scans it before it runs, which took 2 to 6 seconds here ([decision 0049](decisions/0049-hook-start-up.md)), and it is better paid by you than by a session's hook. Then it starts the daemon with its page (when `beacon ui` was ever run) and prints `beacon doctor`'s lines.
+2. From a repo, in a shell without `BEACON_HOME` (it refuses any home but `~/.beacon`, the one the installed program serves), run `target/release/beacon upgrade --dry-run` (`target\release\beacon.exe` on Windows) and read the steps it prints: which program it replaces (the one Claude Code's settings run, else `~/.cargo/bin/beacon`), whether it backs up `state.db`, and whether it re-indexes. Then run it without `--dry-run` ([install.md](install.md), [decision 0053](decisions/0053-upgrade-command.md)). It does what used to be done by hand:
+   - When the new build moves the state file to a version older builds refuse (below), it first copies `~/.beacon/state.db` to `~/.beacon/state-<old version>-backup-<date>/state.db`, one consistent file. The index needs no copy; it rebuilds itself. How to go back is below.
+   - It stops the daemon, keeps the old program aside (`beacon.old.exe` on Windows, or `beacon.old2.exe` and on while an older one still runs; `beacon.old` on Linux) and deletes the earlier ones nothing runs any more, and copies itself in.
+   - It runs the installed program once: that first start of a new file is the slow one, since on Windows the antivirus scans it before it runs, which took 2 to 6 seconds here ([decision 0049](decisions/0049-hook-start-up.md)), and it is better paid by you than by a session's hook. If it does not run at all, the upgrade puts the old program back, starts it and fails saying so. Then it starts the daemon with its page (when `beacon ui` was ever run) and prints `beacon doctor`'s lines.
    - When the index format changed, it starts re-indexing every listed repo in the background and returns; until a repo's turn comes, its first call rebuilds it.
 3. Read doctor's lines. Run `beacon init` in a repo only when they say the hooks or the MCP entry are older than the program.
 
 Running sessions need no restart: their next call starts the new daemon, and the page keeps its address and token. On Windows the sessions that started before the upgrade keep running `beacon.old.exe` until they end; the next upgrade deletes it.
 
 Without `beacon upgrade` (a build that has none), the manual steps in [install.md](install.md) do the same; copy `state.db` with `state.db-wal` and `state.db-shm` aside yourself first, after `beacon daemon --stop`.
+
+**Going back to the build you had.** The old program goes back first, so no hook or session of the new build opens the restored file and moves it forward again; then the state file:
+
+1. `beacon daemon --stop`.
+2. Put the old program back, under the name `upgrade` printed ("moved the old program aside to ..."). On Windows, rename `~/.cargo/bin/beacon.exe` to a free name such as `beacon.new.exe` (allowed while sessions run it), then `beacon.old.exe` to `beacon.exe`. On Linux, `mv ~/.cargo/bin/beacon.old ~/.cargo/bin/beacon`.
+3. Only if the upgrade copied `state.db` (it said "copied state.db to ..."): delete `~/.beacon/state.db`, `state.db-wal` and `state.db-shm`, and copy `state.db` from that `state-<version>-backup-<date>` folder in their place.
+4. Run `beacon --version` and `beacon doctor`. The index of a format the old build does not read rebuilds itself on the next call.
 
 ## From 0.1.0 (any build before 2026-11-21) to 0.2.0
 

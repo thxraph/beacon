@@ -177,16 +177,20 @@ fn upgrade_installs_this_build_where_the_settings_point_and_keeps_the_page() {
         std::fs::metadata(&installed).unwrap().len(),
         std::fs::metadata(common::exe()).unwrap().len()
     );
-    let old: Vec<PathBuf> = beacon::desktop::old_programs(&installed);
-    if cfg!(windows) {
-        assert_eq!(old, [s.dir.join("bin").join("beacon.old.exe")]);
-        assert!(
-            stdout.contains("moved the old program aside to"),
-            "{stdout}"
-        );
-    } else {
-        assert!(old.is_empty(), "{old:?}");
-    }
+    // The old program is kept aside on both systems, for a rollback.
+    let old: Vec<PathBuf> = beacon::upgrade::old_programs(&installed);
+    let aside = s
+        .dir
+        .join("bin")
+        .join(format!("beacon.old{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(old, std::slice::from_ref(&aside));
+    assert!(
+        stdout.contains(&format!(
+            "moved the old program aside to {}",
+            aside.display()
+        )),
+        "{stdout}"
+    );
     // No temp file is left beside it.
     let names: Vec<String> = std::fs::read_dir(s.dir.join("bin"))
         .unwrap()
@@ -224,7 +228,15 @@ fn a_dry_run_changes_nothing_and_the_run_backs_up_state_and_reindexes() {
     let conn = rusqlite::Connection::open(s.home.join("index.db")).unwrap();
     conn.pragma_update(None, "user_version", 1).unwrap();
     drop(conn);
-    let before = std::fs::read_dir(&s.home).unwrap().count();
+    let entries = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries(&s.home);
     let stamp = beacon::daemon::ExeStamp::of(&installed).unwrap();
 
     let out = s.upgrade(&["--dry-run"]);
@@ -241,9 +253,9 @@ fn a_dry_run_changes_nothing_and_the_run_backs_up_state_and_reindexes() {
         ),
         "{stdout}"
     );
-    assert_eq!(std::fs::read_dir(&s.home).unwrap().count(), before);
+    assert_eq!(entries(&s.home), before);
     assert_eq!(beacon::daemon::ExeStamp::of(&installed).unwrap(), stamp);
-    assert!(beacon::desktop::old_programs(&installed).is_empty());
+    assert!(beacon::upgrade::old_programs(&installed).is_empty());
     assert!(ping(&s.home).is_none());
 
     let out = s.upgrade(&[]);
@@ -344,7 +356,7 @@ fn an_old_program_a_process_still_runs_is_kept() {
     let out = s.upgrade(&[]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
-        beacon::desktop::old_programs(&installed),
+        beacon::upgrade::old_programs(&installed),
         [bin.join("beacon.old.exe")]
     );
     let out = s.upgrade(&[]);
@@ -358,7 +370,7 @@ fn an_old_program_a_process_still_runs_is_kept() {
         "{stdout}"
     );
     assert_eq!(
-        beacon::desktop::old_programs(&installed),
+        beacon::upgrade::old_programs(&installed),
         [bin.join("beacon.old.exe"), bin.join("beacon.old2.exe")]
     );
     drop(holder.stdin.take());
@@ -368,7 +380,7 @@ fn an_old_program_a_process_still_runs_is_kept() {
     assert!(out.status.success(), "{out:?}");
     assert!(stdout.contains("deleted "), "{stdout}");
     assert_eq!(
-        beacon::desktop::old_programs(&installed),
+        beacon::upgrade::old_programs(&installed),
         [bin.join("beacon.old.exe")]
     );
 }
@@ -380,7 +392,7 @@ fn old_program_names() {
     let target = bin.join("beacon.exe");
     std::fs::create_dir_all(&bin).unwrap();
     assert_eq!(
-        beacon::desktop::aside_name(&target),
+        beacon::upgrade::aside_name(&target),
         bin.join("beacon.old.exe")
     );
     for name in [
@@ -394,7 +406,7 @@ fn old_program_names() {
     ] {
         std::fs::write(bin.join(name), "").unwrap();
     }
-    let mut names: Vec<String> = beacon::desktop::old_programs(&target)
+    let mut names: Vec<String> = beacon::upgrade::old_programs(&target)
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().to_lowercase())
         .collect();
@@ -404,11 +416,11 @@ fn old_program_names() {
         ["beacon.old.exe", "beacon.old12.exe", "beacon.old3.exe"]
     );
     assert_eq!(
-        beacon::desktop::aside_name(&target),
+        beacon::upgrade::aside_name(&target),
         bin.join("beacon.old2.exe")
     );
     let plain = bin.join("beacon");
-    assert_eq!(beacon::desktop::aside_name(&plain), bin.join("beacon.old"));
+    assert_eq!(beacon::upgrade::aside_name(&plain), bin.join("beacon.old"));
 }
 
 /// A build under `target/release` refuses the user's own home on every command but `upgrade`,
@@ -463,6 +475,16 @@ fn a_development_build_refuses_the_users_own_home() {
         let out = s.run(&dev, args);
         assert!(out.status.success(), "{args:?}: {out:?}");
     }
+    // Asked for JSON, the refusal is the contract's error answer (decision 0050).
+    for args in [&["status", "--json"][..], &["ledger", "--json"]] {
+        let out = s.run(&dev, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["v"], 1, "{answer}");
+        assert_eq!(answer["error"]["code"], "failed", "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains("is a development build"), "{message}");
+    }
     let input = format!(
         "{{\"session_id\": \"s\", \"cwd\": {:?}, \"tool_name\": \"Read\", \"source\": \"startup\", \
          \"tool_input\": {{\"file_path\": \"a.ts\"}}}}",
@@ -488,6 +510,7 @@ fn a_development_build_refuses_the_users_own_home() {
     }
     // `upgrade` is how such a build installs.
     let to = s.installed();
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
     let claude = s.claude();
     let out = s.run(
         &dev,
@@ -565,4 +588,204 @@ fn the_users_home_is_replaced_only_from_the_same_program_file() {
     let (new_pid, exe) = ping(&other).unwrap();
     assert_ne!(new_pid, pid);
     assert!(beacon::home::same_path(Path::new(&exe), &b));
+}
+
+/// Audit 15 G1: a shell whose `BEACON_HOME` names another home cannot upgrade the program the
+/// user's own home runs: nothing changes, and that home's daemon keeps running.
+#[test]
+fn upgrade_refuses_a_home_that_is_not_the_users_own() {
+    let s = Scratch::new("other_home");
+    let installed = s.installed();
+    copy_exe(&installed, 3600);
+    let _guard = Guard(s.home.clone());
+    assert!(s.run(&installed, &["repo", "list"]).status.success());
+    let (pid, _) = ping(&s.home).unwrap();
+    let stamp = beacon::daemon::ExeStamp::of(&installed).unwrap();
+    let other = s.dir.join("other");
+    let to = installed.to_str().unwrap();
+    for extra in [&[][..], &["--dry-run"]] {
+        let mut c = s.cmd(common::exe(), &["upgrade", "--to", to]);
+        c.args(extra).env("BEACON_HOME", &other);
+        let out = common::spawn_copy(&mut c).wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("not your own Beacon home"), "{err}");
+        assert!(err.contains("nothing installed"), "{err}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
+    assert_eq!(beacon::daemon::ExeStamp::of(&installed).unwrap(), stamp);
+    assert!(beacon::upgrade::old_programs(&installed).is_empty());
+    assert_eq!(ping(&s.home).unwrap().0, pid);
+    assert!(!other.exists());
+}
+
+/// Audit 15 G2 and G4: a `--to` that is a folder, in a folder that does not exist, or not a
+/// Beacon program, and settings that name Beacon by a relative command or do not parse, are
+/// refused before any step, with nothing changed.
+#[test]
+fn upgrade_refuses_a_target_it_cannot_be_sure_of() {
+    let s = Scratch::new("targets");
+    let notes = s.dir.join("tools").join("notes.txt");
+    common::write(&s.dir, "tools/notes.txt", "my notes");
+    let folder = s.dir.join("tools");
+    let missing = s.dir.join("missing").join(exe_name());
+    let refused = |out: &Output, want: &str| {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(text(&out.stderr).contains(want), "{want}: {out:?}");
+        // Refused before any step: not even the header is printed.
+        assert!(out.stdout.is_empty(), "{out:?}");
+    };
+    let to = |p: &Path| s.run(common::exe(), &["upgrade", "--to", p.to_str().unwrap()]);
+    refused(&to(&notes), "is not named beacon");
+    refused(&to(&folder), "is a folder");
+    refused(&to(&missing), "its folder does not exist");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "my notes");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    assert!(!missing.parent().unwrap().exists());
+
+    let claude = s.claude();
+    let from_settings = || {
+        s.run(
+            common::exe(),
+            &["upgrade", "--claude-dir", claude.to_str().unwrap()],
+        )
+    };
+    common::write(
+        &claude,
+        ".claude.json",
+        r#"{"mcpServers": {"beacon": {"type": "stdio", "command": "beacon", "args": ["serve", "--mcp"]}}}"#,
+    );
+    refused(&from_settings(), "as `beacon`, not by an absolute path");
+    common::write(&claude, ".claude.json", "{");
+    refused(&from_settings(), "cannot be read");
+    common::write(&claude, ".claude.json", "{}");
+    common::write(&claude, "settings.json", "{");
+    refused(&from_settings(), "cannot be read");
+    assert!(!s.dir.join(".cargo").exists());
+    assert!(!s.home.exists());
+}
+
+/// Audit 15 G3: when the program just installed does not run, the upgrade is undone: the old
+/// program is back and runs, and the command fails saying so; with no old program, the broken
+/// copy is removed.
+#[test]
+fn an_installed_program_that_does_not_run_is_rolled_back() {
+    let broken = |s: &Scratch| {
+        let to = s.installed();
+        let claude = s.claude();
+        let mut c = s.cmd(
+            common::exe(),
+            &[
+                "upgrade",
+                "--to",
+                to.to_str().unwrap(),
+                "--claude-dir",
+                claude.to_str().unwrap(),
+            ],
+        );
+        c.env("BEACON_TEST_BROKEN_COPY", "1");
+        common::spawn_copy(&mut c).wait_with_output().unwrap()
+    };
+    let s = Scratch::new("broken");
+    let installed = s.installed();
+    copy_exe(&installed, 3600);
+    let _guard = Guard(s.home.clone());
+    let stamp = beacon::daemon::ExeStamp::of(&installed).unwrap();
+    let out = broken(&s);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = text(&out.stderr);
+    assert!(err.contains("the new program does not run"), "{err}");
+    assert!(err.contains("the upgrade is undone"), "{err}");
+    assert!(
+        err.contains(&format!(
+            "the old program is back at {}",
+            installed.display()
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("installed now: {}", version(&installed).trim())),
+        "{err}"
+    );
+    assert!(!text(&out.stdout).contains("installed now"), "{out:?}");
+    assert_eq!(beacon::daemon::ExeStamp::of(&installed).unwrap(), stamp);
+    assert!(beacon::upgrade::old_programs(&installed).is_empty());
+
+    let fresh = Scratch::new("broken_fresh");
+    std::fs::create_dir_all(fresh.installed().parent().unwrap()).unwrap();
+    let out = broken(&fresh);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("there was no program there before, and the new one is removed"),
+        "{err}"
+    );
+    assert!(!fresh.installed().exists());
+}
+
+/// Audit 15 G7: an MCP process started before an upgrade (an open session) keeps answering
+/// afterwards, against the new daemon, without replacing it: it compares the installed path it
+/// read at its start, which now holds the new build.
+#[test]
+fn an_open_session_keeps_working_across_an_upgrade() {
+    use std::io::{BufRead, BufReader, Write};
+    let s = Scratch::new("session");
+    let installed = s.installed();
+    copy_exe(&installed, 3600);
+    let _guard = Guard(s.home.clone());
+    let repo = s.dir.join("repo");
+    common::init(&repo);
+    common::write(&repo, "src/app.ts", "export function runUpgrade() {}\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let added = s.run(&installed, &["repo", "add", repo.to_str().unwrap()]);
+    assert!(added.status.success(), "{added:?}");
+
+    let mut c = s.cmd(&installed, &["serve", "--mcp"]);
+    c.current_dir(&repo)
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = common::spawn_copy(&mut c);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |id: u64, method: &str, params: Value| -> Value {
+        let line =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut reply = String::new();
+        assert!(stdout.read_line(&mut reply).unwrap() > 0, "no reply");
+        serde_json::from_str(&reply).unwrap()
+    };
+    request(
+        1,
+        "initialize",
+        serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    let locate = serde_json::json!({"name": "locate", "arguments": {"query": "runUpgrade"}});
+    let answer = |found: &Value| {
+        assert_eq!(found["result"].get("isError"), None, "{found}");
+        let text = found["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("src/app.ts"), "{found}");
+    };
+    answer(&request(2, "tools/call", locate.clone()));
+    let (before, _) = ping(&s.home).unwrap();
+
+    let out = s.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let (after, exe) = ping(&s.home).unwrap();
+    assert_ne!(after, before);
+    assert!(beacon::home::same_path(Path::new(&exe), &installed));
+
+    answer(&request(3, "tools/call", locate));
+    // The session's call did not replace the new daemon.
+    assert_eq!(ping(&s.home).unwrap().0, after);
+    drop(request);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }

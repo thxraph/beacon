@@ -4,70 +4,16 @@
 //! page's listener on every address (IPv6 and IPv4) that nothing else can share, the machine's
 //! name, its interfaces' addresses and on-link prefixes, and the firewall rules `beacon doctor`
 //! reads; and, for `beacon init`'s CLAUDE.md step,
-//! a file's hard-link count; and, for `beacon upgrade`, whether the old program is kept aside
-//! and under which names.
+//! a file's hard-link count; and whether paths are compared without regard to case.
 
 use anyhow::{Result, bail};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Whether `beacon upgrade` must move the installed program aside before copying the new one
-/// (decision 0053). Windows can neither replace nor delete a program file a process runs (open
-/// sessions run `beacon serve --mcp` from it), but it can rename it. Linux replaces it in
-/// place: the new file is renamed over the old one, which running processes keep.
-pub const KEEPS_OLD_PROGRAM: bool = cfg!(windows);
-
-/// The name the program at `target` gets when it is moved aside: the first of
-/// `<stem>.old.<ext>`, `<stem>.old2.<ext>`, ... (`beacon.old.exe`) that does not exist.
-pub fn aside_name(target: &Path) -> PathBuf {
-    (1..)
-        .map(|n| target.with_file_name(old_name(target, n)))
-        .find(|p| std::fs::symlink_metadata(p).is_err())
-        .expect("a free name")
-}
-
-/// The programs earlier upgrades moved aside beside `target` (`beacon.old*.exe`), by name.
-pub fn old_programs(target: &Path) -> Vec<PathBuf> {
-    let Some(dir) = target.parent() else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let (head, tail) = old_parts(target);
-    let mut out: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            name.strip_prefix(&head)
-                .and_then(|rest| rest.strip_suffix(&tail))
-                .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
-        })
-        .map(|e| e.path())
-        .collect();
-    out.sort();
-    out
-}
-
-/// `<stem>.old<n>.<ext>`, without the `1`.
-pub fn old_name(target: &Path, n: u32) -> String {
-    let (head, tail) = old_parts(target);
-    match n {
-        1 => format!("{head}{tail}"),
-        n => format!("{head}{n}{tail}"),
-    }
-}
-
-/// `<stem>.old` and `.<ext>` (empty without one) of a program moved aside, in lower case.
-fn old_parts(target: &Path) -> (String, String) {
-    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
-    let tail = target
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    (format!("{stem}.old").to_lowercase(), tail.to_lowercase())
-}
+/// Whether the system compares file paths without regard to case (Windows), for paths that do
+/// not exist and so cannot be compared canonical.
+pub const PATHS_IGNORE_CASE: bool = cfg!(windows);
 
 /// How many names (hard links) the file of `meta` has. On Linux the system says; Windows
 /// behaviour is left as it was, so there it is 1.

@@ -239,10 +239,14 @@ pub fn runs_beacon(entry: &Value, args: &[&str]) -> bool {
     let Some((exe, words)) = program(entry) else {
         return false;
     };
+    is_beacon_program(&exe) && words.iter().map(String::as_str).eq(args.iter().copied())
+}
+
+/// Whether a program path names Beacon: its file name is `beacon` or `beacon.exe`, in any case.
+pub fn is_beacon_program(exe: &str) -> bool {
     let name = exe.rsplit(['/', '\\']).next().unwrap_or_default();
     let name = name.to_lowercase();
-    let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    stem == "beacon" && words.iter().map(String::as_str).eq(args.iter().copied())
+    name.strip_suffix(".exe").unwrap_or(&name) == "beacon"
 }
 
 /// The executable a hook handler or MCP entry runs and its arguments, in exec form (`command`

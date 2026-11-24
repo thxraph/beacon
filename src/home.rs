@@ -87,12 +87,21 @@ pub fn is_dev_build(exe: &Path) -> bool {
     })
 }
 
-/// Whether two paths name the same file or folder: compared canonical where they exist, without
-/// regard to separators, a trailing separator or case.
+/// Whether two paths name the same file or folder: compared canonical when both exist, else by
+/// their text without regard to separators or a trailing separator, and to case only where the
+/// system ignores it (Windows).
 pub fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return a == b;
+    }
     let key = |p: &Path| {
-        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        crate::profile::same_dir(&p.to_string_lossy())
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let text = p.to_string_lossy().replace('\\', "/");
+        let text = text.trim_end_matches('/');
+        match crate::desktop::PATHS_IGNORE_CASE {
+            true => text.to_lowercase(),
+            false => text.to_string(),
+        }
     };
     key(a) == key(b)
 }
@@ -130,5 +139,23 @@ mod tests {
         ] {
             assert!(!is_dev_build(Path::new(installed)), "{installed}");
         }
+    }
+
+    /// G8: two files whose names differ only in case are two files where the system tells case
+    /// apart, whether they exist or not.
+    #[test]
+    fn paths_that_differ_in_case_are_the_same_only_where_case_is_ignored() {
+        let dir = std::env::temp_dir().join(format!("beacon-home-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (upper, lower) = (dir.join("Beacon"), dir.join("beacon"));
+        assert_eq!(same_path(&upper, &lower), crate::desktop::PATHS_IGNORE_CASE);
+        std::fs::write(&lower, "a").unwrap();
+        if !crate::desktop::PATHS_IGNORE_CASE {
+            std::fs::write(&upper, "b").unwrap();
+        }
+        assert_eq!(same_path(&upper, &lower), crate::desktop::PATHS_IGNORE_CASE);
+        assert!(same_path(&lower, &dir.join(".").join("beacon")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

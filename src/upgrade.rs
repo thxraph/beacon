@@ -1,12 +1,12 @@
 //! `beacon upgrade` (decision 0053): installs the running build over the installed program in
 //! one command, doing the steps docs/install.md used to list by hand. Run from the new build
 //! (`target/release/beacon upgrade`), the one command a build under `target/` runs against the
-//! user's own home (`home::resolve`, not `home::dir`). Everything after the copy runs through
-//! the installed program, so the daemon starts from it.
+//! user's own home (`home::resolve`, not `home::dir`), and only that home. Everything after the
+//! copy runs through the installed program, so the daemon starts from it.
 
 use crate::settings::{self, Doc};
-use crate::{client, desktop, home, registry};
-use anyhow::{Context, Result, bail};
+use crate::{client, home, registry};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,6 +25,17 @@ pub struct Options {
 pub fn run(opts: &Options) -> Result<()> {
     let own = std::env::current_exe()?;
     let home = home::resolve()?;
+    // The installed program serves the user's own home: upgrading it from a shell whose
+    // `BEACON_HOME` names another one would check, back up and stop the wrong home.
+    if !home::is_users(&home) {
+        let users = home::user_dir()?.join(".beacon");
+        bail!(
+            "BEACON_HOME names {}, not your own Beacon home {}, which the installed program uses: \
+             run upgrade without BEACON_HOME (or with it naming that folder); nothing installed",
+            home.display(),
+            users.display()
+        );
+    }
     let (target, why) = target(opts)?;
     if home::same_path(&target, &own) {
         bail!(
@@ -59,18 +70,20 @@ pub fn run(opts: &Options) -> Result<()> {
     let index = user_version(&home.join("index.db")).unwrap_or(None);
     let reindex = index.filter(|&v| v != crate::store::SCHEMA_VERSION);
 
+    let mut backed_up = None;
     if let Some(v) = state.filter(|&v| v < steps) {
         let dir = backup_dir(&home, v);
         let why = format!(
             "this build moves it from version {v} to {steps}, which older builds refuse; to go \
-             back, stop the daemon and put the copy back as state.db, without state.db-wal and \
-             state.db-shm"
+             back, put the old program back first, then this copy as state.db without \
+             state.db-wal and state.db-shm (docs/upgrading.md)"
         );
         if dry {
             println!("- copy state.db to {} ({why})", dir.display());
         } else {
             backup(&home, &dir)?;
             println!("copied state.db to {} ({why})", dir.display());
+            backed_up = Some(dir);
         }
     }
 
@@ -87,28 +100,27 @@ pub fn run(opts: &Options) -> Result<()> {
         }
     }
 
-    let aside = desktop::KEEPS_OLD_PROGRAM && target.is_file();
-    if desktop::KEEPS_OLD_PROGRAM {
-        for old in desktop::old_programs(&target) {
-            let name = old.display();
-            if dry {
-                println!("- delete {name} unless a process still runs it");
-            } else if std::fs::remove_file(&old).is_ok() {
-                println!("deleted {name}");
-            } else {
-                println!("kept {name}: a process still runs it");
-            }
+    // Earlier programs moved aside go first; on Windows one a process still runs cannot be
+    // deleted, and is kept.
+    for old in old_programs(&target) {
+        let name = old.display();
+        if dry {
+            println!("- delete {name} unless a process still runs it");
+        } else if std::fs::remove_file(&old).is_ok() {
+            println!("deleted {name}");
+        } else {
+            println!("kept {name}: a process still runs it");
         }
     }
-    let aside = aside.then(|| desktop::aside_name(&target));
+    let aside = target.is_file().then(|| aside_name(&target));
     if dry {
         if aside.is_some() {
             println!(
                 "- rename {} to {} ({}, {}, ... while that one still runs)",
                 target.display(),
-                desktop::old_name(&target, 1),
-                desktop::old_name(&target, 2),
-                desktop::old_name(&target, 3)
+                old_name(&target, 1),
+                old_name(&target, 2),
+                old_name(&target, 3)
             );
         }
         println!("- copy this program to {}", target.display());
@@ -139,7 +151,13 @@ pub fn run(opts: &Options) -> Result<()> {
         }
         println!("- run {installed_exe} {}", doctor.join(" "));
     }
-    let after = (!dry).then(|| version_of(&target));
+    let after = match dry {
+        true => None,
+        false => match run_version(&target) {
+            Ok(v) => Some(v),
+            Err(e) => return Err(roll_back(&target, aside.as_deref(), ui, backed_up, e)),
+        },
+    };
     if !dry {
         if ui {
             println!("starting the daemon and its page:");
@@ -176,39 +194,41 @@ pub fn run(opts: &Options) -> Result<()> {
     }
     if let Some(after) = after {
         println!("installed before: {}", installed(&before));
-        println!("installed now: {}", installed(&Some(after)));
+        println!("installed now: {after}");
     }
     Ok(())
 }
 
-/// The program file to replace and why it was chosen.
+/// The program file to replace and why it was chosen: `--to`, checked; else the program
+/// Claude Code's settings run; else Cargo's bin folder when they name no Beacon. Settings that
+/// do not parse, or name Beacon by a command that is not an absolute path, are refused: the
+/// program the sessions run cannot be told, and installing elsewhere would leave them on the
+/// old build behind a daemon of another file.
 fn target(opts: &Options) -> Result<(PathBuf, String)> {
     if let Some(to) = &opts.to {
-        return Ok((std::path::absolute(to)?, "given with --to".to_string()));
+        let to = std::path::absolute(to)?;
+        check_to(&to)?;
+        return Ok((to, "given with --to".to_string()));
     }
     let paths = settings::paths(opts.claude_dir.as_deref())?;
-    if let Ok(doc) = Doc::load(&paths.mcp)
-        && let Some(entry) = settings::mcp_server(&doc)
+    let mcp = load(&paths.mcp)?;
+    if let Some(entry) = settings::mcp_server(&mcp)
         && settings::runs_beacon(entry, &settings::MCP_ARGS)
-        && let Some(exe) = absolute_program(entry)
     {
         let why = format!(
             "the program the MCP server `beacon` in {} runs",
             paths.mcp.display()
         );
-        return Ok((exe, why));
+        return Ok((absolute_program(entry, &why)?, why));
     }
-    if let Ok(doc) = Doc::load(&paths.settings) {
-        for (event, args) in settings::HOOKS {
-            if let Some((_, h)) = settings::beacon_hooks(&doc, event, &args).first()
-                && let Some(exe) = absolute_program(h)
-            {
-                let why = format!(
-                    "the program the {event} hook in {} runs",
-                    paths.settings.display()
-                );
-                return Ok((exe, why));
-            }
+    let hooks = load(&paths.settings)?;
+    for (event, args) in settings::HOOKS {
+        if let Some((_, h)) = settings::beacon_hooks(&hooks, event, &args).first() {
+            let why = format!(
+                "the program the {event} hook in {} runs",
+                paths.settings.display()
+            );
+            return Ok((absolute_program(h, &why)?, why));
         }
     }
     let exe = home::user_dir()?
@@ -221,9 +241,48 @@ fn target(opts: &Options) -> Result<(PathBuf, String)> {
     ))
 }
 
-fn absolute_program(entry: &serde_json::Value) -> Option<PathBuf> {
-    let exe = PathBuf::from(settings::program(entry)?.0);
-    exe.is_absolute().then_some(exe)
+/// `--to` names a file called `beacon` (or `beacon.exe`) in an existing folder.
+fn check_to(to: &Path) -> Result<()> {
+    if to.is_dir() {
+        bail!("--to {} is a folder; name the program file", to.display());
+    }
+    if !to.parent().is_some_and(Path::is_dir) {
+        bail!(
+            "--to {}: its folder does not exist; nothing installed",
+            to.display()
+        );
+    }
+    if !settings::is_beacon_program(&to.to_string_lossy()) {
+        bail!(
+            "--to {} is not named beacon{}: upgrade replaces only a Beacon program",
+            to.display(),
+            std::env::consts::EXE_SUFFIX
+        );
+    }
+    Ok(())
+}
+
+/// One settings file: empty when it does not exist; refused when it does not parse.
+fn load(file: &Path) -> Result<Doc> {
+    Doc::load(file).map_err(|e| {
+        anyhow!(
+            "{} cannot be read ({e:#}), so the program Claude Code runs cannot be told: name it \
+             with --to; nothing installed",
+            file.display()
+        )
+    })
+}
+
+fn absolute_program(entry: &serde_json::Value, why: &str) -> Result<PathBuf> {
+    let command = settings::program(entry).map(|p| p.0).unwrap_or_default();
+    let exe = PathBuf::from(&command);
+    if !exe.is_absolute() {
+        bail!(
+            "{why} as `{command}`, not by an absolute path, so which file it is cannot be told: \
+             name it with --to; nothing installed"
+        );
+    }
+    Ok(exe)
 }
 
 fn installed(version: &Option<Option<String>>) -> String {
@@ -236,13 +295,87 @@ fn installed(version: &Option<Option<String>>) -> String {
 
 /// What `<exe> --version` prints; `None` if it fails (builds before 0.2.0).
 fn version_of(exe: &Path) -> Option<String> {
+    run_version(exe).ok()
+}
+
+/// What `<exe> --version` prints, or why it did not run.
+fn run_version(exe: &Path) -> Result<String> {
     let out = Command::new(exe)
         .arg("--version")
         .stdin(Stdio::null())
         .output()
-        .ok()?;
+        .with_context(|| format!("{} does not start", exe.display()))?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !text.is_empty()).then_some(text)
+    if !out.status.success() || text.is_empty() {
+        bail!(
+            "`{} --version` failed ({}): {}",
+            exe.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(text)
+}
+
+/// After the program just installed at `target` did not run: puts the old program back from
+/// `aside` and starts it again, or removes the new one when there was none; the error saying
+/// what happened and what is installed now.
+fn roll_back(
+    target: &Path,
+    aside: Option<&Path>,
+    ui: bool,
+    backed_up: Option<PathBuf>,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let now = match aside {
+        Some(a) => match put_back(target, a) {
+            Ok(line) => {
+                let old = version_of(target);
+                if ui && old.is_some() {
+                    run_shown(target, &["ui", "--no-open"]);
+                }
+                format!(
+                    "{line}; installed now: {}",
+                    old.as_deref()
+                        .unwrap_or("the old program, which does not run either")
+                )
+            }
+            Err(line) => line,
+        },
+        None => match std::fs::remove_file(target) {
+            Ok(()) => "there was no program there before, and the new one is removed".to_string(),
+            Err(r) => format!("there was no program there before; remove the new one ({r})"),
+        },
+    };
+    let state = match backed_up {
+        Some(dir) => format!(
+            "; the new build never opened state.db (its copy is in {})",
+            dir.display()
+        ),
+        None => String::new(),
+    };
+    anyhow!(
+        "the new program does not run ({e:#}): the upgrade is undone. {now}{state}. Check what \
+         stops it (an antivirus quarantine, a copy cut short) and run upgrade again"
+    )
+}
+
+/// Renames the old program at `aside` back to `target`: the line saying so, or, when it
+/// fails, the line naming where it is and the command that puts it back.
+fn put_back(target: &Path, aside: &Path) -> Result<String, String> {
+    match std::fs::rename(aside, target) {
+        Ok(()) => Ok(format!(
+            "the old program is back at {}; the daemon is stopped and starts again on the next \
+             call",
+            target.display()
+        )),
+        Err(e) => Err(format!(
+            "the old program could not be put back ({e}): it is at {aside}; put it back with \
+             `mv \"{aside}\" \"{target}\"` (PowerShell or a POSIX shell)",
+            aside = aside.display(),
+            target = target.display()
+        )),
+    }
 }
 
 /// Runs `<exe> <args>` with its output shown; whether it succeeded.
@@ -309,8 +442,11 @@ fn backup(home: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Moves the old program to `aside` (when given) and puts a copy of `own` at `target`, through
-/// a temp file beside it renamed over it, so a kill never leaves half a program; on a failure
-/// the old program is put back.
+/// a temp file beside it renamed over it, so a kill never leaves half a program. Windows cannot
+/// replace or delete a program a process runs (open sessions run `beacon serve --mcp` from it)
+/// but can rename it; on Linux the rename keeps the old program for a rollback, and running
+/// processes keep theirs either way. On a failure the temp file is removed and the old program
+/// put back, and the error says where things stand.
 fn install(own: &Path, target: &Path, aside: Option<&Path>) -> Result<()> {
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
@@ -318,21 +454,96 @@ fn install(own: &Path, target: &Path, aside: Option<&Path>) -> Result<()> {
     let mut tmp = target.as_os_str().to_owned();
     tmp.push(format!(".beacon-{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::copy(own, &tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    // Tests only (docs/development.md): a copy that is no program, to check the rollback.
+    let copied = match std::env::var_os("BEACON_TEST_BROKEN_COPY") {
+        Some(_) => std::fs::write(&tmp, b"not a program"),
+        None => std::fs::copy(own, &tmp).map(drop),
+    };
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        bail!(
+            "cannot write {} ({e}); nothing installed, the old program is in place",
+            tmp.display()
+        );
+    }
     if let Some(aside) = aside
         && let Err(e) = std::fs::rename(target, aside)
     {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("cannot rename {}", target.display()));
+        bail!(
+            "cannot move {} aside to {} ({e}); nothing installed, the old program is in place",
+            target.display(),
+            aside.display()
+        );
     }
-    if let Err(e) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        if let Some(aside) = aside {
-            let _ = std::fs::rename(aside, target);
-        }
-        return Err(e).with_context(|| format!("cannot write {}", target.display()));
+    finish(&tmp, target, aside)
+}
+
+/// Renames the copy `tmp` over `target`; on a failure removes it and puts the old program back
+/// from `aside`, saying where things stand.
+fn finish(tmp: &Path, target: &Path, aside: Option<&Path>) -> Result<()> {
+    let Err(e) = std::fs::rename(tmp, target) else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(tmp);
+    let now = match aside.map(|a| put_back(target, a)) {
+        None => "nothing installed".to_string(),
+        Some(Ok(line)) => format!("nothing installed; {line}"),
+        Some(Err(line)) => format!("nothing installed; {line}"),
+    };
+    bail!("cannot write {} ({e}); {now}", target.display())
+}
+
+/// The name the program at `target` gets when it is moved aside: the first of
+/// `<stem>.old.<ext>`, `<stem>.old2.<ext>`, ... (`beacon.old.exe`, `beacon.old` on Linux) that
+/// does not exist.
+pub fn aside_name(target: &Path) -> PathBuf {
+    (1..)
+        .map(|n| target.with_file_name(old_name(target, n)))
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .expect("a free name")
+}
+
+/// The programs earlier upgrades moved aside beside `target` (`beacon.old*.exe`), by name.
+pub fn old_programs(target: &Path) -> Vec<PathBuf> {
+    let Some(dir) = target.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let (head, tail) = old_parts(target);
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            name.strip_prefix(&head)
+                .and_then(|rest| rest.strip_suffix(&tail))
+                .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// `<stem>.old<n>.<ext>`, without the `1`.
+pub fn old_name(target: &Path, n: u32) -> String {
+    let (head, tail) = old_parts(target);
+    match n {
+        1 => format!("{head}{tail}"),
+        n => format!("{head}{n}{tail}"),
     }
-    Ok(())
+}
+
+/// `<stem>.old` and `.<ext>` (empty without one) of a program moved aside, in lower case.
+fn old_parts(target: &Path) -> (String, String) {
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+    let tail = target
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    (format!("{stem}.old").to_lowercase(), tail.to_lowercase())
 }
 
 /// The main worktree of each listed repo that is not paused and still exists.
@@ -367,4 +578,72 @@ fn reindex_in_background(home: &Path, roots: &[String], why: &str) {
         }
     }
     println!("{why}: started re-indexing {queued} listed repos in the background");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("beacon-upgrade-unit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// G6: a copy that cannot be made leaves no temp file and the old program in place.
+    #[test]
+    fn a_failed_copy_leaves_no_temp_file_and_the_old_program() {
+        let dir = scratch("copy");
+        let target = dir.join("beacon");
+        std::fs::write(&target, "old").unwrap();
+        let e = install(&dir.join("missing"), &target, Some(&dir.join("beacon.old")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("nothing installed, the old program is in place"),
+            "{e}"
+        );
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["beacon"]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G6: when the copy cannot take the program's name, the old program is put back; when
+    /// that fails too, the error names where it is and the command that puts it back.
+    #[test]
+    fn a_failed_rename_puts_the_old_program_back_or_says_where_it_is() {
+        let dir = scratch("rename");
+        let (target, aside) = (dir.join("beacon"), dir.join("beacon.old"));
+        std::fs::write(&aside, "old").unwrap();
+        // The copy is gone, so its rename fails.
+        let e = finish(&dir.join("gone.tmp"), &target, Some(&aside))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("nothing installed; the old program is back at"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        // Now the old program is not where it was put either.
+        let elsewhere = dir.join("beacon.old2");
+        let e = finish(&dir.join("gone.tmp"), &dir.join("other"), Some(&elsewhere))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("the old program could not be put back"), "{e}");
+        assert!(
+            e.contains(&format!(
+                "mv \"{}\" \"{}\"",
+                elsewhere.display(),
+                dir.join("other").display()
+            )),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

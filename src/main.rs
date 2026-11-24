@@ -43,11 +43,7 @@ fn main() {
             use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
             // Asked for JSON: bad arguments are the contract's `invalid` answer, also when one is
             // not Unicode (tenth audit J4).
-            let json = std::env::args_os()
-                .skip(1)
-                .take_while(|a| a != "--")
-                .any(|a| a == "--json");
-            if json && !matches!(e.kind(), DisplayHelp | DisplayVersion) {
+            if asks_json() && !matches!(e.kind(), DisplayHelp | DisplayVersion) {
                 let text = e.to_string();
                 let first = text.lines().next().unwrap_or_default();
                 emit(beacon::json::error(
@@ -63,6 +59,9 @@ fn main() {
     if !matches!(cli.command, Command::Upgrade { .. } | Command::Hook { .. })
         && let Err(e) = beacon::home::guard()
     {
+        if asks_json() {
+            emit(beacon::json::error(Code::Failed, format!("{e:#}")));
+        }
         eprintln!("beacon: {e:#}");
         std::process::exit(1);
     }
@@ -328,6 +327,14 @@ fn main() {
         Command::Ui { no_open } => exit_on_error("ui", ui(no_open)),
         Command::Daemon { stop } => exit_on_error("daemon", daemon(stop)),
     }
+}
+
+/// Whether the command line asks for JSON (`--json` before any `--`).
+fn asks_json() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .take_while(|a| a != "--")
+        .any(|a| a == "--json")
 }
 
 /// Prints one JSON answer and exits: 1 for an error answer, else 0.
