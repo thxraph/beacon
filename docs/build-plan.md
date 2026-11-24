@@ -266,6 +266,7 @@ Built on the user's requests from 2026-11-16 on, each wave audited (reviewers, f
 | JSON output for Dashboard, `impact --changed --base`, `run --timeout`, `beacon --version` (tenth audit, second look); version 0.2.0 | [0050](decisions/0050-json-for-dashboard.md) | 2026-11-21 | Done |
 | The read gate's switch, global (`beacon repo read-gate`, the page's Settings) and per repo (`[hooks] read_gate`) (eleventh audit); version 0.2.1 | [0048](decisions/0048-read-gate.md) | 2026-11-21 | Done |
 | `this.member`, `super.member` and the class's name as uses of methods for TypeScript and JavaScript (twelfth audit); version 0.2.2, index format 17 | [0051](decisions/0051-this-and-super-uses.md) | 2026-11-21 | Done |
+| The architecture review's chosen proposals (artifact 34): A1 dedup per agent, A2 tools per repo, A3–A6 answers, D1–D3 daemon speed, L1 extractor safety, B2 docs diet, O1 `beacon upgrade`; the new page; `run --json` failures per test (fourteenth and fifteenth audits); version 0.2.5 | [0052](decisions/0052-new-page.md), [0053](decisions/0053-upgrade-command.md) and dated entries in 0008, 0010, 0011, 0020, 0024, 0029, 0041, 0047, 0048, 0050 | 2026-11-24 | Done |
 
 ## What was learned about monorepo
 

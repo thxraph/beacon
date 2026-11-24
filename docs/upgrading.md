@@ -5,7 +5,7 @@ What to do when you already run Beacon and install a newer build, and what chang
 ## Which build you have
 
 ```
-beacon --version        # beacon 0.2.2 (<commit>)
+beacon --version        # beacon 0.2.5 (<commit>)
 ```
 
 Builds before 0.2.0 have no `--version` (they answer `unexpected argument '--version'`); they are all "0.1.0". `beacon status --json` gives the same `version` and `build`.
@@ -63,6 +63,22 @@ Off, no read is held back: a whole read of a large indexed file gets the outline
 **Every index rebuilds once.** In TypeScript and JavaScript, a method called through `this` or `super` (or a class's static method through its name) now counts as used by the method calling it ([decision 0051](decisions/0051-this-and-super-uses.md)), so `impact Class.method`, `impact --changed` and the graph list those users. The index format went from 16 to 17 for it: each repo's index rebuilds itself on its first call with the new build (a large repo takes 15 to 25 seconds once; `beacon repo sync <folder>` does it right away). Nothing else to do.
 
 **`run --json` gives one failure per test** in later 0.2.2 builds (tell them apart by the commit `beacon --version` prints): for vitest and jest, `cargo test` and pytest, each entry of `failures` is one failing test from its header, without the runner's preamble or summary block ([decision 0050](decisions/0050-json-for-dashboard.md), "Failures per test"). Nothing to do on upgrade.
+
+## From 0.2.2 to 0.2.5
+
+0.2.3 and 0.2.4 were skipped. **Nothing to migrate:** no state file step and no index rebuild (the format stays 17), so going back to 0.2.2 needs only the old program (above). 0.2.2 has no `upgrade`; the new build has, so this upgrade already runs as `target/release/beacon upgrade` ("The steps, every time").
+
+**Installing** ([decision 0053](decisions/0053-upgrade-command.md)): `beacon upgrade` does the update steps, and a build under `target/` refuses to use `~/.beacon` (every command but `upgrade`, `--version` and `help`; its hooks stay silent): give manual runs of a development build an absolute scratch `BEACON_HOME`. A client replaces your daemon only from the program the daemon runs, so a stray build no longer takes it over.
+
+**What agents get.**
+- `read` remembers what it sent per agent, not per session: a subagent no longer gets "already served" for lines only its parent read ([decision 0020](decisions/0020-session-dedup.md)).
+- In a repo with no modules, Beacon offers no `pack`; with no schema source, no `schema` (`beacon doctor` names what is offered; a profile or schema added mid-session shows in the next session) ([decision 0010](decisions/0010-mcp-by-hand-and-state-file.md)).
+- `locate` with no hit in code answers from tests, then docs, under a line saying so; `Type.method`, `Type::method`, `obj->m` and `App\Svc` find the member (also in `impact`); a comment block right above a function counts for it; Rust test code ranks after the code it tests; a docs answer gives one line per part of a document ([decisions 0008](decisions/0008-locate-ranking-and-pointers.md), [0011](decisions/0011-docs-layer.md), [0029](decisions/0029-multi-word-ranking.md)).
+- A file whose syntax tree is deeper than 2,000 levels keeps its text search but no symbols, and `impact --changed` answers it as a file ([decision 0041](decisions/0041-imports-and-uses-for-more-languages.md)).
+
+**The daemon.** A request that takes 250 ms or more writes its timing line to `~/.beacon/daemon.log` without `BEACON_TRACE`; the walk for untracked files due after a pause, and the hourly prune, run after the answer; the databases sync less often (a power cut can lose the last rows of `state.db`, a crash cannot) ([decisions 0024](decisions/0024-speed-of-the-hot-paths.md), [0047](decisions/0047-untracked-walk-after-writes.md), [0005](decisions/0005-index-store.md)).
+
+**The page** ([decision 0052](decisions/0052-new-page.md)): Activity, Repos, Graph (unchanged, 2D and 3D), Savings (tokens agents did not have to read; also `beacon stats savings`), Settings. Overview's figures are in Repos, Token use and Benchmark at the bottom of Savings; old bookmarks (`#overview`, `#tokens`, `#benchmark`) open the right view.
 
 ## Between builds before 0.2.0
 
