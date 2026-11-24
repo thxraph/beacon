@@ -75,8 +75,8 @@ pub fn run(opts: &Options) -> Result<()> {
         let dir = backup_dir(&home, v);
         let why = format!(
             "this build moves it from version {v} to {steps}, which older builds refuse; to go \
-             back, put the old program back first, then this copy as state.db without \
-             state.db-wal and state.db-shm (docs/upgrading.md)"
+             back, put the old program back, stop the daemon, then put this copy in as state.db \
+             without state.db-wal and state.db-shm (docs/upgrading.md)"
         );
         if dry {
             println!("- copy state.db to {} ({why})", dir.display());
@@ -155,7 +155,16 @@ pub fn run(opts: &Options) -> Result<()> {
         true => None,
         false => match run_version(&target) {
             Ok(v) => Some(v),
-            Err(e) => return Err(roll_back(&target, aside.as_deref(), ui, backed_up, e)),
+            Err(e) => {
+                let undo = Undo {
+                    target: &target,
+                    aside: aside.as_deref(),
+                    ui,
+                    before: &before,
+                    backed_up,
+                };
+                return Err(undo.roll_back(e));
+            }
         },
     };
     if !dry {
@@ -317,65 +326,88 @@ fn run_version(exe: &Path) -> Result<String> {
     Ok(text)
 }
 
-/// After the program just installed at `target` did not run: puts the old program back from
-/// `aside` and starts it again, or removes the new one when there was none; the error saying
-/// what happened and what is installed now.
-fn roll_back(
-    target: &Path,
-    aside: Option<&Path>,
+/// What `roll_back` needs to undo an upgrade whose installed program does not run.
+struct Undo<'a> {
+    target: &'a Path,
+    /// Where the old program was moved; `None` when there was none.
+    aside: Option<&'a Path>,
+    /// Whether the page was on (`ui.json`), so the old daemon is started with it.
     ui: bool,
+    /// What `--version` of the old program said before the upgrade.
+    before: &'a Option<Option<String>>,
+    /// The `state.db` copy the upgrade made, if any.
     backed_up: Option<PathBuf>,
-    e: anyhow::Error,
-) -> anyhow::Error {
-    let now = match aside {
-        Some(a) => match put_back(target, a) {
-            Ok(line) => {
-                let old = version_of(target);
-                if ui && old.is_some() {
-                    run_shown(target, &["ui", "--no-open"]);
-                }
-                format!(
-                    "{line}; installed now: {}",
-                    old.as_deref()
-                        .unwrap_or("the old program, which does not run either")
-                )
-            }
-            Err(line) => line,
-        },
-        None => match std::fs::remove_file(target) {
-            Ok(()) => "there was no program there before, and the new one is removed".to_string(),
-            Err(r) => format!("there was no program there before; remove the new one ({r})"),
-        },
-    };
-    let state = match backed_up {
-        Some(dir) => format!(
-            "; the new build never opened state.db (its copy is in {})",
-            dir.display()
-        ),
-        None => String::new(),
-    };
-    anyhow!(
-        "the new program does not run ({e:#}): the upgrade is undone. {now}{state}. Check what \
-         stops it (an antivirus quarantine, a copy cut short) and run upgrade again"
-    )
 }
 
-/// Renames the old program at `aside` back to `target`: the line saying so, or, when it
-/// fails, the line naming where it is and the command that puts it back.
-fn put_back(target: &Path, aside: &Path) -> Result<String, String> {
-    match std::fs::rename(aside, target) {
-        Ok(()) => Ok(format!(
-            "the old program is back at {}; the daemon is stopped and starts again on the next \
-             call",
-            target.display()
-        )),
-        Err(e) => Err(format!(
-            "the old program could not be put back ({e}): it is at {aside}; put it back with \
-             `mv \"{aside}\" \"{target}\"` (PowerShell or a POSIX shell)",
-            aside = aside.display(),
-            target = target.display()
-        )),
+impl Undo<'_> {
+    /// Puts the old program back and starts it again (its daemon and page, when the page was
+    /// on), or removes the new one when there was none; the error saying what happened and what
+    /// is installed now. Whether the old program runs is what `--version` said before the
+    /// upgrade: a build before 0.2.0 has none and still runs.
+    fn roll_back(self, e: anyhow::Error) -> anyhow::Error {
+        let target = self.target;
+        let now = match self.aside {
+            Some(a) => match put_back(target, a) {
+                Ok(()) => {
+                    let started = self.ui && {
+                        println!("starting the old program's daemon and page:");
+                        run_shown(target, &["ui", "--no-open"])
+                    };
+                    let daemon = match started {
+                        true => "its daemon and page are running again",
+                        false => "the daemon is stopped and starts again on the next call",
+                    };
+                    format!(
+                        "the old program is back at {}; {daemon}; installed now: {}",
+                        target.display(),
+                        installed(self.before)
+                    )
+                }
+                Err(line) => line,
+            },
+            None => match std::fs::remove_file(target) {
+                Ok(()) => {
+                    "there was no program there before, and the new one is removed".to_string()
+                }
+                Err(r) => format!("there was no program there before; remove the new one ({r})"),
+            },
+        };
+        let state = match self.backed_up {
+            Some(dir) => format!(
+                "; the new build never opened state.db (its copy is in {})",
+                dir.display()
+            ),
+            None => String::new(),
+        };
+        anyhow!(
+            "the new program does not run ({e:#}): the upgrade is undone. {now}{state}. Check what \
+             stops it (an antivirus quarantine, a copy cut short) and run upgrade again"
+        )
     }
+}
+
+/// Renames the old program at `aside` back to `target`; when that fails, the line naming where
+/// it is and the command that puts it back. When `target` still holds the new program (the
+/// rollback), the command must replace it, which a plain `mv` in PowerShell refuses.
+fn put_back(target: &Path, aside: &Path) -> Result<(), String> {
+    let Err(e) = std::fs::rename(aside, target) else {
+        return Ok(());
+    };
+    Err(match target.exists() {
+        true => format!(
+            "the old program could not be put back ({e}): it is at {}, and the new one, which \
+             does not run, is still at {}; put the old one back over it with `{}`",
+            aside.display(),
+            target.display(),
+            crate::desktop::replace_command(aside, target)
+        ),
+        false => format!(
+            "the old program could not be put back ({e}): it is at {a}; put it back with \
+             `mv \"{a}\" \"{t}\"` (PowerShell or a POSIX shell)",
+            a = aside.display(),
+            t = target.display()
+        ),
+    })
 }
 
 /// Runs `<exe> <args>` with its output shown; whether it succeeded.
@@ -393,10 +425,27 @@ fn ping_pid(home: &Path) -> Option<u64> {
     c.call("ping", serde_json::Value::Null).ok()?["pid"].as_u64()
 }
 
-/// `PRAGMA user_version` of the SQLite file at `path`; `None` when there is none.
+/// `PRAGMA user_version` of the SQLite file at `path`; `None` when there is none. Without a
+/// `-wal` file beside it every commit is in the file itself, so the version is read from its
+/// header (offset 60, big-endian) and SQLite is not opened: opening it would create `-wal` and
+/// `-shm` side files, which a scanner holding them at close can leave behind (a dry run must
+/// change nothing). With one, a writer may have committed there, so SQLite reads it.
 fn user_version(path: &Path) -> Result<Option<i64>> {
     if !path.is_file() {
         return Ok(None);
+    }
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if !Path::new(&wal).exists() {
+        let mut header = [0u8; 64];
+        let mut file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+        std::io::Read::read_exact(&mut file, &mut header)
+            .with_context(|| format!("{} is no SQLite file", path.display()))?;
+        if !header.starts_with(b"SQLite format 3\0") {
+            bail!("{} is no SQLite file", path.display());
+        }
+        let v = i32::from_be_bytes(header[60..64].try_into().expect("4 bytes"));
+        return Ok(Some(i64::from(v)));
     }
     Ok(Some(open(path)?.pragma_query_value(
         None,
@@ -459,10 +508,14 @@ fn install(own: &Path, target: &Path, aside: Option<&Path>) -> Result<()> {
         Some(_) => std::fs::write(&tmp, b"not a program"),
         None => std::fs::copy(own, &tmp).map(drop),
     };
+    let kept = match aside {
+        Some(_) => ", the old program is in place",
+        None => "",
+    };
     if let Err(e) = copied {
         let _ = std::fs::remove_file(&tmp);
         bail!(
-            "cannot write {} ({e}); nothing installed, the old program is in place",
+            "cannot write {} ({e}); nothing installed{kept}",
             tmp.display()
         );
     }
@@ -488,7 +541,11 @@ fn finish(tmp: &Path, target: &Path, aside: Option<&Path>) -> Result<()> {
     let _ = std::fs::remove_file(tmp);
     let now = match aside.map(|a| put_back(target, a)) {
         None => "nothing installed".to_string(),
-        Some(Ok(line)) => format!("nothing installed; {line}"),
+        Some(Ok(())) => format!(
+            "nothing installed; the old program is back at {}; the daemon is stopped and starts \
+             again on the next call",
+            target.display()
+        ),
         Some(Err(line)) => format!("nothing installed; {line}"),
     };
     bail!("cannot write {} ({e}); {now}", target.display())
@@ -592,9 +649,21 @@ mod tests {
         dir
     }
 
-    /// G6: a copy that cannot be made leaves no temp file and the old program in place.
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// G6 and H5: a failed install leaves no temp file, the old program untouched, and says
+    /// what is in place: the old program only when there is one. The second case fails after
+    /// the temp file was written (the target is a folder the copy cannot be renamed over).
     #[test]
-    fn a_failed_copy_leaves_no_temp_file_and_the_old_program() {
+    fn a_failed_install_leaves_no_temp_file_and_says_what_is_in_place() {
         let dir = scratch("copy");
         let target = dir.join("beacon");
         std::fs::write(&target, "old").unwrap();
@@ -605,12 +674,55 @@ mod tests {
             e.contains("nothing installed, the old program is in place"),
             "{e}"
         );
-        let names: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["beacon"]);
+        assert_eq!(names(&dir), ["beacon"]);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = scratch("tmp");
+        let source = dir.join("new");
+        std::fs::write(&source, "new").unwrap();
+        let target = dir.join("beacon");
+        std::fs::create_dir_all(target.join("inside")).unwrap();
+        let e = install(&source, &target, None).unwrap_err().to_string();
+        assert!(e.contains("nothing installed"), "{e}");
+        assert!(!e.contains("old program"), "{e}");
+        assert_eq!(names(&dir), ["beacon", "new"]);
+        assert!(target.join("inside").is_dir());
+
+        // No old program and nothing to copy: nothing is said about an old program.
+        let e = install(&dir.join("missing"), &dir.join("fresh"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("nothing installed"), "{e}");
+        assert!(!e.contains("old program"), "{e}");
+        assert_eq!(names(&dir), ["beacon", "new"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H2: on the rollback the broken new program is still at the target, so the line says so
+    /// and gives a command that replaces it (a plain `mv` in PowerShell refuses).
+    #[test]
+    fn a_failed_put_back_over_the_new_program_says_it_is_there_and_how_to_replace_it() {
+        let dir = scratch("put_back");
+        let (target, aside) = (dir.join("beacon"), dir.join("beacon.old"));
+        std::fs::write(&target, "broken").unwrap();
+        let line = put_back(&target, &aside).unwrap_err();
+        assert!(
+            line.contains(&format!(
+                "the new one, which does not run, is still at {}",
+                target.display()
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&crate::desktop::replace_command(&aside, &target)),
+            "{line}"
+        );
+        let want = match cfg!(windows) {
+            true => "Move-Item -Force",
+            false => "mv -f",
+        };
+        assert!(line.contains(want), "{line}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

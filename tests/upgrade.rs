@@ -708,8 +708,62 @@ fn an_installed_program_that_does_not_run_is_rolled_back() {
         "{err}"
     );
     assert!(!text(&out.stdout).contains("installed now"), "{out:?}");
+    assert!(
+        err.contains("the daemon is stopped and starts again on the next call"),
+        "{err}"
+    );
     assert_eq!(beacon::daemon::ExeStamp::of(&installed).unwrap(), stamp);
     assert!(beacon::upgrade::old_programs(&installed).is_empty());
+
+    // Audit 15 H1, H5: with the page on, the rollback starts the old program's daemon and page
+    // again and says so; with a state.db copy made, the new build never opened state.db.
+    let s = Scratch::new("broken_page");
+    let installed = s.installed();
+    copy_exe(&installed, 3600);
+    let _guard = Guard(s.home.clone());
+    let url = page(&s.run(&installed, &["ui", "--no-open"]));
+    assert!(s.run(&installed, &["daemon", "--stop"]).status.success());
+    for f in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(s.home.join(f));
+    }
+    let conn = rusqlite::Connection::open(s.home.join("state.db")).unwrap();
+    conn.execute_batch("CREATE TABLE marker(x); INSERT INTO marker VALUES (7);")
+        .unwrap();
+    drop(conn);
+    let out = broken(&s);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let (stdout, err) = (text(&out.stdout), text(&out.stderr));
+    assert!(stdout.contains("copied state.db to"), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "starting the old program's daemon and page:\n{url}\n"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        err.contains("its daemon and page are running again"),
+        "{err}"
+    );
+    assert!(!err.contains("is stopped"), "{err}");
+    assert!(
+        err.contains("the new build never opened state.db (its copy is in"),
+        "{err}"
+    );
+    let (_, exe) = ping(&s.home).unwrap();
+    assert!(beacon::home::same_path(Path::new(&exe), &installed));
+    let user_version = |path: &Path| -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap()
+    };
+    let date = &beacon::report::iso(time::OffsetDateTime::now_utc())[..10];
+    let backup = s
+        .home
+        .join(format!("state-0-backup-{date}"))
+        .join("state.db");
+    assert_eq!(user_version(&backup), 0);
+    assert_eq!(user_version(&s.home.join("state.db")), 0);
 
     let fresh = Scratch::new("broken_fresh");
     std::fs::create_dir_all(fresh.installed().parent().unwrap()).unwrap();
@@ -720,6 +774,7 @@ fn an_installed_program_that_does_not_run_is_rolled_back() {
         err.contains("there was no program there before, and the new one is removed"),
         "{err}"
     );
+    assert!(!err.contains("old program"), "{err}");
     assert!(!fresh.installed().exists());
 }
 

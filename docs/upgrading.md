@@ -24,12 +24,12 @@ Running sessions need no restart: their next call starts the new daemon, and the
 
 Without `beacon upgrade` (a build that has none), the manual steps in [install.md](install.md) do the same; copy `state.db` with `state.db-wal` and `state.db-shm` aside yourself first, after `beacon daemon --stop`.
 
-**Going back to the build you had.** The old program goes back first, so no hook or session of the new build opens the restored file and moves it forward again; then the state file:
+**Going back to the build you had.** The old program goes back first, so that a session's next call starts the old build's daemon, not the new one, and nothing of the new build opens the restored file and moves it forward again; then the daemon is stopped, then the state file:
 
-1. `beacon daemon --stop`.
-2. Put the old program back, under the name `upgrade` printed ("moved the old program aside to ..."). On Windows, rename `~/.cargo/bin/beacon.exe` to a free name such as `beacon.new.exe` (allowed while sessions run it), then `beacon.old.exe` to `beacon.exe`. On Linux, `mv ~/.cargo/bin/beacon.old ~/.cargo/bin/beacon`.
+1. Put the old program back, under the name `upgrade` printed ("moved the old program aside to ..."). On Windows, rename `~/.cargo/bin/beacon.exe` (the new build) to the next free `beacon.old<n>.exe` name (for example `beacon.old2.exe`; allowed while sessions run it, and the next upgrade deletes it once nothing runs it), then `beacon.old.exe` to `beacon.exe`. On Linux, `mv -f ~/.cargo/bin/beacon.old ~/.cargo/bin/beacon`.
+2. `beacon daemon --stop` (this is now the old build stopping whatever daemon runs).
 3. Only if the upgrade copied `state.db` (it said "copied state.db to ..."): delete `~/.beacon/state.db`, `state.db-wal` and `state.db-shm`, and copy `state.db` from that `state-<version>-backup-<date>` folder in their place.
-4. Run `beacon --version` and `beacon doctor`. The index of a format the old build does not read rebuilds itself on the next call.
+4. `beacon doctor` (and `beacon --version` to see which build runs). The index of a format the old build does not read rebuilds itself on the next call.
 
 ## From 0.1.0 (any build before 2026-11-21) to 0.2.0
 
