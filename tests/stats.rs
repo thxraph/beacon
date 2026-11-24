@@ -1025,6 +1025,52 @@ fn contents_the_profile_never_indexes_are_counted_apart_and_need_no_attention() 
     assert_eq!(v["attention"], json!([]));
 }
 
+/// Decision 0052 (2026-11-24): the committed content of a file modified in the working tree is
+/// shadowed by its overlay row, so the indexer never indexes it while the file stays modified; it
+/// is not still to index, for Needs attention, the totals, `beacon status` and `beacon doctor`.
+#[test]
+fn the_committed_content_of_a_modified_file_is_not_still_to_index() {
+    let (dir, home) = folder("stats", "shadowed");
+    let shop = repo(&dir, "shop");
+    // Modified before the first sync: its committed content is never indexed.
+    write(
+        &shop,
+        "src/cart.ts",
+        "export function cartTotal() {\n  return 2;\n}\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let cwd = json!({"cwd": shop.to_string_lossy()});
+    ops.handle("index", cwd.clone()).unwrap();
+    let synced = ops
+        .handle("repo.sync", json!({"root": root_of(&shop)}))
+        .unwrap();
+    assert!(synced.to_string().contains("0 left pending"), "{synced}");
+    let conn = Connection::open(home.join("index.db")).unwrap();
+    let states: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT v.source, b.state FROM view v JOIN blob b ON b.hash = v.hash
+             WHERE v.path = 'src/cart.ts' ORDER BY v.source",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(states, [(0, 0), (1, 1)]);
+
+    assert_eq!(attention(&ops), Vec::<Value>::new());
+    let v = ops.handle("stats.overview", json!({})).unwrap();
+    let t = &v["totals"];
+    assert_eq!(
+        (&t["contents"], &t["indexed"], &t["pending"]),
+        (&json!(3), &json!(2), &json!(0)),
+        "{v}"
+    );
+    let status = ops.handle("status", cwd).unwrap();
+    let status = status.as_str().unwrap();
+    assert!(status.contains(", 0 not yet indexed"), "{status}");
+}
+
 /// Writes `big/` with one file more than the limit into `repo`, untracked.
 fn big_folder(repo: &Path) {
     for i in 0..=beacon::git::UNTRACKED_FOLDER_LIMIT {
