@@ -1,19 +1,24 @@
 # Development
 
-How work is done in this repo.
+How to work on Beacon: for anyone changing it, people and Claude Code sessions alike. Installing Beacon and setting it up for a repo is [install.md](install.md); adding a language is [adding-a-language.md](adding-a-language.md). [CLAUDE.md](../CLAUDE.md) holds the rules in short. The last section, [The maintainer's setup](), is how the maintainer runs things on their own machines: their remotes, their Linux machine, their agents.
+
+## Ground rules
+
+- **Windows and Linux.** Beacon builds and passes its tests on both ([decision 0002](decisions/0002-windows-and-linux.md)). OS-specific code lives only in the files `CLAUDE.md` names (`src/ipc.rs`, `src/daemon/spawn.rs`, `src/bench.rs`, `src/run.rs`, `src/desktop.rs`); everything else is the same on both. Paths are stored repo-relative with `/`.
+- **Beacon's state is in `~/.beacon/`** (or `BEACON_HOME`). Beacon never writes into a repo it indexes, and neither does anyone working on it: no checks, probes, fixtures, reports or tooling go into another repo ([decision 0003](decisions/0003-other-repos-are-read-only.md)); other repos on the machine are read-only. This repo is the one exception and gets its code, tests and docs as usual.
+- **Synthetic fixtures only.** No real session-log content and no code from indexed repos goes into this repo.
+- **No names of other real repos or tools in source files** (code, comments, tests and their strings, assets, `build.rs`, `Cargo.toml`): use neutral names (`shop`, `shopapp`) and cite decisions by number, not by a file name that carries such a name. Docs may name them.
+- **A dependency comes with the change that first uses it.**
+- **Docs with the change** ([below](#docs-and-decisions)), in the same commit.
+- **Simple and surgical.** The minimum that solves the problem; touch only what the change needs; match the existing style. `CLAUDE.md`'s sections 1 to 4 (Think Before Coding to Goal-Driven Execution) say it in full.
 
 ## Branches
 
-- All work happens on `dev`. `main` is left alone until told otherwise.
-- Each wave of work gets its own branch off `dev`, named `wave/<number>-<short-name>`, in its own git worktree under `.claude/worktrees/` (ignored by git).
-- A wave branch is merged into `dev` only after it passes the checks on both systems. Nothing is pushed to `origin` unless asked.
+- `dev` is the working branch. `main` is only moved when the maintainer releases; never commit to it.
+- Each piece of work gets its own branch off `dev` (`wave/<number>-<short-name>` for a planned wave, `fix/<short-name>` for a fix), in its own git worktree under `.claude/worktrees/` (ignored by git). It is merged into `dev` only after it passes [the checks](#the-checks) on both systems.
+- **Contributing from outside:** the GitHub repository carries `main` only. Fork it, branch from `main`, and open a pull request with the checks passing on both systems; the maintainer brings it into `dev`.
 - **`SCHEMA_VERSION` across parallel branches.** When branches made in parallel each bump `SCHEMA_VERSION` (in `src/store/mod.rs`), the merge that brings in the second and each later one sets it once more, past every value any of the branches used, even when the text merges without a conflict. An index built by a build of one branch alone carries that branch's value; if the merged build kept the same number, that index would never rebuild and would keep the contents the other branches' changes parse differently. On 2026-11-16 the Shell, Rust and Python branches each went from 7 to 8 and merged still at 8 (fourth audit L9).
-
-## Who does what
-
-- The main session writes a brief for each wave (goal, files, interfaces, done-when checks), reviews the diff and runs the verification.
-- Opus `builder` agents implement. A builder creates its own worktree from `dev`, commits on its wave branch, and does not merge or push.
-- A brief names what the builder must not do: touch other repos, spend tokens on real `claude` runs, write under `~/.beacon/` or `~/.claude/` from tests.
+- **After merging two branches that both touch a test file, compile the tests** (`cargo clippy --all-targets`): the shared helpers in `tests/common/mod.rs` mean a test file imports only what it uses, so a test added on another branch can miss an import.
 
 ## The checks
 
@@ -25,13 +30,50 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-One test: `cargo test <test name>`. One test file: `cargo test --test cli`.
+One test: `cargo test <test name>`. One test file: `cargo test --test cli`. After a change, Beacon's `impact --changed` names the tests that cover it; the full run is still what counts.
+
+- **Both systems.** Run the checks on any Linux machine (a VM, WSL or a container works) as well as on Windows; CI is not set up. The maintainer's Linux run is [below]().
+- **Read the lint's own output**, not only the last line: a newer Rust rejects things an older one accepts (an index loop over a slice, a needless `return`, a `mut` only a `#[cfg(windows)]` block uses), so a lint can fail on one machine alone.
+- **On Windows, keep the tests' throwaway folders in your scratch folder** ([Cleaning up](#cleaning-up)).
+- **The page checks** (`tests/page/`, [below](#the-page-checks-testspage)) when a change touches the page.
 
 **Then `cargo clean`.** After any successful build, once its output has been used, run `cargo clean` where it was built: the main checkout, a builder's or reviewer's worktree, a scratch copy with its own `CARGO_TARGET_DIR` (or delete that folder). A sequence that uses one build several times (the checks, then the release binary for the page checks and the install) cleans at its end, not between its steps. The user's standing instruction since 2026-11-21: each version bump or Rust update starts a new set of test binaries (about 9 GB) under new hashes and cargo never removes the old ones, so 97 GB had piled up in the main checkout. A clean rebuild costs about 1 min 45 s for the release build and 1 min 30 s for the test build on the development machine. A failed build may keep its `target/` while it is being fixed, and is cleaned once it succeeds. On linuxbox the run folder's `trap` already removes the build.
 
+## Docs and decisions
+
+- **Docs change with the code.** A change to behaviour, setup or architecture updates the matching doc in `docs/` in the same commit: [architecture.md](architecture.md) for how a part works and what is stored where, [install.md](install.md) for what `init`, `doctor` or `upgrade` do, [profile.md](profile.md), [ui.md](ui.md), [benchmark.md](benchmark.md) for theirs. Docs are Markdown, in `docs/`; a new doc gets a row in [docs/README.md](README.md) and in `CLAUDE.md`'s table that says when to read it.
+- **[layout.md](layout.md)** has a line for every source, test and example file and fixture folder; add, move or remove the line with the file. `tests/docs_layout.rs` fails when one is missing or names a path that does not exist.
+- **Decisions.** A significant design choice gets a record in `docs/decisions/`, from [0000-template.md](decisions/0000-template.md) with the next free number (`NNNN-short-title.md`), and a row in [docs/README.md](README.md#decisions) and in `CLAUDE.md`'s list. Read the earlier decision before reversing it; a later change to a decided area adds a dated section to that decision rather than rewriting it.
+- **[upgrading.md](upgrading.md)** says what an existing install must do: a change to the state file, the index format (`SCHEMA_VERSION`), the hooks `init` installs, or anything a user must know goes in the section of the next version.
+- **No version bump in a change.** The Cargo version (`Cargo.toml`) is raised only when a build is released and installed, with its section in upgrading.md; a feature branch leaves it alone.
+- **[handoff.md](handoff.md)** is the running log of the maintainer's sessions: current state, next steps, open questions and a dated session log. A Claude Code session working on Beacon reads it first and keeps it current (`CLAUDE.md`, "Session handoff").
+- `CLAUDE.md` stays short: rules and pointers. Explanations go into a doc here.
+
+## Test conventions
+
+- Fixtures are hand-written and synthetic. No real session-log content and no code from other repos goes into this repo.
+- Tests that need a git repo create one in a temp folder and set `core.autocrlf` explicitly, so results do not depend on the machine's git config.
+- Tests never write under the real `~/.beacon/` or `~/.claude/`: they use a temp `BEACON_HOME` and a temp Claude folder (`--claude-dir`).
+- Tests never call the real `claude`. The bench tests use `examples/fake_agent.rs`, found by asking cargo where it built it (`cargo build --example fake_agent --message-format=json`), not by guessing a path.
+- Shell commands used in tests must exist on both systems.
+- To hold a request in a real daemon (a stopping daemon finishing a request, a page request during a shutdown), start it with `BEACON_TEST_SLEEP` set: its method `test.sleep` with `{"ms": N}` sleeps N milliseconds, and with `"lock": true` holds the store's lock meanwhile (a call held behind it, for the trace's `lock`). Without the variable the method does not exist.
+- `BEACON_TEST_WMI` (Windows, tests only, not a setting), read by the client that starts the daemon when breakaway from its job is refused: `fail` makes the WMI call fail with an error COM describes (it names a class that does not exist), `late` gives the WMI call no time, so the fallback start inside the job runs at once and the WMI start lands after it. `tests/daemon.rs` sets it on a client it places in a job that refuses breakaway.
+- `BEACON_TEST_HOOK_WAIT_MS` (tests only, not a setting): how long `beacon hook pre-tool` waits for the daemon, in milliseconds, instead of its fixed 150 ms. Tests that assert a note or a brief set it long (`common::HOOK_WAIT`, 10 s), so a machine busy with other builds does not make the hook give up; the tests of giving up run without it.
+- `BEACON_TEST_USER_HOME` (tests only, not a setting): the user's home folder for `home::user_dir`, so the user's own Beacon home is `<it>/.beacon` and `beacon upgrade`'s default target `<it>/.cargo/bin` (decision 0053). `tests/upgrade.rs` sets it, with `BEACON_HOME` at `<it>/.beacon`, to test the development-build guard and the same-program-file rule without the real home: on Windows the system's home folder does not follow `USERPROFILE`. Never run a test with `BEACON_HOME` unset unless the command is refused before it reads the home.
+- `BEACON_TEST_BROKEN_COPY` (tests only, not a setting): `beacon upgrade` writes a file that is no program in place of its copy, so the test of the rollback (the installed program does not run) needs no real failure.
+- `BEACON_TEST_OFFERS_WAIT_MS` (tests only, not a setting): how long `beacon serve --mcp` waits at `initialize` for the daemon's `offers`, in milliseconds, instead of its fixed 300 ms. Tests that assert which tools are offered set it long (`Mcp::start_waiting` in `tests/mcp.rs`, 10 s); the test of the real wait runs without it.
+- A test that writes untracked files in a repo without feeding the post-tool hook a write, then expects the daemon to see them, starts the daemon with `BEACON_WALK_MS=0` (every refresh walks for untracked files inside the request; any other value leaves a walk due only by age to the background thread, after the answer; decision 0047); `tests/walk.rs` tests the walk's rules themselves.
+- A test that copies the binary and runs the copy starts it through `common::spawn_copy`: on Linux a process another test thread forks at that moment briefly holds the copy's write handle, and the start fails with "Text file busy" (seen on 2026-11-17 in about half the full runs); the helper retries for up to 5 s.
+- **Stop every daemon a test or script starts, on every way out.** A daemon started on Windows outside the caller's job (decision 0039) is not killed with the test run or the shell, so one a test leaves running stays until `beacon daemon --stop` or a reboot. The Rust tests stop theirs through `common::Guard` (and `tests/daemon.rs`'s own `Guard`), which also runs when the test panics and then stops the daemon without asserting, since a second panic would abort the whole test binary and skip every other guard. The page scripts stop theirs through `tests/page/lib.js`, which registers each scratch home's clean-up on the process's exit, on Ctrl-C and the other signals, and on an uncaught exception or rejection. After a run, check the process list by executable path for a `beacon` of your build still running.
+- Windows quirk: removing a worktree whose folder is the current directory of a running shell fails with "Permission denied". Leave the folder before removing it.
+
+## Running a development build
+
+A build under `target/debug` or `target/release` refuses your own Beacon home: run it with `BEACON_HOME` set to an absolute scratch folder, and `--claude-dir <scratch>` for `init` and `doctor` ([install.md](install.md#running-a-build-without-installing-it), [decision 0053](decisions/0053-upgrade-command.md)). Stop its daemon (`beacon daemon --stop` with the same `BEACON_HOME`) and delete the folder when done. Installing a build for your own use is `beacon upgrade` ([install.md](install.md#9-updating)).
+
 ## Cleaning up
 
-Whoever creates something temporary for the work removes it when that work is done, on this machine and on linuxbox, on failure as on success (the rule is in the user's global `CLAUDE.md`; it applies to the main session and every builder and reviewer). Before a session or a subagent reports back, it checks that nothing it started still runs and nothing it made is left, and says what it removed. Where Beacon's work creates temporary things:
+Whoever creates something temporary for the work removes it when that work is done, on every machine it was made on, on failure as on success (the maintainer's rule, also in their global `CLAUDE.md`; it applies to every session, builder and reviewer, and to contributors). Put a run's scratch work in one folder, so it goes in one step. Before a session or a subagent reports back, it checks that nothing it started still runs and nothing it made is left, and says what it removed. Where Beacon's work creates temporary things:
 
 | Where | What | Removed by |
 | --- | --- | --- |
@@ -42,7 +84,7 @@ Whoever creates something temporary for the work removes it when that work is do
 | This machine, `~/.cargo/bin/beacon.old*.exe` (`beacon.old` on Linux) | the previous build kept at an install, because a running MCP process may hold it, and for a rollback | the next `beacon upgrade` deletes every one no process holds |
 | This machine, the main checkout's `target/` | every build and test run of the main session; each version bump or Rust update starts a new set of test binaries (about 9 GB) under new hashes and the old sets stay (97 GB had piled up by 2026-11-21) | whoever built there, `cargo clean` after any successful build once its output is used ([The checks](#the-checks)); a clean release build takes about 1 min 45 s and the test build about 1 min 30 s on this machine |
 
-The tests' throwaway folders on Windows: in Git Bash, set `TMP` and `TEMP` to a Windows-style path inside the run's scratch folder before `cargo test`, for example `S="$(cygpath -w "$SCRATCH")\tmp"; mkdir -p "$S"; export TMP="$S" TEMP="$S"`; the tests then make their `beacon-*` folders there and they go with the scratch folder (one full run makes about 500). A POSIX-style `/c/...` value did not keep them out of `%TEMP%`; a Windows-style one did (2026-11-24).
+The tests' throwaway folders on Windows: in Git Bash, set `TMP` and `TEMP` to a Windows-style path inside the run's scratch folder before `cargo test`, for example `S="$(cygpath -w "$SCRATCH")\tmp"; mkdir -p "$S"; export TMP="$S" TEMP="$S"`; the tests then make their `beacon-*` folders there and they go with the scratch folder (one full run makes about 500). A POSIX-style `/c/...` value did not keep them out of `%TEMP%`; a Windows-style one did (2026-11-24). On Linux, `TMPDIR` does the same.
 
 Daemons: a daemon started from a shell inside a job now outlives that shell (decision 0039), so every test, check and manual run stops the daemons it started; check by executable path that none of your build is left.
 
@@ -61,23 +103,6 @@ cargo test --release --test speed -- --ignored --nocapture --test-threads 1
 ```
 
 Use `--release`: a debug build's times say little about the daemon users run.
-
-## Test conventions
-
-- Fixtures are hand-written and synthetic. No real session-log content and no code from other repos goes into this repo.
-- Tests that need a git repo create one in a temp folder and set `core.autocrlf` explicitly, so results do not depend on the machine's git config.
-- Tests never call the real `claude`. The bench tests use `examples/fake_agent.rs`, found by asking cargo where it built it (`cargo build --example fake_agent --message-format=json`), not by guessing a path.
-- Shell commands used in tests must exist on both systems.
-- To hold a request in a real daemon (a stopping daemon finishing a request, a page request during a shutdown), start it with `BEACON_TEST_SLEEP` set: its method `test.sleep` with `{"ms": N}` sleeps N milliseconds, and with `"lock": true` holds the store's lock meanwhile (a call held behind it, for the trace's `lock`). Without the variable the method does not exist.
-- `BEACON_TEST_WMI` (Windows, tests only, not a setting), read by the client that starts the daemon when breakaway from its job is refused: `fail` makes the WMI call fail with an error COM describes (it names a class that does not exist), `late` gives the WMI call no time, so the fallback start inside the job runs at once and the WMI start lands after it. `tests/daemon.rs` sets it on a client it places in a job that refuses breakaway.
-- `BEACON_TEST_HOOK_WAIT_MS` (tests only, not a setting): how long `beacon hook pre-tool` waits for the daemon, in milliseconds, instead of its fixed 150 ms. Tests that assert a note or a brief set it long (`common::HOOK_WAIT`, 10 s), so a machine busy with other builds does not make the hook give up; the tests of giving up run without it.
-- `BEACON_TEST_USER_HOME` (tests only, not a setting): the user's home folder for `home::user_dir`, so the user's own Beacon home is `<it>/.beacon` and `beacon upgrade`'s default target `<it>/.cargo/bin` (decision 0053). `tests/upgrade.rs` sets it, with `BEACON_HOME` at `<it>/.beacon`, to test the development-build guard and the same-program-file rule without the real home: on Windows the system's home folder does not follow `USERPROFILE`. Never run a test with `BEACON_HOME` unset unless the command is refused before it reads the home.
-- `BEACON_TEST_BROKEN_COPY` (tests only, not a setting): `beacon upgrade` writes a file that is no program in place of its copy, so the test of the rollback (the installed program does not run) needs no real failure.
-- `BEACON_TEST_OFFERS_WAIT_MS` (tests only, not a setting): how long `beacon serve --mcp` waits at `initialize` for the daemon's `offers`, in milliseconds, instead of its fixed 300 ms. Tests that assert which tools are offered set it long (`Mcp::start_waiting` in `tests/mcp.rs`, 10 s); the test of the real wait runs without it.
-- A test that writes untracked files in a repo without feeding the post-tool hook a write, then expects the daemon to see them, starts the daemon with `BEACON_WALK_MS=0` (every refresh walks for untracked files inside the request; any other value leaves a walk due only by age to the background thread, after the answer; decision 0047); `tests/walk.rs` tests the walk's rules themselves.
-- A test that copies the binary and runs the copy starts it through `common::spawn_copy`: on Linux a process another test thread forks at that moment briefly holds the copy's write handle, and the start fails with "Text file busy" (seen on 2026-11-17 in about half the full runs); the helper retries for up to 5 s.
-- **Stop every daemon a test or script starts, on every way out.** A daemon started on Windows outside the caller's job (decision 0039) is not killed with the test run or the shell, so one a test leaves running stays until `beacon daemon --stop` or a reboot. The Rust tests stop theirs through `common::Guard` (and `tests/daemon.rs`'s own `Guard`), which also runs when the test panics and then stops the daemon without asserting, since a second panic would abort the whole test binary and skip every other guard. The page scripts stop theirs through `tests/page/lib.js`, which registers each scratch home's clean-up on the process's exit, on Ctrl-C and the other signals, and on an uncaught exception or rejection. After a run, check the process list by executable path for a `beacon` of your build still running.
-- Windows quirk: removing a worktree whose folder is the current directory of a running shell fails with "Permission denied". Leave the folder before removing it.
 
 ## The page in headless Edge
 
@@ -106,3 +131,4 @@ node tests/page/run.js target/release/beacon.exe
 - `tests/page/speed/` holds the scripts that measure rather than check (frame times, handler times, profiles, CPU): each prints figures and asserts nothing. They take the same arguments; use `--home` there, since the `huge` repo (60 modules, 20,000 files) takes a few minutes to make and index. `map.js` (the map: answer to first frame, frames idle and with the pointer moving, the click handlers of a choice with and without Impact, a flip, ten `]` steps), `changed.js` (the Changed overlay with every file of a repo changed; restores the repo with `git checkout`), `cpu.js` (Windows: the browser's CPU while the view is left alone, with `Pause`, and with the tab left) and `layout.js` (stubbed answers of 100 to 1,000 modules: layout times and where the first modules land, to compare pictures).
 - `tests/page/shots.js <beacon> <out dir> --sw` takes screenshots of the drawing on the four 2D levels of `big`; given an earlier set in `<out dir>/../before`, it says which differ, pixel for pixel. Use it when a change touches code the 2D drawing uses; use `--sw`, since the GPU's rasterizer can differ by a few pixels between two runs of the same page.
 - On software GL (`--sw`, and on a machine without a GPU) the 3D view finds its frames slow and goes still by itself after 2 seconds; the checks allow for it.
+

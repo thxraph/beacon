@@ -112,7 +112,7 @@
         o.extra ? el('div', { class: 'end' }, o.extra) : null),
       ...body);
   }
-  // The view's header under the top bar (Taskapp's page header): the crumbs line, `Beacon` then
+  // The view's header under the top bar (decision 0054): the crumbs line, `Beacon` then
   // `crumbs` (text or nodes; the title when null), the title, and the view's controls at its
   // right (`tools`: the period picker, the repo select, buttons). route() sets it to the tab's
   // title and no controls; a view sets it again when it draws.
@@ -191,7 +191,7 @@
     });
     return copy;
   }
-  // The bar's build and the daemon's state (Taskapp's Live pill), with the pid, uptime and home in
+  // The bar's build and the daemon's state (a Live pill), with the pid, uptime and home in
   // its tooltip (Settings shows them too).
   async function header() {
     const state = document.getElementById('daemon-state');
@@ -422,7 +422,7 @@
     return el('div', { class: 'tile' }, el('span', { class: 'label', text: label }),
       el('span', { class: 'value', text: value }), sub ? el('span', { class: 'sub', text: sub }) : null);
   }
-  // A view's row of figures (Taskapp's dashboard tiles) and one figure of it: its label, a chip
+  // A view's row of figures (dashboard tiles) and one figure of it: its label, a chip
   // with a judgement when the figure has one (OK, WATCH, ACT NOW), the value with an optional
   // unit, and a line under it.
   const kpis = (...tiles) => el('section', { class: 'kpis', 'aria-label': 'Figures' }, tiles);
@@ -433,7 +433,7 @@
       el('div', { class: 'v', title: o.title }, o.value, o.unit ? el('small', { text: o.unit }) : null),
       el('div', { class: 'sub', title: o.sub, text: o.sub }));
   }
-  // A share as a thin bar and its figure (Taskapp's progress): `value` of `max`, in the mark `cls`.
+  // A share as a thin bar and its figure (a progress bar): `value` of `max`, in the mark `cls`.
   function prog(value, max, cls, text) {
     const fill = el('b', { class: cls });
     fill.style.width = (max > 0 ? Math.max(value > 0 ? 1 : 0, Math.min(100, value * 100 / max)) : 0) + '%';

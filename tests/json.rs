@@ -1,4 +1,4 @@
-//! The `--json` answers of Dashboard's contract v1 (decision 0050): `status`, `impact --changed`,
+//! The `--json` answers of the JSON contract v1 (decision 0050): `status`, `impact --changed`,
 //! `note --list` and `ledger` through the built binary, on synthetic repos with their own
 //! Beacon homes; each test stops its daemon in a guard. `run --json` is in tests/run.rs.
 
@@ -878,7 +878,7 @@ fn notes_and_the_ledger_as_json() {
             "2001-09-09T01:46:40Z",
         ],
     );
-    // At or after the time (agreed with Dashboard, contract `60af9c9`; tenth audit J8).
+    // At or after the time (as the JSON contract v1 agreed, `60af9c9`; tenth audit J8).
     assert_eq!(v["notes"].as_array().unwrap().len(), 4, "{v}");
     let (_, v) = answer(
         &repo,
@@ -964,9 +964,9 @@ fn the_ledger_without_a_state_file_has_no_sessions() {
     assert_eq!((code, v), (0, json!({"v": 1, "sessions": []})));
 }
 
-/// Dashboard's speed target: `impact --changed --json` within 2 s on a warm daemon for a change
-/// of 50 files, in a repo of 2,000 TypeScript files that import each other. Prints the time;
-/// run with `--release`.
+/// The JSON contract's speed target (decision 0050): `impact --changed --json` within 2 s on a
+/// warm daemon for a change of 50 files, in a repo of 2,000 TypeScript files that import each
+/// other. Prints the time; run with `--release`.
 #[test]
 #[ignore]
 fn timing_of_impact_changed_json_for_fifty_files() {

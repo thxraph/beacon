@@ -1,4 +1,4 @@
-/* Taskapp's look (decision 0054): its palette on the names the page already used, IBM Plex Sans
+/* The page's look (decision 0054): its palette on the names the page already used, IBM Plex Sans
    and Plex Mono, square corners, sections edge to edge split by hairlines. The first names are
    the ones graph.js and graph3d.js read (--page, --card, --text, --secondary, --muted, --border,
    --link, --accent, --mono, --edge), so the Graph tab takes the theme through them; graph3d.js
@@ -54,7 +54,7 @@ code, pre, .mono, kbd { font-family: var(--mono); }
 .small { font-size: 12px; }
 .muted { color: var(--muted); }
 .secondary { color: var(--secondary); }
-/* Taskapp's label: mono, uppercase, tracked (not the drawing's svg labels). */
+/* The label style: mono, uppercase, tracked (not the drawing's svg labels). */
 .label:not(text) { font: 500 9px/1.3 var(--mono); letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); }
 .meta { font: 400 10.5px/1.35 var(--mono); color: var(--muted); }
 :focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
@@ -63,7 +63,7 @@ code, pre, .mono, kbd { font-family: var(--mono); }
 /* What the keyboard or a script scrolls to stays clear of the sticky top bar. */
 html { scroll-padding-top: var(--bar-h); }
 
-/* ---- the shell: Taskapp's top bar, the read-only line, the view's header ----
+/* ---- the shell: the top bar, the read-only line, the view's header ----
    All three sit in <header>, which lays out nothing itself: the Graph tab's full window makes
    that one element inert. */
 .shell { display: contents; }
@@ -207,7 +207,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
 .browser li button:hover { background: var(--row); }
 .forbidden { max-width: 560px; margin: 80px auto; padding: 0 16px; display: flex; flex-direction: column; gap: 10px; }
 
-/* ---- the row of figures: tiles split by hairlines, as on Taskapp's dashboard ---- */
+/* ---- the row of figures: tiles split by hairlines, as on a dashboard (decision 0054) ---- */
 .kpis { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 1px; background: var(--border); }
 .kpi { background: var(--page); padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .kpi .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 15px; }
@@ -255,7 +255,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
 td.bar { width: 40%; min-width: 120px; }
 td.bar svg { width: 100%; height: 6px; display: block; }
 .hbar { width: 100%; height: 14px; display: block; }
-/* A share as a thin bar and its figure (Taskapp's progress). */
+/* A share as a thin bar and its figure (a progress bar). */
 .prog { display: inline-flex; align-items: center; gap: 8px; font: 10.5px var(--mono); color: var(--secondary); white-space: nowrap; }
 .prog i { display: inline-block; width: 110px; height: 3px; background: var(--border-2); position: relative; }
 .prog b { position: absolute; inset: 0 auto 0 0; }
@@ -268,7 +268,7 @@ td.bar svg { width: 100%; height: 6px; display: block; }
 .seg button[aria-pressed="true"], .gbar > button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .table-scroll { max-height: 320px; overflow: auto; }
 .controls { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
-/* Taskapp's segmented control: the period picker, Track and Ignore. */
+/* A segmented control: the period picker, Track and Ignore. */
 .range, .seg2 { display: inline-flex; flex: none; height: 28px; border: 1px solid var(--border); background: var(--page); }
 .range[hidden] { display: none; }
 .range button, .seg2 button { height: 100%; padding: 0 11px; min-width: 30px; border: none; border-right: 1px solid var(--border); background: none; color: var(--secondary); font-size: 11.5px; font-weight: 500; }
@@ -568,7 +568,7 @@ html.gfull .gscroll { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-b
   html.gfull.glists .gside { position: relative; inset: auto; grid-area: 2 / 1 / 5 / 2; width: auto; min-height: 0; margin: 8px 8px 8px; border: 1px solid var(--border); box-shadow: none; }
 }
 
-/* Repos: Needs attention (decision 0052), as Taskapp's strip (decision 0054): an amber left
+/* Repos: Needs attention (decision 0052), as a strip (decision 0054): an amber left
    edge, a square icon box per line, its fix at the right, the commands in mono; only this
    card's own classes (att-). The edge needs the id: the views' panels have no border. */
 #app .att-card { border-left: 3px solid var(--warn); }

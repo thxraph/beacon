@@ -130,7 +130,8 @@ impl Language {
 }
 
 /// The languages the indexer parses, in the order they are shown. Adding one is a row here,
-/// its `Grammar` and its extractor in `Extractor::extract`.
+/// its `Grammar`, its arms in `Extractor::parse` and `Extractor::from_tree`, and its extractor
+/// (docs/adding-a-language.md).
 pub const LANGUAGES: &[Language] = &[
     Language {
         name: "TypeScript",
