@@ -979,10 +979,13 @@ impl Listener {
         // Paths from the page are absolute; nothing is relative to the daemon's folder.
         if let Some(m) = params.as_object_mut() {
             m.remove("cwd");
-            // Another computer's search does not look inside names written as literals (W2).
+            // Another computer's search does not look inside names written as literals (W2),
+            // and its statistics name no repo Beacon no longer knows (audit 15 U2).
             m.remove("plain_names");
+            m.remove("listed_only");
             if read_only {
                 m.insert("plain_names".to_string(), json!(true));
+                m.insert("listed_only".to_string(), json!(true));
             }
         }
         let repo = params["repo"]

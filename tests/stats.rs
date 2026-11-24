@@ -353,7 +353,7 @@ fn savings_totals_days_repos_tools_and_the_gate() {
     let v = stats(&home, "stats.savings", json!({"days": 7}));
     assert_eq!(
         v["totals"],
-        json!({"sent": 450, "whole": 1450, "never_loaded": 1000, "calls": 5, "tokens": 500,
+        json!({"sent": 450, "whole": 1450, "never_loaded": 1100, "calls": 5, "tokens": 500,
                "sessions": 3, "repos": 2}),
         "{v}"
     );
@@ -361,9 +361,21 @@ fn savings_totals_days_repos_tools_and_the_gate() {
     assert_eq!(days.len(), 7, "{v}");
     assert_eq!(days[6]["sent"], json!(400));
     assert_eq!(days[6]["whole"], json!(1200));
-    assert_eq!(days[6]["never_loaded"], json!(800));
+    // Never loaded per call (audit 15 U1): shop's 900 today, maps' read that outgrew its
+    // files 0, not 900 - 100.
+    assert_eq!(days[6]["never_loaded"], json!(900));
     assert_eq!(days[5]["never_loaded"], json!(200));
     assert_eq!(days[0]["never_loaded"], json!(0));
+    // The total is the sum of the days and of the repos.
+    let sum = |list: &Value| -> u64 {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["never_loaded"].as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!(sum(&v["per_day"]), 1100);
+    assert_eq!(sum(&v["repos"]), 1100);
     // Most never loaded first; a repo that was sent more than its whole files has none.
     assert_eq!(
         v["repos"],
@@ -388,7 +400,7 @@ fn savings_totals_days_repos_tools_and_the_gate() {
     let text = beacon::stats::render("stats.savings", &v);
     assert!(
         text.starts_with(
-            "read sent 450 tokens against 1,450 in the whole files it named: 1,000 never loaded (69.0% of the whole files) in the last 7 days"
+            "read sent 450 tokens against 1,450 in the whole files it named: 1,100 never loaded (75.9% of the whole files) in the last 7 days"
         ),
         "{text}"
     );
@@ -417,6 +429,19 @@ fn savings_totals_days_repos_tools_and_the_gate() {
     let today_only = stats(&home, "stats.savings", json!({"days": 1}));
     assert_eq!(today_only["totals"]["sent"], json!(400), "{today_only}");
     assert_eq!(today_only["per_day"].as_array().unwrap().len(), 1);
+
+    // A failed read (the daemon records `full_bytes` 0 and its error's tokens as sent) changes
+    // what was sent and nothing never loaded (audit 15 U1).
+    let state = State::open(&home.join("state.db")).unwrap();
+    let mut failed = read_call(today, "a", SHOP, 30, Some(0));
+    failed.ok = false;
+    state.record(&failed).unwrap();
+    drop(state);
+    let after = stats(&home, "stats.savings", json!({"days": 7}));
+    assert_eq!(after["totals"]["sent"], json!(480), "{after}");
+    assert_eq!(after["totals"]["never_loaded"], json!(1100));
+    assert_eq!(after["per_day"][6]["never_loaded"], json!(900));
+    assert_eq!(after["repos"][0]["never_loaded"], json!(1100));
 }
 
 /// `stats.activity`'s figures for the page: the 90th and 99th percentiles, the sessions and

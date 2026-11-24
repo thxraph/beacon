@@ -2201,3 +2201,118 @@ fn w5_doctor_reads_the_rules_address_scope() {
         }
     }
 }
+
+/// Audit 15 U2: ledger rows outlive a removed repo. This machine still sees such a repo by its
+/// path and name in `stats.savings` and `stats.activity`; a LAN peer sees it only as "a repo not
+/// in the list", with no path or name, and cannot ask for more.
+#[test]
+fn a_lan_peer_sees_no_repo_that_is_no_longer_known() {
+    const GONE: &str = "/work/vanished-repo/.git";
+    let (dir, home) = folder("ui", "not-listed");
+    let _guard = Guard(home.clone());
+    let shop = repo(&dir, "shop");
+    let page = open(&home);
+    let common = page.api("repo.add", json!({"path": shop.to_string_lossy()}))["repo"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let state = beacon::state::State::open(&home.join("state.db")).unwrap();
+    for (session, repo) in [("s-shop", common.as_str()), ("s-gone", GONE)] {
+        state
+            .record(&beacon::state::Call {
+                time: beacon::note::now() - 10,
+                session: session.into(),
+                repo: Some(repo.into()),
+                worktree: Some(repo.trim_end_matches("/.git").into()),
+                tool: "read".into(),
+                request_bytes: 10,
+                served_bytes: 40,
+                tokens: 10,
+                millis: 1,
+                ok: true,
+                full_bytes: Some(400),
+                given: true,
+            })
+            .unwrap();
+    }
+    drop(state);
+    let gone_row = |v: &Value| -> Value {
+        v["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["calls"] == json!(1) && r["sessions"] == json!(1) && r["repo"] != json!(common)
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no row for the gone repo: {v}"))
+    };
+    let recent = |v: &Value, session: &str| -> Value {
+        v["sessions"]["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["session"] == json!(session))
+            .cloned()
+            .unwrap_or_else(|| panic!("no session {session}: {v}"))
+    };
+
+    // This machine: by path and name.
+    let local = page.api("stats.savings", json!({"days": 7}));
+    let row = gone_row(&local);
+    assert_eq!(
+        (&row["repo"], &row["name"]),
+        (&json!(GONE), &json!("vanished-repo")),
+        "{local}"
+    );
+    let local = page.api("stats.activity", json!({"days": 7}));
+    assert_eq!(
+        recent(&local, "s-gone")["name"],
+        json!("vanished-repo"),
+        "{local}"
+    );
+
+    let Some(ip) = lan_or_skip("the LAN requests") else {
+        return;
+    };
+    let host = format!("{ip}:{}", page.port);
+    let lan = |method: &str, params: Value| {
+        let r = send_to(
+            ip,
+            page.port,
+            "POST",
+            &format!("/api/{method}"),
+            &[
+                ("Host", &host),
+                ("Content-Type", "application/json"),
+                ("X-Beacon-Token", &page.token),
+            ],
+            params.to_string().as_bytes(),
+        );
+        assert_eq!(r.status, 200, "{method}: {}", r.body);
+        assert!(!r.body.contains("vanished"), "{method}: {}", r.body);
+        r.json()["result"].clone()
+    };
+    // A peer's own `listed_only: false` is replaced, as `plain_names` is.
+    for params in [json!({"days": 7}), json!({"days": 7, "listed_only": false})] {
+        let v = lan("stats.savings", params.clone());
+        let row = gone_row(&v);
+        assert_eq!(row["repo"], Value::Null, "{v}");
+        assert_eq!(row["name"], json!(beacon::stats::NOT_LISTED));
+        assert_eq!(row["never_loaded"], json!(90));
+        assert_eq!(v["totals"]["repos"], json!(2));
+        assert!(
+            v["repos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["repo"] == json!(common) && r["name"] == json!("shop")),
+            "{v}"
+        );
+        let v = lan("stats.activity", params);
+        let gone = recent(&v, "s-gone");
+        assert_eq!(gone["repo"], Value::Null, "{v}");
+        assert_eq!(gone["name"], json!(beacon::stats::NOT_LISTED));
+        assert_eq!(recent(&v, "s-shop")["name"], json!("shop"));
+    }
+}

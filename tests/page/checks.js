@@ -916,22 +916,32 @@ module.exports = [
     name: 'repos cards',
     repos: ['small'],
     async run(p, x, h) {
-      await mcp(h, h.dir('small'), 'page-check-cards', await reads(h.dir('small'), 2));
+      await mcp(h, h.dir('small'), 'cards-pagecheck', await reads(h.dir('small'), 2));
       await x.open('#repos');
       await p.waitFor(`!!document.querySelector('.repo-card') && [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index')`);
       const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
       const [list, sav] = await Promise.all(['repo.list', 'stats.savings'].map((m) => p.eval(`fetch('/api/${m}', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: JSON.stringify({ days: 0 }) }).then((r) => r.json()).then((j) => j.result)`)));
-      const card = await p.eval(`(() => { const c = [...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small'); return { name: c.querySelector('h2').textContent, figs: Object.fromEntries([...c.querySelectorAll('.fig')].map((f) => [f.children[0].textContent, f.children[1].textContent])),
+      const card = await p.eval(`(() => { const c = [...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small'); return { name: c.querySelector('h2').textContent, figs: Object.fromEntries([...c.querySelectorAll('.fig')].map((f) => [f.children[0].textContent, f.children[1].textContent])), never: c.querySelectorAll('.fig')[4].children[1].title,
         buttons: [...c.querySelectorAll('.btns button')].map((b) => b.textContent), state: c.querySelector('.badge').textContent }; })()`);
       const r = list.repos.find((y) => y.name === 'small'), never = sav.repos.find((y) => y.repo && y.repo.toLowerCase() === r.repo.toLowerCase());
       ok(card.name === r.name && card.state === r.state && card.figs['Files indexed'] === r.files.toLocaleString('en-US') && card.figs['Symbols'] === r.symbols.toLocaleString('en-US'),
         'the card of ' + r.name + ': ' + JSON.stringify(card.figs) + ', ' + card.state);
-      ok(!!never && never.never_loaded > 0 && card.figs['Tokens never loaded'] !== '-', 'tokens never loaded on the card: ' + card.figs['Tokens never loaded'] + ' for ' + (never ? never.never_loaded : 'no row'));
+      ok(!!never && never.never_loaded > 0 && card.never === never.never_loaded.toLocaleString('en-US') + ' tokens' && card.figs['Tokens never loaded'] !== '-',
+        'tokens never loaded on the card: ' + card.figs['Tokens never loaded'] + ' (' + card.never + ') for ' + (never ? never.never_loaded : 'no row'));
       ok(card.buttons.join(',') === 'Pause,Sync,Profile,Remove', 'the card\'s buttons on this machine: ' + card.buttons.join(','));
       ok(await p.eval(`document.getElementById('repo-count').textContent`) === String(list.repos.length), 'the rail counts the repos: ' + await p.eval(`document.getElementById('repo-count').textContent`));
       await p.eval(`[...[...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small').querySelectorAll('button')].find((b) => b.textContent === 'Profile').click()`);
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Folders')`);
       ok(/^#repo\//.test(await x.hash()) && await p.eval(`!!document.querySelector('pre.text')`), 'Profile opens the repo with its profile: ' + (await x.hash()).slice(0, 40));
+      // Audit 15 U4: an answer of stats.overview the page cannot draw leaves the cards and their
+      // buttons, and its error shows in the index's place.
+      await p.eval(`window.__stub['stats.overview'] = () => ({})`);
+      await p.eval(`location.hash = '#repos'`);
+      await p.waitFor(`!!document.querySelector('.repo-card') && [...document.querySelectorAll('p.error')].some((e) => e.textContent)`);
+      const broken = await p.eval(`({ cards: document.querySelectorAll('.repo-card').length, buttons: [...document.querySelectorAll('.repo-card .btns button')].map((b) => b.textContent).slice(0, 4).join(','),
+        error: [...document.querySelectorAll('p.error')].map((e) => e.textContent).find(Boolean), index: [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index') })`);
+      ok(broken.cards === list.repos.length && broken.buttons === 'Pause,Sync,Profile,Remove' && !broken.index,
+        'stats.overview failing: ' + broken.cards + ' cards with ' + broken.buttons + ', the error: ' + broken.error);
     },
   },
   {
@@ -940,7 +950,7 @@ module.exports = [
     name: 'savings',
     repos: ['small'],
     async run(p, x, h) {
-      await mcp(h, h.dir('small'), 'page-check-savings', await reads(h.dir('small'), 3));
+      await mcp(h, h.dir('small'), 'savings-pagecheck', await reads(h.dir('small'), 3));
       await x.open('#savings');
       await p.waitFor(`!!document.getElementById('savings-never')`);
       const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
@@ -984,15 +994,19 @@ module.exports = [
     name: 'activity and the rail',
     repos: ['small'],
     async run(p, x, h) {
-      await mcp(h, h.dir('small'), 'page-check-activity', await reads(h.dir('small'), 2));
+      await mcp(h, h.dir('small'), 'act-pagecheck', await reads(h.dir('small'), 2));
       await x.open('');
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Recent sessions')`);
       const heads = await p.eval(`[...document.querySelectorAll('.panel h2')].map((q) => q.textContent).join('|')`);
       ok(heads === 'Calls per day|Sessions per day|Response time by tool|Failed calls per day|Per tool|Recent sessions|What still goes around Beacon', 'Activity by default: ' + heads);
       ok(await p.eval(`document.querySelector('.tab[aria-current=page]').textContent`) === 'Activity', 'the rail marks Activity');
-      const row = await p.eval(`[...[...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Recent sessions').closest('section').querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.textContent)).find((r) => r[0] === 'page-che')`);
-      ok(!!row && row[1] === 'small', 'a recent session with its repo: ' + JSON.stringify(row));
+      const row = await p.eval(`[...[...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Recent sessions').closest('section').querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.textContent)).find((r) => r[0] === 'act-page')`);
+      const title = await p.eval(`[...document.querySelectorAll('td code, th code')].map((c) => c.title).find((t) => t === 'act-pagecheck') || null`);
+      ok(!!row && row[1] === 'small' && title === 'act-pagecheck', 'its own recent session with its repo: ' + JSON.stringify(row) + ', ' + title);
       ok(await p.eval(`document.querySelectorAll('.chart .col').length`) > 0, 'the charts have bars');
+      // Audit 15 U5: the axes of counts have whole numbers only.
+      const ticks = await p.eval(`[...document.querySelectorAll('.chart text[text-anchor=end]')].map((t) => t.textContent)`);
+      ok(ticks.length > 0 && !ticks.some((t) => /^[0-9]+[.][0-9]+$/.test(t)), 'whole ticks: ' + [...new Set(ticks)].join(' '));
       await p.eval(`document.activeElement && document.activeElement.blur(); window.scrollTo(0, 0)`);
       const order = [];
       for (let i = 0; i < 5; i++) {
@@ -1007,6 +1021,10 @@ module.exports = [
       await sleep(400);
       const st = await p.eval(`(() => { const r = document.querySelector('.rail').getBoundingClientRect(), m = document.getElementById('app').getBoundingClientRect(); return { rail: r.bottom, main: m.top, wide: document.documentElement.scrollWidth > innerWidth }; })()`);
       ok(st.rail <= st.main && !st.wide, 'at 800 px the rail is above the page: ' + JSON.stringify(st));
+      // Audit 15 U5: opened on the Graph tab, the rail counts the repos too.
+      await x.open('#graph');
+      await p.waitFor(`document.getElementById('repo-count').textContent !== ''`, 15000).catch(() => {});
+      ok(await p.eval(`document.getElementById('repo-count').textContent`) !== '', 'opened on #graph, the rail counts the repos: ' + await p.eval(`document.getElementById('repo-count').textContent`));
     },
   },
   {
@@ -1059,7 +1077,7 @@ module.exports = [
       const errors = () => p.eval(`[...document.querySelectorAll('p.error')].map((e) => e.textContent).filter(Boolean)`);
       const to = async (hash, ready) => { await p.eval('location.hash = ' + JSON.stringify(hash)); await p.waitFor(ready, 60000); };
 
-      await mcp(h, h.dir('big'), 'page-check-lan', await reads(h.dir('big'), 2));
+      await mcp(h, h.dir('big'), 'lan-pagecheck', await reads(h.dir('big'), 2));
       await p.go(base + '#repos');
       await p.waitFor(`!!document.querySelector('.repo-card') && ${heading('Languages')}`);
       const said = await p.eval(`document.getElementById('access').textContent`);

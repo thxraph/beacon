@@ -450,23 +450,38 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
         ),
         _ => (0, Vec::new()),
     };
+    // The repo of each session's latest call in the period, in one query; none when that call
+    // failed before a repo was found.
+    let mut latest: HashMap<String, Option<String>> = HashMap::new();
+    if let Some(s) = state
+        && !recent.is_empty()
+    {
+        let mut stmt = s.conn().prepare(
+            "SELECT l.session, l.repo FROM ledger l JOIN (SELECT MAX(id) AS id FROM ledger
+                 WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND session != 'cli'
+                 GROUP BY session) m ON l.id = m.id",
+        )?;
+        for row in stmt.query_map(params![since, repo], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })? {
+            let (session, dir) = row?;
+            latest.insert(session, dir);
+        }
+    }
+    let known = listed_filter(ops, params)?;
     let recent: Vec<Value> = recent
         .into_iter()
         .map(|s| {
-            // The repo of the session's latest call in the period; none when that call failed
-            // before a repo was found.
-            let dir: Option<String> = match state {
-                Some(st) => st.conn().query_row(
-                    "SELECT repo FROM ledger
-                     WHERE session = ?1 AND time >= ?2 AND (?3 IS NULL OR repo = ?3)
-                     ORDER BY id DESC LIMIT 1",
-                    params![s.session, since, repo],
-                    |r| r.get(0),
-                )?,
-                None => None,
+            let dir = latest.get(&s.session).cloned().flatten();
+            let (dir, name) = match dir {
+                Some(d) if !shown(&known, &d) => (None, Some(NOT_LISTED.to_string())),
+                Some(d) => {
+                    let name = crate::repo::name_of_dir(home, &d);
+                    (Some(d), Some(name))
+                }
+                None => (None, None),
             };
-            let name = dir.as_deref().map(|d| crate::repo::name_of_dir(home, d));
-            Ok(json!({
+            json!({
                 "session": s.session,
                 "first": s.first,
                 "last": s.last,
@@ -474,9 +489,9 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
                 "tokens": s.tokens,
                 "repo": dir,
                 "name": name,
-            }))
+            })
         })
-        .collect::<Result<_>>()?;
+        .collect();
 
     let hooks = match state {
         Some(s) => hooks(home, s, since, repo)?,
@@ -605,27 +620,58 @@ fn no_hooks(ever: bool) -> Value {
     json!({"recorded": false, "reason": reason})
 }
 
-/// What `read` sent against the whole files its targets named, in tokens (bytes / 4).
+/// The name a LAN peer gets for a repo Beacon no longer knows, in place of its name and path.
+pub const NOT_LISTED: &str = "a repo not in the list";
+
+/// With `listed_only` (which the page's listener sets for another computer, and only for one;
+/// audit 15 U2), the repos Beacon knows (listed, or in the index) as `repo.list` gives them;
+/// `None` otherwise. Ledger rows outlive a removed repo, and a LAN peer is shown only repos it
+/// could name (decision 0043), as the hooks panel keeps to its scope.
+fn listed_filter(ops: &Ops, params: &Value) -> Result<Option<HashSet<String>>> {
+    if params["listed_only"].as_bool() != Some(true) {
+        return Ok(None);
+    }
+    Ok(Some(crate::repo::known_dirs(ops)?.into_iter().collect()))
+}
+
+/// Whether the stored repo `dir` may be shown by its path and name.
+fn shown(known: &Option<HashSet<String>>, dir: &str) -> bool {
+    known.as_ref().is_none_or(|k| k.contains(&same_dir(dir)))
+}
+
+/// What `read` sent against the whole files its targets named, in tokens (bytes / 4), and what
+/// never loaded: each row's whole files less what it sent, never below zero, summed (audit 15
+/// U1), so a total is the sum of its days and of its repos, and a read whose answer outgrew its
+/// files (a failed read has `full_bytes` 0) counts 0 rather than eating other reads' figure.
 #[derive(Default, Clone, Copy)]
 struct Kept {
     sent: u64,
     whole: u64,
+    never: u64,
 }
 
 impl Kept {
     fn add(&mut self, sent: u64, whole: u64) {
         self.sent += sent;
         self.whole += whole;
+        self.never += whole.saturating_sub(sent);
     }
 
-    /// The whole files less what was sent: an upper bound of what never reached a context.
     fn json(self) -> Value {
         json!({
             "sent": self.sent,
             "whole": self.whole,
-            "never_loaded": self.whole.saturating_sub(self.sent),
+            "never_loaded": self.never,
         })
     }
+}
+
+/// Where `stats.savings` puts a ledger row's repo: the stored common dir (none for a call that
+/// failed before a repo was found), or, for a LAN peer, one row for every repo no longer known.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RepoRow {
+    Dir(Option<String>),
+    NotListed,
 }
 
 /// One repo's part of `stats.savings`.
@@ -652,8 +698,9 @@ const GATE_ACTIONS: [(&str, &str); 4] = [
 /// tool's calls and tokens; and the read gate's counts from the hooks' rows. The command line's
 /// calls (session `cli`) are left out, as the ledger leaves them out of its sessions. A `read`
 /// row's whole files are its `full_bytes` / 4 rounded up, as its answer's tokens are; "never
-/// loaded" is the whole files less what was sent, never below zero, per day and per repo as in
-/// total. An upper bound, not a measured saving: an agent might have read a range anyway.
+/// loaded" is each row's whole files less what it sent, never below zero, summed (`Kept`). For a
+/// LAN peer (`listed_only`) the repos Beacon no longer knows are one row, `NOT_LISTED`, with no
+/// path. An upper bound, not a measured saving: an agent might have read a range anyway.
 fn savings(ops: &Ops, params: &Value) -> Result<Value> {
     let home = ops.home();
     let days = params["days"].as_u64().unwrap_or(7);
@@ -668,13 +715,15 @@ fn savings(ops: &Ops, params: &Value) -> Result<Value> {
         None => None,
     };
     let repo = repo.as_deref();
+    let known = listed_filter(ops, params)?;
 
     let mut first = None;
     let mut totals = Kept::default();
+    let mut repo_dirs: BTreeSet<String> = BTreeSet::new();
     let (mut calls, mut tokens) = (0u64, 0u64);
     let mut sessions: BTreeSet<String> = BTreeSet::new();
     let mut per_day: BTreeMap<i64, Kept> = BTreeMap::new();
-    let mut per_repo: BTreeMap<Option<String>, RepoKept> = BTreeMap::new();
+    let mut per_repo: BTreeMap<RepoRow, RepoKept> = BTreeMap::new();
     let mut per_tool: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     if let Some(s) = state
         && s.has_table("ledger")?
@@ -713,7 +762,18 @@ fn savings(ops: &Ops, params: &Value) -> Result<Value> {
             let tool_row = per_tool.entry(tool.clone()).or_default();
             tool_row.0 += 1;
             tool_row.1 += t;
-            let r = per_repo.entry(dir).or_default();
+            let key = match dir {
+                Some(d) if !shown(&known, &d) => {
+                    repo_dirs.insert(same_dir(&d));
+                    RepoRow::NotListed
+                }
+                Some(d) => {
+                    repo_dirs.insert(same_dir(&d));
+                    RepoRow::Dir(Some(d))
+                }
+                None => RepoRow::Dir(None),
+            };
+            let r = per_repo.entry(key).or_default();
             r.calls += 1;
             r.tokens += t;
             r.sessions.insert(session.clone());
@@ -740,12 +800,18 @@ fn savings(ops: &Ops, params: &Value) -> Result<Value> {
             v
         })
         .collect();
-    let repos_count = per_repo.keys().filter(|k| k.is_some()).count();
+    let repos_count = repo_dirs.len();
     let mut repos: Vec<(u64, String, Value)> = per_repo
         .into_iter()
-        .map(|(dir, r)| {
-            let name = dir.as_deref().map(|d| crate::repo::name_of_dir(home, d));
-            let never = r.kept.whole.saturating_sub(r.kept.sent);
+        .map(|(key, r)| {
+            let (dir, name) = match key {
+                RepoRow::Dir(dir) => {
+                    let name = dir.as_deref().map(|d| crate::repo::name_of_dir(home, d));
+                    (dir, name)
+                }
+                RepoRow::NotListed => (None, Some(NOT_LISTED.to_string())),
+            };
+            let never = r.kept.never;
             let mut v = r.kept.json();
             v["repo"] = json!(dir);
             v["name"] = json!(name);

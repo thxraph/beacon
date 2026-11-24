@@ -190,6 +190,9 @@
         el('div', { text: 'pid ' + daemon.pid + ' · up ' + uptime(daemon.uptime_seconds) }),
         el('div', { class: 'mono', text: daemon.home }));
       access(daemon);
+      // The rail's count of repos, on whichever view the page opens (audit 15 U5); the views
+      // that load `repo.list` keep it current.
+      if (!document.getElementById('repo-count').textContent) repoList().catch(() => {});
     } catch (e) {
       document.getElementById('daemon-dot').className = 'dot down';
       document.getElementById('daemon-state').textContent = 'Daemon not reachable';
@@ -436,7 +439,8 @@
     const max = niceMax(Math.max(1, ...days.map(total)));
     const step = (W - L - R) / days.length, bw = Math.max(1, Math.min(36, step * 0.6));
     const s = sv('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': aria + '; Show as table gives the numbers' });
-    for (const f of [0, 0.5, 1]) {
+    // Every series counts whole things: no tick between whole numbers (audit 15 U5).
+    for (const f of [0, 0.5, 1].filter((g) => Number.isInteger(max * g))) {
       const y = T + ph - f * ph;
       s.append(sv('line', { class: 'grid-line', x1: L, x2: W - R, y1: y, y2: y }),
         sv('text', { x: L - 8, y: y + 4, 'text-anchor': 'end' }, f ? short(max * f) : '0'));
@@ -600,34 +604,48 @@
     const head = viewHead('Repos', null, readOnly ? null : add);
     head.firstChild.append(lede);
     const cards = el('div', { class: 'cards' });
+    const attention = el('div', { hidden: true });
+    const indexBox = errorBox();
     const more = el('div', { class: 'grid' });
-    app.replaceChildren(head, box, cards, more);
+    app.replaceChildren(head, box, attention, cards, indexBox, more);
+    // The index and the languages load apart (audit 15 U4): an error there leaves the cards and
+    // their Pause and Remove, which fix such states, and shows in the index's own place.
+    indexPart(indexBox, more, attention, mine);
     await attempt(box, async () => {
       // The never-loaded figures are a part of the cards; their failure leaves the cards whole.
-      const [list, o, s] = await Promise.all([repoList(), api('stats.overview'),
-        api('stats.savings', { days: 0 }).catch(() => null)]);
+      const [list, s] = await Promise.all([repoList(), api('stats.savings', { days: 0 }).catch(() => null)]);
       if (!mine()) return;
       const kept = new Map(s ? s.repos.filter((x) => x.repo).map((x) => [norm(x.repo), x.never_loaded]) : []);
-      const counts = o.totals.repos_by_state;
-      lede.textContent = num(list.repos.length) + ' repos: ' + num(counts.active) + ' active, ' + num(counts.paused) + ' paused, ' +
-        num(counts.unlisted) + ' unlisted. Unlisted repos are ' +
+      const count = (state) => list.repos.filter((r) => r.state === state).length;
+      lede.textContent = num(list.repos.length) + ' repos: ' + num(count('active')) + ' active, ' + num(count('paused')) + ' paused, ' +
+        num(count('unlisted')) + ' unlisted. Unlisted repos are ' +
         (list.unlisted === 'track' ? 'tracked the first time a session in them calls Beacon.' : 'ignored.');
-      if (o.attention.length) {
-        app.insertBefore(card({ title: 'Needs attention' }, el('div', { class: 'panel-body' }, el('ul', { class: 'plain attention' },
-          o.attention.map((a) => el('li', {}, el('strong', { text: a.name }), ' ', el('span', { text: a.text })))))), cards);
-      }
       if (!list.repos.length) {
         cards.append(el('p', { class: 'secondary', text: 'No repos yet. Add a folder, or call Beacon from a session in a repo.' }));
       }
       for (const r of list.repos) cards.append(repoCard(r, kept.get(norm(r.repo)), box));
-      more.append(...indexPanels(o));
+    });
+  }
+  // What the Overview showed, from `stats.overview`: Needs attention above the cards, the index
+  // and the languages under them.
+  async function indexPart(box, more, attention, mine) {
+    await attempt(box, async () => {
+      const o = await api('stats.overview');
+      if (!mine()) return;
+      const panels = indexPanels(o);
+      if (o.attention.length) {
+        attention.replaceChildren(card({ title: 'Needs attention' }, el('div', { class: 'panel-body' }, el('ul', { class: 'plain attention' },
+          o.attention.map((a) => el('li', {}, el('strong', { text: a.name }), ' ', el('span', { text: a.text })))))));
+        attention.hidden = false;
+      }
+      more.append(...panels);
     });
   }
   // One repo's card: its state, its figures (the tokens never loaded from `stats.savings`, all
   // days), and on this machine Pause or Resume, Sync, Profile and Remove.
   function repoCard(r, never, box) {
     const open = () => { location.hash = '#repo/' + encodeURIComponent(r.repo); };
-    const fig = (label, value, cls) => el('div', { class: 'fig' }, el('span', { text: label }), el('b', { class: cls, text: value }));
+    const fig = (label, value, cls, title) => el('div', { class: 'fig' }, el('span', { text: label }), el('b', { class: cls, title: title, text: value }));
     let buttons = null;
     if (!readOnly) {
       const pause = el('button', { type: 'button', class: 'btn', text: r.state === 'paused' ? 'Resume' : 'Pause' });
@@ -660,7 +678,7 @@
       fig('Symbols', num(r.symbols)),
       fig('Worktrees', num(r.worktrees)),
       fig('Last call', r.last_call ? stamp(r.last_call) : 'never'),
-      fig('Tokens never loaded', never ? short(never) : '-', never ? 'kept' : null),
+      fig('Tokens never loaded', never ? short(never) : '-', never ? 'kept' : null, never ? num(never) + ' tokens' : null),
       buttons);
   }
   // What the Overview showed: the index's totals and size by part, and the languages.
