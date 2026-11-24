@@ -367,7 +367,7 @@ fn exists(root: &str, target: &str) -> bool {
 
 /// Decision 0045: for a session whose folder (the call's `cwd`) lies above the answering
 /// worktree, as a folder holding several repos does, each relative path the call names
-/// (`fields`) that starts with the worktree's folder relative to the session's (`monorepo/…`,
+/// (`fields`) that starts with the worktree's folder relative to the session's (`shopapp/…`,
 /// also with `\` or after `./`) is made repo-relative, when the path as given is no file or
 /// folder of the worktree and the path after that folder is one. So a repo whose own tree has
 /// a folder named like the repo keeps the path as given.
@@ -673,23 +673,23 @@ mod tests {
     #[test]
     fn a_worktree_folder_below_the_session_folder_is_taken_off_a_path() {
         assert_eq!(
-            folder_below("C:/w", "c:/W/monorepo"),
-            Some("monorepo/".into())
+            folder_below("C:/w", "c:/W/shopapp"),
+            Some("shopapp/".into())
         );
         assert_eq!(folder_below("/w", "/w/a/b"), Some("a/b/".into()));
         assert_eq!(folder_below("/w", "/w"), None);
         assert_eq!(folder_below("/w", "/wx/a"), None);
         assert_eq!(folder_below("/w/a", "/w"), None);
-        let a = |t: &str| after("C:/w/monorepo", "monorepo/", t);
-        assert_eq!(a("monorepo/src/x.ts"), Some("src/x.ts".into()));
-        assert_eq!(a(r"monorepo\src\x.ts:1-3"), Some(r"src\x.ts:1-3".into()));
-        assert_eq!(a("./monorepo/src/x.ts#f"), Some("src/x.ts#f".into()));
-        assert_eq!(a("MonoRepo/x.ts"), Some("x.ts".into()));
-        assert_eq!(a("monorepo/"), None);
-        assert_eq!(a("monorepox/a.ts"), None);
+        let a = |t: &str| after("C:/w/shopapp", "shopapp/", t);
+        assert_eq!(a("shopapp/src/x.ts"), Some("src/x.ts".into()));
+        assert_eq!(a(r"shopapp\src\x.ts:1-3"), Some(r"src\x.ts:1-3".into()));
+        assert_eq!(a("./shopapp/src/x.ts#f"), Some("src/x.ts#f".into()));
+        assert_eq!(a("ShopApp/x.ts"), Some("x.ts".into()));
+        assert_eq!(a("shopapp/"), None);
+        assert_eq!(a("shopappx/a.ts"), None);
         assert_eq!(a("src/x.ts"), None);
         // On Linux names keep their case.
-        assert_eq!(after("/w/monorepo", "monorepo/", "MonoRepo/x.ts"), None);
+        assert_eq!(after("/w/shopapp", "shopapp/", "ShopApp/x.ts"), None);
     }
 
     #[test]

@@ -7,9 +7,10 @@ How to work on Beacon: for anyone changing it, people and Claude Code sessions a
 - **Windows and Linux.** Beacon builds and passes its tests on both ([decision 0002](decisions/0002-windows-and-linux.md)). OS-specific code lives only in the files `CLAUDE.md` names (`src/ipc.rs`, `src/daemon/spawn.rs`, `src/bench.rs`, `src/run.rs`, `src/desktop.rs`); everything else is the same on both. Paths are stored repo-relative with `/`.
 - **Beacon's state is in `~/.beacon/`** (or `BEACON_HOME`). Beacon never writes into a repo it indexes, and neither does anyone working on it: no checks, probes, fixtures, reports or tooling go into another repo ([decision 0003](decisions/0003-other-repos-are-read-only.md)); other repos on the machine are read-only. This repo is the one exception and gets its code, tests and docs as usual.
 - **Synthetic fixtures only.** No real session-log content and no code from indexed repos goes into this repo.
+- **No names of other real repos or tools in source files** (code, comments, tests and their strings, assets, `build.rs`, `Cargo.toml`): use neutral names (`shop`, `shopapp`) and cite decisions by number, not by a file name that carries such a name. Docs may name them.
 - **A dependency comes with the change that first uses it.**
 - **Docs with the change** ([below](#docs-and-decisions)), in the same commit.
-- **Simple and surgical.** The minimum that solves the problem; touch only what the change needs; match the existing style. `CLAUDE.md`'s first four sections say it in full.
+- **Simple and surgical.** The minimum that solves the problem; touch only what the change needs; match the existing style. `CLAUDE.md`'s sections 1 to 4 (Think Before Coding to Goal-Driven Execution) say it in full.
 
 ## Branches
 

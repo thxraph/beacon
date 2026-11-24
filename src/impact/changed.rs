@@ -1,6 +1,6 @@
 //! `impact --changed`: the symbols the working tree changed against `HEAD` (or `--base`), who
 //! uses them, and the tests to run, as text or JSON. See
-//! docs/decisions/0032-impact-of-the-uncommitted-change.md and 0050-json-for-dashboard.md.
+//! docs/decisions/0032-impact-of-the-uncommitted-change.md and decision 0050.
 
 use super::{
     Graph, Runs, Section, Texts, file_head, importers_of_gone, inline_in, is_test_in, label,
@@ -169,7 +169,7 @@ pub(super) fn changed(
 }
 
 /// `impact --changed --json` (decision 0050): the same computation as the text, without a
-/// budget, with the caps of Dashboard's contract. `name` is the repo's name.
+/// budget, with the caps of the JSON contract v1. `name` is the repo's name.
 pub(crate) fn changed_json(
     store: &Store,
     checkout: &Checkout,

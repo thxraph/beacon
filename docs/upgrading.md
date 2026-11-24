@@ -19,6 +19,7 @@ Builds before 0.2.0 have no `--version` (they answer `unexpected argument '--ver
    - It runs the installed program once: that first start of a new file is the slow one, since on Windows the antivirus scans it before it runs, which took 2 to 6 seconds here ([decision 0049](decisions/0049-hook-start-up.md)), and it is better paid by you than by a session's hook. If it does not run at all, the upgrade puts the old program back, starts it and fails saying so. Then it starts the daemon with its page (when `beacon ui` was ever run) and prints `beacon doctor`'s lines.
    - When the index format changed, it starts re-indexing every listed repo in the background and returns; until a repo's turn comes, its first call rebuilds it.
 3. Read doctor's lines. Run `beacon init` in a repo only when they say the hooks or the MCP entry are older than the program.
+4. `cargo clean` in the checkout: the build is no longer needed once `beacon --version` names the new one.
 
 Running sessions need no restart: their next call starts the new daemon, and the page keeps its address and token. On Windows the sessions that started before the upgrade keep running `beacon.old.exe` until they end; the next upgrade deletes it.
 

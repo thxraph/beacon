@@ -73,11 +73,12 @@ A change is done when the format check, the lint and the tests pass on Windows a
 
 How to apply them, and the reasons: [docs/development.md](docs/development.md).
 
-- Work on `dev`. Branch from `dev` and merge back into `dev`; never commit to `main`. (Contributing from GitHub, which carries `main` only: fork, branch from `main`, open a pull request.)
+- Branches. Contributing from GitHub, which carries `main` only: fork, branch from `main`, open a pull request. In the maintainer's checkout: work on `dev`; branch from `dev` and merge back into `dev`; never commit to `main`.
 - Run `cargo clean` after any successful build, in the main checkout and in every worktree, once its output has been used (standing instruction of the user, 2026-11-21). A sequence that uses one build several times (checks, then the release binary for the page checks and the install) cleans at its end. See [docs/development.md](docs/development.md#cleaning-up).
 - Beacon must build and pass its tests on Windows and Linux. Keep OS-specific code out of everything except the socket and daemon-start modules (`src/ipc.rs` and `src/daemon/spawn.rs`, added in M1) `src/bench.rs` (shell helper), `src/run.rs` (program lookup, signal exit status) and `src/desktop.rs` (browser opener, Windows drives, the page's exclusive listener, the machine's name, the interface prefixes, the firewall rule, file permissions and hard links, whether paths ignore case (`PATHS_IGNORE_CASE`), the command that moves a file over another). Store paths repo-relative with `/`.
 - Beacon's own state lives in `~/.beacon/`. It never writes into a repo it indexes; `beacon bench` makes worktrees only from the suite's own copy of a repo.
 - No real session-log content and no code from indexed repos goes into this repo; test fixtures are synthetic.
+- No names of other real repos or tools (the maintainer's or anyone's) in source files: code, comments, tests, test strings, assets, `build.rs`, `Cargo.toml`. Use neutral names (`shop`, `shopapp`) and cite decisions by number. Docs may name them.
 - Add a dependency in the change that first uses it.
 - Every other repo on this machine is read-only: never create, install, check out or run anything inside one (docs/decisions/0003). The one exception: when the person asks you to set Beacon up for one of their repos, running `beacon init` and other `beacon` commands in it is that job (top of this file); still write nothing into it.
 - Standing rule (the user, 2026-11-16): nothing moves into a repo Beacon tracks. No file is written, generated, copied or moved into one, by Beacon, by a session or by a builder: no checks, probes, fixtures, reports or tooling. The one exception is this repo, the project's own, which is tracked too and receives its code, tests and docs as usual.
@@ -93,7 +94,7 @@ Read the doc that matches the task before changing code:
 
 | Doc | Read it when |
 | --- | --- |
-| [docs/handoff.md](docs/handoff.md) | Starting any session (current state, next steps, open questions) |
+| [docs/handoff.md](docs/handoff.md) | Starting a session that develops Beacon (current state, next steps, open questions); not needed to install Beacon |
 | [docs/build-plan.md](docs/build-plan.md) | Choosing what to build next, or finishing a wave (update its status) |
 | [docs/architecture.md](docs/architecture.md) | Changing a module, the transcript rules, or what is stored where |
 | [docs/development.md](docs/development.md) | Starting a wave, briefing a builder, running the checks on Linux, running the page checks (`tests/page/`), writing docs and decisions with a change, or cleaning up what a run left (where temporary things go and who removes them) |
@@ -106,9 +107,9 @@ Read the doc that matches the task before changing code:
 | [docs/layout.md](docs/layout.md) | Looking for which file holds what, or adding, moving or removing a source or test file (add its line there) |
 | [docs/decisions/](docs/decisions/) | Before reversing an earlier choice: 0001 stack, 0002 Windows and Linux, 0003 other repos read-only, 0004 plan changes from the baseline, 0005 index store, 0006 daemon transport, 0007 what the indexer stores, 0008 locate ranking and pointers, 0009 no on/off comparisons, 0010 MCP by hand and the state file, 0011 docs layer, 0012 run output trimming, 0013 profile and modules, 0014 index cleanup, 0015 notes, 0016 hooks, 0017 schema, 0018 packs and cards, 0019 impact, 0020 session dedup, 0021 init and doctor, 0022 task packs, 0023 large untracked folders, 0024 speed of the hot paths, 0025 index size, 0026 read several targets, 0027 repo list and states, 0028 browser UI, 0029 multi-word ranking, 0030 stats read state.db on the side, 0031 function index and symbol graph, 0032 impact of the uncommitted change, 0033 pre-tool hook (notes and subagent briefs), 0034 misses report, 0035 graph in 3D, 0036 Rust symbols, 0037 Python symbols, 0038 Shell symbols, 0039 daemon outlives sessions and stable page, 0040 PHP symbols, 0041 imports and uses for more languages, 0042 the CLAUDE.md section `init` offers, 0043 the page read-only on the LAN, 0044 answer for the caller's worktree, 0045 lenient answers (unknown module names, the MCP answer cap, schema discovery, a handoff's module), 0046 the ranking score and the ledger's hook line, 0047 the untracked walk only after writes, 0048 the read gate, 0049 the hook's start-up, 0050 JSON output for Dashboard, 0051 uses through this and super, 0052 the new page, 0053 the upgrade command, 0054 Taskapp's look for the page |
 
-## Session handoff
+## Session handoff (sessions developing Beacon)
 
-`docs/handoff.md` is the running log that lets any session pick up where the last one stopped.
+`docs/handoff.md` is the running log that lets any session developing Beacon pick up where the last one stopped. A session that only installs Beacon or sets it up for a repo neither reads nor updates it.
 
 - **At the start of a session:** read `docs/handoff.md` before doing anything else.
 - **During a session:** update it as work happens, not only at the end, so an interrupted session still leaves an accurate record.

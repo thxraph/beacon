@@ -1,4 +1,4 @@
-//! The JSON answers of `--json` (Dashboard's contract v1, decision 0050): the envelope with its
+//! The JSON answers of `--json` (the JSON contract v1, decision 0050): the envelope with its
 //! version, the error codes, and the time format.
 
 use serde_json::{Map, Value, json};
