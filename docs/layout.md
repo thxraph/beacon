@@ -7,7 +7,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/cli.rs`: the clap command definitions. Every tool the agent gets also has a command here.
 - `src/main.rs`: dispatch of every command.
 - `src/lib.rs`: the library crate's module list; `src/main.rs` and the tests use Beacon through it.
-- `src/home.rs`: Beacon's state folder: `BEACON_HOME` (an absolute path, else an error) or `~/.beacon`.
+- `src/home.rs`: Beacon's state folder: `BEACON_HOME` (an absolute path, else an error) or `~/.beacon`; the guard that refuses a build under `target/` the user's own home (decision 0053).
 - `src/json.rs`: the `--json` answers of Dashboard's contract v1 (decision 0050): the envelope with `"v": 1`, the error codes, the time format and `--since`.
 
 ### Tests
@@ -20,7 +20,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/ipc.rs`: the daemon's local socket name per Beacon home, and listen and connect through `interprocess`.
 - `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
 - `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process; on Windows outside the caller's job (breakaway, else through WMI), inside it only when both fail.
-- `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first.
+- `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first (in the user's own home only from the same program file); stops it.
 - `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, the background thread that walks for untracked files and prunes after the answers, each worktree's profile and modules kept in memory, and the ledger row per call.
 - `src/trace.rs`: the daemon's per-request timing lines: written for every request of 250 ms or more, and for every request with `BEACON_TRACE=1`.
 
@@ -158,6 +158,8 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `assets/claude-md-section.md`: the section `beacon init` offers for the user's `CLAUDE.md` (decision 0042), written between `<!-- beacon:start -->` and `<!-- beacon:end -->`.
 - `assets/claude-md-section-history/`: earlier wordings of the section, one file each (the first the user's hand-written one of 2026-11-17), which `src/claude_md.rs` recognises as Beacon's; the old text goes here whenever the section changes.
 - `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing.
+- `src/upgrade.rs`: `beacon upgrade` (decision 0053): installs the running build over the installed program: the `state.db` backup, the daemon stopped, the old program aside, the copy, the installed program's first start, `ui --no-open` and `doctor`, the background re-index; `--dry-run`.
+- `tests/upgrade.rs`: `beacon upgrade` against a scratch install and home (the settings' target, the page's address kept, the `state.db` backup, the re-index, a dry run, refusing itself, an old program still running on Windows), the development-build guard per entry point, and the same-program-file rule.
 
 ### Tests
 
@@ -169,7 +171,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/repo.rs`: the `repo.*` daemon methods behind `beacon repo` and the page, and their text for the command line.
 - `src/ui.rs`: `beacon ui`: the daemon's own HTTP listener on every address, IPv6 and IPv4 (one request per connection; header, time and LAN connection limits), its access rules, the read-only method list for the LAN, the page's API (`daemon`, `fs.list`), and the port and token remembered in `<home>/ui.json` and served again at every daemon start.
 - `src/stats.rs`: the `stats.*` daemon methods behind `beacon stats` and the page's statistics tabs, and their text.
-- `src/desktop.rs`: opens the default browser, lists Windows drives, writes a file readable by the user only, binds the page's listener exclusively, the machine's name, its interfaces' addresses and prefixes, the firewall rule `doctor` looks for, and a file's hard-link count (OS-specific).
+- `src/desktop.rs`: opens the default browser, lists Windows drives, writes a file readable by the user only, binds the page's listener exclusively, the machine's name, its interfaces' addresses and prefixes, the firewall rule `doctor` looks for, a file's hard-link count, and whether and under which names `upgrade` keeps the old program (OS-specific).
 - `assets/ui/`: the page: `index.html`, `app.css`, `app.js`, `favicon.svg`, embedded in the binary.
 - `assets/ui/graph.js`: the page's Graph tab: the `graph.*` answers drawn as SVG (layered module graph, a module's files in groups packed to the canvas, three-column file and symbol views) beside lists, each level's 3D scene with the `2D | 3D` switch, the repo map (3D only) and its impact and changed overlays.
 - `assets/ui/graph3d.js`: the Graph tab's 3D renderer in hand-written WebGL2: draws a scene it is handed (spheres, curved edges with pulses, shells, rings, labels), restyles it, orbit, zoom, picking of nodes, shells and names, the keyboard; knows nothing of the levels.

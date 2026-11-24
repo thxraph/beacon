@@ -88,6 +88,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | `beacon ui` | Opens the page: repos, statistics, the Graph tab. Other computers on the local network can open it read-only, with the second link it prints (the LAN address, same token) ([docs/ui.md](docs/ui.md#on-the-lan)) |
 | `beacon index`, `beacon status [--json]` | Refresh the index for the current worktree; show what it holds (`--json`: version, build, daemon and repo state) |
 | `beacon --version` | The version and the commit the program was built from |
+| `beacon upgrade [--dry-run] [--to <path>]` | Run from a new build (`target/release/beacon upgrade`): installs it over the installed program, backing up `state.db` when it moves to a new version, keeping the old program aside on Windows, restarting the daemon and its page, running `doctor`, re-indexing in the background when the index format changed ([docs/install.md](docs/install.md)). A build under `target/` refuses your own Beacon home for every other command ([decision 0053](docs/decisions/0053-upgrade-command.md)) |
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
 | `beacon brief <text>` | What the pre-tool hook appends to a subagent's prompt that says this: the files and symbols it names that Beacon knows |
 | `beacon run [--timeout <s>] [--json] -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail; `--timeout` ends it and everything it started |

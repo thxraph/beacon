@@ -1,11 +1,20 @@
 use anyhow::{Result, anyhow, bail};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// Beacon's own state folder: `BEACON_HOME` if set, else `~/.beacon`. A `BEACON_HOME` that is
 /// not an absolute path (`state`, or `D:state` on Windows) is an error: it would name a folder
 /// inside whatever folder Beacon runs in, a repo it indexes included, and the daemon, which runs
-/// in its home, would resolve it again to another folder.
+/// in its home, would resolve it again to another folder. A development build is refused the
+/// user's own home (`guard`).
 pub fn dir() -> Result<PathBuf> {
+    let dir = resolve()?;
+    check(&dir)?;
+    Ok(dir)
+}
+
+/// `dir` without the development-build guard: for `beacon upgrade`, the one command a build
+/// under `target/` runs against the user's own home.
+pub fn resolve() -> Result<PathBuf> {
     match std::env::var_os("BEACON_HOME") {
         Some(dir) if !dir.is_empty() => {
             let dir = PathBuf::from(dir);
@@ -14,8 +23,112 @@ pub fn dir() -> Result<PathBuf> {
             }
             Ok(dir)
         }
-        _ => Ok(dirs::home_dir()
-            .ok_or_else(|| anyhow!("cannot find the home folder"))?
-            .join(".beacon")),
+        _ => Ok(user_dir()?.join(".beacon")),
+    }
+}
+
+/// The user's home folder: `BEACON_TEST_USER_HOME` when set (tests only, docs/development.md:
+/// on Windows the system's answer does not follow `USERPROFILE`), else the system's.
+pub fn user_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("BEACON_TEST_USER_HOME").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    dirs::home_dir().ok_or_else(|| anyhow!("cannot find the home folder"))
+}
+
+/// Whether `home` is the user's own Beacon home, `~/.beacon`, whether `BEACON_HOME` is unset or
+/// names that folder.
+pub fn is_users(home: &Path) -> bool {
+    user_dir().is_ok_and(|u| same_path(&u.join(".beacon"), home))
+}
+
+/// The guard against development builds (decision 0053): an error holding the one line to print
+/// when the running program lies under a `target/debug` or `target/release` folder and the home
+/// is the user's own. A home that does not resolve is left to the command.
+pub fn guard() -> Result<()> {
+    match resolve() {
+        Ok(home) => check(&home),
+        Err(_) => Ok(()),
+    }
+}
+
+fn check(home: &Path) -> Result<()> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(());
+    };
+    if is_dev_build(&exe) && is_users(home) {
+        bail!(
+            "{} is a development build and would use your own Beacon home {}: set BEACON_HOME to \
+             a scratch absolute path, or install this build with `{} upgrade`",
+            exe.display(),
+            home.display(),
+            exe.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether `exe` lies under a Cargo build folder: a `target` folder directly holding `debug` or
+/// `release` among its parent folders.
+pub fn is_dev_build(exe: &Path) -> bool {
+    let names: Vec<&std::ffi::OsStr> = exe
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    names.windows(2).any(|w| {
+        let is =
+            |n: &std::ffi::OsStr, s: &str| n.to_str().is_some_and(|n| n.eq_ignore_ascii_case(s));
+        is(w[0], "target") && (is(w[1], "debug") || is(w[1], "release"))
+    })
+}
+
+/// Whether two paths name the same file or folder: compared canonical where they exist, without
+/// regard to separators, a trailing separator or case.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        crate::profile::same_dir(&p.to_string_lossy())
+    };
+    key(a) == key(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_under_target_debug_or_release_is_a_development_build() {
+        for dev in [
+            "/work/beacon/target/release/beacon",
+            "/work/beacon/target/debug/beacon",
+            "/work/beacon/target/debug/deps/cli-0123",
+            "/work/beacon/target/debug/examples/daemon_client",
+            "/tmp/run.x/target/release/beacon",
+            "/work/beacon/Target/Release/beacon",
+        ] {
+            assert!(is_dev_build(Path::new(dev)), "{dev}");
+        }
+        if cfg!(windows) {
+            assert!(is_dev_build(Path::new(
+                "C:\\work\\beacon\\target\\release\\beacon.exe"
+            )));
+            assert!(!is_dev_build(Path::new(
+                "C:\\Users\\u\\.cargo\\bin\\beacon.exe"
+            )));
+        }
+        for installed in [
+            "/home/u/.cargo/bin/beacon",
+            "/work/target/beacon",
+            "/work/release/target/beacon",
+            "/work/targets/release/beacon",
+            "/work/beacon/target/release",
+        ] {
+            assert!(!is_dev_build(Path::new(installed)), "{installed}");
+        }
     }
 }

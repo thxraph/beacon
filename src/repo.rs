@@ -559,7 +559,9 @@ impl Cx<'_> {
         Ok(json!({"root": root, "blobs_pruned": pruned.blobs}))
     }
 
-    /// Syncs and indexes the worktree holding `root` now, as `beacon index` there would.
+    /// Syncs and indexes the worktree holding `root` now, as `beacon index` there would; with
+    /// `later`, queues it for the background thread and answers at once (`beacon upgrade`'s
+    /// re-index, decision 0053).
     fn sync(&mut self, params: &Value) -> Result<Value> {
         let checkout = git::discover_fast(&self.path(str_param(params, "root")?))?;
         let list = self.ops.list()?;
@@ -567,6 +569,10 @@ impl Cx<'_> {
             registry::refusal(&list, &checkout.common_dir, &name(self.home, &checkout))
         {
             bail!(line);
+        }
+        if params["later"] == json!(true) {
+            self.ops.refresh_later(&checkout);
+            return Ok(json!({"root": checkout.root, "queued": true}));
         }
         let index = self.inner.index(self.home, &checkout)?;
         Ok(json!({"root": checkout.root, "index": index}))

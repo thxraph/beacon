@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Step `i` takes the file from version `i` to `i + 1`. Append only; never edit a step.
-const STEPS: &[&str] = &[
+pub(crate) const STEPS: &[&str] = &[
     "
 CREATE TABLE ledger(
     id INTEGER PRIMARY KEY AUTOINCREMENT,

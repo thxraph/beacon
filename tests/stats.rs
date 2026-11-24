@@ -471,6 +471,8 @@ fn baseline_writes_json_beside_the_report_and_stats_returns_the_newest() {
         let out = Command::new(exe())
             .args(["baseline", "--logs", logs, "--days", "36500", "--out"])
             .arg(reports.join(format!("baseline-{date}.md")))
+            // A build under target/ needs a home that is not the user's (decision 0053).
+            .env("BEACON_HOME", &home)
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");

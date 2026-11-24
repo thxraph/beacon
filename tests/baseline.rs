@@ -7,6 +7,12 @@ fn baseline_reports_fixture_figures() {
     let run = Command::new(env!("CARGO_BIN_EXE_beacon"))
         .args(["baseline", "--logs", logs, "--days", "36500", "--out"])
         .arg(&out)
+        // A build under target/ needs a home that is not the user's (decision 0053); with
+        // --out, baseline never creates it.
+        .env(
+            "BEACON_HOME",
+            std::env::temp_dir().join("beacon-baseline-home"),
+        )
         .output()
         .unwrap();
     assert_eq!(
@@ -49,6 +55,12 @@ fn an_out_path_ending_in_json_keeps_the_report() {
     let run = Command::new(env!("CARGO_BIN_EXE_beacon"))
         .args(["baseline", "--logs", logs, "--days", "36500", "--out"])
         .arg(&out)
+        // A build under target/ needs a home that is not the user's (decision 0053); with
+        // --out, baseline never creates it.
+        .env(
+            "BEACON_HOME",
+            std::env::temp_dir().join("beacon-baseline-home"),
+        )
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(0));
