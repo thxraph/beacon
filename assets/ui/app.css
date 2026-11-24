@@ -69,8 +69,8 @@ html { scroll-padding-top: var(--bar-h); }
 .shell { display: contents; }
 .topbar { position: sticky; top: 0; z-index: 8; height: var(--bar-h); display: flex; align-items: stretch; border-bottom: 1px solid var(--border); background: var(--card); }
 .logo { flex: none; display: flex; align-items: center; gap: 10px; padding: 0 20px 0 10px; border-right: 1px solid var(--border); }
-.logo .mark { width: 30px; height: 30px; border: 1.5px solid var(--text); display: grid; place-items: center; }
-.logo .mark::after { content: ""; width: 8px; height: 8px; background: var(--accent); box-shadow: 0 0 10px 2px rgba(240, 169, 58, 0.45); }
+/* The lighthouse mark of the earlier page, kept at the user's request (decision 0054). */
+.logo .mark { flex: none; display: block; }
 .logo .wm { display: flex; flex-direction: column; line-height: 1; }
 .logo .wm b { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
 .logo .wm span { margin-top: 4px; font: 8.5px var(--mono); letter-spacing: 0.2em; text-transform: uppercase; color: var(--muted); }

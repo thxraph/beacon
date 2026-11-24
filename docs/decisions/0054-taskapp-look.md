@@ -26,3 +26,7 @@ The page of [decision 0052](0052-new-page.md) had a night-sea navy palette, Bahn
 - The page carries third-party font files: their licence must stay beside them, and a new weight or script is a new file under its own name (the cache rule assumes a name never changes content).
 - Decision 0052's description of the rail, the status bar and the cards no longer holds; its views and figures do.
 - The page checks were changed for the new shell and gained checks for the fonts, the bar's tabs, the Repos tab's count, Ctrl K, Settings holding the old status bar's facts, and a LAN peer seeing no Copy LAN link and the read-only line.
+
+## 2026-11-24: the earlier mark and tab icon back
+
+The user kept the new look but preferred the earlier logo and favicon. The top bar's mark is again the lighthouse of the rail (`index.html`, 28 px, its own colours), beside the new wordmark, and `favicon.svg` is again the beacon with its arcs. Nothing else changed.
