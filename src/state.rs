@@ -134,8 +134,8 @@ impl State {
         let mut conn = Connection::open(path).with_context(|| path.display().to_string())?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // As the hooks' own connections: a power loss may drop the last rows, a crash cannot
-        // (decision 0010).
+        // A power loss may drop the last rows, a crash cannot (decision 0010); skipping the
+        // fsync keeps the hooks' rows and the ledger fast.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > STEPS.len() as i64 {

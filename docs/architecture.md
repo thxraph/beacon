@@ -155,7 +155,7 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
 
   | Name | Phase |
   | --- | --- |
-  | `discover`, `lock` | Finding the worktree from `cwd`; waiting for the store mutex (and opening `index.db` on the first request), once each time a request takes it: the tools, `index`, `status`, the hooks' `hint`, `brief` and `caller`, the `repo.*` and `graph.*` methods and the background refresh |
+  | `discover`, `lock` | Finding the worktree from `cwd`; waiting for the store mutex (and opening `index.db` on the first request), once each time a request takes it: the tools, `index`, `status`, the hooks' `hint` and `brief`, the `repo.*` and `graph.*` methods and the background refresh |
   | `follow` | When `cwd` is in no worktree: the session's latest `touch` row and the check that its worktree is still one |
   | `below` | When `follow` found none: the repo list's main worktrees below `cwd` |
   | `profile` | Checking the profile files' stamps, loading the profile when they changed |
