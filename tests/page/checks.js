@@ -996,6 +996,30 @@ module.exports = [
     },
   },
   {
+    // Second look M1: a list's sticky head stays in view. Under 1,000 px the window scrolls the
+    // lists and the head sticks under the top bar; on a wide window it sticks to the column's top.
+    name: 'sticky list heads',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 700, deviceScaleFactor: 1, mobile: false });
+      await x.open('#graph?repo=' + R + '&level=module&target=core');
+      await x.settle();
+      const longest = `[...document.querySelectorAll('.glsec')].sort((a, b) => b.getBoundingClientRect().height - a.getBoundingClientRect().height)[0]`;
+      const narrow = await p.eval(`(() => { const sec = ${longest}; scrollBy(0, sec.getBoundingClientRect().top + 200);
+        const head = sec.querySelector('.ghead-bar'), hd = head.getBoundingClientRect(), bar = document.querySelector('.topbar').getBoundingClientRect();
+        const e = document.elementFromPoint(hd.left + hd.width / 2, hd.top + hd.height / 2);
+        return { section: Math.round(sec.getBoundingClientRect().top), head: Math.round(hd.top), bar: Math.round(bar.bottom), free: head.contains(e) }; })()`);
+      ok(narrow.section <= -190 && narrow.head >= narrow.bar && narrow.free, '900 px, the window scrolled into a list: its head under the top bar, in view: ' + JSON.stringify(narrow));
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1300, height: 800, deviceScaleFactor: 1, mobile: false });
+      await p.eval('scrollTo(0, 0)');
+      await sleep(500);
+      const wide = await p.eval(`(() => { const sc = document.querySelector('.gscroll'); sc.scrollTop = 200; const top = sc.getBoundingClientRect().top;
+        const sec = [...sc.querySelectorAll('.glsec')].find((q) => { const b = q.getBoundingClientRect(); return b.top <= top && b.bottom > top + 80; });
+        return { top: Math.round(top), head: sec ? Math.round(sec.querySelector('.ghead-bar').getBoundingClientRect().top) : null, scrolled: sc.scrollTop }; })()`);
+      ok(wide.scrolled === 200 && wide.head === wide.top, '1,300 px, the column scrolled: the head at the column\'s top: ' + JSON.stringify(wide));
+    },
+  },
+  {
     // G8 of the fourth audit: close up, a shell's outline is the sphere's true outline in
     // perspective, so the files inside it stay inside it on the screen. (It was drawn with the
     // radius at its centre's depth, which a file near the rim crosses once the camera is nearer
@@ -1087,43 +1111,86 @@ module.exports = [
     },
   },
   {
-    // Decision 0052: one card per repo with its state and figures from repo.list, the tokens never
-    // loaded from stats.savings, and on this machine Pause, Sync, Profile and Remove; the index's
-    // totals from stats.overview under them.
-    name: 'repos cards',
+    // Decisions 0052 and 0054: the Repos view opens on its figures, then one row per repo with its
+    // state and figures from repo.list, the tokens never loaded from stats.savings, and on this
+    // machine Pause, Sync, Profile and Remove; the index's totals from stats.overview under them.
+    // The Repos tab counts the Needs attention items, and shows no count when there are none.
+    name: 'repos table',
     repos: ['small'],
     async run(p, x, h) {
       await mcp(h, h.dir('small'), 'cards-pagecheck', await reads(h.dir('small'), 2));
       await x.open('#repos');
-      await p.waitFor(`!!document.querySelector('.repo-card') && [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index')`);
+      await p.waitFor(`!!document.querySelector('.repo-row') && [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index') && document.querySelector('#kpi-attention .v').textContent !== '-'`);
       const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
-      const [list, sav] = await Promise.all(['repo.list', 'stats.savings'].map((m) => p.eval(`fetch('/api/${m}', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: JSON.stringify({ days: 0 }) }).then((r) => r.json()).then((j) => j.result)`)));
-      const card = await p.eval(`(() => { const c = [...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small'); return { name: c.querySelector('h2').textContent, figs: Object.fromEntries([...c.querySelectorAll('.fig')].map((f) => [f.children[0].textContent, f.children[1].textContent])), never: c.querySelectorAll('.fig')[4].children[1].title,
-        buttons: [...c.querySelectorAll('.btns button')].map((b) => b.textContent), state: c.querySelector('.badge').textContent }; })()`);
+      const call = (m, params) => p.eval(`fetch('/api/${m}', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: ${JSON.stringify(JSON.stringify(params))} }).then((r) => r.json()).then((j) => j.result)`);
+      const [list, sav, ov] = await Promise.all([call('repo.list', {}), call('stats.savings', { days: 0 }), call('stats.overview', {})]);
+      const row = await p.eval(`(() => { const r = [...document.querySelectorAll('.repo-row')].find((q) => q.querySelector('th button.link').textContent === 'small'); const c = [...r.children].map((q) => q.textContent);
+        return { name: r.querySelector('th button.link').textContent, files: c[2], symbols: c[3], worktrees: c[4], never: r.querySelector('td.never').title, shown: r.querySelector('td.never').textContent,
+          buttons: [...r.querySelectorAll('.actions button')].map((b) => b.textContent), state: r.querySelector('.rstate').textContent }; })()`);
       const r = list.repos.find((y) => y.name === 'small'), never = sav.repos.find((y) => y.repo && y.repo.toLowerCase() === r.repo.toLowerCase());
-      ok(card.name === r.name && card.state === r.state && card.figs['Files indexed'] === r.files.toLocaleString('en-US') && card.figs['Symbols'] === r.symbols.toLocaleString('en-US'),
-        'the card of ' + r.name + ': ' + JSON.stringify(card.figs) + ', ' + card.state);
-      ok(!!never && never.never_loaded > 0 && card.never === never.never_loaded.toLocaleString('en-US') + ' tokens' && card.figs['Tokens never loaded'] !== '-',
-        'tokens never loaded on the card: ' + card.figs['Tokens never loaded'] + ' (' + card.never + ') for ' + (never ? never.never_loaded : 'no row'));
-      ok(card.buttons.join(',') === 'Pause,Sync,Profile,Remove', 'the card\'s buttons on this machine: ' + card.buttons.join(','));
-      ok(await p.eval(`document.getElementById('repo-count').textContent`) === String(list.repos.length), 'the rail counts the repos: ' + await p.eval(`document.getElementById('repo-count').textContent`));
-      await p.eval(`[...[...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small').querySelectorAll('button')].find((b) => b.textContent === 'Profile').click()`);
+      ok(row.name === r.name && row.state === r.state && row.files === r.files.toLocaleString('en-US') && row.symbols === r.symbols.toLocaleString('en-US') && row.worktrees === String(r.worktrees),
+        'the row of ' + r.name + ': ' + JSON.stringify(row));
+      ok(!!never && never.never_loaded > 0 && row.never === never.never_loaded.toLocaleString('en-US') + ' tokens' && row.shown !== '-',
+        'tokens never loaded in the row: ' + row.shown + ' (' + row.never + ') for ' + (never ? never.never_loaded : 'no row'));
+      ok(row.buttons.join(',') === 'Pause,Sync,Profile,Remove', 'the row\'s buttons on this machine: ' + row.buttons.join(','));
+      const figs = () => p.eval(`Object.fromEntries([...document.querySelectorAll('.kpis .kpi')].map((k) => [k.querySelector('.label').textContent, [k.querySelector('.v').textContent, (k.querySelector('.chip') || {}).textContent || '']]))`);
+      let f = await figs();
+      const sum = (k) => list.repos.reduce((a, y) => a + y[k], 0).toLocaleString('en-US');
+      ok(f['Repos'][0] === String(list.repos.length) && f['Files indexed'][0] === sum('files') && f['Symbols'][0] === sum('symbols') && f['Needs attention'][0] === String(ov.attention.length),
+        'the figures: ' + JSON.stringify(f));
+      const count = () => p.eval(`document.getElementById('attention-count').textContent`);
+      ok(await count() === (ov.attention.length ? String(ov.attention.length) : '') && (f['Needs attention'][1] === (ov.attention.length ? 'Watch' : 'OK')),
+        'the Repos tab counts ' + ov.attention.length + ' items to fix: "' + await count() + '", chip ' + f['Needs attention'][1]);
+      // Two items more: the tab and the figure count them, with WATCH.
+      await p.eval(`(() => { const o = ${JSON.stringify(ov)}; o.attention = o.attention.concat([{ repo: 'x', name: 'x', text: 'one' }, { repo: 'y', name: 'y', text: 'two' }]); window.__stub['stats.overview'] = () => o; })()`);
+      await p.eval(`location.hash = '#activity'`);
+      await p.waitFor(`location.hash === '#activity' && !document.querySelector('.repo-row')`);
+      await p.eval(`location.hash = '#repos'`);
+      const n = String(ov.attention.length + 2);
+      await p.waitFor(`document.querySelector('#kpi-attention .v') && document.querySelector('#kpi-attention .v').textContent === '${n}'`);
+      f = await figs();
+      ok(await count() === n && f['Needs attention'][1] === 'Watch' && !!(await p.eval(`document.getElementById('attention-count').title`)), 'with ' + n + ' items the tab shows ' + await count() + ' and the figure ' + JSON.stringify(f['Needs attention']));
+      await p.eval(`delete window.__stub['stats.overview']`);
+      await p.eval(`[...[...document.querySelectorAll('.repo-row')].find((q) => q.querySelector('th button.link').textContent === 'small').querySelectorAll('button')].find((b) => b.textContent === 'Profile').click()`);
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Folders')`);
-      ok(/^#repo\//.test(await x.hash()) && await p.eval(`!!document.querySelector('pre.text')`), 'Profile opens the repo with its profile: ' + (await x.hash()).slice(0, 40));
-      // Audit 15 U4: an answer of stats.overview the page cannot draw leaves the cards and their
+      ok(/^#repo\//.test(await x.hash()) && await p.eval(`!!document.querySelector('pre.text')`) && await p.eval(`document.getElementById('view-title').textContent`) === 'small',
+        'Profile opens the repo with its profile: ' + (await x.hash()).slice(0, 40) + ', titled ' + await p.eval(`document.getElementById('view-title').textContent`));
+      // Audit 15 U4: an answer of stats.overview the page cannot draw leaves the repos and their
       // buttons, and its error shows in the index's place.
       await p.eval(`window.__stub['stats.overview'] = () => ({})`);
       await p.eval(`location.hash = '#repos'`);
-      await p.waitFor(`!!document.querySelector('.repo-card') && [...document.querySelectorAll('p.error')].some((e) => e.textContent)`);
-      const broken = await p.eval(`({ cards: document.querySelectorAll('.repo-card').length, buttons: [...document.querySelectorAll('.repo-card .btns button')].map((b) => b.textContent).slice(0, 4).join(','),
+      await p.waitFor(`!!document.querySelector('.repo-row') && [...document.querySelectorAll('p.error')].some((e) => e.textContent)`);
+      const broken = await p.eval(`({ rows: document.querySelectorAll('.repo-row').length, buttons: [...document.querySelectorAll('.repo-row .actions button')].map((b) => b.textContent).slice(0, 4).join(','),
         error: [...document.querySelectorAll('p.error')].map((e) => e.textContent).find(Boolean), index: [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index') })`);
-      ok(broken.cards === list.repos.length && broken.buttons === 'Pause,Sync,Profile,Remove' && !broken.index,
-        'stats.overview failing: ' + broken.cards + ' cards with ' + broken.buttons + ', the error: ' + broken.error);
+      ok(broken.rows === list.repos.length && broken.buttons === 'Pause,Sync,Profile,Remove' && !broken.index,
+        'stats.overview failing: ' + broken.rows + ' rows with ' + broken.buttons + ', the error: ' + broken.error);
+      // Second look L1: at 820 px every action stays in view and clickable, with a long never-loaded
+      // figure and a repo whose folder is missing (a made-up row); at 1,300 px nothing scrolls.
+      await p.eval(`(() => { const s = ${JSON.stringify(sav)}; for (const r of s.repos) r.never_loaded = 37300000; window.__stub['stats.savings'] = () => s;
+        const l = ${JSON.stringify(list)}; const g = Object.assign({}, l.repos[0], { name: 'gone-folder', repo: l.repos[0].repo.replace(/[^/]+[/][.]git$/, 'gone-folder/.git'), exists: false });
+        l.repos = l.repos.concat([g]); window.__stub['repo.list'] = () => l; })()`);
+      const acts = (W) => p.eval(`(() => { const out = { rows: document.querySelectorAll('.repo-row').length, bad: [] };
+        for (const b of document.querySelectorAll('.repo-row .actions button')) {
+          scrollTo(0, scrollY + b.getBoundingClientRect().top - innerHeight / 2);
+          const r = b.getBoundingClientRect(), e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          if (r.right > innerWidth || !b.contains(e)) out.bad.push(b.closest('tr').querySelector('th button.link').textContent + ' ' + b.textContent);
+        }
+        const sc = document.querySelector('.repos-table').parentElement; out.scrolls = sc.scrollWidth > sc.clientWidth; out.pinned = getComputedStyle(document.querySelector('.repo-row td.acts')).position;
+        return out; })()`);
+      for (const [W, pinned] of [[820, 'sticky'], [1300, 'static']]) {
+        await p.send('Emulation.setDeviceMetricsOverride', { width: W, height: 900, deviceScaleFactor: 1, mobile: false });
+        await p.eval(`location.hash = '#activity'`);
+        await p.waitFor(`!document.querySelector('.repo-row')`);
+        await p.eval(`location.hash = '#repos'`);
+        await p.waitFor(`document.querySelectorAll('.repo-row').length === ${list.repos.length + 1}`);
+        const r = await acts(W);
+        ok(!r.bad.length && r.pinned === pinned && (W > 1000 ? !r.scrolls : true), W + ' px: every action of ' + r.rows + ' rows in view and clickable' + (r.bad.length ? ', not: ' + r.bad.join(', ') : '') + ' (actions ' + r.pinned + ', table scrolls sideways: ' + r.scrolls + ')');
+      }
     },
   },
   {
     // Decision 0052: the Savings view's figures are stats.savings's for the period the picker
-    // in the status bar chose; the picker keeps the focus; Token use and Benchmark follow.
+    // in the view's header chose; the picker keeps the focus; Token use and Benchmark follow.
     name: 'savings',
     repos: ['small'],
     async run(p, x, h) {
@@ -1158,25 +1225,31 @@ module.exports = [
       ok(true, 'the baseline, misses and benchmark panels say what to run');
       await x.click('.panel button.linkish', 'Show as table');
       ok(await p.eval(`(() => { const t = [...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Tokens per day').closest('section'); return t.querySelector('.chart-box').hidden && !t.querySelector('.table-scroll').hidden; })()`), 'Show as table swaps the chart for its table');
-      ok(await p.eval(`document.getElementById('period').closest('header') !== null && !document.getElementById('period').hidden`), 'the picker sits in the status bar');
+      ok(await p.eval(`!!document.getElementById('period').closest('header .phead')`), 'the picker sits in the view\'s header');
       await p.eval(`location.hash = '#graph'`);
       await sleep(500);
-      ok(await p.eval(`document.getElementById('period').hidden`), 'the Graph tab has no period picker');
+      ok(await p.eval(`!document.getElementById('period') && document.getElementById('view-title').textContent === 'Graph'`), 'the Graph tab has no period picker');
     },
   },
   {
-    // Decision 0052: Activity opens by default with the mockup's charts from stats.activity;
-    // the rail in the order Activity, Repos, Graph, Savings, Settings, reached with Tab, each
-    // link with a visible focus ring; under 860 px the rail stacks above the page.
-    name: 'activity and the rail',
+    // Decisions 0052 and 0054: Activity opens by default on its figures and charts from
+    // stats.activity; the top bar's tabs in the order Activity, Repos, Graph, Savings, Settings,
+    // reached with Tab, each with a visible focus ring, and each opening its view; under 1,000 px
+    // the bar stays one row and the figures go two to a row. The fonts are the page's own.
+    name: 'activity and the top bar',
     repos: ['small'],
     async run(p, x, h) {
       await mcp(h, h.dir('small'), 'act-pagecheck', await reads(h.dir('small'), 2));
       await x.open('');
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Recent sessions')`);
       const heads = await p.eval(`[...document.querySelectorAll('.panel h2')].map((q) => q.textContent).join('|')`);
-      ok(heads === 'Calls per day|Sessions per day|Response time by tool|Failed calls per day|Per tool|Recent sessions|What still goes around Beacon', 'Activity by default: ' + heads);
-      ok(await p.eval(`document.querySelector('.tab[aria-current=page]').textContent`) === 'Activity', 'the rail marks Activity');
+      ok(heads === 'Calls per day|Answer time by tool|Per tool|Recent sessions|What still goes around Beacon', 'Activity by default: ' + heads);
+      ok(await p.eval(`document.querySelector('.tab[aria-current=page]').dataset.tab`) === 'activity' && await p.eval(`document.getElementById('view-title').textContent`) === 'Activity', 'the bar marks Activity');
+      const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
+      const a = await p.eval(`fetch('/api/stats.activity', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: JSON.stringify({ days: 7 }) }).then((r) => r.json()).then((j) => j.result)`);
+      const f = await p.eval(`[...document.querySelectorAll('.kpis .kpi')].map((k) => k.querySelector('.label').textContent + '=' + k.querySelector('.v').textContent + (k.querySelector('.chip') ? ' ' + k.querySelector('.chip').textContent : ''))`);
+      ok(f.length === 5 && f[0] === 'Calls=' + a.totals.calls.toLocaleString('en-US') && f[1] === 'Sessions=' + a.sessions.count.toLocaleString('en-US') && /^Failed calls=[0-9,]+ (OK|Watch|Act now)$/.test(f[4]) && /^Slowest 99th percentile=[0-9,]+ms (OK|Watch|Act now)$/.test(f[3]),
+        'the figures: ' + f.join(' | '));
       const row = await p.eval(`[...[...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Recent sessions').closest('section').querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.textContent)).find((r) => r[0] === 'act-page')`);
       const title = await p.eval(`[...document.querySelectorAll('td code, th code')].map((c) => c.title).find((t) => t === 'act-pagecheck') || null`);
       ok(!!row && row[1] === 'small' && title === 'act-pagecheck', 'its own recent session with its repo: ' + JSON.stringify(row) + ', ' + title);
@@ -1184,24 +1257,69 @@ module.exports = [
       // Audit 15 U5: the axes of counts have whole numbers only.
       const ticks = await p.eval(`[...document.querySelectorAll('.chart text[text-anchor=end]')].map((t) => t.textContent)`);
       ok(ticks.length > 0 && !ticks.some((t) => /^[0-9]+[.][0-9]+$/.test(t)), 'whole ticks: ' + [...new Set(ticks)].join(' '));
+      // The fonts: IBM Plex Sans and Mono, 400, 500 and 600, served with the page.
+      const fonts = await p.eval(`(async () => { const out = []; for (const fam of ['IBM Plex Sans', 'IBM Plex Mono']) for (const w of [400, 500, 600]) { const l = await document.fonts.load(w + ' 13px "' + fam + '"'); out.push(fam + ' ' + w + ':' + l.filter((x) => x.status === 'loaded').length); } return out; })()`);
+      const body = await p.eval(`getComputedStyle(document.body).fontFamily + ' | ' + getComputedStyle(document.querySelector('.tab')).fontFamily`);
+      ok(fonts.every((x) => /:1$/.test(x)) && /^"IBM Plex Sans"/.test(body) && /\| "IBM Plex Mono"/.test(body), 'the fonts load: ' + fonts.join(', ') + '; ' + body.slice(0, 60));
+      ok(await p.eval(`getComputedStyle(document.querySelector('.cmd')).color`) === 'rgb(133, 142, 147)', 'command lines in --muted, readable on the page');
       await p.eval(`document.activeElement && document.activeElement.blur(); window.scrollTo(0, 0)`);
       const order = [];
       for (let i = 0; i < 5; i++) {
         await p.key('Tab');
         order.push(await p.eval(`(() => { const a = document.activeElement; return a.textContent.replace(/[0-9]+$/, '').trim() + (getComputedStyle(a).outlineStyle === 'none' ? ' (no ring)' : ''); })()`));
       }
-      ok(order.join(',') === 'Activity,Repos,Graph,Savings,Settings', 'Tab goes through the rail in order with a focus ring: ' + order.join(','));
+      ok(order.join(',') === 'Activity,Repos,Graph,Savings,Settings', 'Tab goes through the bar\'s tabs in order with a focus ring: ' + order.join(','));
       await p.key('Enter');
       await p.waitFor(`location.hash === '#settings' && !!document.querySelector('.setting')`);
       ok(true, 'Enter on Settings opens it');
+      // Each tab opens its view, marked in the bar and named in the view's header.
+      const seen = [];
+      for (const [tab, title] of [['repos', 'Repos'], ['savings', 'Savings'], ['graph', 'Graph'], ['activity', 'Activity'], ['settings', 'Settings']]) {
+        await p.eval(`document.querySelector('.tab[data-tab=${tab}]').click()`);
+        await p.waitFor(`location.hash.split('?')[0] === '#${tab}' && document.getElementById('view-title').textContent === '${title}' && document.querySelector('.tab[aria-current=page]').dataset.tab === '${tab}'`, 15000).catch(() => {});
+        seen.push(await p.eval(`location.hash.split('?')[0] + ':' + document.getElementById('view-title').textContent + ':' + document.querySelector('.tab[aria-current=page]').dataset.tab`));
+      }
+      ok(seen.join(',') === '#repos:Repos:repos,#savings:Savings:savings,#graph:Graph:graph,#activity:Activity:activity,#settings:Settings:settings', 'the tabs open their views: ' + seen.join(','));
+      // Settings holds what the status bar and the rail's foot showed.
+      await p.waitFor(`[...document.querySelectorAll('.setting h2')].some((q) => q.textContent === 'Where Beacon keeps its state' || q.textContent === 'Home')`);
+      const info = await p.eval(`[...document.querySelectorAll('.setting')].map((q) => q.textContent).join(' | ')`);
+      ok(/Beacon [0-9.]+, build [0-9a-f]+, serving it at 127\.0\.0\.1:[0-9]+\./.test(info) && /daemon pid [0-9]+ · up /.test(info) && info.includes(h.home), 'Settings: the build, the address, pid, uptime and home: ' + info.slice(0, 80));
+      // From 1,001 px up the bar stays one row: the tabs clear of Find, Find 28 px high, Copy LAN
+      // link (when the machine has a LAN address) on one line, nothing wider than the window.
+      for (const W of [1001, 1050, 1150, 1201, 1250]) {
+        await p.send('Emulation.setDeviceMetricsOverride', { width: W, height: 900, deviceScaleFactor: 1, mobile: false });
+        await sleep(300);
+        const b = await p.eval(`(() => { const tabs = [...document.querySelectorAll('.tab')], f = document.getElementById('find').getBoundingClientRect(), c = document.querySelector('#lan-copy button'), r = document.createRange();
+          if (c) r.selectNodeContents(c);
+          return { tab: Math.round(tabs[tabs.length - 1].getBoundingClientRect().right), find: Math.round(f.left), findH: Math.round(f.height), wide: document.documentElement.scrollWidth > innerWidth,
+            copyLines: c ? r.getClientRects().length : null, bar: Math.round(document.querySelector('.topbar').getBoundingClientRect().height) }; })()`);
+        ok(b.tab <= b.find && b.findH === 28 && !b.wide && (b.copyLines === null || b.copyLines === 1) && b.bar === 48, W + ' px: the bar on one row, its tabs clear of Find: ' + JSON.stringify(b));
+      }
       await p.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 900, deviceScaleFactor: 1, mobile: false });
+      await p.eval(`location.hash = '#activity'`);
+      await p.waitFor(`document.querySelectorAll('.kpis .kpi').length === 5`);
       await sleep(400);
-      const st = await p.eval(`(() => { const r = document.querySelector('.rail').getBoundingClientRect(), m = document.getElementById('app').getBoundingClientRect(); return { rail: r.bottom, main: m.top, wide: document.documentElement.scrollWidth > innerWidth }; })()`);
-      ok(st.rail <= st.main && !st.wide, 'at 800 px the rail is above the page: ' + JSON.stringify(st));
-      // Audit 15 U5: opened on the Graph tab, the rail counts the repos too.
+      const st = await p.eval(`(() => { const b = document.querySelector('.topbar').getBoundingClientRect(), m = document.getElementById('app').getBoundingClientRect(), k = [...document.querySelectorAll('.kpis .kpi')].map((q) => Math.round(q.getBoundingClientRect().top)), s = document.getElementById('find').getBoundingClientRect();
+        return { bar: Math.round(b.height), above: b.bottom <= m.top, wide: document.documentElement.scrollWidth > innerWidth, find: Math.round(s.width), rows: [...new Set(k)].length, version: getComputedStyle(document.getElementById('version')).display }; })()`);
+      ok(st.bar === 48 && st.above && !st.wide && st.find === 28 && st.rows === 3 && st.version === 'none', 'at 800 px one 48 px bar above the page, Find as an icon, the figures two to a row: ' + JSON.stringify(st));
+      // Ctrl K does nothing while a dialog is open; closed, it opens the Graph tab with its search
+      // box focused.
+      await p.eval(`location.hash = '#repos'`);
+      await p.waitFor(`[...document.querySelectorAll('#head-tools button')].some((b) => b.textContent === 'Add folder')`);
+      await x.click('#head-tools button', 'Add folder');
+      await p.waitFor(`document.getElementById('dialog').open`);
+      await p.key('k', 2);
+      await sleep(500);
+      ok(await p.eval(`location.hash === '#repos' && document.getElementById('dialog').open`), 'Ctrl K with the Add folder dialog open changes nothing: ' + await x.hash());
+      await p.eval(`document.getElementById('dialog').close()`);
+      await p.key('k', 2);
+      await p.waitFor(`document.activeElement && document.activeElement.id === 'graph-find'`, 60000).catch(() => {});
+      ok(await p.eval(`(document.activeElement || {}).id`) === 'graph-find' && /^#graph/.test(await x.hash()), 'Ctrl K: ' + await x.hash() + ', focus on ' + await p.eval(`(document.activeElement || {}).id`));
+      // Audit 15 U5, now the Repos tab's count: opened on the Graph tab, the tab counts too.
+      await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__stub['stats.overview'] = () => ({ attention: [{ repo: 'r', name: 'r', text: 'to fix' }] })` });
       await x.open('#graph');
-      await p.waitFor(`document.getElementById('repo-count').textContent !== ''`, 15000).catch(() => {});
-      ok(await p.eval(`document.getElementById('repo-count').textContent`) !== '', 'opened on #graph, the rail counts the repos: ' + await p.eval(`document.getElementById('repo-count').textContent`));
+      await p.waitFor(`document.getElementById('attention-count').textContent !== ''`, 15000).catch(() => {});
+      ok(await p.eval(`document.getElementById('attention-count').textContent`) === '1', 'opened on #graph, the Repos tab counts the items to fix: ' + await p.eval(`document.getElementById('attention-count').textContent`));
     },
   },
   {
@@ -1256,12 +1374,12 @@ module.exports = [
 
       await mcp(h, h.dir('big'), 'lan-pagecheck', await reads(h.dir('big'), 2));
       await p.go(base + '#repos');
-      await p.waitFor(`!!document.querySelector('.repo-card') && ${heading('Languages')}`);
-      const said = await p.eval(`document.getElementById('access').textContent`);
-      ok(/^Read-only: open the page on .+ to change things\.$/.test(said), 'the status bar says it once: ' + said);
+      await p.waitFor(`!!document.querySelector('.repo-row') && ${heading('Languages')}`);
+      const said = await p.eval(`document.getElementById('access').hidden ? '(hidden)' : document.getElementById('access').textContent`);
+      ok(/^Read-only: open the page on .+ to change things\.$/.test(said) && !(await p.eval(`!!document.querySelector('#lan-copy button')`)), 'the line under the bar says it once, and the bar has no Copy LAN link: ' + said);
       let w = await writes();
-      ok(!w.length && !(await p.eval(`[...document.querySelectorAll('.repo-card button')].some((b) => b.textContent === 'Profile')`)), 'Repos: no control that changes something' + (w.length ? ': ' + w.join(', ') : ''));
-      await x.click('.repo-card button.link', 'big');
+      ok(!w.length && !(await p.eval(`[...document.querySelectorAll('.repo-row button')].some((b) => b.textContent === 'Profile')`)), 'Repos: no control that changes something' + (w.length ? ': ' + w.join(', ') : ''));
+      await x.click('.repos-table button.link', 'big');
       await p.waitFor(`${heading('Folders')} && !!document.querySelector('.crumbs')`);
       w = await writes();
       ok(!w.length && !(await p.eval(heading('Patterns'))), 'a repo: no Sync now, Forget, folder buttons or Patterns' + (w.length ? ': ' + w.join(', ') : ''));
@@ -1322,11 +1440,12 @@ module.exports = [
       e = await errors();
       ok(!e.length, 'Graph: the map, every level and 2D drawn' + (e.length ? ': ' + e.join(' | ') : ''));
 
-      // This machine keeps every control, and the status bar offers the LAN address.
+      // This machine keeps every control, and the bar offers Copy LAN link, its title naming
+      // the LAN address without its token; no read-only line.
       await p.go(h.url + '#repos');
-      await p.waitFor(`!!document.querySelector('.repo-card')`);
-      const access = await p.eval(`document.getElementById('access').textContent`);
-      ok((await writes()).includes('Add folder') && (ip ? access.startsWith('On the LAN, read-only: http://' + ip + ':') && !/t=/.test(access) : access === ''),
+      await p.waitFor(`!!document.querySelector('.repo-row')`);
+      const access = await p.eval(`(() => { const b = document.querySelector('#lan-copy button'); return (document.getElementById('access').hidden ? '' : 'read-only line; ') + (b ? b.textContent + ': ' + b.title : 'no button'); })()`);
+      ok((await writes()).includes('Add folder') && (ip ? access.startsWith('Copy LAN link: Copy the read-only address for other computers on the network: http://' + ip + ':') && !/t=/.test(access) : access === 'no button'),
         'this machine: Add folder, and the LAN address without its token: ' + access);
     },
   },

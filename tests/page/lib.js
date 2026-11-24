@@ -42,6 +42,17 @@ function args(argv) {
 // started outside the caller's job outlives this script, so every way out runs them: the normal
 // end, `process.exit`, an uncaught exception or rejection, Ctrl-C and the other signals.
 const cleanups = new Set();
+// Removes `dir` now, for a clean-up that may run at the exit, where nothing can be awaited: a
+// stopped daemon or a killed browser lets go of its files a moment later, so it tries again in
+// place every 250 ms, up to 10 s (fs.rmSync's own retries gave up first, 2026-11-24).
+function removeNow(dir) {
+  for (let i = 0; ; i++) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch (e) {
+      if (i === 40) { console.error('cannot remove ' + dir + ': ' + e.message); return; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+  }
+}
 process.on('exit', () => { for (const c of [...cleanups]) c(); });
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'].concat(process.platform === 'win32' ? ['SIGBREAK'] : [])) {
   process.on(sig, () => { console.error('stopped by ' + sig); process.exit(130); });
@@ -61,9 +72,7 @@ function prepare(a, names) {
   const stop = () => {
     if (!cleanups.delete(stop)) return;
     try { beacon('daemon', '--stop'); } catch (e) { /* not running */ }
-    try {
-      if (!keep) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
-    } catch (e) { console.error('cannot remove ' + root + ': ' + e.message); }
+    if (!keep) removeNow(root);
   };
   cleanups.add(stop);
   fs.mkdirSync(path.join(home, 'profiles'), { recursive: true });
@@ -100,8 +109,32 @@ async function launch(a, o) {
   if (a.sw || o.sw) flags.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
   else if (process.platform === 'win32') flags.push('--use-angle=d3d11', '--enable-gpu', '--ignore-gpu-blocklist');
   flags.push('about:blank');
-  const proc = spawn(EDGE, flags, { stdio: 'ignore' });
-  const exited = new Promise((r) => proc.on('exit', r));
+  // Edge's own temporary files (`Importer_0_4 (N)` folders with copies of the user's IE recovery
+  // store, `cv_debug.log`) go inside its profile folder, so removing that removes them.
+  const tmp = path.join(dir, 'tmp');
+  fs.mkdirSync(tmp);
+  const proc = spawn(EDGE, flags, { stdio: 'ignore', env: Object.assign({}, process.env, { TMP: tmp, TEMP: tmp, TMPDIR: tmp }) });
+  // However the process ends (a signal, an uncaught rejection), the browser and its folder go
+  // with it: its process tree is killed and the folder removed. close() does it the gentle way.
+  const drop = () => {
+    if (!cleanups.delete(drop)) return;
+    try {
+      if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+      else proc.kill('SIGKILL');
+    } catch (e) { /* gone */ }
+    removeNow(dir);
+  };
+  cleanups.add(drop);
+  // Every DevTools call still waiting fails when the browser or its socket goes away, so a
+  // check that awaits one fails instead of leaving Node with nothing to do (it would exit 0
+  // before the summary). `gone` says why, once it went.
+  let gone = null;
+  const waiting = new Map();
+  const fail = (why) => {
+    if (!gone) gone = why;
+    for (const [i, w] of waiting) { waiting.delete(i); clearTimeout(w.timer); w.rej(new Error(w.method + ': ' + gone)); }
+  };
+  const exited = new Promise((r) => proc.on('exit', (code) => { fail('the browser exited (' + code + ')'); r(); }));
   let port = null;
   for (let i = 0; i < 150 && !port; i++) {
     await sleep(100);
@@ -111,19 +144,29 @@ async function launch(a, o) {
   const list = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
   const ws = new WebSocket(list.find((t) => t.type === 'page').webSocketDebuggerUrl);
   await new Promise((res) => ws.addEventListener('open', res));
+  ws.addEventListener('close', () => fail('the DevTools socket closed'));
+  ws.addEventListener('error', () => fail('the DevTools socket failed'));
   let id = 0;
-  const waiting = new Map(), handlers = [], logs = [];
+  const handlers = [], logs = [];
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.id && waiting.has(msg.id)) {
-      const { res, rej } = waiting.get(msg.id);
+      const { res, rej, timer } = waiting.get(msg.id);
       waiting.delete(msg.id);
+      clearTimeout(timer);
       if (msg.error) rej(new Error(JSON.stringify(msg.error))); else res(msg.result);
       return;
     }
     for (const h of handlers) h(msg);
   });
-  const send = (method, params) => new Promise((res, rej) => { const i = ++id; waiting.set(i, { res, rej }); ws.send(JSON.stringify({ id: i, method, params: params || {} })); });
+  // A call with no answer in 2 minutes (longer than any check waits for one thing) fails.
+  const send = (method, params) => new Promise((res, rej) => {
+    if (gone) { rej(new Error(method + ': ' + gone)); return; }
+    const i = ++id;
+    const timer = setTimeout(() => { if (waiting.delete(i)) rej(new Error(method + ': no answer in 120 s')); }, 120000);
+    waiting.set(i, { res, rej, timer, method });
+    ws.send(JSON.stringify({ id: i, method, params: params || {} }));
+  });
   handlers.push((msg) => {
     if (msg.method === 'Runtime.exceptionThrown') logs.push('exception: ' + (msg.params.exceptionDetails.exception ? msg.params.exceptionDetails.exception.description : msg.params.exceptionDetails.text));
     if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'warning')) logs.push(msg.params.type + ': ' + msg.params.args.map((x) => x.value !== undefined ? x.value : x.description).join(' '));
@@ -134,13 +177,17 @@ async function launch(a, o) {
   if (o.reduced) await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
   for (const s of [INSTRUMENT].concat(o.init || [])) await send('Page.addScriptToEvaluateOnNewDocument', { source: s });
   if (a.assets) {
-    await send('Fetch.enable', { patterns: ['graph3d.js', 'graph.js', 'app.css', 'app.js'].map((f) => ({ urlPattern: '*/' + f })) });
+    // The scripts, the stylesheet and the fonts. The page itself still comes from the binary:
+    // served from here, its calls to the daemon on the LAN address failed in Edge (2026-11-24).
+    const TYPES = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2' };
+    await send('Fetch.enable', { patterns: ['graph3d.js', 'graph.js', 'app.css', 'app.js', 'fonts/*'].map((f) => ({ urlPattern: '*/' + f })) });
     handlers.push(async (msg) => {
       if (msg.method !== 'Fetch.requestPaused') return;
       const file = path.join(a.assets, new URL(msg.params.request.url).pathname.slice(1));
       await send('Fetch.fulfillRequest', { requestId: msg.params.requestId, responseCode: 200, body: fs.readFileSync(file).toString('base64'),
-        responseHeaders: [{ name: 'Content-Type', value: file.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8' },
-          { name: 'Content-Security-Policy', value: "default-src 'self'; frame-ancestors 'none'" }, { name: 'Cache-Control', value: 'no-store' }] });
+        responseHeaders: [{ name: 'Content-Type', value: TYPES[path.extname(file)] },
+          { name: 'Content-Security-Policy', value: "default-src 'self'; frame-ancestors 'none'" }, { name: 'Cache-Control', value: 'no-store' }] })
+        .catch((e) => { if (!gone) throw e; });
     });
   }
   const p = {
@@ -174,6 +221,8 @@ async function launch(a, o) {
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* in use */ }
         if (fs.existsSync(dir)) await sleep(500);
       }
+      // Left to the exit's clean-up only when the folder could not be removed.
+      if (!fs.existsSync(dir)) cleanups.delete(drop);
     },
   };
   return p;

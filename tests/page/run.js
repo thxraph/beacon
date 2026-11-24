@@ -6,6 +6,12 @@
 const L = require('./lib.js');
 const CHECKS = require('./checks.js');
 
+// Until the summary is printed the run counts as failed: a run that ends any other way (Node
+// with nothing left to wait for, say) exits 1 and says so.
+let finished = false;
+process.exitCode = 1;
+process.on('exit', () => { if (!finished) console.error('stopped before the summary'); });
+
 (async () => {
   const a = L.args(process.argv.slice(2));
   const chosen = CHECKS.filter((c) => !a.rest.length || a.rest.some((n) => c.name.startsWith(n)));
@@ -31,5 +37,6 @@ const CHECKS = require('./checks.js');
   }
   const t = L.tally();
   console.log(t.passed + ' passed, ' + t.failed + ' failed, ' + Math.round((Date.now() - t0) / 1000) + ' s');
+  finished = true;
   process.exit(t.failed ? 1 : 0);
 })();

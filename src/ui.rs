@@ -23,6 +23,40 @@ const GRAPH_JS: &str = include_str!("../assets/ui/graph.js");
 const FAVICON: &str = include_str!("../assets/ui/favicon.svg");
 const GRAPH3D_JS: &str = include_str!("../assets/ui/graph3d.js");
 
+/// The page's fonts, served at `/fonts/<name>` (decision 0054): IBM Plex Sans and Plex Mono,
+/// Latin, weights 400, 500 and 600, as woff2; their licence (the SIL OFL) lies beside them in
+/// `assets/ui/fonts/`.
+const FONTS: [(&str, &[u8]); 6] = [
+    (
+        "ibm-plex-sans-latin-400-normal.woff2",
+        include_bytes!("../assets/ui/fonts/ibm-plex-sans-latin-400-normal.woff2"),
+    ),
+    (
+        "ibm-plex-sans-latin-500-normal.woff2",
+        include_bytes!("../assets/ui/fonts/ibm-plex-sans-latin-500-normal.woff2"),
+    ),
+    (
+        "ibm-plex-sans-latin-600-normal.woff2",
+        include_bytes!("../assets/ui/fonts/ibm-plex-sans-latin-600-normal.woff2"),
+    ),
+    (
+        "ibm-plex-mono-latin-400-normal.woff2",
+        include_bytes!("../assets/ui/fonts/ibm-plex-mono-latin-400-normal.woff2"),
+    ),
+    (
+        "ibm-plex-mono-latin-500-normal.woff2",
+        include_bytes!("../assets/ui/fonts/ibm-plex-mono-latin-500-normal.woff2"),
+    ),
+    (
+        "ibm-plex-mono-latin-600-normal.woff2",
+        include_bytes!("../assets/ui/fonts/ibm-plex-mono-latin-600-normal.woff2"),
+    ),
+];
+
+/// The content type of a font; the one answer the browser may keep (`Cache-Control`), since a
+/// font's file never changes under its name.
+const WOFF2: &str = "font/woff2";
+
 /// The API methods only the page has, beside the repo, stats and graph methods.
 const PAGE_METHODS: [&str; 2] = ["daemon", "fs.list"];
 
@@ -726,23 +760,28 @@ fn reason(status: u16) -> &'static str {
 /// Writes one answer with the page's headers, always with a `Content-Length` and
 /// `Connection: close`, then closes the connection without resetting it: what the peer still
 /// sends (a body that was refused unread) is read and dropped for a moment, so it gets the answer.
-fn respond(mut stream: TcpStream, status: u16, kind: &str, body: &str) {
+fn respond(mut stream: TcpStream, status: u16, kind: &str, body: &[u8]) {
     let _ = stream.set_write_timeout(Some(WRITE_TIME));
     let retry = if status == 503 {
         "Retry-After: 1\r\n"
     } else {
         ""
     };
+    let cache = if kind == WOFF2 {
+        "max-age=604800"
+    } else {
+        "no-store"
+    };
     let head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{retry}\
          Connection: close\r\n\
          Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n\
          X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
-         Cache-Control: no-store\r\n\r\n",
+         Cache-Control: {cache}\r\n\r\n",
         reason(status),
         body.len()
     );
-    if stream.write_all(head.as_bytes()).is_err() || stream.write_all(body.as_bytes()).is_err() {
+    if stream.write_all(head.as_bytes()).is_err() || stream.write_all(body).is_err() {
         return;
     }
     let _ = stream.flush();
@@ -773,8 +812,12 @@ impl std::error::Error for Refused {}
 const JSON: &str = "application/json";
 
 /// A refusal: Beacon's own fixed text, never anything read from a file (second look W1).
-fn refuse(status: u16, msg: &'static str) -> (u16, &'static str, String) {
-    (status, JSON, json!({"ok": false, "error": msg}).to_string())
+fn refuse(status: u16, msg: &'static str) -> (u16, &'static str, Vec<u8>) {
+    (
+        status,
+        JSON,
+        json!({"ok": false, "error": msg}).to_string().into_bytes(),
+    )
 }
 
 impl Listener {
@@ -842,7 +885,7 @@ impl Listener {
         req: &mut Request,
         peer: PeerKey,
         read_only: bool,
-    ) -> (u16, &'static str, String) {
+    ) -> (u16, &'static str, Vec<u8>) {
         const HTML: &str = "text/html; charset=utf-8";
         let host = req.header("Host").unwrap_or_default().to_string();
         if !self.own_host(&host, read_only, req.local) {
@@ -863,20 +906,25 @@ impl Listener {
                     .find_map(|kv| kv.strip_prefix("t="))
                     .unwrap_or_default();
                 if same_token(t, &self.token) {
-                    (200, HTML, INDEX.to_string())
+                    (200, HTML, INDEX.into())
                 } else {
-                    (403, HTML, FORBIDDEN_PAGE.to_string())
+                    (403, HTML, FORBIDDEN_PAGE.into())
                 }
             }
-            "/app.css" if is_get => (200, "text/css; charset=utf-8", CSS.to_string()),
-            "/app.js" if is_get => (200, "text/javascript; charset=utf-8", JS.to_string()),
-            "/graph.js" if is_get => (200, "text/javascript; charset=utf-8", GRAPH_JS.to_string()),
-            "/favicon.svg" if is_get => (200, "image/svg+xml", FAVICON.to_string()),
-            "/graph3d.js" if is_get => (
-                200,
-                "text/javascript; charset=utf-8",
-                GRAPH3D_JS.to_string(),
-            ),
+            "/app.css" if is_get => (200, "text/css; charset=utf-8", CSS.into()),
+            "/app.js" if is_get => (200, "text/javascript; charset=utf-8", JS.into()),
+            "/graph.js" if is_get => (200, "text/javascript; charset=utf-8", GRAPH_JS.into()),
+            "/favicon.svg" if is_get => (200, "image/svg+xml", FAVICON.into()),
+            "/graph3d.js" if is_get => (200, "text/javascript; charset=utf-8", GRAPH3D_JS.into()),
+            _ if is_get && path.starts_with("/fonts/") => {
+                match FONTS
+                    .iter()
+                    .find(|(name, _)| path.strip_prefix("/fonts/") == Some(*name))
+                {
+                    Some((_, bytes)) => (200, WOFF2, bytes.to_vec()),
+                    None => refuse(404, "not found"),
+                }
+            }
             _ => match path.strip_prefix("/api/") {
                 Some(method) if api_methods().contains(&method) => {
                     if read_only && !READ_ONLY_METHODS.contains(&method) {
@@ -914,7 +962,7 @@ impl Listener {
                     }
                     let (status, v) = self.call(method, &body, read_only);
                     drop(call);
-                    (status, JSON, v.to_string())
+                    (status, JSON, v.to_string().into_bytes())
                 }
                 _ => refuse(404, "not found"),
             },

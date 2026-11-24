@@ -201,6 +201,21 @@ fn ui_no_open_prints_an_address_that_serves_the_page() {
     assert_eq!(r.status, 200);
     assert_eq!(r.header("content-type"), Some("image/svg+xml"));
     assert!(r.body.starts_with("<svg"), "{}", r.body);
+    // The fonts (decision 0054): woff2, the one answer the browser may keep.
+    for (name, file) in fonts() {
+        let r = page.get(&format!("/fonts/{name}"));
+        assert_eq!(r.status, 200, "{name}");
+        assert_eq!(r.header("content-type"), Some("font/woff2"), "{name}");
+        assert_eq!(r.header("cache-control"), Some("max-age=604800"), "{name}");
+        assert_eq!(
+            r.header("content-length"),
+            Some(std::fs::metadata(&file).unwrap().len().to_string().as_str()),
+            "{name}"
+        );
+        assert!(r.body.starts_with("wOF2"), "{name}");
+    }
+    assert_eq!(page.get("/fonts/LICENSE-ibm-plex-sans.txt").status, 404);
+    assert_eq!(page.get("/fonts/").status, 404);
     let r = page.get("/nothing");
     assert_eq!(r.status, 404);
     assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
@@ -209,6 +224,20 @@ fn ui_no_open_prints_an_address_that_serves_the_page() {
     // The listener stays: a second `beacon ui` prints the same address.
     let again = open(&home);
     assert_eq!((again.port, again.token), (page.port, page.token));
+}
+
+/// The page's font files in `assets/ui/fonts/`: name and path.
+fn fonts() -> Vec<(String, PathBuf)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui/fonts");
+    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "woff2"))
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+        .collect();
+    v.sort();
+    assert_eq!(v.len(), 6, "{v:?}");
+    v
 }
 
 /// Starts the home's daemon the way any client does (not through `beacon ui`).
@@ -1035,6 +1064,11 @@ fn a_peer_on_the_lan_gets_the_page_read_only() {
     assert!(r.body.contains("<main id=\"app\""));
     assert_eq!(r.header("cache-control"), Some("no-store"));
     assert_eq!(get("/app.js", &host).status, 200);
+    for (name, _) in fonts() {
+        let r = get(&format!("/fonts/{name}"), &host);
+        assert_eq!(r.status, 200, "{name}");
+        assert_eq!(r.header("content-type"), Some("font/woff2"), "{name}");
+    }
     assert_eq!(get("/", &host).status, 403);
 
     // Every read-only method answers; `daemon` says read-only and gives no address.

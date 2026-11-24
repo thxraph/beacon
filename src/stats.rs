@@ -33,7 +33,7 @@ pub fn is_method(method: &str) -> bool {
 
 pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     match method {
-        "stats.overview" => overview(ops),
+        "stats.overview" => overview(ops, params["attention_only"] == json!(true)),
         "stats.activity" => activity(ops, params),
         "stats.savings" => savings(ops, params),
         "stats.baseline" => baseline(ops.home()),
@@ -78,18 +78,20 @@ fn part_of(name: &str) -> usize {
     }
 }
 
-fn overview(ops: &Ops) -> Result<Value> {
+/// `stats.overview`; with `attention_only`, only `attention`: the page's count of the items, which
+/// skips the index file's pages (`dbstat` reads every one), the totals and the languages.
+fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
     let home = ops.home();
     let path = home.join("index.db");
     let file_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
     let mut parts = [0i64; PARTS.len()];
-    if path.is_file() {
+    if path.is_file() && !attention_only {
         for (name, bytes) in store::table_sizes(&path)? {
             parts[part_of(&name)] += bytes;
         }
     }
     // Before taking the store: `repo.list` takes it itself.
-    let list = crate::repo::handle(ops, "repo.list", &json!({}))?;
+    let list = crate::repo::handle(ops, "repo.list", &json!({"counts": !attention_only}))?;
     let repos = list["repos"].as_array().cloned().unwrap_or_default();
     let mut names: HashMap<String, String> = HashMap::new();
     let mut by_state: BTreeMap<String, u64> = ["active", "paused", "unlisted"]
@@ -156,14 +158,6 @@ fn overview(ops: &Ops) -> Result<Value> {
         let count = |sql: &str| -> Result<u64> {
             Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
         };
-        let mut states = [0u64; 4];
-        let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM blob GROUP BY state")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
-            let (state, c) = row?;
-            if let Some(s) = states.get_mut(state as usize) {
-                *s = c as u64;
-            }
-        }
         let worktrees: Vec<(String, String)> = conn
             .prepare("SELECT w.root, r.common_dir FROM worktree w JOIN repo r ON r.id = w.repo_id ORDER BY w.root")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -212,6 +206,17 @@ fn overview(ops: &Ops) -> Result<Value> {
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        if attention_only {
+            return Ok((Value::Null, Vec::new()));
+        }
+        let mut states = [0u64; 4];
+        let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM blob GROUP BY state")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (state, c) = row?;
+            if let Some(s) = states.get_mut(state as usize) {
+                *s = c as u64;
+            }
+        }
         let totals = json!({
             "worktrees": worktrees.len(),
             // The effective views: overlay rows win over index rows, deleted paths are absent.
@@ -310,6 +315,9 @@ fn overview(ops: &Ops) -> Result<Value> {
             ),
             (!fix.is_empty()).then_some(fix),
         ));
+    }
+    if attention_only {
+        return Ok(json!({ "attention": attention }));
     }
     let (languages, text_only, text_only_more) = languages(by_lang);
     let mut totals = totals;
