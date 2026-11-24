@@ -47,6 +47,8 @@ const press = async (p, text) => {
 const watchHeader = `(() => { let on = true; window.__shown = 0; window.__sampled = 0; window.__watchStop = () => { on = false; return { shown: __shown, sampled: __sampled }; };
   const tick = () => { if (!on) return; const e = document.elementFromPoint(innerWidth - 30, 12); if (e && e.closest('header')) __shown++; __sampled++; requestAnimationFrame(tick); };
   requestAnimationFrame(tick); })()`;
+// Waits until the lists have slid in (their animation runs late when the page draws slowly).
+const slid = `Promise.all([...document.querySelectorAll('aside.gside')].flatMap((n) => n.getAnimations()).map((a) => a.finished)).then(() => true)`;
 
 module.exports = [
   {
@@ -469,13 +471,15 @@ module.exports = [
       await p.key('Escape');
       await sleep(200);
       ok(await p.eval(`document.querySelector('.g3d-live').textContent`) === 'Nothing chosen', 'after Escape the live region says: ' + await p.eval(`document.querySelector('.g3d-live').textContent`));
-      await x.click('.gbar button', 'Pause');
+      // Stops the turn; on software GL the view may have gone still by itself (`Turn` shown).
+      const paused = await x.pressed('.gbar button', 'Pause') !== null;
+      if (paused) await x.click('.gbar button', 'Pause');
       const n0 = await p.eval(`beaconGraph3d.inspect().groups[0].x`), yaw0 = await x.inspect('s.yaw');
       await p.key('ArrowLeft', 8);
       await sleep(300);
       const n1 = await p.eval(`beaconGraph3d.inspect().groups[0].x`);
       ok(n1 - n0 > 30 && n1 - n0 < 130 && await x.inspect('s.yaw') === yaw0, 'Shift with ArrowLeft pans the scene right (80 px at the depth of the camera target): ' + n0.toFixed(0) + ' -> ' + n1.toFixed(0));
-      await x.click('.gbar button', 'Turn');
+      if (paused) await x.click('.gbar button', 'Turn');
     },
   },
   {
@@ -510,11 +514,12 @@ module.exports = [
     },
   },
 {
-    // W22f: the map's chosen module panel is the module graph's, with the declared words.
+    // W22f: the map's chosen module panel is the module graph's, with the declared words: its
+    // card at the top of the column and its Depends on and Used by lists.
     name: 'map module panel',
     async run(p, x, h) {
       const R = h.repo('big');
-      const panelText = () => p.eval(`[...document.querySelectorAll('.gside h2')].find((q) => q.textContent === 'core').closest('section').textContent`);
+      const panelText = () => p.eval(`[...document.querySelectorAll('.gside section')].filter((q) => /^(core|Depends on|Used by)/.test(q.querySelector('h2').textContent)).map((q) => q.textContent).join(' / ')`);
       await x.open('#graph?repo=' + R + '&level=modules&target=core');
       await x.settle();
       const onModules = await panelText();
@@ -545,13 +550,15 @@ module.exports = [
       // The layout once put a module's only file at 0.64 of the radius from the middle.
       ok(Math.hypot(f.x - s.x, f.y - s.y) <= 2, 'the only file of a module is in the middle of its shell: ' + Math.hypot(f.x - s.x, f.y - s.y).toFixed(0) + ' px away, radius ' + s.r.toFixed(0));
       const png = (await p.send('Page.captureScreenshot', { format: 'png' })).data;
-      // The first and last pixel of the row lit above the page beside the shell; the median of
-      // five rows, so a star on one of them does not count.
+      // The first and last pixel of the row lit above the page beside the shell, inside the
+      // canvas's focus ring (the scan reaches the canvas's edge since the lists' column is wider);
+      // the median of five rows, so a star on one of them does not count.
       const [left, right] = await p.eval(`(async () => {
         const bmp = await createImageBitmap(new Blob([Uint8Array.from(atob('${png}'), (c) => c.charCodeAt(0))], { type: 'image/png' }));
         const g = new OffscreenCanvas(bmp.width, bmp.height).getContext('2d');
         g.drawImage(bmp, 0, 0);
-        const x0 = ${Math.round(s.x - 1.2 * s.r)}, w = ${Math.round(2.4 * s.r)}, ends = [[], []];
+        const box = document.querySelector('canvas.g3d').getBoundingClientRect();
+        const x0 = Math.max(Math.ceil(box.left) + 4, ${Math.round(s.x - 1.2 * s.r)}), w = Math.min(Math.floor(box.right) - 4, ${Math.round(s.x + 1.2 * s.r)}) - x0, ends = [[], []];
         for (let dy = -4; dy <= 4; dy += 2) {
           const d = g.getImageData(x0, ${Math.round(s.y)} + dy, w, 1).data, lum = (i) => d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2];
           const lit = [...Array(w).keys()].filter((i) => lum(i) > lum(0) + 45);
@@ -577,7 +584,7 @@ module.exports = [
       await x.settle();
       let s = await st();
       const scrolled = await scroll(), page0 = await page();
-      ok(s.full === 'false' && s.lists === 'hidden' && s.header && s.box !== s.vp && scrolled > 0, 'normal layout: ' + JSON.stringify(s) + ', the page scrolls ' + scrolled + ' px');
+      ok(s.full === 'false' && s.lists === 'hidden' && s.header && s.box !== s.vp && scrolled === 0, 'normal layout: ' + JSON.stringify(s) + ', the page (as tall as the window) scrolls ' + scrolled + ' px');
       await x.click('.gbar button', 'Full');
       await sleep(500);
       s = await st();
@@ -632,9 +639,10 @@ module.exports = [
       // The lists over the right edge; the drawing keeps its size.
       await x.click('.gbar button', 'Lists');
       await sleep(300);
+      await p.eval(slid);
       s = await st();
       const side = await p.eval(`(() => { const b = document.querySelector('aside.gside').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round).join(','); })()`);
-      ok(s.lists === 'true' && side === (1600 - 320) + ',0,1600,1000' && s.box === s.vp, 'Lists: the lists at ' + side + ', box ' + s.box);
+      ok(s.lists === 'true' && side === (1600 - 360) + ',0,1600,1000' && s.box === s.vp, 'Lists: the lists, as wide as the column, at ' + side + ', box ' + s.box);
       for (const [sel, text] of [['.gbar button', 'Full'], ['.gbar button', 'Lists'], ['#graph-find', null], ['.gside h2', null]]) {
         const hit = await p.eval(hits(sel, text));
         ok(hit === true, 'with the lists open nothing lies over ' + sel + (text ? ' ' + text : '') + (hit === true ? '' : ': ' + hit));
@@ -725,9 +733,10 @@ module.exports = [
       await sleep(300);
       await x.click('.gbar button', 'Lists');
       await sleep(300);
+      await p.eval(slid);
       const side = await p.eval(`(() => { const b = document.querySelector('aside.gside').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round).join(','); })()`);
       const hit = await p.eval(hits('.gbar button', 'Full'));
-      ok(side === '580,0,900,700' && hit === true, 'Lists at 900 px: the lists at ' + side + ', Full ' + (hit === true ? 'free' : hit));
+      ok(side === '540,0,900,700' && hit === true, 'Lists at 900 px: the lists at ' + side + ', Full ' + (hit === true ? 'free' : hit));
       await p.eval(`window.__stub['graph.module'] = () => ({ worktree: 'w', module: { name: 'core', kind: null, files: 3, symbols: 9 }, files: [], links: [], outside: [], more: 0 })`);
       await p.eval(`location.hash = '#graph?repo=${R}&level=module&target=core'`);
       await sleep(1000);
@@ -780,6 +789,7 @@ module.exports = [
       await x.click('.gbar button', 'Full');
       await sleep(300);
       await x.click('.gbar button', 'Lists');
+      await p.eval(slid);
       await p.eval(`document.querySelector('.g3d-note').textContent = '3D draws slowly in this browser, so the scene stays still until you move it (Turn starts it again). The 2D button shows the flat drawing.'`);
       const look = `(() => { const W = innerWidth, H = innerHeight, box = (n) => n.getBoundingClientRect();
         const free = (n) => { const b = box(n), e = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return n.contains(e); };
@@ -816,6 +826,116 @@ module.exports = [
       await sleep(500);
       st = await p.eval(fullState);
       ok(st.full === 'false' && await p.eval(`!document.documentElement.classList.contains('gfull')`), '320 px, lists open: a click on Full gives the page back: ' + st.full);
+    },
+  },
+  {
+    // The Graph revision (decision 0052, 2026-11-24): on a wide window the tab is the window's
+    // height and the page does not scroll, the lists scroll on their own under the chosen thing,
+    // which stays put; a long list filters, folds and sorts; a row and its node light each other;
+    // the handle sets the column's width and the page remembers it; `?` shows how to read the
+    // drawing; Full and Lists still work. Under 1,000 px the page scrolls instead.
+    name: 'lists column',
+    opts: { scrollbars: true },
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const layout = `(() => { const s = document.querySelector('.gscroll'), pin = document.querySelector('.gpin'), d = document.documentElement;
+        scrollTo(0, 400); const y = scrollY; scrollTo(0, 0);
+        return { page: d.scrollHeight - innerHeight, scrolled: y, overflow: getComputedStyle(s).overflowY, sh: s.scrollHeight, ch: s.clientHeight,
+          pin: Math.round(pin.getBoundingClientRect().top), side: Math.round(document.querySelector('aside.gside').getBoundingClientRect().width),
+          sideBottom: Math.round(document.querySelector('aside.gside').getBoundingClientRect().bottom), canvas: Math.round(document.querySelector('.gcanvas').getBoundingClientRect().height) }; })()`;
+      await x.open('#graph?repo=' + R + '&level=module&target=core');
+      await x.settle();
+      let s = await p.eval(layout);
+      ok(s.page === 0 && s.scrolled === 0 && s.sideBottom <= 1000, 'wide window: the page is as tall as the window and does not scroll: ' + JSON.stringify(s));
+      ok(s.overflow === 'auto' && s.sh > s.ch + 100, 'the module\'s lists scroll on their own: ' + s.sh + ' px in ' + s.ch + ' px, overflow ' + s.overflow);
+      await p.eval(`document.querySelector('.gscroll').scrollTop = 800`);
+      await sleep(200);
+      const after = await p.eval(layout);
+      const head = await p.eval(`(() => { const s = document.querySelector('.gscroll').getBoundingClientRect(), b = document.querySelector('.glsec .ghead-bar').getBoundingClientRect(); return Math.round(b.top - s.top); })()`);
+      ok(after.pin === s.pin && await p.eval(`document.querySelector('.gscroll').scrollTop`) > 0 && head === 0, 'scrolled 800 px: the chosen module stays at ' + after.pin + ' px, the Files header stays at the top (' + head + ' px)');
+      // The filter narrows the list and marks the match.
+      const files = `(() => { const sec = [...document.querySelectorAll('.glsec')].find((q) => /^Files/.test(q.querySelector('h2').textContent));
+        return { rows: sec.querySelectorAll('li[data-key]').length, marks: sec.querySelectorAll('li mark').length, count: sec.querySelector('.gcount').textContent,
+          shut: sec.classList.contains('shut'), list: !!sec.querySelector('ul.glist').getClientRects().length, expanded: sec.querySelector('button.gfold').getAttribute('aria-expanded') }; })()`;
+      const before = await p.eval(files);
+      await p.eval(`(() => { const i = document.querySelector('input.gfilter'); i.value = 'hooks1'; i.dispatchEvent(new Event('input')); })()`);
+      let f = await p.eval(files);
+      ok(before.rows === 135 && f.rows > 0 && f.rows < 20 && f.marks === f.rows && /^\d+ of 135$/.test(f.count), 'the filter: ' + before.rows + ' rows, then ' + f.rows + ' with ' + f.marks + ' marks, count ' + f.count);
+      await p.eval(`(() => { const i = document.querySelector('input.gfilter'); i.value = ''; i.dispatchEvent(new Event('input')); })()`);
+      // The order: most imported first, then A to Z.
+      const order = `[...[...document.querySelectorAll('.glsec')].find((q) => /^Files/.test(q.querySelector('h2').textContent)).querySelectorAll('li[data-key]')].map((li) => li.querySelector('button').textContent)`;
+      const byImports = await p.eval(order);
+      await p.eval(`(() => { const s = document.querySelector('select.gsort'); s.value = '1'; s.dispatchEvent(new Event('change')); })()`);
+      const byName = await p.eval(order);
+      ok(byImports[0] === 'src/modules/core/index.ts' && byName.length === 135 && byName.every((t, i) => !i || byName[i - 1].localeCompare(t) <= 0) && byName.join() !== byImports.join(),
+        'the order: most imported first (' + byImports[0] + '), then A to Z (' + byName[0] + ', ' + byName[1] + ' …)');
+      // Folding.
+      await x.click('button.gfold', 'Files' + ' ' + '135');
+      f = await p.eval(files);
+      await x.click('button.gfold', 'Files' + ' ' + '135');
+      const g = await p.eval(files);
+      ok(f.shut && !f.list && f.expanded === 'false' && !g.shut && g.list && g.expanded === 'true', 'a click on the header folds the list and unfolds it: ' + JSON.stringify([f.list, g.list]));
+      // A row and its node light each other (2D).
+      await x.click('.gbar button', '2D');
+      await p.waitFor(`document.querySelectorAll('.gsvg .node').length > 0`, 10000);
+      const lit = await p.eval(`(() => { const li = document.querySelector('.glsec li[data-key^="f:"]'), key = li.dataset.key;
+        li.dispatchEvent(new Event('mouseenter')); const node = [...document.querySelectorAll('.gsvg [data-key]')].find((n) => n.dataset.key === key);
+        const on = node.classList.contains('lit'); li.dispatchEvent(new Event('mouseleave')); const off = !node.classList.contains('lit');
+        node.dispatchEvent(new Event('mouseenter')); const row = li.classList.contains('lit'); node.dispatchEvent(new Event('mouseleave'));
+        return { key: key, on: on, off: off, row: row }; })()`);
+      ok(lit.on && lit.off && lit.row, 'a row lights its node and the node its row: ' + JSON.stringify(lit));
+      await x.click('.gbar button', '3D');
+      await x.settle();
+      // In 3D a row lights its node with the view's light().
+      const lit3 = await p.eval(`(() => { const li = document.querySelector('.glsec li[data-key^="f:"]'); li.dispatchEvent(new Event('mouseenter'));
+        const on = beaconGraph3d.inspect().lit; li.dispatchEvent(new Event('mouseleave')); return [on, beaconGraph3d.inspect().lit]; })()`);
+      ok(lit3[0] === 1 && lit3[1] === 0, 'in 3D a row lights its node: lit ' + lit3.join(' then '));
+      // The handle: arrow keys and a drag change the width; a new page keeps it.
+      const width = () => p.eval(`Math.round(document.querySelector('aside.gside').getBoundingClientRect().width)`);
+      const w0 = await width();
+      await p.eval(`document.querySelector('.ghandle').focus()`);
+      await p.key('ArrowLeft');
+      await p.key('ArrowLeft');
+      const w1 = await width();
+      const [hx, hy] = await p.eval(`(() => { const r = document.querySelector('.ghandle').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+      await p.mouse('mousePressed', hx, hy, { button: 'left', clickCount: 1 });
+      await p.mouse('mouseMoved', hx - 60, hy, { button: 'left', buttons: 1 });
+      await p.mouse('mouseMoved', hx - 100, hy, { button: 'left', buttons: 1 });
+      await p.mouse('mouseReleased', hx - 100, hy, { button: 'left', clickCount: 1 });
+      await sleep(300);
+      const w2 = await width();
+      await p.mouse('mousePressed', hx - 100, hy, { button: 'left', clickCount: 1 });
+      await p.mouse('mouseMoved', hx - 900, hy, { button: 'left', buttons: 1 });
+      await p.mouse('mouseReleased', hx - 900, hy, { button: 'left', clickCount: 1 });
+      const w3 = await width();
+      await x.open('#graph?repo=' + R + '&level=modules');
+      await x.settle();
+      const w4 = await width();
+      ok(w0 === 360 && w1 === 400 && w2 === 500 && w3 === 560 && w4 === 560, 'the column: ' + w0 + ', two ArrowLeft ' + w1 + ', dragged 100 px ' + w2 + ', dragged far ' + w3 + ' (560 at most), after a reload ' + w4);
+      // ? shows how to read the drawing; Escape hides it.
+      await x.click('.gbar button', '?');
+      const help = await p.eval(`(() => { const n = document.querySelector('.ghelp'); return { shown: n.checkVisibility(), text: [...n.querySelectorAll('p')].filter((q) => q.checkVisibility()).map((q) => q.textContent).join(' '),
+        expanded: document.querySelector('button.ghelp-btn').getAttribute('aria-expanded') }; })()`);
+      await p.eval(`document.querySelector('button.ghelp-btn').focus()`);
+      await p.key('Escape');
+      const gone = await p.eval(`!document.querySelector('.ghelp').checkVisibility() && document.querySelector('button.ghelp-btn').getAttribute('aria-expanded') === 'false'`);
+      ok(help.shown && help.expanded === 'true' && /Arrows run from the module/.test(help.text) && gone, '? shows the 3D note and Escape hides it: ' + help.text.slice(0, 80));
+      ok(await p.eval(`!document.querySelector('.gdraw > .panel-foot') && !document.querySelector('.gcanvas ~ .panel-foot')`), 'no note under the drawing');
+      // Full and Lists: the same column over the right edge, its lists scrolling on their own.
+      await x.click('.gbar button', 'Full');
+      await sleep(300);
+      await x.click('.gbar button', 'Lists');
+      await sleep(400);
+      await p.eval(slid);
+      s = await p.eval(`(() => { const b = document.querySelector('aside.gside').getBoundingClientRect(), sc = document.querySelector('.gscroll');
+        return { side: [b.left, b.top, b.right, b.bottom].map(Math.round).join(','), sh: sc.scrollHeight, ch: sc.clientHeight }; })()`);
+      ok(s.side === '1040,0,1600,1000' && s.sh > s.ch, 'Full, then Lists: the column at ' + s.side + ', its lists ' + s.sh + ' px in ' + s.ch + ' px');
+      await x.click('.gbar button', 'Full');
+      // Under 1,000 px: one column, the drawing at a fixed height, the page scrolls.
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await sleep(600);
+      s = await p.eval(layout);
+      ok(s.page > 0 && s.scrolled > 0 && s.overflow === 'visible' && s.canvas === 520, 'at 900 px the page scrolls, the drawing is 520 px high: ' + JSON.stringify(s));
     },
   },
   {

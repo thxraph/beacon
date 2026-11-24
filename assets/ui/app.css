@@ -288,28 +288,79 @@ html { scrollbar-gutter: stable; }
 .gcrumbs a { text-decoration: none; word-break: break-all; }
 .gcrumbs a[aria-current="page"] { color: var(--text); }
 .gcrumbs .sep { color: var(--muted); }
-.gbody { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
-.gdraw { min-width: 0; }
-.gcanvas { position: relative; height: max(440px, calc(100vh - 250px)); background: var(--page); }
-.gtools { position: absolute; bottom: 8px; right: 8px; }
+/* Below 1,000 px one column: the drawing at a fixed height, the lists under it, the page scrolls. */
+.gbody { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .gwide { grid-column: 1 / -1; }
-.gtools button { width: 32px; padding: 0; font-size: 14px; }
+.gbody .panel { border-radius: 0; }
+.gdraw { min-width: 0; position: relative; }
+.gcanvas { position: relative; height: 520px; background: var(--page); }
+.gtools button { width: 30px; padding: 0; font-size: 14px; }
 .gtools button:last-child { width: auto; padding: 0 10px; font-size: 11.5px; }
-.gside { display: flex; flex-direction: column; gap: 12px; max-height: calc(100vh - 140px); overflow-y: auto; min-width: 0; }
+/* One toolbar over the drawing: the legend on the left, the buttons on the right. */
+.gtoolbar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 6px 10px 6px 14px; border-bottom: 1px solid var(--border); }
+.gtoolbar .legend { flex: 1 1 260px; min-width: 0; color: var(--secondary); font-size: 12px; }
+.gbar { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; align-items: center; margin-left: auto; }
+.gbar .seg button { border-radius: 0; }
+button.ghelp-btn { width: 28px; padding: 0; font-weight: 600; }
+button.ghelp-btn[aria-expanded="true"] { border-color: var(--accent); }
+.ghelp { position: absolute; top: 8px; right: 8px; z-index: 4; width: min(380px, calc(100% - 16px)); padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 6px;
+  background: var(--raised); border: 1px solid var(--border-2); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5); color: var(--secondary); font-size: 12.5px; line-height: 1.5; }
+.ghelp[hidden] { display: none; }
+.gwhat { font: 500 9.5px/1.3 var(--mono); letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); }
+.ghandle { display: none; }
+/* The column: what is chosen at the top (`.gpin`), the lists under it (`.gscroll`). */
+.gside { display: flex; flex-direction: column; min-width: 0; background: var(--card); border: 1px solid var(--border); }
+.gside .panel { border: none; border-bottom: 1px solid var(--border); background: none; }
 .gside .panel-body h3 { margin-top: 4px; }
+.gpin > * { background: var(--raised); }
+.gcard .panel-head { flex-direction: column; align-items: stretch; gap: 4px; }
+#app[data-view="graph"] .gcard .panel-head { border-bottom: none; padding-bottom: 0; }
+#app[data-view="graph"] .gcard h2 { font: 600 15px/1.25 var(--mono); }
+.gscroll { scrollbar-width: thin; scrollbar-color: var(--muted) transparent; }
 .gbody .panel-head h2 { min-width: 0; overflow-wrap: anywhere; }
-ul.glist li { display: flex; flex-direction: column; gap: 1px; padding: 5px 14px; border-bottom: 1px solid var(--row); }
+/* A list: its header stays at the top while its rows scroll (on a narrow window, at the top of the window). */
+.ghead-bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 6px 14px; background: var(--raised); border-bottom: 1px solid var(--border); }
+#app[data-view="graph"] .ghead-bar h2 { flex: 1 1 auto; min-width: 0; font-size: inherit; }
+button.gfold { height: auto; padding: 2px 0; border: none; background: none; border-radius: 0; display: inline-flex; gap: 8px; align-items: center; text-align: left;
+  font: 500 10.5px/1.4 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--text); }
+button.gfold:hover:not(:disabled) { color: var(--accent); }
+.gchev { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid var(--muted); transition: transform 0.12s; }
+.glsec.shut .gchev { transform: rotate(-90deg); }
+.gcount { color: var(--muted); letter-spacing: 0.04em; }
+select.gsort { height: 22px; padding: 0 4px; font-family: var(--sans); font-size: 11.5px; color: var(--secondary); border-radius: 0; }
+.gfilter-row { flex: 1 1 100%; display: flex; }
+input.gfilter { flex: 1 1 auto; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--border-2); background: var(--page); color: var(--text); font: 12px var(--mono); border-radius: 0; }
+input.gfilter:focus { border-color: var(--accent); outline: none; }
+.glsec.shut .gfilter-row, .glsec.shut select.gsort, .glsec.shut > :not(.ghead-bar) { display: none; }
+ul.glist li { position: relative; display: flex; flex-direction: column; gap: 1px; padding: 5px 14px; border-bottom: 1px solid var(--row); }
 ul.glist li:last-child { border-bottom: none; }
 .panel-body ul.glist li { padding-left: 0; padding-right: 0; }
 ul.glist button.link { font-family: var(--mono); font-size: 12px; font-weight: 400; word-break: break-all; }
 ul.glist li.ghead { padding-top: 10px; padding-bottom: 2px; border-bottom: none; }
+.glsec ul.glist li[data-key]:hover, .glsec ul.glist li.lit { background: var(--row); }
+.glsec ul.glist li.lit::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent); }
+ul.glist mark { background: rgba(245, 184, 61, 0.25); color: var(--text); }
+.gweight { display: block; height: 2px; margin-top: 3px; background: var(--good); opacity: 0.7; }
 .gmeta { color: var(--muted); font-size: 11px; }
 .gpointer { flex-wrap: nowrap; align-items: flex-start; }
 .gpointer code { flex: 1 1 auto; color: var(--secondary); }
 .gkey { width: 28px; height: 10px; display: inline-block; vertical-align: middle; }
-@media (max-width: 1000px) {
-  .gbody { grid-template-columns: minmax(0, 1fr); }
-  .gside { max-height: none; overflow: visible; }
+@media (prefers-reduced-motion: reduce) { .gchev { transition: none; } }
+/* A wide window: the tab is the window's height (graph.js measures --gapp-top, the top of #app)
+   and the page does not scroll; the drawing fills what is under the top row, the handle, then the
+   column, whose lists scroll on their own under what is chosen. */
+@media (min-width: 1000px) {
+  html:not(.gfull) #app[data-view="graph"] { height: max(480px, calc(100vh - var(--gapp-top, 0px))); padding-bottom: 16px; }
+  .gbody:has(> .gdraw) { flex: 1 1 0; min-height: 0; grid-template-columns: minmax(0, 1fr) 10px var(--gside-w, 360px); gap: 0; align-items: stretch; }
+  .gbody > .gdraw { display: flex; flex-direction: column; min-height: 0; }
+  .gbody > .gdraw > .gcanvas { flex: 1 1 0; min-height: 0; height: auto; }
+  .gside { min-height: 0; overflow: hidden; }
+  .gpin { flex: none; max-height: 50%; overflow-y: auto; }
+  .gscroll { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .ghandle { display: flex; align-items: center; justify-content: center; cursor: col-resize; touch-action: none; }
+  .ghandle::before { content: ""; width: 1px; height: 28px; background: var(--border-2); box-shadow: 2px 0 0 var(--border-2); }
+  .ghandle:hover::before, .ghandle.drag::before, .ghandle:focus-visible::before { background: var(--accent); box-shadow: 2px 0 0 var(--accent); }
+  .ghandle:focus-visible { outline-offset: -2px; }
 }
 
 .gsvg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }
@@ -333,7 +384,8 @@ ul.glist li.ghead { padding-top: 10px; padding-bottom: 2px; border-bottom: none;
 .gsvg .node { cursor: pointer; }
 .gsvg .node:focus { outline: none; }
 .gsvg .node .shape { stroke: var(--page); stroke-width: 1.5; }
-.gsvg .node:focus-visible .shape, .gsvg .node.cur .shape { stroke: var(--link); stroke-width: 2.5; }
+.gsvg .node:focus-visible .shape, .gsvg .node.cur .shape, .gsvg .node.lit .shape { stroke: var(--link); stroke-width: 2.5; }
+.gsvg .row.lit .shape { fill: var(--row); stroke: var(--link); stroke-width: 1; }
 .gsvg .node.chosen .shape { stroke: var(--text); stroke-width: 2.5; }
 .gsvg.hl .edge, .gsvg.hl .node { opacity: 0.12; }
 .gsvg.hl .edge.on { opacity: 1; stroke: var(--link); marker-end: url(#g-arrow-on); }
@@ -366,11 +418,9 @@ canvas.g3d.dragging { cursor: grabbing; }
 canvas.g3d:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
 canvas.g3d-text { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .g3d-live, .gstatus { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.gbar { position: absolute; bottom: 8px; right: 8px; display: flex; gap: 8px; align-items: center; }
-.gbar .gtools { position: static; }
 .g3d-note { position: absolute; top: 8px; left: 10px; color: var(--secondary); }
 .g3d-note:empty { display: none; }
-.gcanvas.is3d .g3d-note { top: auto; bottom: 8px; max-width: calc(100% - 300px); padding: 4px 8px; background: var(--card); border: 1px solid var(--border); }
+.gcanvas.is3d .g3d-note { top: auto; bottom: 8px; max-width: calc(100% - 20px); padding: 4px 8px; background: var(--card); border: 1px solid var(--border); }
 .goverlay { position: absolute; top: 8px; left: 8px; display: flex; flex-wrap: wrap; gap: 8px; }
 .goverlay button { height: 26px; }
 h3.gsub { margin-top: 6px; }
@@ -385,8 +435,8 @@ h3.gsub { margin-top: 6px; }
 html.gfull { overflow: hidden; scrollbar-gutter: auto; }
 html.gfull #app { position: fixed; inset: 0; z-index: 10; max-width: none; margin: 0; padding: 0; gap: 0; background: var(--page);
   display: grid; grid-template: auto auto auto 1fr auto auto / minmax(0, 1fr); }
-html.gfull .gbody, html.gfull .gdraw { display: contents; }
-html.gfull .gdraw > .panel-head, html.gfull .gdraw > .panel-foot, html.gfull:not(.glists) .gside, html:not(.gfull) .gfull-only { display: none; }
+html.gfull .gbody, html.gfull .gdraw, html.gfull .gtoolbar { display: contents; }
+html.gfull .gdraw .legend, html.gfull .ghandle, html.gfull:not(.glists) .gside, html:not(.gfull) .gfull-only { display: none; }
 html.gfull .gcanvas { grid-area: 1 / 1 / -1 / 2; height: auto; display: grid; grid-template-rows: subgrid; }
 html.gfull .gsvg { position: absolute; inset: 0; }
 html.gfull .gtop, html.gfull .gtop + p, html.gfull .goverlay, html.gfull .gcanvas:not(.is3d) .g3d-note {
@@ -402,11 +452,21 @@ html.gfull .goverlay, html.gfull .gcanvas:not(.is3d) .g3d-note { z-index: auto; 
 /* The 3D note above the bar, so it never shrinks to a column beside it (G5 of the fourth audit). */
 html.gfull .gcanvas.is3d .g3d-note, html.gfull .gbar { position: relative; z-index: 2; top: auto; right: auto; bottom: auto; left: auto; align-self: end; margin: 0 8px 8px; }
 html.gfull .gcanvas.is3d .g3d-note { grid-row: 5; justify-self: start; max-width: calc(100% - 16px); }
-html.gfull .gbar { grid-row: 6; justify-self: end; }
-html.gfull.glists .gtop, html.gfull.glists .gtop + p, html.gfull.glists .goverlay, html.gfull.glists .gcanvas.is3d .g3d-note { max-width: min(900px, calc(100vw - 344px)); }
-html.gfull.glists .gbar { margin-right: 328px; }
-html.gfull.glists .gside { position: fixed; top: 0; right: 0; bottom: 0; z-index: 3; width: 320px; max-height: none; overflow-y: auto;
-  padding: 8px; background: var(--card); border-left: 1px solid var(--border); }
+/* The bar sits in #app's own grid now (it was in the drawing box's subgrid): its column is given,
+   or auto-placement would open a second column beside the box. */
+html.gfull .gbar { grid-area: 6 / 1; justify-self: end; max-width: calc(100vw - 16px); }
+/* The note behind `?` opens above the bar. */
+html.gfull .ghelp { top: auto; bottom: 52px; }
+html.gfull.glists .gtop, html.gfull.glists .gtop + p, html.gfull.glists .goverlay, html.gfull.glists .gcanvas.is3d .g3d-note { max-width: min(900px, calc(100vw - var(--gside-w, 360px) - 24px)); }
+html.gfull.glists .gbar { margin-right: calc(var(--gside-w, 360px) + 8px); max-width: calc(100vw - var(--gside-w, 360px) - 16px); }
+html.gfull.glists .ghelp { right: calc(var(--gside-w, 360px) + 8px); }
+/* The same column as beside the drawing, slid in over the right edge; its lists scroll on their own. */
+html.gfull.glists .gside { position: fixed; top: 0; right: 0; bottom: 0; z-index: 3; width: var(--gside-w, 360px); overflow: hidden;
+  border: none; border-left: 1px solid var(--border-2); box-shadow: -12px 0 30px rgba(0, 0, 0, 0.45); animation: gslide 0.18s ease-out; }
+html.gfull .gpin { flex: none; max-height: 50%; overflow-y: auto; }
+html.gfull .gscroll { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+@keyframes gslide { from { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) { html.gfull.glists .gside { animation: none; } }
 /* Narrow windows (a phone, a high zoom): the top row wraps across the window; the lists, when
    open, take its width between the top row and the 3D note, so the top row, the note and the
    bar with Lists and Full stay on screen (G1, G4 and G5 of the fourth audit). The search
@@ -415,6 +475,8 @@ html.gfull.glists .gside { position: fixed; top: 0; right: 0; bottom: 0; z-index
   html.gfull .gtop { justify-self: stretch; flex-wrap: wrap; z-index: 4; }
   html.gfull .gsearch { flex: 1 1 160px; width: auto; }
   html.gfull.glists .gtop, html.gfull.glists .gtop + p, html.gfull.glists .goverlay, html.gfull.glists .gcanvas.is3d .g3d-note { max-width: calc(100vw - 16px); }
-  html.gfull.glists .gbar { margin-right: 8px; }
-  html.gfull.glists .gside { position: relative; inset: auto; grid-area: 2 / 1 / 5 / 2; width: auto; min-height: 0; margin: 8px 8px 8px; border: 1px solid var(--border); }
+  html.gfull.glists .gbar { margin-right: 8px; max-width: calc(100vw - 16px); }
+  html.gfull.glists .ghelp { right: 8px; }
+  html.gfull .ghelp { bottom: 90px; }
+  html.gfull.glists .gside { position: relative; inset: auto; grid-area: 2 / 1 / 5 / 2; width: auto; min-height: 0; margin: 8px 8px 8px; border: 1px solid var(--border); box-shadow: none; }
 }
