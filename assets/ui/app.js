@@ -30,8 +30,12 @@
   // so they free the browser's connections, and an aborted call never settles, so nothing that
   // waits on it runs. `kept`: the call belongs to the page instead (the Repos tab's count).
   let calls = new AbortController();
+  // `stats.overview` calls in the order they were sent: an answer older than one already taken
+  // (the page's first cheap call, held up behind a sync) does not set the Repos tab's count back.
+  let overviewSent = 0, overviewTaken = 0;
   async function api(method, params, kept) {
     const signal = kept ? new AbortController().signal : calls.signal;
+    const turn = method === 'stats.overview' ? ++overviewSent : 0;
     let res;
     try {
       res = await fetch('/api/' + method, {
@@ -49,7 +53,7 @@
     if (signal.aborted) return new Promise(() => {});
     if (!body) throw new Error('the daemon answered ' + res.status);
     if (!body.ok) throw new Error(body.error || 'the daemon answered ' + res.status);
-    if (method === 'stats.overview') seenOverview(body.result);
+    if (turn > overviewTaken) { overviewTaken = turn; seenOverview(body.result); }
     return body.result;
   }
 
@@ -695,8 +699,8 @@
       repos.replaceChildren(card({ title: 'Repos', sub: 'Unlisted repos are ' + (list.unlisted === 'track' ? 'tracked the first time a session in them calls Beacon.' : 'ignored.') },
         list.repos.length
           ? el('div', { class: 'scroll' }, el('table', { class: 'repos-table' },
-            el('thead', {}, el('tr', {}, [['Repo'], ['State'], ['Files', 1], ['Symbols', 1], ['Worktrees', 1], ['Last call'], ['Never loaded']].concat(readOnly ? [] : [['']])
-              .map(([h, n]) => el('th', { scope: 'col', class: n ? 'num' : null, text: h })))),
+            el('thead', {}, el('tr', {}, [['Repo'], ['State'], ['Files', 1], ['Symbols', 1], ['Worktrees', 1], ['Last call'], ['Never loaded']].concat(readOnly ? [] : [['', 0, 'acts']])
+              .map(([h, n, c]) => el('th', { scope: 'col', class: n ? 'num' : c || null, text: h })))),
             el('tbody', {}, list.repos.map((r) => repoRow(r, kept.get(norm(r.repo)), max, box)))))
           : sentence('No repos yet. Add a folder, or call Beacon from a session in a repo.')));
       repos.hidden = false;
@@ -904,7 +908,7 @@
           try { await api('repo.sync', { root: root }); route(); } finally { sync.disabled = false; sync.textContent = 'Sync'; }
         }));
       }
-      buttons = el('td', {}, el('div', { class: 'actions' }, pause, sync,
+      buttons = el('td', { class: 'acts' }, el('div', { class: 'actions' }, pause, sync,
         el('button', { type: 'button', class: 'btn', text: 'Profile', onclick: open }),
         el('button', { type: 'button', class: 'btn', text: 'Remove', onclick: () => removeRepo(r) })));
     }

@@ -996,6 +996,30 @@ module.exports = [
     },
   },
   {
+    // Second look M1: a list's sticky head stays in view. Under 1,000 px the window scrolls the
+    // lists and the head sticks under the top bar; on a wide window it sticks to the column's top.
+    name: 'sticky list heads',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 700, deviceScaleFactor: 1, mobile: false });
+      await x.open('#graph?repo=' + R + '&level=module&target=core');
+      await x.settle();
+      const longest = `[...document.querySelectorAll('.glsec')].sort((a, b) => b.getBoundingClientRect().height - a.getBoundingClientRect().height)[0]`;
+      const narrow = await p.eval(`(() => { const sec = ${longest}; scrollBy(0, sec.getBoundingClientRect().top + 200);
+        const head = sec.querySelector('.ghead-bar'), hd = head.getBoundingClientRect(), bar = document.querySelector('.topbar').getBoundingClientRect();
+        const e = document.elementFromPoint(hd.left + hd.width / 2, hd.top + hd.height / 2);
+        return { section: Math.round(sec.getBoundingClientRect().top), head: Math.round(hd.top), bar: Math.round(bar.bottom), free: head.contains(e) }; })()`);
+      ok(narrow.section <= -190 && narrow.head >= narrow.bar && narrow.free, '900 px, the window scrolled into a list: its head under the top bar, in view: ' + JSON.stringify(narrow));
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1300, height: 800, deviceScaleFactor: 1, mobile: false });
+      await p.eval('scrollTo(0, 0)');
+      await sleep(500);
+      const wide = await p.eval(`(() => { const sc = document.querySelector('.gscroll'); sc.scrollTop = 200; const top = sc.getBoundingClientRect().top;
+        const sec = [...sc.querySelectorAll('.glsec')].find((q) => { const b = q.getBoundingClientRect(); return b.top <= top && b.bottom > top + 80; });
+        return { top: Math.round(top), head: sec ? Math.round(sec.querySelector('.ghead-bar').getBoundingClientRect().top) : null, scrolled: sc.scrollTop }; })()`);
+      ok(wide.scrolled === 200 && wide.head === wide.top, '1,300 px, the column scrolled: the head at the column\'s top: ' + JSON.stringify(wide));
+    },
+  },
+  {
     // G8 of the fourth audit: close up, a shell's outline is the sphere's true outline in
     // perspective, so the files inside it stay inside it on the screen. (It was drawn with the
     // radius at its centre's depth, which a file near the rim crosses once the camera is nearer
@@ -1140,6 +1164,28 @@ module.exports = [
         error: [...document.querySelectorAll('p.error')].map((e) => e.textContent).find(Boolean), index: [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index') })`);
       ok(broken.rows === list.repos.length && broken.buttons === 'Pause,Sync,Profile,Remove' && !broken.index,
         'stats.overview failing: ' + broken.rows + ' rows with ' + broken.buttons + ', the error: ' + broken.error);
+      // Second look L1: at 820 px every action stays in view and clickable, with a long never-loaded
+      // figure and a repo whose folder is missing (a made-up row); at 1,300 px nothing scrolls.
+      await p.eval(`(() => { const s = ${JSON.stringify(sav)}; for (const r of s.repos) r.never_loaded = 37300000; window.__stub['stats.savings'] = () => s;
+        const l = ${JSON.stringify(list)}; const g = Object.assign({}, l.repos[0], { name: 'gone-folder', repo: l.repos[0].repo.replace(/[^/]+[/][.]git$/, 'gone-folder/.git'), exists: false });
+        l.repos = l.repos.concat([g]); window.__stub['repo.list'] = () => l; })()`);
+      const acts = (W) => p.eval(`(() => { const out = { rows: document.querySelectorAll('.repo-row').length, bad: [] };
+        for (const b of document.querySelectorAll('.repo-row .actions button')) {
+          scrollTo(0, scrollY + b.getBoundingClientRect().top - innerHeight / 2);
+          const r = b.getBoundingClientRect(), e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          if (r.right > innerWidth || !b.contains(e)) out.bad.push(b.closest('tr').querySelector('th button.link').textContent + ' ' + b.textContent);
+        }
+        const sc = document.querySelector('.repos-table').parentElement; out.scrolls = sc.scrollWidth > sc.clientWidth; out.pinned = getComputedStyle(document.querySelector('.repo-row td.acts')).position;
+        return out; })()`);
+      for (const [W, pinned] of [[820, 'sticky'], [1300, 'static']]) {
+        await p.send('Emulation.setDeviceMetricsOverride', { width: W, height: 900, deviceScaleFactor: 1, mobile: false });
+        await p.eval(`location.hash = '#activity'`);
+        await p.waitFor(`!document.querySelector('.repo-row')`);
+        await p.eval(`location.hash = '#repos'`);
+        await p.waitFor(`document.querySelectorAll('.repo-row').length === ${list.repos.length + 1}`);
+        const r = await acts(W);
+        ok(!r.bad.length && r.pinned === pinned && (W > 1000 ? !r.scrolls : true), W + ' px: every action of ' + r.rows + ' rows in view and clickable' + (r.bad.length ? ', not: ' + r.bad.join(', ') : '') + ' (actions ' + r.pinned + ', table scrolls sideways: ' + r.scrolls + ')');
+      }
     },
   },
   {

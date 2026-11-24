@@ -1037,8 +1037,14 @@ fn index(ops: &Ops, root: &Path) {
         .unwrap();
 }
 
+/// `stats.overview`'s attention, checked against its cheap form (`attention_only`, which the page
+/// asks for the Repos tab's count): the same items, nothing else.
 fn attention(ops: &Ops) -> Vec<Value> {
     let v = ops.handle("stats.overview", json!({})).unwrap();
+    let cheap = ops
+        .handle("stats.overview", json!({"attention_only": true}))
+        .unwrap();
+    assert_eq!(cheap, json!({"attention": v["attention"]}), "{v}");
     v["attention"].as_array().unwrap().clone()
 }
 
@@ -1050,6 +1056,23 @@ fn root_of(path: &Path) -> String {
 /// Decision 0052 (2026-11-24): each line of Needs attention says what fixes it, as daemon
 /// steps with the command that does the same; running the steps clears every line, and
 /// nothing is written into the repo.
+/// A profile that does not parse is an item of its own, with no fix, in the cheap form too (the
+/// helper compares the two).
+#[test]
+fn a_profile_that_does_not_parse_needs_attention() {
+    let (dir, home) = folder("stats", "badprofile");
+    let shop = repo(&dir, "shop");
+    let ops = Ops::open(&home).unwrap();
+    ops.handle("index", json!({"cwd": shop.to_string_lossy()}))
+        .unwrap();
+    write(&shop, ".beacon.toml", "[nonsense]\n");
+    let items = attention(&ops);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["kind"], json!("profile"));
+    assert_eq!(items[0]["fix"], Value::Null);
+    assert!(items[0]["profile_error"].is_string(), "{items:?}");
+}
+
 #[test]
 fn attention_items_carry_their_fix_and_the_fixes_clear_them() {
     let (dir, home) = folder("stats", "fixes");

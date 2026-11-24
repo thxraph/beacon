@@ -42,6 +42,17 @@ function args(argv) {
 // started outside the caller's job outlives this script, so every way out runs them: the normal
 // end, `process.exit`, an uncaught exception or rejection, Ctrl-C and the other signals.
 const cleanups = new Set();
+// Removes `dir` now, for a clean-up that may run at the exit, where nothing can be awaited: a
+// stopped daemon or a killed browser lets go of its files a moment later, so it tries again in
+// place every 250 ms, up to 10 s (fs.rmSync's own retries gave up first, 2026-11-24).
+function removeNow(dir) {
+  for (let i = 0; ; i++) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch (e) {
+      if (i === 40) { console.error('cannot remove ' + dir + ': ' + e.message); return; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+  }
+}
 process.on('exit', () => { for (const c of [...cleanups]) c(); });
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'].concat(process.platform === 'win32' ? ['SIGBREAK'] : [])) {
   process.on(sig, () => { console.error('stopped by ' + sig); process.exit(130); });
@@ -61,9 +72,7 @@ function prepare(a, names) {
   const stop = () => {
     if (!cleanups.delete(stop)) return;
     try { beacon('daemon', '--stop'); } catch (e) { /* not running */ }
-    try {
-      if (!keep) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
-    } catch (e) { console.error('cannot remove ' + root + ': ' + e.message); }
+    if (!keep) removeNow(root);
   };
   cleanups.add(stop);
   fs.mkdirSync(path.join(home, 'profiles'), { recursive: true });
@@ -100,7 +109,22 @@ async function launch(a, o) {
   if (a.sw || o.sw) flags.push('--use-angle=swiftshader', '--enable-unsafe-swiftshader');
   else if (process.platform === 'win32') flags.push('--use-angle=d3d11', '--enable-gpu', '--ignore-gpu-blocklist');
   flags.push('about:blank');
-  const proc = spawn(EDGE, flags, { stdio: 'ignore' });
+  // Edge's own temporary files (`Importer_0_4 (N)` folders with copies of the user's IE recovery
+  // store, `cv_debug.log`) go inside its profile folder, so removing that removes them.
+  const tmp = path.join(dir, 'tmp');
+  fs.mkdirSync(tmp);
+  const proc = spawn(EDGE, flags, { stdio: 'ignore', env: Object.assign({}, process.env, { TMP: tmp, TEMP: tmp, TMPDIR: tmp }) });
+  // However the process ends (a signal, an uncaught rejection), the browser and its folder go
+  // with it: its process tree is killed and the folder removed. close() does it the gentle way.
+  const drop = () => {
+    if (!cleanups.delete(drop)) return;
+    try {
+      if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+      else proc.kill('SIGKILL');
+    } catch (e) { /* gone */ }
+    removeNow(dir);
+  };
+  cleanups.add(drop);
   // Every DevTools call still waiting fails when the browser or its socket goes away, so a
   // check that awaits one fails instead of leaving Node with nothing to do (it would exit 0
   // before the summary). `gone` says why, once it went.
@@ -197,6 +221,8 @@ async function launch(a, o) {
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* in use */ }
         if (fs.existsSync(dir)) await sleep(500);
       }
+      // Left to the exit's clean-up only when the folder could not be removed.
+      if (!fs.existsSync(dir)) cleanups.delete(drop);
     },
   };
   return p;

@@ -34,6 +34,8 @@
   --info-soft: #132034;
   --edge: #4a545b;
   --sent: #3f86de;
+  /* The top bar's height: the bar, and what sticks under it while the window scrolls. */
+  --bar-h: 48px;
   --saved: #23a370;
   --sans: "IBM Plex Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --mono: "IBM Plex Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
@@ -58,12 +60,14 @@ code, pre, .mono, kbd { font-family: var(--mono); }
 :focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
 ::selection { background: #f0a93a55; }
 * { scrollbar-color: var(--border-2) transparent; }
+/* What the keyboard or a script scrolls to stays clear of the sticky top bar. */
+html { scroll-padding-top: var(--bar-h); }
 
 /* ---- the shell: Taskapp's top bar, the read-only line, the view's header ----
    All three sit in <header>, which lays out nothing itself: the Graph tab's full window makes
    that one element inert. */
 .shell { display: contents; }
-.topbar { position: sticky; top: 0; z-index: 8; height: 48px; display: flex; align-items: stretch; border-bottom: 1px solid var(--border); background: var(--card); }
+.topbar { position: sticky; top: 0; z-index: 8; height: var(--bar-h); display: flex; align-items: stretch; border-bottom: 1px solid var(--border); background: var(--card); }
 .logo { flex: none; display: flex; align-items: center; gap: 10px; padding: 0 20px 0 10px; border-right: 1px solid var(--border); }
 .logo .mark { width: 30px; height: 30px; border: 1.5px solid var(--text); display: grid; place-items: center; }
 .logo .mark::after { content: ""; width: 8px; height: 8px; background: var(--accent); box-shadow: 0 0 10px 2px rgba(240, 169, 58, 0.45); }
@@ -333,6 +337,12 @@ button.switch[aria-checked="true"]:hover:not(:disabled) { background: var(--good
   .hero { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .hero > div:first-child { grid-column: 1 / -1; }
   .repos-table .actions { flex-wrap: wrap; }
+  /* The actions stay in view while the rest of a wide table scrolls sideways. */
+  .repos-table .acts { position: sticky; right: 0; background: var(--page); border-left: 1px solid var(--border); }
+  .repos-table th.acts { background: var(--raised); }
+  .repos-table tbody tr:hover > .acts { background: var(--raised); }
+  .repos-table :is(th[scope="col"], td, th[scope="row"]) { padding-left: 10px; padding-right: 10px; }
+  .repos-table th[scope="row"] { min-width: 140px; }
   .prog i { width: 60px; }
 }
 @media (max-width: 720px) {
@@ -393,8 +403,10 @@ button.ghelp-btn[aria-expanded="true"] { border-color: var(--accent); }
 #app[data-view="graph"] .gcard h2 { font: 600 15px/1.25 var(--mono); }
 .gscroll { scrollbar-width: thin; scrollbar-color: var(--muted) transparent; }
 .gbody .panel-head h2 { min-width: 0; overflow-wrap: anywhere; }
-/* A list: its header stays at the top while its rows scroll (on a narrow window, at the top of the window). */
+/* A list: its header stays at the top of what scrolls its rows: the column on a wide window and
+   in the full window; below 1,000 px the window itself, where it sticks under the top bar. */
 .ghead-bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 6px 14px; background: var(--raised); border-bottom: 1px solid var(--border); }
+@media (max-width: 999.98px) { html:not(.gfull) .ghead-bar { top: var(--bar-h); } }
 #app[data-view="graph"] .ghead-bar h2 { flex: 1 1 auto; min-width: 0; font-size: inherit; }
 button.gfold { height: auto; padding: 2px 0; border: none; background: none; border-radius: 0; display: inline-flex; gap: 8px; align-items: center; text-align: left;
   font: 500 10.5px/1.4 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--text); }
