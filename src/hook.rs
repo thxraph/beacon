@@ -96,7 +96,6 @@ fn started(state: &State, session: &str, source: Option<&str>) -> Result<()> {
     let (Some(source), Some(pid)) = (source, claude_pid()) else {
         return Ok(());
     };
-    state.conn().pragma_update(None, "synchronous", "NORMAL")?;
     state.conn().execute(
         "INSERT INTO session_start(time, session, pid, source, parent)
          VALUES (?1, ?2, ?3, ?4, CASE WHEN ?4 = 'clear' THEN
@@ -537,8 +536,6 @@ pub(crate) fn record(
     bytes: Option<usize>,
     agent: Option<&str>,
 ) -> Result<()> {
-    // A lost row on power failure is acceptable for a log; skipping the sync keeps hooks fast.
-    state.conn().pragma_update(None, "synchronous", "NORMAL")?;
     state.conn().execute(
         "INSERT INTO touch(time, session, repo, worktree, tool, action, path, bytes, agent)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",

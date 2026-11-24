@@ -175,6 +175,9 @@ impl Store {
         let conn = Connection::open(path).with_context(|| path.display().to_string())?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // No fsync of the WAL per commit: a power loss may drop the last commits, which the
+        // next sync makes again; a crash cannot (decision 0005).
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version != SCHEMA_VERSION {
@@ -734,6 +737,25 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("INDEX"), "{plan}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WAL with `synchronous=NORMAL` (1): commits do not fsync the WAL (decision 0005).
+    #[test]
+    fn the_store_is_opened_with_synchronous_normal() {
+        let dir = std::env::temp_dir().join(format!("beacon-sync-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let mode: i64 = store
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let journal: String = store
+            .conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!((mode, journal.as_str()), (1, "wal"));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -21,8 +21,8 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
 - `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process; on Windows outside the caller's job (breakaway, else through WMI), inside it only when both fail.
 - `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first.
-- `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, each worktree's profile and modules kept in memory, and the ledger row per call.
-- `src/trace.rs`: the daemon's per-request timing lines (`BEACON_TRACE=1`).
+- `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, the background thread that walks for untracked files and prunes after the answers, each worktree's profile and modules kept in memory, and the ledger row per call.
+- `src/trace.rs`: the daemon's per-request timing lines: written for every request of 250 ms or more, and for every request with `BEACON_TRACE=1`.
 
 ### Tests
 

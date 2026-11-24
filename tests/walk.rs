@@ -1,6 +1,7 @@
 //! Decision 0047: a refresh walks for untracked files only after a write the hooks recorded in
-//! the worktree, when its last walk is `BEACON_WALK_MS` old, when the git index changed, or for
-//! a `read` of a path the view does not hold. Each test uses its own Beacon home and stops its daemon in a guard.
+//! the worktree, when its last walk is `BEACON_WALK_MS` old (on the background thread, after
+//! the answer), when the git index changed, or for a `read` of a path the view does not hold.
+//! Each test uses its own Beacon home and stops its daemon in a guard.
 
 mod common;
 
@@ -23,7 +24,8 @@ fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     (dir, repo, home)
 }
 
-/// Runs the binary in `dir`: every call refreshes, a walk is due after `walk_ms`, traced.
+/// Runs the binary in `dir`: every call refreshes, a walk is due after `walk_ms`, traced, and
+/// the daemon it starts answers `test.sleep`.
 fn beacon(dir: &Path, home: &Path, walk_ms: &str, args: &[&str]) -> Output {
     Command::new(exe())
         .args(args)
@@ -32,6 +34,7 @@ fn beacon(dir: &Path, home: &Path, walk_ms: &str, args: &[&str]) -> Output {
         .env("BEACON_REFRESH_MS", "0")
         .env("BEACON_WALK_MS", walk_ms)
         .env("BEACON_TRACE", "1")
+        .env("BEACON_TEST_SLEEP", "1")
         .output()
         .unwrap()
 }
@@ -123,26 +126,231 @@ fn a_new_untracked_file_shows_after_a_recorded_shell_call() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Waits up to 20 seconds for a trace line of the background thread's refresh holding
+/// `key`, and returns it.
+fn queued_refresh(home: &Path, key: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = log(home)
+            .lines()
+            .filter_map(|l| l.split_once("Z trace refresh ").map(|(_, t)| t.to_string()))
+            .find(|t| t.contains(key));
+        match found {
+            Some(t) => return t,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => panic!("no queued refresh with {key}: {}", log(home)),
+        }
+    }
+}
+
+/// Decision 0047, 2026-11-24: a walk due only by age is left to the background thread; the
+/// call answers from the current view, and the walk runs right after it.
 #[test]
-fn a_new_untracked_file_shows_once_the_last_walk_is_old() {
+fn a_walk_due_by_age_runs_after_the_answer() {
     let (dir, repo, home) = setup("age");
     let guard = Guard(home.clone());
     let walk_ms = "3000";
-    let before = Instant::now();
     stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
-    let after = Instant::now();
+    std::thread::sleep(Duration::from_millis(3200));
+    // Written now, after the last walk and just before a call due by age: answered without it.
     write(&repo, "src/later.ts", "export function walkedLater() {}\n");
     let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "walkedLater"]));
-    // Only when the machine was quick enough for the walk not to be due yet.
-    if before.elapsed() < Duration::from_millis(2500) {
-        assert!(!out.contains("src/later.ts"), "{out}");
-    }
-    std::thread::sleep(
-        (after + Duration::from_millis(3200)).saturating_duration_since(Instant::now()),
-    );
+    assert!(!out.contains("src/later.ts"), "{out}");
+    assert!(log(&home).contains("walk=later"), "{}", log(&home));
+    // The background thread walks once the call has answered; the next call has the file.
+    queued_refresh(&home, "walk=age");
     let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "walkedLater"]));
     assert!(out.contains("src/later.ts"), "{out}");
-    assert!(log(&home).contains("walk=age"), "{}", log(&home));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sends `test.sleep` for `ms` (no lock) on a connection of its own, so the daemon has a
+/// request in progress until it ends; the thread ends with the answer.
+fn busy(home: &Path, ms: u64) -> std::thread::JoinHandle<()> {
+    let home = home.to_path_buf();
+    std::thread::spawn(move || {
+        let mut c = Client::connect_existing(&home).unwrap().unwrap();
+        c.call("test.sleep", json!({ "ms": ms })).unwrap();
+    })
+}
+
+/// The worktree roots the index holds.
+fn synced_roots(home: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(home.join("index.db")).unwrap();
+    conn.prepare("SELECT root FROM worktree")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Audit 14 S1: a worktree queued for the background thread and then dropped by
+/// `repo forget` does not come back without a call from it.
+#[test]
+fn a_forgotten_worktree_is_not_refreshed_by_the_queue() {
+    let (dir, repo, home) = setup("forget-queued");
+    let guard = Guard(home.clone());
+    let walk_ms = "1000";
+    stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
+    std::thread::sleep(Duration::from_millis(1200));
+    // A request in progress keeps the queued walk waiting.
+    let held = busy(&home, 3000);
+    std::thread::sleep(Duration::from_millis(200));
+    stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
+    assert!(log(&home).contains("walk=later"), "{}", log(&home));
+    let root = s(&repo);
+    let out = stdout(&beacon(&dir, &home, walk_ms, &["repo", "forget", &root]));
+    assert!(out.contains("synced again on the next call"), "{out}");
+    held.join().unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    // No sync of the forgotten worktree after the forget.
+    let log = log(&home);
+    let (_, after) = log
+        .split_once("trace repo.forget")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(!after.contains("walk=first"), "{log}");
+    assert_eq!(synced_roots(&home), Vec::<String>::new(), "{log}");
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 S2: requests that overlap without a pause do not put the queued walk off for
+/// ever; a new untracked file shows while they go on.
+#[test]
+fn a_queued_walk_runs_while_requests_keep_overlapping() {
+    let (dir, repo, home) = setup("stream");
+    let guard = Guard(home.clone());
+    let walk_ms = "1000";
+    stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
+    write(
+        &repo,
+        "src/stream.ts",
+        "export function walkedInStream() {}\n",
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    // Requests of 400 ms every 200 ms for 9 s: one is always in progress.
+    let start = Instant::now();
+    let stream = std::thread::spawn({
+        let home = home.clone();
+        move || {
+            let mut sleepers = Vec::new();
+            while start.elapsed() < Duration::from_secs(9) {
+                sleepers.push(busy(&home, 400));
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            for t in sleepers {
+                t.join().unwrap();
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let mut found = None;
+    while found.is_none() && start.elapsed() < Duration::from_secs(7) {
+        let out = stdout(&beacon(
+            &repo,
+            &home,
+            walk_ms,
+            &["locate", "walkedInStream"],
+        ));
+        if out.contains("src/stream.ts") {
+            found = Some(start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let during = start.elapsed() < Duration::from_secs(9);
+    stream.join().unwrap();
+    assert!(found.is_some() && during, "{found:?} {}", log(&home));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 S3: a background refresh that fails writes its error to `daemon.log`; here the
+/// queued worktree's folder is gone when the thread gets to it.
+#[test]
+fn a_failed_background_refresh_is_logged() {
+    let (dir, repo, home) = setup("bg-error");
+    let guard = Guard(home.clone());
+    let wt2 = dir.join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+    );
+    let walk_ms = "1000";
+    stdout(&beacon(&wt2, &home, walk_ms, &["locate", "alpha"]));
+    std::thread::sleep(Duration::from_millis(1200));
+    let held = busy(&home, 3000);
+    std::thread::sleep(Duration::from_millis(200));
+    stdout(&beacon(&wt2, &home, walk_ms, &["locate", "alpha"]));
+    assert!(log(&home).contains("walk=later"), "{}", log(&home));
+    std::fs::remove_dir_all(&wt2).unwrap();
+    held.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !log(&home).contains("error: background refresh ") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = log(&home);
+    let line = log
+        .lines()
+        .find(|l| l.contains("error: background refresh "))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("wt2"), "{log}");
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0047, 2026-11-24: a recorded write still walks inside the request when the age is
+/// due as well.
+#[test]
+fn a_write_walks_in_the_request_when_the_age_is_due_too() {
+    let (dir, repo, home) = setup("write-age");
+    let guard = Guard(home.clone());
+    let walk_ms = "1500";
+    stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
+    write(
+        &repo,
+        "src/fresh.ts",
+        "export function writtenAndOld() {}\n",
+    );
+    std::thread::sleep(Duration::from_millis(1700));
+    post(
+        &home,
+        &repo,
+        "Write",
+        json!({"file_path": s(&repo.join("src/fresh.ts")), "content": "x"}),
+    );
+    let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "writtenAndOld"]));
+    assert!(out.contains("src/fresh.ts"), "{out}");
+    let log = log(&home);
+    assert!(log.contains("walk=write"), "{log}");
+    assert!(!log.contains("walk=later"), "{log}");
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0047, 2026-11-24: with the age walk left for later, `read` of a new untracked
+/// file by its path still walks and finds it at once.
+#[test]
+fn read_of_a_new_untracked_path_walks_when_the_age_is_due() {
+    let (dir, repo, home) = setup("read-age");
+    let guard = Guard(home.clone());
+    let walk_ms = "1500";
+    stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
+    std::thread::sleep(Duration::from_millis(1700));
+    write(&repo, "src/new.ts", "export function readWhenOld() {}\n");
+    let out = stdout(&beacon(&repo, &home, walk_ms, &["read", "src/new.ts"]));
+    assert!(out.contains("readWhenOld"), "{out}");
+    let log = log(&home);
+    assert!(
+        log.contains("walk=later") && log.contains("read_walk=1"),
+        "{log}"
+    );
     // The daemon holds files in the home until it stops.
     drop(guard);
     let _ = std::fs::remove_dir_all(&dir);
