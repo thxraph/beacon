@@ -385,9 +385,15 @@ fn a_slow_request_traces_itself() {
         stdout(&out)
     };
     run(&["index"]);
-    // Inside the refresh window: quick, no line.
+    // Inside the refresh window: quick, no line. The daemon's time for a call is at most the
+    // client's, so the "no line" check holds whenever the call took under 250 ms here; on a
+    // machine busy enough to make it slower, a line is right and only the count moves.
+    let started = std::time::Instant::now();
     assert!(run(&["locate", "gamma"]).contains("src/g.ts"));
-    assert_eq!(traces(&home, "locate"), Vec::<String>::new());
+    let quick = traces(&home, "locate").len();
+    if started.elapsed() < std::time::Duration::from_millis(250) {
+        assert_eq!(quick, 0, "{:?}", traces(&home, "locate"));
+    }
     // Behind a request that holds the store's lock for 2 s.
     let held = std::thread::spawn({
         let home = home.clone();
@@ -401,8 +407,8 @@ fn a_slow_request_traces_itself() {
     assert!(run(&["locate", "gamma"]).contains("src/g.ts"));
     held.join().unwrap();
     let lines = traces(&home, "locate");
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    let lock = lines[0]
+    assert_eq!(lines.len(), quick + 1, "{lines:?}");
+    let lock = lines[quick]
         .split(" lock=")
         .skip(1)
         .map(|v| v.split(' ').next().unwrap().parse::<f64>().unwrap())
