@@ -36,12 +36,19 @@ fn effective(store: &Store, c: &Checkout) -> BTreeMap<String, Hash> {
 }
 
 fn overlay(c: &Checkout) -> BTreeMap<String, Option<Hash>> {
-    git::overlay_with(c, &|_| false, &HashMap::new(), &HashMap::new(), None)
-        .unwrap()
-        .files
-        .into_iter()
-        .map(|(path, hash, _)| (path, hash))
-        .collect()
+    git::overlay_with(
+        c,
+        &|_| false,
+        &|_| false,
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+    )
+    .unwrap()
+    .files
+    .into_iter()
+    .map(|(path, hash, _)| (path, hash))
+    .collect()
 }
 
 fn tracked(c: &Checkout) -> BTreeMap<String, Hash> {
@@ -404,6 +411,52 @@ fn a_large_untracked_folder_is_left_out() {
     assert_eq!(store::worktree_info(&store, id).unwrap().left_out, ["big"]);
 }
 
+/// Decision 0023 (2026-11-24): an untracked folder the profile's `never_index` covers whole is
+/// not counted, stored as left out or reported, also when an earlier sync left it out with a
+/// proof; a covered folder inside one that is counted does not count towards its 500.
+#[test]
+fn a_folder_never_index_covers_is_not_counted_or_left_out() {
+    let (dir, repo) = setup("never-covers", &[("a.txt", "a\n")]);
+    write_many(&repo, "big", 600);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    assert_eq!(store::sync(&mut store, &c).unwrap().left_out, ["big"]);
+    let never = |p: &str| p.starts_with("big/");
+    let covered = |f: &str| f == "big";
+    beacon::trace::begin();
+    let s = store::sync_except(&mut store, &c, &never, &covered, true).unwrap();
+    let line = beacon::trace::end().unwrap();
+    assert!(s.left_out.is_empty(), "{:?}", s.left_out);
+    // Neither counted nor rechecked with its proof.
+    assert_eq!(
+        (traced(&line, "count_dirs"), traced(&line, "rechecked")),
+        (0, 0),
+        "{line}"
+    );
+    assert_eq!(under(&store, &c, "big/"), 0);
+    let id = store.worktree_id(&c.root).unwrap().unwrap();
+    assert!(
+        store::worktree_info(&store, id)
+            .unwrap()
+            .left_out
+            .is_empty()
+    );
+    // Uncovered again, the folder is counted and left out as before.
+    let s = store::sync_except(&mut store, &c, &|_| false, &|_| false, true).unwrap();
+    assert_eq!(s.left_out, ["big"]);
+
+    let (dir, repo) = setup("never-covers-inside", &[("a.txt", "a\n")]);
+    write_many(&repo, "copies/a", 600);
+    write_many(&repo, "copies/b", 10);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    let never = |p: &str| p.starts_with("copies/a/");
+    let s = store::sync_except(&mut store, &c, &never, &|f| f == "copies/a", true).unwrap();
+    assert!(s.left_out.is_empty(), "{:?}", s.left_out);
+    assert_eq!(under(&store, &c, "copies/a/"), 0);
+    assert_eq!(under(&store, &c, "copies/b/"), 10);
+}
+
 #[test]
 fn the_limit_is_500_files() {
     let (dir, repo) = setup("limit", &[("a.txt", "a\n")]);
@@ -497,7 +550,7 @@ fn never_index_files_are_not_read_by_the_sync() {
     let c = git::discover(&repo).unwrap();
     let mut store = open_store(&dir);
     let never = |p: &str| p.ends_with(".env") || p.ends_with(".pem");
-    let s = store::sync_except(&mut store, &c, &never, true).unwrap();
+    let s = store::sync_except(&mut store, &c, &never, &|_| false, true).unwrap();
     assert_eq!((s.files_read, s.overlay), (0, 0));
     let view = effective(&store, &c);
     assert!(!view.contains_key("secret.env"));
@@ -911,7 +964,7 @@ fn the_count_does_not_read_an_ignored_folder() {
 
 /// A sync that does not walk for untracked files (decision 0047).
 fn skip(store: &mut Store, c: &Checkout) -> store::SyncStats {
-    store::sync_except(store, c, &|_| false, false).unwrap()
+    store::sync_except(store, c, &|_| false, &|_| false, false).unwrap()
 }
 
 /// Eighth audit W2b: without a walk, the last sync's untracked files are kept while they are
@@ -932,7 +985,7 @@ fn a_sync_without_a_walk_checks_the_kept_untracked_files() {
     write(&repo, "swap/inner.txt", "now a folder\n");
     write(&repo, "edit.txt", "untracked, edited\n");
     write(&repo, "new.txt", "new\n");
-    let s = store::sync_except(&mut store, &c, &|p| p == "never.txt", false).unwrap();
+    let s = store::sync_except(&mut store, &c, &|p| p == "never.txt", &|_| false, false).unwrap();
     assert!(!s.walked && !s.index_reread, "{s:?}");
     assert_eq!(s.files_read, 1);
     let view = effective(&store, &c);

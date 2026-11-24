@@ -1035,6 +1035,20 @@ impl Inner {
         if reloaded {
             self.indexed_at.remove(root);
             self.profile_walk.insert(root.clone());
+            // A left-out folder's proof holds for the count under the `never_index` (and schema
+            // source) it was made with, which may have left out less of it (decision 0023): the
+            // proofs go when those changed, or when nothing was kept to compare with. Another
+            // profile written in the home changes the stamp only, and keeps them.
+            fn what(p: Option<&profile::Loaded>) -> Option<(&Vec<String>, &Option<String>)> {
+                p.map(|l| (&l.profile.exclude.never_index, &l.profile.schema.source))
+            }
+            let same = self
+                .repos
+                .get(root)
+                .is_some_and(|c| what(c.repo.profile.as_ref()) == what(loaded.as_ref()));
+            if !same && let Some(id) = self.store.worktree_id(root)? {
+                self.store.proofs.remove(&id);
+            }
         }
         // A walk due by age that a request left for the background thread; with `walk_every`
         // zero none is left.
@@ -1057,6 +1071,10 @@ impl Inner {
                 .as_ref()
                 .and_then(|l| l.profile.schema.source.as_deref());
             let unsynced = |p: &str| never(p) && source != Some(p);
+            let covered = |f: &str| {
+                loaded.as_ref().is_some_and(|l| l.never_covers(f))
+                    && !source.is_some_and(|s| s.starts_with(&format!("{f}/")))
+            };
             let mut walk = self.walk_due(home, root, walk_now);
             // Left to the background thread, which starts once this request has answered.
             let later = walk == Some("age") && !queued && !self.walk_every.is_zero();
@@ -1064,7 +1082,7 @@ impl Inner {
                 self.later.push(checkout);
                 walk = None;
             }
-            let report = self.refresh(checkout, &unsynced, &never, walk, later)?;
+            let report = self.refresh(checkout, &unsynced, &covered, &never, walk, later)?;
             lap.lap("refresh");
             report
         } else {
@@ -1229,21 +1247,23 @@ impl Inner {
     }
 
     /// Syncs the worktree's view and indexes its new blobs; the sync does not read a file
-    /// `unsynced` accepts (nor give it an overlay row), the indexer one `never` accepts, and
-    /// looks for untracked files when `walk` gives a reason or the git index changed (trace
-    /// `walk=index`); `later` says a walk due by age was queued instead (trace `walk=later`).
+    /// `unsynced` accepts (nor give it an overlay row) nor walk an untracked folder `covered`
+    /// accepts, the indexer does not read one `never` accepts, and the sync looks for untracked
+    /// files when `walk` gives a reason or the git index changed (trace `walk=index`); `later`
+    /// says a walk due by age was queued instead (trace `walk=later`).
     /// Returns what `beacon index` prints.
     fn refresh(
         &mut self,
         checkout: &Checkout,
         unsynced: &dyn Fn(&str) -> bool,
+        covered: &dyn Fn(&str) -> bool,
         never: &dyn Fn(&str) -> bool,
         walk: Option<&'static str>,
         later: bool,
     ) -> Result<String> {
         let start = Instant::now();
         let secs = crate::note::now();
-        let s = store::sync_except(&mut self.store, checkout, unsynced, walk.is_some())?;
+        let s = store::sync_except(&mut self.store, checkout, unsynced, covered, walk.is_some())?;
         let reason = match (walk, s.walked) {
             (Some(why), _) => why,
             (None, true) => "index",

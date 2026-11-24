@@ -80,6 +80,8 @@ Off, no read is held back: a whole read of a large indexed file gets the outline
 
 **The page** ([decision 0052](decisions/0052-new-page.md)): Activity, Repos, Graph (unchanged, 2D and 3D), Savings (tokens agents did not have to read; also `beacon stats savings`), Settings. Overview's figures are in Repos, Token use and Benchmark at the bottom of Savings; old bookmarks (`#overview`, `#tokens`, `#benchmark`) open the right view.
 
+**Fix now** in later 0.2.5 builds (tell them apart by the commit `beacon --version` prints): each line of the Repos view's Needs attention has the button that fixes it (Index now, Forget it, Keep it out, Remove from Beacon, Open profile) with the command under it, and **Fix all** runs them in turn ([decision 0052](decisions/0052-new-page.md), 2026-11-24). An untracked folder your profile's `never_index` covers with a `<folder>/**` pattern is no longer counted or reported as left out for size ([decision 0023](decisions/0023-large-untracked-folders.md), 2026-11-24): a folder you excluded that way before drops out of Needs attention, `beacon status` and `beacon repo worktrees` at the next walk of its worktree (`beacon repo sync <folder>` does it now). `beacon stats overview` prints a `fix:` line under each item it can fix. Nothing to do on upgrade.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

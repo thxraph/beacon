@@ -1153,6 +1153,137 @@ module.exports = [
         'this machine: Add folder, and the LAN address without its token: ' + access);
     },
   },
+  {
+    // Decision 0052 (2026-11-24): each line of Needs attention has the button that fixes it and
+    // the command under it; Fix all lists what it does (naming the removal) and what it leaves,
+    // runs the fixes one at a time and clears their lines, writing nothing into a repo; a single
+    // Remove from Beacon asks first; Open profile opens the repo; read-only, no button. The
+    // trouble is made in the scratch home and its scratch repos, and removed at the end.
+    name: 'needs attention',
+    repos: ['small'],
+    async run(p, x, h) {
+      const run = (cwd, cmd, ...args) => require('child_process').execFileSync(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+      const git = (cwd, ...args) => run(cwd, 'git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args);
+      const made = (name) => {
+        const dir = path.join(h.root, 'att', name);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'a.txt'), 'a\n');
+        git(dir, 'init', '-q');
+        git(dir, 'add', '.');
+        git(dir, 'commit', '-q', '-m', 'one');
+        return dir;
+      };
+      const wt = path.join(h.root, 'att', 'small-linked');
+      git(h.dir('small'), 'worktree', 'add', '-q', wt);
+      h.beacon('repo', 'sync', wt);
+      const keep = made('keepout');
+      for (let i = 0; i <= 500; i++) { fs.mkdirSync(path.join(keep, 'big'), { recursive: true }); fs.writeFileSync(path.join(keep, 'big', 'f' + i + '.txt'), 'x\n'); }
+      h.beacon('repo', 'add', keep);
+      const gone = made('gone');
+      h.beacon('repo', 'add', gone);
+      fs.rmSync(gone, { recursive: true, force: true });
+      const broken = made('broken');
+      h.beacon('repo', 'add', broken);
+      fs.rmSync(path.join(h.home, 'profiles', 'broken.toml'));
+      fs.writeFileSync(path.join(broken, '.beacon.toml'), '[nonsense]\n');
+      // Last: every `repo add` prunes the worktrees whose folder is gone.
+      fs.rmSync(wt, { recursive: true, force: true });
+      const keepStatus = git(keep, 'status', '--porcelain');
+
+      const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
+      const overview = () => p.eval(`fetch('/api/stats.overview', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: '{}' }).then((r) => r.json()).then((j) => j.result)`);
+      const lines = () => p.eval(`[...document.querySelectorAll('.att-list > li:not(.att-clear)')].map((li) => ({ name: li.querySelector('strong').textContent,
+        button: [...li.querySelectorAll('.att-act button')].map((b) => b.textContent).join(','), cmd: (li.querySelector('.att-cmd') || {}).textContent || '',
+        hint: (li.querySelector('.att-hint') || {}).textContent || '' }))`);
+      const byName = (ls) => Object.fromEntries(ls.map((l) => [l.name, l]));
+      await x.open('#repos');
+      await p.waitFor(`document.querySelectorAll('.att-list > li').length >= 4`);
+      const o = await overview();
+      let l = byName(await lines());
+      ok(l.gone && l.gone.button === 'Remove from Beacon' && l.small && l.small.button === 'Forget it' && l.keepout && l.keepout.button === 'Keep it out' &&
+        l.broken && l.broken.button === 'Open profile', 'a button per line: ' + JSON.stringify(Object.values(l).map((y) => y.name + ' ' + y.button)));
+      const cmds = Object.fromEntries(o.attention.map((a) => [a.name, (a.fix || []).map((s) => s.command).join('; ')]));
+      ok(['gone', 'small', 'keepout', 'broken'].every((n) => l[n].cmd === cmds[n]) && l.gone.cmd === 'beacon repo remove gone' &&
+        /^beacon repo exclude keepout --never 'big\/\*\*'; beacon repo sync \S+keepout$/.test(l.keepout.cmd) && l.broken.cmd === '',
+        'the command under each line: ' + JSON.stringify(cmds));
+      ok(l.keepout.hint === 'In the repo you can gitignore it, delete it, or track part of it. Beacon does not change the repo.', 'the left-out folder\'s hint: ' + l.keepout.hint);
+      const head = await p.eval(`({ all: document.getElementById('att-fix-all').textContent, sum: document.querySelector('.att-sum').textContent, count: document.querySelector('.att-count').textContent })`);
+      ok(head.all === 'Fix all (3)' && head.sum === '1 needs you' && head.count === '4', 'the head: ' + JSON.stringify(head));
+
+      // A single removal asks first, with the repo card's Remove dialog.
+      await p.eval(`[...document.querySelectorAll('.att-act button')].find((b) => b.textContent === 'Remove from Beacon').click()`);
+      await p.waitFor(`document.getElementById('dialog').open`);
+      const asked = await p.eval(`document.querySelector('#dialog h2').textContent`);
+      await x.click('#dialog button', 'Cancel');
+      ok(asked === 'Remove gone' && (await lines()).length === 4, 'Remove from Beacon asks first: ' + asked);
+
+      // Fix all: what it does, the removal named, the profile left; then each line's progress.
+      await p.eval(`window.__att = []; new MutationObserver(() => { for (const s of document.querySelectorAll('.att-state')) if (__att[__att.length - 1] !== s.textContent) __att.push(s.textContent); })
+        .observe(document.getElementById('app'), { subtree: true, childList: true, characterData: true })`);
+      await p.eval(`document.getElementById('att-fix-all').click()`);
+      await p.waitFor(`document.getElementById('dialog').open`);
+      const plan = await p.eval(`({ items: [...document.querySelectorAll('#dialog .att-plan li')].map((li) => li.textContent), text: document.getElementById('dialog').textContent,
+        go: [...document.querySelectorAll('#dialog button')].map((b) => b.textContent) })`);
+      ok(plan.items.length === 3 && plan.items.includes('Remove gone from Beacon: deletes its index data, keeps its profile.') &&
+        plan.items.some((t) => t.startsWith('Forget it: small, the worktree ')) && plan.items.some((t) => t.startsWith('Keep it out: keepout, ')) &&
+        plan.text.includes('Left for you: the profile of broken does not parse; Open profile shows it.') && plan.go.includes('Fix 3'),
+      'Fix all lists what it does: ' + JSON.stringify(plan.items));
+      // Keep it out's sync fails (stubbed): its error stays under its line after the run, the
+      // card is not loaded again, and the focus is on its button.
+      await p.eval(`window.__stub['repo.sync'] = () => { throw new Error('stubbed'); }`);
+      await x.click('#dialog button', 'Fix 3');
+      const settled = `(() => { const ls = [...document.querySelectorAll('.att-list > li strong')].map((q) => q.textContent).join(); return ls === %s && !document.querySelector('.att-state'); })()`;
+      await p.waitFor(settled.replace('%s', JSON.stringify('broken,keepout')), 60000);
+      await sleep(1500);
+      const failed = await p.eval(`(() => { const li = [...document.querySelectorAll('.att-list > li')].find((q) => q.querySelector('strong').textContent === 'keepout');
+        const a = document.activeElement; return { error: li.querySelector('.att-error').textContent, focus: a === document.body ? 'body' : a.textContent, lines: document.querySelectorAll('.att-list > li').length }; })()`);
+      ok(failed.error === 'the daemon does not answer; run beacon ui again' && failed.focus === 'Keep it out' && failed.lines === 2,
+        'a failed fix keeps its error after Fix all, the focus on its button: ' + JSON.stringify(failed));
+      // A single fix: Keep it out again; the view loads again and the focus stays in the card.
+      await p.eval(`delete window.__stub['repo.sync']`);
+      await p.eval(`(() => { const b = [...document.querySelectorAll('.att-act button')].find((q) => q.textContent === 'Keep it out'); b.focus(); b.click(); })()`);
+      await p.waitFor(settled.replace('%s', JSON.stringify('broken')), 60000);
+      const focus = await p.eval(`(() => { const a = document.activeElement; return a === document.body ? 'body' : a.id || a.textContent; })()`);
+      ok(focus === 'att-title', 'after a single fix the focus is on the heading of the card: ' + focus);
+      const seen = await p.eval('window.__att || []');
+      ok(['Forgetting…', 'Saving…', 'Removing…', 'Fixed'].every((s) => seen.includes(s)), 'each line showed its progress: ' + seen.join(', '));
+      const after = await overview();
+      const allHidden = await p.eval(`document.getElementById('att-fix-all').hidden`);
+      ok(after.attention.map((a) => a.kind).join() === 'profile' && allHidden && (await lines())[0].button === 'Open profile',
+        'only the profile is left, and no Fix all: ' + after.attention.map((a) => a.kind).join());
+      const profileText = fs.readFileSync(path.join(h.home, 'profiles', 'keepout.toml'), 'utf8');
+      ok(profileText.includes('"big/**"') && git(keep, 'status', '--porcelain') === keepStatus && !fs.existsSync(path.join(keep, '.beacon.toml')) &&
+        fs.readdirSync(path.join(keep, 'big')).length === 501, 'Keep it out edited the home profile, not the repo: ' + keepStatus.trim());
+
+      // A line of contents still to index (made up: indexing leaves none here), read-only, and
+      // Open profile.
+      await p.eval(`window.__stub['stats.overview'] = () => { const o = ${JSON.stringify(after)}; o.attention.push({ kind: 'pending', repo: o.attention[0].repo, name: 'broken', text: '3 contents of broken are still to index; the next call in it indexes them.',
+        fix: [{ method: 'repo.sync', params: { root: 'C:/x' }, command: 'beacon repo sync C:/x' }] }); return o; }`);
+      await p.eval(`location.hash = '#activity'`);
+      await p.waitFor(`!document.querySelector('.att-card')`);
+      await p.eval(`location.hash = '#repos'`);
+      await p.waitFor(`document.querySelectorAll('.att-list > li').length === 2`);
+      l = await lines();
+      ok(l[1].button === 'Index now' && l[1].cmd === 'beacon repo sync C:/x' && await p.eval(`document.getElementById('att-fix-all').textContent`) === 'Fix all (1)',
+        'contents still to index: ' + JSON.stringify(l[1]));
+      await p.eval(`delete window.__stub['stats.overview']`);
+      await x.click('.att-act button', 'Open profile');
+      await p.waitFor(`/^#repo\\//.test(location.hash)`);
+      ok(/broken/.test(await x.hash()), 'Open profile opens the repo: ' + await x.hash());
+      await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__stub.daemon = () => ({ version: '-', pid: 0, uptime_seconds: 0, home: '-', read_only: true, machine: 'this machine' })` });
+      await p.go(h.url + '#repos');
+      await p.waitFor(`!!document.querySelector('.att-list strong')`);
+      const ro = await p.eval(`({ buttons: document.querySelectorAll('.att-card button').length, text: document.querySelector('.att-msg').textContent, foot: !!document.querySelector('.att-foot') })`);
+      ok(!ro.buttons && !ro.foot && /^The profile of broken does not parse/.test(ro.text), 'read-only: the sentence, no button: ' + JSON.stringify(ro));
+
+      // Leave the home as the other checks expect it.
+      fs.rmSync(path.join(broken, '.beacon.toml'));
+      h.beacon('repo', 'remove', 'broken');
+      h.beacon('repo', 'remove', 'keepout', '--profile');
+      git(h.dir('small'), 'worktree', 'prune');
+      fs.rmSync(path.join(h.root, 'att'), { recursive: true, force: true });
+    },
+  },
 ];
 
 // The tool calls of a Claude Code session: `beacon serve --mcp` in the repo `dir` with the session
