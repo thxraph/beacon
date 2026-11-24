@@ -170,6 +170,8 @@ fn read_of_a_new_untracked_path_walks_and_answers() {
     let params = json!({
         "cwd": s(&repo),
         "session": "walk-read",
+        // The main agent, as a call paired with the pre-tool hook's record (decision 0020).
+        "agent": "",
         "targets": ["src/a.ts", "src/other.ts"],
     });
     let out = c.call("read", params).unwrap();
@@ -187,10 +189,12 @@ fn read_of_a_new_untracked_path_walks_and_answers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `read` for the session `walk-dedup` through the running daemon.
+/// `read` for the session `walk-dedup`'s main agent through the running daemon, as a call
+/// paired with the pre-tool hook's record (decision 0020).
 fn read_in_session(home: &Path, repo: &Path, targets: Value) -> String {
     let mut c = Client::connect_existing(home).unwrap().unwrap();
-    let params = json!({ "cwd": s(repo), "session": "walk-dedup", "targets": targets });
+    let params =
+        json!({ "cwd": s(repo), "session": "walk-dedup", "agent": "", "targets": targets });
     c.call("read", params)
         .unwrap()
         .as_str()

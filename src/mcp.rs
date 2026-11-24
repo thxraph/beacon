@@ -8,8 +8,20 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-/// Sent to the agent as the `instructions` of the `initialize` result.
+/// Sent to the agent as the `instructions` of the `initialize` result, without the line of a
+/// tool left out ([`instructions`]).
 pub const ROUTING_RULE: &str = include_str!("../assets/routing-rule.md");
+
+/// The tools left out where they cannot work (decision 0010), each with the word its one line
+/// of the routing rule names it by and why the tool is left out (`beacon doctor`).
+const OPTIONAL: [(&str, &str, &str); 2] = [
+    ("schema", "`schema`", "no schema source"),
+    ("pack", "`pack ", "no module, task pack or contract card"),
+];
+
+/// How long `initialize` waits for the daemon's `offers`; without an answer by then every tool
+/// is offered.
+const OFFERS_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Protocol revisions with the `initialize` handshake, newest first. The tool messages this
 /// server uses are the same in all of them.
@@ -152,13 +164,61 @@ pub fn tools() -> Value {
 
 /// The `tools/list` result: the definitions, each marked to load up front. Claude Code defers MCP
 /// tools behind its tool search by default, and sessions then reached for Grep and Read instead.
-/// The mark is protocol metadata, not shown to the model, so the overhead leaves it out.
-fn listed() -> Value {
+/// The mark is protocol metadata, not shown to the model, so the overhead leaves it out. The
+/// tools of `left_out` are not listed.
+fn listed(left_out: &[&str]) -> Value {
     let mut list = tools();
+    if let Some(tools) = list["tools"].as_array_mut() {
+        tools.retain(|t| !left_out.iter().any(|name| t["name"] == *name));
+    }
     for tool in list["tools"].as_array_mut().into_iter().flatten() {
         tool["_meta"] = json!({"anthropic/alwaysLoad": true});
     }
     list
+}
+
+/// The routing rule without the lines of the tools of `left_out`; the whole text, byte for
+/// byte, when none is left out.
+pub fn instructions(left_out: &[&str]) -> String {
+    let words: Vec<&str> = OPTIONAL
+        .iter()
+        .filter(|(name, _, _)| left_out.contains(name))
+        .map(|(_, word, _)| *word)
+        .collect();
+    ROUTING_RULE
+        .split_inclusive('\n')
+        .filter(|line| !words.iter().any(|w| line.contains(w)))
+        .collect()
+}
+
+/// The tools the daemon's `offers` answer says cannot work in the repo; none when it is not
+/// such an answer (no answer, a repo not synced yet, a paused one).
+pub fn left_out(offers: &Value) -> Vec<&'static str> {
+    OPTIONAL
+        .iter()
+        .filter(|(name, _, _)| offers[*name] == false)
+        .map(|(name, _, _)| *name)
+        .collect()
+}
+
+/// `beacon doctor`'s line: the tools offered, and why each of `left_out` is not.
+pub fn offered_line(left_out: &[&str]) -> String {
+    let names: Vec<String> = listed(left_out)["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect();
+    let mut line = format!("tools offered in this repo: {}", names.join(", "));
+    let why: Vec<String> = OPTIONAL
+        .iter()
+        .filter(|(name, _, _)| left_out.contains(name))
+        .map(|(name, _, why)| format!("{name} ({why})"))
+        .collect();
+    if !why.is_empty() {
+        line += &format!("; left out: {}", why.join(", "));
+    }
+    line
 }
 
 /// Tokens every session pays up front: the tool definitions plus the routing rule.
@@ -167,8 +227,9 @@ pub fn overhead_tokens() -> usize {
 }
 
 /// The `initialize` result for the client's requested protocol version; without the routing
-/// rule when Beacon does not serve the session's repo.
-fn initialize(requested: Option<&str>, served: bool) -> Value {
+/// rule when Beacon does not serve the session's repo, and without the lines of the tools of
+/// `left_out`.
+fn initialize(requested: Option<&str>, served: bool, left_out: &[&str]) -> Value {
     let version = VERSIONS
         .iter()
         .find(|v| Some(**v) == requested)
@@ -179,7 +240,7 @@ fn initialize(requested: Option<&str>, served: bool) -> Value {
         "serverInfo": {"name": "beacon", "version": env!("CARGO_PKG_VERSION")},
     });
     if served {
-        out["instructions"] = json!(ROUTING_RULE);
+        out["instructions"] = json!(instructions(left_out));
     }
     out
 }
@@ -248,6 +309,8 @@ struct Server {
     client: Option<Client>,
     /// Whether the session's repo is served; when not, no instructions and no tools.
     served: bool,
+    /// The tools that cannot work in the session's repo, asked at `initialize` (`offers`).
+    left_out: Vec<&'static str>,
 }
 
 /// Serves stdin until it ends.
@@ -263,6 +326,7 @@ pub fn serve(home: PathBuf) -> Result<()> {
         session: given.clone().unwrap_or_else(session_id),
         given: given.is_some(),
         client: None,
+        left_out: Vec::new(),
     };
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
@@ -301,10 +365,19 @@ impl Server {
         let id = id?;
         let params = &msg["params"];
         let result = match method {
-            "initialize" => initialize(params["protocolVersion"].as_str(), self.served),
+            "initialize" => {
+                if self.served {
+                    self.left_out = self.offers();
+                }
+                initialize(
+                    params["protocolVersion"].as_str(),
+                    self.served,
+                    &self.left_out,
+                )
+            }
             "ping" => json!({}),
             "tools/list" if !self.served => json!({"tools": []}),
-            "tools/list" => listed(),
+            "tools/list" => listed(&self.left_out),
             "tools/call" if !self.served => {
                 return Some(error(id, -32602, "Beacon is not serving this repository"));
             }
@@ -387,6 +460,30 @@ impl Server {
         Ok(result)
     }
 
+    /// The tools the daemon says cannot work in the session's repo (its `offers`, decision
+    /// 0010), asked only of a daemon already running and waited for at most `OFFERS_WAIT`;
+    /// none, so every tool is offered, without an answer by then. The request is left to a
+    /// thread that ends with its answer or the process.
+    fn offers(&self) -> Vec<&'static str> {
+        let home = self.home.clone();
+        let mut params = json!({"cwd": self.cwd, "session": self.session});
+        if !self.given {
+            params["follow"] = json!(false);
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = Client::connect_existing(&home)
+                .ok()
+                .flatten()
+                .and_then(|mut c| c.call("offers", params).ok());
+            let _ = done.send(answer);
+        });
+        match wait.recv_timeout(OFFERS_WAIT) {
+            Ok(Some(answer)) => left_out(&answer),
+            _ => Vec::new(),
+        }
+    }
+
     /// Sends one request to the daemon, connecting on first use and reconnecting once if the
     /// connection was lost (the daemon replaces itself when the binary changes).
     fn forward(&mut self, method: &str, mut params: Value) -> Result<String> {
@@ -429,14 +526,14 @@ mod tests {
     #[test]
     fn negotiates_a_known_version_or_offers_the_newest() {
         assert_eq!(
-            initialize(Some("2025-06-18"), true)["protocolVersion"],
+            initialize(Some("2025-06-18"), true, &[])["protocolVersion"],
             "2025-06-18"
         );
         assert_eq!(
-            initialize(Some("2099-01-01"), true)["protocolVersion"],
+            initialize(Some("2099-01-01"), true, &[])["protocolVersion"],
             VERSIONS[0]
         );
-        assert_eq!(initialize(None, true)["protocolVersion"], VERSIONS[0]);
+        assert_eq!(initialize(None, true, &[])["protocolVersion"], VERSIONS[0]);
     }
 
     #[test]
@@ -468,5 +565,28 @@ mod tests {
     fn the_fixed_overhead_fits_the_cap() {
         let tokens = overhead_tokens();
         assert!(tokens <= 700, "{tokens} tokens");
+    }
+
+    #[test]
+    fn a_tool_left_out_loses_its_one_line_of_the_rule() {
+        assert_eq!(instructions(&[]), ROUTING_RULE);
+        for (name, word, _) in OPTIONAL {
+            assert_eq!(
+                ROUTING_RULE.lines().filter(|l| l.contains(word)).count(),
+                1,
+                "{name}"
+            );
+            let rule = instructions(&[name]);
+            assert_eq!(rule.lines().count(), ROUTING_RULE.lines().count() - 1);
+            assert!(!rule.contains(word), "{rule}");
+        }
+        assert_eq!(left_out(&json!({"pack": false, "schema": true})), ["pack"]);
+        assert_eq!(left_out(&json!("paused")), Vec::<&str>::new());
+        assert_eq!(left_out(&Value::Null), Vec::<&str>::new());
+        assert_eq!(
+            offered_line(&["schema", "pack"]),
+            "tools offered in this repo: locate, read, note, impact; left out: schema (no \
+             schema source), pack (no module, task pack or contract card)"
+        );
     }
 }

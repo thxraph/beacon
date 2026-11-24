@@ -656,6 +656,16 @@ fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
         for l in status.lines().filter(|l| l.starts_with("left out ")) {
             println!("note: {l}");
         }
+        // The tools an MCP process started here offers (decision 0010); a paused or ignored
+        // repo's answer is its refusal, said above.
+        let offers = crate::client::Client::connect(home).and_then(|mut client| {
+            client.call("offers", serde_json::json!({"cwd": c.root.as_str()}))
+        });
+        if let Ok(v) = offers
+            && v.is_object()
+        {
+            r.ok(crate::mcp::offered_line(&crate::mcp::left_out(&v)));
+        }
     }
     let loaded = match found {
         Ok(Some(l)) => l,

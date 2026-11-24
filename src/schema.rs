@@ -93,6 +93,24 @@ pub fn schema(
     Ok(crate::locate::noted(&found.head, answer))
 }
 
+/// Whether `schema` has a source in the worktree: the profile's `[schema] source` is a file of
+/// the view, or without one [`discover`] finds a dump or migrations. The MCP process leaves the
+/// tool out when it has none (decision 0010).
+pub fn offered(store: &Store, cache: &mut Cache, checkout: &Checkout, repo: &Repo) -> Result<bool> {
+    let files = store::files(store, worktree(store, checkout)?)?;
+    let source = repo
+        .profile
+        .as_ref()
+        .and_then(|l| l.profile.schema.source.as_deref());
+    Ok(match source {
+        Some(source) => {
+            let path = pointer::normalize(source);
+            files.iter().any(|f| f.path == path)
+        }
+        None => discover(&files, repo, checkout, cache).is_ok(),
+    })
+}
+
 /// The files a schema is read from, the line saying what they are, and whether they are
 /// migrations (each read up to its down section).
 struct Found<'a> {

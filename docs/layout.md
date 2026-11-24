@@ -106,7 +106,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines.
 - `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.
 - `src/read.rs`: the source lines for one or several pointers, paths or symbols, following stale pointers to the moved symbol.
-- `src/served.rs`: session dedup: the line ranges `read` sent each session, in the daemon's memory, and `forget`.
+- `src/served.rs`: session dedup: the line ranges `read` sent each agent of each session, in the daemon's memory, and `forget`.
 - `src/pack.rs`: `beacon pack`: the module list, a module's pack, its interface card, and hand-written contract cards.
 - `src/taskpack.rs`: task packs in the state file, served per worktree, and proposals from the hooks' touch log.
 - `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, or without one a dump or the SQL migrations found in the view (version order, down sections and files left out), the dump rule `init` shares, the parsed tables kept in memory per worktree and blobs, and the three kinds of answer.
@@ -138,8 +138,8 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/gate.rs`: the read gate (decision 0048): what each agent of each session read of each large indexed file and which reads were held back, per file version, in the daemon's memory.
 - `src/caller.rs`: the daemon's `caller` (decision 0044): the calls of Beacon's tools the pre-tool hook announced with the caller's worktree, kept in memory by tool-use id and paired with the MCP process's forward by that id, else by session, tool and input hash; absolute paths in another worktree of the repo; paths relative to a parent session folder (decision 0045).
 - `src/agents.rs`: Claude Code agent definitions (project and user `.claude/agents`), read by one parser, telling whether a subagent can call Beacon's tools; used by the pre-tool hook (no brief) and `doctor`.
-- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon, with a `cap` on every call's budget for Claude Code's limit (`MAX_MCP_OUTPUT_TOKENS`) and a last-resort cut.
-- `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`.
+- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon, offering only those that can work in the repo (`pack`, `schema`), with a `cap` on every call's budget for Claude Code's limit (`MAX_MCP_OUTPUT_TOKENS`) and a last-resort cut.
+- `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`, one line per tool so a tool left out takes its line with it.
 
 ### Tests
 

@@ -329,10 +329,12 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     let ti = &v["tool_input"];
     let cwd = v["cwd"].as_str()?;
     // A call of Beacon's own tools: tell the daemon which folder it comes from, so the MCP
-    // process's forward of it is answered for the caller's worktree (decision 0044).
+    // process's forward of it is answered for the caller's worktree (decision 0044), and its
+    // `read` deduplicated for the calling agent (decision 0020).
     if let Some(name) = tool.strip_prefix(crate::caller::TOOL_PREFIX) {
         let params = json!({
             "session": v["session_id"].as_str()?,
+            "agent": v["agent_id"],
             "id": v["tool_use_id"],
             "tool": name,
             "input": ti,

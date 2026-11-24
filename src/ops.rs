@@ -341,6 +341,7 @@ impl Ops {
         if let Some(m) = args.as_object_mut() {
             m.remove("cwd");
             m.remove("session");
+            m.remove("agent");
         }
         let mut checkout = None;
         let mut full_bytes = None;
@@ -693,6 +694,19 @@ impl Ops {
                 let state = crate::repo::state_line(&list, &checkout.common_dir);
                 inner.status(&checkout, &repo, &state)?
             }
+            // Which of `pack` and `schema` can work here, from the stored view without a
+            // refresh, for the MCP process's tool list (decision 0010); `null` before the first
+            // sync, which says nothing yet.
+            "offers" => {
+                let (repo, _) = inner.setup(home, &checkout, None)?;
+                if inner.store.worktree_id(&checkout.root)?.is_none() {
+                    return Ok(Value::Null);
+                }
+                let schema =
+                    crate::schema::offered(&inner.store, &mut inner.schemas, &checkout, &repo)?;
+                let pack = self.with_state(|s| crate::pack::offered(s, &checkout, &repo, home))?;
+                return Ok(serde_json::json!({ "pack": pack, "schema": schema }));
+            }
             "locate" => {
                 let (repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
@@ -704,6 +718,8 @@ impl Ops {
                 let (mut repo, _) = inner.setup(home, &checkout, Some(self.window))?;
                 inner.prune_if_due()?;
                 let session = params["session"].as_str().unwrap_or(crate::served::CLI);
+                // Set when the call was paired with the pre-tool hook's record (decision 0020).
+                let agent = params["agent"].as_str();
                 let again = match &params["again"] {
                     Value::Null => false,
                     Value::Bool(b) => *b,
@@ -715,6 +731,7 @@ impl Ops {
                 let mut missed = Vec::new();
                 let mut answer = self.served.read(
                     session,
+                    agent,
                     again,
                     &inner.store,
                     &checkout,
@@ -740,9 +757,10 @@ impl Ops {
                         // What the first answer served is forgotten, so it is served again in
                         // full; what earlier calls served is not (eighth audit W1a), unless a
                         // forget came in meanwhile (second look X1).
-                        self.served.undo(session, undo);
+                        self.served.undo(session, agent, undo);
                         answer = self.served.read(
                             session,
+                            agent,
                             again,
                             &inner.store,
                             &checkout,

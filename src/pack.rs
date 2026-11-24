@@ -243,6 +243,14 @@ fn surface_names(repo: &Repo) -> Vec<String> {
         .unwrap_or_else(|| vec![SURFACE.to_string()])
 }
 
+/// Whether `pack` has anything to serve in the worktree: a module, a task pack or a contract
+/// card; without one every call fails. The MCP process leaves the tool out then (decision 0010).
+pub fn offered(state: &State, checkout: &Checkout, repo: &Repo, home: &Path) -> Result<bool> {
+    Ok(!repo.modules.is_empty()
+        || !taskpack::names(state, checkout)?.is_empty()
+        || !contract_cards(cards_dir(home, repo).as_deref()).is_empty())
+}
+
 /// `<home>/cards/<profile file stem>`, when there is a profile.
 fn cards_dir(home: &Path, repo: &Repo) -> Option<PathBuf> {
     let stem = repo.profile.as_ref()?.file.file_stem()?.to_owned();
