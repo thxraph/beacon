@@ -348,6 +348,9 @@ fn a_reused_blob_id_gets_its_own_symbols() {
     git(&repo, &["commit", "-q", "-m", "h"]);
     let locate = |q: &str| stdout(&beacon(&repo, &home, "0", &["locate", q]));
     assert!(locate("hotel").starts_with("src/h.ts:1-1"));
+    // The daemon's first prune, which runs after the answer (decision 0014), done now: the
+    // blob below must go in the `index` that follows, not in that prune.
+    stdout(&beacon(&repo, &home, "0", &["index"]));
     git(&repo, &["rm", "-q", "src/h.ts"]);
     git(&repo, &["commit", "-q", "-m", "rm"]);
     let index = stdout(&beacon(&repo, &home, "0", &["index"]));
