@@ -48,5 +48,13 @@ Wave 1.4 builds the first two tools that answer from the index, `locate` and `re
 
 - An agent that leaves out the kind gets a test or a docs section rather than `nothing found`; the head line says the code had nothing, so it is not taken for code.
 - `Cart.total` is no longer one term found in text as written (a string `"Cart.total"`): the method comes first, then the hits of `cart` and `total`.
-- A word like `e.g.` or `v1.2` is split too; parts of one character give no term, and with no term left the word stays whole.
+- A word like `e.g.` is split too; parts of one character give no term, and with no term left the word stays whole (since audit 14 N1, so do versions and numbers: `v1.2`, `0.75`).
 - A Rust hit costs one read of its blob's `uses` row per answer, only in code and only for `.rs` files; no difference showed in the time of a call on this repo's 231 files (debug build, the command line, within the noise of a process start).
+
+**Audit 14 (2026-11-24).**
+
+- N1: a dotted word with a short or numeric part lost its literal. `v1.2` gave the terms `v1` and nothing of 3 or more characters, so the text stage never ran, code found nothing and the fall-through claimed `nothing in code or tests; from docs:`. A word whose part is all digits (`v2.10`, `0.75`, `10.0.1`), or whose parts give no term of 3 or more characters while it has 3 or more, now stays one word.
+- N2: `#` split TypeScript's private names (`impact P.#secret` and `#secret` found nothing). A `#` that starts a part is part of the name.
+- N4: the inline-test lookup decoded a `uses` row per Rust blob of a hit on every call. The test code of a blob is now kept on the store with its symbols (`store::test_ranges`), cleared when a prune may reuse ids. On 4,000 Rust files with an inline test module each (release, the trace's `symbols` lap, least of five runs of 15 calls; the machine was busy, so least times): `build` 23.6 ms before this wave, 46.9 ms with it, 24.4 ms now; `new` 9.4, 31.6, 10.9; `build works` 18.5, 40.2, 19.8; `builds item` 19.8, 41.8, 20.9 (`cargo test --release --test locate -- --ignored --nocapture rust_inline_tests_timing`).
+- N5: a test module in a file of its own (`#[cfg(test)] mod tests;` and `src/foo/tests.rs`) counted as code. A Rust module file named `tests.rs` or `test.rs` is test code as a whole, as a module named `tests` is; `symgraph`'s marking through the declaration needs the resolved imports, which `locate` does not build.
+- Rerun of the synthetic replay with these fixes and one more docs query (`profile`), the `dev` build before the wave against this one: 49 calls, rank 1 19 → 33, top 3 34 → 45, top 5 37 → 47, missing 12 → 2, MRR 0.541 → 0.799; no query ranked its file lower.

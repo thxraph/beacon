@@ -2,17 +2,15 @@
 
 use crate::budget::cut;
 use crate::git::{Checkout, Reader};
-use crate::index::uses::{Row, WHOLE_FILE};
 use crate::modules::Module;
 use crate::pointer;
 use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSymbol};
 use anyhow::{Result, anyhow};
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -135,8 +133,9 @@ pub struct Qualified<'a> {
 
 /// `word` split on the separators of a qualified name (`SymbolGraph::build`,
 /// `Imports::class_members`, `Cart.total`, `$this->save`, `Cart#total`, `App\Models\User`), or
-/// `None` when it holds none, holds whitespace or ends with one. `locate` and `impact` read
-/// names with it.
+/// `None` when it holds none, holds whitespace or ends with one. A `#` that starts a part is
+/// part of the name (TypeScript's `#private` members: `P.#secret`, `#secret`). `locate` and
+/// `impact` read names with it.
 pub fn qualified(word: &str) -> Option<Qualified<'_>> {
     if word.contains(char::is_whitespace) {
         return None;
@@ -145,7 +144,8 @@ pub fn qualified(word: &str) -> Option<Qualified<'_>> {
     let (mut segments, mut last) = (Vec::new(), None);
     let (mut i, mut start) = (0, 0);
     while i < b.len() {
-        match SEPARATORS.iter().find(|s| b[i..].starts_with(s.as_bytes())) {
+        let sep = SEPARATORS.iter().find(|s| b[i..].starts_with(s.as_bytes()));
+        match sep.filter(|&&s| !(s == "#" && i == start)) {
             Some(s) => {
                 segments.push(&word[start..i]);
                 last = Some(*s);
@@ -175,16 +175,25 @@ pub fn qualified(word: &str) -> Option<Qualified<'_>> {
 
 /// The query `text` read as a qualified name, with its parts as terms, unless it is no single
 /// qualified word, a path of the view holds it (`index.ts`, `src\cli.rs`: a file name stays a
-/// path), or its parts give no term.
+/// path), a part is all digits (`v2.10`, `0.75`, `10.0.1`: a version or a number), or its
+/// parts give no term of 3 or more characters while the word has 3 or more (`v1.2`): those stay
+/// one word, which the text stage looks for as written.
 fn exact_of(text: &str, all: &[File]) -> Option<(Exact, Vec<String>)> {
     let word = one_word(text.trim());
     let q = qualified(word)?;
+    if q.parts
+        .iter()
+        .any(|p| p.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
     let lower = word.replace('\\', "/").to_lowercase();
     if all.iter().any(|f| f.path.to_lowercase().contains(&lower)) {
         return None;
     }
     let terms = terms_of(&q.parts.join(" "));
-    if terms.is_empty() {
+    let long = |t: &str| t.chars().count() >= 3;
+    if terms.is_empty() || !terms.iter().any(|t| long(t)) && long(word) {
         return None;
     }
     Some(((q.parent.map(str::to_string), q.name.to_string()), terms))
@@ -561,71 +570,45 @@ pub fn locate(store: &Store, checkout: &Checkout, repo: &Repo, q: &Query) -> Res
 
 /// Test code inside a Rust file (decision 0008, 2026-11-24): the items the blob's `uses` row
 /// lists as test code (`#[cfg(test)]`, `#[test]`) with all they hold, or the whole file
-/// (`#![cfg(test)]`), and the items of a module named `tests` or `test`. Other languages keep
-/// their tests in test files, which `kind: code` never returns.
+/// (`#![cfg(test)]`), kept per blob on the store ([`store::test_ranges`]); the items of a module
+/// named `tests` or `test`; and all of a module file named `tests.rs` or `test.rs`, which a
+/// `#[cfg(test)] mod tests;` declares (audit 14 N5; a `tests/` folder is a test folder already).
+/// Other languages keep their tests in test files, which `kind: code` never returns.
 #[derive(Default)]
 struct TestCode {
     rust: bool,
-    whole: bool,
-    ranges: Vec<(usize, usize)>,
+    /// A module file named `tests.rs` or `test.rs`.
+    module_file: bool,
+    rows: Arc<store::TestRanges>,
 }
 
 impl TestCode {
-    fn of(store: &Store, blob: i64, path: &str) -> Result<TestCode> {
-        let mut tc = TestCode {
-            rust: path.ends_with(".rs"),
-            ..TestCode::default()
-        };
-        if !tc.rust {
-            return Ok(tc);
+    /// The test code of `blob` at `path`, looked up only in `code`; none otherwise.
+    fn of(store: &Store, code: bool, blob: i64, path: &str) -> Result<TestCode> {
+        if !code || !path.ends_with(".rs") {
+            return Ok(TestCode::default());
         }
-        let data: Option<Vec<u8>> = store
-            .conn
-            .prepare_cached("SELECT data FROM uses WHERE blob_id = ?1")?
-            .query_row([blob], |r| r.get(0))
-            .optional()?;
-        let row = match data {
-            Some(data) => Row::decode(&data)?,
-            None => return Ok(tc),
-        };
-        if row.tests.is_empty() {
-            return Ok(tc);
-        }
-        // `Uses::tests` names symbols by their position in the order the indexer wrote them.
-        let symbols = store::symbols_by_blob(store, &[blob])?;
-        let written = symbols.get(&blob).map_or(&[][..], |s| &s[..]);
-        for &k in &row.tests {
-            if k == WHOLE_FILE {
-                tc.whole = true;
-            } else if let Some((_, _, s)) = written.get(k as usize) {
-                tc.ranges.push((s.start, s.end));
-            }
-        }
-        Ok(tc)
-    }
-
-    /// The blob's test code from `tests`, looked up on first need when `code`; none otherwise.
-    fn cached<'t>(
-        tests: &'t mut HashMap<i64, TestCode>,
-        store: &Store,
-        code: bool,
-        blob: i64,
-        path: &str,
-    ) -> Result<&'t TestCode> {
-        Ok(match tests.entry(blob) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(if code {
-                TestCode::of(store, blob, path)?
-            } else {
-                TestCode::default()
-            }),
+        let name = path.rsplit('/').next().unwrap_or(path);
+        Ok(TestCode {
+            rust: true,
+            module_file: matches!(name, "tests.rs" | "test.rs"),
+            rows: store::test_ranges(store, blob)?,
         })
     }
 
+    /// Whether all of the file is test code.
+    fn all(&self) -> bool {
+        self.module_file || self.rows.whole
+    }
+
     fn holds(&self, s: &StoredSymbol) -> bool {
-        self.whole
+        self.all()
             || self.rust && matches!(s.parent.as_deref(), Some("tests" | "test"))
-            || self.ranges.iter().any(|&(a, b)| a <= s.start && s.end <= b)
+            || self
+                .rows
+                .ranges
+                .iter()
+                .any(|&(a, b)| a <= s.start && s.end <= b)
     }
 }
 
@@ -657,8 +640,7 @@ fn ranked(
     let mut hits = Vec::new();
     let mut rows = 0;
     let blobs: Vec<i64> = by_blob.keys().copied().collect();
-    // Per blob, its test code; looked up only in code, where tests rank after the rest.
-    let mut tests: HashMap<i64, TestCode> = HashMap::new();
+    // Test code is looked up only in code, where it ranks after the rest.
     let code = want == "code";
 
     // Stages 1 and 2: symbol names.
@@ -684,7 +666,7 @@ fn ranked(
                 continue;
             };
             let path = &files[at[0]].path;
-            let test = TestCode::cached(&mut tests, store, code, s.blob_id, path)?.holds(&s);
+            let test = TestCode::of(store, code, s.blob_id, path)?.holds(&s);
             for &file in at {
                 hits.push(Hit {
                     test,
@@ -709,10 +691,10 @@ fn ranked(
             let masks = line_masks(&text, &terms);
             let at = &by_blob[&blob];
             let path = &files[at[0]].path;
-            let tc = TestCode::cached(&mut tests, store, code, blob, path)?;
+            let tc = TestCode::of(store, code, blob, path)?;
             let test: Vec<bool> = symbols.iter().map(|s| tc.holds(s)).collect();
             let (found, inside) =
-                text_hits(&text, &symbols, (&test, tc.whole), &masks, &terms, path);
+                text_hits(&text, &symbols, (&test, tc.all()), &masks, &terms, path);
             body.extend(
                 inside
                     .into_iter()
@@ -934,23 +916,31 @@ fn comment_marks(path: &str) -> &'static [&'static str] {
 }
 
 /// The symbol (by index) whose comment lines line `n` (1-based) is in: the unbroken run of
-/// comment lines, at most [`DOC_LINES`], that ends on the line before the symbol starts; of
-/// several starting there, the smallest.
+/// comment lines that ends on the line before the symbol starts, when the whole run is at most
+/// [`DOC_LINES`] lines (a longer one, a licence say, counts for no symbol); of several symbols
+/// starting there, the smallest.
 fn doc_owner(lines: &[&str], marks: &[&str], symbols: &[StoredSymbol], n: usize) -> Option<usize> {
     let comment = |k: usize| {
-        lines
-            .get(k - 1)
-            .is_some_and(|l| marks.iter().any(|m| l.trim_start().starts_with(m)))
+        k >= 1
+            && lines
+                .get(k - 1)
+                .is_some_and(|l| marks.iter().any(|m| l.trim_start().starts_with(m)))
     };
-    let mut next = n;
+    if !comment(n) {
+        return None;
+    }
+    let (mut first, mut next) = (n, n + 1);
     while comment(next) {
         next += 1;
-        if next - n > DOC_LINES {
+        if next - first > DOC_LINES {
             return None;
         }
     }
-    if next == n {
-        return None;
+    while comment(first - 1) {
+        first -= 1;
+        if next - first > DOC_LINES {
+            return None;
+        }
     }
     symbols
         .iter()
@@ -1110,10 +1100,13 @@ mod tests {
                 "files",
                 vec!["crate", "store", "files"],
             ),
+            // A `#` starting a part is part of the name (audit 14 N2).
+            ("P.#secret", Some("P"), "#secret", vec!["P", "#secret"]),
+            ("P::#x#y", Some("#x"), "y", vec!["P", "#x", "y"]),
         ] {
             assert_eq!(split(word), Some((parent, name, parts)), "{word}");
         }
-        for word in ["plain", "Cart.", "a b.c", ""] {
+        for word in ["plain", "Cart.", "a b.c", "", "#secret"] {
             assert!(qualified(word).is_none(), "{word}");
         }
     }

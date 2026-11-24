@@ -595,3 +595,37 @@ fn one_line_per_branch_of_a_document() {
     assert!(out.contains("Locate ranking guide > Scoring"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A guide of 95 lines: `Setup` has one line naming a widget, `Widget internals detail` names it
+/// in its heading, `Tuning` has eight lines naming it.
+fn widget_guide() -> String {
+    let mut text = "# Widget guide\n\nintro\n\n## Setup\n\none widget line\n\n\
+                    ## Widget internals detail\n\ndetails\n\n## Tuning\n\n"
+        .to_string();
+    for i in 0..8 {
+        text.push_str(&format!("tune the widget, step {i}\n"));
+    }
+    text.push_str("\n## Appendix\n\n");
+    while text.lines().count() < 95 {
+        text.push_str("filler\n");
+    }
+    text
+}
+
+/// Audit 14 N3: in a long branch the line kept is the inner section with the most matching
+/// lines of its own, and a section whose own heading holds a term keeps its own line.
+#[test]
+fn a_long_branch_keeps_its_best_section_and_named_sections() {
+    let (dir, repo) = setup("widget", &[("docs/guide.md", &widget_guide())]);
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let out = docs(&store, &c, "widget");
+    assert!(
+        out.contains("Widget guide > Widget internals detail"),
+        "{out}"
+    );
+    assert!(out.contains("Widget guide > Tuning"), "{out}");
+    assert!(!out.contains("Widget guide > Setup"), "{out}");
+    assert_eq!(out.lines().count(), 2, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2091,11 +2091,184 @@ fn doc_comments_count_for_their_symbol_and_inline_tests_rank_after() {
         first_line(&out).starts_with("src/note.ts:4-6  Note.count(): number"),
         "{out}"
     );
-    // In tests, nothing is held back.
+    // A test function named exactly by the query is a stage-1 hit: still first in code.
     let tests = find_kind(&store, &c, "whole_read_held_back_once", Kind::Code);
     assert!(
         first_line(&tests).starts_with("src/gate.rs:13-17  fn tests.whole_read_held_back_once()"),
         "{tests}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N1: a dotted word with a numeric part, or whose parts leave no term of 3 or more
+/// characters, stays one word: code finds it as written, with no fall-through head line.
+#[test]
+fn a_version_or_decimal_stays_one_word() {
+    let (dir, repo) = setup(
+        "dotted-literals",
+        &[
+            (
+                "src/version.ts",
+                "export function apiBase() {\n  return \"/api/v1.2/items\";\n}\n",
+            ),
+            (
+                "src/ratio.ts",
+                "export function shrink(x: number) {\n  return x * 0.75;\n}\n",
+            ),
+            (
+                "src/release.ts",
+                "export function releases() {\n  return [\"v2.10\", \"10.0.1\"];\n}\n",
+            ),
+            (
+                "docs/notes.md",
+                "# Notes\n\nv1.2 and 0.75 and v2.10 and 10.0.1\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for (q, want) in [
+        ("v1.2", "src/version.ts:1-3  function apiBase()"),
+        ("0.75", "src/ratio.ts:1-3  function shrink(x: number)"),
+        ("v2.10", "src/release.ts:1-3  function releases()"),
+        ("10.0.1", "src/release.ts:1-3  function releases()"),
+    ] {
+        let out = find(&store, &c, q);
+        assert!(first_line(&out).starts_with(want), "{q}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N5: a Rust module file named `tests.rs` or `test.rs` is test code as a whole, as
+/// the items of a module named `tests` are.
+#[test]
+fn a_test_module_in_its_own_file_ranks_after_the_code() {
+    let (dir, repo) = setup(
+        "out-of-line-tests",
+        &[
+            (
+                "src/foo.rs",
+                "pub fn real() {}\n\n#[cfg(test)]\nmod tests;\n",
+            ),
+            (
+                "src/foo/tests.rs",
+                "pub fn make_glorp_fixture() {}\n\n#[test]\nfn glorp_case() {}\n",
+            ),
+            ("src/zzzzzzzz/zz.rs", "pub fn make_glorp_value() {}\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "glorp");
+    assert!(
+        first_line(&out).starts_with("src/zzzzzzzz/zz.rs:1-1  pub fn make_glorp_value()"),
+        "{out}"
+    );
+    assert!(out.contains("make_glorp_fixture"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N6: a run of comment lines longer than 30 lines counts for no symbol; its matching
+/// lines stay lines of their own.
+#[test]
+fn a_comment_run_longer_than_thirty_lines_counts_for_nothing() {
+    let mut licence: String = (1..=40)
+        .map(|i| {
+            if i == 1 || i == 35 {
+                "// licence zorblat terms\n".to_string()
+            } else {
+                format!("// licence line {i}\n")
+            }
+        })
+        .collect();
+    licence.push_str("pub fn second() -> u32 {\n    2\n}\n");
+    let (dir, repo) = setup("long-comment", &[("src/lic.rs", &licence)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "zorblat");
+    assert!(!out.contains("fn second"), "{out}");
+    assert!(
+        first_line(&out).starts_with("src/lic.rs:1-1  // licence zorblat terms"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N7: test code the `uses` row lists (a `#[cfg(test)]` module of another name, a
+/// top-level `#[test]`, a file under `#![cfg(test)]`) ranks after the code of equal coverage.
+#[test]
+fn test_code_from_the_uses_row_ranks_after_the_code() {
+    let (dir, repo) = setup(
+        "uses-row-tests",
+        &[
+            (
+                "src/frob.rs",
+                "#[cfg(test)]\nmod checks {\n    #[test]\n    fn frob_one() {}\n}\n\n#[test]\nfn frob_top() {}\n\npub fn frob_two() -> u32 {\n    2\n}\n",
+            ),
+            ("src/frob_all.rs", "#![cfg(test)]\n\npub fn frob_six() {}\n"),
+            ("src/zzzz/deep/frob_code.rs", "fn frob_eight() {}\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "frob");
+    let lines: Vec<&str> = out.lines().collect();
+    let at = |name: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("{name} not in {out}"))
+    };
+    for code in ["frob_two", "frob_eight"] {
+        for test in ["checks.frob_one", "frob_top", "frob_six"] {
+            assert!(at(code) < at(test), "{code} before {test}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 14 N4: the symbol stage on 4,000 Rust files, each with an inline test module. Prints
+/// its median and least time for each query (the trace's `symbols` lap); run with
+/// `cargo test --release --test locate -- --ignored --nocapture rust_inline_tests_timing`.
+#[test]
+#[ignore]
+fn rust_inline_tests_timing() {
+    let files: Vec<(String, String)> = (0..4000)
+        .map(|i| {
+            (
+                format!("src/m{}/thing{i}.rs", i % 40),
+                format!(
+                    "/// Builds thing {i}.\npub fn build{i}() -> u32 {{\n    {i}\n}}\n\npub struct Item{i};\n\nimpl Item{i} {{\n    pub fn new() -> Self {{\n        Item{i}\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn builds_item() {{\n        assert_eq!(super::build{i}(), {i});\n    }}\n}}\n"
+                ),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let (dir, repo) = setup("rust-timing", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    for q in ["build", "new", "build works", "builds item"] {
+        find(&store, &c, q);
+        // The symbol stage's lap from the trace, over 15 calls.
+        let mut times: Vec<f64> = (0..15)
+            .map(|_| {
+                beacon::trace::begin();
+                find(&store, &c, q);
+                let line = beacon::trace::end().unwrap();
+                let lap = line
+                    .split_whitespace()
+                    .find_map(|w| w.strip_prefix("symbols="));
+                lap.unwrap().parse().unwrap()
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{q:>12}: symbol stage median {:.1} ms, min {:.1} ms",
+            times[7], times[0]
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

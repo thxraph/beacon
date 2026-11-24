@@ -1918,3 +1918,23 @@ fn qualified_names_find_the_same_symbols() {
         "no file or symbol matches Nope::run"
     );
 }
+
+/// Audit 14 N2: a `#` that starts a part belongs to the name, so TypeScript's private members
+/// are found by `P.#secret` and `#secret`.
+#[test]
+fn a_private_member_is_found_by_its_name() {
+    let (_dir, root, home) = setup(
+        "private",
+        &[(
+            "src/p.ts",
+            "export class P {\n  #secret() {\n    return 1;\n  }\n  run() {\n    return this.#secret();\n  }\n}\n",
+        )],
+    );
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    for q in ["P.#secret", "#secret"] {
+        let out = ask(&store, &c, &repo, &graph, q);
+        assert!(out.contains("src/p.ts:2-4  P.#secret()"), "{q}: {out}");
+        assert!(out.contains("  src/p.ts:5-7  P.run"), "{q}: {out}");
+    }
+}

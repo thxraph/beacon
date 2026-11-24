@@ -17,6 +17,8 @@ struct Cand {
     file: usize,
     section: StoredSection,
     score: i32,
+    /// Its own evidence: whether its own (last) heading holds a term, and its matching lines.
+    own: (bool, i32),
 }
 
 /// Ranked pointers to sections of the worktree's Markdown files, cut to the budget.
@@ -59,6 +61,7 @@ pub(crate) fn answer(
             file,
             section: section.clone(),
             score,
+            own: (false, 0),
         });
         c.score = c.score.max(score);
     };
@@ -106,6 +109,8 @@ pub(crate) fn answer(
 
     // Text: each matching line counts for the section whose own range holds it.
     let mut line_terms: HashMap<(i64, usize), HashSet<usize>> = HashMap::new();
+    // Per section, by blob and start: its matching lines.
+    let mut own_lines: HashMap<(i64, usize), i32> = HashMap::new();
     if !long.is_empty() {
         let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long)?;
         lap.lap("fulltext");
@@ -135,6 +140,7 @@ pub(crate) fn answer(
                     .or_default()
                     .extend(covered_in(line));
             }
+            own_lines.extend(counts.iter().map(|(&k, &c)| ((blob, sections[k].start), c)));
             let mut hits: Vec<(i32, usize)> = counts
                 .into_iter()
                 .map(|(k, c)| (35 + (3 * (c - 1)).min(15), k))
@@ -175,6 +181,11 @@ pub(crate) fn answer(
             if picked[c.file] {
                 c.score += PICKED_BONUS;
             }
+            let at = (c.section.blob_id, c.section.start);
+            c.own = (
+                !covered_in(last_heading(&c.section.trail)).is_empty(),
+                own_lines.get(&at).copied().unwrap_or(0),
+            );
             let mut covered = covered_in(&c.section.trail);
             let named = covered.len();
             covered.extend(covered_in(&files[c.file].path));
@@ -228,7 +239,9 @@ const SHORT_SECTION: usize = 60;
 /// The ranked sections with one line per branch (decision 0011, 2026-11-24): a section and the
 /// sections inside it with the same coverage (`ranked`'s key) give one line, at the place of
 /// the best of them: the section itself when it is at most [`SHORT_SECTION`] lines, else the
-/// best of the others.
+/// one inside with the most evidence of its own (a term in its own heading, then its own
+/// matching lines; audit 14 N3). A section whose own heading holds a term is never folded into
+/// one around it: it heads its own branch.
 fn one_per_branch(ranked: Vec<((usize, usize), Cand)>) -> Vec<Cand> {
     let mut by_file: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, (_, c)) in ranked.iter().enumerate() {
@@ -238,16 +251,26 @@ fn one_per_branch(ranked: Vec<((usize, usize), Cand)>) -> Vec<Cand> {
         let (a, b) = (&ranked[a].1.section, &ranked[b].1.section);
         a.start < b.start && b.end <= a.end
     };
-    // Each section's branch: the outermost section holding it with the same coverage, or itself.
+    // Each section's branch: the nearest section holding it with the same coverage whose own
+    // heading holds a term, else the outermost one with the same coverage, else itself.
     let root: Vec<usize> = ranked
         .iter()
         .enumerate()
         .map(|(i, (key, c))| {
-            by_file[&c.file]
+            if c.own.0 {
+                return i;
+            }
+            let holders: Vec<usize> = by_file[&c.file]
                 .iter()
                 .copied()
                 .filter(|&j| ranked[j].0 == *key && holds(j, i))
-                .min_by_key(|&j| ranked[j].1.section.start)
+                .collect();
+            let start = |j: &usize| ranked[*j].1.section.start;
+            let named = holders.iter().filter(|&&j| ranked[j].1.own.0);
+            named
+                .max_by_key(|j| start(j))
+                .or_else(|| holders.iter().min_by_key(|j| start(j)))
+                .copied()
                 .unwrap_or(i)
         })
         .collect();
@@ -261,7 +284,13 @@ fn one_per_branch(ranked: Vec<((usize, usize), Cand)>) -> Vec<Cand> {
         .map(|(&r, list)| {
             let s = &ranked[r].1.section;
             let short = s.end - s.start < SHORT_SECTION;
-            let best_inside = list.iter().copied().find(|&i| i != r);
+            // The first in rank order of those with the most evidence of their own.
+            let best_inside = list
+                .iter()
+                .copied()
+                .filter(|&i| i != r)
+                .rev()
+                .max_by_key(|&i| ranked[i].1.own);
             (r, if short { r } else { best_inside.unwrap_or(r) })
         })
         .collect();
