@@ -22,14 +22,16 @@ fn commit(repo: &Path) {
     git(repo, &["commit", "-q", "-m", "files"]);
 }
 
-/// Runs `beacon index` with tracing on, which starts the daemon, and returns a client to it.
-fn start(repo: &Path, home: &Path) -> Client {
+/// Runs `beacon index` with tracing on, which starts the daemon with `env` besides, and returns
+/// a client to it.
+fn start(repo: &Path, home: &Path, env: &[(&str, &str)]) -> Client {
     let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
         .arg("index")
         .current_dir(repo)
         .env("BEACON_HOME", home)
         .env("BEACON_REFRESH_MS", "600000")
         .env("BEACON_TRACE", "1")
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -100,34 +102,10 @@ fn md_file(i: usize) -> String {
 #[test]
 #[ignore]
 fn trace_of_locate_and_sync_on_10000_files() {
-    let (repo, home) = setup("large");
-    let modules: Vec<&str> = MODULES.split_whitespace().collect();
-    assert_eq!(modules.len(), 40);
-    write(
-        &repo,
-        ".beacon.toml",
-        "[modules]\nadapter = \"directory\"\nroots = [\"src/modules/*\"]\ntests = [\"tests/{module}/**\"]\n",
-    );
-    for i in 0..10_000usize {
-        let m = modules[i % 40];
-        let path = if i < 7000 {
-            format!("src/modules/{m}/part{}/file{i}.ts", (i / 40) % 5)
-        } else {
-            format!("tests/{m}/file{i}.test.ts")
-        };
-        write(&repo, &path, &ts_file(i));
-    }
-    for i in 0..2000usize {
-        write(
-            &repo,
-            &format!("docs/{}/guide{i}.md", modules[i % 40]),
-            &md_file(i),
-        );
-    }
-    commit(&repo);
+    let (repo, home) = large_repo("large");
     let _guard = Guard(home.clone());
     let started = Instant::now();
-    let mut c = start(&repo, &home);
+    let mut c = start(&repo, &home, &[]);
     println!("first index: {:.1} s", started.elapsed().as_secs_f64());
     let mut seen = 0;
     traces(&home, &mut seen);
@@ -156,6 +134,73 @@ fn trace_of_locate_and_sync_on_10000_files() {
             println!("repeat sync: {t}");
         }
     }
+}
+
+/// On the repo of `trace_of_locate_and_sync_on_10000_files`: `locate` after a pause long
+/// enough for the walk for untracked files to be due by age (decision 0047), then once past
+/// the refresh window with no walk due, then once inside the window; each call's time as the
+/// client saw it, and every trace line, the queued refresh's included.
+#[test]
+#[ignore]
+fn trace_of_locate_after_a_pause() {
+    let (repo, home) = large_repo("pause");
+    let _guard = Guard(home.clone());
+    let env = [("BEACON_REFRESH_MS", "500"), ("BEACON_WALK_MS", "3000")];
+    let mut c = start(&repo, &home, &env);
+    let mut seen = 0;
+    traces(&home, &mut seen);
+    let cwd = repo.to_string_lossy().into_owned();
+    let call = |what: &str, c: &mut Client| {
+        let t = Instant::now();
+        c.call("locate", json!({"cwd": cwd, "text": "renderCart1234"}))
+            .unwrap();
+        println!(
+            "{what}: client {:.1} ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    };
+    let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    for _ in 0..5 {
+        pause(3200);
+        call("after a pause", &mut c);
+        pause(700);
+        call("past the window", &mut c);
+        call("inside the window", &mut c);
+        for t in traces(&home, &mut seen) {
+            println!("  {t}");
+        }
+    }
+}
+
+/// A fresh folder holding `repo/` with the files of `trace_of_locate_and_sync_on_10000_files`
+/// committed, and the path of its Beacon home.
+fn large_repo(name: &str) -> (PathBuf, PathBuf) {
+    let (repo, home) = setup(name);
+    let modules: Vec<&str> = MODULES.split_whitespace().collect();
+    assert_eq!(modules.len(), 40);
+    write(
+        &repo,
+        ".beacon.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/modules/*\"]\ntests = [\"tests/{module}/**\"]\n",
+    );
+    for i in 0..10_000usize {
+        let m = modules[i % 40];
+        let path = if i < 7000 {
+            format!("src/modules/{m}/part{}/file{i}.ts", (i / 40) % 5)
+        } else {
+            format!("tests/{m}/file{i}.test.ts")
+        };
+        write(&repo, &path, &ts_file(i));
+    }
+    for i in 0..2000usize {
+        write(
+            &repo,
+            &format!("docs/{}/guide{i}.md", modules[i % 40]),
+            &md_file(i),
+        );
+    }
+    commit(&repo);
+    (repo, home)
 }
 
 /// Like the smaller real repo on a small scale: 500 tracked files, an ignored `node_modules`
@@ -200,7 +245,7 @@ fn trace_of_sync_with_ignored_and_untracked_trees() {
         }
     }
     let _guard = Guard(home.clone());
-    let mut c = start(&repo, &home);
+    let mut c = start(&repo, &home, &[]);
     let mut seen = 0;
     for t in traces(&home, &mut seen) {
         println!("first sync: {t}");

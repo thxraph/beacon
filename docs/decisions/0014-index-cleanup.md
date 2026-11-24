@@ -20,3 +20,7 @@ The index stores each file content once per git blob hash, and each worktree has
 - A branch switched away from and back to costs a re-index of the files that differed, if a prune ran in between.
 - The file does not shrink after a large prune; it stops growing instead. A `VACUUM` command can be added if the size ever matters.
 - A worktree folder that is only temporarily missing (an unmounted drive) loses its view and is re-synced in full the next time it is used.
+
+## Changes
+
+- **2026-11-24 (architecture review D2):** the automatic prune no longer runs inside the request. A `locate`, `read`, `impact` or `graph.*` call that finds it due (the daemon's first, then hourly) queues its worktree for the daemon's background thread (`Ops::refresh_queued`), which prunes once no request is in progress, so after that call's answer. `beacon index`, `repo.forget` and `repo.remove` still prune in their own request, since they print what was removed. Until the background prune runs, a gone worktree's rows stay a moment longer; nothing answers from them, since a call comes from an existing folder. `tests/ops.rs` (`the_first_prune_runs_after_the_answer`) covers it.

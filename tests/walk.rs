@@ -1,6 +1,6 @@
 //! Decision 0047: a refresh walks for untracked files only after a write the hooks recorded in
-//! the worktree, when its last walk is `BEACON_WALK_MS` old, when the git index changed, or for
-//! a `read` of a path the view does not hold. Each test uses its own Beacon home and stops its daemon in a guard.
+//! the worktree, when its last walk is `BEACON_WALK_MS` old (on the background thread, after
+//! the answer), when the git index changed, or for a `read` of a path the view does not hold. Each test uses its own Beacon home and stops its daemon in a guard.
 
 mod common;
 
@@ -123,15 +123,39 @@ fn a_new_untracked_file_shows_after_a_recorded_shell_call() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Waits up to 20 seconds for a trace line of the background thread's refresh holding
+/// `key`, and returns it.
+fn queued_refresh(home: &Path, key: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = log(home)
+            .lines()
+            .filter_map(|l| l.split_once("Z trace refresh ").map(|(_, t)| t.to_string()))
+            .find(|t| t.contains(key));
+        match found {
+            Some(t) => return t,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => panic!("no queued refresh with {key}: {}", log(home)),
+        }
+    }
+}
+
+/// Decision 0047, 2026-11-24: a walk due only by age is left to the background thread; the
+/// call answers from the current view, and the walk runs right after it.
 #[test]
-fn a_new_untracked_file_shows_once_the_last_walk_is_old() {
+fn a_walk_due_by_age_runs_after_the_answer() {
     let (dir, repo, home) = setup("age");
     let guard = Guard(home.clone());
     let walk_ms = "3000";
     let before = Instant::now();
     stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
     let after = Instant::now();
-    write(&repo, "src/later.ts", "export function walkedLater() {}\n");
+    write(
+        &repo,
+        "src/later.ts",
+        "export function walkedLater() {}
+",
+    );
     let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "walkedLater"]));
     // Only when the machine was quick enough for the walk not to be due yet.
     if before.elapsed() < Duration::from_millis(2500) {
@@ -140,9 +164,72 @@ fn a_new_untracked_file_shows_once_the_last_walk_is_old() {
     std::thread::sleep(
         (after + Duration::from_millis(3200)).saturating_duration_since(Instant::now()),
     );
+    // Due by age: answered without the walk.
+    let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "walkedLater"]));
+    assert!(!out.contains("src/later.ts"), "{out}");
+    assert!(log(&home).contains("walk=later"), "{}", log(&home));
+    // The background thread walks once the call has answered; the next call has the file.
+    queued_refresh(&home, "walk=age");
     let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "walkedLater"]));
     assert!(out.contains("src/later.ts"), "{out}");
-    assert!(log(&home).contains("walk=age"), "{}", log(&home));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0047, 2026-11-24: a recorded write still walks inside the request when the age is
+/// due as well.
+#[test]
+fn a_write_walks_in_the_request_when_the_age_is_due_too() {
+    let (dir, repo, home) = setup("write-age");
+    let guard = Guard(home.clone());
+    let walk_ms = "1500";
+    stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
+    write(
+        &repo,
+        "src/fresh.ts",
+        "export function writtenAndOld() {}
+",
+    );
+    std::thread::sleep(Duration::from_millis(1700));
+    post(
+        &home,
+        &repo,
+        "Write",
+        json!({"file_path": s(&repo.join("src/fresh.ts")), "content": "x"}),
+    );
+    let out = stdout(&beacon(&repo, &home, walk_ms, &["locate", "writtenAndOld"]));
+    assert!(out.contains("src/fresh.ts"), "{out}");
+    let log = log(&home);
+    assert!(log.contains("walk=write"), "{log}");
+    assert!(!log.contains("walk=later"), "{log}");
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0047, 2026-11-24: with the age walk left for later, `read` of a new untracked
+/// file by its path still walks and finds it at once.
+#[test]
+fn read_of_a_new_untracked_path_walks_when_the_age_is_due() {
+    let (dir, repo, home) = setup("read-age");
+    let guard = Guard(home.clone());
+    let walk_ms = "1500";
+    stdout(&beacon(&repo, &home, walk_ms, &["locate", "alpha"]));
+    std::thread::sleep(Duration::from_millis(1700));
+    write(
+        &repo,
+        "src/new.ts",
+        "export function readWhenOld() {}
+",
+    );
+    let out = stdout(&beacon(&repo, &home, walk_ms, &["read", "src/new.ts"]));
+    assert!(out.contains("readWhenOld"), "{out}");
+    let log = log(&home);
+    assert!(
+        log.contains("walk=later") && log.contains("read_walk=1"),
+        "{log}"
+    );
     // The daemon holds files in the home until it stops.
     drop(guard);
     let _ = std::fs::remove_dir_all(&dir);
