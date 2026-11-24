@@ -1,6 +1,6 @@
 # Layout
 
-Which file holds what: every source, test and example file, and every folder of test fixtures, one line each, grouped by area. Add a line when you add a file, and move or remove it when the file moves or goes; `tests/docs_layout.rs` checks that the list is complete.
+Which file holds what: a line for every Rust source, test and example file and every folder of test fixtures; the page's files and the assets under the line of their folder where they share one. Grouped by area. Add a line when you add a file, and move or remove it when the file moves or goes; `tests/docs_layout.rs` checks that the list is complete.
 
 ## Commands and dispatch
 
@@ -120,11 +120,14 @@ Which file holds what: every source, test and example file, and every folder of 
 - `tests/served.rs`: session dedup through the daemon, the session-start hook and the MCP process.
 - `tests/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
 - `tests/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).
-- `tests/fixtures/schema/`: a synthetic pg_dump-style dump and a hand-written schema file.
 - `tests/note.rs`: notes in-process against temp repos, and through the CLI.
 - `tests/lenient.rs`: decision 0045 on throwaway repos: `locate --module` and `pack` with names that are no module, the MCP answer cap with and without `MAX_MCP_OUTPUT_TOKENS`, schema discovery from migrations and dumps, a handoff given a module, and one test per seventh-audit finding (L1 to L13).
 - `tests/run.rs`: `beacon run` tests, with `--json` and `--timeout`.
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs; it can start a sleeping child and write its pid.
+
+### Fixtures
+
+- `tests/fixtures/schema/`: a synthetic pg_dump-style dump and a hand-written schema file.
 - `tests/fixtures/run/`: hand-written synthetic outputs of vitest, jest, cargo test and pytest for the per-test `failures` of `run --json`.
 
 ## Hooks, MCP and agent rules
@@ -145,13 +148,17 @@ Which file holds what: every source, test and example file, and every folder of 
 - `tests/agents.rs`: the hook's skipped brief and doctor's line against synthetic definitions in a temp repo and a temp claude dir.
 - `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
 
-### Setup: init, doctor and the user's settings
+## Setup: init, doctor and the user's settings
 
 - `src/init.rs`: `beacon init`: proposes and writes a profile, indexes, installs the MCP server and hooks after asking, then asks about the CLAUDE.md section.
 - `src/settings.rs`: Beacon's entries in Claude Code's user settings (`.claude.json`, `settings.json`): paths, install, uninstall, recognition; the checked temp-file-and-rename write.
 - `src/claude_md.rs`: Beacon's section in the user's `<claude dir>/CLAUDE.md`: finding it (markers, a hand-written copy), the questions to add, update or remove it, `doctor`'s state.
 - `assets/claude-md-section.md`: the section `beacon init` offers for the user's `CLAUDE.md` (decision 0042), written between `<!-- beacon:start -->` and `<!-- beacon:end -->`.
+- `assets/claude-md-section-history/`: earlier wordings of the section, one file each (the first the user's hand-written one of 2026-11-17), which `src/claude_md.rs` recognises as Beacon's; the old text goes here whenever the section changes.
 - `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing.
+
+### Tests
+
 - `tests/init.rs`: profile proposals, install, update, uninstall, the CLAUDE.md section and `doctor`, against temp homes and temp Claude folders.
 
 ## Repo list, page and statistics
@@ -185,15 +192,18 @@ Which file holds what: every source, test and example file, and every folder of 
 ### Tests
 
 - `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
-- `tests/fixtures/logs/`: a synthetic session log with a subagent's log (`sess-1.jsonl`, `sess-1/subagents/`), read by `tests/baseline.rs` and `tests/stats.rs`.
 - `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, `--repo`, `--days`, the report and JSON; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, and replays writing nothing.
 - `tests/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 
+### Fixtures
+
+- `tests/fixtures/logs/`: a synthetic session log with a subagent's log (`sess-1.jsonl`, `sess-1/subagents/`), read by `tests/baseline.rs` and `tests/stats.rs`.
+
 ## Shared test helpers and this list
 
 - `tests/common/mod.rs`: helpers the test files share: `exe`, `spawn_copy`, `beacon`, `hook` (with `HOOK_WAIT`), `git`, `write`, `folder`, `init`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
-- `tests/docs_layout.rs`: every source, test and example file and every folder under `tests/fixtures/` is named in `docs/layout.md`, and every path a line there starts with exists.
+- `tests/docs_layout.rs`: a line in `docs/layout.md` starts with every `.rs` file under `src/`, `tests/` and `examples/`, `build.rs` and every folder under `tests/fixtures/`, and with each file under `assets/` and `tests/page/` or a folder holding it; every path a line starts with exists.
 
 ## Build
 

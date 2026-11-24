@@ -1,63 +1,81 @@
-//! `docs/layout.md` names every source, test and example file and every folder under
-//! `tests/fixtures/`, and every path a line there starts with exists.
+//! `docs/layout.md` has a line for every `.rs` file under `src/`, `tests/` and `examples/`,
+//! `build.rs`, and every folder under `tests/fixtures/`; a file under `assets/` or `tests/page/`
+//! counts when a line starts with it or with a folder holding it. Every path a line starts with
+//! exists.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-/// The `.rs` files in `dir` (repo-relative, with `/`), in its subfolders too when `deep`.
-fn rust_files(dir: &str, deep: bool, out: &mut Vec<String>) {
+/// The files under `dir` and its subfolders, repo-relative with `/`.
+fn walk(dir: &str, out: &mut Vec<String>) {
     for entry in fs::read_dir(Path::new(ROOT).join(dir)).unwrap() {
         let entry = entry.unwrap();
         let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
         if entry.file_type().unwrap().is_dir() {
-            if deep {
-                rust_files(&path, true, out);
-            }
-        } else if path.ends_with(".rs") {
+            walk(&path, out);
+        } else {
             out.push(path);
         }
     }
 }
 
+fn files(dir: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out
+}
+
 #[test]
 fn the_layout_names_every_file_and_every_path_it_names_exists() {
     let layout = fs::read_to_string(Path::new(ROOT).join("docs/layout.md")).unwrap();
+    let heads: HashSet<&str> = layout
+        .lines()
+        .filter_map(|line| line.strip_prefix("- `")?.split('`').next())
+        .collect();
 
     let mut wanted = vec!["build.rs".to_string()];
-    rust_files("src", true, &mut wanted);
-    rust_files("tests", false, &mut wanted);
-    rust_files("examples", false, &mut wanted);
+    for dir in ["src", "tests", "examples"] {
+        wanted.extend(files(dir).into_iter().filter(|p| p.ends_with(".rs")));
+    }
     for entry in fs::read_dir(Path::new(ROOT).join("tests/fixtures")).unwrap() {
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_dir() {
-            wanted.push(format!(
-                "tests/fixtures/{}/",
-                entry.file_name().to_string_lossy()
-            ));
+            let name = entry.file_name();
+            wanted.push(format!("tests/fixtures/{}/", name.to_string_lossy()));
         }
     }
-    // A file in a folder under `src/` may be named from `src/`, as `src/imports/mod.rs`'s line
-    // names `imports/ts.rs`.
-    let missing: Vec<_> = wanted
+    // The `src/imports/mod.rs` line names the other files of its folder from `src/`.
+    let imports_line = layout
+        .lines()
+        .find(|line| line.starts_with("- `src/imports/mod.rs`"))
+        .unwrap();
+    let mut missing: Vec<_> = wanted
         .iter()
+        .filter(|path| !heads.contains(path.as_str()))
         .filter(|path| {
-            let short = path
-                .strip_prefix("src/")
-                .filter(|short| short.contains('/'));
-            !layout.contains(&format!("`{path}`"))
-                && !short.is_some_and(|short| layout.contains(&format!("`{short}`")))
+            !path
+                .strip_prefix("src/imports/")
+                .is_some_and(|name| imports_line.contains(&format!("`imports/{name}`")))
         })
         .collect();
+    // A page or asset file counts under its own line or a line of a folder holding it.
+    let grouped: Vec<_> = [files("assets"), files("tests/page")].concat();
+    missing.extend(grouped.iter().filter(|path| {
+        !heads.contains(path.as_str())
+            && !heads
+                .iter()
+                .any(|head| head.ends_with('/') && path.starts_with(head))
+    }));
     assert!(
         missing.is_empty(),
-        "not named in docs/layout.md: {missing:?}"
+        "no line in docs/layout.md starts with: {missing:?}"
     );
 
-    let gone: Vec<_> = layout
-        .lines()
-        .filter_map(|line| line.strip_prefix("- `")?.split('`').next())
+    let gone: Vec<_> = heads
+        .iter()
         .filter(|path| !Path::new(ROOT).join(path).exists())
         .collect();
     assert!(
