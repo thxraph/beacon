@@ -57,25 +57,7 @@ pub fn schema(
     q: &Query,
 ) -> Result<String> {
     let files = store::files(store, worktree(store, checkout)?)?;
-    let source = repo
-        .profile
-        .as_ref()
-        .and_then(|l| l.profile.schema.source.as_deref());
-    let found = match source {
-        Some(source) => {
-            let path = pointer::normalize(source);
-            let f = files
-                .iter()
-                .find(|f| f.path == path)
-                .ok_or_else(|| anyhow!("schema source {path} is not a file in this worktree"))?;
-            Found {
-                files: vec![f],
-                head: String::new(),
-                migrations: false,
-            }
-        }
-        None => discover(&files, repo, checkout, cache)?,
-    };
+    let found = found(&files, repo, checkout, cache)?;
     let parsed = cache.get(checkout, &found.files, found.migrations)?;
     let budget = crate::budget::capped(q.budget.unwrap_or(repo.budget()), q.cap);
     let answer = if parsed.tables.is_empty() {
@@ -91,6 +73,41 @@ pub fn schema(
         parsed.answer(&q.name, budget)
     };
     Ok(crate::locate::noted(&found.head, answer))
+}
+
+/// Whether `schema` has a source in the worktree: the profile's `[schema] source` is a file of
+/// the view, or without one [`discover`] finds a dump or migrations (`found`, as `schema`
+/// itself reads it). The MCP process leaves the tool out when it has none (decision 0010).
+pub fn offered(store: &Store, cache: &mut Cache, checkout: &Checkout, repo: &Repo) -> Result<bool> {
+    let files = store::files(store, worktree(store, checkout)?)?;
+    Ok(found(&files, repo, checkout, cache).is_ok())
+}
+
+/// The files of the view `files` a schema is read from: the profile's `[schema] source`, or
+/// without one the files [`discover`] finds; an error when there are none.
+fn found<'a>(
+    files: &'a [File],
+    repo: &Repo,
+    checkout: &Checkout,
+    cache: &mut Cache,
+) -> Result<Found<'a>> {
+    let source = repo
+        .profile
+        .as_ref()
+        .and_then(|l| l.profile.schema.source.as_deref());
+    let Some(source) = source else {
+        return discover(files, repo, checkout, cache);
+    };
+    let path = pointer::normalize(source);
+    let f = files
+        .iter()
+        .find(|f| f.path == path)
+        .ok_or_else(|| anyhow!("schema source {path} is not a file in this worktree"))?;
+    Ok(Found {
+        files: vec![f],
+        head: String::new(),
+        migrations: false,
+    })
 }
 
 /// The files a schema is read from, the line saying what they are, and whether they are

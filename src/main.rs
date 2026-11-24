@@ -509,8 +509,6 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
         // What the pre-tool hook asked about is brought up to date outside its requests.
         let worker = std::sync::Arc::clone(&ops);
         std::thread::spawn(move || worker.refresh_queued());
-        // For tests only: with BEACON_TEST_SLEEP set, `test.sleep` holds a request `ms` long.
-        let sleep = std::env::var_os("BEACON_TEST_SLEEP").is_some();
         let gate = std::sync::Arc::clone(&ops.gate);
         // Once `beacon ui` was run for this home, every start serves the page again.
         let page = std::sync::Arc::clone(&ops);
@@ -520,11 +518,7 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
             move |method, params| match method {
                 "ui" => beacon::ui::start(&ops)
                     .map(|url| json!({ "url": url, "lan": beacon::ui::lan_url(&url) })),
-                "test.sleep" if sleep => {
-                    let ms = params["ms"].as_u64().unwrap_or_default();
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                    Ok(json!(null))
-                }
+                // With BEACON_TEST_SLEEP set (tests only), `Ops` answers `test.sleep` too.
                 _ => ops.handle(method, params),
             },
             move || beacon::ui::resume(&page),

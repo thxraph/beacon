@@ -348,6 +348,9 @@ fn a_reused_blob_id_gets_its_own_symbols() {
     git(&repo, &["commit", "-q", "-m", "h"]);
     let locate = |q: &str| stdout(&beacon(&repo, &home, "0", &["locate", q]));
     assert!(locate("hotel").starts_with("src/h.ts:1-1"));
+    // The daemon's first prune, which runs after the answer (decision 0014), done now: the
+    // blob below must go in the `index` that follows, not in that prune.
+    stdout(&beacon(&repo, &home, "0", &["index"]));
     git(&repo, &["rm", "-q", "src/h.ts"]);
     git(&repo, &["commit", "-q", "-m", "rm"]);
     let index = stdout(&beacon(&repo, &home, "0", &["index"]));
@@ -355,4 +358,102 @@ fn a_reused_blob_id_gets_its_own_symbols() {
     write(&repo, "src/i.ts", "\n\nexport function india() {}\n");
     assert!(locate("india").starts_with("src/i.ts:3-3"));
     assert_eq!(locate("hotel"), "nothing found for \"hotel\"\n");
+}
+
+/// The `trace <what> …` lines of the home's `daemon.log`, without their time stamps.
+fn traces(home: &Path, what: &str) -> Vec<String> {
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default();
+    let head = format!("Z trace {what} ");
+    log.lines()
+        .filter_map(|l| l.split_once(&head).map(|(_, t)| t.to_string()))
+        .collect()
+}
+
+/// Decision 0024, 2026-11-24: without `BEACON_TRACE`, a request that took 250 ms or more
+/// writes its trace line, with the wait for the store's lock as `lock=`; a quick one writes
+/// none.
+#[test]
+fn a_slow_request_traces_itself() {
+    let (_dir, repo, home) = setup("slow", &[("src/g.ts", "export function gamma() {}\n")]);
+    let _guard = Guard(home.clone());
+    let run = |args: &[&str]| {
+        let out = command(&repo, &home, "600000", args)
+            .env_remove("BEACON_TRACE")
+            .env("BEACON_TEST_SLEEP", "1")
+            .output()
+            .unwrap();
+        stdout(&out)
+    };
+    run(&["index"]);
+    // Inside the refresh window: quick, no line. The daemon's time for a call is at most the
+    // client's, so the "no line" check holds whenever the call took under 250 ms here; on a
+    // machine busy enough to make it slower, a line is right and only the count moves.
+    let started = std::time::Instant::now();
+    assert!(run(&["locate", "gamma"]).contains("src/g.ts"));
+    let quick = traces(&home, "locate").len();
+    if started.elapsed() < std::time::Duration::from_millis(250) {
+        assert_eq!(quick, 0, "{:?}", traces(&home, "locate"));
+    }
+    // Behind a request that holds the store's lock for 2 s.
+    let held = std::thread::spawn({
+        let home = home.clone();
+        move || {
+            let mut c = Client::connect_existing(&home).unwrap().unwrap();
+            c.call("test.sleep", json!({"ms": 2000, "lock": true}))
+                .unwrap();
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(run(&["locate", "gamma"]).contains("src/g.ts"));
+    held.join().unwrap();
+    let lines = traces(&home, "locate");
+    assert_eq!(lines.len(), quick + 1, "{lines:?}");
+    let lock = lines[quick]
+        .split(" lock=")
+        .skip(1)
+        .map(|v| v.split(' ').next().unwrap().parse::<f64>().unwrap())
+        .fold(0.0, f64::max);
+    assert!(lock >= 250.0, "{lines:?}");
+    assert_eq!(traces(&home, "test.sleep").len(), 1);
+}
+
+/// Decision 0014, 2026-11-24: the first prune runs on the background thread after the
+/// answer, not inside the call that found it due.
+#[test]
+fn the_first_prune_runs_after_the_answer() {
+    let (dir, repo, home) = setup(
+        "prune-later",
+        &[("src/g.ts", "export function gamma() {}\n")],
+    );
+    let _guard = Guard(home.clone());
+    let wt2 = dir.join("wt2");
+    git(&repo, &["worktree", "add", "-q", wt2.to_str().unwrap()]);
+    write(&wt2, "src/own.ts", "export function own() {}\n");
+    stdout(&beacon(&wt2, &home, "2000", &["index"]));
+    stop(&home);
+    std::fs::remove_dir_all(&wt2).unwrap();
+    // A new daemon, traced: its first call finds the prune due.
+    let out = command(&repo, &home, "2000", &["locate", "gamma"])
+        .env("BEACON_TRACE", "1")
+        .output()
+        .unwrap();
+    assert!(stdout(&out).contains("src/g.ts"));
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while traces(&home, "refresh")
+        .iter()
+        .all(|t| !t.contains(" prune="))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let locate = traces(&home, "locate");
+    assert!(
+        locate.len() == 1 && !locate[0].contains(" prune="),
+        "{locate:?}"
+    );
+    let refresh = traces(&home, "refresh");
+    assert!(refresh.iter().any(|t| t.contains(" prune=")), "{refresh:?}");
+    // The worktree whose folder went and its own blob are already gone.
+    let index = stdout(&beacon(&repo, &home, "2000", &["index"]));
+    assert!(index.ends_with("pruned 0 worktrees, 0 blobs\n"), "{index}");
 }

@@ -62,11 +62,13 @@ fn daemon(repo: &Path, home: &Path) -> Client {
     Client::connect_existing(home).unwrap().unwrap()
 }
 
-/// A `read` sent to the daemon as `session` would send it.
+/// A `read` sent to the daemon as `session`'s main agent would send it, once paired with the
+/// pre-tool hook's record of the call (`agent` empty; decision 0020).
 fn read(c: &mut Client, repo: &Path, session: Option<&str>, mut params: Value) -> String {
     params["cwd"] = json!(repo.to_string_lossy());
     if let Some(s) = session {
         params["session"] = json!(s);
+        params["agent"] = json!("");
     }
     c.call("read", params)
         .unwrap()
@@ -429,10 +431,26 @@ fn clear_without_a_daemon_changes_nothing() {
     );
 }
 
+/// Runs the pre-tool hook as Claude Code does before `session`'s `agent` (none: the main agent)
+/// calls Beacon's `read` with `input` under the tool-use id `id`.
+fn announce(home: &Path, repo: &Path, session: &str, agent: Option<&str>, id: &str, input: &Value) {
+    let stdin = json!({"session_id": session, "cwd": repo.to_string_lossy(),
+        "hook_event_name": "PreToolUse", "tool_name": "mcp__beacon__read",
+        "agent_id": agent, "tool_input": input, "tool_use_id": id});
+    let out = common::hook(home, "pre-tool", &stdin.to_string(), common::HOOK_WAIT);
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+/// Dedup is per agent: the pre-tool hook names the agent of each call, and the MCP process's
+/// forward is paired with it by the tool-use id. A subagent reading what its parent read gets
+/// the source, each agent's repeat gets the marker, a call no record pairs by its id gets the
+/// source and counts for nobody, and a clear forgets every agent of the session.
 #[test]
 fn a_repeated_read_through_the_mcp_process() {
     let (repo, home) = setup("mcp");
     let _guard = Guard(home.clone());
+    // The hook only tells a daemon already running.
+    daemon(&repo, &home);
     let mut child = Command::new(exe())
         .args(["serve", "--mcp"])
         .current_dir(&repo)
@@ -454,19 +472,47 @@ fn a_repeated_read_through_the_mcp_process() {
         serde_json::from_str(&line).unwrap()
     };
     request(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
-    let call = json!({"name": "read", "arguments": {"target": "src/a.ts", "symbol": "alpha"}});
-    let text = |reply: Value| {
+    let input = json!({"target": "src/a.ts", "symbol": "alpha"});
+    let mut next = 1;
+    // One call of `agent` (none: the main agent), announced by the hook unless `hooked` is
+    // false, then forwarded with its tool-use id.
+    let mut call = |agent: Option<&str>, input: &Value, hooked: bool| -> String {
+        next += 1;
+        let id = format!("tu{next}");
+        if hooked {
+            announce(&home, &repo, "mcp-session", agent, &id, input);
+        }
+        let params = json!({"name": "read", "arguments": input,
+            "_meta": {"claudecode/toolUseId": id}});
+        let reply = request(next, "tools/call", params);
         reply["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .to_string()
     };
-    let first = text(request(2, "tools/call", call.clone()));
+    let first = call(None, &input, true);
     assert!(first.ends_with(ALPHA.trim_end()), "{first}");
-    let second = text(request(3, "tools/call", call));
-    assert!(second.ends_with(MARKER), "{second}");
-    let again = json!({"name": "read", "arguments": {"target": "src/a.ts", "symbol": "alpha", "again": true}});
-    assert_eq!(text(request(4, "tools/call", again)), first);
+    // A subagent never got the parent's text: it gets the source, and its repeat the marker.
+    assert_eq!(call(Some("agent-1"), &input, true), first);
+    assert!(call(Some("agent-1"), &input, true).ends_with(MARKER));
+    // The parent's own repeat, and `again`.
+    assert!(call(None, &input, true).ends_with(MARKER));
+    let again = json!({"target": "src/a.ts", "symbol": "alpha", "again": true});
+    assert_eq!(call(None, &again, true), first);
+    // A call no record pairs by its id gets the source, and is recorded for nobody: the
+    // subagent that makes it next, announced, gets the source too.
+    assert_eq!(call(None, &input, false), first);
+    let b = json!({"target": "src/b.ts:1-3"});
+    let b_first = call(Some("agent-2"), &b, false);
+    assert!(!b_first.ends_with(MARKER), "{b_first}");
+    assert_eq!(call(Some("agent-2"), &b, true), b_first);
+    assert!(call(Some("agent-2"), &b, true).ends_with(MARKER));
+    // A compaction forgets every agent of the session.
+    session_start_as(&repo, &home, "compact", "mcp-session");
+    assert_eq!(call(None, &input, true), first);
+    assert_eq!(call(Some("agent-1"), &input, true), first);
+    assert_eq!(call(Some("agent-2"), &b, true), b_first);
+    drop(call);
     drop(request);
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));

@@ -622,10 +622,13 @@ fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
         ),
     }
     // `status` answers from the store without refreshing it.
-    let status = crate::client::Client::connect(home)
-        .and_then(|mut client| client.call("status", serde_json::json!({"cwd": c.root.as_str()})));
-    let status = match status {
-        Ok(v) => v.as_str().unwrap_or_default().to_string(),
+    // The same connection asks `offers` below.
+    let status = crate::client::Client::connect(home).and_then(|mut client| {
+        let status = client.call("status", serde_json::json!({"cwd": c.root.as_str()}))?;
+        Ok((client, status))
+    });
+    let (mut client, status) = match status {
+        Ok((client, v)) => (client, v.as_str().unwrap_or_default().to_string()),
         Err(e) => {
             r.problem(
                 format!("the daemon cannot answer for {} ({e:#})", c.root),
@@ -655,6 +658,14 @@ fn check_repo(r: &mut Report, home: &Path, c: &crate::git::Checkout) {
         ));
         for l in status.lines().filter(|l| l.starts_with("left out ")) {
             println!("note: {l}");
+        }
+        // The tools an MCP process started here offers (decision 0010); a paused or ignored
+        // repo's answer is its refusal, said above.
+        let offers = client.call("offers", serde_json::json!({"cwd": c.root.as_str()}));
+        if let Ok(v) = offers
+            && v.is_object()
+        {
+            r.ok(crate::mcp::offered_line(&crate::mcp::left_out(&v)));
         }
     }
     let loaded = match found {

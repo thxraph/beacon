@@ -75,6 +75,11 @@ impl Gate {
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         result
     }
+
+    /// Whether no request is in progress (read, answered or being written back).
+    pub fn idle(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst) == 0
+    }
 }
 
 struct State {

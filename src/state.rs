@@ -134,6 +134,9 @@ impl State {
         let mut conn = Connection::open(path).with_context(|| path.display().to_string())?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // A power loss may drop the last rows, a crash cannot (decision 0010); skipping the
+        // fsync keeps the hooks' rows and the ledger fast.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > STEPS.len() as i64 {
             bail!(
@@ -554,6 +557,25 @@ mod tests {
             full_bytes: None,
             given: false,
         }
+    }
+
+    /// WAL with `synchronous=NORMAL` (1): a ledger row does not fsync the WAL (decision 0010).
+    #[test]
+    fn the_state_file_is_opened_with_synchronous_normal() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = State::open(&dir.join("state.db")).unwrap();
+        let mode: i64 = state
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let journal: String = state
+            .conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!((mode, journal.as_str()), (1, "wal"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Writes a ledger row as a build before step 5 did, without `full_bytes`.

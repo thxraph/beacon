@@ -39,7 +39,26 @@ impl Mcp {
 
     /// As `start`; `project` sets or clears `CLAUDE_PROJECT_DIR`.
     fn start_with(dir: &Path, home: &Path, session: Option<&str>, project: Option<&Path>) -> Mcp {
+        Mcp::spawn(dir, home, session, project, None)
+    }
+
+    /// As `start`, with `initialize` waiting up to 10 s for the daemon's `offers`
+    /// (`BEACON_TEST_OFFERS_WAIT_MS`), for tests that assert its answer on a busy machine.
+    fn start_waiting(dir: &Path, home: &Path, session: &str) -> Mcp {
+        Mcp::spawn(dir, home, Some(session), None, Some("10000"))
+    }
+
+    fn spawn(
+        dir: &Path,
+        home: &Path,
+        session: Option<&str>,
+        project: Option<&Path>,
+        offers_wait: Option<&str>,
+    ) -> Mcp {
         let mut cmd = Command::new(exe());
+        if let Some(ms) = offers_wait {
+            cmd.env("BEACON_TEST_OFFERS_WAIT_MS", ms);
+        }
         cmd.args(["serve", "--mcp"])
             .current_dir(dir)
             .env("BEACON_HOME", home)
@@ -88,6 +107,27 @@ impl Mcp {
     fn call(&mut self, id: u64, tool: &str, args: Value) -> Value {
         let reply = self.request(id, "tools/call", json!({"name": tool, "arguments": args}));
         reply["result"].clone()
+    }
+
+    /// As `call`, first announced by the real pre-tool hook as Claude Code runs it before
+    /// `session`'s main agent, working in `cwd`, calls the tool, then forwarded with the same
+    /// tool-use id, so the daemon pairs the two (decisions 0044 and 0020: `read` dedup counts
+    /// only such calls). The hook only tells a daemon already running.
+    fn hooked(
+        &mut self,
+        id: u64,
+        tool: &str,
+        args: Value,
+        (home, session, cwd): (&Path, &str, &Path),
+    ) -> Value {
+        let tu = format!("tu-{session}-{id}");
+        let input = json!({"session_id": session, "cwd": cwd.to_string_lossy(),
+            "hook_event_name": "PreToolUse", "tool_name": format!("mcp__beacon__{tool}"),
+            "tool_input": args, "tool_use_id": tu});
+        common::hook(home, "pre-tool", &input.to_string(), common::HOOK_WAIT);
+        let params =
+            json!({"name": tool, "arguments": args, "_meta": {"claudecode/toolUseId": tu}});
+        self.request(id, "tools/call", params)["result"].clone()
     }
 
     fn initialize(&mut self) -> Value {
@@ -1026,16 +1066,18 @@ fn m2_a_compact_in_a_folder_outside_git_forgets_what_read_served() {
     let (dir, repo, home) = setup("m2");
     let _guard = Guard(home.clone());
     list(&home, &[(&repo, false)]);
+    beacon(&repo, &home, &["index"]);
     let mut mcp = Mcp::start(&dir, &home, Some("s-m2"));
     mcp.initialize();
     let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
     let served = format!("src/cart.ts:6-8  [{hash}]\n  total()");
-    let r = mcp.call(2, "read", json!({"target": "src/cart.ts:6-8"}));
+    let as_m2 = (home.as_path(), "s-m2", dir.as_path());
+    let r = mcp.hooked(2, "read", json!({"target": "src/cart.ts:6-8"}), as_m2);
     assert!(from(&r, &repo).starts_with(&served), "{r}");
-    let r = mcp.call(3, "read", json!({"target": "src/cart.ts:6-8"}));
+    let r = mcp.hooked(3, "read", json!({"target": "src/cart.ts:6-8"}), as_m2);
     assert!(from(&r, &repo).contains("already served"), "{r}");
     started(&home, "s-m2", &dir, "compact", 4100);
-    let r = mcp.call(4, "read", json!({"target": "src/cart.ts:6-8"}));
+    let r = mcp.hooked(4, "read", json!({"target": "src/cart.ts:6-8"}), as_m2);
     assert!(from(&r, &repo).starts_with(&served), "{r}");
     mcp.finish();
 }
@@ -1048,6 +1090,7 @@ fn f3_a_clear_outside_git_forgets_only_its_own_chain() {
     let (dir, repo, home) = setup("f3");
     let _guard = Guard(home.clone());
     list(&home, &[(&repo, false)]);
+    beacon(&repo, &home, &["index"]);
     let empty = dir.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
@@ -1056,9 +1099,10 @@ fn f3_a_clear_outside_git_forgets_only_its_own_chain() {
     // Session `x` works inside the repo and was served the range.
     let mut x = Mcp::start(&repo, &home, Some("x"));
     x.initialize();
-    assert!(text(&x.call(2, "read", target.clone())).starts_with(&served));
+    let as_x = (home.as_path(), "x", repo.as_path());
+    assert!(text(&x.hooked(2, "read", target.clone(), as_x)).starts_with(&served));
     let x_kept = |x: &mut Mcp, id: u64| {
-        let r = x.call(id, "read", target.clone());
+        let r = x.hooked(id, "read", target.clone(), as_x);
         assert!(text(&r).contains("already served"), "{r}");
     };
     x_kept(&mut x, 3);
@@ -1072,11 +1116,19 @@ fn f3_a_clear_outside_git_forgets_only_its_own_chain() {
     started(&home, "s1", &dir, "startup", 77);
     let mut s1 = Mcp::start(&dir, &home, Some("s1"));
     s1.initialize();
-    assert!(from(&s1.call(2, "read", target.clone()), &repo).starts_with(&served));
-    let r = s1.call(3, "read", target.clone());
+    let as_s1 = (home.as_path(), "s1", dir.as_path());
+    let r = s1.hooked(2, "read", target.clone(), as_s1);
+    assert!(from(&r, &repo).starts_with(&served), "{r}");
+    let r = s1.hooked(3, "read", target.clone(), as_s1);
     assert!(from(&r, &repo).contains("already served"), "{r}");
     started(&home, "s2", &dir, "clear", 77);
-    let r = s1.call(4, "read", target.clone());
+    // After the clear the hooks have the new id; the MCP process keeps `s1`.
+    let r = s1.hooked(
+        4,
+        "read",
+        target.clone(),
+        (home.as_path(), "s2", dir.as_path()),
+    );
     assert!(from(&r, &repo).starts_with(&served), "{r}");
     x_kept(&mut x, 6);
     s1.finish();
@@ -1525,5 +1577,209 @@ fn pack_takes_a_module_folder_relative_to_the_session_folder() {
         let r = mcp.call(id, "pack", json!({"name": name}));
         assert_eq!(from(&r, &repo), plain, "{name}: {r}");
     }
+    mcp.finish();
+}
+
+/// The names `tools/list` gives.
+fn tool_names(mcp: &mut Mcp) -> Vec<String> {
+    let list = mcp.request(2, "tools/list", json!({}));
+    list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `beacon doctor` in `repo`, with a Claude folder of its own; its lines.
+fn doctor(dir: &Path, repo: &Path, home: &Path) -> String {
+    let claude = dir.join("claude");
+    let out = beacon(
+        repo,
+        home,
+        &["doctor", "--claude-dir", &claude.to_string_lossy()],
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Decision 0010: in a repo without modules and without a schema source, the MCP process asks
+/// the running daemon at `initialize` and offers neither `pack` nor `schema`, nor their lines
+/// of the routing rule; `doctor` says which tools are offered and why the others are not.
+#[test]
+fn a_repo_without_modules_or_a_schema_gets_four_tools() {
+    let (dir, repo, home) = setup("offers-four");
+    let _guard = Guard(home.clone());
+    assert!(beacon(&repo, &home, &["index"]).status.success());
+    let mut mcp = Mcp::start_waiting(&repo, &home, "s-four");
+    let init = mcp.initialize();
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert_eq!(instructions, beacon::mcp::instructions(&["schema", "pack"]));
+    assert!(!instructions.contains("`pack"), "{instructions}");
+    assert!(!instructions.contains("`schema`"), "{instructions}");
+    assert_eq!(
+        instructions.lines().count(),
+        beacon::mcp::ROUTING_RULE.lines().count() - 2
+    );
+    assert_eq!(tool_names(&mut mcp), ["locate", "read", "note", "impact"]);
+    mcp.finish();
+    let said = doctor(&dir, &repo, &home);
+    assert!(
+        said.contains(
+            "\nok  tools offered in this repo: locate, read, note, impact; left out: schema (no \
+             schema source), pack (no module, task pack or contract card)\n"
+        ),
+        "{said}"
+    );
+}
+
+/// Decision 0010: a repo with modules and a schema source gets all six tools and the routing
+/// rule byte for byte as before.
+#[test]
+fn a_repo_with_modules_and_a_schema_gets_six_tools_and_the_whole_rule() {
+    let (dir, repo, home) = setup("offers-six");
+    let _guard = Guard(home.clone());
+    common::write(
+        &repo,
+        ".beacon.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n",
+    );
+    common::write(
+        &repo,
+        "src/shop/item.ts",
+        "export function price(): number {\n  return 1;\n}\n",
+    );
+    common::write(
+        &repo,
+        "db/schema.sql",
+        "CREATE TABLE items (id integer PRIMARY KEY, price integer NOT NULL);\n",
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    assert!(beacon(&repo, &home, &["index"]).status.success());
+    let mut mcp = Mcp::start_waiting(&repo, &home, "s-six");
+    let init = mcp.initialize();
+    assert_eq!(
+        init["result"]["instructions"].as_str().unwrap(),
+        beacon::mcp::ROUTING_RULE
+    );
+    assert_eq!(
+        tool_names(&mut mcp),
+        ["locate", "read", "note", "schema", "impact", "pack"]
+    );
+    mcp.finish();
+    let said = doctor(&dir, &repo, &home);
+    assert!(
+        said.contains(
+            "\nok  tools offered in this repo: locate, read, note, schema, impact, pack\n"
+        ),
+        "{said}"
+    );
+}
+
+/// Runs a stand-in daemon for a fresh home whose `offers` answers `offers()` (other methods
+/// null) and checks that the MCP process offers every tool and the whole rule: with the real
+/// wait, or with `long` the 10 s one (`Mcp::start_waiting`), so the answer surely arrives.
+fn every_tool_with(name: &str, offers: fn() -> anyhow::Result<Value>, long: bool) {
+    let (_dir, repo, home) = setup(name);
+    let _guard = Guard(home.clone());
+    let h = home.clone();
+    let daemon = std::thread::spawn(move || {
+        beacon::daemon::run(
+            &h,
+            Default::default(),
+            move |method, _| match method {
+                "offers" => offers(),
+                _ => Ok(Value::Null),
+            },
+            || {},
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect_existing(&home).unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the stand-in did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut mcp = match long {
+        true => Mcp::start_waiting(&repo, &home, name),
+        false => Mcp::start(&repo, &home, Some(name)),
+    };
+    let start = Instant::now();
+    let init = mcp.initialize();
+    let took = start.elapsed();
+    if !long {
+        assert!(took < Duration::from_secs(2), "initialize took {took:?}");
+    }
+    assert_eq!(
+        init["result"]["instructions"].as_str().unwrap(),
+        beacon::mcp::ROUTING_RULE
+    );
+    assert_eq!(
+        tool_names(&mut mcp),
+        ["locate", "read", "note", "schema", "impact", "pack"]
+    );
+    mcp.finish();
+    let mut c = Client::connect_existing(&home).unwrap().unwrap();
+    c.call("shutdown", Value::Null).unwrap();
+    daemon.join().unwrap().unwrap();
+}
+
+/// A daemon that does not answer `offers` within the real wait (300 ms): `initialize` does not
+/// wait for it and every tool is offered, with the whole rule.
+#[test]
+fn a_daemon_that_does_not_answer_in_time_leaves_every_tool() {
+    every_tool_with(
+        "offers-late",
+        || {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(json!({"pack": false, "schema": false}))
+        },
+        false,
+    );
+}
+
+/// `offers` answering `null` (a worktree never synced) or an error (an older daemon without
+/// the method): every tool and the whole rule.
+#[test]
+fn an_offers_answer_of_null_or_an_error_leaves_every_tool() {
+    every_tool_with("offers-null", || Ok(Value::Null), true);
+    every_tool_with(
+        "offers-error",
+        || Err(anyhow::anyhow!("unknown method offers")),
+        true,
+    );
+}
+
+/// Audit 14 C2: a schema committed after the last refresh is found by `offers`, which refreshes
+/// when the stored view leaves a tool out, so the session gets `schema`.
+#[test]
+fn a_schema_added_after_the_last_refresh_is_offered() {
+    let (_dir, repo, home) = setup("offers-later");
+    let _guard = Guard(home.clone());
+    // A daemon whose refresh window is 0 ms, so its refresh does not wait for the window.
+    let out = Command::new(exe())
+        .arg("index")
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_REFRESH_MS", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    common::write(
+        &repo,
+        "db/schema.sql",
+        "CREATE TABLE items (id integer PRIMARY KEY);\n",
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "schema"]);
+    let mut mcp = Mcp::start_waiting(&repo, &home, "s-later");
+    let init = mcp.initialize();
+    assert_eq!(
+        init["result"]["instructions"].as_str().unwrap(),
+        beacon::mcp::instructions(&["pack"])
+    );
+    assert_eq!(
+        tool_names(&mut mcp),
+        ["locate", "read", "note", "schema", "impact"]
+    );
     mcp.finish();
 }
