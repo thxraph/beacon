@@ -1,0 +1,31 @@
+# 0052: The page has five views in a left rail, Activity first, and a Savings view from `stats.savings`
+
+- **Date:** 2026-11-24
+- **Status:** accepted
+
+## Context
+
+The user (2026-11-24): "Implement the new UI from the mockups" and "keep our nice graph view with 2d and 3d". The mockup (a Dashboard artifact, version 5) is the visual and structural spec: a night-sea navy palette, Bahnschrift for headings and figures with tabular numbers, a left rail that stacks on top in narrow windows, a status bar, panels, hover tooltips, a table view for each chart, a visible focus ring, reduced motion respected. Its figures were hard-coded; on the page every figure must come from the daemon.
+
+The page had seven tabs (decision 0028 and later): Overview, Repos, Graph, Activity, Token use, Benchmark, Settings. The mockup has five views and a Savings view whose figures no daemon method gave in one answer: what `read` sent against the whole files it named, per day, repo and tool, and the read gate's counts (decision 0048). The ledger already records each `read`'s whole-file bytes (`full_bytes`, state step 5) and the hooks' `touch` rows record the read gate's actions.
+
+Decided with the user: the menu order, Activity as the default view, the Graph tab kept as it is (not the mockup's simplified area graph), what of Overview, Token use and Benchmark moves where.
+
+## Decision
+
+- **Five views, in this order: Activity, Repos, Graph, Savings, Settings.** Activity opens by default. The rail holds the brand, the five links (`#activity`, `#repos`, `#graph`, `#savings`, `#settings`; Repos with the count of repos) and, at its foot, the daemon's pid, uptime and home. Under 860 px it stacks above the page. The old addresses still work: `#overview` shows Repos, `#tokens` and `#benchmark` show Savings.
+- **A status bar** over the view: the daemon's state, its version and build (the `daemon` answer and `stats.overview` now carry `build`, the commit `beacon --version` names), the page's address, the LAN line of decision 0043 (read-only from another computer; on this machine the LAN address and Copy link), and the period picker for the views that use one (Activity: today, 7 days, 30 days, all; Savings: today, 7 days, since the first call). No `doctor` summary: `doctor` reads every firewall rule through `netsh` (seconds) and starts processes, which a page load should not.
+- **The rail and the status bar are inside `<header>`** (laid out with `display: contents`), so the Graph tab's full window, which makes `body > header` inert, keeps the Tab key out of both.
+- **Activity** (`stats.activity`): calls per day and sessions per day (two charts, different units), response time per tool (median, 90th and 99th percentile on a log scale), failed calls per day, the per-tool table, the recent sessions (an id's first eight characters, the repo, calls, tokens, first and last call) and what still goes around Beacon (the hooks). `stats.activity` gains `p90_ms` and `p99_ms` per tool, `sessions` and `failed` per day, and `repo` and `name` per recent session (its latest call's repo in the period). The calls chart is no longer stacked by tool (the chart palette has three marks, checked for colour-blind readers); tokens served per day are in its table. "read against whole files" moved to Savings, whose hero is the same comparison.
+- **Repos**: one card per repo (state, files indexed, symbols, worktrees, last call, tokens never loaded from `stats.savings` over all days; on this machine Pause or Resume, Sync for an active repo's main worktree, Profile, which opens the repo, and Remove), then what Overview showed: Needs attention, the index's totals and its size by part, and the languages (`stats.overview`). The repo's own page (worktrees, folders, patterns) is unchanged. "Index sizes per repo" is read as the index panel beside the per-repo cards: the index stores contents once for every repo that holds them, so a per-repo size would be a guess.
+- **Graph**: `graph.js` and `graph3d.js` are unchanged. Their chrome takes the theme through the CSS variables they already read (`--page`, `--card`, `--text`, `--accent` and the rest, given the new palette's values) and the tab keeps its compact type (`#app[data-view="graph"]`). Every Graph page check passes unchanged.
+- **Savings** (`stats.savings`, new; [architecture.md](../architecture.md#statistics)): the hero (tokens never loaded, the share of the whole files, sessions and repos, tokens sent by all tools) with the beam (sent against never loaded), tokens per day stacked, by repo, the read gate's flow (whole reads held back, then a range or the whole file, and repeat reads), calls by tool, and how this is counted (an upper bound, `read` only, command-line calls left out). Folded in under it: what the Token use tab showed (the baseline and misses reports) and the Benchmark tab, each loading apart so a report that cannot be read leaves the figures above it.
+- **Settings**: the read gate as a switch, the unlisted policy as Track and Ignore, the page on the LAN (its address, Copy LAN link, the firewall note) and where Beacon keeps its state.
+- **`stats.savings` is read-only on the LAN** (`ui::READ_ONLY_METHODS`): it gives repo names and common dirs, as `repo.list` and `stats.activity` do, and no session id and no source text. A LAN peer sees every view without the controls that change something (decision 0043).
+- **Every chart is inline SVG drawn by the page** with a tooltip per bar or row and a "Show as table" switch giving the same numbers; the page still loads nothing from elsewhere and sets no inline style attribute (the CSP forbids them; widths are set through the DOM).
+
+## Consequences
+
+- The page checks were updated to the new structure and gained checks for the cards, the Savings figures against `stats.savings`, the period picker, the rail's keyboard order and focus ring, the narrow layout and the read-only LAN view of each view; they drive `beacon serve --mcp` for session rows, since the command line's calls are no session.
+- `stats.savings`'s "never loaded" is worked out per day and per repo as in total, never below zero, so the days or repos can add up to more than the total when a day's answers outgrew its whole files.
+- A view that needs a figure no method gives needs a daemon method first, as before; the page only draws.

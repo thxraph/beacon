@@ -80,7 +80,7 @@ function prepare(a, names) {
   const m = /http:\/\/127\.0\.0\.1:\d+\/\?t=[0-9a-f]+/.exec(out);
   if (!m) throw new Error('no address in: ' + out);
   return {
-    root, home, url: m[0], beacon,
+    root, home, url: m[0], beacon, exe: a.beacon,
     // The repo's address in the page: its common git dir with `/`.
     repo: (name) => encodeURIComponent(repoDir(name).split(path.sep).join('/') + '/.git'),
     dir: repoDir,
