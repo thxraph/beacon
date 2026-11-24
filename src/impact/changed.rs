@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-/// The `HEAD` side of a changed file: its symbols and its text.
-type Before = Arc<(Vec<Symbol>, String)>;
+/// The `HEAD` side of a changed file: its symbols, its text, and whether its syntax tree is
+/// deeper than `index::MAX_DEPTH`, so it has no symbols to compare.
+type Before = Arc<(Vec<Symbol>, String, bool)>;
 
 /// The `HEAD` sides the last call compared, by path and blob hash, so that the next call on the
 /// same change parses none of them again. Only the last call's are kept.
@@ -405,10 +406,14 @@ fn find<'a>(
                 let side = match kept.remove(&key) {
                     Some(side) => side,
                     None => match reader.blob(h) {
-                        Ok(bytes) => Arc::new((
-                            extractor.extract(path, &bytes).symbols,
-                            String::from_utf8_lossy(&bytes).into_owned(),
-                        )),
+                        Ok(bytes) => {
+                            let got = extractor.extract_within(path, &bytes);
+                            Arc::new((
+                                got.as_ref().map(|e| e.symbols.clone()).unwrap_or_default(),
+                                String::from_utf8_lossy(&bytes).into_owned(),
+                                got.is_none(),
+                            ))
+                        }
                         Err(_) => Before::default(),
                     },
                 };
@@ -429,6 +434,24 @@ fn find<'a>(
                 let text = file_text_in(&reader, &mut worktree_files, f);
                 current = Some((at, text.ok().flatten()));
             }
+        }
+        // A side whose syntax tree is over the depth limit has no symbols to compare, which an
+        // empty list would show as every symbol of the other side added or removed: the file is
+        // answered as a file, as one over the size limit is (decision 0041, 2026-11-24). Only a
+        // content stored without symbols is parsed again to tell.
+        let deep_now = current.as_ref().is_some_and(|(at, text)| {
+            let g = sg.as_ref().expect("built above");
+            g.files()[*at].symbols().next().is_none()
+                && text
+                    .as_deref()
+                    .is_some_and(|t| extractor.is_too_deep(path, t.as_bytes()))
+        });
+        if old_side.2 || deep_now {
+            unread_paths.insert(path);
+            if now.is_some() && kind != "test" {
+                outside.push(path);
+            }
+            continue;
         }
         // Old symbols by name and parent, each list in order, taken as new ones pair up.
         let mut by_key: HashMap<(&str, Option<&str>), Vec<usize>> = HashMap::new();

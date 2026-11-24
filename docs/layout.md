@@ -51,7 +51,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ## Indexers per language
 
-- `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows.
+- `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows; a content whose syntax tree is deeper than `MAX_DEPTH` gets its text row only.
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
 - `src/index/rust.rs`: symbols for Rust items, inline modules' items and `impl` and `trait` items.
@@ -63,11 +63,13 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/index/php_uses.rs`: a PHP blob's imports and uses: `use` statements, every class, function and constant name resolved to its fully qualified specifier against the namespace, literal `require`/`include` paths, and its declarations as exports.
 - `src/index/md.rs`: splits Markdown into sections by ATX heading, skipping fenced code.
 - `src/index/uses.rs`: a blob's import bindings, exports, what each symbol uses and its test-code symbols, and their one-row encoding (the same forms for every language with imports).
+- `src/index/check.rs`: the invariants of what every extractor returns (`index::check`), run after each extraction in debug builds.
 
 ### Tests
 
 - `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
 - `tests/index_size.rs`: ignored; builds a generated corpus and prints the index file's size per table and the text stage's times.
+- `tests/extractor_safety.rs`: every fixture through `index::check`, and each grammar's deep nesting at 3,000, 6,000 and 20,000 levels: no crash, linear time, the text row only (the depth limit); a new language adds its fixtures and deep cases here.
 
 ### Fixtures
 
