@@ -32,6 +32,13 @@ const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// without `BEACON_TRACE=1` (decision 0024).
 pub(crate) const SLOW: Duration = Duration::from_millis(250);
 
+/// The background thread waits at most this long for no request to be in progress before it
+/// takes the store's lock anyway (decision 0047, audit 14 S2). A burst of calls passes well
+/// within it, and the walks it serves fall due only every 30 seconds; past it, requests
+/// that keep overlapping wait for one walk on the lock, as they did when the walk ran inside
+/// a request, instead of putting it off for as long as they go on.
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+
 /// The second line of the error a session gets when its folder is in no worktree and the
 /// hooks have not seen it in one.
 const UNFOLLOWED: &str = "The session's folder is not in a git repo; Beacon follows the repo the \
@@ -85,18 +92,50 @@ pub struct Ops {
 /// was due only by age, and those whose request found the prune due (decisions 0014 and 0047).
 #[derive(Default)]
 pub(crate) struct Later {
-    queue: Mutex<Vec<Checkout>>,
+    queue: Mutex<Queue>,
     added: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    checkouts: Vec<Checkout>,
+    /// Per worktree root: how many times `repo forget` or `repo remove` dropped it.
+    dropped: HashMap<String, u64>,
 }
 
 impl Later {
     /// Queues the worktree, once however often it is asked for before the thread takes it.
     fn push(&self, checkout: &Checkout) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !queue.iter().any(|c| c.root == checkout.root) {
-            queue.push(checkout.clone());
+        if !queue.checkouts.iter().any(|c| c.root == checkout.root) {
+            queue.checkouts.push(checkout.clone());
             self.added.notify_one();
         }
+    }
+
+    /// Waits for the next queued worktree; with how many times its root had been dropped then.
+    fn pop(&self) -> (Checkout, u64) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while queue.checkouts.is_empty() {
+            queue = self.added.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+        let checkout = queue.checkouts.remove(0);
+        let dropped = queue.dropped.get(&checkout.root).copied().unwrap_or(0);
+        (checkout, dropped)
+    }
+
+    /// For a worktree `repo forget` or `repo remove` dropped: takes it out of the queue, and
+    /// makes the thread skip it if it took it already (audit 14 S1).
+    fn drop_root(&self, root: &str) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.checkouts.retain(|c| c.root != root);
+        *queue.dropped.entry(root.to_string()).or_default() += 1;
+    }
+
+    /// Whether `root` was dropped since `pop` gave it with `dropped`.
+    fn dropped_since(&self, root: &str, dropped: u64) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.dropped.get(root).copied().unwrap_or(0) != dropped
     }
 }
 
@@ -272,34 +311,32 @@ impl Ops {
     /// except that a walk for untracked files due by age runs whatever the window, then prunes
     /// the store when that is due; while its repo is served. Runs for the daemon's life on a
     /// thread of its own, each refresh once no request is in progress (so it starts after the
-    /// answer of the request that queued it) and through the request gate, so a stopping daemon
-    /// waits for it.
+    /// answer of the request that queued it) or `IDLE_WAIT` has passed, and through the request
+    /// gate, so a stopping daemon waits for it. A worktree `repo forget` or `repo remove`
+    /// dropped after it was queued is skipped; a failure is written to `daemon.log`.
     pub fn refresh_queued(&self) {
         loop {
-            let checkout = {
-                let mut queue = self.later.queue.lock().unwrap_or_else(|e| e.into_inner());
-                while queue.is_empty() {
-                    queue = self
-                        .later
-                        .added
-                        .wait(queue)
-                        .unwrap_or_else(|e| e.into_inner());
-                }
-                queue.remove(0)
-            };
-            while !self.gate.idle() {
+            let (checkout, dropped) = self.later.pop();
+            let waited = Instant::now();
+            while !self.gate.idle() && waited.elapsed() < IDLE_WAIT {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            self.gate.call("refresh", || {
+            let result = self.gate.call("refresh", || {
                 self.traced("refresh", || {
                     if self.refusal(&self.list()?, &checkout).is_none() {
                         self.with_inner(|inner| {
-                            inner.setup_queued(&self.home, &checkout, self.window)
+                            inner.setup_queued(&self.home, &checkout, self.window, dropped)
                         })?;
                     }
                     Ok(Value::Null)
                 })
             });
+            if let Some(Err(e)) = result {
+                crate::daemon::write_log(
+                    &self.home.join("daemon.log"),
+                    &format!("error: background refresh {}: {e:#}", checkout.root),
+                );
+            }
         }
     }
 
@@ -934,10 +971,12 @@ impl Inner {
         self.codes.remove(root);
     }
 
-    /// Removes the worktree's view from the store and forgets it in memory; the next call from
-    /// it syncs it afresh. Returns whether it was synced.
+    /// Removes the worktree's view from the store and forgets it in memory, and out of the
+    /// background thread's queue; the next call from it syncs it afresh. Returns whether it
+    /// was synced.
     pub(crate) fn drop_worktree(&mut self, root: &str) -> Result<bool> {
         self.forget_root(root);
+        self.later.drop_root(root);
         store::drop_worktree(&mut self.store, root)
     }
 
@@ -1079,15 +1118,27 @@ impl Inner {
     }
 
     /// The background thread's refresh of a queued worktree (`Ops::refresh_queued`): as the
-    /// tools do, except that a walk due by age runs now whatever the window; then the prune
-    /// when it is due.
-    fn setup_queued(&mut self, home: &Path, checkout: &Checkout, window: Duration) -> Result<()> {
-        self.queued = true;
-        self.setup(home, checkout, Some(window))?;
-        if self.prune_due() {
-            self.prune()?;
-        }
-        Ok(())
+    /// tools do, except that a walk due by age runs now whatever the window, and not at all
+    /// when `repo forget` or `repo remove` dropped the worktree since the thread took it with
+    /// `dropped`; then the prune when it is due, even when the refresh failed.
+    fn setup_queued(
+        &mut self,
+        home: &Path,
+        checkout: &Checkout,
+        window: Duration,
+        dropped: u64,
+    ) -> Result<()> {
+        let refreshed = if self.later.dropped_since(&checkout.root, dropped) {
+            Ok(())
+        } else {
+            self.queued = true;
+            self.setup(home, checkout, Some(window)).map(|_| ())
+        };
+        let pruned = match self.prune_due() {
+            true => self.prune().map(|_| ()),
+            false => Ok(()),
+        };
+        refreshed.and(pruned)
     }
 
     /// As `setup`, refreshing now and walking for untracked files whatever `walk_due` says.
