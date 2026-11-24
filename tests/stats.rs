@@ -297,6 +297,182 @@ fn activity_sessions_and_hook_figures() {
     );
 }
 
+/// A `read` call of `tokens` tokens whose targets' whole files were `full` bytes.
+fn read_call(time: i64, session: &str, repo: &str, tokens: usize, full: Option<u64>) -> Call {
+    let mut c = call(time, session, repo, "read", tokens, 3);
+    c.full_bytes = full;
+    c
+}
+
+/// `stats.savings`: what `read` sent against the whole files it named, in total, per day, per
+/// repo and per tool, and the read gate's counts; the command line's calls left out; the period
+/// and the repo filter.
+#[test]
+fn savings_totals_days_repos_tools_and_the_gate() {
+    let (_dir, home) = folder("stats", "savings");
+    let (_, offset) = day_offset();
+    let n = now();
+    let today = period_start(n, 1, offset);
+    let (yesterday, old) = (today - 3600, n - 40 * 86_400);
+    let state = State::open(&home.join("state.db")).unwrap();
+    for c in [
+        // Today: 100 tokens sent of 1,000 in shop, 300 of 200 in maps (more than the whole).
+        read_call(today, "a", SHOP, 100, Some(4000)),
+        read_call(today, "c", MAPS, 300, Some(800)),
+        // Yesterday: 50 of 250 in shop.
+        read_call(yesterday, "b", SHOP, 50, Some(1000)),
+        // A read from before the whole sizes were recorded, and a locate: calls and tokens only.
+        read_call(today, "a", SHOP, 40, None),
+        call(today, "a", SHOP, "locate", 10, 3),
+        // The command line, and a call outside the last 7 days.
+        read_call(today, "cli", SHOP, 1000, Some(40_000)),
+        read_call(old, "z", SHOP, 5, Some(400)),
+    ] {
+        state.record(&c).unwrap();
+    }
+    drop(state);
+    for (time, repo, action) in [
+        (today, SHOP, "gate-whole"),
+        (today, SHOP, "gate-whole"),
+        (today, SHOP, "gate-then-ranged"),
+        (today, SHOP, "gate-then-whole"),
+        (today, SHOP, "gate-repeat"),
+        (today, MAPS, "gate-whole"),
+        (today, SHOP, "read"),
+        (old, SHOP, "gate-whole"),
+    ] {
+        touch(
+            &home,
+            time,
+            "a",
+            repo,
+            ("Read", action, Some("src/big.ts"), None),
+        );
+    }
+
+    let v = stats(&home, "stats.savings", json!({"days": 7}));
+    assert_eq!(
+        v["totals"],
+        json!({"sent": 450, "whole": 1450, "never_loaded": 1000, "calls": 5, "tokens": 500,
+               "sessions": 3, "repos": 2}),
+        "{v}"
+    );
+    let days = v["per_day"].as_array().unwrap();
+    assert_eq!(days.len(), 7, "{v}");
+    assert_eq!(days[6]["sent"], json!(400));
+    assert_eq!(days[6]["whole"], json!(1200));
+    assert_eq!(days[6]["never_loaded"], json!(800));
+    assert_eq!(days[5]["never_loaded"], json!(200));
+    assert_eq!(days[0]["never_loaded"], json!(0));
+    // Most never loaded first; a repo that was sent more than its whole files has none.
+    assert_eq!(
+        v["repos"],
+        json!([
+            {"repo": SHOP, "name": "shop", "sessions": 2, "calls": 4, "tokens": 200,
+             "sent": 150, "whole": 1250, "never_loaded": 1100},
+            {"repo": MAPS, "name": "maps", "sessions": 1, "calls": 1, "tokens": 300,
+             "sent": 300, "whole": 200, "never_loaded": 0},
+        ])
+    );
+    assert_eq!(
+        v["tools"],
+        json!([{"tool": "read", "calls": 4, "tokens": 490}, {"tool": "locate", "calls": 1, "tokens": 10}])
+    );
+    assert_eq!(v["gate"]["whole"], json!(3), "{v}");
+    assert_eq!(v["gate"]["then_ranged"], json!(1));
+    assert_eq!(v["gate"]["then_whole"], json!(1));
+    assert_eq!(v["gate"]["repeat"], json!(1));
+    assert_eq!(v["gate"]["first"], json!(old));
+    assert_eq!(v["first"], json!(old));
+
+    let text = beacon::stats::render("stats.savings", &v);
+    assert!(
+        text.starts_with(
+            "read sent 450 tokens against 1,450 in the whole files it named: 1,000 never loaded (69.0% of the whole files) in the last 7 days"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("| shop | 2 | 4 | 200 | 150 | 1,100 |"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("read gate: 3 whole reads held back, then 1 read a range and 1 the whole file; 1 repeat reads held back"),
+        "{text}"
+    );
+
+    let shop = stats(&home, "stats.savings", json!({"days": 7, "repo": SHOP}));
+    assert_eq!(shop["totals"]["sent"], json!(150), "{shop}");
+    assert_eq!(shop["totals"]["repos"], json!(1));
+    assert_eq!(shop["repo"]["name"], json!("shop"));
+    assert_eq!(shop["gate"]["whole"], json!(2));
+
+    let all = stats(&home, "stats.savings", json!({"days": 0}));
+    assert_eq!(all["totals"]["sent"], json!(455), "{all}");
+    assert_eq!(all["gate"]["whole"], json!(4));
+    let days = all["per_day"].as_array().unwrap();
+    assert!(days.len() >= 41, "{all}");
+    assert_eq!(days[0]["whole"], json!(100));
+
+    let today_only = stats(&home, "stats.savings", json!({"days": 1}));
+    assert_eq!(today_only["totals"]["sent"], json!(400), "{today_only}");
+    assert_eq!(today_only["per_day"].as_array().unwrap().len(), 1);
+}
+
+/// `stats.activity`'s figures for the page: the 90th and 99th percentiles, the sessions and
+/// failed calls of each day, and the repo of each recent session.
+#[test]
+fn activity_gives_percentiles_sessions_and_failures_per_day_and_the_sessions_repo() {
+    let (_dir, home) = folder("stats", "activity-page");
+    let (_, offset) = day_offset();
+    let today = period_start(now(), 1, offset);
+    let state = State::open(&home.join("state.db")).unwrap();
+    for ms in 1..=100u64 {
+        let mut c = call(
+            today,
+            if ms % 2 == 0 { "a" } else { "b" },
+            SHOP,
+            "locate",
+            1,
+            ms,
+        );
+        c.ok = ms > 3;
+        state.record(&c).unwrap();
+    }
+    state
+        .record(&call(today - 3600, "c", MAPS, "read", 1, 1))
+        .unwrap();
+    state
+        .record(&call(today, "cli", SHOP, "read", 1, 1))
+        .unwrap();
+    state.record(&call(today, "c", SHOP, "pack", 1, 1)).unwrap();
+    drop(state);
+
+    let v = stats(&home, "stats.activity", json!({"days": 2}));
+    let locate = &v["tools"][0];
+    assert_eq!(locate["tool"], json!("locate"), "{v}");
+    assert_eq!(locate["median_ms"], json!(50));
+    assert_eq!(locate["p90_ms"], json!(90));
+    assert_eq!(locate["p95_ms"], json!(95));
+    assert_eq!(locate["p99_ms"], json!(99));
+    let days = v["per_day"].as_array().unwrap();
+    assert_eq!(days[0]["sessions"], json!(1), "{v}");
+    assert_eq!(days[0]["failed"], json!(0));
+    // a, b and c; the command line is no session.
+    assert_eq!(days[1]["sessions"], json!(3));
+    assert_eq!(days[1]["failed"], json!(3));
+    let recent = v["sessions"]["recent"].as_array().unwrap();
+    let c = recent.iter().find(|s| s["session"] == json!("c")).unwrap();
+    assert_eq!(c["repo"], json!(SHOP), "{v}");
+    assert_eq!(c["name"], json!("shop"));
+    let maps = stats(&home, "stats.activity", json!({"days": 2, "repo": MAPS}));
+    assert_eq!(
+        maps["sessions"]["recent"][0]["name"],
+        json!("maps"),
+        "{maps}"
+    );
+}
+
 #[test]
 fn an_empty_home_gives_empty_answers() {
     let (_dir, home) = folder("stats", "empty");
@@ -307,6 +483,20 @@ fn an_empty_home_gives_empty_answers() {
     assert_eq!(v["read_whole"], Value::Null);
     assert_eq!(v["sessions"]["count"], json!(0));
     assert_eq!(v["hooks"]["recorded"], json!(false));
+
+    let s = stats(&home, "stats.savings", json!({"days": 0}));
+    assert_eq!(
+        s["totals"],
+        json!({"sent": 0, "whole": 0, "never_loaded": 0, "calls": 0, "tokens": 0, "sessions": 0, "repos": 0}),
+        "{s}"
+    );
+    assert_eq!(s["per_day"].as_array().unwrap().len(), 1);
+    assert_eq!(s["repos"], json!([]));
+    assert_eq!(s["first"], Value::Null);
+    assert_eq!(
+        s["gate"],
+        json!({"first": null, "whole": 0, "then_ranged": 0, "then_whole": 0, "repeat": 0})
+    );
 
     let o = stats(&home, "stats.overview", json!({}));
     assert_eq!(o["totals"]["repos"], json!(0), "{o}");
@@ -728,6 +918,28 @@ fn stats_command_prints_text_and_json() {
     assert_eq!(v["days"], json!(1));
     assert_eq!(v["tools"][0]["calls"], json!(2));
 
+    let text = run(&["stats", "savings"]);
+    assert!(
+        text.starts_with(
+            "read sent 0 tokens against 0 in the whole files it named: 0 never loaded"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("all tools: 2 calls, 2,468 tokens sent; 1 sessions in 1 repos"),
+        "{text}"
+    );
+    let v: Value = serde_json::from_str(&run(&[
+        "stats", "savings", "--days", "0", "--repo", SHOP, "--json",
+    ]))
+    .unwrap();
+    assert_eq!(v["days"], json!(0), "{v}");
+    assert_eq!(v["repo"]["name"], json!("shop"));
+    assert_eq!(
+        v["tools"],
+        json!([{"tool": "locate", "calls": 2, "tokens": 2468}])
+    );
+
     let text = run(&["stats", "overview"]);
     assert!(text.starts_with("daemon: v"), "{text}");
     assert!(text.ends_with("nothing needs attention\n"), "{text}");
@@ -798,6 +1010,8 @@ fn ledger_rows_with_no_repo_or_worktree_break_no_answer() {
         ("stats.activity", json!({"days": 7})),
         ("stats.activity", json!({"days": 0})),
         ("stats.activity", json!({"days": 7, "repo": SHOP})),
+        ("stats.savings", json!({"days": 7})),
+        ("stats.savings", json!({"days": 0, "repo": SHOP})),
         ("stats.baseline", json!({})),
         ("stats.bench", json!({})),
         ("stats.misses", json!({})),
@@ -811,6 +1025,18 @@ fn ledger_rows_with_no_repo_or_worktree_break_no_answer() {
             assert_eq!(v["hooks"]["opened"]["beacon_read"], json!(100), "{v}");
         }
     }
+    // The failed read with no repo counts in the totals and in a repo of its own.
+    let v = stats(&home, "stats.savings", json!({"days": 7}));
+    assert_eq!(v["totals"]["calls"], json!(4), "{v}");
+    assert_eq!(v["totals"]["repos"], json!(1));
+    let none = v["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["repo"].is_null())
+        .unwrap();
+    assert_eq!(none["calls"], json!(3), "{v}");
+    assert_eq!(none["whole"], json!(3), "{v}");
     let state = State::open_read_only(&home.join("state.db"))
         .unwrap()
         .unwrap();

@@ -642,6 +642,9 @@ fn the_stats_methods_answer_through_the_api_and_other_daemon_methods_do_not() {
     assert_eq!(activity["days"], json!(30));
     assert_eq!(activity["per_day"].as_array().unwrap().len(), 30);
     assert_eq!(activity["hooks"]["recorded"], json!(false));
+    let savings = page.api("stats.savings", json!({"days": 7}));
+    assert_eq!(savings["per_day"].as_array().unwrap().len(), 7, "{savings}");
+    assert_eq!(savings["totals"]["never_loaded"], json!(0));
     assert!(page.api("stats.baseline", json!({}))["message"].is_string());
     assert_eq!(page.api("stats.bench", json!({})), json!({"suites": []}));
     assert_eq!(page.api("stats.misses", json!({}))["reports"], json!([]));
@@ -967,7 +970,7 @@ fn read_only_params(method: &str, common: &str) -> Value {
         "repo.worktrees" | "repo.folders" | "graph.modules" | "graph.map" | "graph.changed" => {
             json!({ "repo": common })
         }
-        "stats.activity" => json!({"days": 7, "repo": common}),
+        "stats.activity" | "stats.savings" => json!({"days": 7, "repo": common}),
         "graph.module" => json!({"repo": common, "module": "src"}),
         "graph.file" => json!({"repo": common, "path": "src/cart.ts"}),
         "graph.symbol" => json!({"repo": common, "target": "cartTotal"}),

@@ -36,6 +36,7 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "repo.folders",
     "stats.overview",
     "stats.activity",
+    "stats.savings",
     "stats.baseline",
     "stats.bench",
     "stats.misses",

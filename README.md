@@ -61,7 +61,7 @@ Step by step for each system, updating, and removing it: [docs/install.md](docs/
 cd path/to/your/repo
 beacon init          # proposes a profile, indexes, and asks before touching Claude Code's settings
 beacon doctor        # checks everything is in place
-beacon ui            # the page: repos, statistics, the graph
+beacon ui            # the page: activity, repos, the graph, savings, settings
 ```
 
 `beacon init` asks before it writes anything into Claude Code's settings, backs the files up first, and `beacon init --uninstall` takes its entries out again. It then offers, as a separate question that says exactly what changes, a short section for your own `~/.claude/CLAUDE.md` that tells sessions to use Beacon; it writes nothing there unless you answer yes. To see what `init` would do without touching your real settings, [docs/install.md](docs/install.md#2-try-it-against-a-throwaway-folder-first) shows how to run it against a throwaway folder.
@@ -85,7 +85,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | --- | --- |
 | `beacon init`, `beacon doctor` | Set a repo up; check the setup |
 | `beacon repo list`, `add`, `remove`, `pause`, `resume`, ... | The repos Beacon tracks: add, remove, pause and resume them, see their worktrees, edit what is left out, switch the read gate (`read-gate on\|off`) |
-| `beacon ui` | Opens the page: repos, statistics, the Graph tab. Other computers on the local network can open it read-only, with the second link it prints (the LAN address, same token) ([docs/ui.md](docs/ui.md#on-the-lan)) |
+| `beacon ui` | Opens the page: Activity (calls, sessions, response times, failures), Repos (cards, the index, languages), Graph (2D and 3D), Savings (what `read` kept out of context, the read gate, the baseline, misses and benchmark reports) and Settings. Other computers on the local network can open it read-only, with the second link it prints (the LAN address, same token) ([docs/ui.md](docs/ui.md#on-the-lan)) |
 | `beacon index`, `beacon status [--json]` | Refresh the index for the current worktree; show what it holds (`--json`: version, build, daemon and repo state) |
 | `beacon --version` | The version and the commit the program was built from |
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
@@ -94,7 +94,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | `beacon ledger [--session <id>] [--since <time>] [--json]` | Calls and tokens served, by tool and by session |
 | `beacon impact --changed [--base <rev>] [--json]`, `beacon note --list [--branch] [--since] [--json]` | The change against `HEAD` or any revision, symbol by symbol with users and tests; the repo's notes. With `--json`, the machine-readable answers Dashboard reads ([decision 0050](docs/decisions/0050-json-for-dashboard.md)) |
 | `beacon graph modules\|module\|file\|symbol\|find\|map\|changed ... [--json]` | The current worktree's module, file and symbol graphs: which module imports and uses which, a file's symbols and importers, what a symbol uses and what uses it, every file with its imports, and the files changed against `HEAD` |
-| `beacon stats overview\|activity\|baseline\|bench\|misses [--days N] [--repo R] [--json]` | The figures behind the page's statistics tabs: what Beacon holds, how it was used, the newest baseline, benchmark and misses reports |
+| `beacon stats overview\|activity\|savings\|baseline\|bench\|misses [--days N] [--repo R] [--json]` | The figures behind the page's views: what Beacon holds, how it was used, what `read` sent against the whole files it named (`savings`), the newest baseline, benchmark and misses reports |
 | `beacon misses [--days N] [--repo R] [--logs <dir>]` | From the session logs: searches for names Beacon knows, whole reads of large indexed files, repeat reads, `locate` answers not followed, and how much sessions in tracked repos used Beacon |
 | `beacon baseline`, `beacon bench` | Measure where tokens go in existing session logs; run a task set with the tool off and on |
 | `beacon daemon --stop` | Stops the daemon (the next call starts it again) |
