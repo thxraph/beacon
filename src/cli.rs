@@ -261,14 +261,15 @@ pub enum Command {
         #[command(subcommand)]
         command: RepoCommand,
     },
-    /// Prints what Beacon holds, how it was used, the newest baseline or benchmark results
+    /// Prints what Beacon holds, how it was used, what `read` kept out of context, the newest
+    /// baseline or benchmark results
     Stats {
         #[arg(value_enum)]
         which: Stats,
-        /// The period for `activity`, in whole days ending today; 0 for everything
+        /// The period for `activity` and `savings`, in whole days ending today; 0 for everything
         #[arg(long, default_value_t = 7)]
         days: u32,
-        /// Only this repo's calls (`activity`): a repo's name or a path inside it
+        /// Only this repo's calls (`activity`, `savings`): a repo's name or a path inside it
         #[arg(long)]
         repo: Option<String>,
         /// Print the daemon's JSON answer instead of text
@@ -385,6 +386,9 @@ pub enum Stats {
     Overview,
     /// Calls, tokens and times per tool and day, sessions, and what the hooks saw
     Activity,
+    /// What `read` sent against the whole files it named, per day, repo and tool, and the read
+    /// gate's counts
+    Savings,
     /// The newest `beacon baseline` report's figures
     Baseline,
     /// The newest results of each benchmark suite

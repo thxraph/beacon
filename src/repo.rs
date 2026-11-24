@@ -108,6 +108,24 @@ pub(crate) fn names_known(ops: &Ops, arg: &str) -> Result<bool> {
     })
 }
 
+/// The common dirs of the repos Beacon knows (listed, or in the index), as `repo.list` gives
+/// them, compared with [`same_dir`].
+pub(crate) fn known_dirs(ops: &Ops) -> Result<Vec<String>> {
+    ops.with_inner(|inner| {
+        let cx = Cx {
+            ops,
+            home: ops.home(),
+            cwd: None,
+            inner,
+        };
+        Ok(cx
+            .known(&ops.list()?)?
+            .iter()
+            .map(|d| same_dir(d))
+            .collect())
+    })
+}
+
 /// The `state:` line of `beacon status`.
 pub fn state_line(list: &List, common_dir: &str) -> String {
     match (list.state(common_dir), list.unlisted) {

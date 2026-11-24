@@ -168,16 +168,16 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/registry.rs`: `<home>/repos.toml`, the list of tracked repos: states, the unlisted policy, comment-keeping atomic writes.
 - `src/repo.rs`: the `repo.*` daemon methods behind `beacon repo` and the page, and their text for the command line.
 - `src/ui.rs`: `beacon ui`: the daemon's own HTTP listener on every address, IPv6 and IPv4 (one request per connection; header, time and LAN connection limits), its access rules, the read-only method list for the LAN, the page's API (`daemon`, `fs.list`), and the port and token remembered in `<home>/ui.json` and served again at every daemon start.
-- `src/stats.rs`: the `stats.*` daemon methods behind `beacon stats` and the page's statistics tabs, and their text.
+- `src/stats.rs`: the `stats.*` daemon methods behind `beacon stats` and the page's Activity, Repos and Savings views (`stats.savings`: what `read` sent against the whole files it named, and the read gate's counts), and their text.
 - `src/desktop.rs`: opens the default browser, lists Windows drives, writes a file readable by the user only, binds the page's listener exclusively, the machine's name, its interfaces' addresses and prefixes, the firewall rule `doctor` looks for, and a file's hard-link count (OS-specific).
-- `assets/ui/`: the page: `index.html`, `app.css`, `app.js`, `favicon.svg`, embedded in the binary.
+- `assets/ui/`: the page: `index.html` (the rail and the status bar in `<header>`), `app.css` (the night-sea theme, then the Graph tab's rules), `app.js` (the views Activity, Repos, Savings and Settings, their charts, routing), `favicon.svg`, embedded in the binary (decision 0052).
 - `assets/ui/graph.js`: the page's Graph tab: the `graph.*` answers drawn as SVG (layered module graph, a module's files in groups packed to the canvas, three-column file and symbol views) beside lists, each level's 3D scene with the `2D | 3D` switch, the repo map (3D only) and its impact and changed overlays.
 - `assets/ui/graph3d.js`: the Graph tab's 3D renderer in hand-written WebGL2: draws a scene it is handed (spheres, curved edges with pulses, shells, rings, labels), restyles it, orbit, zoom, picking of nodes, shells and names, the keyboard; knows nothing of the levels.
 
 ### Tests
 
 - `tests/repo.rs`: paused and ignored repos through the daemon, hooks and MCP; each `beacon repo` subcommand; caches after forget and remove.
-- `tests/stats.rs`: the `stats.*` methods against synthetic `state.db` rows, an index, baseline reports and bench results; `beacon stats`.
+- `tests/stats.rs`: the `stats.*` methods against synthetic `state.db` rows (`stats.savings`: totals, days, repos, tools, the read gate, `cli` left out, the period), an index, baseline reports and bench results; `beacon stats`.
 - `tests/ui.rs`: the page and API over raw HTTP: access rules, headers, one full flow, `beacon ui --no-open`, the address kept across daemon restarts, a LAN peer read-only, every method in one of the two lists, the listener's limits, the port shared with nothing, `doctor`'s LAN line.
 - `tests/page/`: the page checks in headless Edge (Node 22, not `cargo test`): `run.js` (the runner), `checks.js`, `lib.js` (scratch home, driver), `gen.js` (synthetic repos), `speed/` (figures only).
 - `tests/page/shots.js`: screenshots of the Graph tab's four 2D levels on the generated `big` repo, to compare a change pixel for pixel (`--sw`); asserts nothing.

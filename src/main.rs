@@ -596,6 +596,7 @@ fn stats(which: Stats, days: u32, repo: Option<String>, json: bool) -> anyhow::R
     let method = match which {
         Stats::Overview => "stats.overview",
         Stats::Activity => "stats.activity",
+        Stats::Savings => "stats.savings",
         Stats::Baseline => "stats.baseline",
         Stats::Bench => "stats.bench",
         Stats::Misses => "stats.misses",

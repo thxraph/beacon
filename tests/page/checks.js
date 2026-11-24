@@ -881,14 +881,15 @@ module.exports = [
     },
   },
   {
-    // The Overview's Languages panel: the parsed languages from the index, and the text-only line
-    // (from a stubbed answer, since the synthetic repos hold only TypeScript and Markdown).
-    name: 'overview languages',
+    // The Repos view's Languages panel (the Overview's until decision 0052): the parsed languages
+    // from the index, and the text-only line (from a stubbed answer, since the synthetic repos
+    // hold only TypeScript and Markdown). An old #overview address shows the Repos view.
+    name: 'repos languages',
     repos: ['small'],
     async run(p, x, h) {
       const langs = () => p.eval(`(() => { const t = [...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Languages'); if (!t) return null; const s = t.closest('section'), f = s.querySelector('.panel-foot');
         return { rows: [...s.querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.textContent)), mono: !!s.querySelector('tbody td .mono'), foot: f ? f.textContent : null }; })()`);
-      await x.open('#overview');
+      await x.open('#repos');
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Languages')`);
       let s = await langs();
       ok(s.rows.map((r) => r[0]).join(',') === 'TypeScript,TSX,JavaScript,Rust,Python,PHP,Shell,SQL,Markdown', 'the nine languages in order: ' + s.rows.map((r) => r[0]).join(','));
@@ -905,31 +906,153 @@ module.exports = [
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Languages')`);
       s = await langs();
       ok(s.foot === 'Text only (lines found by locate, no symbols): py 1,690 · go 3 · … 2 more', 'the text-only line: ' + s.foot);
+      ok(await p.eval(`document.querySelector('.tab[aria-current=page]').dataset.tab`) === 'repos', 'an old #overview address shows the Repos view');
     },
   },
   {
-    // Decision 0048, "The switch": Settings shows the read gate's switch as On and Off beside the
-    // unlisted policy; choosing Off writes it to the repo list, and a repo whose profile sets its
-    // own is named under it.
+    // Decision 0052: one card per repo with its state and figures from repo.list, the tokens never
+    // loaded from stats.savings, and on this machine Pause, Sync, Profile and Remove; the index's
+    // totals from stats.overview under them.
+    name: 'repos cards',
+    repos: ['small'],
+    async run(p, x, h) {
+      await mcp(h, h.dir('small'), 'cards-pagecheck', await reads(h.dir('small'), 2));
+      await x.open('#repos');
+      await p.waitFor(`!!document.querySelector('.repo-card') && [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index')`);
+      const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
+      const [list, sav] = await Promise.all(['repo.list', 'stats.savings'].map((m) => p.eval(`fetch('/api/${m}', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: JSON.stringify({ days: 0 }) }).then((r) => r.json()).then((j) => j.result)`)));
+      const card = await p.eval(`(() => { const c = [...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small'); return { name: c.querySelector('h2').textContent, figs: Object.fromEntries([...c.querySelectorAll('.fig')].map((f) => [f.children[0].textContent, f.children[1].textContent])), never: c.querySelectorAll('.fig')[4].children[1].title,
+        buttons: [...c.querySelectorAll('.btns button')].map((b) => b.textContent), state: c.querySelector('.badge').textContent }; })()`);
+      const r = list.repos.find((y) => y.name === 'small'), never = sav.repos.find((y) => y.repo && y.repo.toLowerCase() === r.repo.toLowerCase());
+      ok(card.name === r.name && card.state === r.state && card.figs['Files indexed'] === r.files.toLocaleString('en-US') && card.figs['Symbols'] === r.symbols.toLocaleString('en-US'),
+        'the card of ' + r.name + ': ' + JSON.stringify(card.figs) + ', ' + card.state);
+      ok(!!never && never.never_loaded > 0 && card.never === never.never_loaded.toLocaleString('en-US') + ' tokens' && card.figs['Tokens never loaded'] !== '-',
+        'tokens never loaded on the card: ' + card.figs['Tokens never loaded'] + ' (' + card.never + ') for ' + (never ? never.never_loaded : 'no row'));
+      ok(card.buttons.join(',') === 'Pause,Sync,Profile,Remove', 'the card\'s buttons on this machine: ' + card.buttons.join(','));
+      ok(await p.eval(`document.getElementById('repo-count').textContent`) === String(list.repos.length), 'the rail counts the repos: ' + await p.eval(`document.getElementById('repo-count').textContent`));
+      await p.eval(`[...[...document.querySelectorAll('.repo-card')].find((q) => q.querySelector('h2').textContent === 'small').querySelectorAll('button')].find((b) => b.textContent === 'Profile').click()`);
+      await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Folders')`);
+      ok(/^#repo\//.test(await x.hash()) && await p.eval(`!!document.querySelector('pre.text')`), 'Profile opens the repo with its profile: ' + (await x.hash()).slice(0, 40));
+      // Audit 15 U4: an answer of stats.overview the page cannot draw leaves the cards and their
+      // buttons, and its error shows in the index's place.
+      await p.eval(`window.__stub['stats.overview'] = () => ({})`);
+      await p.eval(`location.hash = '#repos'`);
+      await p.waitFor(`!!document.querySelector('.repo-card') && [...document.querySelectorAll('p.error')].some((e) => e.textContent)`);
+      const broken = await p.eval(`({ cards: document.querySelectorAll('.repo-card').length, buttons: [...document.querySelectorAll('.repo-card .btns button')].map((b) => b.textContent).slice(0, 4).join(','),
+        error: [...document.querySelectorAll('p.error')].map((e) => e.textContent).find(Boolean), index: [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'The index') })`);
+      ok(broken.cards === list.repos.length && broken.buttons === 'Pause,Sync,Profile,Remove' && !broken.index,
+        'stats.overview failing: ' + broken.cards + ' cards with ' + broken.buttons + ', the error: ' + broken.error);
+    },
+  },
+  {
+    // Decision 0052: the Savings view's figures are stats.savings's for the period the picker
+    // in the status bar chose; the picker keeps the focus; Token use and Benchmark follow.
+    name: 'savings',
+    repos: ['small'],
+    async run(p, x, h) {
+      await mcp(h, h.dir('small'), 'savings-pagecheck', await reads(h.dir('small'), 3));
+      await x.open('#savings');
+      await p.waitFor(`!!document.getElementById('savings-never')`);
+      const tok = /[?&]t=([0-9a-f]+)/.exec(h.url)[1];
+      const savings = (days) => p.eval(`fetch('/api/stats.savings', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Beacon-Token': '${tok}' }, body: JSON.stringify({ days: ${days} }) }).then((r) => r.json()).then((j) => j.result)`);
+      const fmt = (n) => n.toLocaleString('en-US');
+      const shown = () => p.eval(`(() => { const t = [...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Tokens per day').closest('section'); const by = [...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'By repo').closest('section');
+        return { never: document.getElementById('savings-never').title, beam: (document.querySelector('.beam') || {}).ariaLabel || '', days: [...t.querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.textContent)),
+          repo: [...by.querySelectorAll('tbody tr')].map((r) => r.querySelector('.repo-name').textContent), gate: !![...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'The read gate'),
+          pressed: [...document.querySelectorAll('#period button')].filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.textContent) }; })()`);
+      let s = await savings(0), v = await shown();
+      ok(s.totals.never_loaded > 0 && v.never === fmt(s.totals.never_loaded) + ' tokens', 'the hero: ' + v.never + ' for ' + fmt(s.totals.never_loaded));
+      ok(v.beam === 'Whole files named by read calls: ' + fmt(s.totals.whole) + ' tokens. Beacon sent ' + fmt(s.totals.sent) + '; ' + fmt(s.totals.never_loaded) + ' were never loaded.', 'the beam: ' + v.beam);
+      const today = s.per_day[s.per_day.length - 1];
+      ok(v.days.length === s.per_day.length && v.days[0][0] === today.date && v.days[0][1] === fmt(today.sent) && v.days[0][2] === fmt(today.never_loaded) && v.days[0][3] === fmt(today.whole),
+        'the daily table: ' + JSON.stringify(v.days[0]) + ' for ' + JSON.stringify(today));
+      ok(v.repo.join(',') === s.repos.map((r) => r.name || 'outside any repo').join(',') && v.gate, 'by repo: ' + v.repo.join(','));
+      ok(v.pressed.join() === 'Since the first call', 'the period picker starts on: ' + v.pressed.join());
+      await p.eval(`document.getElementById('period-1').focus()`);
+      await p.key('Enter');
+      await p.waitFor(`document.getElementById('period-1') && document.getElementById('period-1').getAttribute('aria-pressed') === 'true' && !!document.getElementById('savings-never')`);
+      await sleep(300);
+      s = await savings(1);
+      v = await shown();
+      ok(v.days.length === 1 && v.never === fmt(s.totals.never_loaded) + ' tokens' && v.pressed.join() === 'Today', 'Today: ' + v.days.length + ' day, ' + v.never);
+      ok(await p.eval(`document.activeElement.id`) === 'period-1', 'the focus stays on the picker: ' + await p.eval(`document.activeElement.id`));
+      ok(await p.eval(`[...document.querySelectorAll('h2.section')].map((q) => q.textContent).join('|')`) === 'Token use in the session logs|Benchmark', 'Token use and Benchmark under the figures');
+      await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Benchmark results') && [...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'What went around Beacon')`);
+      ok(true, 'the baseline, misses and benchmark panels say what to run');
+      await x.click('.panel button.linkish', 'Show as table');
+      ok(await p.eval(`(() => { const t = [...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Tokens per day').closest('section'); return t.querySelector('.chart-box').hidden && !t.querySelector('.table-scroll').hidden; })()`), 'Show as table swaps the chart for its table');
+      ok(await p.eval(`document.getElementById('period').closest('header') !== null && !document.getElementById('period').hidden`), 'the picker sits in the status bar');
+      await p.eval(`location.hash = '#graph'`);
+      await sleep(500);
+      ok(await p.eval(`document.getElementById('period').hidden`), 'the Graph tab has no period picker');
+    },
+  },
+  {
+    // Decision 0052: Activity opens by default with the mockup's charts from stats.activity;
+    // the rail in the order Activity, Repos, Graph, Savings, Settings, reached with Tab, each
+    // link with a visible focus ring; under 860 px the rail stacks above the page.
+    name: 'activity and the rail',
+    repos: ['small'],
+    async run(p, x, h) {
+      await mcp(h, h.dir('small'), 'act-pagecheck', await reads(h.dir('small'), 2));
+      await x.open('');
+      await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Recent sessions')`);
+      const heads = await p.eval(`[...document.querySelectorAll('.panel h2')].map((q) => q.textContent).join('|')`);
+      ok(heads === 'Calls per day|Sessions per day|Response time by tool|Failed calls per day|Per tool|Recent sessions|What still goes around Beacon', 'Activity by default: ' + heads);
+      ok(await p.eval(`document.querySelector('.tab[aria-current=page]').textContent`) === 'Activity', 'the rail marks Activity');
+      const row = await p.eval(`[...[...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Recent sessions').closest('section').querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.textContent)).find((r) => r[0] === 'act-page')`);
+      const title = await p.eval(`[...document.querySelectorAll('td code, th code')].map((c) => c.title).find((t) => t === 'act-pagecheck') || null`);
+      ok(!!row && row[1] === 'small' && title === 'act-pagecheck', 'its own recent session with its repo: ' + JSON.stringify(row) + ', ' + title);
+      ok(await p.eval(`document.querySelectorAll('.chart .col').length`) > 0, 'the charts have bars');
+      // Audit 15 U5: the axes of counts have whole numbers only.
+      const ticks = await p.eval(`[...document.querySelectorAll('.chart text[text-anchor=end]')].map((t) => t.textContent)`);
+      ok(ticks.length > 0 && !ticks.some((t) => /^[0-9]+[.][0-9]+$/.test(t)), 'whole ticks: ' + [...new Set(ticks)].join(' '));
+      await p.eval(`document.activeElement && document.activeElement.blur(); window.scrollTo(0, 0)`);
+      const order = [];
+      for (let i = 0; i < 5; i++) {
+        await p.key('Tab');
+        order.push(await p.eval(`(() => { const a = document.activeElement; return a.textContent.replace(/[0-9]+$/, '').trim() + (getComputedStyle(a).outlineStyle === 'none' ? ' (no ring)' : ''); })()`));
+      }
+      ok(order.join(',') === 'Activity,Repos,Graph,Savings,Settings', 'Tab goes through the rail in order with a focus ring: ' + order.join(','));
+      await p.key('Enter');
+      await p.waitFor(`location.hash === '#settings' && !!document.querySelector('.setting')`);
+      ok(true, 'Enter on Settings opens it');
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 900, deviceScaleFactor: 1, mobile: false });
+      await sleep(400);
+      const st = await p.eval(`(() => { const r = document.querySelector('.rail').getBoundingClientRect(), m = document.getElementById('app').getBoundingClientRect(); return { rail: r.bottom, main: m.top, wide: document.documentElement.scrollWidth > innerWidth }; })()`);
+      ok(st.rail <= st.main && !st.wide, 'at 800 px the rail is above the page: ' + JSON.stringify(st));
+      // Audit 15 U5: opened on the Graph tab, the rail counts the repos too.
+      await x.open('#graph');
+      await p.waitFor(`document.getElementById('repo-count').textContent !== ''`, 15000).catch(() => {});
+      ok(await p.eval(`document.getElementById('repo-count').textContent`) !== '', 'opened on #graph, the rail counts the repos: ' + await p.eval(`document.getElementById('repo-count').textContent`));
+    },
+  },
+  {
+    // Decision 0048, "The switch": Settings shows the read gate's switch beside the unlisted
+    // policy (decision 0052: the mockup's layout); switching it off writes it to the repo list and
+    // keeps the focus on it, and a repo whose profile sets its own is named under it.
     name: 'settings read gate',
     repos: ['small'],
     async run(p, x, h) {
       const prof = path.join(h.home, 'profiles', 'small.toml'), orig = fs.readFileSync(prof);
-      const checked = `(() => { const n = document.querySelector('input[name=read-gate]:checked'); return n ? n.value : null; })()`;
+      const checked = `(() => { const n = document.getElementById('read-gate'); return n ? n.getAttribute('aria-checked') : null; })()`;
       const said = () => h.beacon('repo', 'read-gate');
       try {
         fs.appendFileSync(prof, '\n[hooks]\nread_gate = true\n');
         await x.open('#settings');
-        await p.waitFor(`!!document.getElementById('read-gate-on')`);
-        ok(await p.eval(checked) === 'on', 'the read gate starts on: ' + await p.eval(checked));
-        const foot = await p.eval(`[...document.querySelectorAll('.panel')].find((q) => q.querySelector('h2').textContent === 'Read gate').querySelector('p.secondary').textContent`);
+        await p.waitFor(`!!document.getElementById('read-gate')`);
+        ok(await p.eval(checked) === 'true', 'the read gate starts on: ' + await p.eval(checked));
+        const foot = await p.eval(`[...document.querySelectorAll('.setting')].find((q) => q.querySelector('h2').textContent === 'Read gate').querySelector('p.overrides').textContent`);
         ok(foot === 'Set by their profile ([hooks] read_gate): small on.', 'the repo that sets its own: ' + foot);
-        await p.eval(`document.getElementById('read-gate-off').click()`);
-        await p.waitFor(`(() => { const n = document.querySelector('input[name=read-gate]:checked'); return !!n && n.value === 'off'; })()`);
-        ok(/^read gate: off {2}\(/.test(said()), 'Off written to the list: ' + said());
-        await p.eval(`document.getElementById('read-gate-on').click()`);
-        await p.waitFor(`(() => { const n = document.querySelector('input[name=read-gate]:checked'); return !!n && n.value === 'on'; })()`);
+        await p.eval(`document.getElementById('read-gate').focus()`);
+        await p.key(' ');
+        await p.waitFor(`(() => { const n = document.getElementById('read-gate'); return !!n && n.getAttribute('aria-checked') === 'false'; })()`);
+        ok(/^read gate: off {2}\(/.test(said()) && await p.eval(`document.activeElement.id`) === 'read-gate', 'Off written to the list, the focus kept: ' + said());
+        await p.eval(`document.getElementById('read-gate').click()`);
+        await p.waitFor(`(() => { const n = document.getElementById('read-gate'); return !!n && n.getAttribute('aria-checked') === 'true'; })()`);
         ok(/^read gate: on {2}\(/.test(said()), 'On again: ' + said());
+        const pressed = await p.eval(`[...document.querySelectorAll('.seg2 button')].map((b) => b.textContent + ':' + b.getAttribute('aria-pressed')).join(',')`);
+        ok(pressed === 'Track:true,Ignore:false', 'the unlisted policy as Track and Ignore: ' + pressed);
       } finally { fs.writeFileSync(prof, orig); }
     },
   },
@@ -948,36 +1071,47 @@ module.exports = [
       }
       const base = ip ? h.url.replace('127.0.0.1', ip) : h.url;
       const R = h.repo('big');
-      const WRITE = ['Add folder', 'Check folder', 'Track', 'Pause', 'Resume', 'Remove', 'Sync now', 'Forget', 'Leave out of search', 'Never index', 'Include again', 'Add pattern'];
-      const writes = () => p.eval(`[...document.querySelectorAll('button, input[type=radio]')].map((b) => b.textContent || b.type).filter((t) => ${JSON.stringify(WRITE.concat(['radio']))}.includes(t))`);
-      const heading = (t) => `[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === ${JSON.stringify(t)})`;
+      const WRITE = ['Add folder', 'Check folder', 'Track', 'Ignore', 'Pause', 'Resume', 'Remove', 'Sync', 'Sync now', 'Forget', 'Leave out of search', 'Never index', 'Include again', 'Add pattern', 'Copy LAN link'];
+      const writes = () => p.eval(`[...document.querySelectorAll('button, input[type=radio]')].map((b) => b.getAttribute('role') === 'switch' ? 'switch' : b.textContent || b.type).filter((t) => ${JSON.stringify(WRITE.concat(['radio', 'switch']))}.includes(t))`);
+      const heading = (t) => `[...document.querySelectorAll('.panel h2, .setting h2')].some((q) => q.textContent === ${JSON.stringify(t)})`;
       const errors = () => p.eval(`[...document.querySelectorAll('p.error')].map((e) => e.textContent).filter(Boolean)`);
       const to = async (hash, ready) => { await p.eval('location.hash = ' + JSON.stringify(hash)); await p.waitFor(ready, 60000); };
 
+      await mcp(h, h.dir('big'), 'lan-pagecheck', await reads(h.dir('big'), 2));
       await p.go(base + '#repos');
-      await p.waitFor(`!!document.querySelector('main table tbody tr')`);
+      await p.waitFor(`!!document.querySelector('.repo-card') && ${heading('Languages')}`);
       const said = await p.eval(`document.getElementById('access').textContent`);
-      ok(/^Read-only: open the page on .+ to change things\.$/.test(said), 'the header says it once: ' + said);
+      ok(/^Read-only: open the page on .+ to change things\.$/.test(said), 'the status bar says it once: ' + said);
       let w = await writes();
-      ok(!w.length, 'Repos: no control that changes something' + (w.length ? ': ' + w.join(', ') : ''));
-      await x.click('main table button.link', 'big');
+      ok(!w.length && !(await p.eval(`[...document.querySelectorAll('.repo-card button')].some((b) => b.textContent === 'Profile')`)), 'Repos: no control that changes something' + (w.length ? ': ' + w.join(', ') : ''));
+      await x.click('.repo-card button.link', 'big');
       await p.waitFor(`${heading('Folders')} && !!document.querySelector('.crumbs')`);
       w = await writes();
       ok(!w.length && !(await p.eval(heading('Patterns'))), 'a repo: no Sync now, Forget, folder buttons or Patterns' + (w.length ? ': ' + w.join(', ') : ''));
-      await to('#settings', heading('Unlisted repos') + ' && ' + heading('Read gate'));
+      await to('#settings', heading('Repos that aren\'t listed') + ' && ' + heading('Read gate'));
       w = await writes();
-      ok(!w.length, 'Settings: the policy and the read gate as sentences, no choice' + (w.length ? ': ' + w.join(', ') : ''));
+      ok(!w.length, 'Settings: the policy and the read gate as sentences, no switch or choice' + (w.length ? ': ' + w.join(', ') : ''));
 
       // Activity: every period and the repo filter.
       await to('#activity', heading('Per tool'));
       for (const label of ['Today', '30 days', 'All', '7 days']) {
-        await x.click('.seg button', label);
-        await p.waitFor(`(() => { const b = [...document.querySelectorAll('.seg button')].find((q) => q.textContent === ${JSON.stringify(label)}); return b && b.getAttribute('aria-pressed') === 'true'; })() && ${heading('Per tool')}`);
+        await x.click('#period button', label);
+        await p.waitFor(`(() => { const b = [...document.querySelectorAll('#period button')].find((q) => q.textContent === ${JSON.stringify(label)}); return b && b.getAttribute('aria-pressed') === 'true'; })() && ${heading('Per tool')}`);
       }
       await p.eval(`(() => { const s = document.getElementById('activity-repo'); s.value = s.options[1].value; s.dispatchEvent(new Event('change')); })()`);
       await p.waitFor(`document.getElementById('activity-repo').value !== '' && ${heading('Per tool')}`);
       let e = await errors();
       ok(!e.length, 'Activity draws for each period and a repo' + (e.length ? ': ' + e.join(' | ') : ''));
+
+      // Savings: the figures, the read gate and the reports, for each period, with nothing to change.
+      await to('#savings', `!!document.getElementById('savings-never') && ${heading('The read gate')} && ${heading('Benchmark results')}`);
+      for (const label of ['Today', '7 days', 'Since the first call']) {
+        await x.click('#period button', label);
+        await p.waitFor(`(() => { const b = [...document.querySelectorAll('#period button')].find((q) => q.textContent === ${JSON.stringify(label)}); return b && b.getAttribute('aria-pressed') === 'true'; })() && !!document.getElementById('savings-never')`);
+      }
+      e = await errors();
+      w = await writes();
+      ok(!e.length && !w.length && await p.eval(`document.getElementById('savings-never').title !== '0 tokens'`), 'Savings draws its figures for each period, no control' + (e.length || w.length ? ': ' + e.concat(w).join(' | ') : ''));
 
       // Graph: the map with Changed (a changed file) and Impact, each level, and 2D.
       const f = path.join(h.dir('big'), 'src/modules/core/hooks/hooks1.ts'), orig = fs.readFileSync(f);
@@ -1011,15 +1145,52 @@ module.exports = [
       e = await errors();
       ok(!e.length, 'Graph: the map, every level and 2D drawn' + (e.length ? ': ' + e.join(' | ') : ''));
 
-      // This machine keeps every control, and the header offers the LAN address.
+      // This machine keeps every control, and the status bar offers the LAN address.
       await p.go(h.url + '#repos');
-      await p.waitFor(`!!document.querySelector('main table tbody tr')`);
+      await p.waitFor(`!!document.querySelector('.repo-card')`);
       const access = await p.eval(`document.getElementById('access').textContent`);
       ok((await writes()).includes('Add folder') && (ip ? access.startsWith('On the LAN, read-only: http://' + ip + ':') && !/t=/.test(access) : access === ''),
         'this machine: Add folder, and the LAN address without its token: ' + access);
     },
   },
 ];
+
+// The tool calls of a Claude Code session: `beacon serve --mcp` in the repo `dir` with the session
+// id `session`, one `tools/call` per [tool, arguments]; resolves once every answer came and the
+// process ended. The command line's own calls are session `cli`, which Savings leaves out.
+function mcp(h, dir, session, calls) {
+  return new Promise((res, rej) => {
+    const env = Object.assign({}, process.env, { BEACON_HOME: h.home, CLAUDE_CODE_SESSION_ID: session });
+    delete env.CLAUDE_PROJECT_DIR;
+    const child = require('child_process').spawn(h.exe, ['serve', '--mcp'], { cwd: dir, env, stdio: ['pipe', 'pipe', 'ignore'] });
+    const send = (o) => child.stdin.write(JSON.stringify(Object.assign({ jsonrpc: '2.0' }, o)) + EOL);
+    let buf = '', answers = 0;
+    child.stdout.on('data', (d) => {
+      buf += d;
+      for (let i = buf.indexOf(EOL); i >= 0; i = buf.indexOf(EOL)) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (!line.trim()) continue;
+        answers++;
+        if (answers === 1) {
+          send({ method: 'notifications/initialized' });
+          calls.forEach(([name, args], k) => send({ id: k + 2, method: 'tools/call', params: { name, arguments: args } }));
+        }
+        if (answers === calls.length + 1) child.stdin.end();
+      }
+    });
+    child.on('error', rej);
+    child.on('exit', (code) => (answers === calls.length + 1 ? res() : rej(new Error('serve --mcp ended (' + code + ') after ' + answers + ' answers'))));
+    send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'page-checks', version: '0' } } });
+  });
+}
+
+// `read` calls of the first lines of the first `n` code files of a synthetic repo.
+async function reads(dir, n) {
+  const files = require('child_process').execFileSync('git', ['ls-files', 'src/modules'], { cwd: dir }).toString().trim().split(EOL)
+    .filter((f) => !/__tests__/.test(f)).slice(0, n);
+  return files.map((f) => ['read', { target: f + ':1-2' }]);
+}
 
 // The machine's LAN address as the daemon finds it (the source of its route out), or null.
 function lanAddress() {

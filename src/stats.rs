@@ -1,7 +1,7 @@
-//! The daemon methods behind `beacon stats` and the page's statistics tabs: what Beacon holds
-//! (`stats.overview`), how it was used (`stats.activity`), the newest baseline
-//! (`stats.baseline`), the newest benchmark results (`stats.bench`) and the misses reports
-//! (`stats.misses`). Each answers JSON from
+//! The daemon methods behind `beacon stats` and the page's statistics views: what Beacon holds
+//! (`stats.overview`), how it was used (`stats.activity`), what `read` kept out of context
+//! (`stats.savings`), the newest baseline (`stats.baseline`), the newest benchmark results
+//! (`stats.bench`) and the misses reports (`stats.misses`). Each answers JSON from
 //! data Beacon already records; `render` turns it into the command's text. See docs/ui.md.
 
 use crate::hook::Served;
@@ -13,13 +13,14 @@ use crate::store;
 use anyhow::{Context, Result, bail};
 use rusqlite::params;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The daemon methods of this module.
 pub const METHODS: &[&str] = &[
     "stats.overview",
     "stats.activity",
+    "stats.savings",
     "stats.baseline",
     "stats.bench",
     "stats.misses",
@@ -34,6 +35,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     match method {
         "stats.overview" => overview(ops),
         "stats.activity" => activity(ops, params),
+        "stats.savings" => savings(ops, params),
         "stats.baseline" => baseline(ops.home()),
         "stats.bench" => bench(ops.home()),
         "stats.misses" => misses(ops.home()),
@@ -41,10 +43,11 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     }
 }
 
-/// The daemon's version, pid, uptime and home folder.
+/// The daemon's version, build (the git commit it was built from), pid, uptime and home folder.
 pub(crate) fn daemon_info(ops: &Ops) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "build": env!("BEACON_BUILD"),
         "pid": std::process::id(),
         "uptime_seconds": ops.started.elapsed().as_secs(),
         "home": ops.home().to_string_lossy(),
@@ -365,7 +368,9 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
                 "tokens": t.tokens,
                 "bytes": t.bytes,
                 "median_ms": percentile(t.millis.clone(), 50),
+                "p90_ms": percentile(t.millis.clone(), 90),
                 "p95_ms": percentile(t.millis.clone(), 95),
+                "p99_ms": percentile(t.millis.clone(), 99),
                 "failed": t.failed,
             })
         })
@@ -380,11 +385,30 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
     };
     let mut per_day: BTreeMap<i64, BTreeMap<String, (u64, u64)>> =
         (first..=today).map(|d| (d, BTreeMap::new())).collect();
+    let mut failed: HashMap<i64, u64> = HashMap::new();
     for r in &rows {
-        if let Some(d) = per_day.get_mut(&day(r.time, offset)) {
-            let e = d.entry(r.tool.clone()).or_default();
+        let d = day(r.time, offset);
+        if let Some(tools) = per_day.get_mut(&d) {
+            let e = tools.entry(r.tool.clone()).or_default();
             e.0 += 1;
             e.1 += r.tokens;
+            *failed.entry(d).or_default() += u64::from(!r.ok);
+        }
+    }
+    // The sessions that called a Beacon tool each day; the command line's calls are no session.
+    let mut sessions: HashMap<i64, HashSet<String>> = HashMap::new();
+    if let Some(s) = state
+        && s.has_table("ledger")?
+    {
+        let mut stmt = s.conn().prepare(
+            "SELECT time, session FROM ledger
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND session != 'cli'",
+        )?;
+        for row in stmt.query_map(params![since, repo], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (t, session) = row?;
+            sessions.entry(day(t, offset)).or_default().insert(session);
         }
     }
     let per_day: Vec<Value> = per_day
@@ -394,7 +418,12 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
                 .into_iter()
                 .map(|(t, (calls, tokens))| (t, json!({"calls": calls, "tokens": tokens})))
                 .collect();
-            json!({"date": date(d), "tools": tools})
+            json!({
+                "date": date(d),
+                "tools": tools,
+                "failed": failed.get(&d).copied().unwrap_or(0),
+                "sessions": sessions.get(&d).map_or(0, HashSet::len),
+            })
         })
         .collect();
 
@@ -421,15 +450,45 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
         ),
         _ => (0, Vec::new()),
     };
+    // The repo of each session's latest call in the period, in one query; none when that call
+    // failed before a repo was found.
+    let mut latest: HashMap<String, Option<String>> = HashMap::new();
+    if let Some(s) = state
+        && !recent.is_empty()
+    {
+        let mut stmt = s.conn().prepare(
+            "SELECT l.session, l.repo FROM ledger l JOIN (SELECT MAX(id) AS id FROM ledger
+                 WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND session != 'cli'
+                 GROUP BY session) m ON l.id = m.id",
+        )?;
+        for row in stmt.query_map(params![since, repo], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })? {
+            let (session, dir) = row?;
+            latest.insert(session, dir);
+        }
+    }
+    let known = listed_filter(ops, params)?;
     let recent: Vec<Value> = recent
         .into_iter()
         .map(|s| {
+            let dir = latest.get(&s.session).cloned().flatten();
+            let (dir, name) = match dir {
+                Some(d) if !shown(&known, &d) => (None, Some(NOT_LISTED.to_string())),
+                Some(d) => {
+                    let name = crate::repo::name_of_dir(home, &d);
+                    (Some(d), Some(name))
+                }
+                None => (None, None),
+            };
             json!({
                 "session": s.session,
                 "first": s.first,
                 "last": s.last,
                 "calls": s.calls,
                 "tokens": s.tokens,
+                "repo": dir,
+                "name": name,
             })
         })
         .collect();
@@ -559,6 +618,265 @@ fn no_hooks(ever: bool) -> Value {
         "The hooks have recorded nothing: they are not installed (`beacon init` installs them), or no session has run since."
     };
     json!({"recorded": false, "reason": reason})
+}
+
+/// The name a LAN peer gets for a repo Beacon no longer knows, in place of its name and path.
+pub const NOT_LISTED: &str = "a repo not in the list";
+
+/// With `listed_only` (which the page's listener sets for another computer, and only for one;
+/// audit 15 U2), the repos Beacon knows (listed, or in the index) as `repo.list` gives them;
+/// `None` otherwise. Ledger rows outlive a removed repo, and a LAN peer is shown only repos it
+/// could name (decision 0043), as the hooks panel keeps to its scope.
+fn listed_filter(ops: &Ops, params: &Value) -> Result<Option<HashSet<String>>> {
+    if params["listed_only"].as_bool() != Some(true) {
+        return Ok(None);
+    }
+    Ok(Some(crate::repo::known_dirs(ops)?.into_iter().collect()))
+}
+
+/// Whether the stored repo `dir` may be shown by its path and name.
+fn shown(known: &Option<HashSet<String>>, dir: &str) -> bool {
+    known.as_ref().is_none_or(|k| k.contains(&same_dir(dir)))
+}
+
+/// What `read` sent against the whole files its targets named, in tokens (bytes / 4), and what
+/// never loaded: each row's whole files less what it sent, never below zero, summed (audit 15
+/// U1), so a total is the sum of its days and of its repos, and a read whose answer outgrew its
+/// files (a failed read has `full_bytes` 0) counts 0 rather than eating other reads' figure.
+#[derive(Default, Clone, Copy)]
+struct Kept {
+    sent: u64,
+    whole: u64,
+    never: u64,
+}
+
+impl Kept {
+    fn add(&mut self, sent: u64, whole: u64) {
+        self.sent += sent;
+        self.whole += whole;
+        self.never += whole.saturating_sub(sent);
+    }
+
+    fn json(self) -> Value {
+        json!({
+            "sent": self.sent,
+            "whole": self.whole,
+            "never_loaded": self.never,
+        })
+    }
+}
+
+/// Where `stats.savings` puts a ledger row's repo: the stored common dir (none for a call that
+/// failed before a repo was found), or, for a LAN peer, one row for every repo no longer known.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RepoRow {
+    Dir(Option<String>),
+    NotListed,
+}
+
+/// One repo's part of `stats.savings`.
+#[derive(Default)]
+struct RepoKept {
+    sessions: BTreeSet<String>,
+    calls: u64,
+    tokens: u64,
+    kept: Kept,
+}
+
+/// The read gate's actions in the hooks' `touch` rows (decision 0048), by the key
+/// `stats.savings` gives each count under.
+const GATE_ACTIONS: [(&str, &str); 4] = [
+    ("gate-whole", "whole"),
+    ("gate-then-ranged", "then_ranged"),
+    ("gate-then-whole", "then_whole"),
+    ("gate-repeat", "repeat"),
+];
+
+/// `stats.savings`: for the period (`days` as `stats.activity` takes it, 0 from the first
+/// call) and optionally one `repo`, what `read` sent against the whole files it named (the
+/// ledger's `full_bytes`; only rows that recorded them), in total, per day, per repo, and every
+/// tool's calls and tokens; and the read gate's counts from the hooks' rows. The command line's
+/// calls (session `cli`) are left out, as the ledger leaves them out of its sessions. A `read`
+/// row's whole files are its `full_bytes` / 4 rounded up, as its answer's tokens are; "never
+/// loaded" is each row's whole files less what it sent, never below zero, summed (`Kept`). For a
+/// LAN peer (`listed_only`) the repos Beacon no longer knows are one row, `NOT_LISTED`, with no
+/// path. An upper bound, not a measured saving: an agent might have read a range anyway.
+fn savings(ops: &Ops, params: &Value) -> Result<Value> {
+    let home = ops.home();
+    let days = params["days"].as_u64().unwrap_or(7);
+    let (zone, offset) = day_offset();
+    let now = crate::note::now();
+    let since = period_start(now, days, offset);
+    // Read-only on the side, as `stats.activity` (decision 0030).
+    let state = State::open_read_only(&home.join("state.db"))?;
+    let state = state.as_ref();
+    let repo = match params["repo"].as_str().filter(|r| !r.is_empty()) {
+        Some(arg) => Some(repo_key(ops, state, params["cwd"].as_str(), arg)?),
+        None => None,
+    };
+    let repo = repo.as_deref();
+    let known = listed_filter(ops, params)?;
+
+    let mut first = None;
+    let mut totals = Kept::default();
+    let mut repo_dirs: BTreeSet<String> = BTreeSet::new();
+    let (mut calls, mut tokens) = (0u64, 0u64);
+    let mut sessions: BTreeSet<String> = BTreeSet::new();
+    let mut per_day: BTreeMap<i64, Kept> = BTreeMap::new();
+    let mut per_repo: BTreeMap<RepoRow, RepoKept> = BTreeMap::new();
+    let mut per_tool: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    if let Some(s) = state
+        && s.has_table("ledger")?
+    {
+        first = s.conn().query_row(
+            "SELECT MIN(time) FROM ledger WHERE session != 'cli' AND (?1 IS NULL OR repo = ?1)",
+            params![repo],
+            |r| r.get::<_, Option<i64>>(0),
+        )?;
+        // A file from before state step 5 has no `full_bytes`.
+        let has_full: bool = s.conn().query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('ledger') WHERE name = 'full_bytes'",
+            [],
+            |r| r.get(0),
+        )?;
+        let sql = format!(
+            "SELECT time, session, repo, tool, tokens, {} FROM ledger
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND session != 'cli'",
+            if has_full { "full_bytes" } else { "NULL" }
+        );
+        let mut stmt = s.conn().prepare(&sql)?;
+        let rows = stmt.query_map(params![since, repo], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? as u64,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (time, session, dir, tool, t, full) = row?;
+            calls += 1;
+            tokens += t;
+            let tool_row = per_tool.entry(tool.clone()).or_default();
+            tool_row.0 += 1;
+            tool_row.1 += t;
+            let key = match dir {
+                Some(d) if !shown(&known, &d) => {
+                    repo_dirs.insert(same_dir(&d));
+                    RepoRow::NotListed
+                }
+                Some(d) => {
+                    repo_dirs.insert(same_dir(&d));
+                    RepoRow::Dir(Some(d))
+                }
+                None => RepoRow::Dir(None),
+            };
+            let r = per_repo.entry(key).or_default();
+            r.calls += 1;
+            r.tokens += t;
+            r.sessions.insert(session.clone());
+            sessions.insert(session);
+            if let (true, Some(full)) = (tool == "read", full) {
+                let whole = (full.max(0) as u64).div_ceil(4);
+                totals.add(t, whole);
+                r.kept.add(t, whole);
+                per_day.entry(day(time, offset)).or_default().add(t, whole);
+            }
+        }
+    }
+
+    let today = day(now, offset);
+    let start = match (days, first) {
+        (0, Some(t)) => day(t, offset).min(today),
+        (0, None) => today,
+        _ => day(since, offset),
+    };
+    let per_day: Vec<Value> = (start..=today)
+        .map(|d| {
+            let mut v = per_day.get(&d).copied().unwrap_or_default().json();
+            v["date"] = json!(date(d));
+            v
+        })
+        .collect();
+    let repos_count = repo_dirs.len();
+    let mut repos: Vec<(u64, String, Value)> = per_repo
+        .into_iter()
+        .map(|(key, r)| {
+            let (dir, name) = match key {
+                RepoRow::Dir(dir) => {
+                    let name = dir.as_deref().map(|d| crate::repo::name_of_dir(home, d));
+                    (dir, name)
+                }
+                RepoRow::NotListed => (None, Some(NOT_LISTED.to_string())),
+            };
+            let never = r.kept.never;
+            let mut v = r.kept.json();
+            v["repo"] = json!(dir);
+            v["name"] = json!(name);
+            v["sessions"] = json!(r.sessions.len());
+            v["calls"] = json!(r.calls);
+            v["tokens"] = json!(r.tokens);
+            (never, name.unwrap_or_default(), v)
+        })
+        .collect();
+    repos.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut tools: Vec<(String, (u64, u64))> = per_tool.into_iter().collect();
+    tools.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+
+    let mut gate = json!({"first": null});
+    for (_, key) in GATE_ACTIONS {
+        gate[key] = json!(0);
+    }
+    if let Some(s) = state
+        && s.has_table("touch")?
+    {
+        let actions = GATE_ACTIONS.map(|(a, _)| a);
+        let list = actions.map(|a| format!("'{a}'")).join(", ");
+        gate["first"] = json!(s.conn().query_row(
+            &format!(
+                "SELECT MIN(time) FROM touch WHERE action IN ({list}) AND (?1 IS NULL OR repo = ?1)"
+            ),
+            params![repo],
+            |r| r.get::<_, Option<i64>>(0),
+        )?);
+        let mut stmt = s.conn().prepare(&format!(
+            "SELECT action, COUNT(*) FROM touch
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action IN ({list}) GROUP BY action"
+        ))?;
+        for row in stmt.query_map(params![since, repo], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (action, count) = row?;
+            if let Some((_, key)) = GATE_ACTIONS.iter().find(|(a, _)| *a == action) {
+                gate[*key] = json!(count);
+            }
+        }
+    }
+
+    let mut total = totals.json();
+    total["calls"] = json!(calls);
+    total["tokens"] = json!(tokens);
+    total["sessions"] = json!(sessions.len());
+    total["repos"] = json!(repos_count);
+    Ok(json!({
+        "days": days,
+        "since": since,
+        "now": now,
+        "first": first,
+        "zone": zone,
+        "utc_offset_seconds": offset,
+        "repo": repo.map(|r| json!({"repo": r, "name": crate::repo::name_of_dir(home, r)})),
+        "totals": total,
+        "per_day": per_day,
+        "repos": repos.into_iter().map(|r| r.2).collect::<Vec<_>>(),
+        "tools": tools
+            .into_iter()
+            .map(|(tool, (calls, tokens))| json!({"tool": tool, "calls": calls, "tokens": tokens}))
+            .collect::<Vec<_>>(),
+        "gate": gate,
+    }))
 }
 
 /// The files in `dir` named `<prefix><YYYY-MM-DD><ext>` with their dates, newest first; any
@@ -1043,6 +1361,102 @@ pub fn render(method: &str, v: &Value) -> String {
                     );
                 }
             }
+        }
+        "stats.savings" => {
+            let period = match v["days"].as_u64() {
+                Some(0) => "since the first call".to_string(),
+                Some(1) => "today".to_string(),
+                Some(d) => format!("in the last {d} days"),
+                None => String::new(),
+            };
+            let repo = v["repo"]["name"]
+                .as_str()
+                .map_or(String::new(), |r| format!(" in {r}"));
+            let t = &v["totals"];
+            let whole = t["whole"].as_u64().unwrap_or(0);
+            let never = t["never_loaded"].as_u64().unwrap_or(0);
+            o.push_str(&format!(
+                "read sent {} tokens against {} in the whole files it named: {} never loaded ({} of the whole files){repo} {period} (days cut in {} time)\n",
+                num(&t["sent"]),
+                n(whole),
+                n(never),
+                pct(never, whole),
+                v["zone"].as_str().unwrap_or_default()
+            ));
+            o.push_str(&format!(
+                "all tools: {} calls, {} tokens sent; {} sessions in {} repos (command-line calls not counted)\n",
+                num(&t["calls"]),
+                num(&t["tokens"]),
+                num(&t["sessions"]),
+                num(&t["repos"])
+            ));
+            o.push_str(
+                "an upper bound at 4 bytes a token, `read` only: an agent might have read a range anyway\n\n",
+            );
+            table(
+                &mut o,
+                &["date", "sent", "never loaded", "whole files"],
+                arr(&v["per_day"])
+                    .iter()
+                    .map(|d| {
+                        vec![
+                            d["date"].as_str().unwrap_or_default().to_string(),
+                            num(&d["sent"]),
+                            num(&d["never_loaded"]),
+                            num(&d["whole"]),
+                        ]
+                    })
+                    .collect(),
+            );
+            let repos = arr(&v["repos"]);
+            if !repos.is_empty() {
+                table(
+                    &mut o,
+                    &[
+                        "repo",
+                        "sessions",
+                        "calls",
+                        "tokens",
+                        "read sent",
+                        "never loaded",
+                    ],
+                    repos
+                        .iter()
+                        .map(|r| {
+                            vec![
+                                r["name"].as_str().unwrap_or("(no repo)").to_string(),
+                                num(&r["sessions"]),
+                                num(&r["calls"]),
+                                num(&r["tokens"]),
+                                num(&r["sent"]),
+                                num(&r["never_loaded"]),
+                            ]
+                        })
+                        .collect(),
+                );
+                table(
+                    &mut o,
+                    &["tool", "calls", "tokens"],
+                    arr(&v["tools"])
+                        .iter()
+                        .map(|t| {
+                            vec![
+                                t["tool"].as_str().unwrap_or_default().to_string(),
+                                num(&t["calls"]),
+                                num(&t["tokens"]),
+                            ]
+                        })
+                        .collect(),
+                );
+            }
+            let g = &v["gate"];
+            o.push_str(&format!(
+                "read gate: {} whole reads held back, then {} read a range and {} the whole file; {} repeat reads held back",
+                num(&g["whole"]),
+                num(&g["then_ranged"]),
+                num(&g["then_whole"]),
+                num(&g["repeat"])
+            ));
         }
         "stats.baseline" => {
             let Some(r) = v["report"].as_object() else {
