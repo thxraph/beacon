@@ -21,7 +21,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
 - `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process; on Windows outside the caller's job (breakaway, else through WMI), inside it only when both fail.
 - `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first (in the user's own home only from the same program file); stops it.
-- `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, the refresh that holds the store's lock only for its writes, one at a time per worktree (decision 0060), the background thread that walks for untracked files and prunes after the answers, each worktree's profile and modules kept in memory, and the ledger row per call.
+- `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, the refresh that holds the store's lock only for its writes, one at a time per worktree (decision 0060), the answers on snapshots of read connections without the lock, keeping what they work out only for the state they read (decision 0062), the background thread that walks for untracked files and prunes after the answers, each worktree's profile and modules kept in memory, and the ledger row per call.
 - `src/trace.rs`: the daemon's per-request timing lines: written for every request of 250 ms or more, and for every request with `BEACON_TRACE=1`.
 
 ### Tests
@@ -35,7 +35,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 - `src/git.rs`: finds a worktree and reads its index entries, working-tree changes and blobs through `gix`, read-only.
 - `src/filekind.rs`: classifies a path as code, test, docs, config, migration, generated or other.
-- `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view).
+- `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view), what it keeps in memory (change counters, file lists, symbols), shared by the writer and the read-only snapshots answers run on (decision 0062).
 - `src/store/sync.rs`: brings one worktree's view and the blob table up to date with git in one transaction, in three steps: a plan read from the store, a scan of git and the disk without it, and the write when the store still holds what the plan read.
 - `src/store/prune.rs`: removes worktrees whose folder is gone and blobs no view references, with what was derived from them.
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.

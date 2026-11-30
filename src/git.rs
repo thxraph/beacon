@@ -655,6 +655,11 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// The root of the worktree this reader was opened on, as its [`Checkout`] gives it.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Reads a blob from the object database.
     pub fn blob(&self, hash: &Hash) -> Result<Vec<u8>> {
         let id = gix::ObjectId::try_from(&hash[..])?;

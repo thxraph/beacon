@@ -743,28 +743,26 @@ impl<T> Default for Cache<T> {
 }
 
 impl<T> Cache<T> {
-    /// The graph of `root` built from `view`, built now if there is none or it is of another
-    /// view; keeps at most `KEEP`, dropping the least recently used.
-    pub fn get(
-        &mut self,
-        root: &str,
-        view: u64,
-        build: impl FnOnce() -> Result<T>,
-    ) -> Result<Arc<T>> {
-        if let Some(i) = self.entries.iter().position(|(r, _, _)| r == root) {
-            let entry = self.entries.remove(i);
-            if entry.1 == view {
-                let g = entry.2.clone();
-                self.entries.push(entry);
-                return Ok(g);
-            }
-        }
-        let g = Arc::new(build()?);
-        self.entries.push((root.to_string(), view, g.clone()));
+    /// The graph of `root` built from `view`, now the most recently used, if there is one.
+    pub fn peek(&mut self, root: &str, view: u64) -> Option<Arc<T>> {
+        let i = self
+            .entries
+            .iter()
+            .position(|(r, v, _)| r == root && *v == view)?;
+        let entry = self.entries.remove(i);
+        let g = entry.2.clone();
+        self.entries.push(entry);
+        Some(g)
+    }
+
+    /// Keeps `g` as the graph of `root` built from `view`, in place of any other of `root`;
+    /// keeps at most `KEEP`, dropping the least recently used.
+    pub fn put(&mut self, root: &str, view: u64, g: Arc<T>) {
+        self.forget(root);
+        self.entries.push((root.to_string(), view, g));
         if self.entries.len() > KEEP {
             self.entries.remove(0);
         }
-        Ok(g)
     }
 
     pub fn forget(&mut self, root: &str) {
