@@ -534,3 +534,134 @@ fn trace_of_sync_with_ignored_and_untracked_trees() {
         }
     }
 }
+
+/// One Rust file: a struct, an `impl` with two methods, a function, two `use`s and a test
+/// module.
+fn rs_file(i: usize) -> String {
+    let (v, n) = (VERBS[i % 10], NOUNS[(i / 10) % 10]);
+    format!(
+        "use crate::m{}::{n}Store;\nuse std::collections::HashMap;\n\n\
+         /// The {n} kept for {v}.\npub struct {n}{i} {{\n    pub id: u64,\n    \
+         pub seen: HashMap<u64, String>,\n}}\n\n\
+         impl {n}{i} {{\n    pub fn {v}(&self) -> u64 {{\n        self.id * 2\n    }}\n\n    \
+         pub fn label(&self) -> String {{\n        format!(\"{n}-{{}}\", self.id)\n    }}\n}}\n\n\
+         /// {v} one {n}.\npub fn {v}_{i}(s: &{n}Store) -> u64 {{\n    s.count() + {i}\n}}\n\n\
+         #[cfg(test)]\nmod tests {{\n    #[test]\n    fn {v}_works() {{\n        \
+         assert_eq!(2, 1 + 1);\n    }}\n}}\n",
+        (i + 1) % 20
+    )
+}
+
+/// Decision 0067: the 10,000-file TypeScript repo, and a repo of 2,000 Rust and 500
+/// TypeScript files, under one home. Each round stops the daemon and sets the index's format
+/// of Rust one lower, as a build before a raise of Rust's number left it, then times a new
+/// daemon's `index` of each repo and prints the clearing's line from `daemon.log`: first with
+/// the TypeScript repo alone indexed (no Rust content: nothing to clear), then with both; and
+/// a round with no change, and one of an index of the previous `SCHEMA_VERSION` (the rebuild
+/// of every content an install of a new table shape costs).
+#[test]
+#[ignore]
+fn trace_of_a_language_format_change() {
+    let (large, home) = large_repo("format");
+    let (rust, _) = setup("format-rust");
+    for i in 0..2000usize {
+        write(&rust, &format!("src/m{}/f{i}.rs", i % 20), &rs_file(i));
+    }
+    for i in 0..500usize {
+        write(&rust, &format!("web/f{i}.ts"), &ts_file(i));
+    }
+    commit(&rust);
+    let _guard = Guard(home.clone());
+    let beacon = |repo: &Path, args: &[&str]| -> (String, f64) {
+        let t = Instant::now();
+        let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
+            .args(args)
+            .current_dir(repo)
+            .env("BEACON_HOME", &home)
+            .env("BEACON_REFRESH_MS", "600000")
+            .env("BEACON_TRACE", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (text, t.elapsed().as_secs_f64())
+    };
+    let indexed = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with("indexed "))
+            .unwrap_or("")
+            .to_string()
+    };
+    let lowered = |sql: &str| {
+        beacon(&large, &["daemon", "--stop"]);
+        let conn = rusqlite::Connection::open(home.join("index.db")).unwrap();
+        conn.execute_batch(sql).unwrap();
+    };
+    let cleared = |seen: &mut usize| {
+        let log = std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        for l in &lines[*seen..] {
+            if l.contains("the index format of") {
+                println!("  log: {}", l.split_once("Z ").map_or(*l, |(_, l)| l));
+            }
+        }
+        *seen = lines.len();
+    };
+    let mut seen = 0;
+    let rust_lower = "UPDATE lang_format SET format = format - 1 WHERE lang = 'Rust';";
+
+    let (text, secs) = beacon(&large, &["index"]);
+    println!(
+        "cold index of the 10,000-file repo: {secs:.1} s; {}",
+        indexed(&text)
+    );
+    println!("round: Rust's format lowered, the TypeScript repo alone indexed");
+    lowered(rust_lower);
+    let (text, secs) = beacon(&large, &["index"]);
+    println!(
+        "  index of the 10,000-file repo: {secs:.2} s; {}",
+        indexed(&text)
+    );
+    cleared(&mut seen);
+
+    let (text, secs) = beacon(&rust, &["index"]);
+    println!(
+        "cold index of the Rust repo: {secs:.1} s; {}",
+        indexed(&text)
+    );
+    println!("round: no change");
+    lowered("");
+    let (text, secs) = beacon(&large, &["index"]);
+    println!(
+        "  index of the 10,000-file repo: {secs:.2} s; {}",
+        indexed(&text)
+    );
+    let (text, secs) = beacon(&rust, &["index"]);
+    println!("  index of the Rust repo: {secs:.2} s; {}", indexed(&text));
+    cleared(&mut seen);
+    println!("round: Rust's format lowered, both repos indexed");
+    lowered(rust_lower);
+    let (text, secs) = beacon(&large, &["index"]);
+    println!(
+        "  index of the 10,000-file repo: {secs:.2} s; {}",
+        indexed(&text)
+    );
+    let (text, secs) = beacon(&rust, &["index"]);
+    println!("  index of the Rust repo: {secs:.2} s; {}", indexed(&text));
+    cleared(&mut seen);
+    println!("round: an index of the previous SCHEMA_VERSION");
+    let version: i64 = rusqlite::Connection::open(home.join("index.db"))
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    lowered(&format!("PRAGMA user_version = {};", version - 1));
+    let (text, secs) = beacon(&large, &["index"]);
+    println!(
+        "  index of the 10,000-file repo: {secs:.1} s; {}",
+        indexed(&text)
+    );
+    let (text, secs) = beacon(&rust, &["index"]);
+    println!("  index of the Rust repo: {secs:.1} s; {}", indexed(&text));
+}

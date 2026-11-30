@@ -122,6 +122,10 @@ pub struct Language {
     /// Whether its files have import edges and a `uses` row, and how their specifiers resolve
     /// (`imports`, decision 0041).
     pub imports: Option<Imports>,
+    /// The format of the rows its extractor writes, `FORMAT` beside that extractor, which
+    /// `index.db` records per language: contents indexed under another are indexed again
+    /// (decision 0067).
+    pub format: i64,
 }
 
 impl Language {
@@ -129,6 +133,15 @@ impl Language {
     pub fn holds(&self, lang: &str) -> bool {
         self.stored
             .map_or(self.extensions.contains(&lang), |s| s == lang)
+    }
+
+    /// Every `blob.lang` its contents may be stored under: its own, and its extensions, which
+    /// contents indexed before it was a language of this list carry.
+    pub(crate) fn stored_as(&self) -> Vec<&'static str> {
+        self.stored
+            .into_iter()
+            .chain(self.extensions.iter().copied())
+            .collect()
     }
 }
 
@@ -143,6 +156,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "symbols, imports, uses",
         grammar: Grammar::TypeScript,
         imports: Some(Imports::TypeScript),
+        format: ts::FORMAT,
     },
     Language {
         name: "TSX",
@@ -151,6 +165,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "symbols, imports, uses",
         grammar: Grammar::Tsx,
         imports: Some(Imports::TypeScript),
+        format: ts::FORMAT,
     },
     Language {
         name: "JavaScript",
@@ -159,6 +174,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "symbols, imports, uses",
         grammar: Grammar::Tsx,
         imports: Some(Imports::TypeScript),
+        format: ts::FORMAT,
     },
     Language {
         name: "Rust",
@@ -167,6 +183,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "symbols, imports, uses",
         grammar: Grammar::Rust,
         imports: Some(Imports::Rust),
+        format: rust::FORMAT,
     },
     Language {
         name: "Python",
@@ -175,6 +192,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "symbols, imports, uses",
         grammar: Grammar::Python,
         imports: Some(Imports::Python),
+        format: python::FORMAT,
     },
     Language {
         name: "PHP",
@@ -183,6 +201,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "symbols, imports, uses",
         grammar: Grammar::Php,
         imports: Some(Imports::Php),
+        format: php::FORMAT,
     },
     Language {
         name: "Shell",
@@ -191,6 +210,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "functions",
         grammar: Grammar::Shell,
         imports: None,
+        format: shell::FORMAT,
     },
     Language {
         name: "SQL",
@@ -199,6 +219,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "CREATE statements",
         grammar: Grammar::Sql,
         imports: None,
+        format: sql::FORMAT,
     },
     Language {
         name: "Markdown",
@@ -207,6 +228,7 @@ pub const LANGUAGES: &[Language] = &[
         reads: "sections by heading",
         grammar: Grammar::Markdown,
         imports: None,
+        format: md::FORMAT,
     },
 ];
 

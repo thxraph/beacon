@@ -1,5 +1,10 @@
 //! Markdown sections: split by ATX headings, line by line, skipping fenced code blocks.
 
+/// The format of the rows the indexer writes for Markdown contents, recorded per language in
+/// `index.db` (decision 0067): raise it by one with any change to them, and pin the new digest
+/// in `tests/extractor_safety.rs` (docs/adding-a-language.md).
+pub(super) const FORMAT: i64 = 1;
+
 /// One section of a Markdown file. Lines are 1-based and inclusive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {

@@ -4,6 +4,8 @@
 //! linear time, and leaves the content its text row only (`index::MAX_DEPTH`); as deep as the
 //! limit allows, each is extracted on a 2 MB stack in linear time. A new language
 //! adds its fixtures and its rows to `deep_cases`; the first two tests fail until it does.
+//! And the rows each extractor writes for its golden fixtures are pinned to its format number
+//! (decision 0067, `GOLDEN`), so a change to them without a new number fails.
 
 mod common;
 
@@ -433,4 +435,208 @@ fn deep_contents_keep_their_text_rows() {
     drop(store);
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// One extractor's golden output: the languages whose rows it writes, which share its format
+/// number (`FORMAT` in `module`), its fixtures under `tests/fixtures/format/`, and the number
+/// and digest pinned.
+struct Golden {
+    languages: &'static [&'static str],
+    module: &'static str,
+    fixtures: &'static [&'static str],
+    format: i64,
+    digest: &'static str,
+}
+
+/// Decision 0067: the format number of each extractor and the digest of the rows it writes for
+/// its golden fixtures, which no other test uses: a fixture there only grows, by the case a
+/// change is about, and its digest is pinned again with the new number.
+const GOLDEN: &[Golden] = &[
+    Golden {
+        languages: &["TypeScript", "TSX", "JavaScript"],
+        module: "src/index/ts.rs",
+        fixtures: &[
+            "sample.ts",
+            "uses.ts",
+            "this_uses.ts",
+            "dynamic.ts",
+            "sample.tsx",
+            "uses.tsx",
+        ],
+        format: 1,
+        digest: "5438b922cfda2a3e",
+    },
+    Golden {
+        languages: &["Rust"],
+        module: "src/index/rust.rs",
+        fixtures: &["sample.rs", "uses.rs"],
+        format: 1,
+        digest: "a61a2ae4db9745d9",
+    },
+    Golden {
+        languages: &["Python"],
+        module: "src/index/python.rs",
+        fixtures: &["sample.py", "uses.py"],
+        format: 1,
+        digest: "60f4eea2ff7b3aaf",
+    },
+    Golden {
+        languages: &["PHP"],
+        module: "src/index/php.rs",
+        fixtures: &["sample.php", "uses.php"],
+        format: 1,
+        digest: "5a2a28560d7a2616",
+    },
+    Golden {
+        languages: &["Shell"],
+        module: "src/index/shell.rs",
+        fixtures: &["sample.sh"],
+        format: 1,
+        digest: "37a1e594cc02bf38",
+    },
+    Golden {
+        languages: &["SQL"],
+        module: "src/index/sql.rs",
+        fixtures: &["sample.sql"],
+        format: 1,
+        digest: "9a43932209800b0d",
+    },
+    Golden {
+        languages: &["Markdown"],
+        module: "src/index/md.rs",
+        fixtures: &["guide.md"],
+        format: 1,
+        digest: "339e7d53d605914d",
+    },
+];
+
+/// 64-bit FNV-1a: a digest that stays the same across Rust versions and systems.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The rows the indexer writes from `name`'s extraction, one per line, the columns of each
+/// split by U+001F: symbols, import edges, the `uses` row and Markdown sections. Text is written
+/// raw, a missing parent or doc as U+0000: Debug's escapes follow the standard library's
+/// Unicode tables, which change between Rust releases (audit 31 F2).
+fn rows(name: &str, src: &str) -> String {
+    let got = Extractor::default().extract(name, src.as_bytes());
+    let mut out = format!("file {name}\n");
+    for s in &got.symbols {
+        let line = [
+            s.name.clone(),
+            s.kind.to_string(),
+            s.parent.as_deref().unwrap_or("\u{0}").to_string(),
+            s.signature.clone(),
+            s.start_line.to_string(),
+            s.end_line.to_string(),
+            s.exported.to_string(),
+            s.doc.as_deref().unwrap_or("\u{0}").to_string(),
+        ];
+        out.push_str(&format!("symbol {}\n", line.join("\u{1f}")));
+    }
+    for target in &got.imports {
+        out.push_str(&format!("import {target}\n"));
+    }
+    if !got.uses.is_empty() {
+        let hex: String = got
+            .uses
+            .encode()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        out.push_str(&format!("uses {hex}\n"));
+    }
+    if md::is_markdown(name) {
+        for s in md::sections(src) {
+            let line = [
+                s.level.to_string(),
+                s.trail,
+                s.start_line.to_string(),
+                s.end_line.to_string(),
+                s.own_end.to_string(),
+            ];
+            out.push_str(&format!("section {}\n", line.join("\u{1f}")));
+        }
+    }
+    out
+}
+
+/// Decision 0067: the rows each extractor writes for its golden fixtures match the digest
+/// pinned with its format number, so a change to what it writes without a new number fails,
+/// as does a new number without a change, and every language has its extractor's pin.
+#[test]
+fn each_extractor_s_output_is_pinned_to_its_format_number() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format");
+    let mut failures = Vec::new();
+    for g in GOLDEN {
+        let numbers: Vec<i64> = g
+            .languages
+            .iter()
+            .map(|name| {
+                LANGUAGES
+                    .iter()
+                    .find(|l| l.name == *name)
+                    .unwrap_or_else(|| panic!("{name} is no row of LANGUAGES"))
+                    .format
+            })
+            .collect();
+        let number = numbers[0];
+        assert!(
+            numbers.iter().all(|&n| n == number),
+            "{:?} share one extractor, {}, so one format number: {numbers:?}",
+            g.languages,
+            g.module
+        );
+        let mut all = String::new();
+        for f in g.fixtures {
+            let src = std::fs::read_to_string(root.join(f))
+                .unwrap()
+                .replace("\r\n", "\n");
+            all.push_str(&rows(f, &src));
+        }
+        let digest = format!("{:016x}", fnv1a(all.as_bytes()));
+        let name = g.languages[0];
+        let module = g.module;
+        let pin = format!("format: {number}, digest: \"{digest}\"");
+        match (number == g.format, digest == g.digest) {
+            (true, true) => {}
+            (true, false) => failures.push(format!(
+                "the rows the {name} extractor writes changed (digest {digest}, pinned {}): \
+                 raise its format number, `FORMAT` in {module}, from {number} to {} so that \
+                 every index re-indexes its contents, and pin `format: {}, digest: \"{digest}\"` \
+                 in GOLDEN (docs/adding-a-language.md); a change that raises SCHEMA_VERSION \
+                 pins the new digest alone",
+                g.digest,
+                number + 1,
+                number + 1
+            )),
+            (false, true) => failures.push(format!(
+                "{name}'s format number moved from {} to {number} ({module}), but the rows its \
+                 extractor writes for its fixtures did not change: add the case the change is \
+                 about to its fixtures in tests/fixtures/format/, so the digest moves, and pin \
+                 its number with the new digest in GOLDEN; or put the number back",
+                g.format
+            )),
+            (false, false) => failures.push(format!(
+                "{name}'s format number and its rows both changed: pin `{pin}` in GOLDEN"
+            )),
+        }
+    }
+    let pinned: Vec<&str> = GOLDEN
+        .iter()
+        .flat_map(|g| g.languages.iter().copied())
+        .collect();
+    for l in LANGUAGES {
+        if !pinned.contains(&l.name) {
+            failures.push(format!(
+                "{} has no golden output: add its fixtures to tests/fixtures/format/ and its \
+                 extractor's row to GOLDEN",
+                l.name
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

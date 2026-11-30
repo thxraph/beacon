@@ -373,6 +373,49 @@ fn a_schema_version_rebuild_gives_the_old_tables_space_back() {
     assert!(std::fs::metadata(&path).unwrap().len() < 500_000);
 }
 
+/// Decision 0067: an index whose format of one language differs from this build's (as one
+/// written before that language's number was raised) has that language's contents cleared at
+/// open, and the next indexing indexes them alone again; the others keep their rows.
+#[test]
+fn a_changed_language_format_reindexes_that_language_alone() {
+    let (dir, repo) = setup(
+        "lang-format",
+        &[
+            ("a.ts", "export function alpha() {}\n"),
+            ("b.rs", "pub fn beta() {}\n"),
+            ("c.md", "# Gamma\n"),
+        ],
+    );
+    let c = git::discover(&repo).unwrap();
+    {
+        let mut store = open_store(&dir);
+        store::sync(&mut store, &c).unwrap();
+        let i = beacon::index::index_worktree(&mut store, &c).unwrap();
+        assert_eq!(i.indexed, 3);
+    }
+    let conn = rusqlite::Connection::open(dir.join("home/index.db")).unwrap();
+    conn.execute(
+        "UPDATE lang_format SET format = format - 1 WHERE lang = 'Rust'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let mut store = open_store(&dir);
+    let wt = store.worktree_id(&c.root).unwrap().unwrap();
+    let files = store::files(&store, wt).unwrap();
+    let indexed: Vec<(&str, bool)> = files.iter().map(|f| (f.path.as_str(), f.indexed)).collect();
+    assert_eq!(indexed, [("a.ts", true), ("b.rs", false), ("c.md", true)]);
+    assert!(store::symbols_named(&store, "beta").unwrap().is_empty());
+    assert_eq!(store::symbols_named(&store, "alpha").unwrap().len(), 1);
+    let i = beacon::index::index_worktree(&mut store, &c).unwrap();
+    assert_eq!((i.indexed, i.symbols), (1, 1));
+    assert_eq!(store::symbols_named(&store, "beta").unwrap().len(), 1);
+    drop(store);
+    let mut store = open_store(&dir);
+    let i = beacon::index::index_worktree(&mut store, &c).unwrap();
+    assert_eq!(i.indexed, 0);
+}
+
 /// Writes `n` small files `<folder>/f<i>.txt`.
 fn write_many(root: &Path, folder: &str, n: usize) {
     std::fs::create_dir_all(root.join(folder)).unwrap();

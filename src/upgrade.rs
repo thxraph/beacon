@@ -68,7 +68,14 @@ pub fn run(opts: &Options) -> Result<()> {
         );
     }
     let index = user_version(&home.join("index.db")).unwrap_or(None);
-    let reindex = index.filter(|&v| v != crate::store::SCHEMA_VERSION);
+    let reindex = match index {
+        Some(v) if v != crate::store::SCHEMA_VERSION => Some(format!(
+            "the index format moves from {v} to {}",
+            crate::store::SCHEMA_VERSION
+        )),
+        Some(_) => changed_languages(&home.join("index.db")),
+        None => None,
+    };
 
     let mut backed_up = None;
     if let Some(v) = state.filter(|&v| v < steps) {
@@ -186,12 +193,8 @@ pub fn run(opts: &Options) -> Result<()> {
         }
     }
 
-    if let Some(v) = reindex {
+    if let Some(why) = reindex {
         let roots = listed_roots(&home);
-        let why = format!(
-            "the index format moves from {v} to {}",
-            crate::store::SCHEMA_VERSION
-        );
         if dry {
             println!(
                 "- re-index the {} listed repos in the background ({why})",
@@ -452,6 +455,23 @@ fn user_version(path: &Path) -> Result<Option<i64>> {
         "user_version",
         |r| r.get(0),
     )?))
+}
+
+/// The languages whose index format this build changes, said as the reason to re-index (only
+/// their contents are, decision 0067); `None` when there is none, or the index cannot be read.
+fn changed_languages(index: &Path) -> Option<String> {
+    let changed = crate::store::stale_languages(&open(index).ok()?).ok()?;
+    let said: Vec<String> = changed
+        .iter()
+        .map(|(l, old)| {
+            let old = old.map_or("none".to_string(), |v| v.to_string());
+            format!(
+                "the index format of {} moves from {old} to {}",
+                l.name, l.format
+            )
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// Opens an existing SQLite file to read it. Read-write, though nothing is written: a read-only

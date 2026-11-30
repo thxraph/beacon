@@ -25,3 +25,7 @@ The spec stores everything derived from file content once per git blob hash and 
 - The sync holds the database write lock while it reads git status. That is fine with one writer (the daemon) and should move outside the transaction if it ever is not.
 - SHA-256 repositories are rejected.
 - 2026-11-24: `Store::open` sets `synchronous=NORMAL` (WAL already on), so a sync, an indexing batch or a prune no longer fsyncs the WAL at its commit. A power loss or an OS crash can drop the last commits; the next refresh makes them again, since everything here is rebuilt from git. A crash of the daemon cannot lose a commit. `state.db` does the same (decision [0010](0010-mcp-by-hand-and-state-file.md)).
+
+## 2026-11-30: one language's change re-indexes that language alone
+
+The consequence "a schema change costs a full re-index" was revisited by decision [0067](0067-index-format-per-language.md): `user_version` still holds the shape of the tables, and a file with another is dropped and recreated, but what each language's extractor writes has a number of its own, recorded in the table `lang_format`; a change of one clears and re-indexes that language's contents only.

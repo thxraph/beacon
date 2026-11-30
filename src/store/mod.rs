@@ -10,16 +10,19 @@ pub use sync::{
 };
 
 use crate::git::Hash;
+use crate::index::{LANGUAGES, Language};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
-/// differs from this, every table is dropped and recreated.
-pub(crate) const SCHEMA_VERSION: i64 = 17;
+/// differs from this, every table is dropped and recreated. It is the shape of the tables; what
+/// one language's extractor writes into them has a number of its own, `Language::format`, and
+/// a change of that one re-indexes that language's contents only (decision 0067).
+pub(crate) const SCHEMA_VERSION: i64 = 18;
 
 const SCHEMA: &str = "
 CREATE TABLE repo(
@@ -89,6 +92,10 @@ CREATE TABLE doc_section(
     own_end INTEGER NOT NULL
 );
 CREATE INDEX doc_section_blob ON doc_section(blob_id);
+CREATE TABLE lang_format(
+    lang TEXT PRIMARY KEY,
+    format INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE VIRTUAL TABLE text_fts USING fts5(
     body,
     content = '',
@@ -142,6 +149,87 @@ pub struct Store {
     seen: Option<Seen>,
     /// Per worktree id: what each folder the last sync left out was left out on (the writer's).
     pub(crate) proofs: HashMap<i64, HashMap<String, crate::git::Proof>>,
+    /// The clearing of the contents indexed under another format of their language than this
+    /// build's, while it lasts (decision 0067).
+    reformat: Option<Reformat>,
+}
+
+/// Blobs cleared per transaction by [`Store::reformat_batch`]: about 35 ms in a release build,
+/// mostly the full-text rows' deletion, which costs about 0.25 ms per blob (decision 0067).
+const REFORMAT_BATCH: usize = 128;
+
+/// The clearing of the contents of the languages whose format changed, batch by batch.
+struct Reformat {
+    /// Each language, with the format its rows were written with (`None`: none recorded).
+    languages: Vec<(&'static Language, Option<i64>)>,
+    /// The `blob.lang` values their contents are stored under.
+    langs: Vec<&'static str>,
+    /// The highest blob id when it began: a blob above it was indexed by this build.
+    last: i64,
+    /// The blob id the next batch starts after.
+    after: i64,
+    cleared: usize,
+    started: Instant,
+}
+
+/// What the clearing of the contents of the languages whose format changed did.
+#[derive(Debug)]
+pub struct Reformatted {
+    /// Each language's name, the format its rows were written with (`None`: none recorded) and
+    /// this build's.
+    pub languages: Vec<(&'static str, Option<i64>, i64)>,
+    /// The indexed contents cleared, now waiting to be indexed again.
+    pub cleared: usize,
+    pub millis: u128,
+}
+
+impl std::fmt::Display for Reformatted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let languages: Vec<String> = self
+            .languages
+            .iter()
+            .map(|(name, old, new)| {
+                let old = old.map_or("none".to_string(), |v| v.to_string());
+                format!("the index format of {name} moved from {old} to {new}")
+            })
+            .collect();
+        write!(
+            f,
+            "{}: cleared {} indexed contents in {} ms; each worktree's next refresh indexes \
+             them again",
+            languages.join("; "),
+            self.cleared,
+            self.millis
+        )
+    }
+}
+
+/// The languages whose stored format, in `lang_format`, differs from this build's, each with
+/// the stored one (`None`: none recorded).
+pub(crate) fn stale_languages(conn: &Connection) -> Result<Vec<(&'static Language, Option<i64>)>> {
+    let stored: HashMap<String, i64> = conn
+        .prepare("SELECT lang, format FROM lang_format")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(LANGUAGES
+        .iter()
+        .map(|l| (l, stored.get(l.name).copied()))
+        .filter(|(l, old)| *old != Some(l.format))
+        .collect())
+}
+
+/// Records this build's format of every language in `lang_format`, in place of what it held.
+fn record_formats(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM lang_format", [])?;
+    {
+        let mut insert = tx.prepare("INSERT INTO lang_format(lang, format) VALUES (?1, ?2)")?;
+        for l in LANGUAGES {
+            insert.execute(params![l.name, l.format])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// What the store keeps in memory. Its lock is held only to look up, copy or change these,
@@ -166,9 +254,9 @@ struct Memory {
     files: HashMap<i64, (u64, SharedFiles)>,
     /// Per indexed blob id: its symbols, each with its row id and its name in ASCII lower case,
     /// stamped with the `blob_writes` of the snapshot they were read from (a snapshot as old or
-    /// newer may use them). An indexed blob's symbols never change; a write that removes blobs
-    /// or their symbols drops those blobs' entries, since a removed blob's id can be given to a
-    /// new blob.
+    /// newer may use them). An indexed blob's symbols never change while it stays indexed; a
+    /// write that removes blobs or their symbols drops those blobs' entries, since a removed
+    /// blob's id can be given to a new blob and a cleared blob is indexed again (decision 0067).
     symbols: HashMap<i64, (u64, Arc<Vec<NamedSymbol>>)>,
     /// Per indexed blob id with a `uses` row: its test code ([`test_ranges`]), stamped, kept
     /// and dropped as `symbols` is.
@@ -208,11 +296,23 @@ pub struct WorktreeInfo {
 }
 
 impl Store {
+    /// Opens the index, rebuilt when its tables have another shape than this build's, with the
+    /// contents of each language indexed under another format of that language cleared.
     pub fn open(path: &Path) -> Result<Store> {
+        let mut store = Store::open_deferred(path)?;
+        while store.reformatting() {
+            store.reformat_batch()?;
+        }
+        Ok(store)
+    }
+
+    /// Like [`Store::open`], leaving the contents of the languages whose format changed to
+    /// [`Store::reformat_batch`] (the daemon's, batch by batch under its lock, decision 0067).
+    pub(crate) fn open_deferred(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
         }
-        let conn = Connection::open(path).with_context(|| path.display().to_string())?;
+        let mut conn = Connection::open(path).with_context(|| path.display().to_string())?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // No fsync of the WAL per commit: a power loss may drop the last commits, which the
@@ -235,14 +335,102 @@ impl Store {
             // index rebuilt under a smaller schema keeps its old size.
             conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
             conn.execute_batch(SCHEMA)?;
+            record_formats(&mut conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        let languages = stale_languages(&conn)?;
+        let reformat = if languages.is_empty() {
+            None
+        } else {
+            let last: Option<i64> = conn.query_row("SELECT MAX(id) FROM blob", [], |r| r.get(0))?;
+            Some(Reformat {
+                langs: languages.iter().flat_map(|(l, _)| l.stored_as()).collect(),
+                languages,
+                last: last.unwrap_or(0),
+                after: 0,
+                cleared: 0,
+                started: Instant::now(),
+            })
+        };
         Ok(Store {
             conn,
             memory: Default::default(),
             seen: None,
             proofs: HashMap::new(),
+            reformat,
         })
+    }
+
+    /// Whether contents indexed under another format of their language than this build's are
+    /// still to be cleared ([`Store::reformat_batch`]).
+    pub fn reformatting(&self) -> bool {
+        self.reformat.is_some()
+    }
+
+    /// Clears the next batch of the indexed contents of the languages whose format changed, in
+    /// one transaction: their derived rows are deleted and they are marked not indexed, so the
+    /// next refresh of each worktree holding them indexes them again (decision 0060); those
+    /// worktrees' counters move and what is kept in memory for the blobs is dropped (decisions
+    /// 0058 and 0062). After the last batch this build's formats are recorded and what was done
+    /// is returned; `None` before then and when there is nothing to clear.
+    pub fn reformat_batch(&mut self) -> Result<Option<Reformatted>> {
+        let Some(r) = &self.reformat else {
+            return Ok(None);
+        };
+        let marks = vec!["?"; r.langs.len()].join(", ");
+        let sql = format!(
+            "SELECT id FROM blob WHERE id > ?1 AND id <= ?2 AND state = ?3 AND lang IN ({marks})
+             ORDER BY id LIMIT {REFORMAT_BATCH}"
+        );
+        let mut values: Vec<rusqlite::types::Value> =
+            vec![r.after.into(), r.last.into(), INDEXED.into()];
+        values.extend(r.langs.iter().map(|l| l.to_string().into()));
+        let ids: Vec<i64> = self
+            .conn
+            .prepare(&sql)?
+            .query_map(rusqlite::params_from_iter(values), |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !ids.is_empty() {
+            let tx = self.conn.transaction()?;
+            {
+                let mut derived = DERIVED_DELETES
+                    .iter()
+                    .map(|sql| tx.prepare(sql))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut mark = tx.prepare(
+                    "UPDATE blob SET state = ?2, lang = NULL, lines = NULL, size = NULL
+                     WHERE id = ?1",
+                )?;
+                for id in &ids {
+                    for stmt in &mut derived {
+                        stmt.execute([id])?;
+                    }
+                    mark.execute(params![id, NOT_INDEXED])?;
+                }
+            }
+            tx.commit()?;
+            self.forget_blobs(&ids);
+            self.bump_holders(&ids)?;
+        }
+        let r = self.reformat.as_mut().expect("checked above");
+        r.cleared += ids.len();
+        if let Some(&id) = ids.last() {
+            r.after = id;
+        }
+        if ids.len() == REFORMAT_BATCH {
+            return Ok(None);
+        }
+        record_formats(&mut self.conn)?;
+        let r = self.reformat.take().expect("checked above");
+        Ok(Some(Reformatted {
+            languages: r
+                .languages
+                .iter()
+                .map(|(l, old)| (l.name, *old, l.format))
+                .collect(),
+            cleared: r.cleared,
+            millis: r.started.elapsed().as_millis(),
+        }))
     }
 
     /// Opens an existing index read-only, beside a running daemon; `None` when there is none.
@@ -266,6 +454,7 @@ impl Store {
             memory: Default::default(),
             seen: None,
             proofs: HashMap::new(),
+            reformat: None,
         }))
     }
 
@@ -303,6 +492,7 @@ impl Store {
             memory: self.memory.clone(),
             seen: Some(seen),
             proofs: HashMap::new(),
+            reformat: None,
         })
     }
 
@@ -1181,6 +1371,121 @@ mod tests {
             .unwrap();
         assert_eq!((mode, journal.as_str()), (1, "wal"));
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0067: the indexed contents of a language whose stored format differs from this
+    /// build's are cleared batch by batch, each batch moving the counters of the worktrees
+    /// holding them and dropping their kept symbols; other languages' contents, and contents
+    /// indexed after the clearing began, keep their rows; the end records this build's formats.
+    /// A language with no recorded format clears the contents stored under its extensions, as
+    /// a build before it was a language indexed them.
+    #[test]
+    fn a_changed_language_format_clears_that_language_alone() {
+        let (dir, store) = store_with_worktree("reformat");
+        let rust = REFORMAT_BATCH as i64 + 10;
+        let add = |id: i64, lang: &str| {
+            let h = id.to_be_bytes().repeat(3)[..20].to_vec();
+            let c = &store.conn;
+            c.execute(
+                "INSERT INTO blob(id, hash, kind, state, lang, lines, size)
+                 VALUES (?1, ?2, 'code', ?3, ?4, 1, 9)",
+                params![id, h, INDEXED, lang],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO view(worktree_id, path, source, hash) VALUES (1, ?1, 0, ?2)",
+                params![format!("f{id}"), h],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO symbol(blob_id, name, kind, signature, start_line, end_line, exported)
+                 VALUES (?1, ?2, 'function', 'f', 1, 1, 1)",
+                params![id, format!("s{id}")],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO text_fts(rowid, body) VALUES (?1, 'shared text')",
+                [id],
+            )
+            .unwrap();
+        };
+        for id in 1..=rust {
+            add(id, "rust");
+        }
+        add(rust + 1, "typescript");
+        add(rust + 2, "py");
+        store
+            .conn
+            .execute_batch(
+                "UPDATE lang_format SET format = format - 1 WHERE lang = 'Rust';
+                 DELETE FROM lang_format WHERE lang = 'Python';",
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open_deferred(&dir.join("index.db")).unwrap();
+        assert!(store.reformatting());
+        assert_eq!(names(&store, 1), ["s1"]);
+        let before = store.generation(1);
+        // Indexed by this build once the clearing began.
+        add_blob(&store, rust + 3, 0xee, "new.rs", Some("fresh"));
+        store
+            .conn
+            .execute("UPDATE blob SET lang = 'rust' WHERE id = ?1", [rust + 3])
+            .unwrap();
+        assert!(store.reformat_batch().unwrap().is_none());
+        assert!(store.reformatting());
+        assert_ne!(store.generation(1), before);
+        assert!(!store.memory().symbols.contains_key(&1));
+        assert!(names(&store, 1).is_empty());
+        let done = store.reformat_batch().unwrap().unwrap();
+        assert!(!store.reformatting());
+        let format = |name: &str| LANGUAGES.iter().find(|l| l.name == name).unwrap().format;
+        assert_eq!(
+            done.languages,
+            [
+                ("Rust", Some(format("Rust") - 1), format("Rust")),
+                ("Python", None, format("Python"))
+            ]
+        );
+        assert_eq!(done.cleared, rust as usize + 1);
+        let indexed: Vec<i64> = store
+            .conn
+            .prepare("SELECT id FROM blob WHERE state = ?1 ORDER BY id")
+            .unwrap()
+            .query_map([INDEXED], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(indexed, [rust + 1, rust + 3]);
+        let symbols: Vec<i64> = store
+            .conn
+            .prepare("SELECT blob_id FROM symbol ORDER BY blob_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(symbols, [rust + 1, rust + 3]);
+        assert_eq!(
+            blobs_containing(&store, &["shared".to_string()]).unwrap(),
+            [rust + 1]
+        );
+        let cleared: (Option<String>, Option<i64>) = store
+            .conn
+            .query_row("SELECT lang, lines FROM blob WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(cleared, (None, None));
+        assert!(stale_languages(&store.conn).unwrap().is_empty());
+        drop(store);
+        // Opened again, nothing is left to clear.
+        assert!(
+            !Store::open_deferred(&dir.join("index.db"))
+                .unwrap()
+                .reformatting()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

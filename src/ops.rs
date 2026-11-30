@@ -267,6 +267,10 @@ thread_local! {
     /// without the store's lock.
     static BEFORE_SCAN: std::cell::RefCell<Option<ScanHook>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests only: run on this thread, with an empty root, between two batches of a clearing
+    /// (`Ops::reformat`), the store's lock released.
+    static BEFORE_REFORMAT: std::cell::RefCell<Option<ScanHook>> =
+        const { std::cell::RefCell::new(None) };
     /// Tests only: run on this thread with the worktree's root (empty for a snapshot of no
     /// worktree) when an answer's snapshot has begun, the store's lock released.
     static BEFORE_ANSWER: std::cell::RefCell<Option<ScanHook>> =
@@ -580,6 +584,27 @@ impl Ops {
         Ok(held)
     }
 
+    /// Clears what is left of the contents indexed under another format of their language than
+    /// this build's (decision 0067), one batch per hold of the store's lock, so that an answer
+    /// meanwhile waits for one batch at most; the end is written to `daemon.log`.
+    fn reformat<'a>(&'a self, mut held: Held<'a>) -> Result<Held<'a>> {
+        while held.store.reformatting() {
+            if let Some(done) = held.store.reformat_batch()? {
+                crate::daemon::write_log(&self.home.join("daemon.log"), &done.to_string());
+            }
+            drop(held);
+            #[cfg(test)]
+            BEFORE_REFORMAT.with(|h| {
+                if let Some(h) = h.borrow_mut().as_mut() {
+                    h("")
+                }
+            });
+            std::thread::yield_now();
+            held = self.lock_inner()?;
+        }
+        Ok(held)
+    }
+
     /// Begins a snapshot of the store for an answer about the worktree `root` (empty for none)
     /// on a read connection, then releases the store's lock: no write commits between the
     /// snapshot and the counters and keys it keeps (decision 0062).
@@ -816,7 +841,8 @@ impl Ops {
     /// (trace `walk=index`); a walk due by age queued instead is `walk=later`. Returns the lock
     /// and what `beacon index` prints; `None`, the lock released, when the worktree was
     /// forgotten or its stored view changed while it ran, so nothing stale was written and the
-    /// caller starts again, or stops when the repo is no longer served.
+    /// caller starts again, or stops when the repo is no longer served. Contents indexed under
+    /// another format of their language are cleared first (`reformat`).
     fn refresh<'a>(
         &'a self,
         mut held: Held<'a>,
@@ -826,6 +852,12 @@ impl Ops {
     ) -> Result<Option<(Held<'a>, String)>> {
         let mut lap = crate::trace::Lap::start();
         let root = &checkout.root;
+        let born = held.worktree(root).born;
+        held = self.reformat(held)?;
+        // Forgotten between two batches of the clearing: not synced again (audit 31 F1).
+        if !held.is_born(root, born) {
+            return Ok(None);
+        }
         let never = |p: &str| loaded.is_some_and(|l| l.never_indexed(p));
         // The schema source is read through the view whatever `never_index` says.
         let source = loaded.and_then(|l| l.profile.schema.source.as_deref());
@@ -841,7 +873,6 @@ impl Ops {
             held.later.push(checkout);
             walk = None;
         }
-        let born = held.worktree(root).born;
         let start = Instant::now();
         let secs = crate::note::now();
         let mut plan = store::plan_sync(&held.store, checkout, walk.is_some())?;
@@ -1674,7 +1705,9 @@ fn changed_key(
 impl Inner {
     fn open(home: &Path, walk_every: Duration, later: Arc<Later>) -> Result<Inner> {
         Ok(Inner {
-            store: Store::open(&home.join("index.db"))?,
+            // The contents of a language whose format changed are cleared by the first
+            // refresh, batch by batch (`Ops::reformat`).
+            store: Store::open_deferred(&home.join("index.db"))?,
             worktrees: HashMap::new(),
             walk_every,
             later,
@@ -2384,6 +2417,11 @@ mod tests {
         BEFORE_SCAN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
     }
 
+    /// Runs `f` between each two batches of a clearing on this thread.
+    fn on_reformat(f: impl FnMut(&str) + 'static) {
+        BEFORE_REFORMAT.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
     /// A scan hook that counts every scan in `scans` and holds the first until `go` gives a
     /// message, saying through `entered` that it began; `released` is set when `go` did.
     fn hold_first(
@@ -2600,6 +2638,57 @@ mod tests {
                 ops.handle("index", serde_json::json!({"cwd": a.to_string_lossy()}))
             });
             entered.recv_timeout(PATIENCE).expect("the scan began");
+            crate::repo::handle(
+                &ops,
+                "repo.remove",
+                &serde_json::json!({"repo": checkout.common_dir, "cwd": a.to_string_lossy()}),
+            )
+            .unwrap();
+            go.send(()).unwrap();
+            slow.join().unwrap()
+        });
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+        let error = format!("{:#}", indexed.expect_err("the held call answered"));
+        assert!(error.contains("does not track this repository"), "{error}");
+        let id = ops.with_inner(|i| i.store.worktree_id(&checkout.root));
+        assert_eq!(id.unwrap(), None);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit 31 F1: a repo removed while the first refresh after a format change clears the
+    /// old contents is not synced again either.
+    #[test]
+    fn a_remove_during_a_clearing_does_not_sync_the_repo_again() {
+        let (dir, a) = repo_with(
+            "remove-clearing",
+            &[("src/a.ts", "export function alpha() {}\n")],
+        );
+        let home = dir.join("home");
+        let checkout = git::discover(&a).unwrap();
+        crate::registry::set(&home, &checkout.common_dir, false).unwrap();
+        crate::registry::set_policy(&home, crate::registry::Policy::Ignore).unwrap();
+        let ops = Ops::open(&home).unwrap();
+        ops.list_changed();
+        ask(&ops, "index", &a, None);
+        drop(ops);
+        rusqlite::Connection::open(home.join("index.db"))
+            .unwrap()
+            .execute_batch("UPDATE lang_format SET format = format - 1 WHERE lang = 'TypeScript'")
+            .unwrap();
+        let ops = Ops::open(&home).unwrap();
+        ops.list_changed();
+        let batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let indexed = std::thread::scope(|s| {
+            let (batches, released) = (batches.clone(), released.clone());
+            let slow = s.spawn(|| {
+                on_reformat(hold_first(batches, entered_tx, go_rx, released));
+                ops.handle("index", serde_json::json!({"cwd": a.to_string_lossy()}))
+            });
+            entered.recv_timeout(PATIENCE).expect("the clearing began");
             crate::repo::handle(
                 &ops,
                 "repo.remove",
