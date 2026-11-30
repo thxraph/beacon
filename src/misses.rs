@@ -824,10 +824,43 @@ fn returned_text(res: &Block) -> bool {
     if res.is_error.is_some_and(|e| e.get() == "true") {
         return false;
     }
-    let text = result_text(res.content);
-    let rest = text.trim_start_matches(' ');
-    let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    number.len() < rest.len() && (number.starts_with('\t') || number.starts_with('→'))
+    // The text starts with the string content, else with the first `text` block's text (as
+    // `result_text` joins them).
+    let literal = match res.content {
+        Some(c) if c.get().starts_with('"') => Some(c),
+        _ => blocks(res.content)
+            .iter()
+            .filter(|b| b.is("text"))
+            .find_map(|b| b.text.filter(|t| t.get().starts_with('"'))),
+    };
+    literal.is_some_and(|l| numbered(l.get()))
+}
+
+/// Whether the text of a JSON string literal starts with spaces, at least one digit, then a tab
+/// or `→`, decoded only as far as that start, so a whole file's text is not copied.
+fn numbered(literal: &str) -> bool {
+    let mut rest = &literal[1..];
+    let chars = std::iter::from_fn(|| {
+        let c = rest.chars().next()?;
+        let (c, len) = match (c, rest.as_bytes().get(1)) {
+            ('\\', Some(b'u')) => (
+                char::from_u32(u32::from_str_radix(rest.get(2..6)?, 16).ok()?)?,
+                6,
+            ),
+            ('\\', Some(b't')) => ('\t', 2),
+            // Any other escape is none of the characters looked for.
+            ('\\', _) => ('\\', 2),
+            _ => (c, c.len_utf8()),
+        };
+        rest = rest.get(len..)?;
+        Some(c)
+    });
+    let mut chars = chars.skip_while(|&c| c == ' ').peekable();
+    let mut digits = 0;
+    while chars.next_if(char::is_ascii_digit).is_some() {
+        digits += 1;
+    }
+    digits > 0 && matches!(chars.next(), Some('\t' | '→'))
 }
 
 /// Reads one transcript line by line.
@@ -1881,6 +1914,46 @@ mod tests {
         assert!(buf.as_ptr_range().contains(&content.get().as_ptr()));
         assert_eq!(result_bytes(Some(content)), 200_000);
         assert_eq!(string(blocks[0].tool_use_id).as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn a_read_returned_text_is_told_from_the_start_of_the_raw_result() {
+        let returned = |content: &str, is_error: bool| {
+            let line = format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":{content},"is_error":{is_error}}}]}}}}"#
+            );
+            let v: Line = serde_json::from_slice(line.as_bytes()).unwrap();
+            let (_, blocks) = message_blocks(v.message);
+            returned_text(&blocks[0])
+        };
+        for (content, text) in [
+            (r#""     1\tx""#, true),
+            ("\"     1\u{2192}x\"", true),
+            (r#""     1\u0009x""#, true),
+            (r#""     1→x""#, true),
+            (r#"" 1\tx""#, true),
+            (r#""1\tx""#, true),
+            (r#"[{"type":"text","text":"     1→x"}]"#, true),
+            (
+                r#"[{"type":"text","text":"x"},{"type":"text","text":"     1→x"}]"#,
+                false,
+            ),
+            (
+                r#"[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]"#,
+                false,
+            ),
+            (
+                r#""<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>""#,
+                false,
+            ),
+            (r#""File unchanged since last read.""#, false),
+            (r#""     \tx""#, false),
+            (r#""     12""#, false),
+            (r#""     1\nx""#, false),
+        ] {
+            assert_eq!(returned(content, false), text, "{content}");
+        }
+        assert!(!returned(r#""     1\tx""#, true));
     }
 
     #[test]
