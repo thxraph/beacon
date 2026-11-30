@@ -1248,16 +1248,14 @@ fn ranking_json_shape_and_text() {
     assert!(!misses(&home, &["--json", "--logs", &logs]).status.success());
 }
 
-/// The replays go through the library on the index opened read-only, never the daemon: no
-/// ledger row, no touch row, no daemon, no report file, and the index unchanged.
-#[test]
-fn ranking_replays_write_nothing() {
-    let (_dir, home, logs) = ranking_fixture("ranking-ro");
+/// Runs `beacon misses --ranking --json` on `logs` and asserts it went through the library on
+/// the index opened read-only, never the daemon: no ledger row, no touch row, no daemon, no
+/// report file, and the index unchanged. Returns the figures.
+fn ranking_read_only(home: &Path, logs: &Path) -> Value {
     let state = home.join("state.db");
     drop(beacon::state::State::open(&state).unwrap());
     let index = std::fs::read(home.join("index.db")).unwrap();
-    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
-    assert_eq!(v["replays"], json!(5));
+    let v = ranking(home, &["--logs", &logs.to_string_lossy()]);
     let conn = Connection::open(&state).unwrap();
     for table in ["ledger", "touch"] {
         let rows: i64 = conn
@@ -1266,13 +1264,22 @@ fn ranking_replays_write_nothing() {
         assert_eq!(rows, 0, "{table}");
     }
     assert!(
-        beacon::client::Client::connect_existing(&home)
+        beacon::client::Client::connect_existing(home)
             .unwrap()
             .is_none(),
         "a daemon was started"
     );
     assert!(!home.join("reports").exists());
     assert_eq!(std::fs::read(home.join("index.db")).unwrap(), index);
+    v
+}
+
+/// The replays write nothing.
+#[test]
+fn ranking_replays_write_nothing() {
+    let (_dir, home, logs) = ranking_fixture("ranking-ro");
+    let v = ranking_read_only(&home, &logs);
+    assert_eq!(v["replays"], json!(5));
 }
 
 /// A worktree inside the main folder (`.claude/worktrees/<x>`) removed before the run is in
@@ -1949,4 +1956,65 @@ fn ranking_says_why_the_file_touched_next_was_not_first() {
     ] {
         assert!(text.contains(want), "missing {want:?} in {text}");
     }
+}
+
+/// The reasons, like the replays, write nothing: the git reader, the file texts and the batch's
+/// read transaction included.
+#[test]
+fn ranking_reasons_write_nothing() {
+    let (_dir, home, logs) = reasons_fixture("ranking-reasons-ro");
+    let v = ranking_read_only(&home, &logs);
+    assert_eq!(v["total"]["reasons"]["misses"], json!(11), "{v:#}");
+}
+
+/// A file touched next whose text cannot be read (an overlay file changed again since the last
+/// sync) keeps the reasons that do not need its text, and gets no reason where one would: not
+/// "no term" for a file whose indexed text holds the query's word.
+#[test]
+fn ranking_reason_of_an_unreadable_file_is_unknown_not_no_term() {
+    let (dir, home, logs) = reasons_fixture("ranking-reasons-overlay");
+    let shop = format!("{}/shop", dir.to_string_lossy());
+    let root = Path::new(&shop);
+    write(
+        root,
+        "src/order.ts",
+        "export function orderTotal() {\n  // lambda\n  return 3;\n}\n",
+    );
+    let c = beacon::git::discover(root).unwrap();
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    beacon::index::index_worktree(&mut store, &c).unwrap();
+    drop(store);
+    write(
+        root,
+        "src/order.ts",
+        "export function orderTotal() {\n  return 4;\n}\n",
+    );
+    let read = json!({"file_path": format!("{shop}/src/order.ts"), "offset": 1, "limit": 3});
+    Log::new(&shop, 1)
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "lambda"}),
+            "nothing found",
+        )
+        .call("Read", read, "x")
+        .write(&logs.join("s2.jsonl"));
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    let d = diagnosis(&v, "lambda", "src/order.ts");
+    assert_eq!(
+        (&d["reason"], &d["missing_terms"], &d["stem"]),
+        (&Value::Null, &Value::Null, &json!(false)),
+        "{v:#}"
+    );
+    // Ranked but cut by the budget needs no text; holding no term does.
+    let d = diagnosis(&v, "total", "src/order.ts");
+    assert_eq!(
+        (&d["reason"], &d["missing_terms"]),
+        (&json!("budget"), &Value::Null)
+    );
+    assert_eq!(
+        diagnosis(&v, "kappa", "src/order.ts")["reason"],
+        Value::Null
+    );
+    assert_eq!(v["total"]["reasons"]["unknown"], json!(2));
 }

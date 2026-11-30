@@ -111,7 +111,7 @@ const PARTS: [(&str, &str); 5] = [
     ("tie", "Tie"),
 ];
 
-/// The query's words, as `locate` counts terms, in buckets.
+/// The query's words, as `locate::terms_of` counts them (a qualified name is one), in buckets.
 const WORDS: [&str; 5] = ["0-1", "2", "3", "4-5", "6+"];
 
 fn words_bucket(n: usize) -> usize {
@@ -132,7 +132,8 @@ struct Diagnosis {
     /// For a ranked code or test file: how many files above it won on each of [`PARTS`], and
     /// the part the first file won on.
     above: Option<([u64; 5], usize)>,
-    /// The query's terms neither its path nor its text holds; `None` when the view lacks it.
+    /// The query's terms neither its path nor its text holds; `None` when the view lacks it or
+    /// its text cannot be read.
     missing: Option<Vec<String>>,
     /// It lacks a term whose stem ([`stem`]) it holds.
     stem: bool,
@@ -174,7 +175,8 @@ struct Reasons {
     misses: u64,
     /// Per [`Why`].
     why: [u64; 8],
-    /// Misses no reason could be worked out for (the worktree could not be read).
+    /// Misses no reason could be worked out for (the worktree, or the file's text, could not
+    /// be read).
     unknown: u64,
     stem: u64,
     /// Text stage cap misses whose file was beyond the shortest files the stage reads.
@@ -350,12 +352,11 @@ fn worktree<'a>(t: &'a Tracked, cwd: &str) -> Option<&'a (i64, String)> {
 }
 
 /// The files the current build's `locate` names for the logged input, in order: the library
-/// call on the index opened read-only, as `beacon misses` asks for its `locate` answers, in one
-/// read transaction, so a sync the daemon commits meanwhile cannot give it two index states.
-/// No daemon, so no ledger row, no refresh and no session state.
+/// call on the index opened read-only, as `beacon misses` asks for its `locate` answers, inside
+/// the batch's read transaction (see [`run`]). No daemon, so no ledger row, no refresh and no
+/// session state.
 fn replay(store: &Store, c: &Checkout, repo: &Repo, input: &Value) -> Option<Vec<String>> {
     let q = query_of(input)?;
-    let _snapshot = store.conn.unchecked_transaction().ok()?;
     let answer = locate(store, c, repo, &q).ok()?;
     Some(misses::ranked_files(&misses::pointer_lines(&answer)))
 }
@@ -399,30 +400,60 @@ fn answered(
         Some(Kind::Tests) => ranked("test"),
         Some(Kind::Docs) => ranked("docs"),
         None => {
-            for want in ["code", "test", "docs"] {
+            let code = ranked("code")?;
+            if !code.2.is_empty() {
+                return Some(code);
+            }
+            for want in ["test", "docs"] {
                 let found = ranked(want)?;
                 if !found.2.is_empty() {
                     return Some(found);
                 }
             }
-            ranked("code")
+            Some(code)
         }
     }
 }
 
-/// Why the replay of `q` did not rank `next` (a repo-relative file in `norm` form) first;
-/// `shown` when its answer named it. Read-only, in one read transaction as [`replay`];
-/// `None` when the worktree's files cannot be read.
+/// The file touched next as the view of the worktree replayed holds it, looked up once for a
+/// batch's reasons.
+struct Target {
+    file: File,
+    /// Its text and the text in lower case; `None` when it cannot be read (an overlay file
+    /// changed since the last sync, or a git error).
+    text: Option<(String, String)>,
+}
+
+/// `next` (a repo-relative file in `norm` form) in the view of the worktree replayed, with its
+/// text: `Some(None)` when the view lacks it, `None` when the view cannot be read.
+fn target(store: &Store, c: &Checkout, reader: &Reader, next: &str) -> Option<Option<Target>> {
+    let all = store::files_shared(store, locate::worktree(store, c).ok()?).ok()?;
+    let Some(f) = all.iter().find(|f| norm(&f.path) == next) else {
+        return Some(None);
+    };
+    let text = locate::file_text(reader, f).ok().flatten().map(|t| {
+        let lower = t.to_lowercase();
+        (t, lower)
+    });
+    Some(Some(Target {
+        file: f.clone(),
+        text,
+    }))
+}
+
+/// Why the replay of `q` did not rank `next` (a repo-relative file in `norm` form; `target` as
+/// the view holds it, `None` when it lacks it) first; `shown` when its answer named it.
+/// Read-only, inside the batch's read transaction as [`replay`]. `None` when the stages fail,
+/// or when the reason would need the file's text and it cannot be read.
 fn diagnose(
     store: &Store,
     c: &Checkout,
     repo: &Repo,
-    reader: &Reader,
+    target: Option<&Target>,
     q: &Query,
     next: &str,
     shown: bool,
 ) -> Option<Diagnosis> {
-    let _snapshot = store.conn.unchecked_transaction().ok()?;
     let mut d = Diagnosis {
         why: Why::NotInView,
         full_rank: None,
@@ -431,21 +462,20 @@ fn diagnose(
         stem: false,
         text: None,
     };
-    let all = store::files_shared(store, locate::worktree(store, c).ok()?).ok()?;
-    let Some(f) = all.iter().find(|f| norm(&f.path) == next) else {
+    let Some(Target { file: f, text }) = target else {
         return Some(d);
     };
     let (kind, placed, files) = answered(store, c, repo, q)?;
     let sc = locate::scope(store, c, repo, q, kind).ok()?;
-    let text = locate::file_text(reader, f)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let (lower, path) = (text.to_lowercase(), f.path.to_lowercase());
-    let in_text = |t: &str| holds(&text, &lower, t);
-    let held = |t: &str| in_text(t) || holds(&f.path, &path, t);
-    let missing: Vec<String> = sc.terms.iter().filter(|t| !held(t)).cloned().collect();
-    d.stem = missing.iter().any(|t| stem(t).is_some_and(held));
+    let path = f.path.to_lowercase();
+    let held = |(text, lower): &(String, String), t: &str| {
+        holds(text, lower, t) || holds(&f.path, &path, t)
+    };
+    if let Some(tx) = text {
+        let missing: Vec<String> = sc.terms.iter().filter(|t| !held(tx, t)).cloned().collect();
+        d.stem = missing.iter().any(|t| stem(t).is_some_and(|s| held(tx, s)));
+        d.missing = Some(missing);
+    }
     d.why = if !f.indexed || repo.hidden(&f.path) {
         Why::Hidden
     } else if f.kind != kind {
@@ -462,32 +492,28 @@ fn diagnose(
             d.above = Some((above, part(&placed[0], mine)));
         }
         if shown { Why::Below } else { Why::Budget }
-    } else if !sc.long.is_empty() && sc.long.iter().all(|t| in_text(t)) {
-        d.text = Some(text_candidates(store, &sc, f));
-        Why::TextCap
-    } else if missing.len() < sc.terms.len() {
-        Why::SomeTerms
     } else {
-        Why::NoTerms
+        // The rest needs the file's text: no reason when it cannot be read.
+        let (text, lower) = text.as_ref()?;
+        let missing = d.missing.as_ref()?.len();
+        if !sc.long.is_empty() && sc.long.iter().all(|t| holds(text, lower, t)) {
+            d.text = Some(text_candidates(store, &sc, f));
+            Why::TextCap
+        } else if missing < sc.terms.len() {
+            Why::SomeTerms
+        } else {
+            Why::NoTerms
+        }
     };
-    d.missing = Some(missing);
     Some(d)
 }
 
 /// The files of the scope the full-text table offers for every long term, and whether `f` is
-/// among those the text stage reads (all of them, or the `READ_MAX` with the fewest lines).
+/// among those the text stage reads ([`crate::fulltext::candidates`], as `locate` reads them).
 fn text_candidates(store: &Store, sc: &Scope, f: &File) -> (usize, bool) {
-    let mut cands: Vec<(usize, i64)> = store::blobs_containing(store, &sc.long)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|b| sc.by_blob.get(&b).map(|at| (sc.files[at[0]].lines, b)))
-        .collect();
-    cands.sort_unstable();
-    let read = cands
-        .iter()
-        .take(crate::fulltext::READ_MAX)
-        .any(|&(_, b)| b == f.blob_id);
-    (cands.len(), read)
+    let (read, offered) =
+        crate::fulltext::candidates(store, &sc.files, &sc.by_blob, &sc.long).unwrap_or_default();
+    (offered, read.contains(&f.blob_id))
 }
 
 /// A batch's replay: its best rank, the call that stands for it (the first ranking the file
@@ -570,6 +596,9 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
                 .map(|(calls, id, _)| {
                     let (c, r) = views[id].as_ref()?;
                     let store = store.as_ref()?;
+                    // One read transaction for the batch's replays and reasons, so a sync the
+                    // daemon commits meanwhile cannot give them two index states.
+                    let _snapshot = store.conn.unchecked_transaction().ok()?;
                     let next = calls[0].next.as_deref().unwrap_or_default();
                     let mut ranks = Vec::new();
                     for l in calls {
@@ -589,14 +618,15 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
                         reader = Some((*id, opened));
                     }
                     let why = reader.as_ref().and_then(|(_, rd)| {
-                        let rd = rd.as_ref()?;
+                        let target = target(store, c, rd.as_ref()?, next)?;
                         calls
                             .iter()
                             .zip(&ranks)
                             .enumerate()
                             .filter_map(|(i, (l, rk))| {
                                 let q = query_of(&l.input)?;
-                                Some((i, diagnose(store, c, r, rd, &q, next, rk.is_some())?))
+                                let t = target.as_ref();
+                                Some((i, diagnose(store, c, r, t, &q, next, rk.is_some())?))
                             })
                             .min_by_key(|(_, d)| (d.why, d.full_rank.unwrap_or(usize::MAX)))
                     });
@@ -910,7 +940,7 @@ fn render_reasons(o: &mut String, d: &Value) {
     if u(&t["unknown"]) > 0 {
         let _ = writeln!(
             o,
-            "{} misses got no reason: their worktree's files could not be read.\n",
+            "{} misses got no reason: their worktree's files, or the file's text, could not be read.\n",
             n(u(&t["unknown"]))
         );
     }
@@ -937,7 +967,7 @@ fn render_reasons(o: &mut String, d: &Value) {
     let _ = writeln!(o, "## By number of words and by kind\n");
     let _ = writeln!(
         o,
-        "The replays by the number of terms in the query (its words of 2 or more characters, without the question and stop words `locate` drops) and by the kind asked (none: no kind): how often the replay ranked the file touched next first, its MRR, and the reasons of the misses. A batch counts with the call that stands for it: the first that ranked the file first, else the one with the closest reason.\n"
+        "The replays by the number of words in the query (its words of 2 or more characters, without the question and stop words `locate` drops; a qualified name such as `Cart::total` counts as one word, though `locate` searches its parts) and by the kind asked (none: no kind): how often the replay ranked the file touched next first, its MRR, and the reasons of the misses. A batch counts with the call that stands for it: the first that ranked the file first, else the one with the closest reason.\n"
     );
     for (key, first) in [("by_words", "Words"), ("by_kind", "Kind")] {
         let label = if key == "by_words" { "words" } else { "kind" };

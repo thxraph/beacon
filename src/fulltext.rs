@@ -28,17 +28,10 @@ pub fn best(
     by_blob: &HashMap<i64, Vec<usize>>,
     terms: &[String],
 ) -> Result<Vec<(i64, String)>> {
-    let mut cands: Vec<i64> = store::blobs_containing(store, terms)?
-        .into_iter()
-        .filter(|b| by_blob.contains_key(b))
-        .collect();
-    crate::trace::add("fts_rows", cands.len());
+    let (cands, offered) = candidates(store, files, by_blob, terms)?;
+    crate::trace::add("fts_rows", offered);
     if cands.is_empty() {
         return Ok(Vec::new());
-    }
-    if cands.len() > READ_MAX {
-        cands.sort_by_key(|b| (files[by_blob[b][0]].lines, *b));
-        cands.truncate(READ_MAX);
     }
     crate::trace::add("fulltext_read", cands.len());
     let shared = SharedReader::open(checkout)?;
@@ -73,4 +66,25 @@ pub fn best(
         .take(KEEP)
         .map(|(k, text)| (k.3, text))
         .collect())
+}
+
+/// The blobs of `files` (indexed by `by_blob`) the full-text table offers for every one of
+/// `terms`, the ones [`best`] reads: all of them, or beyond `READ_MAX` the `READ_MAX` with the
+/// fewest lines (then blob id). With how many it offered before that cut.
+pub(crate) fn candidates(
+    store: &Store,
+    files: &[File],
+    by_blob: &HashMap<i64, Vec<usize>>,
+    terms: &[String],
+) -> Result<(Vec<i64>, usize)> {
+    let mut cands: Vec<i64> = store::blobs_containing(store, terms)?
+        .into_iter()
+        .filter(|b| by_blob.contains_key(b))
+        .collect();
+    let offered = cands.len();
+    if offered > READ_MAX {
+        cands.sort_by_key(|b| (files[by_blob[b][0]].lines, *b));
+        cands.truncate(READ_MAX);
+    }
+    Ok((cands, offered))
 }
