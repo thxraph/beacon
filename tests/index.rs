@@ -2866,3 +2866,41 @@ fn a_blob_s_uses_go_with_never_index_and_come_back_on_re_index() {
     assert_eq!(uses.bindings, [bind("x", "x", "./x")]);
     assert_eq!(uses.uses, [used(Some(0), "x", None)]);
 }
+
+/// The names of the symbols the store gives for the blob `id`, from memory when it keeps them.
+fn names(store: &Store, id: i64) -> Vec<String> {
+    let by_blob = store::symbols_by_blob(store, &[id]).unwrap();
+    let list = by_blob.get(&id).map_or(&[][..], |s| &s[..]);
+    list.iter().map(|(_, _, s)| s.name.clone()).collect()
+}
+
+/// Decision 0024 (2026-11-30): a `never_index` pattern added takes out of memory the symbols of
+/// the blobs it drops, and only those; indexed again, the blob gets its symbols back.
+#[test]
+fn never_index_drops_only_the_dropped_blobs_symbols_from_memory() {
+    let (dir, repo) = setup(
+        "never_memory",
+        &[
+            ("src/a.ts", b"export function alpha() {}\n"),
+            ("src/secret.ts", b"export function secretThing() {}\n"),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    sync_index_except(&mut store, &repo, &|_| false);
+    let id =
+        |p: &str| store::blobs_with_prefix(&store, &git(&repo, &["hash-object", p])).unwrap()[0];
+    let (a, secret) = (id("src/a.ts"), id("src/secret.ts"));
+    assert_eq!(names(&store, a), ["alpha"]);
+    assert_eq!(names(&store, secret), ["secretThing"]);
+
+    sync_index_except(&mut store, &repo, &|p| p == "src/secret.ts");
+    assert!(names(&store, secret).is_empty());
+    sync_index_except(&mut store, &repo, &|_| false);
+    assert_eq!(names(&store, secret), ["secretThing"]);
+    // `a`'s symbols stayed in memory throughout: with their rows deleted behind the store,
+    // they are still given.
+    let db = Connection::open(db_path(&dir)).unwrap();
+    db.execute("DELETE FROM symbol WHERE blob_id = ?1", [a])
+        .unwrap();
+    assert_eq!(names(&store, a), ["alpha"]);
+}

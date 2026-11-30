@@ -136,6 +136,32 @@ fn trace_of_locate_and_sync_on_10000_files() {
     }
 }
 
+/// On the repo of `trace_of_locate_and_sync_on_10000_files`: an edit of one file, `index`
+/// (whose prune removes the previous edit's blob), then `locate`; the `symbols` stage shows
+/// whether the prune emptied the symbols kept in memory (decision 0024, 2026-11-30).
+#[test]
+#[ignore]
+fn trace_of_locate_after_an_edit() {
+    let (repo, home) = large_repo("edit");
+    let _guard = Guard(home.clone());
+    let mut c = start(&repo, &home, &[]);
+    let mut seen = 0;
+    let cwd = repo.to_string_lossy().into_owned();
+    c.call("locate", json!({"cwd": cwd, "text": "renderCart1234"}))
+        .unwrap();
+    traces(&home, &mut seen);
+    for k in 0..6 {
+        let src = format!("{}// edit {k}\n", ts_file(0));
+        write(&repo, "src/modules/billing/part0/file0.ts", &src);
+        c.call("index", json!({"cwd": cwd})).unwrap();
+        c.call("locate", json!({"cwd": cwd, "text": "renderCart1234"}))
+            .unwrap();
+        for t in traces(&home, &mut seen) {
+            println!("edit {k}: {t}");
+        }
+    }
+}
+
 /// On the repo of `trace_of_locate_and_sync_on_10000_files`: `locate` after a pause long
 /// enough for the walk for untracked files to be due by age (decision 0047), then once past
 /// the refresh window with no walk due, then once inside the window; each call's time as the

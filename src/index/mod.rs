@@ -369,7 +369,7 @@ pub fn index_worktree_except(
             )
             .collect();
         write(store, wt, batch, outcomes, &mut stats)?;
-        store.changed(false);
+        store.changed(&[]);
     }
     stats.millis = start.elapsed().as_millis();
     Ok(stats)
@@ -484,7 +484,7 @@ fn exclude(store: &mut Store, wt: i64, never: &dyn Fn(&str) -> bool, blobs: &[i6
         return Ok(());
     }
     let tx = store.conn.transaction()?;
-    let mut dropped = 0;
+    let mut dropped = Vec::new();
     {
         let mut elsewhere = tx.prepare(
             "SELECT w.repo_id = (SELECT repo_id FROM worktree WHERE id = ?2), v.path
@@ -510,13 +510,13 @@ fn exclude(store: &mut Store, wt: i64, never: &dyn Fn(&str) -> bool, blobs: &[i6
                 stmt.execute([id])?;
             }
             mark.execute(params![id, EXCLUDED])?;
-            dropped += 1;
+            dropped.push(id);
         }
     }
     tx.commit()?;
-    if !blobs.is_empty() || dropped > 0 {
+    if !blobs.is_empty() || !dropped.is_empty() {
         // Dropped symbols must leave the in-memory symbols too.
-        store.changed(dropped > 0);
+        store.changed(&dropped);
     }
     Ok(())
 }

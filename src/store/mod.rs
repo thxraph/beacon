@@ -140,11 +140,11 @@ pub struct Store {
     /// Per worktree id: its effective files and the generation they were read at.
     files: RefCell<HashMap<i64, (u64, SharedFiles)>>,
     /// Per indexed blob id: its symbols, each with its row id and its name in ASCII lower case.
-    /// An indexed blob's symbols never change; a prune that removes blobs clears it, since a
-    /// removed blob's id can be given to a new blob.
+    /// An indexed blob's symbols never change; a write that removes blobs or their symbols
+    /// drops those blobs' entries, since a removed blob's id can be given to a new blob.
     symbols: RefCell<HashMap<i64, Arc<Vec<NamedSymbol>>>>,
     /// Per indexed blob id: its test code from its `uses` row ([`test_ranges`]), kept and
-    /// cleared as `symbols` is.
+    /// dropped as `symbols` is.
     tests: RefCell<HashMap<i64, Arc<TestRanges>>>,
     /// Per worktree id: what each folder the last sync left out was left out on.
     pub(crate) proofs: HashMap<i64, HashMap<String, crate::git::Proof>>,
@@ -236,12 +236,13 @@ impl Store {
         }))
     }
 
-    /// Notes a write that changed blobs; with `removed`, that blobs may have been deleted.
-    pub(crate) fn changed(&mut self, removed: bool) {
+    /// Notes a write that changed blobs; `removed` are the blobs it deleted or took the
+    /// symbols of, whose entries kept in memory go.
+    pub(crate) fn changed(&mut self, removed: &[i64]) {
         self.generation += 1;
-        if removed {
-            self.symbols.get_mut().clear();
-            self.tests.get_mut().clear();
+        for id in removed {
+            self.symbols.get_mut().remove(id);
+            self.tests.get_mut().remove(id);
         }
     }
 

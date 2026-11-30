@@ -57,7 +57,7 @@ pub fn prune(store: &mut Store) -> Result<PruneStats> {
 
     tx.commit()?;
     if !gone.is_empty() || !dead.is_empty() {
-        store.changed(true);
+        store.changed(&dead);
     }
     Ok(PruneStats {
         worktrees: gone.len(),
@@ -84,6 +84,6 @@ pub fn drop_worktree(store: &mut Store, root: &str) -> Result<bool> {
     // A new worktree row can be given this id again; nothing of the old one may answer for it.
     store.proofs.remove(&id);
     store.files.get_mut().remove(&id);
-    store.changed(false);
+    store.changed(&[]);
     Ok(true)
 }

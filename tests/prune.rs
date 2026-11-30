@@ -41,6 +41,49 @@ fn found(store: &Store, word: &str) -> usize {
         .len()
 }
 
+/// The names of the symbols the store gives for the blob `id`, from memory when it keeps them.
+fn names(store: &Store, id: i64) -> Vec<String> {
+    let by_blob = store::symbols_by_blob(store, &[id]).unwrap();
+    let list = by_blob.get(&id).map_or(&[][..], |s| &s[..]);
+    list.iter().map(|(_, _, s)| s.name.clone()).collect()
+}
+
+/// Decision 0024 (2026-11-30): a prune takes out of memory the symbols of the blobs it
+/// removed, and only those; a new blob given a removed blob's id gets its own symbols.
+#[test]
+fn a_prune_drops_only_the_removed_blobs_symbols_from_memory() {
+    let (dir, repo) = setup("memory", &[("src/a.ts", "export function alpha() {}\n")]);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    refresh(&mut store, &c);
+    // Added after the first sync, so its blob is the newest and its id is given again.
+    write(&repo, "src/h.ts", "export function hotel() {}\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "h"]);
+    refresh(&mut store, &c);
+    let a = blob_id(&store, &repo, "src/a.ts").unwrap();
+    let h = blob_id(&store, &repo, "src/h.ts").unwrap();
+    assert_eq!(names(&store, a), ["alpha"]);
+    assert_eq!(names(&store, h), ["hotel"]);
+
+    git(&repo, &["rm", "-q", "src/h.ts"]);
+    git(&repo, &["commit", "-q", "-m", "rm"]);
+    refresh(&mut store, &c);
+    assert_eq!(store::prune(&mut store).unwrap().blobs, 1);
+    // `a`'s symbols are still in memory: with their rows deleted behind the store, they are
+    // still given.
+    let db = rusqlite::Connection::open(dir.join("home/index.db")).unwrap();
+    db.execute("DELETE FROM symbol WHERE blob_id = ?1", [a])
+        .unwrap();
+    assert_eq!(names(&store, a), ["alpha"]);
+    assert!(names(&store, h).is_empty());
+
+    write(&repo, "src/i.ts", "export function india() {}\n");
+    refresh(&mut store, &c);
+    assert_eq!(blob_id(&store, &repo, "src/i.ts"), Some(h));
+    assert_eq!(names(&store, h), ["india"]);
+}
+
 #[test]
 fn a_deleted_worktree_and_its_own_blobs_go() {
     let (dir, repo) = setup(

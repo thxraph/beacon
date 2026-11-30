@@ -92,10 +92,11 @@ Daemons: a daemon started from a shell inside a job now outlives that shell (dec
 
 Every request that takes 250 ms or more appends a `trace` line to `<home>/daemon.log` with the milliseconds of each phase, whatever the daemon's environment; `lock` in it is the wait for the store's lock, so a call held behind another (or behind the background refresh) shows there. Look for `Z trace ` in the log of the running daemon first. For every request's line, start the daemon with `BEACON_TRACE=1` in its environment (stop a running one first with `beacon daemon --stop`; the next command starts it with the caller's environment). The background thread's refresh writes `trace refresh` lines under the same rule. [architecture.md](architecture.md#the-daemon) lists the names.
 
-Two ignored tests in `tests/speed.rs` build generated repos in the temp folder and print the trace lines:
+Ignored tests in `tests/speed.rs` build generated repos in the temp folder and print the trace lines:
 
 - `trace_of_locate_and_sync_on_10000_files`: 10,000 TypeScript files in 40 modules with a `directory` profile, 2,000 Markdown files; ten `locate` calls and two repeat syncs.
 - `trace_of_locate_after_a_pause`: the same 10,000-file repo, a daemon with `BEACON_REFRESH_MS=500` and `BEACON_WALK_MS=3000`; five rounds of a `locate` after a 3.2-second pause (the walk due by age), one past the window and one inside it, with the time each call took as the client saw it and every trace line, the background refresh's included.
+- `trace_of_locate_after_an_edit`: the same 10,000-file repo; six rounds of an edit of one file, `index` (whose prune removes the previous edit's blob from the second round on) and a `locate`, with every trace line.
 - `trace_of_sync_with_ignored_and_untracked_trees`: 500 tracked files, an ignored `node_modules` of 30,000 files, an untracked folder of 100 copies each with its own ignored `node_modules`; three repeat syncs.
 
 ```
