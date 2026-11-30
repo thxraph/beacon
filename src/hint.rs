@@ -208,7 +208,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // nothing, so its outline is not looked up (eleventh audit W1).
     let asks_gate = params["gate"].as_bool() == Some(true) && matches!(ask, Ask::Path(..));
     let mut gating = false;
-    let found = ops.with_code(&checkout, session.is_none(), |store, repo, code| {
+    // A read's outline needs no code files: they are not worked out for it.
+    let code = !matches!(ask, Ask::Path(..));
+    let found = ops.with_code(&checkout, session.is_none(), code, |store, repo, code| {
         gating = asks_gate && crate::gate::enabled(&list, repo.profile.as_ref());
         let allowed = |key: &str| session.is_some_and(|s| ops.hints.allowed(s, agent, key));
         if !gating && (late() || method == "gate") {
@@ -238,11 +240,11 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         })
     })?;
     // A worktree with no view yet: the file is hashed with the store's lock released, and the
-    // lock taken again only to look the hash up.
+    // lock taken again only to begin the snapshot the hash is looked up in (decision 0062).
     if let (Ask::Path(rel, _), true) = (&ask, unviewed)
         && let Some(hash) = unviewed_hash(&checkout, rel, || late() && !gating)?
     {
-        outline = ops.with_inner(|inner| blob_outline(&inner.store, &hash, Source::File))?;
+        outline = ops.with_snapshot(|store| blob_outline(store, &hash, Source::File))?;
     }
     // The read gate (decision 0048), when the hook asks for it and it is on for the repo.
     if let (Ask::Path(rel, shown), Some(session), Some(o), true) = (&ask, session, &outline, gating)
