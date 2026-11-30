@@ -681,14 +681,17 @@ export function ou() { return over(1); }
 fn at_most_four_symbol_graphs_are_kept() {
     let mut cache: Cache<u32> = Cache::default();
     for (i, root) in ["a", "b", "c", "d"].iter().enumerate() {
-        assert_eq!(*cache.get(root, 1, || Ok(i as u32)).unwrap(), i as u32);
+        assert_eq!(cache.peek(root, 1), None);
+        cache.put(root, 1, std::sync::Arc::new(i as u32));
     }
     // Asking for `a` again makes it the most recent; `e` then drops `b`.
-    assert_eq!(*cache.get("a", 1, || panic!("kept")).unwrap(), 0);
-    cache.get("e", 1, || Ok(4)).unwrap();
+    assert_eq!(cache.peek("a", 1).as_deref(), Some(&0));
+    cache.put("e", 1, std::sync::Arc::new(4));
     assert_eq!(cache.roots(), ["c", "d", "a", "e"]);
-    // Another view of `c` is built again.
-    assert_eq!(*cache.get("c", 2, || Ok(9)).unwrap(), 9);
+    // Another view of `c` is not the one kept; the new one replaces it.
+    assert_eq!(cache.peek("c", 2), None);
+    cache.put("c", 2, std::sync::Arc::new(9));
+    assert_eq!(cache.peek("c", 2).as_deref(), Some(&9));
     assert_eq!(cache.roots(), ["d", "a", "e", "c"]);
     cache.forget("a");
     assert_eq!(cache.roots(), ["d", "e", "c"]);

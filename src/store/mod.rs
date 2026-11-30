@@ -12,10 +12,9 @@ pub use sync::{
 use crate::git::Hash;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The index is rebuilt from git, so there are no migrations: when the file's `user_version`
@@ -135,25 +134,57 @@ pub type NamedSymbol = (i64, String, StoredSymbol);
 
 pub struct Store {
     pub(crate) conn: Connection,
+    /// What the store keeps in memory, shared by the daemon's writer and its read connections
+    /// ([`Store::snapshot`], decision 0062).
+    memory: Arc<Mutex<Memory>>,
+    /// A read connection's snapshot: the counters as its read transaction began. `None` for
+    /// the writer, which reads them live.
+    seen: Option<Seen>,
+    /// Per worktree id: what each folder the last sync left out was left out on (the writer's).
+    pub(crate) proofs: HashMap<i64, HashMap<String, crate::git::Proof>>,
+}
+
+/// What the store keeps in memory. Its lock is held only to look up, copy or change these,
+/// never across a query or another lock.
+#[derive(Default)]
+struct Memory {
     /// Per worktree id: its change counter (decision 0058), moved by every write that changes
     /// what its view holds: a sync that changed its view, indexing that wrote a blob it holds,
-    /// a profile reload. What is kept for a worktree under an older value is stale. A worktree
-    /// without an entry is at 0. In memory only.
+    /// a profile reload, its removal. What is kept for a worktree under another value is
+    /// stale. A worktree without an entry is at 0.
     counters: HashMap<i64, u64>,
     /// The last value given to a counter; none is given twice, so nothing kept for a removed
     /// worktree matches a new one, whatever id its row gets.
     last: u64,
+    /// Moved by every write that changes a blob's state or its rows (indexing, an exclusion, a
+    /// removal): the blobs' entries below are stamped with it (decision 0062).
+    blob_writes: u64,
+    /// `blob_writes` as the last write that removed blobs or their rows left it: a snapshot
+    /// older than it may not keep what it read of blobs, whose ids may have been given again.
+    removed: u64,
     /// Per worktree id: its effective files and the counter they were read at.
-    files: RefCell<HashMap<i64, (u64, SharedFiles)>>,
-    /// Per indexed blob id: its symbols, each with its row id and its name in ASCII lower case.
-    /// An indexed blob's symbols never change; a write that removes blobs or their symbols
-    /// drops those blobs' entries, since a removed blob's id can be given to a new blob.
-    symbols: RefCell<HashMap<i64, Arc<Vec<NamedSymbol>>>>,
-    /// Per indexed blob id: its test code from its `uses` row ([`test_ranges`]), kept and
-    /// dropped as `symbols` is.
-    tests: RefCell<HashMap<i64, Arc<TestRanges>>>,
-    /// Per worktree id: what each folder the last sync left out was left out on.
-    pub(crate) proofs: HashMap<i64, HashMap<String, crate::git::Proof>>,
+    files: HashMap<i64, (u64, SharedFiles)>,
+    /// Per indexed blob id: its symbols, each with its row id and its name in ASCII lower case,
+    /// stamped with the `blob_writes` of the snapshot they were read from (a snapshot as old or
+    /// newer may use them). An indexed blob's symbols never change; a write that removes blobs
+    /// or their symbols drops those blobs' entries, since a removed blob's id can be given to a
+    /// new blob.
+    symbols: HashMap<i64, (u64, Arc<Vec<NamedSymbol>>)>,
+    /// Per indexed blob id with a `uses` row: its test code ([`test_ranges`]), stamped, kept
+    /// and dropped as `symbols` is.
+    tests: HashMap<i64, (u64, Arc<TestRanges>)>,
+    /// Overlay stats a read connection found stale ([`forget_stat`]), dropped by the writer
+    /// at its next hold ([`Store::drop_stale_stats`]).
+    stale_stats: Vec<(i64, String)>,
+}
+
+/// What a read connection's snapshot saw of [`Memory`] as its read transaction began.
+struct Seen {
+    counters: HashMap<i64, u64>,
+    blob_writes: u64,
+    /// The file lists this snapshot got, which stay right for its whole life, while `Memory`
+    /// may go on to a newer list.
+    files: std::cell::RefCell<HashMap<i64, SharedFiles>>,
 }
 
 /// What `beacon status` shows for one worktree.
@@ -208,11 +239,8 @@ impl Store {
         }
         Ok(Store {
             conn,
-            counters: HashMap::new(),
-            last: 0,
-            files: Default::default(),
-            symbols: Default::default(),
-            tests: Default::default(),
+            memory: Default::default(),
+            seen: None,
             proofs: HashMap::new(),
         })
     }
@@ -235,25 +263,94 @@ impl Store {
         }
         Ok(Some(Store {
             conn,
-            counters: HashMap::new(),
-            last: 0,
-            files: Default::default(),
-            symbols: Default::default(),
-            tests: Default::default(),
+            memory: Default::default(),
+            seen: None,
             proofs: HashMap::new(),
         }))
     }
 
+    /// Opens a read-only connection to the index at `path`, which the writer has opened (and
+    /// rebuilt if its format differed), for [`Store::snapshot`].
+    pub(crate) fn read_connection(path: &Path) -> Result<Connection> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        let conn =
+            Connection::open_with_flags(path, flags).with_context(|| path.display().to_string())?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    /// A store reading through `conn` (from [`Store::read_connection`]) in one read
+    /// transaction begun now, sharing this writer's memory, with the counters as they are now
+    /// (decision 0062). Call while no write can commit (the daemon: under the store's lock), so
+    /// the transaction's snapshot and the counters it keeps describe the same state. End it with
+    /// [`Store::end_snapshot`].
+    pub(crate) fn snapshot(&self, conn: Connection) -> Result<Store> {
+        conn.execute_batch("BEGIN")?;
+        // A read transaction takes its snapshot at its first read.
+        conn.query_row("SELECT COUNT(*) FROM repo", [], |r| r.get::<_, i64>(0))?;
+        let seen = {
+            let m = self.memory();
+            Seen {
+                counters: m.counters.clone(),
+                blob_writes: m.blob_writes,
+                files: Default::default(),
+            }
+        };
+        Ok(Store {
+            conn,
+            memory: self.memory.clone(),
+            seen: Some(seen),
+            proofs: HashMap::new(),
+        })
+    }
+
+    /// Ends a snapshot's read transaction and gives its connection back; `None` when the
+    /// transaction could not be ended, so the connection is not used again.
+    pub(crate) fn end_snapshot(self) -> Option<Connection> {
+        let conn = self.conn;
+        (conn.execute_batch("COMMIT").is_ok() && conn.is_autocommit()).then_some(conn)
+    }
+
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The worktree's change counter (decision 0058): what was kept for it under another
-    /// value is stale.
+    /// value is stale. A snapshot's is the one it began at.
     pub(crate) fn generation(&self, worktree_id: i64) -> u64 {
-        self.counters.get(&worktree_id).copied().unwrap_or(0)
+        match &self.seen {
+            Some(seen) => seen.counters.get(&worktree_id).copied(),
+            None => self.memory().counters.get(&worktree_id).copied(),
+        }
+        .unwrap_or(0)
+    }
+
+    /// `Memory::blob_writes` as this store sees it.
+    fn blob_writes(&self) -> u64 {
+        match &self.seen {
+            Some(seen) => seen.blob_writes,
+            None => self.memory().blob_writes,
+        }
     }
 
     /// Notes a write that changed what the worktree's view holds.
     pub(crate) fn bump(&mut self, worktree_id: i64) {
-        self.last += 1;
-        self.counters.insert(worktree_id, self.last);
+        let mut m = self.memory();
+        m.last += 1;
+        let last = m.last;
+        m.counters.insert(worktree_id, last);
+    }
+
+    /// Drops the overlay stats read connections found stale (`forget_stat`). The daemon calls
+    /// it each time it takes the store's lock, before anything reads the view.
+    pub(crate) fn drop_stale_stats(&self) -> Result<()> {
+        let stale = std::mem::take(&mut self.memory().stale_stats);
+        for (worktree_id, path) in stale {
+            forget_stat(self, worktree_id, &path)?;
+        }
+        Ok(())
     }
 
     /// Notes a write that changed the blobs `ids` (their state, or their rows): every worktree
@@ -271,6 +368,7 @@ impl Store {
                 }
             }
         }
+        self.memory().blob_writes += 1;
         for wt in holders {
             self.bump(wt);
         }
@@ -278,18 +376,27 @@ impl Store {
     }
 
     /// Drops what is kept in memory for the blobs `removed`, deleted or stripped of their
-    /// symbols, since a removed blob's id can be given to a new blob.
+    /// symbols, since a removed blob's id can be given to a new blob; a snapshot begun before
+    /// keeps nothing more of any blob (decision 0062).
     pub(crate) fn forget_blobs(&mut self, removed: &[i64]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut m = self.memory();
+        m.blob_writes += 1;
+        m.removed = m.blob_writes;
         for id in removed {
-            self.symbols.get_mut().remove(id);
-            self.tests.get_mut().remove(id);
+            m.symbols.remove(id);
+            m.tests.remove(id);
         }
     }
 
-    /// Drops what is kept in memory for a removed worktree: its counter, file list and proofs.
+    /// Drops what is kept in memory for a removed worktree: its file list and proofs. Its
+    /// counter moves, so a list a snapshot begun before reads for that id is never taken for
+    /// a new worktree's that gets the id again (decision 0062).
     pub(crate) fn forget_worktree(&mut self, worktree_id: i64) {
-        self.counters.remove(&worktree_id);
-        self.files.get_mut().remove(&worktree_id);
+        self.bump(worktree_id);
+        self.memory().files.remove(&worktree_id);
         self.proofs.remove(&worktree_id);
     }
 
@@ -367,19 +474,38 @@ pub fn files(store: &Store, worktree_id: i64) -> Result<Vec<File>> {
 }
 
 /// Like [`files`], shared: read from the database only when the worktree's counter moved since
-/// the last call for it (decision 0058).
+/// the last call for it (decision 0058). A snapshot uses and keeps the list of the counter it
+/// began at; a list read at an older counter never replaces one read at a newer (decision 0062).
 pub fn files_shared(store: &Store, worktree_id: i64) -> Result<SharedFiles> {
     let generation = store.generation(worktree_id);
-    if let Some((at, files)) = store.files.borrow().get(&worktree_id)
-        && *at == generation
+    if let Some(files) = store
+        .seen
+        .as_ref()
+        .and_then(|s| s.files.borrow().get(&worktree_id).cloned())
     {
-        return Ok(files.clone());
+        return Ok(files);
     }
-    let files = Arc::new(read_files(store, worktree_id)?);
-    store
-        .files
-        .borrow_mut()
-        .insert(worktree_id, (generation, files.clone()));
+    let kept = match store.memory().files.get(&worktree_id) {
+        Some((at, files)) if *at == generation => Some(files.clone()),
+        _ => None,
+    };
+    let files = match kept {
+        Some(files) => files,
+        None => {
+            let files = Arc::new(read_files(store, worktree_id)?);
+            let mut m = store.memory();
+            if m.files
+                .get(&worktree_id)
+                .is_none_or(|(at, _)| *at < generation)
+            {
+                m.files.insert(worktree_id, (generation, files.clone()));
+            }
+            files
+        }
+    };
+    if let Some(seen) = &store.seen {
+        seen.files.borrow_mut().insert(worktree_id, files.clone());
+    }
     Ok(files)
 }
 
@@ -477,12 +603,11 @@ pub fn symbols_named_like_in(
     blobs: &[i64],
     text: &str,
 ) -> Result<Vec<StoredSymbol>> {
-    load_symbols(store, blobs)?;
-    let cache = store.symbols.borrow();
+    let symbols = load_symbols(store, blobs)?;
     let text = text.to_ascii_lowercase();
     let mut found: Vec<(i64, &StoredSymbol)> = blobs
         .iter()
-        .filter_map(|b| cache.get(b))
+        .filter_map(|b| symbols.get(b))
         .flat_map(|symbols| symbols.iter())
         .filter(|(_, name, _)| name.contains(text.as_str()))
         .map(|(id, _, s)| (*id, s))
@@ -497,12 +622,7 @@ pub fn symbols_by_blob(
     store: &Store,
     blobs: &[i64],
 ) -> Result<HashMap<i64, Arc<Vec<NamedSymbol>>>> {
-    load_symbols(store, blobs)?;
-    let cache = store.symbols.borrow();
-    Ok(blobs
-        .iter()
-        .filter_map(|b| cache.get(b).map(|s| (*b, s.clone())))
-        .collect())
+    load_symbols(store, blobs)
 }
 
 /// A blob's test code as its `uses` row lists it: all of it (`#![cfg(test)]`), and the lines of
@@ -514,9 +634,13 @@ pub struct TestRanges {
 }
 
 /// The test code of the indexed blob `blob` (none without a `uses` row), kept in memory after
-/// the first call: a blob's row never changes.
+/// the first call when it has a row: a blob's row never changes. A blob without one is looked
+/// up again each time, since it may be one not indexed yet (decision 0062).
 pub fn test_ranges(store: &Store, blob: i64) -> Result<Arc<TestRanges>> {
-    if let Some(t) = store.tests.borrow().get(&blob) {
+    let seen = store.blob_writes();
+    if let Some((at, t)) = store.memory().tests.get(&blob)
+        && *at <= seen
+    {
         return Ok(t.clone());
     }
     let data: Option<Vec<u8>> = store
@@ -525,10 +649,10 @@ pub fn test_ranges(store: &Store, blob: i64) -> Result<Arc<TestRanges>> {
         .query_row([blob], |r| r.get(0))
         .optional()?;
     let mut t = TestRanges::default();
-    let row = match data {
-        Some(data) => crate::index::uses::Row::decode(&data)?,
-        None => Default::default(),
+    let Some(data) = data else {
+        return Ok(Arc::new(t));
     };
+    let row = crate::index::uses::Row::decode(&data)?;
     if !row.tests.is_empty() {
         // `Uses::tests` names symbols by their position in the order the indexer wrote them.
         let symbols = symbols_by_blob(store, &[blob])?;
@@ -542,23 +666,51 @@ pub fn test_ranges(store: &Store, blob: i64) -> Result<Arc<TestRanges>> {
         }
     }
     let t = Arc::new(t);
-    store.tests.borrow_mut().insert(blob, t.clone());
+    keep_stamped(&mut store.memory(), seen, |m| &mut m.tests, blob, &t);
     Ok(t)
 }
 
-/// Puts the symbols of each indexed blob of `blobs` not yet in memory there, in row id order:
-/// one query per blob when there are few, else one pass over the symbol table. A blob that is
-/// not indexed is left out: it has no symbols now, and indexing it later does not clear what
-/// is kept.
-fn load_symbols(store: &Store, blobs: &[i64]) -> Result<()> {
-    let mut cache = store.symbols.borrow_mut();
-    let mut missing: std::collections::HashSet<i64> = blobs
-        .iter()
-        .copied()
-        .filter(|b| !cache.contains_key(b))
-        .collect();
+/// Keeps `value` for `blob` in the map `map` picks, read from a snapshot that saw `seen`
+/// blob writes, unless blobs or their rows were removed since that snapshot began: an entry is
+/// then stamped with the oldest snapshot known to have read it (decision 0062).
+fn keep_stamped<T>(
+    m: &mut Memory,
+    seen: u64,
+    map: impl FnOnce(&mut Memory) -> &mut HashMap<i64, (u64, Arc<T>)>,
+    blob: i64,
+    value: &Arc<T>,
+) {
+    if m.removed > seen {
+        return;
+    }
+    let entry = map(m).entry(blob).or_insert_with(|| (seen, value.clone()));
+    entry.0 = entry.0.min(seen);
+}
+
+/// The symbols of each indexed blob of `blobs`, in row id order, from memory when kept there
+/// for a snapshot as old as this store's or older, else read now and kept: one query per blob
+/// when there are few, else one pass over the symbol table. A blob that is not indexed (in this
+/// store's snapshot) is left out: it has no symbols now, and indexing it later does not clear
+/// what is kept.
+fn load_symbols(store: &Store, blobs: &[i64]) -> Result<HashMap<i64, Arc<Vec<NamedSymbol>>>> {
+    let seen = store.blob_writes();
+    let mut found = HashMap::new();
+    let mut missing: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    {
+        let m = store.memory();
+        for &b in blobs {
+            match m.symbols.get(&b) {
+                Some((at, s)) if *at <= seen => {
+                    found.insert(b, s.clone());
+                }
+                _ => {
+                    missing.insert(b);
+                }
+            }
+        }
+    }
     if missing.is_empty() {
-        return Ok(());
+        return Ok(found);
     }
     let indexed: std::collections::HashSet<i64> = if missing.len() <= 100 {
         let mut stmt = store
@@ -580,7 +732,7 @@ fn load_symbols(store: &Store, blobs: &[i64]) -> Result<()> {
     };
     missing.retain(|b| indexed.contains(b));
     if missing.is_empty() {
-        return Ok(());
+        return Ok(found);
     }
     let mut loaded: HashMap<i64, Vec<NamedSymbol>> =
         missing.iter().map(|&b| (b, Vec::new())).collect();
@@ -606,11 +758,14 @@ fn load_symbols(store: &Store, blobs: &[i64]) -> Result<()> {
             add(id, s);
         }
     }
+    let mut m = store.memory();
     for (b, mut list) in loaded {
         list.sort_unstable_by_key(|(id, _, _)| *id);
-        cache.insert(b, Arc::new(list));
+        let list = Arc::new(list);
+        keep_stamped(&mut m, seen, |m| &mut m.symbols, b, &list);
+        found.insert(b, list);
     }
-    Ok(())
+    Ok(found)
 }
 
 /// A stored Markdown section.
@@ -718,8 +873,16 @@ pub fn blobs_with_prefix(store: &Store, prefix: &str) -> Result<Vec<i64>> {
 }
 
 /// Drops the size and modification time kept with a worktree's overlay row, so the next sync
-/// hashes that file again instead of reusing a hash that turned out to be stale.
+/// hashes that file again instead of reusing a hash that turned out to be stale. A snapshot,
+/// which cannot write, leaves it to the writer's next hold ([`Store::drop_stale_stats`]).
 pub fn forget_stat(store: &Store, worktree_id: i64, path: &str) -> Result<()> {
+    if store.seen.is_some() {
+        store
+            .memory()
+            .stale_stats
+            .push((worktree_id, path.to_string()));
+        return Ok(());
+    }
     store.conn.execute(
         "UPDATE view SET size = NULL, mtime = NULL WHERE worktree_id = ?1 AND path = ?2 AND source = ?3",
         params![worktree_id, path, OVERLAY],
@@ -838,6 +1001,166 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("INDEX"), "{plan}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store with one worktree (id 1) in a fresh folder `beacon-<name>-<pid>`.
+    fn store_with_worktree(name: &str) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("beacon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO repo(id, common_dir) VALUES (1, 'r');
+                 INSERT INTO worktree(id, repo_id, root) VALUES (1, 1, 'w');",
+            )
+            .unwrap();
+        (dir, store)
+    }
+
+    /// Adds blob `id` with hash byte `h` at `path` of worktree 1, indexed with one symbol
+    /// `name` when given, else not indexed.
+    fn add_blob(store: &Store, id: i64, h: u8, path: &str, name: Option<&str>) {
+        let state = if name.is_some() { INDEXED } else { NOT_INDEXED };
+        let c = &store.conn;
+        c.execute(
+            "INSERT INTO blob(id, hash, kind, state, lines) VALUES (?1, ?2, 'code', ?3, 1)",
+            params![id, &[h; 20][..], state],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO view(worktree_id, path, source, hash) VALUES (1, ?1, 0, ?2)",
+            params![path, &[h; 20][..]],
+        )
+        .unwrap();
+        if let Some(name) = name {
+            c.execute(
+                "INSERT INTO symbol(blob_id, name, kind, signature, start_line, end_line, exported)
+                 VALUES (?1, ?2, 'function', ?2, 1, 1, 1)",
+                params![id, name],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Opens a snapshot of `store`'s file.
+    fn reader(dir: &Path, store: &Store) -> Store {
+        store
+            .snapshot(Store::read_connection(&dir.join("index.db")).unwrap())
+            .unwrap()
+    }
+
+    fn paths(store: &Store) -> Vec<String> {
+        files_shared(store, 1)
+            .unwrap()
+            .iter()
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    fn names(store: &Store, blob: i64) -> Vec<String> {
+        let found = symbols_by_blob(store, &[blob]).unwrap();
+        found
+            .get(&blob)
+            .map(|s| s.iter().map(|(_, _, s)| s.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Decision 0062: a snapshot reads the file list of the state it began at, and a list it
+    /// reads is never served to a newer snapshot or the writer, nor theirs to it, in either
+    /// order; a removed worktree's id given again does not bring an old list back.
+    #[test]
+    fn a_snapshot_and_the_writer_never_share_a_file_list_of_another_state() {
+        let (dir, mut store) = store_with_worktree("snapshot-files");
+        add_blob(&store, 1, 1, "a.ts", Some("alpha"));
+        store.bump(1);
+        let old = reader(&dir, &store);
+        add_blob(&store, 2, 2, "b.ts", Some("beta"));
+        store.bump(1);
+        // The old snapshot first, then the writer, then the old one again, then a new one.
+        assert_eq!(paths(&old), ["a.ts"]);
+        assert_eq!(paths(&store), ["a.ts", "b.ts"]);
+        assert_eq!(paths(&old), ["a.ts"]);
+        assert_eq!(paths(&reader(&dir, &store)), ["a.ts", "b.ts"]);
+        // The writer first, then a snapshot older than its list.
+        let older = reader(&dir, &store);
+        add_blob(&store, 3, 3, "c.ts", None);
+        store.bump(1);
+        assert_eq!(paths(&store), ["a.ts", "b.ts", "c.ts"]);
+        assert_eq!(paths(&older), ["a.ts", "b.ts"]);
+        assert_eq!(paths(&store), ["a.ts", "b.ts", "c.ts"]);
+        // Worktree 1 removed, and id 1 given to a new worktree before the old snapshot reads.
+        let before = reader(&dir, &store);
+        store
+            .conn
+            .execute_batch("DELETE FROM view; DELETE FROM worktree;")
+            .unwrap();
+        store.forget_worktree(1);
+        store
+            .conn
+            .execute(
+                "INSERT INTO worktree(id, repo_id, root) VALUES (1, 1, 'v')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(paths(&before), ["a.ts", "b.ts", "c.ts"]);
+        assert!(paths(&store).is_empty());
+        for s in [old, older, before] {
+            s.end_snapshot().unwrap();
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0062: a blob's symbols read by a snapshot older than a removal are not kept,
+    /// nor served to it once a newer snapshot kept those of the blob that got the same id; a
+    /// snapshot that saw a blob not indexed gets no symbols kept from a later indexing.
+    #[test]
+    fn kept_symbols_are_never_those_of_another_state() {
+        let (dir, mut store) = store_with_worktree("snapshot-symbols");
+        add_blob(&store, 1, 1, "a.ts", Some("alpha"));
+        add_blob(&store, 2, 2, "b.ts", None);
+        store.bump(1);
+        let old = reader(&dir, &store);
+        // Blob 1 pruned, its id given to new content; blob 2 indexed.
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM symbol WHERE blob_id = 1; DELETE FROM view WHERE path = 'a.ts';
+                 DELETE FROM blob WHERE id = 1;",
+            )
+            .unwrap();
+        store.forget_blobs(&[1]);
+        add_blob(&store, 1, 9, "a.ts", Some("gamma"));
+        store
+            .conn
+            .execute_batch(
+                "UPDATE blob SET state = 1 WHERE id = 2;
+                 INSERT INTO symbol(blob_id, name, kind, signature, start_line, end_line, exported)
+                 VALUES (2, 'beta', 'function', 'beta', 1, 1, 1);",
+            )
+            .unwrap();
+        store.bump_holders(&[1, 2]).unwrap();
+        // The old snapshot first: what it reads is not kept.
+        assert_eq!(names(&old, 1), ["alpha"]);
+        assert_eq!(names(&old, 2), Vec::<String>::new());
+        let new = reader(&dir, &store);
+        assert_eq!(names(&new, 1), ["gamma"]);
+        assert_eq!(names(&new, 2), ["beta"]);
+        // Then again, after a newer snapshot kept the new blobs' symbols.
+        assert_eq!(names(&old, 1), ["alpha"]);
+        assert_eq!(names(&old, 2), Vec::<String>::new());
+        assert_eq!(names(&store, 1), ["gamma"]);
+        assert_eq!(
+            symbols_named_like_in(&old, &[1, 2], "a").unwrap().len(),
+            1,
+            "alpha only"
+        );
+        for s in [old, new] {
+            s.end_snapshot().unwrap();
+        }
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

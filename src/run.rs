@@ -128,8 +128,8 @@ pub fn run_json(home: &Path, command: &[String], timeout: Option<Duration>) -> V
 }
 
 /// Runs `command` in the current folder with its output logged under `<home>/logs/`; with
-/// `timeout`, in a process group of its own, ended with every process it started after that
-/// long (`bench::wait_limited`).
+/// `timeout`, started by `bench::spawn_tree` and ended with every process it started after
+/// that long (`bench::wait_limited`).
 fn execute(home: &Path, command: &[String], timeout: Option<Duration>) -> anyhow::Result<Ran> {
     let logs = home.join("logs");
     std::fs::create_dir_all(&logs)?;
@@ -145,10 +145,11 @@ fn execute(home: &Path, command: &[String], timeout: Option<Duration>) -> anyhow
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if timeout.is_some() {
-        crate::bench::own_group(&mut cmd);
-    }
-    let mut child = match cmd.spawn() {
+    let spawned = match timeout {
+        Some(_) => crate::bench::spawn_tree(&mut cmd).map(|(c, tree)| (c, Some(tree))),
+        None => cmd.spawn().map(|c| (c, None)),
+    };
+    let (mut child, tree) = match spawned {
         Ok(c) => c,
         Err(e) => {
             drop(file);
@@ -161,9 +162,9 @@ fn execute(home: &Path, command: &[String], timeout: Option<Duration>) -> anyhow
         copy_lines(child.stdout.take().unwrap(), output.clone()),
         copy_lines(child.stderr.take().unwrap(), output.clone()),
     ];
-    let status = match timeout {
-        Some(limit) => crate::bench::wait_limited(&mut child, start, limit)?,
-        None => Some(child.wait()?),
+    let status = match (timeout, &tree) {
+        (Some(limit), Some(tree)) => crate::bench::wait_limited(&mut child, tree, start, limit)?,
+        _ => Some(child.wait()?),
     };
     let elapsed = start.elapsed();
     let exited = Instant::now();

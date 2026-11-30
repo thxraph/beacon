@@ -115,15 +115,16 @@ struct IndexFigures {
 /// one) and the count of the files were most of `stats.overview`'s time.
 fn index_figures(ops: &Ops, path: &Path) -> Result<Arc<IndexFigures>> {
     let mut kept = ops.page.index.lock().unwrap_or_else(|e| e.into_inner());
+    // A read left open (a panic between `BEGIN` and `COMMIT`) would fail every later `BEGIN` and
+    // hold the write-ahead log back: start again on a new connection (audit 27 P3).
+    if kept.as_ref().is_some_and(|(conn, _)| !conn.is_autocommit()) {
+        *kept = None;
+    }
+    // Its own connection, not one of the answers' pooled readers (decision 0062): a
+    // `data_version` compares only with an earlier one of the same connection.
     let (conn, figures) = match kept.as_mut() {
         Some(k) => k,
-        None => {
-            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
-            let conn = Connection::open_with_flags(path, flags)
-                .with_context(|| path.display().to_string())?;
-            conn.busy_timeout(std::time::Duration::from_secs(5))?;
-            kept.insert((conn, None))
-        }
+        None => kept.insert((store::Store::read_connection(path)?, None)),
     };
     let version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
     if let Some((at, f)) = figures
@@ -269,8 +270,8 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
     let mut left_out: Vec<(String, String, String)> = Vec::new();
     let mut pending: Vec<(String, i64)> = Vec::new();
     let mut pending_roots: Vec<(String, String)> = Vec::new();
-    let worktrees = ops.with_inner(|inner| {
-        let conn = &inner.store.conn;
+    let worktrees = ops.with_snapshot(|store| {
+        let conn = &store.conn;
         let worktrees: Vec<(String, String)> = conn
             .prepare("SELECT w.root, r.common_dir FROM worktree w JOIN repo r ON r.id = w.repo_id ORDER BY w.root")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1905,12 +1906,10 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
-    /// Decision 0065: the figures are kept while the index file's `data_version` holds, and a
-    /// commit through the daemon's own writer moves it, so the next call reads them again.
-    #[test]
-    fn the_kept_figures_are_reused_until_the_daemon_writes() {
-        let dir = std::env::temp_dir().join(format!("beacon-stats-kept-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// A repo `shop` with one committed file, indexed by a daemon whose home is in `dir`: the
+    /// daemon, the file and the call's parameters.
+    fn indexed_shop(dir: &Path) -> (Ops, PathBuf, Value) {
+        let _ = std::fs::remove_dir_all(dir);
         let (home, shop) = (dir.join("home"), dir.join("shop"));
         std::fs::create_dir_all(shop.join("src")).unwrap();
         git(&shop, &["init", "-q"]);
@@ -1928,7 +1927,16 @@ mod tests {
         let ops = Ops::open(&home).unwrap();
         let cwd = json!({"cwd": shop.to_string_lossy()});
         ops.handle("index", cwd.clone()).unwrap();
-        let path = home.join("index.db");
+        (ops, cart, cwd)
+    }
+
+    /// Decision 0065: the figures are kept while the index file's `data_version` holds, and a
+    /// commit through the daemon's own writer moves it, so the next call reads them again.
+    #[test]
+    fn the_kept_figures_are_reused_until_the_daemon_writes() {
+        let dir = std::env::temp_dir().join(format!("beacon-stats-kept-{}", std::process::id()));
+        let (ops, cart, cwd) = indexed_shop(&dir);
+        let path = dir.join("home/index.db");
 
         let first = index_figures(&ops, &path).unwrap();
         let again = index_figures(&ops, &path).unwrap();
@@ -1947,6 +1955,36 @@ mod tests {
         );
         assert_ne!(after.totals["symbols"], first.totals["symbols"]);
         assert_ne!(after.totals["contents"], first.totals["contents"]);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit 27 P3: a kept connection left inside a read transaction (as a panic between `BEGIN`
+    /// and `COMMIT` would leave it) is replaced, so the next call still reads the new figures.
+    #[test]
+    fn a_read_left_open_on_the_kept_connection_is_not_reused() {
+        let dir = std::env::temp_dir().join(format!("beacon-stats-open-{}", std::process::id()));
+        let (ops, cart, cwd) = indexed_shop(&dir);
+        let path = dir.join("home/index.db");
+        let first = index_figures(&ops, &path).unwrap();
+        {
+            let kept = ops.page.index.lock().unwrap();
+            let conn = &kept.as_ref().unwrap().0;
+            conn.execute_batch("BEGIN").unwrap();
+            conn.query_row("SELECT COUNT(*) FROM blob", [], |r| r.get::<_, i64>(0))
+                .unwrap();
+        }
+        std::fs::write(
+            &cart,
+            "export function cartTotal() {}\nexport function cartCount() {}\n",
+        )
+        .unwrap();
+        ops.handle("index", cwd).unwrap();
+        let after = index_figures(&ops, &path).unwrap();
+        assert_ne!(after.totals["symbols"], first.totals["symbols"]);
+        let kept = ops.page.index.lock().unwrap();
+        assert!(kept.as_ref().unwrap().0.is_autocommit());
+        drop(kept);
         drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -15,6 +15,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// A `schema` request: a table or column name, and an optional budget.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -30,10 +31,13 @@ pub struct Query {
 /// Per worktree root: the parsed schema, which knows the files (paths and blobs) it was parsed
 /// from and whether they were read as migrations; and the dump discovery picked among the
 /// dump-named files (their paths and blobs, and the index of the one picked).
+/// Shared by the answers running at once (decision 0062): each lock is held only to look up or
+/// keep an entry, never while files are read or parsed. An entry is keyed by its files' paths
+/// and blobs, so what any answer keeps is right for every answer whose view holds those files.
 #[derive(Default)]
 pub struct Cache {
-    parsed: HashMap<String, (bool, Schema)>,
-    dumps: HashMap<String, (Files, Option<usize>)>,
+    parsed: Mutex<HashMap<String, (bool, Arc<Schema>)>>,
+    dumps: Mutex<HashMap<String, (Files, Option<usize>)>>,
 }
 
 /// Files by path and blob, in order.
@@ -41,17 +45,21 @@ type Files = Vec<(String, Hash)>;
 
 impl Cache {
     /// Drops the worktree's parsed schema.
-    pub fn forget(&mut self, root: &str) {
-        self.parsed.remove(root);
-        self.dumps.remove(root);
+    pub fn forget(&self, root: &str) {
+        lock(&self.parsed).remove(root);
+        lock(&self.dumps).remove(root);
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Answers a `schema` request for the caller's worktree, from the profile's `[schema] source`
 /// or, without one, the files [`discover`] finds.
 pub fn schema(
     store: &Store,
-    cache: &mut Cache,
+    cache: &Cache,
     checkout: &Checkout,
     repo: &Repo,
     q: &Query,
@@ -78,7 +86,7 @@ pub fn schema(
 /// Whether `schema` has a source in the worktree: the profile's `[schema] source` is a file of
 /// the view, or without one [`discover`] finds a dump or migrations (`found`, as `schema`
 /// itself reads it). The MCP process leaves the tool out when it has none (decision 0010).
-pub fn offered(store: &Store, cache: &mut Cache, checkout: &Checkout, repo: &Repo) -> Result<bool> {
+pub fn offered(store: &Store, cache: &Cache, checkout: &Checkout, repo: &Repo) -> Result<bool> {
     let files = store::files(store, worktree(store, checkout)?)?;
     Ok(found(&files, repo, checkout, cache).is_ok())
 }
@@ -89,7 +97,7 @@ fn found<'a>(
     files: &'a [File],
     repo: &Repo,
     checkout: &Checkout,
-    cache: &mut Cache,
+    cache: &Cache,
 ) -> Result<Found<'a>> {
     let source = repo
         .profile
@@ -250,7 +258,7 @@ fn discover<'a>(
     files: &'a [File],
     repo: &Repo,
     checkout: &Checkout,
-    cache: &mut Cache,
+    cache: &Cache,
 ) -> Result<Found<'a>> {
     let mut dumps = Vec::new();
     // (file, its migration folder, its folder, its stem lower case)
@@ -412,39 +420,39 @@ fn up_part(text: &str) -> &str {
 impl Cache {
     /// The index in `dumps` of the dump to read ([`most_tables`]), worked out again only when
     /// the dump-named files change.
-    fn dump(&mut self, checkout: &Checkout, dumps: &[&File]) -> Result<Option<usize>> {
+    fn dump(&self, checkout: &Checkout, dumps: &[&File]) -> Result<Option<usize>> {
         let key: Files = dumps.iter().map(|f| (f.path.clone(), f.hash)).collect();
-        if let Some((k, picked)) = self.dumps.get(&checkout.root)
+        if let Some((k, picked)) = lock(&self.dumps).get(&checkout.root)
             && *k == key
         {
             return Ok(*picked);
         }
         let texts = texts(checkout, dumps, false)?;
         let picked = most_tables(texts.iter().map(String::as_str), 1);
-        self.dumps.insert(checkout.root.clone(), (key, picked));
+        lock(&self.dumps).insert(checkout.root.clone(), (key, picked));
         Ok(picked)
     }
 
-    fn get(&mut self, checkout: &Checkout, sources: &[&File], migrations: bool) -> Result<&Schema> {
-        let fresh = self.parsed.get(&checkout.root).is_some_and(|(m, s)| {
-            *m == migrations
-                && s.files.len() == sources.len()
-                && s.files
-                    .iter()
-                    .zip(sources)
-                    .all(|((p, h), f)| *p == f.path && *h == f.hash)
-        });
-        if !fresh {
-            let texts = texts(checkout, sources, migrations)?;
-            let named: Vec<(&str, Hash, &str)> = sources
+    fn get(&self, checkout: &Checkout, sources: &[&File], migrations: bool) -> Result<Arc<Schema>> {
+        if let Some((m, s)) = lock(&self.parsed).get(&checkout.root)
+            && *m == migrations
+            && s.files.len() == sources.len()
+            && s.files
                 .iter()
-                .zip(&texts)
-                .map(|(f, t)| (f.path.as_str(), f.hash, t.as_str()))
-                .collect();
-            self.parsed
-                .insert(checkout.root.clone(), (migrations, parse_files(&named)));
+                .zip(sources)
+                .all(|((p, h), f)| *p == f.path && *h == f.hash)
+        {
+            return Ok(s.clone());
         }
-        Ok(&self.parsed[&checkout.root].1)
+        let texts = texts(checkout, sources, migrations)?;
+        let named: Vec<(&str, Hash, &str)> = sources
+            .iter()
+            .zip(&texts)
+            .map(|(f, t)| (f.path.as_str(), f.hash, t.as_str()))
+            .collect();
+        let parsed = Arc::new(parse_files(&named));
+        lock(&self.parsed).insert(checkout.root.clone(), (migrations, parsed.clone()));
+        Ok(parsed)
     }
 }
 

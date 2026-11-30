@@ -1185,3 +1185,239 @@ tests to run (1):
         )
     );
 }
+
+// --- `Type::item` (decision 0063) ---
+
+/// A crate whose types have items in `impl` and `trait` blocks, some in another file than the
+/// type: `Cart` and `Order` both have a `new`, `Cart`'s `total` and its `Priced` items are in
+/// `pay.rs`.
+fn shop_crate() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+        (
+            "src/lib.rs",
+            "pub mod cart;\npub mod checkout;\npub mod order;\nmod pay;\n",
+        ),
+        (
+            "src/cart.rs",
+            "pub struct Cart;
+
+pub trait Priced {
+    fn price(&self) -> usize;
+    fn tag() -> &'static str;
+}
+
+impl Cart {
+    pub const LIMIT: usize = 10;
+
+    pub fn new() -> Cart {
+        Cart
+    }
+}
+",
+        ),
+        (
+            "src/order.rs",
+            "pub struct Order;
+
+impl Order {
+    pub fn new() -> Order {
+        Order
+    }
+
+    pub fn again() -> Order {
+        Self::new()
+    }
+}
+",
+        ),
+        (
+            "src/pay.rs",
+            "use crate::cart::{Cart, Priced};
+
+impl Cart {
+    pub fn total(&self) -> usize {
+        1
+    }
+}
+
+impl Priced for Cart {
+    fn price(&self) -> usize {
+        2
+    }
+
+    fn tag() -> &'static str {
+        \"cart\"
+    }
+}
+",
+        ),
+        (
+            "src/checkout.rs",
+            "use crate::cart::{Cart, Priced};
+use crate::order::Order;
+
+pub fn start() -> usize {
+    let cart = Cart::new();
+    cart.total() + Cart::total(&cart)
+}
+
+pub fn place() -> Order {
+    Order::new()
+}
+
+pub fn quote(cart: &Cart) -> usize {
+    Priced::price(cart) + Cart::LIMIT
+}
+
+pub fn label() -> &'static str {
+    Cart::tag()
+}
+
+pub fn missing() -> usize {
+    Cart::nothing()
+}
+",
+        ),
+    ]
+}
+
+/// Decision 0063: `Type::item` reaches the type and its items of that name, in any file of the
+/// crate; of two types with a `new`, only the one named; through a trait, the trait's own item;
+/// a name no item has, the type alone, as before.
+#[test]
+fn type_items_are_used_through_the_type_s_name() {
+    let (_dir, repo, home) = setup("type_items", &shop_crate());
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    let c = "src/checkout.rs";
+    assert_eq!(
+        used(&sg, c, None, "start"),
+        [
+            "src/cart.rs#Cart",
+            "src/cart.rs#Cart.new",
+            "src/pay.rs#Cart.total"
+        ]
+    );
+    assert_eq!(
+        used(&sg, c, None, "place"),
+        ["src/order.rs#Order", "src/order.rs#Order.new"]
+    );
+    assert_eq!(
+        users(&sg, "src/cart.rs", Some("Cart"), "new"),
+        ["src/checkout.rs#start"]
+    );
+    assert_eq!(
+        users(&sg, "src/order.rs", Some("Order"), "new"),
+        ["src/checkout.rs#place"]
+    );
+    // Through the trait: its own declaration, not the impl's; an associated constant too.
+    assert_eq!(
+        used(&sg, c, None, "quote"),
+        [
+            "src/cart.rs#Cart",
+            "src/cart.rs#Priced",
+            "src/cart.rs#Priced.price",
+            "src/cart.rs#Cart.LIMIT"
+        ]
+    );
+    assert!(users(&sg, "src/pay.rs", Some("Cart"), "price").is_empty());
+    // A trait's item implemented for the type, through the type's name.
+    assert_eq!(
+        used(&sg, c, None, "label"),
+        ["src/cart.rs#Cart", "src/pay.rs#Cart.tag"]
+    );
+    assert!(users(&sg, "src/cart.rs", Some("Priced"), "tag").is_empty());
+    // No item of that name: the type alone.
+    assert_eq!(used(&sg, c, None, "missing"), ["src/cart.rs#Cart"]);
+    // `Self::new()` is not stored as a use: `again` uses its return type alone (decision 0063).
+    assert_eq!(
+        used(&sg, "src/order.rs", Some("Order"), "again"),
+        ["src/order.rs#Order"]
+    );
+}
+
+/// Decision 0063: `impact` of a method in an `impl` in another file than its type lists its
+/// callers through the type's name, which the users of the type in the method's own file had
+/// missed; the first line says which uses are resolved.
+#[test]
+fn impact_of_a_rust_method_lists_its_callers_through_the_type() {
+    let (_dir, repo, home) = setup("type_items_impact", &shop_crate());
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    let pay = &git(&repo, &["hash-object", "src/pay.rs"])[..7];
+    let order = &git(&repo, &["hash-object", "src/order.rs"])[..7];
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "Cart::total"),
+        format!(
+            "resolved: its uses as Cart::total; approximate: users of its type that mention total; {RUST_SEEN}
+src/pay.rs:4-6  pub fn Cart.total(&self) -> usize  [{pay}]
+1 use in 1 file:
+  src/checkout.rs:4-7  start
+no test uses it"
+        )
+    );
+    // `place` through `Order::new`, not `start`, which calls `Cart::new`; `Order.again` calls
+    // `Self::new()`, no stored use: it is listed as a user of `Order` that mentions `new`.
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "Order::new"),
+        format!(
+            "resolved: its uses as Order::new; approximate: users of its type that mention new; {RUST_SEEN}
+src/order.rs:4-6  pub fn Order.new() -> Order  [{order}]
+2 uses in 2 files:
+  src/checkout.rs:9-11  place
+  src/order.rs:8-10  Order.again
+no test uses it"
+        )
+    );
+}
+
+/// Decision 0063: beside another language, the first line adds the Rust uses after the
+/// approximate clause.
+#[test]
+fn the_first_line_names_rust_type_uses_beside_typescript() {
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+        (
+            "src/lib.rs",
+            "pub struct Cart;\n\nimpl Cart {\n    pub fn total(&self) -> usize {\n        1\n    }\n}\n",
+        ),
+        (
+            "src/cart.ts",
+            "export class Cart {\n  total() {\n    return 1;\n  }\n}\n",
+        ),
+    ];
+    let (_dir, repo, home) = setup("type_items_mixed", &files);
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    let answer = ask(&store, &c, &r, &graph, "Cart.total");
+    let first = answer.lines().next().unwrap();
+    assert!(
+        first.starts_with(
+            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, and in Rust its uses as Cart::total; "
+        ),
+        "{answer}"
+    );
+}
+
+/// Audit 29 A: a function of an inline module is no item of a type; its `util::helper` uses
+/// are not resolved to it, and the first line does not say they are.
+#[test]
+fn the_first_line_claims_no_type_uses_for_an_inline_module_s_item() {
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+        (
+            "src/lib.rs",
+            "pub mod util {\n    pub fn helper() -> usize {\n        1\n    }\n}\n\npub fn run() -> usize {\n    util::helper()\n}\n",
+        ),
+    ];
+    let (_dir, repo, home) = setup("type_items_module", &files);
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    let answer = ask(&store, &c, &r, &graph, "util::helper");
+    let first = answer.lines().next().unwrap();
+    assert!(
+        first.starts_with("approximate: users of its class that mention helper; "),
+        "{answer}"
+    );
+}

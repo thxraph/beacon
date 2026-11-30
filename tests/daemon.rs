@@ -370,31 +370,38 @@ struct InJob {
     stdin: std::process::ChildStdin,
 }
 
+/// A new job that refuses breakaway and kills its processes when closed; the caller closes it.
+#[cfg(windows)]
+fn refusing_job() -> windows_sys::Win32::Foundation::HANDLE {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // SAFETY: the job handle is checked and the limits struct outlives the call.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    assert!(!job.is_null());
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let set = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    assert_ne!(set, 0);
+    job
+}
+
 #[cfg(windows)]
 impl InJob {
     /// The job, and the pid of the daemon the client reached.
     fn start(home: &Path, wmi: Option<&str>) -> (InJob, u32) {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        };
-        // SAFETY: the job handle is checked, the limits struct outlives the call, and the
-        // handle is closed once, in `close`.
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        assert!(!job.is_null());
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let set = unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        assert_ne!(set, 0);
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // The handle is closed once, in `close`.
+        let job = refusing_job();
         let mut cmd = Command::new(daemon_client());
         cmd.arg(exe())
             .arg("--wait")
@@ -450,6 +457,60 @@ fn a_daemon_started_inside_a_job_that_refuses_breakaway_outlives_it() {
         .unwrap()
         .expect("the daemon died with the job");
     assert_eq!(pid_of(&mut client), pid);
+}
+
+/// Audit 24 S2: inside a job that refuses breakaway and kills its processes when closed,
+/// `beacon run --timeout` runs a command that starts the daemon. The command's own job refuses
+/// breakaway too, as the outer job would without it, so the start goes through WMI and the
+/// daemon outlives the outer job (decision 0039).
+#[cfg(windows)]
+#[test]
+fn a_daemon_started_under_a_time_limit_inside_a_job_that_refuses_breakaway_outlives_it() {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    let home = fresh_home("job-run");
+    let _guard = Guard(home.clone());
+    let job = refusing_job();
+    // The shell waits for a line on stdin, so it is in the job before it starts `beacon run`.
+    let mut shell = Command::new("cmd")
+        .args(["/d", "/s", "/c"])
+        .raw_arg(format!(
+            "\"set /p go=& \"{exe}\" run --timeout 600 -- \"{exe}\" stats overview\"",
+            exe = exe().display()
+        ))
+        .current_dir(&home)
+        .env("BEACON_HOME", &home)
+        .env_remove("BEACON_TEST_WMI")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // SAFETY: both handles are live: the job until it is closed below, the shell's while
+    // `shell` is.
+    assert_ne!(
+        unsafe { AssignProcessToJobObject(job, shell.as_raw_handle()) },
+        0
+    );
+    shell.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(shell.wait_with_output());
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the run hung")
+        .unwrap();
+    let pid = pid_of(
+        &mut Client::connect_existing(&home)
+            .unwrap()
+            .unwrap_or_else(|| panic!("no daemon after the run: {out:?}")),
+    );
+    // SAFETY: the handle was made by `refusing_job` and is closed once.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(is_alive(pid), "the daemon died with the job: {out:?}");
 }
 
 /// S2 and S8 (fourth audit): when WMI fails with an error COM describes (forced by
