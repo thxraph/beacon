@@ -91,7 +91,7 @@ Daemons: a daemon started from a shell inside a job now outlives that shell (dec
 
 ## Measuring speed
 
-Every request that takes 250 ms or more appends a `trace` line to `<home>/daemon.log` with the milliseconds of each phase, whatever the daemon's environment; `lock` in it is the wait for the store's lock, so a call held behind another (or behind the background refresh) shows there. Look for `Z trace ` in the log of the running daemon first. For every request's line, start the daemon with `BEACON_TRACE=1` in its environment (stop a running one first with `beacon daemon --stop`; the next command starts it with the caller's environment). The background thread's refresh writes `trace refresh` lines under the same rule. [architecture.md](architecture.md#the-daemon) lists the names.
+Every request that takes 250 ms or more appends a `trace` line to `<home>/daemon.log` with the milliseconds of each phase, whatever the daemon's environment; `lock` in it is the wait for the store's lock, so a call held behind another (or behind the background refresh) shows there, and `held` how long the call then held it (a refresh takes it several times, decision 0060). Look for `Z trace ` in the log of the running daemon first. For every request's line, start the daemon with `BEACON_TRACE=1` in its environment (stop a running one first with `beacon daemon --stop`; the next command starts it with the caller's environment). The background thread's refresh writes `trace refresh` lines under the same rule. [architecture.md](architecture.md#the-daemon) lists the names.
 
 Ignored tests in `tests/speed.rs` build generated repos in the temp folder and print the trace lines:
 
@@ -99,6 +99,7 @@ Ignored tests in `tests/speed.rs` build generated repos in the temp folder and p
 - `trace_of_locate_after_a_pause`: the same 10,000-file repo, a daemon with `BEACON_REFRESH_MS=500` and `BEACON_WALK_MS=3000`; five rounds of a `locate` after a 3.2-second pause (the walk due by age), one past the window and one inside it, with the time each call took as the client saw it and every trace line, the background refresh's included.
 - `trace_of_locate_after_an_edit`: the same 10,000-file repo; six rounds of an edit of one file, `index` (whose prune removes the previous edit's blob from the second round on) and a `locate`, with every trace line.
 - `trace_of_locate_in_a_worktree_after_an_edit_in_another`: the same 10,000-file repo and a second worktree of it, a daemon with `BEACON_REFRESH_MS=0`; six rounds of an edit of one file and a `locate` in the first worktree, then a `locate` in the second, with every trace line (decision 0058).
+- `trace_of_locate_in_one_repo_while_another_indexes`: a repo of 200 files and the 10,000-file repo; `locate` in the small one every 20 ms, each refreshing it, while another connection indexes the large one from cold; the calls' times as the client saw them (median, 90th percentile, maximum), the slowest call's trace, and how often and how long the cold index held the store's lock (decision 0060).
 - `trace_of_sync_with_ignored_and_untracked_trees`: 500 tracked files, an ignored `node_modules` of 30,000 files, an untracked folder of 100 copies each with its own ignored `node_modules`; three repeat syncs.
 
 ```
