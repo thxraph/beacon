@@ -29,23 +29,53 @@ fn each_failure_is_recorded_with_its_kind() {
         "src/cart.ts",
         "export function cartTotal(items: number[]) {\n  return items.length;\n}\n",
     );
+    write(&repo, "README.md", "# Shop\n\n## Usage\n\nRun it.\n");
+    write(&repo, "data.bin", "a\0b\n");
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
-    let calls: [(&Path, &[&str], Option<&str>); 8] = [
+    // A repo with modules, from a profile in it.
+    let mods = dir.join("mods");
+    common::init(&mods);
+    write(
+        &mods,
+        ".beacon.toml",
+        "[modules]\nadapter = \"directory\"\nroots = [\"src/*\"]\n",
+    );
+    write(&mods, "src/shop/cart.ts", "export const cart = 1;\n");
+    git(&mods, &["add", "."]);
+    git(&mods, &["commit", "-q", "-m", "one"]);
+    let calls: &[(&Path, &[&str], Option<&str>)] = &[
         (&repo, &["locate", "cartTotal"], None),
         (&repo, &["read", "src/nope.ts"], Some("no-such-file")),
         (&repo, &["read", "../elsewhere.ts"], Some("no-such-file")),
+        (&repo, &["read", "src"], Some("no-such-file")),
+        (&repo, &["read", "data.bin"], Some("no-such-file")),
         (&repo, &["read", "src/cart.ts#nope"], Some("no-such-name")),
+        (&repo, &["read", "README.md#Nope"], Some("no-such-name")),
         (
             &repo,
             &["read", "src/cart.ts:1-3  function cartTotal()  [deadbee]"],
             Some("stale-pointer"),
         ),
         (&repo, &["read", "src/cart.ts:"], Some("bad-args")),
+        (&repo, &["read", "src/cart.ts:50-60"], Some("bad-args")),
+        (&repo, &["note", "decision", ""], Some("bad-args")),
+        (&repo, &["note", "--delete", "999"], Some("no-such-name")),
         (&repo, &["pack", "web"], Some("no-modules")),
         (&repo, &["schema", "users"], Some("no-schema")),
+        (&mods, &["pack", "zzzzzz"], Some("no-such-name")),
+        (
+            &mods,
+            &["pack", "--save", "shop", "src/shop/cart.ts"],
+            Some("bad-args"),
+        ),
+        (
+            &mods,
+            &["pack", "--save", "a b", "src/shop/cart.ts"],
+            Some("bad-args"),
+        ),
     ];
-    for (folder, args, kind) in calls {
+    for &(folder, args, kind) in calls {
         let out = beacon(folder, &home, args);
         assert_eq!(out.status.success(), kind.is_none(), "{args:?}: {out:?}");
     }
@@ -62,7 +92,7 @@ fn each_failure_is_recorded_with_its_kind() {
     locate(&outside);
     let other = dir.join("other");
     common::init(&other);
-    for r in [&repo, &other] {
+    for r in [&repo, &other, &mods] {
         let c = beacon::git::discover(r).unwrap();
         beacon::registry::set(&home, &c.common_dir, true).unwrap();
     }
@@ -81,9 +111,14 @@ fn each_failure_is_recorded_with_its_kind() {
     let text = common::stdout(&out);
     for row in [
         "| tool | failed because | calls |",
-        "| read | no-such-file | 2 |",
-        "| read | bad-args | 1 |",
+        "| read | no-such-file | 4 |",
+        "| read | no-such-name | 2 |",
+        "| read | bad-args | 2 |",
+        "| note | bad-args | 1 |",
+        "| note | no-such-name | 1 |",
         "| pack | no-modules | 1 |",
+        "| pack | no-such-name | 1 |",
+        "| pack | bad-args | 2 |",
         "| schema | no-schema | 1 |",
         "| locate | not-in-repo | 1 |",
         "| locate | paused | 1 |",

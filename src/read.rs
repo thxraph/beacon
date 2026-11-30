@@ -64,7 +64,7 @@ pub struct Request {
 
 impl Request {
     /// The targets in the order given.
-    fn items(&self) -> Result<Vec<Target>> {
+    pub(crate) fn items(&self) -> Result<Vec<Target>> {
         let mut items: Vec<Target> = self
             .target
             .iter()
@@ -196,12 +196,13 @@ pub struct Resolved {
 }
 
 /// What `read` says after the path of a target that is not in the worktree's view.
-pub(crate) const NOT_A_FILE: &str = "is not a file in this worktree";
+const NOT_A_FILE: &str = "is not a file in this worktree";
 
 /// The error of a target whose repo-relative path the view does not hold: `<path>`
-/// [`NOT_A_FILE`]. Typed, so `read_many` can tell which paths it missed.
+/// [`NOT_A_FILE`]. Typed, so `read_many` can tell which paths it missed and `failure::kind`
+/// its kind.
 #[derive(Debug)]
-struct NotAFile(String);
+pub(crate) struct NotAFile(pub(crate) String);
 
 impl std::fmt::Display for NotAFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
