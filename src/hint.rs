@@ -201,11 +201,13 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // the worktree is brought up to date after the answer instead.
     let mut unviewed = false;
     let mut outline = None;
+    // Whether the gate checks the read: a code or test file the repo indexes, whatever the
+    // index holds of it yet (decision 0068). The hook asks only about files over 16 KB on disk.
+    let mut checked = false;
     // A read the gate is asked about is recorded even when the hook has stopped waiting, since
-    // it then runs (ninth audit S3a): its outline gives the line count it is recorded by. Not
-    // while the gate is switched off for the repo, by the profile kept in memory: the read then
-    // gets what it got before the gate, and a read other than a whole one (method `gate`) gets
-    // nothing, so its outline is not looked up (eleventh audit W1).
+    // it then runs (ninth audit S3a). Not while the gate is switched off for the repo, by the
+    // profile kept in memory: the read then gets what it got before the gate, and a read other
+    // than a whole one (method `gate`) gets nothing (eleventh audit W1).
     let asks_gate = params["gate"].as_bool() == Some(true) && matches!(ask, Ask::Path(..));
     let mut gating = false;
     // A read's outline needs no code files: they are not worked out for it.
@@ -227,11 +229,18 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                     false => None,
                 }
             }
+            // A read other than a whole one is checked only as a repeat, which needs no outline
+            // (decision 0068).
+            (Ask::Path(rel, _), _) if method == "gate" => {
+                checked = gated_file(repo, rel);
+                None
+            }
             (Ask::Path(rel, _), _) => {
                 let mut lap = crate::trace::Lap::start();
                 match read_note(store, &checkout, repo, rel)? {
-                    ReadNote::Done(o) => outline = o,
-                    ReadNote::Unviewed => unviewed = true,
+                    ReadNote::Never => {}
+                    ReadNote::Done(o) => (checked, outline) = (true, o),
+                    ReadNote::Unviewed => (checked, unviewed) = (true, true),
                 }
                 lap.lap("outline");
                 None
@@ -246,10 +255,20 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     {
         outline = ops.with_snapshot(|store| blob_outline(store, &hash, Source::File))?;
     }
-    // The read gate (decision 0048), when the hook asks for it and it is on for the repo.
-    if let (Ask::Path(rel, shown), Some(session), Some(o), true) = (&ask, session, &outline, gating)
+    // The read gate (decision 0048), when the hook asks for it and it is on for the repo. A file
+    // with no outline (its new content not indexed yet, say) is still checked for repeats
+    // (decision 0068).
+    if let (Ask::Path(rel, shown), Some(session), true) = (&ask, session, checked && gating)
         && let Some(answer) = gate(
-            ops, params, method, session, &checkout, rel, shown, o, &late,
+            ops,
+            params,
+            method,
+            session,
+            &checkout,
+            rel,
+            shown,
+            outline.as_ref(),
+            &late,
         )
     {
         ops.refresh_later(&checkout);
@@ -500,7 +519,9 @@ fn search_note(store: &Store, repo: &Repo, code: &Code, name: &str) -> Result<Op
 
 /// What `read_note` found under the store's lock.
 pub(crate) enum ReadNote {
-    /// The file's outline, or none.
+    /// Not a file the read gate checks or a note is given for (`gated_file`).
+    Never,
+    /// The file's outline, or none: not indexed (yet), not in the view, or not over 16 KB.
     Done(Option<Outline>),
     /// The worktree has no view yet: the file is to be hashed (`unviewed_hash`) with the lock
     /// released, and its blob looked up (`blob_outline`).
@@ -538,8 +559,8 @@ pub(crate) fn read_note(
     repo: &Repo,
     path: &str,
 ) -> Result<ReadNote> {
-    if !matches!(store::kind_name(path).as_str(), "code" | "test") || repo.never_indexed(path) {
-        return Ok(ReadNote::Done(None));
+    if !gated_file(repo, path) {
+        return Ok(ReadNote::Never);
     }
     // A worktree no Beacon tool has run in has no view until the refresh after the hook's
     // first answer.
@@ -559,6 +580,12 @@ pub(crate) fn read_note(
             None => None,
         },
     ))
+}
+
+/// Whether the read gate checks reads of `path` (when over 16 KB on disk): a code or test file
+/// the repo's profile does not keep out of the index.
+fn gated_file(repo: &Repo, path: &str) -> bool {
+    matches!(store::kind_name(path).as_str(), "code" | "test") && !repo.never_indexed(path)
 }
 
 /// For a worktree with no view yet, the blob of its file `path` as it is now, when the view
@@ -628,17 +655,21 @@ fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) ->
     outline_text(path, shown, lines, symbols, READ_SYMBOLS, NOTE_MAX)
 }
 
-/// The reason the read gate gives for holding back the first whole read of `path` by `tool`:
-/// the read note's text naming up to `DENY_SYMBOLS` symbols, and what to do instead, within
-/// `DENY_MAX` bytes; `None` when there is no symbol to name. `r`: what the same read tried again
-/// returns, as the reason says: all of the file, only part of it when that is known (second look
-/// X3), else what the tool may cut.
+/// The reason the read gate gives for holding back the first whole read of `path` by `tool`,
+/// within `DENY_MAX` bytes (decision 0068): first the one or two symbols the agent most likely
+/// wants (`wanted`, from `recent`, what its last `locate` calls asked and pointed to), each with
+/// the exact ranged `Read` and Beacon's `read` that return it; then the other symbols, up to
+/// `DENY_SYMBOLS` of them, largest first; then what the same read tried again does. `None` when
+/// there is no symbol to name. `r`: what the same read tried again returns, as the reason says:
+/// all of the file, only part of it when that is known (second look X3), else what the tool may
+/// cut.
 fn deny_whole_text(
     path: &str,
     shown: &str,
     o: &Outline,
     tool: &str,
     r: &crate::gate::Returned,
+    recent: &crate::gate::Recent,
 ) -> Option<String> {
     let again = match (r.lines == Some(crate::rules::Lines::Whole), tool, r.cut) {
         (true, _, _) => {
@@ -665,14 +696,116 @@ fn deny_whole_text(
              a command's output."
         }
     };
-    let advice = format!(
-        "Beacon held back this whole read to save context. Read the ranges you need with \
-         Beacon's read ({shown}#<symbol> or {shown}:<start>-<end>) or with Read's offset and \
-         limit. {again}"
+    let (ranked, within) = largest(&o.symbols, o.lines);
+    let within = within.map_or_else(String::new, |s| {
+        format!(", most of them in {} {}-{}", qualified(s), s.start, s.end)
+    });
+    let head = format!(
+        "Beacon: {path} has {} lines{within}. This whole read was held back to save context: \
+         read only the part you need, for example:",
+        o.lines
     );
-    let room = DENY_MAX.checked_sub(advice.len() + 1)?;
-    let outline = outline_text(path, shown, o.lines, &o.symbols, DENY_SYMBOLS, room)?;
-    Some(format!("{outline}\n{advice}"))
+    let any = format!("Any lines: Beacon's read with {shown}:<start>-<end>.");
+    let mut picks = wanted(o, &ranked, recent);
+    while !picks.is_empty() {
+        let reads: Vec<String> = picks
+            .iter()
+            .map(|(s, why)| {
+                let name = qualified(s);
+                format!(
+                    "- {name} {}-{}{why}: Read with offset {} and limit {}, or Beacon's read with \
+                     {shown}#{name}",
+                    s.start,
+                    s.end,
+                    s.start,
+                    s.end + 1 - s.start
+                )
+            })
+            .collect();
+        let reads = reads.join("\n");
+        // The other symbols, largest first, dropped from the end until the reason fits.
+        let others: Vec<&StoredSymbol> = ranked
+            .iter()
+            .filter(|s| !picks.iter().any(|(p, _)| std::ptr::eq(*p, **s)))
+            .copied()
+            .collect();
+        for count in (0..=others.len().min(DENY_SYMBOLS)).rev() {
+            let list = match count {
+                0 => String::new(),
+                _ => {
+                    let names: Vec<String> = others[..count]
+                        .iter()
+                        .map(|s| format!("{} {}-{}", qualified(s), s.start, s.end))
+                        .collect();
+                    let more = match others.len() - count {
+                        0 => String::new(),
+                        n => format!(" and {n} more"),
+                    };
+                    format!("Other symbols: {}{more}. ", names.join(", "))
+                }
+            };
+            let text = format!("{head}\n{reads}\n{list}{any}\n{again}");
+            if text.len() <= DENY_MAX {
+                return Some(text);
+            }
+        }
+        picks.pop();
+    }
+    None
+}
+
+/// The most symbols the whole read's deny names first, with their ranged reads.
+const WANTED: usize = 2;
+
+/// The symbols of `o` the agent most likely wants (decision 0068), at most `WANTED`, each with
+/// why when it is not a guess: first the smallest holding the lines of each pointer its last
+/// `locate` answers named in the file, newest first; then those whose names hold a word of its
+/// last queries (the name itself first); then the largest of `ranked`. None spans more than half
+/// the file (reading it would be reading the file) unless every one does.
+fn wanted<'a>(
+    o: &'a Outline,
+    ranked: &[&'a StoredSymbol],
+    recent: &crate::gate::Recent,
+) -> Vec<(&'a StoredSymbol, &'static str)> {
+    let span = |s: &StoredSymbol| s.end.saturating_sub(s.start) + 1;
+    let part = |s: &&StoredSymbol| span(s) * 2 <= o.lines;
+    let mut picks: Vec<(&StoredSymbol, &'static str)> = Vec::new();
+    let mut add = |s: &'a StoredSymbol, why: &'static str| {
+        if picks.len() < WANTED && !picks.iter().any(|(p, _)| std::ptr::eq(*p, s)) {
+            picks.push((s, why));
+        }
+    };
+    for &(a, b) in &recent.pointers {
+        if let Some(s) = o
+            .symbols
+            .iter()
+            .filter(part)
+            .filter(|s| s.start <= a && b <= s.end)
+            .min_by_key(|s| span(s))
+        {
+            add(s, " (your last locate pointed here)");
+        }
+    }
+    for w in &recent.words {
+        let mut named: Vec<&StoredSymbol> = o
+            .symbols
+            .iter()
+            .filter(part)
+            .filter(|s| s.name.to_lowercase().contains(w.as_str()))
+            .collect();
+        named.sort_by_key(|s| (s.name.to_lowercase() != *w, s.start));
+        for s in named {
+            add(s, " (named like your last locate query)");
+        }
+    }
+    for s in ranked.iter().filter(|s| part(s)) {
+        add(s, "");
+    }
+    // Every symbol spans more than half of it: the largest, as before.
+    if let Some(s) = ranked.first() {
+        add(s, "");
+    }
+    picks
 }
 
 /// The reason the read gate gives for holding back a repeat read of `lines` of `shown`.
@@ -703,9 +836,10 @@ fn current(checkout: &Checkout, rel: &str, full: &Path, o: &Outline) -> bool {
 }
 
 /// The read gate's answer (decision 0048) for a read of `rel` (`shown` as the agent's `read`
-/// takes it) with the outline `o`: `{"deny": reason}` for the first whole read (the hook's
-/// `hint`) or a repeat read, null when the read goes ahead (a whole read the gate lets through
-/// already had its outline, so no note either). Each answer that holds a read back, and the read
+/// takes it) with the outline `o`, if the index has one: `{"deny": reason}` for the first whole
+/// read (the hook's `hint`; only with an outline) or a repeat read (with or without one, decision
+/// 0068), null when the read goes ahead (a whole read the gate lets through gets no note
+/// either). Each answer that holds a read back, and the read
 /// that goes ahead after a held-back whole read, is logged in `touch` (`gate-whole`,
 /// `gate-repeat`, `gate-then-whole`, `gate-then-ranged`). `None` when the gate does not apply:
 /// the hook did not ask for it (an older hook, or an agent whose definition cannot call
@@ -727,7 +861,7 @@ fn gate(
     checkout: &Checkout,
     rel: &str,
     shown: &str,
-    o: &Outline,
+    o: Option<&Outline>,
     late: &impl Fn() -> bool,
 ) -> Option<Value> {
     if params["gate"].as_bool() != Some(true) {
@@ -741,17 +875,20 @@ fn gate(
     let plain = params["plain"].as_bool() != Some(false);
     let returned = crate::gate::measure(Path::new(&full), stamp.0, tool, lines, plain);
     let recorded = returned.lines;
-    let whole = match method {
-        "hint"
+    let agent = params["agent"].as_str();
+    let whole = match (method, o) {
+        ("hint", Some(o))
             if lines == crate::rules::Lines::Whole
                 && !late()
                 && current(checkout, rel, Path::new(&full), o) =>
         {
-            deny_whole_text(rel, shown, o, tool, &returned)
+            let recent = ops
+                .gates
+                .recent(session, agent.unwrap_or_default(), &checkout.root, rel);
+            deny_whole_text(rel, shown, o, tool, &returned, &recent)
         }
         _ => None,
     };
-    let agent = params["agent"].as_str();
     let verdict = ops.gates.check(
         session,
         agent.unwrap_or_default(),
@@ -1184,6 +1321,139 @@ mod tests {
                  small 5-20, ALPHA 1-1, BETA 2-2, GAMMA 3-3. Beacon's read tool with \
                  src/a.ts#huge returns one symbol."
             )
+        );
+    }
+
+    /// A cart class that is most of its file, and a helper after it.
+    fn cart() -> Outline {
+        Outline {
+            lines: 420,
+            symbols: vec![
+                sym("Cart", None, 1, 400),
+                sym("total", Some("Cart"), 10, 60),
+                sym("applyDiscount", Some("Cart"), 61, 90),
+                sym("render", Some("Cart"), 91, 300),
+                sym("helper", None, 401, 420),
+            ],
+            hash: [0; 20],
+            source: Source::Index,
+        }
+    }
+
+    fn recent(pointers: &[(usize, usize)], words: &[&str]) -> crate::gate::Recent {
+        crate::gate::Recent {
+            pointers: pointers.to_vec(),
+            words: words.iter().map(|w| w.to_string()).collect(),
+        }
+    }
+
+    /// The whole read's deny for `cart()` and `recent`, `Read` returning all of it.
+    fn cart_denied(recent: &crate::gate::Recent) -> String {
+        let all = crate::gate::Returned {
+            lines: Some(crate::rules::Lines::Whole),
+            cut: false,
+        };
+        deny_whole_text("src/cart.ts", "src/cart.ts", &cart(), "Read", &all, recent).unwrap()
+    }
+
+    /// Decision 0068: the whole read's deny names first, with the ranged reads that return it,
+    /// the symbol the agent's last `locate` pointed to (the smallest holding the pointer's lines,
+    /// never one that is most of the file), then the largest; the others after.
+    #[test]
+    fn a_whole_read_deny_names_what_locate_pointed_to_first() {
+        assert_eq!(
+            cart_denied(&recent(&[(61, 90), (1, 400)], &["render"])),
+            "Beacon: src/cart.ts has 420 lines, most of them in Cart 1-400. This whole read was \
+             held back to save context: read only the part you need, for example:\n\
+             - Cart.applyDiscount 61-90 (your last locate pointed here): Read with offset 61 and \
+             limit 30, or Beacon's read with src/cart.ts#Cart.applyDiscount\n\
+             - Cart.render 91-300 (named like your last locate query): Read with offset 91 and \
+             limit 210, or Beacon's read with src/cart.ts#Cart.render\n\
+             Other symbols: Cart.total 10-60, helper 401-420. Any lines: Beacon's read with \
+             src/cart.ts:<start>-<end>.\n\
+             If you really need all of it, read the whole file again: the same read goes ahead \
+             the second time."
+        );
+    }
+
+    /// Without a pointer into the file: a symbol named like a word of the agent's last queries,
+    /// the name itself before one that only holds it; with nothing known, the largest two.
+    #[test]
+    fn a_whole_read_deny_falls_back_on_query_words_then_the_largest() {
+        let named = cart_denied(&recent(&[], &["helper", "discount"]));
+        let lines: Vec<&str> = named.lines().collect();
+        assert!(
+            lines[1].starts_with("- helper 401-420 (named like your last locate query): Read with offset 401 and limit 20,"),
+            "{named}"
+        );
+        assert!(
+            lines[2].starts_with("- Cart.applyDiscount 61-90 (named like your last locate query):"),
+            "{named}"
+        );
+        let guessed = cart_denied(&recent(&[], &[]));
+        let lines: Vec<&str> = guessed.lines().collect();
+        assert!(lines[1].starts_with("- Cart.render 91-300: Read with offset 91 and limit 210,"));
+        assert!(lines[2].starts_with("- Cart.total 10-60: Read with offset 10 and limit 51,"));
+        assert!(
+            lines[3].starts_with("Other symbols: Cart.applyDiscount 61-90, helper 401-420."),
+            "{guessed}"
+        );
+    }
+
+    /// The deny stays within `DENY_MAX`: the other symbols are dropped from the end and counted,
+    /// then the second ranged read; a file whose one symbol cannot be named in it is not held
+    /// back.
+    #[test]
+    fn a_whole_read_deny_stays_within_its_cap() {
+        let all = crate::gate::Returned {
+            lines: Some(crate::rules::Lines::Whole),
+            cut: false,
+        };
+        let symbols: Vec<StoredSymbol> = (0..60)
+            .map(|i| {
+                sym(
+                    &format!("function_with_a_long_name_{i:02}"),
+                    None,
+                    i * 10 + 1,
+                    i * 10 + 10,
+                )
+            })
+            .collect();
+        let o = Outline {
+            lines: 600,
+            symbols,
+            hash: [0; 20],
+            source: Source::Index,
+        };
+        let text = deny_whole_text(
+            "src/long.ts",
+            "src/long.ts",
+            &o,
+            "Read",
+            &all,
+            &recent(&[], &[]),
+        )
+        .unwrap();
+        assert!(text.len() <= DENY_MAX, "{}", text.len());
+        assert!(text.contains(" more. Any lines:"), "{text}");
+        assert_eq!(text.lines().filter(|l| l.starts_with("- ")).count(), 2);
+        let long = "x".repeat(DENY_MAX);
+        let one = Outline {
+            lines: 600,
+            symbols: vec![sym(&long, None, 1, 10)],
+            hash: [0; 20],
+            source: Source::Index,
+        };
+        assert_eq!(
+            deny_whole_text(
+                "src/long.ts",
+                "src/long.ts",
+                &one,
+                "Read",
+                &all,
+                &recent(&[], &[])
+            ),
+            None
         );
     }
 

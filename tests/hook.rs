@@ -673,13 +673,35 @@ fn deny_of(printed: Option<Value>) -> Option<String> {
     Some(reason)
 }
 
-/// The read gate's reason for holding back the first whole read: the outline, then what to do
-/// instead, naming the file as `shown`, then `again`: what the same read tried again does.
-fn whole_denied(outline: &str, shown: &str, again: &str) -> String {
+/// The read gate's reason for holding back the first whole read (decision 0068): `head` (the
+/// file and its line count), the ranged reads of `picks` (name, first and last line, why), the
+/// other symbols `others` (none when empty), how to read any lines, naming the file as `shown`,
+/// then `again`: what the same read tried again does.
+fn whole_denied(
+    head: &str,
+    picks: &[(&str, usize, usize, &str)],
+    others: &str,
+    shown: &str,
+    again: &str,
+) -> String {
+    let reads: Vec<String> = picks
+        .iter()
+        .map(|(name, a, b, why)| {
+            format!(
+                "- {name} {a}-{b}{why}: Read with offset {a} and limit {}, or Beacon's read with \
+                 {shown}#{name}",
+                b + 1 - a
+            )
+        })
+        .collect();
+    let others = match others {
+        "" => String::new(),
+        o => format!("Other symbols: {o}. "),
+    };
     format!(
-        "{outline}\nBeacon held back this whole read to save context. Read the ranges you need \
-         with Beacon's read ({shown}#<symbol> or {shown}:<start>-<end>) or with Read's offset \
-         and limit. {again}"
+        "{head} This whole read was held back to save context: read only the part you need, for \
+         example:\n{}\n{others}Any lines: Beacon's read with {shown}:<start>-<end>.\n{again}",
+        reads.join("\n")
     )
 }
 
@@ -702,8 +724,10 @@ const AGAIN_READ_MAY: &str = "The same read tried again goes ahead, but Read may
 const AGAIN_SHELL_MAY: &str = "The same read tried again goes ahead; the shell keeps at most \
                                30,000 characters of a command's output.";
 
-/// The deny of the first whole `Read` of `big.ts` of `pre_setup`, naming it as `shown`: every
-/// one of its 15 functions, which the 600-byte note cuts to 8.
+/// The deny of the first whole `Read` of `big.ts` of `pre_setup`, naming it as `shown`, by an
+/// agent no `locate` told anything: the ranged reads of its two largest functions (the first in
+/// the file of those of the same size), then every other one of its 15 functions, which the
+/// 600-byte note cuts to 8.
 fn big_denied(shown: &str) -> String {
     big_denied_ending(shown, AGAIN_WHOLE)
 }
@@ -714,13 +738,17 @@ fn big_denied_ending(shown: &str, again: &str) -> String {
     let helpers: Vec<String> = (0..10)
         .map(|i| format!("helper{i} {}-{}", 201 + 40 * i, 240 + 40 * i))
         .collect();
-    let outline = format!(
-        "Beacon: packages/users/src/big.ts has 600 lines. Largest symbols: parseInput 1-40, \
-         renderPage 41-80, loadRows 81-120, saveRows 121-160, sortRows 161-200, {}. Beacon's \
-         read tool with {shown}#parseInput returns one symbol.",
+    let others = format!(
+        "loadRows 81-120, saveRows 121-160, sortRows 161-200, {}",
         helpers.join(", ")
     );
-    whole_denied(&outline, shown, again)
+    whole_denied(
+        "Beacon: packages/users/src/big.ts has 600 lines.",
+        &[("parseInput", 1, 40, ""), ("renderPage", 41, 80, "")],
+        &others,
+        shown,
+        again,
+    )
 }
 
 /// The read gate's reason for holding back a repeat read of `what` of `shown`.
@@ -893,20 +921,6 @@ fn pre_tool_holds_back_the_first_whole_read_of_a_large_code_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Asks the hook `input` until it prints a deny, for at most fifteen seconds: after an edit, the
-/// refresh that follows an answer may put the file's new content in the view before it is
-/// indexed, and for that moment the gate has no outline of the file and does not apply.
-fn until_denied(home: &Path, input: &str) -> Option<String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        let denied = deny_of(pre(home, input));
-        if denied.is_some() || std::time::Instant::now() > deadline {
-            return denied;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-}
-
 /// Decision 0048: each agent of a session gets its own first whole read held back; an edit of
 /// the file, a compaction and a clear each make it the first again; a file of at most 16 KB is
 /// never held back.
@@ -919,7 +933,7 @@ fn read_gate_holds_back_once_per_agent_and_file_version() {
     // each hook answer queues finds nothing due. One that came due ran when the machine let it,
     // and under load landed between the steps (between the edit and the reads, or as a read
     // came, after it had synced the edit and before it had indexed the new content, when the
-    // gate has no outline and lets the read through), 2026-11-30.
+    // gate has no outline and lets a first whole read through), 2026-11-30.
     common::stop(&home);
     let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
         .arg("index")
@@ -1022,12 +1036,15 @@ fn read_gate_holds_back_a_repeat_read_once() {
     // A subagent never read them.
     let input = pre_input("q1", Some("agent-1"), &repo, "Read", ranged.clone());
     assert_eq!(pre(&home, &input), None);
-    // The file changed: the same lines go ahead, and are a repeat once read again.
+    // The file changed: the same lines go ahead, and are a repeat once read again, whether or
+    // not the index holds the new content yet (decision 0068).
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("// one more line\n{text}")).unwrap();
     assert_eq!(read(&ranged), None);
-    let input = pre_input("q1", None, &repo, "Read", ranged.clone());
-    assert!(until_denied(&home, &input).is_some());
+    assert_eq!(
+        deny_of(read(&ranged)),
+        Some(repeat_denied("lines 100-149", shown))
+    );
     let repeats: Vec<Row> = rows(&home)
         .into_iter()
         .filter(|r| r.2.starts_with("gate"))
@@ -1038,6 +1055,132 @@ fn read_gate_holds_back_a_repeat_read_once() {
             .iter()
             .all(|r| r.2 == "gate-repeat" && r.3.as_deref() == Some(shown) && r.4.is_some())
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0068: a code file over 16 KB the index has no outline of (here a new file no walk
+/// has found yet; an edited file a refresh has synced but not yet indexed is the same case) is
+/// still checked for repeats: its first whole read goes ahead and is recorded, and the same read,
+/// or a range of it, is held back once.
+#[test]
+fn read_gate_holds_back_a_repeat_of_a_file_not_indexed_yet() {
+    let (dir, repo, home) = pre_setup("gate-unindexed");
+    let _guard = common::Guard(home.clone());
+    // A daemon whose refresh and walk do not come due within the test: the new file stays out
+    // of the view.
+    common::stop(&home);
+    let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .arg("index")
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_REFRESH_MS", "3600000")
+        .env("BEACON_WALK_MS", "3600000")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let big = std::fs::read_to_string(repo.join("packages/users/src/big.ts")).unwrap();
+    let shown = "packages/users/src/fresh.ts";
+    common::write(&repo, shown, &big.replace("function ", "function fresh_"));
+    let path = s(&repo.join(shown));
+    let read = |input: Value| pre(&home, &pre_input("n1", None, &repo, "Read", input));
+    let whole = json!({"file_path": path});
+    // No outline to give: the first whole read goes ahead, with no note.
+    assert_eq!(read(whole.clone()), None);
+    assert_eq!(
+        deny_of(read(whole.clone())),
+        Some(repeat_denied("all", shown))
+    );
+    assert_eq!(read(whole), None);
+    let ranged = json!({"file_path": path, "offset": 10, "limit": 20});
+    assert_eq!(
+        deny_of(read(ranged)),
+        Some(repeat_denied("lines 10-29", shown))
+    );
+    let gated: Vec<String> = rows(&home)
+        .into_iter()
+        .filter(|r| r.2.starts_with("gate"))
+        .map(|r| r.2)
+        .collect();
+    assert_eq!(gated, ["gate-repeat", "gate-repeat"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0068: the whole read's deny names first the symbol the agent's last `locate` (through
+/// the MCP process, paired with the pre-tool hook's record by its tool-use id) pointed to in the
+/// file, with the ranged reads that return it; an agent of the same session that asked nothing
+/// gets the largest symbols.
+#[test]
+fn read_gate_names_what_the_last_locate_pointed_to() {
+    use std::io::{BufRead, Write};
+    let (dir, repo, home) = pre_setup("gate-located");
+    let _guard = common::Guard(home.clone());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(["serve", "--mcp"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("CLAUDE_CODE_SESSION_ID", "l1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut request = |id: u64, method: &str, params: Value| -> Value {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    request(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
+    // A subagent's `locate`: the hook announces it, the MCP process forwards it.
+    let query = json!({"query": "saveRows"});
+    let announce = pre_input(
+        "l1",
+        Some("agent-1"),
+        &repo,
+        "mcp__beacon__locate",
+        query.clone(),
+    );
+    assert_eq!(pre(&home, &announce), None);
+    let reply = request(
+        2,
+        "tools/call",
+        json!({"name": "locate", "arguments": query,
+            "_meta": {"claudecode/toolUseId": "toolu_01ABC123"}}),
+    );
+    let located = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        located.contains("packages/users/src/big.ts:121-160"),
+        "{located}"
+    );
+    let shown = "packages/users/src/big.ts";
+    let whole = json!({"file_path": s(&repo.join(shown))});
+    let read = |agent| pre(&home, &pre_input("l1", agent, &repo, "Read", whole.clone()));
+    let helpers: Vec<String> = (0..10)
+        .map(|i| format!("helper{i} {}-{}", 201 + 40 * i, 240 + 40 * i))
+        .collect();
+    let others = format!(
+        "renderPage 41-80, loadRows 81-120, sortRows 161-200, {}",
+        helpers.join(", ")
+    );
+    let want = whole_denied(
+        "Beacon: packages/users/src/big.ts has 600 lines.",
+        &[
+            ("saveRows", 121, 160, " (your last locate pointed here)"),
+            ("parseInput", 1, 40, ""),
+        ],
+        &others,
+        shown,
+        AGAIN_WHOLE,
+    );
+    assert_eq!(deny_of(read(Some("agent-1"))), Some(want));
+    assert_eq!(deny_of(read(None)), Some(big_denied(shown)));
+    drop(request);
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1513,27 +1656,27 @@ fn pre_tool_read_note_names_the_largest_symbols() {
         .map(|i| format!("LIMIT_{i} {}-{}", i + 1, i + 1))
         .collect();
     let consts = format!(
-        "Beacon: packages/users/src/consts.ts has 340 lines. Largest symbols: bigOne 21-100, \
-         helperA 101-140, helperB 141-180, helperC 181-220, helperD 221-260, helperE 261-300, \
-         helperF 301-340, {}. Beacon's read tool with packages/users/src/consts.ts#bigOne returns \
-         one symbol.",
+        "helperB 141-180, helperC 181-220, helperD 221-260, helperE 261-300, helperF 301-340, {}",
         limits.join(", ")
     );
     assert_eq!(
         read("l1", "packages/users/src/consts.ts"),
         Some(whole_denied(
+            "Beacon: packages/users/src/consts.ts has 340 lines.",
+            &[("bigOne", 21, 100, ""), ("helperA", 101, 140, "")],
             &consts,
             "packages/users/src/consts.ts",
             AGAIN_WHOLE
         ))
     );
-    let store = "Beacon: packages/users/src/store.rs has 351 lines. Largest symbols: Store.query \
-                 48-350, Store.open 7-47, Store 2-4, VERSION 1-1. Beacon's read tool with \
-                 packages/users/src/store.rs#Store.query returns one symbol.";
+    // `Store.query` is most of the file: reading it would be reading the file, so the ranged
+    // reads offered are of the next largest (decision 0068).
     assert_eq!(
         read("l2", "packages/users/src/store.rs"),
         Some(whole_denied(
-            store,
+            "Beacon: packages/users/src/store.rs has 351 lines.",
+            &[("Store.open", 7, 47, ""), ("Store", 2, 4, "")],
+            "Store.query 48-350, VERSION 1-1",
             "packages/users/src/store.rs",
             AGAIN_WHOLE
         ))
@@ -2381,9 +2524,10 @@ fn read_gate_takes_a_boolean_in_the_repo_list_and_looks_nothing_up_while_off() {
         (lines.len(), outlines)
     };
 
-    // On (no key): the first ranged read goes ahead, after its outline was looked up.
+    // On (no key): the first ranged read goes ahead. A ranged read is checked only as a repeat,
+    // which needs no outline: none is looked up even while on (decision 0068).
     assert_eq!(read(), None);
-    assert_eq!(gates(), (1, 1));
+    assert_eq!(gates(), (1, 0));
 
     let list = home.join("repos.toml");
     let listed = std::fs::read_to_string(&list).unwrap();
@@ -2394,7 +2538,7 @@ fn read_gate_takes_a_boolean_in_the_repo_list_and_looks_nothing_up_while_off() {
     // Off: the same range again is no repeat, and no outline is looked up.
     assert_eq!(read(), None);
     assert_eq!(read(), None);
-    assert_eq!(gates(), (3, 1));
+    assert_eq!(gates(), (3, 0));
     assert!(rows(&home).iter().all(|r| !r.2.starts_with("gate")));
 
     // `true` turns it on: the range read while on before is a repeat.

@@ -1,17 +1,19 @@
-//! The read gate (decision 0048): what each agent of each session read of each large indexed
-//! file, kept in the daemon's memory beside session dedup, so the pre-tool hook can hold back
-//! the first whole read of such a file (its outline goes back instead) and a repeat read of
-//! lines the agent already has from the same version of the file. Each read is held back at
-//! most once per agent and file version: the same read tried again passes, so an agent that
-//! really needs it loses one turn and never gets stuck. A repo it is switched off for (`enabled`)
-//! is never held back and has nothing recorded here.
+//! The read gate (decision 0048): what each agent of each session read of each large code file,
+//! kept in the daemon's memory beside session dedup, so the pre-tool hook can hold back the first
+//! whole read of such a file (when the index has its outline, which goes back instead) and a
+//! repeat read of lines the agent already has from the same version of the file (indexed yet or
+//! not, decision 0068). Each read is held back at most once per agent and file version: the same
+//! read tried again passes, so an agent that really needs it loses one turn and never gets stuck.
+//! A repo it is switched off for (`enabled`) is never held back and has nothing recorded here.
+//! Beside it, what each agent's last `locate` calls asked and pointed to, for the whole read's
+//! deny to name what it was after (decision 0068).
 
 use crate::rules::{
     Lines, READ_DEFAULT_LINES, READ_MAX_BYTES, READ_MAX_LINE_CHARS, READ_MAX_WHOLE_BYTES,
     SHELL_MAX_CHARS,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -57,6 +59,50 @@ struct Session {
     seen: Instant,
     /// Per agent id ("" for the main agent) and file.
     files: HashMap<(String, String), File>,
+    /// Per agent id: what its last `locate` calls asked and pointed to (decision 0068).
+    located: HashMap<String, Located>,
+}
+
+/// What an agent's last `locate` calls asked and pointed to, newest first, for the whole read's
+/// deny to name the symbols the agent was likely after (decision 0068).
+#[derive(Default)]
+struct Located {
+    /// The worktree root, the repo-relative path and the lines of each pointer.
+    pointers: VecDeque<(String, String, usize, usize)>,
+    /// The words of the queries of 3 or more characters, lower case, without `locate`'s stop
+    /// words.
+    words: VecDeque<String>,
+}
+
+/// Most pointers and query words kept per agent.
+const LOCATED_POINTERS: usize = 32;
+const LOCATED_WORDS: usize = 12;
+
+/// What an agent's last `locate` calls tell of one file: the lines of the pointers into it and
+/// the words of the queries, newest first.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Recent {
+    pub pointers: Vec<(usize, usize)>,
+    pub words: Vec<String>,
+}
+
+/// `session`'s entry, made when missing and marked seen at `now`; sessions idle for `IDLE`
+/// are dropped first.
+fn session_at<'a>(
+    sessions: &'a mut HashMap<String, Session>,
+    session: &str,
+    now: Instant,
+) -> &'a mut Session {
+    sessions.retain(|_, s| now.saturating_duration_since(s.seen) < IDLE);
+    let s = sessions
+        .entry(session.to_string())
+        .or_insert_with(|| Session {
+            seen: now,
+            files: HashMap::new(),
+            located: HashMap::new(),
+        });
+    s.seen = now;
+    s
 }
 
 struct File {
@@ -91,14 +137,7 @@ impl Gates {
         late: impl Fn() -> bool,
     ) -> Verdict {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.retain(|_, s| now.saturating_duration_since(s.seen) < IDLE);
-        let s = sessions
-            .entry(session.to_string())
-            .or_insert_with(|| Session {
-                seen: now,
-                files: HashMap::new(),
-            });
-        s.seen = now;
+        let s = session_at(&mut sessions, session, now);
         let f = s
             .files
             .entry((agent.to_string(), file.to_string()))
@@ -167,6 +206,62 @@ impl Gates {
             f.after_whole = false;
         }
         Some(f.pass(lines, recorded))
+    }
+
+    /// Keeps what `agent` of `session` asked `locate` (`query`) in the worktree at `root` and
+    /// the pointers of its `answer`, for the whole read's deny (decision 0068).
+    pub fn located(
+        &self,
+        session: &str,
+        agent: &str,
+        root: &str,
+        query: &str,
+        answer: &str,
+        now: Instant,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let l = session_at(&mut sessions, session, now)
+            .located
+            .entry(agent.to_string())
+            .or_default();
+        // The answer's first pointer is its best: it ends up newest.
+        let pointers: Vec<_> = answer
+            .lines()
+            .filter_map(|line| crate::pointer::parse(line).ok())
+            .collect();
+        for p in pointers.into_iter().rev() {
+            l.pointers
+                .push_front((root.to_string(), p.path, p.start, p.end));
+        }
+        l.pointers.truncate(LOCATED_POINTERS);
+        let words: Vec<String> = query
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|w| w.chars().count() >= 3)
+            .map(str::to_lowercase)
+            .filter(|w| !crate::locate::STOP_WORDS.contains(&w.as_str()))
+            .collect();
+        for w in words.into_iter().rev() {
+            l.words.retain(|x| *x != w);
+            l.words.push_front(w);
+        }
+        l.words.truncate(LOCATED_WORDS);
+    }
+
+    /// What `agent` of `session` was last told by `locate` of `path` in the worktree at `root`.
+    pub fn recent(&self, session: &str, agent: &str, root: &str, path: &str) -> Recent {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(l) = sessions.get(session).and_then(|s| s.located.get(agent)) else {
+            return Recent::default();
+        };
+        Recent {
+            pointers: l
+                .pointers
+                .iter()
+                .filter(|(r, p, _, _)| r == root && p == path)
+                .map(|(_, _, a, b)| (*a, *b))
+                .collect(),
+            words: l.words.iter().cloned().collect(),
+        }
     }
 
     /// Drops everything remembered for `session`: after a clear or a compaction the session no
@@ -472,6 +567,45 @@ mod tests {
         assert_eq!(check(&g, "", V2, r, true), Verdict::DenyRepeat);
         assert_eq!(check(&g, "", V2, Lines::Whole, true), Verdict::DenyWhole);
         assert_eq!(check(&g, "", V1, Lines::Whole, true), Verdict::DenyWhole);
+    }
+
+    /// Decision 0068: what an agent's `locate` calls asked and pointed to is kept per session,
+    /// agent and worktree, newest first (an answer's best pointer first), capped, and forgotten
+    /// with the session.
+    #[test]
+    fn locate_calls_are_kept_per_agent_newest_first() {
+        let g = Gates::default();
+        let now = Instant::now();
+        let answer = "src/a.ts:10-20  function alpha()  [abc1234]\n\
+                      src/b.ts:1-5  function beta()  [abc1234]\n\
+                      src/a.ts:30-40  function gamma()  [abc1234]\n\
+                      (2 more left out)";
+        g.located("s", "", "/r", "where is alpha Beta x", answer, now);
+        g.located("s", "", "/r", "gamma", "src/a.ts:50-60  [abc1234]", now);
+        assert_eq!(
+            g.recent("s", "", "/r", "src/a.ts"),
+            Recent {
+                pointers: vec![(50, 60), (10, 20), (30, 40)],
+                words: vec!["gamma".to_string(), "alpha".to_string(), "beta".to_string()],
+            }
+        );
+        // Another agent, another worktree, another file: nothing.
+        assert_eq!(
+            g.recent("s", "agent-1", "/r", "src/a.ts"),
+            Recent::default()
+        );
+        assert!(g.recent("s", "", "/w", "src/a.ts").pointers.is_empty());
+        assert_eq!(g.recent("s", "", "/r", "src/c.ts").pointers, []);
+        // Capped: the oldest go.
+        let many: String = (1..=40)
+            .map(|i| format!("src/a.ts:{i}-{i}  [abc1234]\n"))
+            .collect();
+        g.located("s", "", "/r", "", &many, now);
+        let kept = g.recent("s", "", "/r", "src/a.ts").pointers;
+        assert_eq!(kept.len(), LOCATED_POINTERS);
+        assert_eq!(kept[0], (1, 1));
+        g.forget("s");
+        assert_eq!(g.recent("s", "", "/r", "src/a.ts"), Recent::default());
     }
 
     #[test]
