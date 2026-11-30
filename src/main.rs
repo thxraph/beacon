@@ -539,6 +539,7 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
         let gate = std::sync::Arc::clone(&ops.gate);
         // Once `beacon ui` was run for this home, every start serves the page again.
         let page = std::sync::Arc::clone(&ops);
+        let watched = home.clone();
         return beacon::daemon::run(
             &home,
             gate,
@@ -548,7 +549,11 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
                 // With BEACON_TEST_SLEEP set (tests only), `Ops` answers `test.sleep` too.
                 _ => ops.handle(method, params),
             },
-            move || beacon::ui::resume(&page),
+            move || {
+                beacon::ui::resume(&page);
+                // Only the daemon that won the socket checks for a newer release (decision 0057).
+                std::thread::spawn(move || beacon::update::watch(watched));
+            },
         );
     }
     println!("{}", beacon::client::stop(&home)?.0);

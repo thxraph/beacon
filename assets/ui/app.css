@@ -63,8 +63,8 @@ code, pre, .mono, kbd { font-family: var(--mono); }
 /* What the keyboard or a script scrolls to stays clear of the sticky top bar. */
 html { scroll-padding-top: var(--bar-h); }
 
-/* ---- the shell: the top bar, the read-only line, the view's header ----
-   All three sit in <header>, which lays out nothing itself: the Graph tab's full window makes
+/* ---- the shell: the top bar, the read-only line, the newer-release line, the view's header ----
+   All four sit in <header>, which lays out nothing itself: the Graph tab's full window makes
    that one element inert. */
 .shell { display: contents; }
 .topbar { position: sticky; top: 0; z-index: 8; height: var(--bar-h); display: flex; align-items: stretch; border-bottom: 1px solid var(--border); background: var(--card); }
@@ -100,6 +100,12 @@ kbd { display: inline-flex; height: 17px; min-width: 17px; align-items: center; 
 .live.down { border-color: rgba(228, 103, 90, 0.5); color: var(--bad); }
 .access { margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--info-soft); color: var(--secondary); font-size: 12px; }
 .access[hidden] { display: none; }
+/* A newer release (decision 0057): the accent amber (decision 0054), on a strip as quiet as the read-only line. */
+.update { margin: 0; padding: 8px 16px 8px 13px; border-bottom: 1px solid var(--border); border-left: 3px solid var(--accent); background: var(--accent-soft); color: var(--secondary); font-size: 12px; }
+.update[hidden] { display: none; }
+.update b { font-weight: 600; color: var(--text); }
+.update a { margin-left: 6px; color: var(--accent); }
+.update a:hover { color: var(--text); }
 .phead { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--page); }
 .phead .t { min-width: 0; }
 .phead .pcrumbs { margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

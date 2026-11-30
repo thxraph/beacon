@@ -685,6 +685,21 @@ fn program(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// A command for the program `name` (found as [`program`] finds it) that a process without a
+/// console, the daemon, can start: on Windows with no console window of its own, which a
+/// console program started from a detached process would otherwise open on the desktop.
+pub(crate) fn windowless(name: &str) -> Command {
+    let cmd = Command::new(program(name));
+    #[cfg(windows)]
+    let cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = cmd;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        cmd
+    };
+    cmd
+}
+
 /// The output as text: invalid UTF-8 replaced, ANSI escape sequences removed.
 pub fn clean(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);

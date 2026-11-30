@@ -1,12 +1,14 @@
 //! `beacon doctor`: one line per check of the Beacon home, the daemon, the grammars, the repo's
 //! index and profile, Beacon's entries in Claude Code's user settings and its optional section
-//! in the user's CLAUDE.md. Changes nothing
-//! (apart from starting the daemon). See docs/architecture.md#init-and-doctor.
+//! in the user's CLAUDE.md, and whether a newer release exists. Changes nothing
+//! (apart from starting the daemon and storing a check for a newer release in the home). See
+//! docs/architecture.md#init-and-doctor.
 
 use crate::agents;
 use crate::claude_md::{self, State};
 use crate::daemon::ExeStamp;
 use crate::settings::{self, Doc, POST_ARGS, PRE_ARGS, SESSION_ARGS};
+use crate::update;
 use anyhow::Result;
 use std::net::IpAddr;
 use std::path::Path;
@@ -39,6 +41,7 @@ pub fn run(claude_dir: Option<&Path>) -> Result<bool> {
     if home_ok {
         check_daemon(&mut r, &home);
         check_page(&r, &home);
+        check_update(&r, &home);
     }
     check_grammars(&mut r);
     let cwd = std::env::current_dir()?;
@@ -94,6 +97,25 @@ fn check_agents(r: &Report, cwd: &Path, user: &Path) {
         without.join(", "),
         tools.join(", ")
     ));
+}
+
+/// Whether a newer release of Beacon exists, from the daemon's stored check (decision 0057);
+/// when there is none or it is older than `update::STALE`, and checks are on, doctor checks
+/// once itself. Never a problem.
+fn check_update(r: &Report, home: &Path) {
+    let url = update::url();
+    let mut stored = update::load(home);
+    if let Some(url) = &url
+        && stored
+            .as_ref()
+            .is_none_or(|s| update::now() - s.checked > update::STALE)
+    {
+        stored = Some(update::check(home, url).0);
+    }
+    match update::doctor_line(stored.as_ref(), env!("CARGO_PKG_VERSION"), url.is_some()) {
+        (true, line) => r.ok(line),
+        (false, line) => r.note(line),
+    }
 }
 
 /// Beacon's section in the user's CLAUDE.md is optional (decision 0042), so no state of it is a

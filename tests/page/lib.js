@@ -67,7 +67,8 @@ function prepare(a, names) {
   const keep = !!a.home;
   const root = keep ? a.home : fs.mkdtempSync(path.join(os.tmpdir(), 'beacon-page-'));
   const home = path.join(root, 'home');
-  const env = Object.assign({}, process.env, { BEACON_HOME: home });
+  // No check for a newer release, whatever build is tested (decision 0057).
+  const env = Object.assign({}, process.env, { BEACON_HOME: home, BEACON_UPDATE_URL: 'off' });
   const beacon = (...argv) => execFileSync(a.beacon, argv, { env, cwd: root, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 }).toString();
   const stop = () => {
     if (!cleanups.delete(stop)) return;

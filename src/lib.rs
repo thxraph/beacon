@@ -52,4 +52,5 @@ pub mod trace;
 pub mod transcript;
 pub mod tsconfig;
 pub mod ui;
+pub mod update;
 pub mod upgrade;

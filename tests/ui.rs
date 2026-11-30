@@ -1350,6 +1350,35 @@ fn doctor_says_whether_the_page_answers_on_the_lan() {
     assert!(!said.contains("PROBLEM  the page"), "{said}");
 }
 
+/// Decision 0057: the page's `daemon` answer names a newer release from the stored check,
+/// read from `<home>/update.json` (no network: a build under `target/` does not check), with
+/// its address only when it is one of the project's pages; nothing for a release that is not
+/// newer.
+#[test]
+fn the_daemon_answer_names_a_newer_release_from_the_stored_check() {
+    let (_dir, home) = folder("ui", "update");
+    let _guard = Guard(home.clone());
+    std::fs::create_dir_all(&home).unwrap();
+    let store = |latest: &str, url: &str| {
+        let s = json!({"latest": latest, "url": url, "published": "2026-11-30T09:00:00Z", "checked": 1});
+        std::fs::write(home.join("update.json"), s.to_string()).unwrap();
+    };
+    let release = "https://github.com/thxraph/beacon/releases/tag/v99.0.0";
+    store("99.0.0", release);
+    let page = open(&home);
+    let update = |page: &Page| page.api("daemon", json!({}))["update"].clone();
+    assert_eq!(
+        update(&page),
+        json!({"version": "99.0.0", "url": release, "published": "2026-11-30T09:00:00Z"})
+    );
+    store("99.0.0", "https://example.com/beacon/releases/tag/v99.0.0");
+    assert_eq!(update(&page)["url"], Value::Null);
+    store(env!("CARGO_PKG_VERSION"), release);
+    assert_eq!(update(&page), Value::Null);
+    std::fs::remove_file(home.join("update.json")).unwrap();
+    assert_eq!(update(&page), Value::Null);
+}
+
 /// Decision 0043: the page's listener shares its port with nothing, so no program started later
 /// can take this machine's or the LAN's traffic (and the token bookmarks send) by binding the
 /// same port on a more specific address (Windows allows that without `SO_EXCLUSIVEADDRUSE`).
