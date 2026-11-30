@@ -1906,10 +1906,10 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
-    /// A repo `shop` with one committed file, indexed by a daemon whose home is in `dir`: the
-    /// daemon, the file and the call's parameters.
+    /// A repo `shop` with one committed file, indexed by a daemon whose home is in `dir` (removed
+    /// when the test ends): the daemon, the file and the call's parameters.
     fn indexed_shop(dir: &Path) -> (Ops, PathBuf, Value) {
-        let _ = std::fs::remove_dir_all(dir);
+        crate::test_folder::fresh(dir.to_path_buf());
         let (home, shop) = (dir.join("home"), dir.join("shop"));
         std::fs::create_dir_all(shop.join("src")).unwrap();
         git(&shop, &["init", "-q"]);
@@ -1955,8 +1955,6 @@ mod tests {
         );
         assert_ne!(after.totals["symbols"], first.totals["symbols"]);
         assert_ne!(after.totals["contents"], first.totals["contents"]);
-        drop(ops);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Audit 27 P3: a kept connection left inside a read transaction (as a panic between `BEGIN`
@@ -1984,8 +1982,5 @@ mod tests {
         assert_ne!(after.totals["symbols"], first.totals["symbols"]);
         let kept = ops.page.index.lock().unwrap();
         assert!(kept.as_ref().unwrap().0.is_autocommit());
-        drop(kept);
-        drop(ops);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

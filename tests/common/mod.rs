@@ -1,13 +1,17 @@
 //! Helpers shared by the test files. Each test crate uses only some of them.
 #![allow(dead_code)]
 
+#[path = "../../src/test_folder.rs"]
+mod test_folder;
+
 use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
+use beacon::daemon::spawn::{is_alive, is_gone};
 use beacon::store::Store;
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 /// The built `beacon` binary.
@@ -112,13 +116,56 @@ pub fn write(root: &Path, path: &str, content: &str) {
 }
 
 /// A fresh, empty temp folder `beacon-<tag>-<pid>-<name>` for one test, and the Beacon home
-/// inside it (not created).
+/// inside it (not created). `tag` is lowercase words joined by `-`. The folder is removed when
+/// the test ends, after its own guards have stopped its daemons (`test_folder::fresh`); the
+/// first call in a test binary also removes the folders of runs whose process is gone
+/// (decision 0066).
 pub fn folder(tag: &str, name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-{tag}-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    static SWEEP: Once = Once::new();
+    SWEEP.call_once(sweep);
+    let dir = test_folder::fresh(
+        std::env::temp_dir().join(format!("beacon-{tag}-{}-{name}", std::process::id())),
+    );
     let home = dir.join("home");
     (dir, home)
+}
+
+/// Removes the folders `folder` made in runs whose process is gone (a run stopped before its
+/// tests ended, a folder a still running daemon held at a test's end): only directories in the
+/// temp folder named `beacon-<tag>-<pid>-<name>` as `folder` names them, and only when process
+/// `pid` has surely ended (`is_gone`: a pid that cannot be checked, such as an elevated or
+/// another account's process, is kept; never this run's own).
+pub fn sweep() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(run_pid) else {
+            continue;
+        };
+        if is_gone(pid) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The pid in a folder name `folder` makes, `beacon-<tag>-<pid>-<name>`: a tag of lowercase
+/// words joined by `-`, a pid of digits only, then a name.
+pub fn run_pid(name: &str) -> Option<u32> {
+    let mut parts = name.strip_prefix("beacon-")?.split('-');
+    let mut words = 0;
+    for part in parts.by_ref() {
+        if part.is_empty() {
+            return None;
+        } else if part.bytes().all(|b| b.is_ascii_lowercase()) {
+            words += 1;
+        } else if words > 0 && part.bytes().all(|b| b.is_ascii_digit()) {
+            return parts.next().and(part.parse().ok());
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 /// Makes `dir` (created if needed) an empty git repo with no line-ending conversion and a test

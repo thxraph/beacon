@@ -34,5 +34,10 @@ widestring = "1.2.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+# Line tables only: backtraces keep their file and line, and a full test build takes about half
+# the disk (docs/development.md, "The checks").
+[profile.dev]
+debug = "line-tables-only"
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_JobObjects"] }

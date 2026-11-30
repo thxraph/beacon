@@ -23,6 +23,8 @@ fn baseline_reports_fixture_figures() {
     );
     let report = std::fs::read_to_string(&out).unwrap();
     std::fs::remove_file(&out).unwrap();
+    // The figures as JSON, written beside the report.
+    std::fs::remove_file(out.with_extension("json")).unwrap();
     for expected in [
         "- Files parsed: 2",
         "- Runs counted: 2 (main 1, subagent 1)",

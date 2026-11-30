@@ -2064,8 +2064,9 @@ mod tests {
     /// drops what was kept for it (second audit G12).
     #[test]
     fn import_graphs_are_bounded_and_dropped_by_prune() {
-        let dir = std::env::temp_dir().join(format!("beacon-ops-keep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_folder::fresh(
+            std::env::temp_dir().join(format!("beacon-ops-keep-{}", std::process::id())),
+        );
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         git(&repo, &["init", "-q"]);
@@ -2166,8 +2167,9 @@ mod tests {
 
     /// A fresh folder `beacon-ops-<name>-<pid>` holding `repo/` with `files` committed.
     fn repo_with(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("beacon-ops-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_folder::fresh(
+            std::env::temp_dir().join(format!("beacon-ops-{name}-{}", std::process::id())),
+        );
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);
