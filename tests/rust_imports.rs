@@ -1399,3 +1399,25 @@ fn the_first_line_names_rust_type_uses_beside_typescript() {
         "{answer}"
     );
 }
+
+/// Audit 29 A: a function of an inline module is no item of a type; its `util::helper` uses
+/// are not resolved to it, and the first line does not say they are.
+#[test]
+fn the_first_line_claims_no_type_uses_for_an_inline_module_s_item() {
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+        (
+            "src/lib.rs",
+            "pub mod util {\n    pub fn helper() -> usize {\n        1\n    }\n}\n\npub fn run() -> usize {\n    util::helper()\n}\n",
+        ),
+    ];
+    let (_dir, repo, home) = setup("type_items_module", &files);
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    let answer = ask(&store, &c, &r, &graph, "util::helper");
+    let first = answer.lines().next().unwrap();
+    assert!(
+        first.starts_with("approximate: users of its class that mention helper; "),
+        "{answer}"
+    );
+}

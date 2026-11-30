@@ -538,18 +538,30 @@ pub fn impact_with(
             .map(|l| l.seen())
             .collect::<Vec<_>>()
             .join("\n");
-        // Rust's `Type::name` uses are resolved (decision 0063).
+        // Rust's `Type::name` uses are resolved (decision 0063), for an item of a type or
+        // trait: an inline module's items are not (audit 29 A).
         let owner = crate::locate::qualified(raw)
             .and_then(|q| q.parent)
             .unwrap_or("Type");
-        let rust = if langs.iter().any(|l| l.type_members()) {
+        let typed = definers.iter().take(MAX_DEFINERS).any(|&id| {
+            let node = sg.node(id);
+            let file = &sg.files()[node.file];
+            let parent = node
+                .symbol
+                .and_then(|k| file.symbols().nth(k))
+                .and_then(|s| s.parent.as_deref());
+            crate::imports::of(&file.path).is_some_and(|l| l.type_members())
+                && parent
+                    .is_some_and(|p| !file.symbols().any(|m| m.kind == "module" && m.name == p))
+        });
+        let rust = if typed {
             format!(", and in Rust its uses as {owner}::{name}")
         } else {
             String::new()
         };
         first = if resolved {
             seen
-        } else if langs.iter().all(|l| l.type_members()) {
+        } else if typed && langs.iter().all(|l| l.type_members()) {
             format!(
                 "resolved: its uses as {owner}::{name}; approximate: users of its type that mention {name}; {seen}"
             )
