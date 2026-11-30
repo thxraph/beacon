@@ -1323,6 +1323,62 @@ module.exports = [
     },
   },
   {
+    // Decision 0057: with a newer release in the home's stored check (`update.json`; the build
+    // under test never checks, the runner sets BEACON_UPDATE_URL=off), a line under the bar names
+    // it and links its page and how to upgrade, each in a new tab with no opener or referrer; the
+    // bar stays one 48 px row above it. An address that is not one of the project's pages is no
+    // link; a release that is not newer shows nothing. A LAN peer sees the line too.
+    name: 'update notice',
+    async run(p, x, h) {
+      const file = path.join(h.home, 'update.json');
+      const release = 'https://github.com/thxraph/beacon/releases/tag/v99.0.0';
+      const upgrading = 'https://github.com/thxraph/beacon/blob/main/docs/upgrading.md';
+      const store = (latest, url) => fs.writeFileSync(file, JSON.stringify({ latest: latest, url: url, published: '2026-11-30T09:00:00Z', checked: 1 }));
+      const line = `(() => { const n = document.getElementById('update'), b = document.querySelector('.topbar').getBoundingClientRect(), r = n.getBoundingClientRect();
+        return { hidden: n.hidden, text: n.textContent, title: n.title, links: [...n.querySelectorAll('a')].map((a) => [a.textContent, a.href, a.target, a.rel].join(' ')),
+          bar: Math.round(b.height), under: r.top >= b.bottom - 1, fits: r.right <= innerWidth && n.scrollWidth <= n.clientWidth, wide: document.documentElement.scrollWidth > innerWidth }; })()`;
+      const route = async (hash, ready) => { await p.eval('location.hash = ' + JSON.stringify(hash)); await p.waitFor(ready, 15000).catch(() => {}); };
+      try {
+        store('99.0.0', release);
+        await x.open('#activity');
+        await p.waitFor(`!document.getElementById('update').hidden`, 15000).catch(() => {});
+        let u = await p.eval(line);
+        ok(!u.hidden && /^Beacon 99\.0\.0 is available \(this is [0-9]+\.[0-9]+\.[0-9]+\)\. What's new How to upgrade$/.test(u.text) && u.title === 'Published 2026-11-30T09:00:00Z',
+          'the line names the release and the running version: ' + JSON.stringify(u.text));
+        ok(u.links.join(' | ') === `What's new ${release} _blank noopener noreferrer | How to upgrade ${upgrading} _blank noopener noreferrer`,
+          'its links open the release and how to upgrade in a new tab: ' + u.links.join(' | '));
+        ok(u.bar === 48 && u.under && u.fits && !u.wide, 'the bar stays one 48 px row above the line: ' + JSON.stringify({ bar: u.bar, under: u.under, fits: u.fits, wide: u.wide }));
+        for (const W of [1250, 800, 360]) {
+          await p.send('Emulation.setDeviceMetricsOverride', { width: W, height: 900, deviceScaleFactor: 1, mobile: false });
+          await sleep(300);
+          u = await p.eval(line);
+          // Under 720 px the views themselves may be wider than the window; the line wraps in it.
+          ok(u.bar === 48 && u.under && u.fits && (W < 720 || !u.wide), W + ' px: the line under the bar and within the window: ' + JSON.stringify({ bar: u.bar, under: u.under, fits: u.fits, wide: u.wide }));
+        }
+        await p.send('Emulation.clearDeviceMetricsOverride', {});
+        store('99.0.0', 'https://example.com/thxraph/beacon/releases/tag/v99.0.0');
+        await route('#repos', `document.querySelectorAll('#update a').length === 1`);
+        u = await p.eval(line);
+        ok(!u.hidden && u.links.join(' | ') === `How to upgrade ${upgrading} _blank noopener noreferrer`, 'an address that is not the project\'s is no link: ' + u.links.join(' | '));
+        const ip = await lanAddress();
+        if (ip) {
+          store('99.0.0', release);
+          await p.go(h.url.replace('127.0.0.1', ip) + '#activity');
+          await p.waitFor(`!document.getElementById('access').hidden && !document.getElementById('update').hidden`, 15000).catch(() => {});
+          u = await p.eval(line);
+          ok(!u.hidden && u.links.length === 2, 'a LAN peer sees the line and its links: ' + JSON.stringify(u.text));
+          await x.open('#activity');
+        } else console.log('# no LAN address on this machine: the line for a LAN peer is not checked');
+        store('0.0.1', release);
+        await route('#savings', `document.getElementById('update').hidden`);
+        ok(await p.eval(`document.getElementById('update').hidden`), 'a release that is not newer shows nothing');
+        fs.rmSync(file);
+        await route('#activity', `document.getElementById('update').hidden`);
+        ok(await p.eval(`document.getElementById('update').hidden`), 'no stored check shows nothing');
+      } finally { fs.rmSync(file, { force: true }); }
+    },
+  },
+  {
     // Decision 0048, "The switch": Settings shows the read gate's switch beside the unlisted
     // policy (decision 0052: the mockup's layout); switching it off writes it to the repo list and
     // keeps the focus on it, and a repo whose profile sets its own is named under it.
@@ -1587,7 +1643,7 @@ module.exports = [
 // process ended. The command line's own calls are session `cli`, which Savings leaves out.
 function mcp(h, dir, session, calls) {
   return new Promise((res, rej) => {
-    const env = Object.assign({}, process.env, { BEACON_HOME: h.home, CLAUDE_CODE_SESSION_ID: session });
+    const env = Object.assign({}, process.env, { BEACON_HOME: h.home, BEACON_UPDATE_URL: 'off', CLAUDE_CODE_SESSION_ID: session });
     delete env.CLAUDE_PROJECT_DIR;
     const child = require('child_process').spawn(h.exe, ['serve', '--mcp'], { cwd: dir, env, stdio: ['pipe', 'pipe', 'ignore'] });
     const send = (o) => child.stdin.write(JSON.stringify(Object.assign({ jsonrpc: '2.0' }, o)) + EOL);

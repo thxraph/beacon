@@ -183,6 +183,28 @@
     if (button) button.title = 'Copy the read-only address for other computers on the network: ' + lan.replace(/\?.*$/, '') + ' and its token';
     copy.replaceChildren(...(button ? [button] : []));
   }
+  // A newer release of Beacon (decision 0057): a line under the bar naming it, with its page and
+  // how to upgrade, each opened in a new tab; for a LAN peer too, since it changes nothing. The
+  // release's address comes from the network, so it is a link only when it is one of the
+  // project's own pages on GitHub.
+  const PROJECT = 'https://github.com/thxraph/beacon/';
+  const UPGRADING = PROJECT + 'blob/main/docs/upgrading.md';
+  function projectPage(url) {
+    let u;
+    try { u = new URL(url); } catch (e) { return null; }
+    return u.href.startsWith(PROJECT) && !u.username && !u.password && !u.search && !u.hash ? u.href : null;
+  }
+  function updateLine(daemon) {
+    const line = document.getElementById('update');
+    const u = daemon.update;
+    if (!u || typeof u.version !== 'string') { line.hidden = true; line.replaceChildren(); return; }
+    const link = (href, text) => el('a', { href: href, target: '_blank', rel: 'noopener noreferrer', text: text });
+    const page = typeof u.url === 'string' ? projectPage(u.url) : null;
+    line.replaceChildren(el('b', { text: 'Beacon ' + u.version + ' is available' }), ' (this is ' + daemon.version + ').',
+      ...(page ? [' ', link(page, 'What\'s new')] : []), ' ', link(UPGRADING, 'How to upgrade'));
+    line.title = u.published ? 'Published ' + u.published : '';
+    line.hidden = false;
+  }
   // A button that copies `text` (an address with its token) to the clipboard.
   function copyButton(text, label, kind) {
     const copy = el('button', { type: 'button', class: kind, text: label });
@@ -205,6 +227,7 @@
       state.textContent = 'Daemon';
       state.title = 'The daemon is running: pid ' + daemon.pid + ', up ' + uptime(daemon.uptime_seconds) + ', home ' + daemon.home;
       access(daemon);
+      updateLine(daemon);
     } catch (e) {
       state.className = 'live down';
       state.textContent = 'No daemon';

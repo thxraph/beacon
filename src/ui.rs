@@ -970,8 +970,8 @@ impl Listener {
     }
 
     /// `daemon`: version, pid, uptime, home folder, list file and index file size; whether the
-    /// asker gets the page read-only, the machine's name, and for this machine the page's
-    /// address on the LAN.
+    /// asker gets the page read-only, the machine's name, a newer release when the stored check
+    /// found one (decision 0057), and for this machine the page's address on the LAN.
     fn daemon(&self, read_only: bool) -> Value {
         let home = self.ops.home();
         let mut v = crate::stats::daemon_info(&self.ops);
@@ -979,6 +979,8 @@ impl Listener {
         v["index_bytes"] = json!(std::fs::metadata(home.join("index.db")).map_or(0, |m| m.len()));
         v["read_only"] = json!(read_only);
         v["machine"] = json!(self.machine);
+        let stored = crate::update::load(home);
+        v["update"] = crate::update::notice(stored.as_ref(), env!("CARGO_PKG_VERSION"));
         if !read_only {
             v["lan"] = json!(
                 lan_address().map(|ip| format!("http://{ip}:{}/?t={}", self.port, self.token))
