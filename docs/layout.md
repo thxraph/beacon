@@ -105,7 +105,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/budget.rs`: the token estimate (bytes / 4), the default answer budget, and the budget cut shared by the answers.
 - `src/pointer.rs`: formats and parses the pointer line `path:start-end  signature  # doc  [hash7]`.
 - `src/locate.rs`: ranked pointers for a query from one worktree's view, cut to the budget; a `module` that names no module read as a folder, a close module or the whole repo.
-- `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines.
+- `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines; and the set of blobs holding every term (decision 0061).
 - `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.
 - `src/read.rs`: the source lines for one or several pointers, paths or symbols, following stale pointers to the moved symbol.
 - `src/served.rs`: session dedup: the line ranges `read` sent each agent of each session, in the daemon's memory, and `forget`.
