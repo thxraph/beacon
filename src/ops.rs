@@ -54,7 +54,7 @@ const UNFOLLOWABLE: &str =
 const NAMED: usize = 8;
 
 /// The most finished `impact --changed` answers kept, over all worktrees (decision 0055).
-const CHANGED_ANSWERS: usize = 8;
+const CHANGED_ANSWERS: usize = 32;
 
 pub struct Ops {
     home: PathBuf,
