@@ -20,7 +20,7 @@ use crate::store::{DERIVED_DELETES, EXCLUDED, INDEXED, NOT_INDEXED, SKIPPED, Sto
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 use rusqlite::params;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -907,6 +907,34 @@ fn scrub(msg: &str, src: &str) -> String {
         rest = &after[close + 1..];
     }
     out.push_str(rest);
+    out
+}
+
+/// Per class-like symbol (by position: any symbol but a method or a function), the names of its
+/// methods: those after it, up to the next top-level symbol and within its lines, whose parent
+/// it is; a later (nested) class of the method's parent's name takes it over, as the nearest one
+/// holds it (decision 0069). Python's and PHP's receiver uses are kept only for these.
+fn methods_by_class(symbols: &[Symbol]) -> HashMap<u32, HashSet<&str>> {
+    let mut owner: Vec<Option<u32>> = vec![None; symbols.len()];
+    for (c, class) in symbols.iter().enumerate() {
+        if matches!(class.kind, "method" | "function") {
+            continue;
+        }
+        for (j, x) in symbols.iter().enumerate().skip(c + 1) {
+            if x.parent.is_none() || x.start_line > class.end_line {
+                break;
+            }
+            if x.kind == "method" && x.parent.as_deref() == Some(class.name.as_str()) {
+                owner[j] = Some(c as u32);
+            }
+        }
+    }
+    let mut out: HashMap<u32, HashSet<&str>> = HashMap::new();
+    for (j, c) in owner.into_iter().enumerate() {
+        if let Some(c) = c {
+            out.entry(c).or_default().insert(symbols[j].name.as_str());
+        }
+    }
     out
 }
 

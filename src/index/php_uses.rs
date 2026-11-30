@@ -6,10 +6,14 @@
 //! which PHP looks up in that namespace and then in the global one. `require` and `include`
 //! of a literal path give an import edge only (`./x.php` for `__DIR__ . '/x.php'`). What the
 //! file declares (class-likes, functions, constants) is listed as exports with no specifier,
-//! named by the same fully qualified form, for the resolver's map of declared names.
+//! named by the same fully qualified form, for the resolver's map of declared names. In a
+//! method, `$this->m()`, `self::m()` and `static::m()` are uses of the receiver's member
+//! (`uses::RECEIVER`) when its class-like declares a method `m`, and `parent::m()` a use of the
+//! class's `extends` name with member `m`; `X::m()` and `X::CONST` are uses of `X` with the
+//! member besides the use of `X` (decision 0069).
 
 use super::php;
-use super::uses::{Binding, Export, Use, Uses};
+use super::uses::{Binding, Export, RECEIVER, Use, Uses};
 use super::{Extracted, Symbol, node_text};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
@@ -171,6 +175,8 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
             .filter(|s| s.kind == "function")
             .map(|s| s.name.to_ascii_lowercase())
             .collect(),
+        bases: HashMap::new(),
+        methods: super::methods_by_class(&symbols),
     };
     w.walk(tree.root_node());
     let mut refs = std::mem::take(&mut w.refs);
@@ -206,6 +212,10 @@ struct Walk<'s> {
     refs: Vec<Use>,
     /// The functions the file declares, lowercase: a built-in's name among them is a use.
     functions: HashSet<String>,
+    /// Per class (by position), the name its `extends` clause names, as written.
+    bases: HashMap<u32, String>,
+    /// Per class-like (by position), the names of its methods.
+    methods: HashMap<u32, HashSet<&'s str>>,
 }
 
 fn is_name(node: Node) -> bool {
@@ -384,17 +394,75 @@ impl Walk<'_> {
         }
     }
 
-    /// The walk, in source order with its own stack; each node carries the symbol it is in.
+    /// A member of the receiver, `$this->m()`, `self::m()` or `static::m()` in a method of
+    /// `class`: a use when the class-like declares `m`.
+    fn receiver(&mut self, class: Option<u32>, owner: Option<u32>, member: Option<Node>) {
+        let (Some(class), Some(m)) = (class, member.filter(|m| m.kind() == "name")) else {
+            return;
+        };
+        let m = node_text(self.src, m);
+        if self
+            .methods
+            .get(&class)
+            .is_some_and(|n| n.contains(m.as_str()))
+        {
+            self.refs.push(Use {
+                owner,
+                name: RECEIVER.into(),
+                member: Some(m),
+            });
+        }
+    }
+
+    /// The walk, in source order with its own stack; each node carries the symbol it is in and,
+    /// in a class-like and its methods and the closures inside them, the class-like (by
+    /// position) its `$this`, `self` and `static` stand for.
     fn walk(&mut self, root: Node) {
-        let mut stack: Vec<(Node, Option<u32>)> = vec![(root, None)];
-        while let Some((node, mut owner)) = stack.pop() {
+        let mut stack: Vec<(Node, Option<u32>, Option<u32>)> = vec![(root, None, None)];
+        while let Some((node, mut owner, mut class)) = stack.pop() {
             if let Some(&k) = self.owners.get(&node.id()) {
                 owner = Some(k);
                 self.declaration(k);
+                match self.symbols[k as usize].kind {
+                    // A method's is the class-like holding it.
+                    "method" => {}
+                    "function" => class = None,
+                    "interface" | "trait" | "enum" => class = Some(k),
+                    "class" => {
+                        class = Some(k);
+                        let mut c = node.walk();
+                        let base = node
+                            .named_children(&mut c)
+                            .find(|n| n.kind() == "base_clause")
+                            .and_then(|b| {
+                                let mut c = b.walk();
+                                b.named_children(&mut c).find(|n| is_name(*n))
+                            });
+                        if let Some(b) = base {
+                            let b = written(self.src, b);
+                            self.bases.insert(k, b);
+                        }
+                    }
+                    _ => {}
+                }
             }
             let kind = node.kind();
             if SKIPPED.contains(&kind) {
                 continue;
+            }
+            // An anonymous class, a class-like or a function declared inside a method has its
+            // own `$this` and `self`, or none (audit 33).
+            if matches!(
+                kind,
+                "anonymous_class"
+                    | "function_definition"
+                    | "class_declaration"
+                    | "interface_declaration"
+                    | "trait_declaration"
+                    | "enum_declaration"
+            ) && !self.owners.contains_key(&node.id())
+            {
+                class = None;
             }
             // Children to walk, in source order; `None`: every named child but a declared name.
             let mut next: Option<Vec<Node>> = None;
@@ -434,6 +502,13 @@ impl Walk<'_> {
                         next = Some(node.child_by_field_name("arguments").into_iter().collect());
                     }
                 }
+                "member_call_expression" | "nullsafe_member_call_expression" => {
+                    if node.child_by_field_name("object").is_some_and(|o| {
+                        o.kind() == "variable_name" && node_text(self.src, o) == "$this"
+                    }) {
+                        self.receiver(class, owner, node.child_by_field_name("name"));
+                    }
+                }
                 "scoped_call_expression" | "scoped_property_access_expression" => {
                     if let Some(scope) = node.child_by_field_name("scope") {
                         let member = node
@@ -441,6 +516,27 @@ impl Walk<'_> {
                             .filter(|n| n.kind() == "name" && kind == "scoped_call_expression")
                             .map(|n| node_text(self.src, n));
                         let mut rest = Vec::new();
+                        let relative = (scope.kind() == "relative_scope")
+                            .then(|| node_text(self.src, scope).to_ascii_lowercase());
+                        match relative.as_deref() {
+                            Some("self" | "static") if kind == "scoped_call_expression" => {
+                                self.receiver(class, owner, node.child_by_field_name("name"));
+                            }
+                            // `parent::m()`: the class's `extends` name with the member.
+                            Some("parent") if member.is_some() => {
+                                let base = class.and_then(|c| self.bases.get(&c)).cloned();
+                                if let Some(base) = base {
+                                    self.reference_text(
+                                        base,
+                                        Space::Class,
+                                        owner,
+                                        member.clone(),
+                                        false,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                         if is_name(scope) {
                             self.reference(scope, Space::Class, owner, member);
                         } else {
@@ -554,7 +650,7 @@ impl Walk<'_> {
                     list
                 }
             };
-            stack.extend(children.into_iter().rev().map(|c| (c, owner)));
+            stack.extend(children.into_iter().rev().map(|c| (c, owner, class)));
         }
     }
 
@@ -642,9 +738,23 @@ impl Walk<'_> {
     }
 
     /// The name at `node`, written in `space`, used by `owner` (with `member` for `X::m`): a
-    /// use of it as written, and a binding of that text unless a `use` statement made one.
+    /// use of it as written, and a binding of that text unless a `use` statement made one; with
+    /// a member, also a use of it without (decision 0069).
     fn reference(&mut self, node: Node, space: Space, owner: Option<u32>, member: Option<String>) {
         let w = written(self.src, node);
+        self.reference_text(w, space, owner, member, true);
+    }
+
+    /// The name written `w` (see `reference`); with a member, the use without one only when
+    /// `plain`.
+    fn reference_text(
+        &mut self,
+        w: String,
+        space: Space,
+        owner: Option<u32>,
+        member: Option<String>,
+        plain: bool,
+    ) {
         let lower = w.to_ascii_lowercase();
         let special = match space {
             Space::Class => matches!(lower.as_str(), "self" | "static" | "parent"),
@@ -697,6 +807,13 @@ impl Walk<'_> {
         };
         if !spec.is_empty() {
             self.bind(&w, last(&w), &spec);
+        }
+        if member.is_some() && plain {
+            self.refs.push(Use {
+                owner,
+                name: w.clone(),
+                member: None,
+            });
         }
         self.refs.push(Use {
             owner,

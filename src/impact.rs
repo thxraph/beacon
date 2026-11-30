@@ -554,28 +554,29 @@ pub fn impact_with(
                 && parent
                     .is_some_and(|p| !file.symbols().any(|m| m.kind == "module" && m.name == p))
         });
-        let rust = if typed {
-            format!(", and in Rust its uses as {owner}::{name}")
-        } else {
-            String::new()
-        };
+        // Rust's `self.m()` and `Self::m()` too (decision 0069).
+        let rust = format!("its uses as {owner}::{name} and through self and Self");
         first = if resolved {
             seen
         } else if typed && langs.iter().all(|l| l.type_members()) {
-            format!(
-                "resolved: its uses as {owner}::{name}; approximate: users of its type that mention {name}; {seen}"
-            )
-        } else if langs.iter().all(|l| l.class_members()) {
-            format!(
-                "approximate: users of its class that mention {name}, and its uses through this, super and the class's name; {seen}"
-            )
-        } else if langs.iter().any(|l| l.class_members()) {
-            // Twelfth audit T5: other languages listed have no such uses.
-            format!(
-                "approximate: users of its class that mention {name}, and in TypeScript its uses through this, super and the class's name{rust}; {seen}"
-            )
+            format!("resolved: {rust}; approximate: users of its type that mention {name}; {seen}")
         } else {
-            format!("approximate: users of its class that mention {name}{rust}; {seen}")
+            // The uses through the receiver and the class's name of each language shown that
+            // has them (decisions 0051 and 0069); beside another language, each names its own
+            // (twelfth audit T5).
+            let alone = langs.len() == 1;
+            let mut clauses = String::new();
+            for (lang, words) in langs.iter().filter_map(|l| l.member_uses()) {
+                if alone {
+                    clauses.push_str(&format!(", and its uses through {words}"));
+                } else {
+                    clauses.push_str(&format!(", and in {lang} its uses through {words}"));
+                }
+            }
+            if typed {
+                clauses.push_str(&format!(", and in Rust {rust}"));
+            }
+            format!("approximate: users of its class that mention {name}{clauses}; {seen}")
         };
         if definers.len() > MAX_DEFINERS {
             first.push_str(&format!(

@@ -78,15 +78,21 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests (`uses.ts`, `uses.tsx`: every binding, export and use form; `this_uses.ts`: uses through `this`, `super` and a class's name).
 - `tests/fixtures/sample.rs`: the synthetic Rust sample for the Rust golden test (every item kind, `impl`, `trait`, nested modules).
 - `tests/fixtures/uses.rs`: the synthetic Rust module of the Rust imports and uses golden test (every `use` form, `mod`, `extern crate`, paths, macros, `#[cfg(test)]`).
+- `tests/fixtures/self_uses.rs`: the synthetic Rust module of the uses through `self` and `Self` golden test (decision 0069).
 - `tests/fixtures/sample.py`: the synthetic Python sample for the Python golden test.
 - `tests/fixtures/uses.py`: the synthetic Python sample of every import and use form, for `tests/python_imports.rs`.
+- `tests/fixtures/self_uses.py`: the synthetic Python module of the uses through `self`, `cls`, `super()` and the class's name golden test (decision 0069).
 - `tests/fixtures/sample.php`: the synthetic PHP sample for the PHP golden test (inline HTML, namespace, every class-like, each visibility, a closure, an anonymous class, a syntax error).
 - `tests/fixtures/uses.php`: the synthetic PHP file of the PHP imports and uses golden test (every `use` form, names in every position, includes, declarations).
+- `tests/fixtures/self_uses.php`: the synthetic PHP file of the uses through `$this`, `self`, `static`, `parent` and the class's name golden test (decision 0069).
 - `tests/fixtures/sample.sh`: the synthetic shell script of the Shell golden test (both definition forms, docs, heredoc, `case`, nested functions).
 - `tests/fixtures/md/`: synthetic Markdown files (`guide.md`, `plain.md`, `empty.md`) for the splitter and docs tests in `tests/docs.rs`.
 - `tests/fixtures/format/`: copies of the language fixtures above, which no other test uses, whose extraction `tests/extractor_safety.rs` pins to each extractor's format number (decision 0067); they only grow, by the case an extractor change is about.
 - `tests/fixtures/format/sample.rs`: the frozen copy of `tests/fixtures/sample.rs` for the Rust extractor's golden output.
 - `tests/fixtures/format/uses.rs`: the frozen copy of `tests/fixtures/uses.rs` for the Rust extractor's golden output.
+- `tests/fixtures/format/self_uses.rs`: the frozen copy of `tests/fixtures/self_uses.rs` for the Rust extractor's golden output.
+- `tests/fixtures/format/self_uses.py`: the frozen copy of `tests/fixtures/self_uses.py` for the Python extractor's golden output.
+- `tests/fixtures/format/self_uses.php`: the frozen copy of `tests/fixtures/self_uses.php` for the PHP extractor's golden output.
 
 ## Imports, symbol graph and impact
 

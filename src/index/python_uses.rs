@@ -8,10 +8,13 @@
 //! imports, else its last. Every name a file-level import binds is also an export, since another
 //! file may import it from this module. An `import a.b` statement also gives the edge
 //! `import a.b` (`imports::PYTHON_STATEMENT`): the file it loads, which the resolver tells from
-//! what `a.b` names once `a/__init__.py` has run.
+//! what `a.b` names once `a/__init__.py` has run. In a method, an attribute read through its
+//! first parameter (`self.m`, `cls.m`) is a use of the receiver's member (`uses::RECEIVER`) when
+//! its class declares a method `m`; `super().m` a use of the class's first base with member `m`;
+//! `C.m`, `C` a class of the file declaring `m`, a use of `C` with member `m` (decision 0069).
 
 use super::python;
-use super::uses::{Binding, Export, Use, Uses};
+use super::uses::{Binding, Export, RECEIVER, Use, Uses};
 use super::{Extracted, Symbol, node_text};
 use crate::imports::PYTHON_STATEMENT as STATEMENT;
 use std::collections::{HashMap, HashSet};
@@ -114,6 +117,7 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         heads: HashMap::new(),
         modules: HashSet::new(),
         glob: false,
+        bases: HashMap::new(),
     };
     w.walk(tree.root_node());
     let uses = w.finish();
@@ -130,6 +134,10 @@ enum Ref {
     Name(String),
     /// A name and the attributes read from it (`a.b.c`).
     Chain(Vec<String>),
+    /// A member read through the receiver of a method of the class (by position): `self.m`.
+    Receiver(u32, String),
+    /// A member read from `super()` in the class (by position): `super().m`.
+    Super(u32, String),
 }
 
 /// Where a node sits.
@@ -151,6 +159,12 @@ struct Cx {
     parent: usize,
     /// The bytes of the innermost comprehension and of its first iterable.
     comp: ((usize, usize), (usize, usize)),
+    /// The bytes of the name of the receiver of the method holding it (its first parameter,
+    /// `self` or `cls`), empty outside a method or where a nested function, lambda or class
+    /// declares or hides it.
+    receiver: (usize, usize),
+    /// The class (by position) whose method or body holds it.
+    class: Option<u32>,
 }
 
 impl Cx {
@@ -195,6 +209,8 @@ struct Walk<'s> {
     modules: HashSet<Vec<String>>,
     /// Whether a glob import (`from m import *`) could give any name.
     glob: bool,
+    /// Per class (by position), its first base when it is a plain name (`class C(B):`).
+    bases: HashMap<u32, String>,
 }
 
 /// A node's named children with their field names.
@@ -217,6 +233,23 @@ fn kids<'t>(node: Node<'t>) -> Vec<(Option<&'t str>, Node<'t>)> {
 /// Whether `name` starts with an uppercase letter: a class or a constant, not a module.
 fn capitalized(name: &str) -> bool {
     name.starts_with(|c: char| c.is_uppercase())
+}
+
+/// The names a function's or lambda's parameters declare, in order (`*args` and `**kw` too).
+fn parameter_names(params: Node) -> Vec<Node> {
+    let mut out = Vec::new();
+    for (_, p) in kids(params) {
+        let name = match p.kind() {
+            "identifier" => Some(p),
+            "default_parameter" | "typed_default_parameter" => p.child_by_field_name("name"),
+            _ => {
+                let mut c = p.walk();
+                p.named_children(&mut c).find(|n| n.kind() == "identifier")
+            }
+        };
+        out.extend(name.filter(|n| n.kind() == "identifier"));
+    }
+    out
 }
 
 impl Walk<'_> {
@@ -327,6 +360,74 @@ impl Walk<'_> {
         }
     }
 
+    /// At the node of the symbol `k`: a class holds its body's receiver uses and gives its first
+    /// base, when it is a plain name, to `super()`; a method's first parameter is its receiver,
+    /// none for a `@staticmethod`; a function has none.
+    fn enter(&mut self, node: Node, k: u32, cx: &mut Cx) {
+        let decorated = node.kind() == "decorated_definition";
+        let def = if decorated {
+            match node.child_by_field_name("definition") {
+                Some(d) => d,
+                None => return,
+            }
+        } else {
+            node
+        };
+        cx.receiver = (0, 0);
+        match self.symbols[k as usize].kind {
+            "class" => {
+                cx.class = Some(k);
+                let base = def.child_by_field_name("superclasses").and_then(|list| {
+                    let mut c = list.walk();
+                    list.named_children(&mut c)
+                        .find(|n| n.kind() != "comment")
+                        .filter(|n| n.kind() == "identifier")
+                });
+                if let Some(b) = base {
+                    let b = self.text(b);
+                    self.bases.insert(k, b);
+                }
+            }
+            "method" => {
+                let stat = decorated && {
+                    let mut c = node.walk();
+                    node.named_children(&mut c).any(|d| {
+                        d.kind() == "decorator"
+                            && d.named_child(0)
+                                .is_some_and(|e| self.text(e) == "staticmethod")
+                    })
+                };
+                let first = def
+                    .child_by_field_name("parameters")
+                    .and_then(|p| parameter_names(p).into_iter().next());
+                if !stat && let Some(p) = first {
+                    cx.receiver = (p.start_byte(), p.end_byte());
+                }
+            }
+            _ => cx.class = None,
+        }
+    }
+
+    /// `super().m` (the attribute `node`) in a class: a reference to its member `m`.
+    fn super_member(&mut self, node: Node, cx: Cx) {
+        let Some(class) = cx.class else { return };
+        let (Some(object), Some(member)) = (
+            node.child_by_field_name("object"),
+            node.child_by_field_name("attribute"),
+        ) else {
+            return;
+        };
+        if object.kind() == "call"
+            && object
+                .child_by_field_name("function")
+                .is_some_and(|f| f.kind() == "identifier" && self.text(f) == "super")
+        {
+            let member = self.text(member);
+            self.refs
+                .push((cx.owner, node.start_byte(), Ref::Super(class, member)));
+        }
+    }
+
     fn walk(&mut self, root: Node) {
         let top = Cx {
             owner: None,
@@ -336,12 +437,15 @@ impl Walk<'_> {
             hole: (0, 0),
             parent: usize::MAX,
             comp: ((0, 0), (0, 0)),
+            receiver: (0, 0),
+            class: None,
         };
         let mut stack: Vec<(Node, Cx)> = vec![(root, top)];
         while let Some((node, mut cx)) = stack.pop() {
             let symbol = self.owners.get(&node.id()).copied();
-            if symbol.is_some() {
+            if let Some(k) = symbol {
                 cx.owner = symbol;
+                self.enter(node, k, &mut cx);
             }
             let kind = node.kind();
             match kind {
@@ -376,12 +480,25 @@ impl Walk<'_> {
                 // An attribute is read from its object, also in an assignment's target.
                 "attribute" => match self.chain(node) {
                     Some(segs) => {
+                        if segs.len() > 1
+                            && let Some(class) = cx.class
+                            && cx.receiver.0 < cx.receiver.1
+                            && self.src.get(cx.receiver.0..cx.receiver.1)
+                                == Some(segs[0].as_bytes())
+                        {
+                            self.refs.push((
+                                cx.owner,
+                                node.start_byte(),
+                                Ref::Receiver(class, segs[1].clone()),
+                            ));
+                        }
                         if !segs.is_empty() {
                             self.refs
                                 .push((cx.owner, node.start_byte(), Ref::Chain(segs)));
                         }
                     }
                     None => {
+                        self.super_member(node, cx);
                         let mut n = node;
                         while n.kind() == "attribute" {
                             match n.child_by_field_name("object") {
@@ -454,6 +571,24 @@ impl Walk<'_> {
         let mut inner = cx;
         if definition || kind == "lambda" {
             inner.scope = range;
+        }
+        // A class nested in a function has its own `self`; a nested function or lambda keeps
+        // the method's unless a parameter of its own declares the name.
+        if !symbol && !self.owners.contains_key(&cx.parent) && cx.receiver.0 < cx.receiver.1 {
+            if kind == "class_definition" {
+                inner.receiver = (0, 0);
+                inner.class = None;
+            } else if (kind == "function_definition" || kind == "lambda")
+                && let Some(params) = node.child_by_field_name("parameters")
+            {
+                let name = self.src.get(cx.receiver.0..cx.receiver.1);
+                if parameter_names(params)
+                    .iter()
+                    .any(|p| self.src.get(p.start_byte()..p.end_byte()) == name)
+                {
+                    inner.receiver = (0, 0);
+                }
+            }
         }
         let mut cx = cx;
         if matches!(
@@ -646,6 +781,20 @@ impl Walk<'_> {
             .iter()
             .map(|b| (b.owner, b.local.clone()))
             .collect();
+        // Per class (by position), the names of its methods.
+        let methods = super::methods_by_class(self.symbols);
+        // The file's top-level classes by name, the first of each.
+        let mut classes: HashMap<&str, u32> = HashMap::new();
+        for (c, class) in self.symbols.iter().enumerate() {
+            if class.kind == "class" && class.parent.is_none() {
+                classes.entry(class.name.as_str()).or_insert(c as u32);
+            }
+        }
+        let declares = |class: &str, m: &str| {
+            classes
+                .get(class)
+                .is_some_and(|c| methods.get(c).is_some_and(|n| n.contains(m)))
+        };
         let refs = std::mem::take(&mut self.refs);
         let declared = std::mem::take(&mut self.declared);
         let mut out: Vec<Use> = Vec::new();
@@ -661,6 +810,41 @@ impl Walk<'_> {
                 self.glob && !BUILTINS.contains(&n) && !(n.starts_with("__") && n.ends_with("__"))
             };
             match r {
+                Ref::Receiver(class, m) => {
+                    if methods.get(&class).is_some_and(|n| n.contains(m.as_str())) {
+                        out.push(Use {
+                            owner,
+                            name: RECEIVER.into(),
+                            member: Some(m),
+                        });
+                    }
+                }
+                // The class's first base, through a binding of the file (not one inside the
+                // symbol, which the graph would take first), or a class of the file declaring
+                // the member.
+                Ref::Super(class, m) => {
+                    let Some(base) = self.bases.get(&class) else {
+                        continue;
+                    };
+                    let own = owner.is_some_and(|k| {
+                        self.uses
+                            .bindings
+                            .iter()
+                            .any(|b| b.owner == Some(k) && &b.local == base)
+                    });
+                    let file = self
+                        .uses
+                        .bindings
+                        .iter()
+                        .any(|b| b.owner.is_none() && &b.local == base);
+                    if !own && (file || declares(base, &m)) {
+                        out.push(Use {
+                            owner,
+                            name: base.clone(),
+                            member: Some(m),
+                        });
+                    }
+                }
                 Ref::Name(n) => {
                     let itself = owner.is_some_and(|k| {
                         let s = &self.symbols[k as usize];
@@ -728,8 +912,9 @@ impl Walk<'_> {
                             member: None,
                         });
                         // An imported name may be a module: the attribute read from it is a
-                        // use of its member.
-                        if bound.contains(head) {
+                        // use of its member. A class of the file: of its method (decision
+                        // 0069).
+                        if bound.contains(head) || declares(head, &segs[1]) {
                             out.push(Use {
                                 owner,
                                 name: head.to_string(),

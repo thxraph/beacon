@@ -1975,6 +1975,95 @@ fn rust_imports_and_uses_of_every_form() {
     assert_eq!(u.tests, [13, 14]);
 }
 
+/// Decision 0069: inside an item of an `impl` or `trait` block, `self.m()` (in a closure and a
+/// macro's arguments too), `Self::m` and `<Self as Trait>::m` are uses of the receiver's member;
+/// `<Type as Trait>::m` of `Type`'s; a path from a root keeps the member after its item; the
+/// items of an `impl` of a path get a binding of that path named by the receiver. Not a field
+/// read, a call of a field, nor inside a nested function or `impl`.
+#[test]
+fn rust_uses_through_self() {
+    let got = Extractor::default().extract("src/shop.rs", &fixture("self_uses.rs"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Cart", None),
+            ("Order", None),
+            ("new", Some("Cart")),
+            ("total", Some("Cart")),
+            ("count", Some("Cart")),
+            ("fee", Some("Cart")),
+            ("fee_of", Some("Cart")),
+            ("LIMIT", Some("Cart")),
+            ("nested", Some("Cart")),
+            ("new", Some("Order")),
+            ("total", Some("Order")),
+            ("Priced", None),
+            ("BASE", Some("Priced")),
+            ("price", Some("Priced")),
+            ("twice", Some("Priced")),
+            ("from", Some("User")),
+            ("put", Some("Basket")),
+            ("outside", None),
+            ("inline", None),
+            ("Crate", Some("inline")),
+            ("open", Some("Crate")),
+        ]
+    );
+    let u = &got.uses;
+    // The items of `impl … for api::User` and `impl crate::shop::Basket`: their type's path,
+    // through the file's binding of `api`.
+    assert_eq!(
+        u.bindings[u.bindings.len() - 2..],
+        [
+            bind_in(15, "Self", "User", "crate::api::User"),
+            bind_in(16, "Self", "Basket", "crate::shop::Basket"),
+        ]
+    );
+    assert_eq!(
+        u.uses,
+        [
+            used(None, "User", None),
+            used(None, "api", Some("User")),
+            used(None, "api::User", None),
+            used(None, "crate::shop::Basket", None),
+            used(Some(2), "Cart", None),
+            // `self.count()`, `Self::fee()`; not `self.items`, `(self.f)()`.
+            used(Some(3), "Self", Some("count")),
+            used(Some(3), "Self", Some("fee")),
+            // In a closure; a method calling itself (no edge in the graph).
+            used(Some(4), "Self", Some("count")),
+            used(Some(4), "Self", Some("fee_of")),
+            used(Some(5), "Self", Some("LIMIT")),
+            // In `assert!`'s arguments; `self.label` in `format!`'s is a field.
+            used(Some(6), "Self", Some("check")),
+            used(Some(7), "Priced", None),
+            used(Some(7), "Self", Some("BASE")),
+            // `self.generic::<u8>()`; nothing from `inner` or `Local`'s `go`.
+            used(Some(8), "Self", Some("generic")),
+            used(Some(9), "Order", None),
+            used(Some(10), "Cart", None),
+            used(Some(10), "Cart", Some("new")),
+            used(Some(10), "Cart", Some("price")),
+            used(Some(10), "Priced", None),
+            used(Some(10), "Self", Some("count")),
+            // A trait's default method.
+            used(Some(14), "Self", Some("price")),
+            used(Some(15), "Self", Some("build")),
+            used(Some(15), "User", None),
+            // Paths from a root keep their member.
+            used(Some(16), "crate::shop::Basket", Some("empty")),
+            used(Some(17), "crate::order::Order", Some("new")),
+            used(Some(17), "super::pay::Fee", Some("of")),
+            used(Some(20), "Self", Some("close")),
+        ]
+    );
+}
+
 #[test]
 fn rust_glob_imports_keep_the_names_they_may_give() {
     let src = "use super::*;

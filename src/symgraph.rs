@@ -6,7 +6,7 @@
 
 use crate::git::{Checkout, Hash};
 use crate::impact::Graph;
-use crate::index::uses::{Row, WHOLE_FILE};
+use crate::index::uses::{RECEIVER, Row, WHOLE_FILE};
 use crate::locate::worktree;
 use crate::store::{self, NamedSymbol, Store, StoredSymbol};
 use anyhow::Result;
@@ -302,12 +302,17 @@ impl SymbolGraph {
             let lang = crate::imports::of(&g.files[f].path);
             let class_members = lang.is_some_and(|l| l.class_members());
             let type_members = lang.is_some_and(|l| l.type_members());
+            let receiver = lang.is_some_and(|l| l.receiver_uses());
             // Per binding, by the symbol it applies to (none: the whole file) and local name (its
             // index in the row's strings): the node a bare use reaches, and the file it names.
             type Bound = (Option<u32>, Option<usize>, bool);
             let mut bound: HashMap<(Option<u32>, u32), Bound> = HashMap::new();
             // Glob imports (`use a::*`): the symbol they apply to and the file they name.
             let mut globs: Vec<(Option<u32>, usize)> = Vec::new();
+            // Per item of a Rust `impl` of a path, the node its type's path reaches, if any
+            // (its binding named by the receiver; decision 0069). In another language a binding
+            // of that name is an ordinary one (audit 33).
+            let mut typed: HashMap<u32, Option<u32>> = HashMap::new();
             for b in &u.bindings {
                 let imported = u.str(b.imported);
                 let resolved = data.resolve_whole(f, u.str(b.spec));
@@ -328,14 +333,24 @@ impl SymbolGraph {
                             .unwrap_or(g.file_node(h))
                     }
                 });
+                if type_members
+                    && u.str(b.local) == RECEIVER
+                    && let Some(k) = b.owner
+                {
+                    typed.insert(k, reached.filter(|_| !namespace));
+                    continue;
+                }
                 bound
                     .entry((b.owner, b.local))
                     .or_insert((reached, file, namespace));
             }
+            // Per symbol, the type or trait node of its `impl` or `trait` block (Rust).
+            let mut holders: Vec<Option<u32>> = Vec::new();
             // The items of the file's `impl` and `trait` blocks (Rust; decision 0063): each under
             // the type or trait its parent's name reaches here, as a use of that name in the
             // file would.
             if type_members {
+                holders = vec![None; count];
                 // The last parent resolved and its node: a block's items follow one another.
                 let mut last: Option<(&str, Option<u32>)> = None;
                 for (k, s) in g.files[f].symbols().enumerate() {
@@ -348,6 +363,8 @@ impl SymbolGraph {
                         continue;
                     }
                     let holder = match last {
+                        // An `impl` of a path: what the path reaches, else nothing.
+                        _ if typed.contains_key(&(k as u32)) => typed[&(k as u32)],
                         Some((q, t)) if q == p => t,
                         _ => {
                             let binding = u
@@ -375,6 +392,40 @@ impl SymbolGraph {
                             .entry((t, s.name.as_str()))
                             .or_default()
                             .push(g.symbol_node(f, k));
+                        holders[k] = Some(t);
+                    }
+                }
+            }
+            // Per method of a class-like of the file (Python, PHP), the class-like whose method it
+            // is, and per class-like its methods by name (decision 0069): one forward pass over
+            // each class-like's members, a later (nested) class of the method's parent's name
+            // taking it over, as the nearest holds it (audit 33).
+            let mut owner_of: Vec<Option<usize>> = Vec::new();
+            let mut by_class: HashMap<usize, HashMap<&str, Vec<u32>>> = HashMap::new();
+            if receiver && !type_members {
+                let file = &g.files[f];
+                owner_of = vec![None; count];
+                for (c, class) in file.symbols().enumerate() {
+                    if matches!(class.kind.as_str(), "method" | "function") {
+                        continue;
+                    }
+                    for (j, x) in file.symbols().enumerate().skip(c + 1) {
+                        if x.parent.is_none() || x.start > class.end {
+                            break;
+                        }
+                        if x.kind == "method" && x.parent.as_deref() == Some(class.name.as_str()) {
+                            owner_of[j] = Some(c);
+                        }
+                    }
+                }
+                for (j, c) in owner_of.iter().enumerate() {
+                    if let Some(c) = *c {
+                        by_class
+                            .entry(c)
+                            .or_default()
+                            .entry(file.symbol(j).name.as_str())
+                            .or_default()
+                            .push(g.symbol_node(f, j));
                     }
                 }
             }
@@ -384,6 +435,27 @@ impl SymbolGraph {
                     Some(k) if (k as usize) < count => g.symbol_node(f, k as usize),
                     Some(_) => continue,
                 };
+                // A member of the receiver (`self.m()`, `Self::m()`, `$this->m()`; decision
+                // 0069): the items of that name of the owner's type (Rust) or class, else
+                // nothing; never through a binding.
+                if let Some(m) = us.member
+                    && receiver
+                    && u.str(us.name) == RECEIVER
+                {
+                    let Some(k) = us.owner.map(|k| k as usize) else {
+                        continue;
+                    };
+                    if type_members {
+                        if let Some(&Some(t)) = holders.get(k) {
+                            pending.push((from, t, u.str(m)));
+                        }
+                    } else if let Some(&Some(c)) = owner_of.get(k)
+                        && let Some(targets) = by_class.get(&c).and_then(|n| n.get(u.str(m)))
+                    {
+                        edges.extend(targets.iter().filter(|&&t| t != from).map(|&t| (from, t)));
+                    }
+                    continue;
+                }
                 // A binding first, one declared inside the symbol before one of the file: a static
                 // import cannot share a top-level symbol's name, and `const m = await import(…)`
                 // binds the name its own declarator declares.
@@ -641,9 +713,9 @@ impl<'a> Data<'a> {
     }
 
     /// Each method named `member` of the class the node `id` stands for: the class itself, or the
-    /// first top-level class of its name in its file (`interface C` merged with `class C`). A
-    /// getter and its setter are both.
-    fn class_methods(&self, id: u32, member: &str, mut edge: impl FnMut(u32)) {
+    /// first top-level class of its name in its file (`interface C` merged with `class C`), else
+    /// the class-like itself (PHP's interface, trait or enum). A getter and its setter are both.
+    fn class_methods(&self, id: u32, member: &str, edge: impl FnMut(u32)) {
         let n = self.graph.node(id);
         let Some(k) = n.symbol else { return };
         let f = &self.graph.files[n.file];
@@ -653,20 +725,32 @@ impl<'a> Data<'a> {
         }
         let class = match s.kind.as_str() {
             "class" => Some(k),
-            _ => f
+            kind => f
                 .symbols()
-                .position(|x| x.parent.is_none() && x.kind == "class" && x.name == s.name),
+                .position(|x| x.parent.is_none() && x.kind == "class" && x.name == s.name)
+                .or_else(|| matches!(kind, "interface" | "trait" | "enum").then_some(k)),
         };
-        let Some(c) = class else { return };
-        let name = f.symbol(c).name.as_str();
-        // A class's methods follow it.
+        if let Some(c) = class {
+            self.methods_of(n.file, c, member, edge);
+        }
+    }
+
+    /// Each method named `member` of the top-level class-like symbol `c` of `file`: those after
+    /// it, up to the next top-level symbol and inside its lines, whose parent it is (a one-line
+    /// bundle's classes end at the next one, audit 33).
+    fn methods_of(&self, file: usize, c: usize, member: &str, mut edge: impl FnMut(u32)) {
+        let f = &self.graph.files[file];
+        let class = f.symbol(c);
         for j in c + 1..f.symbols.len() {
             let x = f.symbol(j);
-            if x.parent.as_deref() != Some(name) {
+            if x.parent.is_none() || x.start > class.end {
                 break;
             }
-            if x.kind == "method" && x.name == member {
-                edge(self.graph.symbol_node(n.file, j));
+            if x.kind == "method"
+                && x.name == member
+                && x.parent.as_deref() == Some(class.name.as_str())
+            {
+                edge(self.graph.symbol_node(file, j));
             }
         }
     }

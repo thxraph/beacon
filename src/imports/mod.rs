@@ -52,14 +52,16 @@ impl Imports {
     }
 
     /// Whether a use with a member on a name that is no namespace stands for a method of the
-    /// class the name reaches (TypeScript's `this.m`, `super.m`, `C.m`; decision 0051), so a
-    /// method has resolved users. For the others the member of such a use is not looked at.
+    /// class the name reaches (TypeScript's `this.m`, `super.m`, `C.m`, decision 0051; Python's
+    /// `super().m`, `C.m`, and PHP's `parent::m()`, `C::m()`, decision 0069), and a use of the
+    /// receiver (`uses::RECEIVER`) for a method of the owner's class, so a method has resolved
+    /// users. For the others the member of such a use is not looked at.
     pub fn class_members(self) -> bool {
         match self {
             Imports::TypeScript => true,
             Imports::Rust => false,
-            Imports::Python => false,
-            Imports::Php => false,
+            Imports::Python => true,
+            Imports::Php => true,
         }
     }
 
@@ -75,6 +77,31 @@ impl Imports {
         }
     }
 
+    /// Whether its extractor stores a member read from a method's receiver as a use named
+    /// `uses::RECEIVER` (Rust's `self.m()`, Python's `self.m`, PHP's `$this->m()`; decision
+    /// 0069), which the graph resolves from the owner. TypeScript names the class instead
+    /// (decision 0051), so a class of its named `Self` stays a class.
+    pub fn receiver_uses(self) -> bool {
+        match self {
+            Imports::TypeScript => false,
+            Imports::Rust => true,
+            Imports::Python => true,
+            Imports::Php => true,
+        }
+    }
+
+    /// The language's name and the uses of a method `class_members` resolves, for the first
+    /// line of `impact <symbol>`; `None` without such uses (Rust's are its type's, decision
+    /// 0063).
+    pub fn member_uses(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Imports::TypeScript => Some(("TypeScript", "this, super and the class's name")),
+            Imports::Rust => None,
+            Imports::Python => Some(("Python", "self, cls, super() and the class's name")),
+            Imports::Php => Some(("PHP", "$this, self, static, parent and the class's name")),
+        }
+    }
+
     /// The first line of `impact <symbol>`: what the answer is based on and what it cannot see.
     pub fn seen(self) -> &'static str {
         match self {
@@ -82,13 +109,13 @@ impl Imports {
                 "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages"
             }
             Imports::Rust => {
-                "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates"
+                "from resolved use paths, modules and re-exports; not seen: method calls on values other than self, macros defined in other files, #[path] modules, external crates"
             }
             Imports::Python => {
-                "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances (self.x()), dynamic imports, names in strings, packages outside the repo"
+                "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances other than self and cls, dynamic imports, names in strings, packages outside the repo"
             }
             Imports::Php => {
-                "from resolved use statements, namespaces, Composer autoload maps and includes; not seen: method calls on objects ($this->m(), $obj->m()), names in strings and docblocks, dynamic includes, vendor packages"
+                "from resolved use statements, namespaces, Composer autoload maps and includes; not seen: method calls on objects other than $this ($obj->m()), names in strings and docblocks, dynamic includes, vendor packages"
             }
         }
     }

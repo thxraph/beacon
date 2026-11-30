@@ -393,7 +393,7 @@ run: cargo test"
     assert_eq!(
         ask(&store, &c, &r, &graph, "tokens"),
         format!(
-            "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates
+            "from resolved use paths, modules and re-exports; not seen: method calls on values other than self, macros defined in other files, #[path] modules, external crates
 crates/core/src/budget.rs:2-4  pub fn tokens(text: &str) -> usize  # Estimated tokens.  [{h}]
 5 uses in 4 files, 1 of them tests:
   crates/app/src/cli.rs:3-6  start
@@ -596,7 +596,7 @@ fn impact_of(ops: &Ops, root: &Path, target: &str) -> String {
         .to_string()
 }
 
-const RUST_SEEN: &str = "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates";
+const RUST_SEEN: &str = "from resolved use paths, modules and re-exports; not seen: method calls on values other than self, macros defined in other files, #[path] modules, external crates";
 
 /// Fifth audit U3: the file of a `#[cfg(test)] mod tests;` is test code: its items are test
 /// users and it is among the tests to run.
@@ -1309,7 +1309,7 @@ fn type_items_are_used_through_the_type_s_name() {
     );
     assert_eq!(
         users(&sg, "src/order.rs", Some("Order"), "new"),
-        ["src/checkout.rs#place"]
+        ["src/checkout.rs#place", "src/order.rs#Order.again"]
     );
     // Through the trait: its own declaration, not the impl's; an associated constant too.
     assert_eq!(
@@ -1330,10 +1330,10 @@ fn type_items_are_used_through_the_type_s_name() {
     assert!(users(&sg, "src/cart.rs", Some("Priced"), "tag").is_empty());
     // No item of that name: the type alone.
     assert_eq!(used(&sg, c, None, "missing"), ["src/cart.rs#Cart"]);
-    // `Self::new()` is not stored as a use: `again` uses its return type alone (decision 0063).
+    // `Self::new()`: `again` uses its return type and `Order`'s `new` (decision 0069).
     assert_eq!(
         used(&sg, "src/order.rs", Some("Order"), "again"),
-        ["src/order.rs#Order"]
+        ["src/order.rs#Order", "src/order.rs#Order.new"]
     );
 }
 
@@ -1350,19 +1350,19 @@ fn impact_of_a_rust_method_lists_its_callers_through_the_type() {
     assert_eq!(
         ask(&store, &c, &r, &graph, "Cart::total"),
         format!(
-            "resolved: its uses as Cart::total; approximate: users of its type that mention total; {RUST_SEEN}
+            "resolved: its uses as Cart::total and through self and Self; approximate: users of its type that mention total; {RUST_SEEN}
 src/pay.rs:4-6  pub fn Cart.total(&self) -> usize  [{pay}]
 1 use in 1 file:
   src/checkout.rs:4-7  start
 no test uses it"
         )
     );
-    // `place` through `Order::new`, not `start`, which calls `Cart::new`; `Order.again` calls
-    // `Self::new()`, no stored use: it is listed as a user of `Order` that mentions `new`.
+    // `place` through `Order::new`, not `start`, which calls `Cart::new`; `Order.again` through
+    // `Self::new()` (decision 0069).
     assert_eq!(
         ask(&store, &c, &r, &graph, "Order::new"),
         format!(
-            "resolved: its uses as Order::new; approximate: users of its type that mention new; {RUST_SEEN}
+            "resolved: its uses as Order::new and through self and Self; approximate: users of its type that mention new; {RUST_SEEN}
 src/order.rs:4-6  pub fn Order.new() -> Order  [{order}]
 2 uses in 2 files:
   src/checkout.rs:9-11  place
@@ -1394,7 +1394,7 @@ fn the_first_line_names_rust_type_uses_beside_typescript() {
     let first = answer.lines().next().unwrap();
     assert!(
         first.starts_with(
-            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, and in Rust its uses as Cart::total; "
+            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, and in Rust its uses as Cart::total and through self and Self; "
         ),
         "{answer}"
     );
@@ -1419,5 +1419,285 @@ fn the_first_line_claims_no_type_uses_for_an_inline_module_s_item() {
     assert!(
         first.starts_with("approximate: users of its class that mention helper; "),
         "{answer}"
+    );
+}
+
+/// A crate whose methods call each other through `self` and `Self` (decision 0069): `Cart` and
+/// `Order` both have a `total` and a `count`; `Cart` has an `impl` in `pay.rs`; `convert.rs`
+/// implements a conversion for `api::User` beside a `use` of `model::User`.
+fn self_crate() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+        (
+            "src/lib.rs",
+            "pub mod api;\npub mod cart;\npub mod convert;\npub mod model;\nmod pay;\n",
+        ),
+        (
+            "src/cart.rs",
+            "pub struct Cart;
+pub struct Order;
+
+pub trait Priced {
+    fn price(&self) -> usize;
+    fn twice(&self) -> usize {
+        self.price() * 2
+    }
+}
+
+impl Cart {
+    pub fn new() -> Cart {
+        Cart
+    }
+
+    pub fn total(&self) -> usize {
+        self.count() + Self::fee()
+    }
+
+    fn count(&self) -> usize {
+        let add = |x: usize| x + self.fee_of(x);
+        add(1)
+    }
+
+    fn fee() -> usize {
+        1
+    }
+
+    fn fee_of(&self, x: usize) -> usize {
+        x + self.twice()
+    }
+
+    fn nested(&self) -> usize {
+        struct Local;
+        impl Local {
+            fn count(&self) -> usize {
+                self.total()
+            }
+        }
+        0
+    }
+}
+
+impl Order {
+    pub fn new() -> Order {
+        Order
+    }
+
+    pub fn total(&self) -> usize {
+        self.count() + <Cart as Priced>::price(&Cart::new())
+    }
+
+    fn count(&self) -> usize {
+        2
+    }
+}
+
+impl Priced for Cart {
+    fn price(&self) -> usize {
+        self.total()
+    }
+}
+
+mod extra;
+",
+        ),
+        (
+            "src/cart/extra.rs",
+            "impl super::Cart {
+    pub fn extra(&self) -> usize {
+        self.total()
+    }
+}
+",
+        ),
+        (
+            "src/pay.rs",
+            "use crate::cart::Cart;
+
+impl Cart {
+    pub fn pay(&self) -> usize {
+        self.total() + Self::fee()
+    }
+}
+
+pub fn checkout() -> usize {
+    crate::cart::Cart::new().pay()
+}
+",
+        ),
+        (
+            "src/api.rs",
+            "pub struct User;
+
+impl User {
+    pub fn build() -> User {
+        User
+    }
+}
+",
+        ),
+        (
+            "src/model.rs",
+            "pub struct User;
+
+impl User {
+    pub fn from(_name: &str) -> User {
+        User
+    }
+}
+",
+        ),
+        (
+            "src/convert.rs",
+            "use crate::api;
+use crate::model::User;
+
+impl From<User> for api::User {
+    fn from(_u: User) -> Self {
+        Self::build()
+    }
+}
+
+pub fn make() -> User {
+    User::from(\"a\")
+}
+",
+        ),
+    ]
+}
+
+/// Decision 0069: `self.m()`, `Self::m()` and `<Type as Trait>::m()` reach the items of that
+/// name of the type of the `impl` or `trait` holding them, in any file; of two types with a
+/// `count`, only the receiver's; through a closure too; not from an `impl` nested in a function,
+/// nor to a trait's default method through an implementing type (inherited, decision 0069's
+/// limits). An `impl` of a path files its items under that path's type, a root path keeps its
+/// member.
+#[test]
+fn self_uses_reach_the_items_of_the_impl_s_type() {
+    let (_dir, repo, home) = setup("self_uses", &self_crate());
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    let c = "src/cart.rs";
+    // `self.count()` and `Self::fee()`: `Cart`'s, not `Order`'s; no edge to `Cart` itself.
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "total"),
+        ["src/cart.rs#Cart.count", "src/cart.rs#Cart.fee"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Order"), "total"),
+        [
+            "src/cart.rs#Cart",
+            "src/cart.rs#Priced",
+            "src/cart.rs#Cart.new",
+            "src/cart.rs#Order.count",
+            "src/cart.rs#Cart.price"
+        ]
+    );
+    // Through a closure; a trait's default method through the type: not seen.
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "count"),
+        ["src/cart.rs#Cart.fee_of"]
+    );
+    assert!(used(&sg, c, Some("Cart"), "fee_of").is_empty());
+    // An `impl` nested in a function has its own `self`.
+    assert!(used(&sg, c, Some("Cart"), "nested").is_empty());
+    // In a trait's default method, the trait's own item; in a trait impl, the type's.
+    assert_eq!(
+        used(&sg, c, Some("Priced"), "twice"),
+        ["src/cart.rs#Priced.price"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "price"),
+        ["src/cart.rs#Cart.total"]
+    );
+    // An `impl` in another file than the type; a root path with its member.
+    assert_eq!(
+        used(&sg, "src/pay.rs", Some("Cart"), "pay"),
+        ["src/cart.rs#Cart.total", "src/cart.rs#Cart.fee"]
+    );
+    assert_eq!(
+        users(&sg, c, Some("Cart"), "fee"),
+        ["src/cart.rs#Cart.total", "src/pay.rs#Cart.pay"]
+    );
+    assert_eq!(
+        used(&sg, "src/pay.rs", None, "checkout"),
+        ["src/cart.rs#Cart", "src/cart.rs#Cart.new"]
+    );
+    // `impl From<User> for api::User` beside `use crate::model::User`: its `from` is
+    // `api::User`'s, so `User::from` aimed at `model::User` does not reach it, and its
+    // `Self::build()` reaches `api::User`'s.
+    let cv = "src/convert.rs";
+    assert_eq!(
+        used(&sg, cv, None, "make"),
+        ["src/model.rs#User", "src/model.rs#User.from"]
+    );
+    assert_eq!(
+        used(&sg, cv, Some("User"), "from"),
+        ["src/api.rs#User.build", "src/model.rs#User"]
+    );
+    assert!(users(&sg, cv, Some("User"), "from").is_empty());
+    // `impl super::Cart` in a submodule, with no `use` of `Cart`.
+    assert_eq!(
+        used(&sg, "src/cart/extra.rs", Some("Cart"), "extra"),
+        ["src/cart.rs#Cart.total"]
+    );
+}
+
+/// Decision 0069: `impact` of a method lists its callers through `self` and `Self`, in its
+/// type's file and in an `impl` in another; `impact --changed` names them as the changed
+/// method's users.
+#[test]
+fn impact_of_a_rust_method_lists_its_callers_through_self() {
+    let (_dir, repo, home) = setup("self_uses_impact", &self_crate());
+    let mut store = open(&home);
+    let (c, r, graph, _sg) = refresh(&mut store, &home, &repo);
+    let cart = &git(&repo, &["hash-object", "src/cart.rs"])[..7];
+    // `Cart.total` through `Self::fee()`, `pay.rs`'s `Cart.pay` too; the file `pay.rs` uses
+    // `Cart` and mentions `fee` (the approximate rule).
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "Cart::fee"),
+        format!(
+            "resolved: its uses as Cart::fee and through self and Self; approximate: users of its type that mention fee; {RUST_SEEN}
+src/cart.rs:25-27  fn Cart.fee() -> usize  [{cart}]
+3 uses in 2 files:
+  src/cart.rs:16-18  Cart.total
+  src/pay.rs
+  src/pay.rs:4-6  Cart.pay
+no test uses it"
+        )
+    );
+    // `Order.total`'s `self.count()`, not `Cart.total`'s.
+    assert_eq!(
+        ask(&store, &c, &r, &graph, "Order::count"),
+        format!(
+            "resolved: its uses as Order::count and through self and Self; approximate: users of its type that mention count; {RUST_SEEN}
+src/cart.rs:53-55  fn Order.count(&self) -> usize  [{cart}]
+1 use in 1 file:
+  src/cart.rs:49-51  Order.total
+no test uses it"
+        )
+    );
+    drop(store);
+    let ops = Ops::open(&home).unwrap();
+    let text = std::fs::read_to_string(repo.join("src/cart.rs")).unwrap();
+    write(
+        &repo,
+        "src/cart.rs",
+        &text.replace(
+            "usize {\n        1\n    }\n\n    fn fee_of",
+            "usize {\n        3\n    }\n\n    fn fee_of",
+        ),
+    );
+    let h = &git(&repo, &["hash-object", "src/cart.rs"])[..7];
+    assert_eq!(
+        changed(&ops, &repo),
+        format!(
+            "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed
+src/cart.rs:25-27  fn Cart.fee() -> usize  [{h}]
+changed, 3 uses in 2 files:
+  src/cart.rs:16-18  Cart.total
+  src/pay.rs
+  src/pay.rs:4-6  Cart.pay
+no test covers the change"
+        )
     );
 }
