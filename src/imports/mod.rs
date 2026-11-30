@@ -63,6 +63,18 @@ impl Imports {
         }
     }
 
+    /// Whether a use with a member on a name that is no namespace (Rust's `Type::m`) also
+    /// stands for the items named `m` of the type or trait the name reaches, those of its
+    /// `impl` and `trait` blocks in any file, beside the type itself (decision 0063).
+    pub fn type_members(self) -> bool {
+        match self {
+            Imports::TypeScript => false,
+            Imports::Rust => true,
+            Imports::Python => false,
+            Imports::Php => false,
+        }
+    }
+
     /// The first line of `impact <symbol>`: what the answer is based on and what it cannot see.
     pub fn seen(self) -> &'static str {
         match self {
