@@ -586,6 +586,8 @@ fn a_replaced_daemon_has_exited_before_the_new_one_starts() {
             .current_dir(&home)
             .env("BEACON_HOME", &home)
             .env("BEACON_TEST_SLEEP", "1")
+            // A copy outside `target/` would check GitHub for a newer release (decision 0057).
+            .env("BEACON_UPDATE_URL", "off")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null()),

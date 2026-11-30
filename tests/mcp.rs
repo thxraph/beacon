@@ -1289,6 +1289,9 @@ fn a_replaced_executable_does_not_break_the_mcp_process() {
             .args(["serve", "--mcp"])
             .current_dir(&repo)
             .env("BEACON_HOME", &home)
+            // A copy outside `target/`, and the daemon it starts, would check GitHub for a
+            // newer release (decision 0057).
+            .env("BEACON_UPDATE_URL", "off")
             .env_remove("CLAUDE_PROJECT_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

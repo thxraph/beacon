@@ -100,7 +100,7 @@ kbd { display: inline-flex; height: 17px; min-width: 17px; align-items: center; 
 .live.down { border-color: rgba(228, 103, 90, 0.5); color: var(--bad); }
 .access { margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--info-soft); color: var(--secondary); font-size: 12px; }
 .access[hidden] { display: none; }
-/* A newer release (decision 0057): Taskapp's amber, on a strip as quiet as the read-only line. */
+/* A newer release (decision 0057): the accent amber (decision 0054), on a strip as quiet as the read-only line. */
 .update { margin: 0; padding: 8px 16px 8px 13px; border-bottom: 1px solid var(--border); border-left: 3px solid var(--accent); background: var(--accent-soft); color: var(--secondary); font-size: 12px; }
 .update[hidden] { display: none; }
 .update b { font-weight: 600; color: var(--text); }

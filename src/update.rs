@@ -241,7 +241,9 @@ pub fn check(home: &Path, url: &str) -> (Stored, Result<()>) {
 /// The daemon's thread: nothing when checking is off (`url`); else the first check `FIRST`
 /// after the start, then one each `DAY` after the last one stored, so restarts do not check
 /// more often; its own last check counts too, so a file it cannot write does not make it check
-/// again at once. Runs until the process ends; it holds no lock and answers no request.
+/// again at once. It sleeps at most an hour at a time and reads the wall clock again, since a
+/// sleep does not count the time the machine is suspended. Runs until the process ends; it
+/// holds no lock and answers no request.
 pub fn watch(home: PathBuf) {
     let Some(url) = url() else { return };
     std::thread::sleep(FIRST);
@@ -256,7 +258,7 @@ pub fn watch(home: PathBuf) {
             .max()
             .unwrap_or(0);
         if now - last < DAY {
-            std::thread::sleep(Duration::from_secs((last + DAY - now) as u64));
+            std::thread::sleep(Duration::from_secs((last + DAY - now).min(3600) as u64));
             continue;
         }
         own = now;
@@ -274,13 +276,14 @@ pub fn watch(home: PathBuf) {
 /// the project's pages), else null.
 pub fn notice(stored: Option<&Stored>, running: &str) -> Value {
     let Some(s) = stored else { return Value::Null };
-    match s.latest.as_deref().and_then(version) {
-        Some(v) if version(running).is_some_and(|r| v > r) => json!({
+    let newer = s.latest.as_deref().filter(|tag| is_newer(tag, running));
+    match newer.and_then(version) {
+        Some(v) => json!({
             "version": format!("{}.{}.{}", v[0], v[1], v[2]),
             "url": s.url,
             "published": s.published,
         }),
-        _ => Value::Null,
+        None => Value::Null,
     }
 }
 

@@ -34,11 +34,14 @@ impl Scratch {
         self.dir.join("claude")
     }
 
-    /// `program args` in the scratch folder, with the scratch home as the user's own.
+    /// `program args` in the scratch folder, with the scratch home as the user's own. The check
+    /// for a newer release is off: a copy outside `target/` would otherwise reach GitHub (decision
+    /// 0057), and the programs it starts (the installed copy's `doctor`, a daemon) inherit it.
     fn cmd(&self, program: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(program);
         c.args(args)
             .current_dir(&self.dir)
+            .env("BEACON_UPDATE_URL", "off")
             .env("BEACON_HOME", &self.home)
             .env("BEACON_TEST_USER_HOME", &self.dir)
             .env("CLAUDE_CONFIG_DIR", self.claude())
@@ -106,6 +109,7 @@ fn version(program: &Path) -> String {
     text(
         &Command::new(program)
             .arg("--version")
+            .env("BEACON_UPDATE_URL", "off")
             .output()
             .unwrap()
             .stdout,
