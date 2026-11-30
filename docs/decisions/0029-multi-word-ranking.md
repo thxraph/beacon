@@ -95,3 +95,7 @@ Call by call over the 7 days, 7 of 845 replays changed rank: 5 better (the docs 
 **Evidence.** On the synthetic replay of decision [0008](0008-locate-ranking-and-pointers.md) (2026-11-24): `session dedup` went from rank 3 to 1 (the comment lines of `src/mcp.rs` and `src/served.rs` now name their symbols), `cargo test module filter` from 2 to 1; no query ranked lower.
 
 - Audit 14 N6: the cap of 30 lines limited the distance from a line to the symbol, so the last 30 lines of a 40-line licence counted for the function below it. The whole run must now be at most 30 lines; a longer one counts for no symbol.
+
+## 2026-11-30: still no stems, terms still weigh the same (decision 0059)
+
+Stems, rarity-weighted coverage and reading the files holding all terms but one were measured on the ranking score and not adopted ([0059](0059-all-terms-but-one.md)); this decision stands as it is.
