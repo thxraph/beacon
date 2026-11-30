@@ -538,8 +538,21 @@ pub fn impact_with(
             .map(|l| l.seen())
             .collect::<Vec<_>>()
             .join("\n");
+        // Rust's `Type::name` uses are resolved (decision 0063).
+        let owner = crate::locate::qualified(raw)
+            .and_then(|q| q.parent)
+            .unwrap_or("Type");
+        let rust = if langs.iter().any(|l| l.type_members()) {
+            format!(", and in Rust its uses as {owner}::{name}")
+        } else {
+            String::new()
+        };
         first = if resolved {
             seen
+        } else if langs.iter().all(|l| l.type_members()) {
+            format!(
+                "resolved: its uses as {owner}::{name}; approximate: users of its type that mention {name}; {seen}"
+            )
         } else if langs.iter().all(|l| l.class_members()) {
             format!(
                 "approximate: users of its class that mention {name}, and its uses through this, super and the class's name; {seen}"
@@ -547,10 +560,10 @@ pub fn impact_with(
         } else if langs.iter().any(|l| l.class_members()) {
             // Twelfth audit T5: other languages listed have no such uses.
             format!(
-                "approximate: users of its class that mention {name}, and in TypeScript its uses through this, super and the class's name; {seen}"
+                "approximate: users of its class that mention {name}, and in TypeScript its uses through this, super and the class's name{rust}; {seen}"
             )
         } else {
-            format!("approximate: users of its class that mention {name}; {seen}")
+            format!("approximate: users of its class that mention {name}{rust}; {seen}")
         };
         if definers.len() > MAX_DEFINERS {
             first.push_str(&format!(
@@ -1606,8 +1619,8 @@ fn node_section(
                 None => mentions(text, name),
             }
         });
-        // Its own resolved users (TypeScript's `this.m()`, `super.m()`, `C.m()`; decision 0051);
-        // a method of another language has none.
+        // Its own resolved users (TypeScript's `this.m()`, `super.m()`, `C.m()`, decision 0051;
+        // Rust's `Type::m()`, decision 0063); a method of another language has none.
         users.extend(resolved);
         users.sort_unstable();
         users.dedup();
