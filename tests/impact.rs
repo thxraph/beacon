@@ -1467,9 +1467,9 @@ fn impact_changed_through_the_cli() {
 }
 
 /// Decision 0055: a repeated `impact --changed` with nothing changed is served the answer kept
-/// for it (the trace's `cached=1`); an edit of a tracked file, a new untracked file, a commit,
-/// a moved base, a profile change and other options each get a fresh one (`cached=0`). Every
-/// call is in the ledger.
+/// for it (the trace's `cached=1`); an edit of a tracked file, a new untracked file and its
+/// deletion, a commit, a moved base, a profile change and other options each get a fresh one
+/// (`cached=0`). Every call is in the ledger.
 #[test]
 fn impact_changed_keeps_its_answer_until_something_changes() {
     let (_dir, repo, home) = setup("changed_cache", &symbols_project());
@@ -1543,10 +1543,14 @@ fn impact_changed_keeps_its_answer_until_something_changes() {
     write(&repo, "src/fresh.ts", "export const fresh = 1;\n");
     let text = fresh(&[]);
     assert!(text.starts_with("3 files changed against HEAD"), "{text}");
+    // The untracked file deleted again.
+    std::fs::remove_file(repo.join("src/fresh.ts")).unwrap();
+    let text = fresh(&[]);
+    assert!(text.starts_with("2 files changed against HEAD"), "{text}");
     // A commit moves `HEAD`; the view stays the same.
     git(&repo, &["branch", "base"]);
     let base = fresh(&["--base", "base"]);
-    assert!(base.starts_with("3 files changed against base"), "{base}");
+    assert!(base.starts_with("2 files changed against base"), "{base}");
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "two"]);
     assert_eq!(fresh(&[]), "nothing changed against HEAD\n");

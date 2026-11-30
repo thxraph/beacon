@@ -182,7 +182,7 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
   | `headings`, `section_rows`, `fulltext`, `text_files`, `text`, `paths`, `path_files`, `score`, `hits`, `format` | `locate --kind docs`: the trail lookups with the rows they returned; `fulltext::best` and the files kept; matching their lines; the path stage with the files it took a first section from; ranking with the sections kept; the pointer lines |
   | `symbol_graph` | `impact` of a symbol and the `graph.*` methods: building the worktree's symbol graph, when it was not kept for the current view |
   | `outline` | The pre-tool hook's `hint` and `gate` for a read: looking up the file's outline in the view (not for a `gate` while the read gate is off for the repo) |
-  | `cached`, `changed` | `impact --changed`: whether the answer was the one kept for the same key (1) or worked out and kept (0), and the time spent copying the kept answer or working it out, graphs included (decision 0055) |
+  | `cached`, `changed` | `impact --changed`: whether the answer was the one kept for the same key (1) or worked out and kept (0), and the time spent rebuilding the kept answer from its text (after the store's lock is released) or working it out, graphs included (decision 0055) |
   | `ledger` | Writing the ledger row |
 
 ## The repo list
