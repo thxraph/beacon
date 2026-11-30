@@ -1246,19 +1246,28 @@ mod tests {
             v["sessions"][0]["failures"],
             json!({"no-such-file": 2, "no-modules": 1, "stale-pointer": 1, "unknown": 1})
         );
-        // The read gate's counts (`stats.savings`) read the index, not the whole log.
-        let plan: Vec<String> = state
-            .conn
-            .prepare(
-                "EXPLAIN QUERY PLAN SELECT MIN(time) FROM touch
-                 WHERE action IN ('gate-whole', 'gate-repeat') AND (NULL IS NULL OR repo = NULL)",
-            )
-            .unwrap()
-            .query_map([], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert!(plan.iter().any(|p| p.contains("touch_action")), "{plan:?}");
+        // The read gate's counts (`stats.savings`) read the index, not the whole log: the
+        // statements it runs, for every repo and for one.
+        let [first, counts] = crate::stats::gate_sql();
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            state
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params, |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let repo: Option<&str> = Some("/r/.git");
+        for p in [
+            plan(&first, &[&None::<&str>]),
+            plan(&first, &[&repo]),
+            plan(&counts, &[&0, &None::<&str>]),
+            plan(&counts, &[&0, &repo]),
+        ] {
+            assert!(p.iter().any(|p| p.contains("touch_action")), "{p:?}");
+        }
         drop(state);
         // A session that never failed has an empty object.
         let fine = State::open(&path).unwrap();
