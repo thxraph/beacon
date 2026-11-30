@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -70,9 +71,32 @@ pub(crate) fn file_text(reader: &Reader, f: &File) -> Result<Option<String>> {
     file_text_in(reader, &mut None, f)
 }
 
+/// Reads through [`file_text_in`] that did not give the view's content (an overlay file changed
+/// or gone, or a read that failed), in this process. An answer worked out while it moved may
+/// rest on such a read and is not kept (decision 0055).
+static MISSED_READS: AtomicU64 = AtomicU64::new(0);
+
+/// The count of [`MISSED_READS`] so far.
+pub(crate) fn missed_reads() -> u64 {
+    MISSED_READS.load(AtomicOrdering::Relaxed)
+}
+
 /// Like [`file_text`], for reading many: `worktree` keeps what an overlay file is read through
 /// (the git index and the filters) for the next one, opened on first need.
 pub(crate) fn file_text_in<'r>(
+    reader: &'r Reader,
+    worktree: &mut Option<crate::git::WorktreeFiles<'r>>,
+    f: &File,
+) -> Result<Option<String>> {
+    let text = view_text(reader, worktree, f);
+    if !matches!(text, Ok(Some(_))) {
+        MISSED_READS.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    text
+}
+
+/// [`file_text_in`]'s read, before it is counted.
+fn view_text<'r>(
     reader: &'r Reader,
     worktree: &mut Option<crate::git::WorktreeFiles<'r>>,
     f: &File,

@@ -146,10 +146,6 @@ struct Found<'a> {
     run: Option<String>,
     /// The changed paths whose content was not read: no symbols compared.
     unread: HashSet<&'a str>,
-    /// Every changed file's text read to compare its symbols was the content the view holds.
-    /// A file rewritten since the refresh (or unreadable) reads as none, so all its symbols
-    /// count as changed: the answer is right for its call, but not kept (decision 0055).
-    sure: bool,
     sg: Option<Arc<SymbolGraph>>,
 }
 
@@ -161,8 +157,7 @@ fn in_order<'s>(symbols: &'s [Section], files: &'s [Section]) -> Vec<&'s Section
     out
 }
 
-/// `impact --changed`, as text cut to `budget`: against `base` (any revision), else `HEAD`; and
-/// whether every text read to compare symbols was the content the view holds (`Found::sure`).
+/// `impact --changed`, as text cut to `budget`: against `base` (any revision), else `HEAD`.
 pub(super) fn changed(
     store: &Store,
     checkout: &Checkout,
@@ -171,7 +166,7 @@ pub(super) fn changed(
     symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
     budget: usize,
     base: Option<&str>,
-) -> Result<(String, bool)> {
+) -> Result<String> {
     let files = store::files_shared(store, worktree(store, checkout)?)?;
     let before = match base {
         Some(rev) => git::rev_files(checkout, rev)?.1,
@@ -180,14 +175,13 @@ pub(super) fn changed(
     let against = base.unwrap_or("HEAD");
     let found = find(store, checkout, repo, graph, symbols, &files, &before)?;
     if found.changes.is_empty() {
-        return Ok((format!("nothing changed against {against}"), true));
+        return Ok(format!("nothing changed against {against}"));
     }
-    Ok((text(&found, budget, against), found.sure))
+    Ok(text(&found, budget, against))
 }
 
 /// `impact --changed --json` (decision 0050): the same computation as the text, without a
-/// budget, with the caps of the JSON contract v1. `name` is the repo's name. Also whether every
-/// text read to compare symbols was the content the view holds (`Found::sure`).
+/// budget, with the caps of the JSON contract v1. `name` is the repo's name.
 pub(crate) fn changed_json(
     store: &Store,
     checkout: &Checkout,
@@ -196,7 +190,7 @@ pub(crate) fn changed_json(
     graph: &Graph,
     symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
     t: &super::Target,
-) -> Result<(Value, bool)> {
+) -> Result<Value> {
     let files = store::files_shared(store, worktree(store, checkout)?)?;
     let head = git::head_id(checkout)?;
     let (base, before) = match t.base.as_deref() {
@@ -327,7 +321,7 @@ pub(crate) fn changed_json(
     // Every test listed is in a command, not only the text's first 20 (tenth audit I1).
     let run =
         runs(checkout, repo, &tests, &files, MAX_JSON_TESTS).map_or_else(Vec::new, Runs::commands);
-    let answer = json!({
+    Ok(json!({
         "repo": name,
         "worktree": checkout.root,
         "head": head,
@@ -337,8 +331,7 @@ pub(crate) fn changed_json(
         "tests": tests,
         "run": run,
         "truncated": truncated,
-    });
-    Ok((answer, found.sure))
+    }))
 }
 
 /// Compares the view's `files` (in path order) with the base's (`git::head_files` or
@@ -365,7 +358,6 @@ fn find<'a>(
             tests: Vec::new(),
             run: None,
             unread: HashSet::new(),
-            sure: true,
             sg: None,
         });
     }
@@ -388,7 +380,6 @@ fn find<'a>(
     let mut changed_tests: Vec<&str> = Vec::new();
     let mut deleted: Vec<&str> = Vec::new();
     let mut unread_paths: HashSet<&str> = HashSet::new();
-    let mut sure = true;
     for &(path, before, now) in &changes {
         let kind = now.map_or_else(|| store::kind_name(path), |f| f.kind.clone());
         if now.is_some() && kind == "test" {
@@ -456,9 +447,8 @@ fn find<'a>(
                 if let Some(hook) = BEFORE_TEXT.with(|h| h.borrow_mut().take()) {
                     hook(path);
                 }
-                let text = file_text_in(&reader, &mut worktree_files, f).ok().flatten();
-                sure &= text.is_some();
-                current = Some((at, text));
+                let text = file_text_in(&reader, &mut worktree_files, f);
+                current = Some((at, text.ok().flatten()));
             }
         }
         // A side whose syntax tree is over the depth limit has no symbols to compare, which an
@@ -656,7 +646,6 @@ fn find<'a>(
         tests,
         run,
         unread: unread_paths,
-        sure,
         sg,
     })
 }

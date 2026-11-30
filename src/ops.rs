@@ -931,11 +931,13 @@ impl Ops {
                     lap.lap("changed");
                     return Ok(answer);
                 }
+                // A view file read while the answer is worked out that is not the content the
+                // view holds (rewritten since the refresh, or unreadable) moves this count.
+                let missed = crate::locate::missed_reads();
                 let graphs = inner.graphs(&checkout)?;
                 let store = &inner.store;
                 let mut symbols = || graphs.symbols(store, &checkout);
-                // `sure`: every text read to compare symbols was the content the view holds.
-                let (answer, sure) = if json {
+                let answer = if json {
                     crate::impact::changed_json(
                         store,
                         &checkout,
@@ -945,36 +947,26 @@ impl Ops {
                         &mut symbols,
                         &t,
                     )?
-                } else if changed {
-                    let (text, sure) = crate::impact::changed_text(
-                        store,
-                        &checkout,
-                        &repo,
-                        &graphs.import,
-                        &mut symbols,
-                        &t,
-                    )?;
-                    (Value::String(text), sure)
                 } else {
-                    let text = crate::impact::impact_with(
+                    Value::String(crate::impact::impact_with(
                         store,
                         &checkout,
                         &repo,
                         &graphs.import,
                         &mut symbols,
                         &t,
-                    )?;
-                    (Value::String(text), false)
+                    )?)
                 };
                 if let Some(key) = key {
                     crate::trace::add("cached", 0);
                     lap.lap("changed");
                     // Kept only when `HEAD` and the base did not move while it was worked out:
                     // an answer against a later commit must not be served under the key of the
-                    // earlier one, which a reset can bring back; nor when a changed file was
-                    // rewritten meanwhile, which a later refresh may not see (decision 0055).
+                    // earlier one, which a reset can bring back; nor when a view file it read
+                    // was rewritten meanwhile, which a later refresh may not see (decision 0055).
+                    // A count moved by another request only leaves this answer unkept.
                     let ids = git::commit_ids(&checkout, t.base.as_deref());
-                    if sure
+                    if crate::locate::missed_reads() == missed
                         && matches!(ids, Ok((head, base)) if head == key.head && base == key.base)
                     {
                         let text = match &answer {
@@ -1836,6 +1828,68 @@ mod tests {
         assert_eq!(ask(), ["a", "b"]);
         std::fs::write(&file, &edited).unwrap();
         assert_eq!(ask(), ["a"]);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0055 (audit 20 G1): a user of a changed method, itself an uncommitted file, read
+    /// while it is rewritten drops out of the method's users; that answer is returned but not
+    /// kept, so the next call, the user back as the view has it, lists it again. Here the user's
+    /// own comparison read sees the view's content; only the read of its text for the method's
+    /// users does not.
+    #[test]
+    fn a_changed_answer_that_read_a_rewritten_user_is_not_kept() {
+        let shape = "export class Shape {\n  area() {\n    return 1;\n  }\n}\n";
+        let app = "import { Shape } from \"./shape\";\n\nexport function total() {\n  return new Shape().area();\n}\n";
+        let (dir, repo) = repo_with(
+            "changed-user-race",
+            &[("src/shape.ts", shape), ("src/app.ts", app)],
+        );
+        std::fs::write(
+            repo.join("src/shape.ts"),
+            shape.replace("return 1;", "return 10;"),
+        )
+        .unwrap();
+        // The user, modified too (an overlay file), still calls the method.
+        let user = repo.join("src/app.ts");
+        let modified = format!("{app}\nexport const one = 1;\n");
+        std::fs::write(&user, &modified).unwrap();
+        let ops = Ops::open(&dir.join("home")).unwrap();
+        let cwd = repo.to_string_lossy().into_owned();
+        let users_of_area = || -> Vec<String> {
+            let answer = ops
+                .handle(
+                    "impact",
+                    serde_json::json!({"cwd": cwd, "target": crate::impact::CHANGED, "json": true}),
+                )
+                .unwrap();
+            let symbols = answer["symbols"].as_array().expect("symbols");
+            let area = symbols
+                .iter()
+                .find(|s| s["name"] == "Shape.area")
+                .unwrap_or_else(|| panic!("no Shape.area in {answer}"));
+            area["users"]
+                .as_array()
+                .expect("users")
+                .iter()
+                .map(|u| u["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // The changed files are compared in path order, `src/app.ts` first: the user is
+        // rewritten just before `src/shape.ts` is read, after its own comparison read.
+        let rewritten = user.clone();
+        crate::impact::BEFORE_TEXT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_: &str| {
+                crate::impact::BEFORE_TEXT.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move |_: &str| {
+                        std::fs::write(&rewritten, "export const two = 2;\n").unwrap()
+                    }))
+                })
+            }))
+        });
+        assert_eq!(users_of_area(), Vec::<String>::new());
+        std::fs::write(&user, &modified).unwrap();
+        assert_eq!(users_of_area(), ["src/app.ts"]);
         drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
     }
