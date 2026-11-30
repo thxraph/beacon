@@ -574,7 +574,9 @@ impl Ops {
             if reloaded {
                 held.reload(root, loaded.as_ref())?;
             }
-            if !how.own && !held.stale(root, how, called) {
+            // A walk recorded since the call began counts only once its refresh ended: until
+            // then that refresh may still be indexing what the walk found (audit 22 L2).
+            if !how.own && !(how.walk && running) && !held.stale(root, how, called) {
                 break (loaded, stamp, reloaded, String::new());
             }
             if running {
@@ -591,8 +593,13 @@ impl Ops {
                 }
                 // The worktree was forgotten, or its stored view changed, under the scan.
                 None => {
-                    crate::trace::add("again", 1);
                     held = self.lock_inner()?;
+                    // `repo remove` or `repo pause` forgets it too: a repo no longer served is
+                    // not synced again (audit 22 L1).
+                    if let Some(line) = self.refusal(&self.list()?, checkout) {
+                        bail!("{line}");
+                    }
+                    crate::trace::add("again", 1);
                 }
             }
         };
@@ -649,7 +656,7 @@ impl Ops {
     /// (trace `walk=index`); a walk due by age queued instead is `walk=later`. Returns the lock
     /// and what `beacon index` prints; `None`, the lock released, when the worktree was
     /// forgotten or its stored view changed while it ran, so nothing stale was written and the
-    /// caller starts again.
+    /// caller starts again, or stops when the repo is no longer served.
     fn refresh<'a>(
         &'a self,
         mut held: Held<'a>,
@@ -723,20 +730,23 @@ impl Ops {
             // two batches moves it, and then this run does not prove there is nothing to do.
             let mut seen = held.generation(root)?;
             let mut overlapped = false;
-            drop(held);
-            let shared = git::SharedReader::open(checkout)?;
-            while let Some(batch) = run.extract(&shared) {
-                let mut held = self.lock_inner()?;
+            // Nothing to read: the run ends under the hold that planned it (audit 22 L5).
+            if !run.is_empty() {
+                drop(held);
+                let shared = git::SharedReader::open(checkout)?;
+                while let Some(batch) = run.extract(&shared) {
+                    let mut held = self.lock_inner()?;
+                    if !held.is_born(root, born) {
+                        return Ok(None);
+                    }
+                    overlapped |= held.generation(root)? != seen;
+                    run.write(&mut held.store, batch)?;
+                    seen = held.generation(root)?;
+                }
+                held = self.lock_inner()?;
                 if !held.is_born(root, born) {
                     return Ok(None);
                 }
-                overlapped |= held.generation(root)? != seen;
-                run.write(&mut held.store, batch)?;
-                seen = held.generation(root)?;
-            }
-            held = self.lock_inner()?;
-            if !held.is_born(root, born) {
-                return Ok(None);
             }
             let i = run.finish();
             if i.left_pending == 0 && !overlapped && held.generation(root)? == seen {
@@ -2259,12 +2269,21 @@ mod tests {
     }
 
     /// Decision 0060: a second call that finds its worktree being refreshed waits for that
-    /// refresh and uses it: the worktree is scanned once.
+    /// refresh and uses it: the worktree is scanned once. Both calls find the profile loaded
+    /// and the worktree stale by the window, so the second waits as a stale call, not for a
+    /// profile reload (audit 22 L4).
     #[test]
     fn two_refreshes_of_one_worktree_scan_once() {
         let (dir, a) = repo_with("once", &[("src/a.ts", "export function alpha() {}\n")]);
         let mut ops = Ops::open(&dir.join("home")).unwrap();
         ops.window = Duration::from_secs(3600);
+        ask(&ops, "index", &a, None);
+        let root = git::discover(&a).unwrap().root;
+        ops.with_inner(|i| {
+            i.worktrees.get_mut(&root).unwrap().refreshed = None;
+            Ok(())
+        })
+        .unwrap();
         let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (entered_tx, entered) = std::sync::mpsc::channel();
@@ -2295,6 +2314,51 @@ mod tests {
         assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(first.contains("src/a.ts"), "{first}");
         assert_eq!(first, second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit 22 L2: a call that asks for the walk does not answer from a walk that began after
+    /// it while that walk's refresh still runs (it may still be indexing what the walk found):
+    /// it waits for the refresh. The walk is recorded here by hand while a refresh's scan is
+    /// held, as a walking refresh records it right after its sync's write.
+    #[test]
+    fn a_walk_call_waits_for_the_refresh_that_walked() {
+        let (dir, a) = repo_with("walked", &[("src/a.ts", "export function alpha() {}\n")]);
+        let ops = Ops::open(&dir.join("home")).unwrap();
+        ask(&ops, "index", &a, None);
+        let checkout = git::discover(&a).unwrap();
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let (ops, a, checkout) = (&ops, &a, &checkout);
+        let after_the_refresh = std::thread::scope(|s| {
+            let (held_scans, held_released) = (scans.clone(), released.clone());
+            let slow = s.spawn(move || {
+                on_scan(hold_first(held_scans, entered_tx, go_rx, held_released));
+                ask(ops, "index", a, None)
+            });
+            entered.recv_timeout(PATIENCE).expect("the scan began");
+            ops.with_inner(|i| {
+                let w = i.worktrees.get_mut(&checkout.root).unwrap();
+                w.walked = Some((Instant::now() + PATIENCE, crate::note::now()));
+                Ok(())
+            })
+            .unwrap();
+            let seen = released.clone();
+            let walker = s.spawn(move || {
+                ops.with_fresh_repo(checkout, |_, _| Ok(())).unwrap();
+                seen.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            until_waited(ops, 1);
+            go.send(()).unwrap();
+            slow.join().unwrap();
+            walker.join().unwrap()
+        });
+        assert!(
+            after_the_refresh,
+            "the walk call answered during the refresh"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2329,6 +2393,48 @@ mod tests {
         assert!(found.contains("src/a.ts"), "{found}");
         let status = ask(&ops, "status", &a, None);
         assert!(status.contains("tracked files: 1\n"), "{status}");
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit 22 L1: a repo removed while a call's refresh scans, with unlisted repos ignored,
+    /// is no longer served: the call stops with the refusal instead of syncing it again.
+    #[test]
+    fn a_remove_during_a_scan_does_not_sync_the_repo_again() {
+        let (dir, a) = repo_with("remove", &[("src/a.ts", "export function alpha() {}\n")]);
+        let home = dir.join("home");
+        let checkout = git::discover(&a).unwrap();
+        crate::registry::set(&home, &checkout.common_dir, false).unwrap();
+        crate::registry::set_policy(&home, crate::registry::Policy::Ignore).unwrap();
+        let ops = Ops::open(&home).unwrap();
+        ops.list_changed();
+        ask(&ops, "index", &a, None);
+        std::fs::write(a.join("src/a.ts"), "export function gamma() {}\n").unwrap();
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let indexed = std::thread::scope(|s| {
+            let (scans, released) = (scans.clone(), released.clone());
+            let slow = s.spawn(|| {
+                on_scan(hold_first(scans, entered_tx, go_rx, released));
+                ops.handle("index", serde_json::json!({"cwd": a.to_string_lossy()}))
+            });
+            entered.recv_timeout(PATIENCE).expect("the scan began");
+            crate::repo::handle(
+                &ops,
+                "repo.remove",
+                &serde_json::json!({"repo": checkout.common_dir, "cwd": a.to_string_lossy()}),
+            )
+            .unwrap();
+            go.send(()).unwrap();
+            slow.join().unwrap()
+        });
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+        let error = format!("{:#}", indexed.expect_err("the held call answered"));
+        assert!(error.contains("does not track this repository"), "{error}");
+        let id = ops.with_inner(|i| i.store.worktree_id(&checkout.root));
+        assert_eq!(id.unwrap(), None);
         drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
     }

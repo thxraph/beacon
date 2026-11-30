@@ -406,6 +406,11 @@ impl Run {
         })
     }
 
+    /// Whether the run has no blob to read and parse.
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
     /// Reads and parses the next batch, without the store; `None` once every job was handed out.
     pub fn extract(&mut self, shared: &SharedReader) -> Option<Batch> {
         let batch = self.jobs[self.next..].chunks(BATCH).next()?;
@@ -423,7 +428,8 @@ impl Run {
 
     /// Writes a batch `extract` gave, in one transaction. A blob whose state another run changed
     /// since the plan (another worktree's indexing wrote it first, or it was excluded) keeps
-    /// what that run wrote. Every worktree whose view holds a blob written moves its counter.
+    /// what that run wrote; a content left pending drops this worktree's stat for its file
+    /// either way. Every worktree whose view holds a blob written moves its counter.
     pub fn write(&mut self, store: &mut Store, batch: Batch) -> Result<()> {
         let jobs = &self.jobs[batch.from..batch.from + batch.outcomes.len()];
         let written = write(store, self.wt, jobs, batch.outcomes, &mut self.stats)?;
@@ -636,8 +642,9 @@ fn count_lines(bytes: &[u8]) -> usize {
     newlines + usize::from(bytes.last().is_some_and(|&b| b != b'\n'))
 }
 
-/// Writes the outcomes of `batch` whose blob is still in the state it was planned in; returns
-/// the ids of the blobs it indexed or skipped (one left pending keeps its state).
+/// Writes the outcomes of `batch` whose blob is still in the state it was planned in, and drops
+/// the stat of each overlay file left pending whatever its blob's state; returns the ids of the
+/// blobs it indexed or skipped (one left pending keeps its state).
 fn write(
     store: &mut Store,
     wt: i64,
@@ -674,12 +681,14 @@ fn write(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for (job, outcome) in batch.iter().zip(outcomes) {
-            let still: bool =
-                planned.query_row(params![job.blob_id, &job.hash[..], job.state], |r| r.get(0))?;
-            if !still {
-                continue;
-            }
+            // A content left pending writes nothing to its blob: its stat is dropped whatever
+            // another run wrote meanwhile (audit 22 L3).
             if !matches!(outcome, Outcome::Pending) {
+                let still: bool = planned
+                    .query_row(params![job.blob_id, &job.hash[..], job.state], |r| r.get(0))?;
+                if !still {
+                    continue;
+                }
                 written.push(job.blob_id);
             }
             match outcome {
