@@ -541,6 +541,42 @@ fn a_folder_word_and_a_name_word_beat_a_name_equal_to_one() {
     );
 }
 
+/// Decision 0061: of two names covering the same terms with the same score, the one in a file
+/// whose text holds every term comes first, though its path is longer. A file the full-text
+/// table offers for every term (here by the trigrams of `disco` and `account`) but that does not
+/// hold them is no such file. A query of one term is unchanged.
+#[test]
+fn a_file_holding_every_term_breaks_a_tie_of_names() {
+    let files = [
+        (
+            "src/shop/checkout/totals.ts",
+            "export function cartTotal(items) {\n  return items.length;\n}\n\n\
+             export function rates() {\n  return { discount: 0.1 };\n}\n",
+        ),
+        (
+            "src/shop/size.ts",
+            "export function cartSize(items) {\n  return items.length;\n}\n",
+        ),
+        (
+            "src/shop/odd.ts",
+            "export function cartCount(items) {\n  return disco + account;\n}\n",
+        ),
+    ];
+    let (dir, repo) = setup("all_terms", &files);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "cart discount");
+    assert!(
+        first_line(&out).starts_with("src/shop/checkout/totals.ts:1-3  function cartTotal("),
+        "{out}"
+    );
+    let out = find(&store, &c, "cart");
+    assert!(
+        first_line(&out).starts_with("src/shop/odd.ts:1-3  function cartCount("),
+        "{out}"
+    );
+}
+
 /// A short function in the `invitations` folder whose body is about expiry; a function with
 /// `expiry` in its name; a long function and a short `const` table in the same folder that
 /// mention both words in their bodies.

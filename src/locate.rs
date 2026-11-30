@@ -302,6 +302,9 @@ pub(crate) fn noted(note: &str, answer: String) -> String {
 
 /// Score added to a hit inside a picked module.
 pub(crate) const PICKED_BONUS: i32 = 30;
+/// Score added, with two or more terms, to a hit in a file whose text holds every term of 3 or
+/// more characters: as much as one further term in a name's signature or doc (decision 0061).
+const ALL_TERMS_BONUS: i32 = 10;
 /// Most module names shown in the `modules:` line.
 const HEAD_MODULES: usize = 5;
 
@@ -780,8 +783,11 @@ fn ranked_hits(
     // Stage 3: text. A short symbol in a file read here also covers the terms on its own lines,
     // and every symbol the terms in the comment lines right above it.
     let mut body: HashMap<(i64, usize, usize), (u64, u64)> = HashMap::new();
+    // The blobs whose text holds every term of 3 or more characters.
+    let mut every = HashSet::new();
     if !long.is_empty() {
-        let blobs = crate::fulltext::best(store, checkout, files, by_blob, long)?;
+        let (blobs, all) = crate::fulltext::best_and_all(store, checkout, files, by_blob, long)?;
+        every = all;
         lap.lap("fulltext");
         crate::trace::add("text_files", blobs.len());
         for (blob, text) in blobs {
@@ -833,6 +839,9 @@ fn ranked_hits(
         let path = &files[h.file].path;
         h.score += place_bonus(path, terms, picked[h.file]);
         if terms.len() >= 2 {
+            if every.contains(&files[h.file].blob_id) {
+                h.score += ALL_TERMS_BONUS;
+            }
             let (inside, doc) = body
                 .get(&(files[h.file].blob_id, h.start, h.end))
                 .copied()
