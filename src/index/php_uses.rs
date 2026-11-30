@@ -176,6 +176,7 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
             .map(|s| s.name.to_ascii_lowercase())
             .collect(),
         bases: HashMap::new(),
+        methods: super::methods_by_class(&symbols),
     };
     w.walk(tree.root_node());
     let mut refs = std::mem::take(&mut w.refs);
@@ -213,6 +214,8 @@ struct Walk<'s> {
     functions: HashSet<String>,
     /// Per class (by position), the name its `extends` clause names, as written.
     bases: HashMap<u32, String>,
+    /// Per class-like (by position), the names of its methods.
+    methods: HashMap<u32, HashSet<&'s str>>,
 }
 
 fn is_name(node: Node) -> bool {
@@ -391,29 +394,6 @@ impl Walk<'_> {
         }
     }
 
-    /// The class-like (by position) whose method the symbol `k` is: the nearest before it of
-    /// its parent's name holding its lines.
-    fn class_of(&self, k: u32) -> Option<u32> {
-        let s = &self.symbols[k as usize];
-        let parent = s.parent.as_deref()?;
-        (0..k).rev().find(|&j| {
-            let c = &self.symbols[j as usize];
-            c.name == parent
-                && !matches!(c.kind, "method" | "function")
-                && c.start_line <= s.start_line
-                && s.end_line <= c.end_line
-        })
-    }
-
-    /// Whether the class-like `class` (by position) declares a method `m`.
-    fn declares(&self, class: u32, m: &str) -> bool {
-        let c = &self.symbols[class as usize];
-        self.symbols[class as usize + 1..]
-            .iter()
-            .take_while(|x| x.start_line <= c.end_line)
-            .any(|x| x.kind == "method" && x.name == m && x.parent.as_deref() == Some(&c.name))
-    }
-
     /// A member of the receiver, `$this->m()`, `self::m()` or `static::m()` in a method of
     /// `class`: a use when the class-like declares `m`.
     fn receiver(&mut self, class: Option<u32>, owner: Option<u32>, member: Option<Node>) {
@@ -421,7 +401,11 @@ impl Walk<'_> {
             return;
         };
         let m = node_text(self.src, m);
-        if self.declares(class, &m) {
+        if self
+            .methods
+            .get(&class)
+            .is_some_and(|n| n.contains(m.as_str()))
+        {
             self.refs.push(Use {
                 owner,
                 name: RECEIVER.into(),
@@ -431,18 +415,21 @@ impl Walk<'_> {
     }
 
     /// The walk, in source order with its own stack; each node carries the symbol it is in and,
-    /// in a method and the closures inside it, the class-like (by position) its `$this`, `self`
-    /// and `static` stand for.
+    /// in a class-like and its methods and the closures inside them, the class-like (by
+    /// position) its `$this`, `self` and `static` stand for.
     fn walk(&mut self, root: Node) {
         let mut stack: Vec<(Node, Option<u32>, Option<u32>)> = vec![(root, None, None)];
         while let Some((node, mut owner, mut class)) = stack.pop() {
             if let Some(&k) = self.owners.get(&node.id()) {
                 owner = Some(k);
                 self.declaration(k);
-                class = None;
                 match self.symbols[k as usize].kind {
-                    "method" => class = self.class_of(k),
+                    // A method's is the class-like holding it.
+                    "method" => {}
+                    "function" => class = None,
+                    "interface" | "trait" | "enum" => class = Some(k),
                     "class" => {
+                        class = Some(k);
                         let mut c = node.walk();
                         let base = node
                             .named_children(&mut c)
@@ -463,10 +450,17 @@ impl Walk<'_> {
             if SKIPPED.contains(&kind) {
                 continue;
             }
-            // An anonymous class or a function declared inside a method has its own `$this`
-            // and `self`, or none.
-            if matches!(kind, "anonymous_class" | "function_definition")
-                && !self.owners.contains_key(&node.id())
+            // An anonymous class, a class-like or a function declared inside a method has its
+            // own `$this` and `self`, or none (audit 33).
+            if matches!(
+                kind,
+                "anonymous_class"
+                    | "function_definition"
+                    | "class_declaration"
+                    | "interface_declaration"
+                    | "trait_declaration"
+                    | "enum_declaration"
+            ) && !self.owners.contains_key(&node.id())
             {
                 class = None;
             }

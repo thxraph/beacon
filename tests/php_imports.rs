@@ -1670,8 +1670,8 @@ no test covers the change"
 /// receiver's member when its class-like (a trait too) declares a method `m`; `parent::m()` a
 /// use of the class's `extends` name with member `m`, alone; `X::m()` and `X::CONST` a use of
 /// `X` with the member beside the use of `X`. A property, a member the class-like does not
-/// declare (a used trait's, the base's), `parent::` without `extends` and `$obj->m()` give
-/// nothing.
+/// declare (a used trait's, the base's), `parent::` without `extends`, `$obj->m()` and anything
+/// in a class declared inside a method give nothing.
 #[test]
 fn php_uses_through_this() {
     let got = Extractor::default().extract("src/Cart.php", &fixture("self_uses.php"));
@@ -1697,6 +1697,9 @@ fn php_uses_through_this() {
             ("total", Some("Order")),
             ("count", Some("Order")),
             ("helper", None),
+            ("Builder", None),
+            ("total", Some("Builder")),
+            ("build", Some("Builder")),
         ]
     );
     assert_eq!(
@@ -1728,6 +1731,8 @@ fn php_uses_through_this() {
             used(Some(11), "Self", Some("count")),
             used(Some(12), "Cart", None),
             used(Some(12), "Cart", Some("make")),
+            // Nothing from `Builder.build`: `$this` in the class `Helper` it declares is a
+            // `Helper` (audit 33).
         ]
     );
 }

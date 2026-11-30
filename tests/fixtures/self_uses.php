@@ -80,3 +80,25 @@ function helper($cart)
 {
     return $cart->total();
 }
+
+class Builder
+{
+    public function total()
+    {
+        return 1;
+    }
+
+    public function build()
+    {
+        if (!class_exists('Helper')) {
+            class Helper
+            {
+                public function run()
+                {
+                    return $this->total();
+                }
+            }
+        }
+        return 0;
+    }
+}

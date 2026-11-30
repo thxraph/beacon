@@ -781,23 +781,8 @@ impl Walk<'_> {
             .iter()
             .map(|b| (b.owner, b.local.clone()))
             .collect();
-        // Per class (by position), the names of its methods: those after it, inside its lines,
-        // whose parent it is.
-        let mut methods: HashMap<u32, HashSet<&str>> = HashMap::new();
-        for (c, class) in self.symbols.iter().enumerate() {
-            if class.kind != "class" {
-                continue;
-            }
-            let names = methods.entry(c as u32).or_default();
-            for m in &self.symbols[c + 1..] {
-                if m.start_line > class.end_line {
-                    break;
-                }
-                if m.kind == "method" && m.parent.as_deref() == Some(class.name.as_str()) {
-                    names.insert(m.name.as_str());
-                }
-            }
-        }
+        // Per class (by position), the names of its methods.
+        let methods = super::methods_by_class(self.symbols);
         // The file's top-level classes by name, the first of each.
         let mut classes: HashMap<&str, u32> = HashMap::new();
         for (c, class) in self.symbols.iter().enumerate() {
