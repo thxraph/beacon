@@ -14,10 +14,7 @@ use std::sync::{Arc, Barrier, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 fn fresh_home(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("beacon-daemon-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    common::folder("daemon", name).0
 }
 
 /// Polls until `done` holds or five seconds pass.

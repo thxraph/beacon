@@ -48,6 +48,8 @@ pub mod stats;
 pub mod store;
 pub mod symgraph;
 pub mod taskpack;
+#[cfg(test)]
+mod test_folder;
 pub mod trace;
 pub mod transcript;
 pub mod tsconfig;

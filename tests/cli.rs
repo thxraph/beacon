@@ -55,8 +55,7 @@ fn the_build_script_watches_the_reflogs() {
 
 #[test]
 fn index_then_status_in_a_repo() {
-    let dir = std::env::temp_dir().join(format!("beacon-cli-{}-index", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::folder("cli", "index").0;
     let (repo, home) = (dir.join("repo"), dir.join("home"));
     let _guard = Guard(home.clone());
     std::fs::create_dir_all(&repo).unwrap();
@@ -125,8 +124,7 @@ export const answer = 42;
 
 #[test]
 fn status_outside_a_repo_fails() {
-    let dir = std::env::temp_dir().join(format!("beacon-cli-{}-norepo", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::folder("cli", "norepo").0;
     let out = common::beacon(&dir, &dir.join("home"), &["status"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
@@ -139,8 +137,7 @@ fn status_outside_a_repo_fails() {
 // Outside a worktree, so it fails after parsing and before any daemon is started.
 #[test]
 fn locate_with_options_parses() {
-    let dir = std::env::temp_dir().join(format!("beacon-cli-{}-locate", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::folder("cli", "locate").0;
     let home = dir.join("home");
     let out = common::beacon(
         &dir,
@@ -168,8 +165,7 @@ fn run_without_command_is_a_usage_error() {
 
 #[test]
 fn status_sizes_prints_each_table_of_the_index_file() {
-    let dir = std::env::temp_dir().join(format!("beacon-cli-{}-sizes", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::folder("cli", "sizes").0;
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let out = common::beacon(&dir, &home, &["status", "--sizes"]);
@@ -314,4 +310,64 @@ fn a_closed_stdout_ends_a_command_quietly() {
     assert!(!err.contains("panicked"), "{err}");
     assert!(err.is_empty(), "{err}");
     assert_eq!(done.status.code(), Some(141));
+}
+
+/// Decision 0066: a test's shared folder goes when its test ends, and the sweep at a test
+/// binary's start removes only folders `common::folder` names whose process is gone.
+#[test]
+fn test_folders_go_at_their_tests_end_and_the_sweep_takes_only_dead_runs() {
+    // Each test runs on its own thread; the folder goes when that thread ends.
+    let dir = std::thread::spawn(|| common::folder("cli", "ends").0)
+        .join()
+        .unwrap();
+    assert!(!dir.exists(), "{dir:?}");
+
+    assert_eq!(common::run_pid("beacon-hook-123-gate"), Some(123));
+    assert_eq!(common::run_pid("beacon-extractor-safety-9-a-b"), Some(9));
+    for other in [
+        "beacon-page-123456",
+        "beacon-state-v1-123",
+        "beacon-ops-keep-123",
+        "beacon-hook-123",
+        "beacon-123-x",
+        "beacon-Hook-1-x",
+        "beacon-hook--1-x",
+        "shop-hook-1-x",
+    ] {
+        assert_eq!(common::run_pid(other), None, "{other}");
+    }
+
+    let mut ended = Command::new(common::exe())
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    ended.wait().unwrap();
+    let mut running = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let temp = std::env::temp_dir();
+    let dead = temp.join(format!("beacon-cli-{}-swept", ended.id()));
+    let live = temp.join(format!("beacon-cli-{}-kept", running.id()));
+    let file = temp.join(format!("beacon-cli-{}-file", ended.id()));
+    let mine = common::folder("cli", "mine").0;
+    for d in [&dead, &live] {
+        std::fs::create_dir_all(d.join("home")).unwrap();
+    }
+    std::fs::write(&file, "").unwrap();
+    common::sweep();
+    let live_kept = live.exists();
+    let file_kept = file.exists();
+    let _ = std::fs::remove_dir_all(&live);
+    let _ = std::fs::remove_file(&file);
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(live_kept && file_kept && mine.exists());
+    // Unless the ended process's pid was taken again meanwhile.
+    if beacon::daemon::spawn::is_gone(ended.id()) {
+        assert!(!dead.exists(), "{dead:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dead);
 }
