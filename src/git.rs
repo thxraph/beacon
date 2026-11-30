@@ -159,13 +159,33 @@ impl std::error::Error for BadRev {}
 /// files as [`head_files`] gives them; [`BadRev`] when it names no commit.
 pub fn rev_files(c: &Checkout, rev: &str) -> Result<(String, Vec<(String, Hash)>)> {
     let repo = open(c)?;
-    let commit = repo
+    let commit = commit_of(&repo, c, rev)?;
+    Ok((commit.id.to_string(), tree_files(&commit.tree()?)?))
+}
+
+/// `HEAD`'s commit (`None` when it has none yet) and the commit `base` names, each as a full hex
+/// id, as [`head_id`] and [`rev_files`] give them, without reading a tree.
+pub fn commit_ids(c: &Checkout, base: Option<&str>) -> Result<(Option<String>, Option<String>)> {
+    let repo = open(c)?;
+    let head = match repo.head()?.is_unborn() {
+        true => None,
+        false => Some(repo.head_id()?.to_string()),
+    };
+    let base = match base {
+        Some(rev) => Some(commit_of(&repo, c, rev)?.id.to_string()),
+        None => None,
+    };
+    Ok((head, base))
+}
+
+/// The commit `rev` names; [`BadRev`] when it names none.
+fn commit_of<'r>(repo: &'r gix::Repository, c: &Checkout, rev: &str) -> Result<gix::Commit<'r>> {
+    Ok(repo
         .rev_parse_single(rev)
         .ok()
         .and_then(|id| id.object().ok())
         .and_then(|o| o.peel_to_commit().ok())
-        .ok_or_else(|| BadRev(format!("{rev:?} names no commit in {}", c.root)))?;
-    Ok((commit.id.to_string(), tree_files(&commit.tree()?)?))
+        .ok_or_else(|| BadRev(format!("{rev:?} names no commit in {}", c.root)))?)
 }
 
 /// A tree's regular files with their blob hashes, in path order.

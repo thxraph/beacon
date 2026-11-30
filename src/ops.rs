@@ -53,6 +53,9 @@ const UNFOLLOWABLE: &str =
 /// The most repos the error for a folder holding several served repos names.
 const NAMED: usize = 8;
 
+/// The most finished `impact --changed` answers kept, over all worktrees (decision 0055).
+const CHANGED_ANSWERS: usize = 32;
+
 pub struct Ops {
     home: PathBuf,
     /// Opened on the first request, so a daemon that lost the race to bind its socket never
@@ -177,6 +180,22 @@ pub(crate) struct Inner {
     /// Per worktree root: its code files for `hint` and `brief`, with the key of the `Cached`
     /// entry they were worked out under.
     codes: HashMap<String, (u64, Arc<crate::hint::Code>)>,
+    /// The last `CHANGED_ANSWERS` finished `impact --changed` answers, most recently used last,
+    /// each as its text: a `Value` takes 9 to 10 times as much memory (decision 0055).
+    changed: Vec<(ChangedKey, Arc<str>)>,
+}
+
+/// What decides an `impact --changed` answer (decision 0055): the worktree, its `Cached` key
+/// after the call's own refresh (its profile, and every path of its view with its content and
+/// indexed state), `HEAD`'s commit, the base's commit, and the call's options.
+#[derive(PartialEq)]
+struct ChangedKey {
+    root: String,
+    view: u64,
+    head: Option<String>,
+    base: Option<String>,
+    target: crate::impact::Target,
+    json: bool,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
@@ -887,16 +906,35 @@ impl Ops {
                 let t: crate::impact::Target = serde_json::from_value(params)?;
                 // The uncommitted change is asked about right after an edit: no window, and its
                 // new files are looked for.
-                let (repo, _) = if t.target.trim() == crate::impact::CHANGED {
+                let changed = t.target.trim() == crate::impact::CHANGED;
+                let (repo, _) = if changed {
                     inner.setup_walked(home, &checkout)?
                 } else {
                     inner.setup(home, &checkout, Some(self.window))?
                 };
                 inner.prune_later(&checkout);
+                // The same question about the same state gets the answer worked out for it
+                // last time (decision 0055).
+                let key = changed
+                    .then(|| inner.changed_key(&checkout, &t, json))
+                    .flatten();
+                let mut lap = crate::trace::Lap::start();
+                if let Some(kept) = key.as_ref().and_then(|k| inner.changed_answer(k)) {
+                    // The answer is rebuilt from its text after the store's lock is released.
+                    drop(guard);
+                    let answer = if json {
+                        serde_json::from_str(&kept)?
+                    } else {
+                        Value::String(kept.to_string())
+                    };
+                    crate::trace::add("cached", 1);
+                    lap.lap("changed");
+                    return Ok(answer);
+                }
                 let graphs = inner.graphs(&checkout)?;
                 let store = &inner.store;
-                if json {
-                    return crate::impact::changed_json(
+                let answer = if json {
+                    crate::impact::changed_json(
                         store,
                         &checkout,
                         &repo,
@@ -904,16 +942,33 @@ impl Ops {
                         &graphs.import,
                         &mut || graphs.symbols(store, &checkout),
                         &t,
-                    );
+                    )?
+                } else {
+                    Value::String(crate::impact::impact_with(
+                        store,
+                        &checkout,
+                        &repo,
+                        &graphs.import,
+                        &mut || graphs.symbols(store, &checkout),
+                        &t,
+                    )?)
+                };
+                if let Some(key) = key {
+                    crate::trace::add("cached", 0);
+                    lap.lap("changed");
+                    // Kept only when `HEAD` and the base did not move while it was worked out:
+                    // an answer against a later commit must not be served under the key of the
+                    // earlier one, which a reset can bring back (decision 0055).
+                    let ids = git::commit_ids(&checkout, t.base.as_deref());
+                    if matches!(ids, Ok((head, base)) if head == key.head && base == key.base) {
+                        let text = match &answer {
+                            Value::String(s) => Arc::from(s.as_str()),
+                            _ => Arc::from(answer.to_string()),
+                        };
+                        inner.keep_changed(key, text);
+                    }
                 }
-                crate::impact::impact_with(
-                    store,
-                    &checkout,
-                    &repo,
-                    &graphs.import,
-                    &mut || graphs.symbols(store, &checkout),
-                    &t,
-                )?
+                return Ok(answer);
             }
             _ => bail!("unknown method {method}"),
         };
@@ -940,7 +995,49 @@ impl Inner {
             next_key: 1,
             indexed_at: HashMap::new(),
             codes: HashMap::new(),
+            changed: Vec::new(),
         })
+    }
+
+    /// The key of the worktree's `impact --changed` answer to `t` now. Call after its refresh.
+    /// `None` when `HEAD` or the base cannot be read: the answer is then worked out, and says
+    /// why.
+    fn changed_key(
+        &self,
+        checkout: &Checkout,
+        t: &crate::impact::Target,
+        json: bool,
+    ) -> Option<ChangedKey> {
+        let view = self.repos.get(&checkout.root)?.key;
+        let (head, base) = git::commit_ids(checkout, t.base.as_deref()).ok()?;
+        Some(ChangedKey {
+            root: checkout.root.clone(),
+            view,
+            head,
+            base,
+            target: t.clone(),
+            json,
+        })
+    }
+
+    /// The text of the `impact --changed` answer kept under `key`, now the most recently used.
+    fn changed_answer(&mut self, key: &ChangedKey) -> Option<Arc<str>> {
+        let i = self.changed.iter().position(|(k, _)| k == key)?;
+        let entry = self.changed.remove(i);
+        let answer = entry.1.clone();
+        self.changed.push(entry);
+        Some(answer)
+    }
+
+    /// Keeps the text of an answer under `key`, in place of the worktree's answer to the same
+    /// options in an earlier state, and drops the least recently used past `CHANGED_ANSWERS`.
+    fn keep_changed(&mut self, key: ChangedKey, answer: Arc<str>) {
+        self.changed
+            .retain(|(k, _)| k.root != key.root || k.target != key.target || k.json != key.json);
+        self.changed.push((key, answer));
+        if self.changed.len() > CHANGED_ANSWERS {
+            self.changed.remove(0);
+        }
     }
 
     /// What is kept for the worktree's graphs under its current `Cached` key, with the import
@@ -996,6 +1093,7 @@ impl Inner {
         self.graphs.forget(root);
         self.indexed_at.remove(root);
         self.codes.remove(root);
+        self.changed.retain(|(k, _)| k.root != root);
     }
 
     /// Removes the worktree's view from the store and forgets it in memory, and out of the
@@ -1550,6 +1648,59 @@ mod tests {
         let after = kept(&ops);
         assert!(!after.contains(found.last().unwrap()), "{after:?}");
         assert_eq!(after.len(), crate::symgraph::KEEP - 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At most `CHANGED_ANSWERS` `impact --changed` answers are kept, the least recently used
+    /// goes first, a new answer to the same options replaces the earlier one, and `forget_root`
+    /// drops one worktree's answers only (decision 0055).
+    #[test]
+    fn changed_answers_are_bounded_and_least_recently_used_goes_first() {
+        let dir = std::env::temp_dir().join(format!("beacon-ops-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut inner = Inner::open(&dir, Duration::from_secs(30), Arc::default()).unwrap();
+        let key = |root: &str, view: u64, base: Option<&str>| ChangedKey {
+            root: root.to_string(),
+            view,
+            head: Some("h".into()),
+            base: None,
+            target: crate::impact::Target {
+                target: crate::impact::CHANGED.into(),
+                base: base.map(String::from),
+                ..Default::default()
+            },
+            json: false,
+        };
+        let kept = |inner: &mut Inner, root: &str, view: u64, base: Option<&str>| {
+            inner
+                .changed_answer(&key(root, view, base))
+                .map(|a| a.to_string())
+        };
+        // One answer per base, in worktree `a`: the first kept is the least recently used.
+        let bases: Vec<String> = (0..CHANGED_ANSWERS).map(|i| format!("b{i}")).collect();
+        for b in &bases {
+            inner.keep_changed(key("a", 1, Some(b)), Arc::from(b.as_str()));
+        }
+        assert_eq!(inner.changed.len(), CHANGED_ANSWERS);
+        // A hit makes `b0` the most recently used, so the next answer pushes `b1` out.
+        assert_eq!(kept(&mut inner, "a", 1, Some("b0")).as_deref(), Some("b0"));
+        inner.keep_changed(key("b", 1, None), Arc::from("b"));
+        assert_eq!(inner.changed.len(), CHANGED_ANSWERS);
+        assert_eq!(kept(&mut inner, "a", 1, Some("b1")), None);
+        assert_eq!(kept(&mut inner, "a", 1, Some("b0")).as_deref(), Some("b0"));
+        assert_eq!(kept(&mut inner, "a", 1, Some("b2")).as_deref(), Some("b2"));
+        // A new state of worktree `b` replaces its earlier answer to the same options.
+        inner.keep_changed(key("b", 2, None), Arc::from("b2"));
+        assert_eq!(inner.changed.len(), CHANGED_ANSWERS);
+        assert_eq!(kept(&mut inner, "b", 1, None), None);
+        assert_eq!(kept(&mut inner, "b", 2, None).as_deref(), Some("b2"));
+        // Forgetting worktree `b` leaves `a`'s answers.
+        inner.forget_root("b");
+        assert_eq!(inner.changed.len(), CHANGED_ANSWERS - 1);
+        assert!(inner.changed.iter().all(|(k, _)| k.root == "a"));
+        assert_eq!(kept(&mut inner, "a", 1, Some("b3")).as_deref(), Some("b3"));
+        drop(inner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
