@@ -5,6 +5,12 @@
 use super::{Symbol, node_text, tidy};
 use tree_sitter::{Node, Tree};
 
+/// The format of the rows the indexer writes for PHP contents, its symbols here and its
+/// imports and uses in `php_uses`, recorded per language in `index.db` (decision 0067): raise
+/// it by one with any change to them, and pin the new digest in `tests/extractor_safety.rs`
+/// (docs/adding-a-language.md).
+pub(super) const FORMAT: i64 = 1;
+
 /// Declarations at the file's level, in namespace blocks and in `if` blocks there, and the
 /// methods of the classes, interfaces, traits and enums among them. A walk with its own stack,
 /// in source order; each node carries the name of the class-like whose body holds it. Beside

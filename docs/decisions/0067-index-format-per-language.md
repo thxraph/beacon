@@ -1,0 +1,40 @@
+# 0067: Each language's extractor has a format number of its own; a change of one re-indexes that language's contents alone
+
+- **Date:** 2026-11-30
+- **Status:** accepted
+
+## Context
+
+`SCHEMA_VERSION` was the one number for everything the index stores: the shape of its tables and what every extractor writes into them. It went from 5 to 17 in eight days, almost every step one language's change, and each step dropped and rebuilt every repo's index (the largest real repo about 20 seconds) under the daemon's one lock. Branches made in parallel each raised it and collided on the value (development.md, Branches). A Rust-only fix cost a TypeScript repo a full rebuild.
+
+What a content's rows hold depends only on its content and on the extractor of its language (decision [0007](0007-what-the-indexer-stores.md)): a change to the Rust extractor makes only the rows of Rust contents stale. The rows of the other languages, the view, the worktrees and the full-text rows of every other content stay right.
+
+## Decision
+
+- **A format number per extractor.** `pub(super) const FORMAT: i64` beside each extractor: `src/index/ts.rs` (TypeScript, TSX and JavaScript, one extractor), `rust.rs`, `python.rs`, `php.rs` (each with its `*_uses.rs`), `shell.rs`, `sql.rs` and `md.rs` (Markdown sections). Each `LANGUAGES` row carries it as `format`, so the rows sharing the TypeScript extractor share its number. All start at 1.
+- **The index records them.** A table `lang_format(lang, format)` in `index.db`, one row per `LANGUAGES` row by name, holds the number the stored rows of that language were written with; a new index gets this build's numbers. `SCHEMA_VERSION` goes from 17 to 18 to add the table, the last global bump a language change needed: every index rebuilds once at the install of this version.
+- **On a difference, that language's contents alone are cleared.** At open, the store compares each row's number with this build's (`store::stale_languages`); a row without a number counts as different, so a language new in a build gets its contents read again. The indexed blobs whose `blob.lang` is the language's `stored` name or one of its extensions (contents indexed before it was a language carry the bare extension) and whose id is at most the highest id at open (a blob above was indexed by this build) are cleared in batches of 128, one transaction each (`Store::reformat_batch`): their rows of decision 0007's list (symbols, import edges, `uses` row, sections, full-text row) deleted, the blob marked not indexed with no language, lines or size, the counters of every worktree holding one moved (decision [0058](0058-change-counters-per-worktree.md)) and what is kept in memory for them dropped (`forget_blobs`, decision [0062](0062-answers-on-read-connections.md)). After the last batch this build's numbers are recorded. Nothing else is touched.
+- **In the daemon, by the first refresh, a batch per hold of the lock.** The daemon opens the store without clearing (`Store::open_deferred`); each refresh first finishes what is left (`Ops::reformat`), taking the store's lock for one batch at a time, so an answer meanwhile waits for one batch at most (about 35 ms in a release build), and then indexes as usual, off the lock (decision [0060](0060-refresh-off-the-lock.md)). The daemon's log gets one line at the end: the languages, their old and new numbers, the contents cleared and the time. A daemon stopped midway leaves the old numbers recorded, so the next one starts the clearing again from the first blob (the contents it re-indexed meanwhile are read once more). `Store::open` outside the daemon (the tests) clears everything before it returns.
+- **`beacon upgrade`** re-indexes the listed repos in the background when a language's number changed, as it does for `SCHEMA_VERSION`, saying which (`the index format of Rust moves from 1 to 2`).
+- **A forgotten bump fails a test.** `each_extractor_s_output_is_pinned_to_its_format_number` (`tests/extractor_safety.rs`) pins, per extractor, a 64-bit FNV-1a digest of the rows it writes (each symbol's columns, the import edges, the encoded `uses` row, the sections) for its fixtures in `tests/fixtures/format/`, copies of the language fixtures that no other test uses, to its number. The rows changing under the same number fails with the digest to pin and the number to raise to; the number moving with the same rows fails and says to add the case the change is about to the fixtures. Every `LANGUAGES` row must belong to a pinned extractor.
+- **`SCHEMA_VERSION` stays** for the shape of the tables, the full-text row, which contents are indexed at all, and a change of a `stored` name to one that is neither the old name nor an extension. A change to something all extractors share (`uses.rs`'s encoding, `tidy`, `MAX_DEPTH`) raises each language's number whose rows it changes (docs/adding-a-language.md).
+- Not done: `beacon status` and `doctor` do not name a language being re-indexed; the clearing ends within the first refresh after a start (0.6 s for 2,000 Rust files below), and `status` already counts the contents not yet indexed.
+
+Measured (release build on Windows, `trace_of_a_language_format_change` in `tests/speed.rs`, two runs, the first with batches of 256): the 10,000-file TypeScript repo of the other speed tests (10,000 TypeScript and 2,000 Markdown files), and a repo of 2,000 Rust and 500 TypeScript files (the same contents as 500 of the other repo's), under one home. Each round stops the daemon and lowers the index's number of Rust by one, as a build before a raise of it left the index, then times a new daemon's `beacon index` in each repo:
+
+| Round | `index` of the 10,000-file repo | `index` of the Rust repo | The clearing (daemon log) |
+| --- | --- | --- | --- |
+| No change | 0.33 s, 0.27 s; nothing indexed | 0.07 s, 0.05 s; nothing indexed | none |
+| Rust lowered, only the TypeScript repo indexed so far (no Rust content) | 0.30 s, 0.26 s; nothing indexed | | 0 contents, 12 ms, 6 ms |
+| Rust lowered, both repos indexed | 0.89 s, 0.83 s (its refresh did the clearing); nothing indexed | 0.32 s, 0.27 s; its 2,000 Rust files indexed again (260 ms, 216 ms) | 2,000 contents, 579 ms, 568 ms |
+| Previous `SCHEMA_VERSION` (every index rebuilt) | 2.4 s, 2.8 s; 12,000 contents indexed | 0.5 s, 0.8 s; 2,000 indexed | |
+
+A Rust bump thus costs about 1.1 s on this home where it cost 2.9 to 3.6 s, and nothing beyond a scan of the blob table (6 to 12 ms) to a home with no Rust; on real repos, where the largest took about 20 seconds to rebuild, the cost follows the language's share of the contents. Clearing costs more per content than indexing it: of the 570 ms, most is the full-text rows' deletion (a contentless FTS5 table writes a delete marker per row; about 0.22 ms each, measured on a copy of the index, and one `DELETE ... WHERE rowid IN (...)` per batch is no faster), the same cost the prune pays per removed blob. A batch of 128 takes about 36 ms.
+
+## Consequences
+
+- A fix to one extractor raises its number and re-indexes that language's contents; other languages, and repos without the language, pay nothing but a scan of the blob table at the first refresh. Branches that change different languages no longer collide; two that change the same language still do, on that language's number.
+- Adding a language needs no `SCHEMA_VERSION` bump: its row has no recorded number, so its contents, indexed as text only under their extension, are read again.
+- The digest test fails for a change of the fixtures under `tests/fixtures/format/` too; that folder only grows, by the case a change is about, and is pinned again with the number.
+- A clearing in progress is visible to answers as contents not indexed yet, as during a first index; the refresh that clears re-indexes the same worktree's contents at once, and other worktrees' at their next refresh, since their counters moved.
+- Contents that a refresh re-indexed while a clearing stopped midway are cleared again by the next daemon's: wasted work, never stale rows.

@@ -577,6 +577,21 @@ impl Ops {
         Ok(held)
     }
 
+    /// Clears what is left of the contents indexed under another format of their language than
+    /// this build's (decision 0067), one batch per hold of the store's lock, so that an answer
+    /// meanwhile waits for one batch at most; the end is written to `daemon.log`.
+    fn reformat<'a>(&'a self, mut held: Held<'a>) -> Result<Held<'a>> {
+        while held.store.reformatting() {
+            if let Some(done) = held.store.reformat_batch()? {
+                crate::daemon::write_log(&self.home.join("daemon.log"), &done.to_string());
+            }
+            drop(held);
+            std::thread::yield_now();
+            held = self.lock_inner()?;
+        }
+        Ok(held)
+    }
+
     /// Begins a snapshot of the store for an answer about the worktree `root` (empty for none)
     /// on a read connection, then releases the store's lock: no write commits between the
     /// snapshot and the counters and keys it keeps (decision 0062).
@@ -813,7 +828,8 @@ impl Ops {
     /// (trace `walk=index`); a walk due by age queued instead is `walk=later`. Returns the lock
     /// and what `beacon index` prints; `None`, the lock released, when the worktree was
     /// forgotten or its stored view changed while it ran, so nothing stale was written and the
-    /// caller starts again, or stops when the repo is no longer served.
+    /// caller starts again, or stops when the repo is no longer served. Contents indexed under
+    /// another format of their language are cleared first (`reformat`).
     fn refresh<'a>(
         &'a self,
         mut held: Held<'a>,
@@ -822,6 +838,7 @@ impl Ops {
         how: Fresh,
     ) -> Result<Option<(Held<'a>, String)>> {
         let mut lap = crate::trace::Lap::start();
+        held = self.reformat(held)?;
         let root = &checkout.root;
         let never = |p: &str| loaded.is_some_and(|l| l.never_indexed(p));
         // The schema source is read through the view whatever `never_index` says.
@@ -1652,7 +1669,9 @@ fn changed_key(
 impl Inner {
     fn open(home: &Path, walk_every: Duration, later: Arc<Later>) -> Result<Inner> {
         Ok(Inner {
-            store: Store::open(&home.join("index.db"))?,
+            // The contents of a language whose format changed are cleared by the first
+            // refresh, batch by batch (`Ops::reformat`).
+            store: Store::open_deferred(&home.join("index.db"))?,
             worktrees: HashMap::new(),
             walk_every,
             later,

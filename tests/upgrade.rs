@@ -287,7 +287,7 @@ fn a_dry_run_changes_nothing_and_the_run_backs_up_state_and_reindexes() {
     assert_eq!((v, x), (0, 7));
     assert!(
         stdout.contains(
-            "the index format moves from 1 to 17: started re-indexing 1 listed repos in the \
+            "the index format moves from 1 to 18: started re-indexing 1 listed repos in the \
              background"
         ),
         "{stdout}"
@@ -303,6 +303,79 @@ fn a_dry_run_changes_nothing_and_the_run_backs_up_state_and_reindexes() {
             break;
         }
         assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Decision 0067: an index written under another format of one language than this build's
+/// re-indexes in the background after the upgrade, that language's contents alone.
+#[test]
+fn a_changed_language_format_reindexes_that_language_after_the_upgrade() {
+    let s = Scratch::new("lang-format");
+    let installed = s.installed();
+    copy_exe(&installed, 3600);
+    let _guard = Guard(s.home.clone());
+    let repo = s.dir.join("repo");
+    common::init(&repo);
+    common::write(&repo, "src/app.ts", "export function run() {}\n");
+    common::write(&repo, "src/lib.rs", "pub fn go() {}\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let out = s.run(&installed, &["repo", "add", repo.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(s.run(&installed, &["daemon", "--stop"]).status.success());
+    // As an index from a build before Rust's number was raised.
+    let conn = rusqlite::Connection::open(s.home.join("index.db")).unwrap();
+    let rust: i64 = conn
+        .query_row(
+            "SELECT format FROM lang_format WHERE lang = 'Rust'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "UPDATE lang_format SET format = ?1 WHERE lang = 'Rust'",
+        [rust - 1],
+    )
+    .unwrap();
+    drop(conn);
+    let why = format!("the index format of Rust moves from {} to {rust}", rust - 1);
+
+    let out = s.upgrade(&["--dry-run"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout.contains(&format!(
+            "- re-index the 1 listed repos in the background ({why})"
+        )),
+        "{stdout}"
+    );
+
+    let out = s.upgrade(&[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout.contains(&format!(
+            "{why}: started re-indexing 1 listed repos in the background"
+        )),
+        "{stdout}"
+    );
+    // The new daemon clears the one Rust content and indexes it again.
+    let cleared = format!(
+        "the index format of Rust moved from {} to {rust}: cleared 1 indexed contents",
+        rust - 1
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let log = std::fs::read_to_string(s.home.join("daemon.log")).unwrap_or_default();
+        let mut c = s.cmd(&installed, &["status"]);
+        c.current_dir(&repo);
+        let out = common::spawn_copy(&mut c).wait_with_output().unwrap();
+        let status = text(&out.stdout);
+        if log.contains(&cleared) && status.contains("symbols: 2") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}\n{log}");
         std::thread::sleep(Duration::from_millis(200));
     }
 }

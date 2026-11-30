@@ -29,7 +29,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `examples/daemon_client.rs`: a short-lived client that `tests/daemon.rs` runs; with `--wait`, it waits on stdin before and after, so a test can put it in a job.
 - `tests/daemon.rs`: daemon lifecycle, protocol and client tests.
 - `tests/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
-- `tests/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold.
+- `tests/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold, and a change of one language's format number.
 
 ## Index store, state file and sync
 
@@ -69,7 +69,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 - `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
 - `tests/index_size.rs`: ignored; builds a generated corpus and prints the index file's size per table and the text stage's times.
-- `tests/extractor_safety.rs`: every fixture through `index::check`, and each grammar's deep nesting at 3,000, 6,000 and 20,000 levels: no crash, linear time, the text row only (the depth limit); a new language adds its fixtures and deep cases here.
+- `tests/extractor_safety.rs`: every fixture through `index::check`, and each grammar's deep nesting at 3,000, 6,000 and 20,000 levels: no crash, linear time, the text row only (the depth limit); a new language adds its fixtures and deep cases here. Each extractor's output on `tests/fixtures/format/` pinned to its format number (decision 0067).
 
 ### Fixtures
 
@@ -82,6 +82,9 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/fixtures/uses.php`: the synthetic PHP file of the PHP imports and uses golden test (every `use` form, names in every position, includes, declarations).
 - `tests/fixtures/sample.sh`: the synthetic shell script of the Shell golden test (both definition forms, docs, heredoc, `case`, nested functions).
 - `tests/fixtures/md/`: synthetic Markdown files (`guide.md`, `plain.md`, `empty.md`) for the splitter and docs tests in `tests/docs.rs`.
+- `tests/fixtures/format/`: copies of the language fixtures above, which no other test uses, whose extraction `tests/extractor_safety.rs` pins to each extractor's format number (decision 0067); they only grow, by the case an extractor change is about.
+- `tests/fixtures/format/sample.rs`: the frozen copy of `tests/fixtures/sample.rs` for the Rust extractor's golden output.
+- `tests/fixtures/format/uses.rs`: the frozen copy of `tests/fixtures/uses.rs` for the Rust extractor's golden output.
 
 ## Imports, symbol graph and impact
 
