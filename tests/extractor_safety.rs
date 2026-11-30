@@ -464,42 +464,42 @@ const GOLDEN: &[Golden] = &[
             "uses.tsx",
         ],
         format: 1,
-        digest: "9d40bcb32590556b",
+        digest: "5438b922cfda2a3e",
     },
     Golden {
         languages: &["Rust"],
         module: "src/index/rust.rs",
         fixtures: &["sample.rs", "uses.rs"],
         format: 1,
-        digest: "e036c3f6cb96c599",
+        digest: "a61a2ae4db9745d9",
     },
     Golden {
         languages: &["Python"],
         module: "src/index/python.rs",
         fixtures: &["sample.py", "uses.py"],
         format: 1,
-        digest: "be12773a79a642e5",
+        digest: "60f4eea2ff7b3aaf",
     },
     Golden {
         languages: &["PHP"],
         module: "src/index/php.rs",
         fixtures: &["sample.php", "uses.php"],
         format: 1,
-        digest: "eec402417f20c75e",
+        digest: "5a2a28560d7a2616",
     },
     Golden {
         languages: &["Shell"],
         module: "src/index/shell.rs",
         fixtures: &["sample.sh"],
         format: 1,
-        digest: "8021a90a54aba0af",
+        digest: "37a1e594cc02bf38",
     },
     Golden {
         languages: &["SQL"],
         module: "src/index/sql.rs",
         fixtures: &["sample.sql"],
         format: 1,
-        digest: "708c7373e0264305",
+        digest: "9a43932209800b0d",
     },
     Golden {
         languages: &["Markdown"],
@@ -518,7 +518,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// The rows the indexer writes from `name`'s extraction, one per line, the columns of each
-/// split by U+001F: symbols, import edges, the `uses` row and Markdown sections.
+/// split by U+001F: symbols, import edges, the `uses` row and Markdown sections. Text is written
+/// raw, a missing parent or doc as U+0000: Debug's escapes follow the standard library's
+/// Unicode tables, which change between Rust releases (audit 31 F2).
 fn rows(name: &str, src: &str) -> String {
     let got = Extractor::default().extract(name, src.as_bytes());
     let mut out = format!("file {name}\n");
@@ -526,12 +528,12 @@ fn rows(name: &str, src: &str) -> String {
         let line = [
             s.name.clone(),
             s.kind.to_string(),
-            format!("{:?}", s.parent),
+            s.parent.as_deref().unwrap_or("\u{0}").to_string(),
             s.signature.clone(),
             s.start_line.to_string(),
             s.end_line.to_string(),
             s.exported.to_string(),
-            format!("{:?}", s.doc),
+            s.doc.as_deref().unwrap_or("\u{0}").to_string(),
         ];
         out.push_str(&format!("symbol {}\n", line.join("\u{1f}")));
     }
