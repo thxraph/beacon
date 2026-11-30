@@ -78,6 +78,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests (`uses.ts`, `uses.tsx`: every binding, export and use form; `this_uses.ts`: uses through `this`, `super` and a class's name).
 - `tests/fixtures/sample.rs`: the synthetic Rust sample for the Rust golden test (every item kind, `impl`, `trait`, nested modules).
 - `tests/fixtures/uses.rs`: the synthetic Rust module of the Rust imports and uses golden test (every `use` form, `mod`, `extern crate`, paths, macros, `#[cfg(test)]`).
+- `tests/fixtures/self_uses.rs`: the synthetic Rust module of the uses through `self` and `Self` golden test (decision 0069).
 - `tests/fixtures/sample.py`: the synthetic Python sample for the Python golden test.
 - `tests/fixtures/uses.py`: the synthetic Python sample of every import and use form, for `tests/python_imports.rs`.
 - `tests/fixtures/sample.php`: the synthetic PHP sample for the PHP golden test (inline HTML, namespace, every class-like, each visibility, a closure, an anonymous class, a syntax error).
@@ -87,6 +88,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/fixtures/format/`: copies of the language fixtures above, which no other test uses, whose extraction `tests/extractor_safety.rs` pins to each extractor's format number (decision 0067); they only grow, by the case an extractor change is about.
 - `tests/fixtures/format/sample.rs`: the frozen copy of `tests/fixtures/sample.rs` for the Rust extractor's golden output.
 - `tests/fixtures/format/uses.rs`: the frozen copy of `tests/fixtures/uses.rs` for the Rust extractor's golden output.
+- `tests/fixtures/format/self_uses.rs`: the frozen copy of `tests/fixtures/self_uses.rs` for the Rust extractor's golden output.
 
 ## Imports, symbol graph and impact
 

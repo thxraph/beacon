@@ -4,10 +4,15 @@
 //! `use` declarations with a visibility as exports, per symbol the names it refers to, and its
 //! `#[cfg(test)]` items. A path's specifier is cut after the item it names: the first segment
 //! after its root that starts with an uppercase letter (`crate::a::Kind::A` names `Kind`), else
-//! its last; whether that last segment is a module or an item is the resolver's to say.
+//! its last; whether that last segment is a module or an item is the resolver's to say. A use
+//! keeps the segment after that item as its member (`crate::a::Kind::new` is `crate::a::Kind`
+//! with member `new`). Inside an item of an `impl` or `trait` block, `self.m()`, `Self::m` and
+//! `<Self as Trait>::m` are uses of the member `m` of the receiver (`uses::RECEIVER`), and the
+//! items of an `impl` whose type is a path get a binding of it named by the receiver (decision
+//! 0069).
 
 use super::rust::{self, last_segment};
-use super::uses::{Binding, Export, Use, Uses};
+use super::uses::{Binding, Export, RECEIVER, Use, Uses};
 use super::{Extracted, Symbol, node_text};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -77,6 +82,7 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         refs: Vec::new(),
         declared: HashMap::new(),
         glob: false,
+        impl_paths: Vec::new(),
     };
     w.walk(tree.root_node());
     let mut uses = w.finish();
@@ -121,6 +127,8 @@ enum Ref {
     /// explicit binding gives it (`#[derive(Kind)]` after `use a::Kind`), never through a glob
     /// or as an item of the file (fifth audit V6).
     Bound(String),
+    /// A member of the receiver of an `impl` or `trait` item: `self.m()`, `Self::m`.
+    Receiver(String),
 }
 
 /// Where a node sits.
@@ -142,6 +150,13 @@ struct Cx {
     /// Whether it is an item directly in such a body: not seen by its plain name around it
     /// (fifth audit V10).
     in_items: bool,
+    /// Whether it is the body of an `impl` or `trait` at item level.
+    impl_body: bool,
+    /// Whether it is an item directly in such a body.
+    in_impl: bool,
+    /// Whether `self` and `Self` stand for the type of the `impl` or `trait` block holding its
+    /// owner: in an item of such a block, outside a nested function, `impl`, `trait` or module.
+    receiver: bool,
 }
 
 /// A name declared inside a symbol: the bytes where it hides a use of that name, and whether it
@@ -170,6 +185,9 @@ struct Walk<'s> {
     declared: HashMap<Option<u32>, HashMap<String, Vec<Declared>>>,
     /// Whether a glob import other than of the file's own module could give any name.
     glob: bool,
+    /// The items (by position) of an `impl` whose type is written as a path (`impl api::User`),
+    /// with the path's segments and the inline modules it is written in.
+    impl_paths: Vec<(u32, Vec<String>, Rc<Vec<String>>)>,
 }
 
 /// A node's named children with their field names.
@@ -267,6 +285,22 @@ fn item_at(segs: &[String]) -> usize {
         .map_or(segs.len().saturating_sub(1), |(i, _)| i)
 }
 
+/// The segments of an `impl`'s type written as a path of two or more segments (`api::User`,
+/// `crate::shop::Cart<T>`), its generics and references aside; `None` for any other type.
+fn impl_path(mut ty: Node, src: &[u8]) -> Option<Vec<String>> {
+    while matches!(
+        ty.kind(),
+        "generic_type" | "reference_type" | "pointer_type"
+    ) && let Some(inner) = ty.child_by_field_name("type")
+    {
+        ty = inner;
+    }
+    if ty.kind() != "scoped_type_identifier" {
+        return None;
+    }
+    segments(ty, src).filter(|s| s.len() > 1)
+}
+
 impl Walk<'_> {
     fn text(&self, node: Node) -> String {
         node_text(self.src, node)
@@ -326,11 +360,15 @@ impl Walk<'_> {
             sees: (0, 0),
             items_body: false,
             in_items: false,
+            impl_body: false,
+            in_impl: false,
+            receiver: false,
         };
         let mut stack: Vec<(Node, Cx)> = vec![(root, top)];
         while let Some((node, mut cx)) = stack.pop() {
             if let Some(&k) = self.owners.get(&node.id()) {
                 cx.owner = Some(k);
+                cx.receiver = cx.in_impl;
             }
             let kind = node.kind();
             match kind {
@@ -386,6 +424,7 @@ impl Walk<'_> {
                     if !self.reference(node, &cx) {
                         // Not a plain path: its prefix holds the names (`Vec::<T>::new`).
                         if let Some(p) = node.child_by_field_name("path") {
+                            self.qualified(node, p, &cx);
                             stack.push((p, cx.clone()));
                         }
                     }
@@ -396,9 +435,21 @@ impl Walk<'_> {
                     if kind == "block" {
                         cx.in_body = true;
                     }
+                    // `self.m()` and `self.m::<T>()`.
+                    if kind == "call_expression" && cx.receiver {
+                        self.receiver_call(node, &cx);
+                    }
                     let mut inner = cx.clone();
                     inner.in_items = kind == "declaration_list" && cx.items_body;
+                    inner.in_impl = kind == "declaration_list" && cx.impl_body;
                     inner.items_body = false;
+                    inner.impl_body = false;
+                    // A nested function, `impl`, `trait` or module has its own `self` or none.
+                    if matches!(kind, "impl_item" | "trait_item" | "mod_item")
+                        || (kind == "function_item" && !symbol)
+                    {
+                        inner.receiver = false;
+                    }
                     if SCOPES.contains(&kind) {
                         // An `if let` binds for its block (and the later conditions of a let
                         // chain), not for its `else` (fifth audit V4).
@@ -420,12 +471,24 @@ impl Walk<'_> {
                     if kind == "impl_item"
                         && let Some(ty) = node.child_by_field_name("type")
                     {
+                        let segs = impl_path(ty, self.src);
                         let ty = last_segment(ty, self.src);
                         let here = cx.mods.last().map(String::as_str);
                         if let Some(k) = self.symbols.iter().position(|s| {
                             s.name == ty && s.parent.as_deref() == here && s.kind != "method"
                         }) {
                             inner.owner = Some(k as u32);
+                        }
+                        // The items of an `impl` of a path, at item level: their type is the
+                        // path's, not whatever its last segment names in the file.
+                        if let Some(segs) = segs.filter(|_| !cx.in_body)
+                            && let Some(body) = node.child_by_field_name("body")
+                        {
+                            for (_, item) in kids(body) {
+                                if let Some(&k) = self.owners.get(&item.id()) {
+                                    self.impl_paths.push((k, segs.clone(), cx.mods.clone()));
+                                }
+                            }
                         }
                     }
                     let generics = self.generics(node, inner.owner);
@@ -435,6 +498,9 @@ impl Walk<'_> {
                         let mut c = inner.clone();
                         c.items_body = field == Some("body")
                             && matches!(kind, "impl_item" | "trait_item" | "mod_item");
+                        c.impl_body = field == Some("body")
+                            && matches!(kind, "impl_item" | "trait_item")
+                            && !cx.in_body;
                         match child.kind() {
                             // The paths in an outer attribute are uses of the item it is on,
                             // its sibling in the tree (fifth audit V6).
@@ -555,6 +621,9 @@ impl Walk<'_> {
             sees: (0, 0),
             items_body: false,
             in_items: false,
+            impl_body: false,
+            in_impl: false,
+            receiver: false,
         };
         for n in rest {
             self.walk_with(n, &cx);
@@ -587,6 +656,57 @@ impl Walk<'_> {
         }
     }
 
+    /// `self.m(…)` or `self.m::<T>(…)`, the call `call`: a use of the receiver's member `m`. A
+    /// field read (`self.x`) and a call of a field (`(self.f)()`) are none.
+    fn receiver_call(&mut self, call: Node, cx: &Cx) {
+        let Some(mut f) = call.child_by_field_name("function") else {
+            return;
+        };
+        if f.kind() == "generic_function" {
+            match f.child_by_field_name("function") {
+                Some(g) => f = g,
+                None => return,
+            }
+        }
+        if f.kind() == "field_expression"
+            && f.child_by_field_name("value")
+                .is_some_and(|v| v.kind() == "self")
+            && let Some(m) = f.child_by_field_name("field")
+            && m.kind() == "field_identifier"
+        {
+            let member = self.text(m);
+            self.refs
+                .push((cx.owner, call.start_byte(), Ref::Receiver(member)));
+        }
+    }
+
+    /// `<T as Trait>::m` and `<T>::m`, the path `node` whose prefix `path` is no plain path: a
+    /// use of `T` with member `m`, of the receiver's member for `Self`.
+    fn qualified(&mut self, node: Node, path: Node, cx: &Cx) {
+        if path.kind() != "bracketed_type" {
+            return;
+        }
+        let (Some(name), Some(inner)) = (node.child_by_field_name("name"), path.named_child(0))
+        else {
+            return;
+        };
+        let ty = match inner.kind() {
+            "qualified_type" => match inner.child_by_field_name("type") {
+                Some(t) => t,
+                None => return,
+            },
+            _ => inner,
+        };
+        let Some(mut segs) = segments(ty, self.src) else {
+            return;
+        };
+        if segs.is_empty() {
+            return;
+        }
+        segs.push(self.text(name));
+        self.path(segs, node.start_byte(), cx);
+    }
+
     /// Records a plain name or path at `node` as a reference; false when it is no plain path.
     fn reference(&mut self, node: Node, cx: &Cx) -> bool {
         let Some(segs) = segments(node, self.src) else {
@@ -613,6 +733,7 @@ impl Walk<'_> {
             return;
         }
         let r = match segs[0].as_str() {
+            "Self" if cx.receiver => Ref::Receiver(segs[1].clone()),
             "Self" => return,
             "crate" | "self" | "super" | "" => Ref::Rooted(normalize(segs, &cx.mods)),
             _ => Ref::Path(segs),
@@ -672,7 +793,21 @@ impl Walk<'_> {
                     }
                     j += 2;
                 }
-                if !after_dot && attribute && segs.len() == 1 && k.kind() == "identifier" {
+                // `self.m(…)` in a macro's arguments.
+                if after_dot
+                    && cx.receiver
+                    && segs.len() == 1
+                    && k.kind() == "identifier"
+                    && i >= 2
+                    && all[i - 2].kind() == "self"
+                    && all.get(i + 1).is_some_and(|n| {
+                        n.kind() == "token_tree" && self.src.get(n.start_byte()) == Some(&b'(')
+                    })
+                {
+                    let member = segs.into_iter().next().unwrap_or_default();
+                    self.refs
+                        .push((cx.owner, k.start_byte(), Ref::Receiver(member)));
+                } else if !after_dot && attribute && segs.len() == 1 && k.kind() == "identifier" {
                     let word = segs.into_iter().next().unwrap_or_default();
                     self.refs.push((cx.owner, k.start_byte(), Ref::Bound(word)));
                 } else if !after_dot {
@@ -895,6 +1030,16 @@ impl Walk<'_> {
             {
                 continue;
             }
+            if let Ref::Receiver(m) = r {
+                if owner.is_some() {
+                    out.push(Use {
+                        owner,
+                        name: RECEIVER.into(),
+                        member: Some(m),
+                    });
+                }
+                continue;
+            }
             let segs = match r {
                 Ref::Name(n) | Ref::Bound(n) => {
                     let itself = owner.is_some_and(|k| {
@@ -940,6 +1085,7 @@ impl Walk<'_> {
                     Some(s) => s,
                     None => continue,
                 },
+                Ref::Receiver(_) => continue,
             };
             let at = item_at(&segs);
             let spec = segs[..=at].join("::");
@@ -949,7 +1095,50 @@ impl Walk<'_> {
             out.push(Use {
                 owner,
                 name: spec,
-                member: None,
+                member: segs.get(at + 1).cloned(),
+            });
+        }
+        // The type of each item of an `impl` of a path: a binding of the path named by the
+        // receiver, owned by the item. A path from a name the file binds goes through that
+        // binding's specifier; one from an inline module of the file is left to the item's
+        // parent, as before.
+        for (k, segs, mods) in std::mem::take(&mut self.impl_paths) {
+            let head = segs[0].as_str();
+            let full = match head {
+                "crate" | "self" | "super" | "" => normalize(segs, &mods),
+                _ if self
+                    .symbols
+                    .iter()
+                    .any(|s| s.kind == "module" && s.name == head) =>
+                {
+                    continue;
+                }
+                _ => match self
+                    .uses
+                    .bindings
+                    .iter()
+                    .find(|b| b.owner.is_none() && b.local == head)
+                {
+                    Some(b) => b
+                        .spec
+                        .split("::")
+                        .map(String::from)
+                        .chain(segs[1..].iter().cloned())
+                        .collect(),
+                    None => segs,
+                },
+            };
+            let Some(full) = self.unalias(full) else {
+                continue;
+            };
+            let at = item_at(&full);
+            let spec = full[..=at].join("::");
+            self.edge(&spec);
+            self.uses.bindings.push(Binding {
+                local: RECEIVER.into(),
+                imported: full[at].clone(),
+                spec,
+                owner: Some(k),
             });
         }
         out.sort();

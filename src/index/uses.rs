@@ -50,6 +50,13 @@ pub struct Uses {
 /// `#[cfg(test)] mod tests;` names is.
 pub const WHOLE_FILE: u32 = u32::MAX;
 
+/// The name of a use whose member is read from the receiver of the method holding it (Rust's
+/// `self.m()` and `Self::m()`, Python's `self.m` and `cls.m`, PHP's `$this->m()`, `self::m()`
+/// and `static::m()`): the symbol graph reaches the items of that member of the owner's class
+/// or type, never through a binding (decision 0069). As the local name of a binding owned by a
+/// Rust `impl` item, the type that `impl` is for, written as a path (`impl api::User`).
+pub const RECEIVER: &str = "Self";
+
 /// The first byte of an encoded row.
 const VERSION: u8 = 3;
 

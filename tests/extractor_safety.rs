@@ -469,9 +469,9 @@ const GOLDEN: &[Golden] = &[
     Golden {
         languages: &["Rust"],
         module: "src/index/rust.rs",
-        fixtures: &["sample.rs", "uses.rs"],
-        format: 1,
-        digest: "a61a2ae4db9745d9",
+        fixtures: &["sample.rs", "uses.rs", "self_uses.rs"],
+        format: 2,
+        digest: "28335b0d889d4bac",
     },
     Golden {
         languages: &["Python"],

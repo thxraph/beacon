@@ -9,7 +9,7 @@ use tree_sitter::{Node, Tree};
 /// imports and uses in `rust_uses`, recorded per language in `index.db` (decision 0067): raise
 /// it by one with any change to them, and pin the new digest in `tests/extractor_safety.rs`
 /// (docs/adding-a-language.md).
-pub(super) const FORMAT: i64 = 1;
+pub(super) const FORMAT: i64 = 2;
 
 /// What holds a list of items.
 #[derive(Clone)]

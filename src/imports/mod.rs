@@ -75,6 +75,18 @@ impl Imports {
         }
     }
 
+    /// The language's name and the uses of a method `class_members` resolves, for the first
+    /// line of `impact <symbol>`; `None` without such uses (Rust's are its type's, decision
+    /// 0063).
+    pub fn member_uses(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Imports::TypeScript => Some(("TypeScript", "this, super and the class's name")),
+            Imports::Rust => None,
+            Imports::Python => None,
+            Imports::Php => None,
+        }
+    }
+
     /// The first line of `impact <symbol>`: what the answer is based on and what it cannot see.
     pub fn seen(self) -> &'static str {
         match self {
@@ -82,7 +94,7 @@ impl Imports {
                 "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages"
             }
             Imports::Rust => {
-                "from resolved use paths, modules and re-exports; not seen: method calls on values, macros defined in other files, #[path] modules, external crates"
+                "from resolved use paths, modules and re-exports; not seen: method calls on values other than self, macros defined in other files, #[path] modules, external crates"
             }
             Imports::Python => {
                 "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances (self.x()), dynamic imports, names in strings, packages outside the repo"
