@@ -302,6 +302,7 @@ impl SymbolGraph {
             let lang = crate::imports::of(&g.files[f].path);
             let class_members = lang.is_some_and(|l| l.class_members());
             let type_members = lang.is_some_and(|l| l.type_members());
+            let receiver = lang.is_some_and(|l| l.receiver_uses());
             // Per binding, by the symbol it applies to (none: the whole file) and local name (its
             // index in the row's strings): the node a bare use reaches, and the file it names.
             type Bound = (Option<u32>, Option<usize>, bool);
@@ -403,8 +404,8 @@ impl SymbolGraph {
                 // 0069): the items of that name of the owner's type (Rust) or class, else
                 // nothing; never through a binding.
                 if let Some(m) = us.member
+                    && receiver
                     && u.str(us.name) == RECEIVER
-                    && (type_members || class_members)
                 {
                     let Some(k) = us.owner.map(|k| k as usize) else {
                         continue;
@@ -679,8 +680,8 @@ impl<'a> Data<'a> {
     }
 
     /// Each method named `member` of the class the node `id` stands for: the class itself, or the
-    /// first top-level class of its name in its file (`interface C` merged with `class C`). A
-    /// getter and its setter are both.
+    /// first top-level class of its name in its file (`interface C` merged with `class C`), else
+    /// the class-like itself (PHP's interface, trait or enum). A getter and its setter are both.
     fn class_methods(&self, id: u32, member: &str, edge: impl FnMut(u32)) {
         let n = self.graph.node(id);
         let Some(k) = n.symbol else { return };
@@ -691,9 +692,10 @@ impl<'a> Data<'a> {
         }
         let class = match s.kind.as_str() {
             "class" => Some(k),
-            _ => f
+            kind => f
                 .symbols()
-                .position(|x| x.parent.is_none() && x.kind == "class" && x.name == s.name),
+                .position(|x| x.parent.is_none() && x.kind == "class" && x.name == s.name)
+                .or_else(|| matches!(kind, "interface" | "trait" | "enum").then_some(k)),
         };
         if let Some(c) = class {
             self.methods_of(n.file, c, member, edge);

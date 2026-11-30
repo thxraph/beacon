@@ -665,6 +665,76 @@ export class Turns extends Base {
     );
 }
 
+/// Decision 0069: in PHP, a changed method's `users` hold the method calling it through
+/// `$this`, and the caller's `uses` the methods it reaches through `$this` and `parent::`.
+#[test]
+fn impact_changed_json_lists_users_through_this_in_php() {
+    const CART: &str = "<?php
+namespace Shop;
+
+use Shop\\Base\\Model;
+
+class Cart extends Model
+{
+    public function total()
+    {
+        return $this->count() + parent::fee();
+    }
+
+    public function count()
+    {
+        return 1;
+    }
+}
+";
+    let (_dir, repo, home) = setup(
+        "self_uses_php",
+        &[
+            (
+                "composer.json",
+                r#"{"autoload": {"psr-4": {"Shop\\": "src/"}}}"#,
+            ),
+            (
+                "src/Base/Model.php",
+                "<?php\nnamespace Shop\\Base;\n\nclass Model\n{\n    public function fee()\n    {\n        return 2;\n    }\n}\n",
+            ),
+            ("src/Cart.php", CART),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    write(
+        &repo,
+        "src/Cart.php",
+        &CART
+            .replace("return 1;", "return 4;")
+            .replace("$this->count() +", "$this->count() *"),
+    );
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["symbols"],
+        json!([
+            {
+                "path": "src/Cart.php", "name": "Cart.total", "kind": "method",
+                "change": "modified", "lines": [8, 11], "signature": "public function total()",
+                "signature_changed": false,
+                "uses": [
+                    {"path": "src/Base/Model.php", "name": "Model.fee"},
+                    {"path": "src/Cart.php", "name": "Cart.count"}
+                ],
+                "users": [], "users_truncated": false
+            },
+            {
+                "path": "src/Cart.php", "name": "Cart.count", "kind": "method",
+                "change": "modified", "lines": [13, 16], "signature": "public function count()",
+                "signature_changed": false, "uses": [],
+                "users": [{"path": "src/Cart.php", "name": "Cart.total", "lines": [8, 11]}],
+                "users_truncated": false
+            }
+        ])
+    );
+}
+
 /// Decision 0069: in Python, a changed method's `users` hold the method calling it through
 /// `self`, and the caller's `uses` the methods it reaches through `self` and `super()`.
 #[test]
