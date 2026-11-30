@@ -300,7 +300,9 @@ fn extracted_on_2_mb(
 /// check passes, a tree deeper than `MAX_DEPTH` gives nothing, and the time, which is then the
 /// parse and the depth pass (and Markdown's sections), grows linearly (20,000 levels at most ten
 /// times 3,000, where quadratic time would take 44 times, plus half a second for a busy
-/// machine). Markdown's sections are all there.
+/// machine). Each time is the best of three rounds over the three sizes, so a busy spell that
+/// slows one round slows each size's run in it, and a busy machine only ever adds time.
+/// Markdown's sections are all there.
 ///
 /// Within the limit: at the most levels whose tree is within `MAX_DEPTH`, the extractor runs on
 /// a 2 MB stack and finds `after`, and takes at most six times as long as at a third of those
@@ -312,33 +314,17 @@ fn deep_inputs_are_safe(languages: &[&str]) {
             continue;
         }
         ran += 1;
-        let mut times = Vec::new();
-        for n in [3_000, 6_000, 20_000] {
-            let (took, got, sections) = timed(name, path, &text(n));
-            assert_eq!(
-                got,
-                index::Extracted::default(),
-                "{name} at {n} levels is deeper than {MAX_DEPTH} and gives nothing"
-            );
-            match name {
-                "Markdown sections" => {
-                    assert_eq!(sections.len(), n, "{name}");
-                    let last = sections.last().unwrap();
-                    // Level 1 every sixth heading: the last one's trail starts there.
-                    let top = n - 1 - (n - 1) % 6;
-                    let trail: Vec<String> = (top..n).map(|i| format!("Level {i}")).collect();
-                    assert_eq!(last.trail, trail.join(" > "), "{name}");
+        let levels = [3_000, 6_000, 20_000];
+        let sources = levels.map(text);
+        let mut times = [Duration::MAX; 3];
+        for round in 0..3 {
+            for (i, (n, src)) in levels.iter().zip(&sources).enumerate() {
+                let (took, got, sections) = timed(name, path, src);
+                times[i] = times[i].min(took);
+                if round == 0 {
+                    check_deep(name, *n, &got, &sections);
                 }
-                "Markdown quotes" => {
-                    assert_eq!(sections.len(), 1, "{name}");
-                    assert_eq!(
-                        (sections[0].trail.as_str(), sections[0].end_line),
-                        ("Top", 3)
-                    );
-                }
-                _ => {}
             }
-            times.push(took);
         }
         assert!(
             times[2] <= times[0] * 10 + Duration::from_millis(500),
@@ -357,6 +343,34 @@ fn deep_inputs_are_safe(languages: &[&str]) {
         );
     }
     assert!(ran > 0, "no deep case for {languages:?}");
+}
+
+/// What a deep case at `n` levels, deeper than `MAX_DEPTH`, extracted: nothing, and Markdown's
+/// sections.
+fn check_deep(name: &str, n: usize, got: &index::Extracted, sections: &[md::Section]) {
+    assert_eq!(
+        got,
+        &index::Extracted::default(),
+        "{name} at {n} levels is deeper than {MAX_DEPTH} and gives nothing"
+    );
+    match name {
+        "Markdown sections" => {
+            assert_eq!(sections.len(), n, "{name}");
+            let last = sections.last().unwrap();
+            // Level 1 every sixth heading: the last one's trail starts there.
+            let top = n - 1 - (n - 1) % 6;
+            let trail: Vec<String> = (top..n).map(|i| format!("Level {i}")).collect();
+            assert_eq!(last.trail, trail.join(" > "), "{name}");
+        }
+        "Markdown quotes" => {
+            assert_eq!(sections.len(), 1, "{name}");
+            assert_eq!(
+                (sections[0].trail.as_str(), sections[0].end_line),
+                ("Top", 3)
+            );
+        }
+        _ => {}
+    }
 }
 
 #[test]

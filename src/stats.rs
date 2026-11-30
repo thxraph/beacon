@@ -943,6 +943,22 @@ const GATE_ACTIONS: [(&str, &str); 4] = [
     ("gate-repeat", "repeat"),
 ];
 
+/// The read gate's two queries on the `touch` rows (`stats.savings`): when a gate action was
+/// first recorded (`?1` the repo or NULL), and how many of each there were in the period (`?1`
+/// its start, `?2` the repo or NULL). Step 9's test checks both use the `touch_action` index.
+pub(crate) fn gate_sql() -> [String; 2] {
+    let list = GATE_ACTIONS.map(|(a, _)| format!("'{a}'")).join(", ");
+    [
+        format!(
+            "SELECT MIN(time) FROM touch WHERE action IN ({list}) AND (?1 IS NULL OR repo = ?1)"
+        ),
+        format!(
+            "SELECT action, COUNT(*) FROM touch
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action IN ({list}) GROUP BY action"
+        ),
+    ]
+}
+
 /// `stats.savings`: for the period (`days` as `stats.activity` takes it, 0 from the first
 /// call) and optionally one `repo`, what `read` sent against the whole files it named (the
 /// ledger's `full_bytes`; only rows that recorded them), in total, per day, per repo, and every
@@ -1084,19 +1100,12 @@ fn savings(ops: &Ops, params: &Value) -> Result<Value> {
     if let Some(s) = state
         && s.has_table("touch")?
     {
-        let actions = GATE_ACTIONS.map(|(a, _)| a);
-        let list = actions.map(|a| format!("'{a}'")).join(", ");
-        gate["first"] = json!(s.conn().query_row(
-            &format!(
-                "SELECT MIN(time) FROM touch WHERE action IN ({list}) AND (?1 IS NULL OR repo = ?1)"
-            ),
-            params![repo],
-            |r| r.get::<_, Option<i64>>(0),
-        )?);
-        let mut stmt = s.conn().prepare(&format!(
-            "SELECT action, COUNT(*) FROM touch
-             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action IN ({list}) GROUP BY action"
-        ))?;
+        let [first, counts] = gate_sql();
+        gate["first"] = json!(
+            s.conn()
+                .query_row(&first, params![repo], |r| r.get::<_, Option<i64>>(0))?
+        );
+        let mut stmt = s.conn().prepare(&counts)?;
         for row in stmt.query_map(params![since, repo], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })? {

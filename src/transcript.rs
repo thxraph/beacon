@@ -26,7 +26,7 @@ const SEARCH_WORDS: &[&str] = &[
 const READ_WORDS: &[&str] = &["cat", "head", "tail", "Get-Content", "bat", "less"];
 const SKIP_COMMANDS: &[&str] = &["cd", "pushd", "Set-Location", "export"];
 const LABEL_SUBCOMMANDS: &[&str] = &["git", "pnpm", "npm", "npx", "cargo", "docker", "node"];
-const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+pub(crate) const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
 
 #[derive(Default)]
 pub struct Filter {

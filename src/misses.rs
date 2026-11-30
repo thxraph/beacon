@@ -405,7 +405,6 @@ struct Mark {
     search: Option<String>,
     /// The indexed file it reads whole, counted if the result is large.
     whole: Option<String>,
-    repeat: bool,
     /// Its entry in the pending `locate` calls.
     locate: Option<usize>,
     /// What it was, when it is a search or a read (table 6).
@@ -681,6 +680,8 @@ struct Line<'a> {
     #[serde(rename = "type", borrow)]
     kind: Option<&'a RawValue>,
     #[serde(borrow)]
+    subtype: Option<&'a RawValue>,
+    #[serde(borrow)]
     timestamp: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
@@ -817,6 +818,60 @@ fn result_text(content: Option<&RawValue>) -> String {
     }
 }
 
+/// Whether a built-in `Read`'s result is the file's text: not an error (the read gate's deny is
+/// one), and starting with a line as `Read` numbers it (spaces, the number, then a tab or `→`).
+/// An image or a PDF (no text), an empty file (a warning) and the note that a file has not
+/// changed since it was read are not.
+fn returned_text(res: &Block) -> bool {
+    if res.is_error.is_some_and(|e| e.get() == "true") {
+        return false;
+    }
+    // The text starts with the string content, else with the first `text` block's text (as
+    // `result_text` joins them).
+    let literal = match res.content {
+        Some(c) if c.get().starts_with('"') => Some(c),
+        _ => blocks(res.content)
+            .iter()
+            .filter(|b| b.is("text"))
+            .find_map(|b| b.text.filter(|t| t.get().starts_with('"'))),
+    };
+    literal.is_some_and(|l| numbered(l.get()))
+}
+
+/// Whether a tool result is the read gate's deny (decision 0048): an error whose text says the
+/// read was held back. The hook asks the gate only about files over `LARGE_READ_BYTES`.
+fn held_back(res: &Block) -> bool {
+    res.is_error.is_some_and(|e| e.get() == "true")
+        && result_text(res.content).contains("held back")
+}
+
+/// Whether the text of a JSON string literal starts with spaces, at least one digit, then a tab
+/// or `→`, decoded only as far as that start, so a whole file's text is not copied.
+fn numbered(literal: &str) -> bool {
+    let mut rest = &literal[1..];
+    let chars = std::iter::from_fn(|| {
+        let c = rest.chars().next()?;
+        let (c, len) = match (c, rest.as_bytes().get(1)) {
+            ('\\', Some(b'u')) => (
+                char::from_u32(u32::from_str_radix(rest.get(2..6)?, 16).ok()?)?,
+                6,
+            ),
+            ('\\', Some(b't')) => ('\t', 2),
+            // Any other escape is none of the characters looked for.
+            ('\\', _) => ('\\', 2),
+            _ => (c, c.len_utf8()),
+        };
+        rest = rest.get(len..)?;
+        Some(c)
+    });
+    let mut chars = chars.skip_while(|&c| c == ' ').peekable();
+    let mut digits = 0;
+    while chars.next_if(char::is_ascii_digit).is_some() {
+        digits += 1;
+    }
+    digits > 0 && matches!(chars.next(), Some('\t' | '→'))
+}
+
 /// Reads one transcript line by line.
 fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<Run> {
     let mut run = Run {
@@ -831,6 +886,10 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
     let mut used = vec![false; repos.len()];
     let mut marks: HashMap<String, Mark> = HashMap::new();
     let mut history = HashMap::new();
+    // Rule 3: the file each whole built-in `Read` waiting for its result reads, by call id, and
+    // the files whose text a whole `Read` returned since their last edit and the last compaction.
+    let mut whole_reads: HashMap<String, String> = HashMap::new();
+    let mut returned: HashSet<String> = HashSet::new();
     let mut pending: Vec<Pending> = Vec::new();
     let mut places: HashMap<String, Option<usize>> = HashMap::new();
     // The `locate` call the previous tool call was, for the repeats.
@@ -856,6 +915,11 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             continue;
         };
         let kind = string(v.kind).unwrap_or_default();
+        // A compaction takes the files' text out of the agent's context: a whole read after it
+        // is no repeat, as the read gate forgets on `compact` (decision 0048).
+        if kind == "system" && string(v.subtype).as_deref() == Some("compact_boundary") {
+            returned.clear();
+        }
         if !matches!(kind.as_str(), "assistant" | "user") {
             continue;
         }
@@ -871,7 +935,15 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
         let (message_id, content) = message_blocks(v.message);
         if kind == "user" {
             for res in content.iter().filter(|b| b.is("tool_result")) {
-                let Some(m) = string(res.tool_use_id).and_then(|id| marks.remove(&id)) else {
+                let Some(id) = string(res.tool_use_id) else {
+                    continue;
+                };
+                // A repeat when the file's text comes back and an earlier whole read returned it
+                // too: not after a deny, an error or an image (decision 0034, 2026-11-30).
+                let repeat = whole_reads
+                    .remove(&id)
+                    .is_some_and(|file| returned_text(res) && !returned.insert(file));
+                let Some(m) = marks.remove(&id) else {
                     continue;
                 };
                 let bytes = result_bytes(res.content);
@@ -888,13 +960,14 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                     c.calls += 1;
                     c.bytes += bytes;
                 }
-                if m.repeat {
+                if repeat {
+                    f.repeat_reads.calls += 1;
                     f.repeat_reads.bytes += bytes;
                 }
                 match m.class {
                     Some(Class::Fixed(k)) => f.calls.entry(k).or_default().bytes += bytes,
                     Some(Class::Name(name)) => f.name_calls.entry(name).or_default().bytes += bytes,
-                    Some(Class::Whole) if bytes > LARGE_READ_BYTES => {
+                    Some(Class::Whole) if bytes > LARGE_READ_BYTES || held_back(res) => {
                         f.calls.entry("whole_small").or_default().calls -= 1;
                         let large = f.calls.entry("whole_large").or_default();
                         large.calls += 1;
@@ -919,6 +992,18 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             let use_ = json!({"name": string(block.name), "input": input});
             let call = transcript::record_call(&use_, &mut history);
             let input = &use_["input"];
+            if let Some((file, ..)) = &call.read
+                && crate::rules::reads_whole(input)
+                && let Some(id) = string(block.id)
+            {
+                whole_reads.insert(id, file.clone());
+            } else if transcript::EDIT_TOOLS.contains(&call.name.as_str())
+                && let Some(p) = input["file_path"]
+                    .as_str()
+                    .or(input["notebook_path"].as_str())
+            {
+                returned.remove(&norm(p));
+            }
             // A call in the same message as a `locate` was made before its answer arrived: no
             // touch of it.
             if let Some(t) = touch_of(&call.name, input) {
@@ -942,7 +1027,6 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 repo: r,
                 search: None,
                 whole: None,
-                repeat: false,
                 locate: None,
                 class: class_of(&call.name, input, &raw_cwd, repo),
             };
@@ -996,12 +1080,6 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 mark.whole = repo
                     .indexed_file(&norm(&crate::rules::absolute(&cwd, target)))
                     .map(str::to_string);
-            }
-            // The baseline's repeat read: the same file and range since the last edit; here
-            // the range is the whole file.
-            if call.read.as_ref().is_some_and(|r| r.2) && crate::rules::reads_whole(input) {
-                f.repeat_reads.calls += 1;
-                mark.repeat = true;
             }
             if let Some(id) = string(block.id) {
                 marks.insert(id, mark);
@@ -1628,7 +1706,7 @@ pub fn render(d: &Value) -> String {
     let _ = writeln!(o, "## 3. Repeat whole reads\n");
     let _ = writeln!(
         o,
-        "The built-in Read of a whole file the same session or subagent run had already read whole, with no edit of it in between.\n"
+        "The built-in Read of a whole file that returned its text when an earlier whole Read in the same session or subagent run had returned it too, with no edit of it and no compaction in between. A read the read gate held back, an error, an image or an empty file returns no text: it is no repeat and makes none.\n"
     );
     bytes_table(&mut o, "repeat_reads", "Reads");
 
@@ -1713,7 +1791,7 @@ pub fn render(d: &Value) -> String {
         let _ = writeln!(o, "## 6. Searches and reads, by what they were\n");
         let _ = writeln!(
             o,
-            "Every search and read by a built-in or shell tool, as the baseline counts them (the built-in Read, Grep and Glob; a shell command line led by a read or search command). A name is a plain identifier of {MIN_NAME_CHARS} or more characters, known when defined in 1 to {MAX_DEFINITIONS} places as in table 1, and in more places as the common names; files by name are Glob, `find`, `fd`, `ls` and `Get-ChildItem`. A read is of one file when the rules of the read gate read it so (`Read`, `cat`, `head`, `tail`, `sed -n` or `Get-Content` of one file, after `cd`); a whole read of an indexed code or test file is large over {} bytes returned, and may also count in table 2. The rest read no one file (several files, a pipe, `bat`, `less`).\n",
+            "Every search and read by a built-in or shell tool, as the baseline counts them (the built-in Read, Grep and Glob; a shell command line led by a read or search command). A name is a plain identifier of {MIN_NAME_CHARS} or more characters, known when defined in 1 to {MAX_DEFINITIONS} places as in table 1, and in more places as the common names; files by name are Glob, `find`, `fd`, `ls` and `Get-ChildItem`. A read is of one file when the rules of the read gate read it so (`Read`, `cat`, `head`, `tail`, `sed -n` or `Get-Content` of one file, after `cd`); a whole read of an indexed code or test file is large over {} bytes returned or when the read gate held it back (what was asked for, not the reason that came back), and may also count in table 2. The rest read no one file (several files, a pipe, `bat`, `less`).\n",
             n(LARGE_READ_BYTES)
         );
         table(
@@ -1850,6 +1928,46 @@ mod tests {
         assert!(buf.as_ptr_range().contains(&content.get().as_ptr()));
         assert_eq!(result_bytes(Some(content)), 200_000);
         assert_eq!(string(blocks[0].tool_use_id).as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn a_read_returned_text_is_told_from_the_start_of_the_raw_result() {
+        let returned = |content: &str, is_error: bool| {
+            let line = format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":{content},"is_error":{is_error}}}]}}}}"#
+            );
+            let v: Line = serde_json::from_slice(line.as_bytes()).unwrap();
+            let (_, blocks) = message_blocks(v.message);
+            returned_text(&blocks[0])
+        };
+        for (content, text) in [
+            (r#""     1\tx""#, true),
+            ("\"     1\u{2192}x\"", true),
+            (r#""     1\u0009x""#, true),
+            (r#""     1→x""#, true),
+            (r#"" 1\tx""#, true),
+            (r#""1\tx""#, true),
+            (r#"[{"type":"text","text":"     1→x"}]"#, true),
+            (
+                r#"[{"type":"text","text":"x"},{"type":"text","text":"     1→x"}]"#,
+                false,
+            ),
+            (
+                r#"[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]"#,
+                false,
+            ),
+            (
+                r#""<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>""#,
+                false,
+            ),
+            (r#""File unchanged since last read.""#, false),
+            (r#""     \tx""#, false),
+            (r#""     12""#, false),
+            (r#""     1\nx""#, false),
+        ] {
+            assert_eq!(returned(content, false), text, "{content}");
+        }
+        assert!(!returned(r#""     1\tx""#, true));
     }
 
     #[test]

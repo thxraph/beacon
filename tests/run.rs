@@ -491,9 +491,11 @@ fn the_timeout_ends_the_command_and_what_it_started() {
     // Built before the clock starts: under load the build waits on other builds.
     fixture();
     let start = std::time::Instant::now();
+    // 10 s: the command prints its lines and starts the sleeper first thing, well within that
+    // however loaded the machine, and its own 30 s and the sleeper's 20 s are far beyond it.
     let (code, v) = run_json(
         &home,
-        &["--timeout", "2"],
+        &["--timeout", "10"],
         &[
             "--out",
             "2",
@@ -507,11 +509,11 @@ fn the_timeout_ends_the_command_and_what_it_started() {
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["timed_out"], true);
     assert_eq!(v["exit_code"], Value::Null);
-    assert!(v["duration_ms"].as_u64().unwrap() >= 2000, "{v}");
+    assert!(v["duration_ms"].as_u64().unwrap() >= 10_000, "{v}");
     assert_eq!(v["tail"], "out 00001\nout 00002\n");
     // The process the command started is gone too, seen gone before its own 20 s could have
-    // run out (it started after `start`; 2 s spare for this loop): the timeout ended it, and
-    // the run did not wait for the command's 30 s either.
+    // run out (it started after `start`; 2 s spare for this loop, 8 s after the timeout): the
+    // timeout ended it, and the run did not wait for the command's 30 s either.
     let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
     let deadline = start + std::time::Duration::from_secs(18);
     let ended = loop {

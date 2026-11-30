@@ -57,6 +57,11 @@ impl Log {
 
     /// A call of `tool` with `input`, answered with `result`.
     fn call(&mut self, tool: &str, input: Value, result: &str) -> &mut Log {
+        self.answered(tool, input, json!(result), false)
+    }
+
+    /// A call of `tool` with `input`, answered with the content `result`, an error when `error`.
+    fn answered(&mut self, tool: &str, input: Value, result: Value, error: bool) -> &mut Log {
         let id = format!("toolu_{}", self.lines.len());
         self.lines.push(
             json!({
@@ -70,7 +75,8 @@ impl Log {
         self.lines.push(
             json!({
                 "type": "user", "timestamp": self.ts, "cwd": self.cwd,
-                "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": result}]},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": id,
+                    "content": result, "is_error": error}]},
             })
             .to_string(),
         );
@@ -79,6 +85,16 @@ impl Log {
 
     fn bash(&mut self, command: &str, result: &str) -> &mut Log {
         self.call("Bash", json!({ "command": command }), result)
+    }
+
+    /// The record a compaction leaves in the log.
+    fn compact(&mut self) -> &mut Log {
+        self.lines.push(
+            json!({"type": "system", "subtype": "compact_boundary", "timestamp": self.ts,
+                "cwd": self.cwd})
+            .to_string(),
+        );
+        self
     }
 
     fn write(&self, path: &Path) {
@@ -189,7 +205,8 @@ fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 
     let logs = dir.join("logs");
     let x = |n: usize| "x".repeat(n);
-    let big_result = x(BIG);
+    // The file's text as `Read` returns it, its lines numbered.
+    let big_result = format!("     1\t{}", x(BIG - 7));
     let file = |root: &str, path: &str| format!("{root}/{path}");
 
     let mut s1 = Log::new(&shop, 1);
@@ -465,6 +482,150 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
             answer
         )),
         "{text}"
+    );
+}
+
+/// Rule 3 (decision 0034, 2026-11-30): a whole `Read` is a repeat when the file's text comes
+/// back and an earlier whole `Read` of it in the same transcript returned its text too, with no
+/// edit in between. Not after the read gate's deny, an error, an image, an empty file or the
+/// note that a file is unchanged; a repeat the gate holds back is not one either.
+#[test]
+fn a_repeat_is_a_second_whole_read_whose_text_came_back() {
+    let (dir, home, _) = fixture("repeats");
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let logs = dir.join("logs-repeats");
+    let read = |path: &str| json!({"file_path": format!("{shop}/{path}")});
+    let numbered = |n: usize| format!("     1\t{}", "x".repeat(n - 7));
+    let held = "src/big.ts:1-400  (outline)\nBeacon held back this whole read to save context.";
+    let empty =
+        "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>";
+    let image = json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]);
+    Log::new(&shop, 1)
+        // The gate holds back the first whole read; the same read again is the first text.
+        .answered("Read", read("src/big.ts"), json!(held), true)
+        .call("Read", read("src/big.ts"), &numbered(BIG))
+        // A repeat (1).
+        .call("Read", read("src/big.ts"), &numbered(BIG))
+        // The gate holds back the repeat: nothing came back.
+        .answered(
+            "Read",
+            read("src/big.ts"),
+            json!("Beacon held back this read."),
+            true,
+        )
+        // After an edit, the text again is no repeat.
+        .call("Edit", read("src/big.ts"), "ok")
+        .call("Read", read("src/big.ts"), &numbered(BIG))
+        // Lines numbered with an arrow, as some versions write them; a repeat (2).
+        .call(
+            "Read",
+            read("src/small.ts"),
+            "     1→export function smallHelper() {",
+        )
+        .call(
+            "Read",
+            read("src/small.ts"),
+            "     1→export function smallHelper() {",
+        )
+        // The note that the file is unchanged, and a read that failed.
+        .call(
+            "Read",
+            read("src/small.ts"),
+            "File unchanged since last read.",
+        )
+        .answered(
+            "Read",
+            read("src/small.ts"),
+            json!("File does not exist."),
+            true,
+        )
+        // A range is no whole read.
+        .call(
+            "Read",
+            json!({"file_path": format!("{shop}/src/small.ts"), "offset": 1, "limit": 2}),
+            &numbered(20),
+        )
+        // Images and empty files return no text.
+        .answered("Read", read("shot.png"), image.clone(), false)
+        .answered("Read", read("shot.png"), image, false)
+        .call("Read", read("src/empty.ts"), empty)
+        .call("Read", read("src/empty.ts"), empty)
+        .write(&logs.join("s.jsonl"));
+    // A subagent's run is its own: its first whole read of big.ts is no repeat.
+    Log::new(&shop, 1)
+        .call("Read", read("src/big.ts"), &numbered(BIG))
+        .write(&logs.join("s/subagents/agent-a1.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (text, v) = report(&home, &["--logs", &logs]);
+    let small = "     1→export function smallHelper() {".len();
+    assert_eq!(
+        repo_figures(&v, "shop")["repeat_reads"],
+        json!({"count": 2, "bytes": BIG + small}),
+        "{v:#}"
+    );
+    assert!(text.contains("## 3. Repeat whole reads"), "{text}");
+}
+
+/// Audit 32 Q2: a compaction takes the files' text out of the agent's context, so the whole
+/// read after it is no repeat; without one, the second whole read is.
+#[test]
+fn a_whole_read_after_a_compaction_is_no_repeat() {
+    let (dir, home, _) = fixture("compaction");
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let logs = dir.join("logs-compaction");
+    let read = json!({"file_path": format!("{shop}/src/big.ts")});
+    let text = format!("     1\t{}", "x".repeat(BIG - 7));
+    Log::new(&shop, 1)
+        .call("Read", read.clone(), &text)
+        .compact()
+        .call("Read", read.clone(), &text)
+        .write(&logs.join("compacted.jsonl"));
+    Log::new(&shop, 1)
+        .call("Read", read.clone(), &text)
+        .call("Read", read, &text)
+        .write(&logs.join("twice.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (_, v) = report(&home, &["--logs", &logs]);
+    assert_eq!(
+        repo_figures(&v, "shop")["repeat_reads"],
+        json!({"count": 1, "bytes": BIG}),
+        "{v:#}"
+    );
+}
+
+/// Audit 32 Q3: table 6 classes a whole read the read gate held back by what was asked for, a
+/// whole read of a large file, with the bytes of the reason that came back; any other error is
+/// classed by its bytes, and rule 2 counts only what returned the file.
+#[test]
+fn a_held_back_whole_read_is_large_in_table_6() {
+    let (dir, home, _) = fixture("held-back");
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let logs = dir.join("logs-held-back");
+    let read = |path: &str| json!({"file_path": format!("{shop}/{path}")});
+    let held = "src/big.ts:1-400  (outline)\nBeacon held back this whole read to save context.";
+    let failed = "File does not exist.";
+    Log::new(&shop, 1)
+        .answered("Read", read("src/big.ts"), json!(held), true)
+        .call("Read", read("src/big.ts"), &"x".repeat(BIG))
+        .answered("Read", read("src/small.ts"), json!(failed), true)
+        .write(&logs.join("s.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (_, v) = report(&home, &["--logs", &logs]);
+    let figures = repo_figures(&v, "shop");
+    assert_eq!(
+        figures["calls"]["whole_large"],
+        json!({"count": 2, "bytes": BIG + held.len()}),
+        "{v:#}"
+    );
+    assert_eq!(
+        figures["calls"]["whole_small"],
+        json!({"count": 1, "bytes": failed.len()}),
+        "{v:#}"
+    );
+    assert_eq!(
+        figures["whole_reads"],
+        json!({"count": 1, "bytes": BIG}),
+        "{v:#}"
     );
 }
 
