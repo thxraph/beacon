@@ -351,18 +351,22 @@ fn test_folders_go_at_their_tests_end_and_the_sweep_takes_only_dead_runs() {
     let temp = std::env::temp_dir();
     let dead = temp.join(format!("beacon-cli-{}-swept", ended.id()));
     let live = temp.join(format!("beacon-cli-{}-kept", running.id()));
+    let file = temp.join(format!("beacon-cli-{}-file", ended.id()));
     let mine = common::folder("cli", "mine").0;
     for d in [&dead, &live] {
         std::fs::create_dir_all(d.join("home")).unwrap();
     }
+    std::fs::write(&file, "").unwrap();
     common::sweep();
     let live_kept = live.exists();
+    let file_kept = file.exists();
     let _ = std::fs::remove_dir_all(&live);
+    let _ = std::fs::remove_file(&file);
     running.kill().unwrap();
     running.wait().unwrap();
-    assert!(live_kept && mine.exists());
+    assert!(live_kept && file_kept && mine.exists());
     // Unless the ended process's pid was taken again meanwhile.
-    if !beacon::daemon::spawn::is_alive(ended.id()) {
+    if beacon::daemon::spawn::is_gone(ended.id()) {
         assert!(!dead.exists(), "{dead:?}");
     }
     let _ = std::fs::remove_dir_all(&dead);

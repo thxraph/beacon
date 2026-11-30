@@ -5,7 +5,7 @@
 mod test_folder;
 
 use beacon::client::Client;
-use beacon::daemon::spawn::is_alive;
+use beacon::daemon::spawn::{is_alive, is_gone};
 use beacon::store::Store;
 use serde_json::Value;
 use std::io::Write;
@@ -132,8 +132,9 @@ pub fn folder(tag: &str, name: &str) -> (PathBuf, PathBuf) {
 
 /// Removes the folders `folder` made in runs whose process is gone (a run stopped before its
 /// tests ended, a folder a still running daemon held at a test's end): only directories in the
-/// temp folder named `beacon-<tag>-<pid>-<name>` as `folder` names them, and only when no
-/// process `pid` runs (so never this run's own).
+/// temp folder named `beacon-<tag>-<pid>-<name>` as `folder` names them, and only when process
+/// `pid` has surely ended (`is_gone`: a pid that cannot be checked, such as an elevated or
+/// another account's process, is kept; never this run's own).
 pub fn sweep() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
@@ -142,7 +143,7 @@ pub fn sweep() {
         let Some(pid) = entry.file_name().to_str().and_then(run_pid) else {
             continue;
         };
-        if !is_alive(pid) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if is_gone(pid) && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }

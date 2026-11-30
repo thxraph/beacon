@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Runs Beacon's checks on Linux on the ssh host `linuxbox` (docs/development.md, "Linux on
-# linuxbox"): pushes the commit to linuxbox's ~/beacon-ci as check/<name>-<short commit>, runs
-# `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in a private
-# run folder under ~/beacon-ci-runs (the clone, the build and the tests' temp folders inside it,
-# removed at its end), prints the tested commit and a summary, and deletes the check branch at
-# the end, passed or failed. Exits with the run's status.
+# linuxbox"): pushes the commit to linuxbox's ~/beacon-ci as check/<name>-<short commit>-<pid>
+# (the local shell's pid: each run has its own branch), runs `cargo fmt --check`,
+# `cargo clippy --all-targets -- -D warnings` and `cargo test` in a private run folder under
+# ~/beacon-ci-runs (the clone, the build and the tests' temp folders inside it, removed at its
+# end), prints the tested commit and a summary, and deletes the check branch at the end, passed
+# or failed. Exits with the run's status.
 #
 # Usage: scripts/check-linux.sh [--dry-run] <branch-or-commit>
 #   --dry-run  print the commands it would run and run none of them
@@ -30,10 +31,11 @@ commit=$(git rev-parse --verify --quiet "$ref^{commit}") || {
 }
 short=$(git rev-parse --short "$commit")
 # `dev` itself cannot be pushed to ~/beacon-ci, which has it checked out: every run gets its own
-# branch, named from the argument with only letters, digits, `.`, `_` and `-`.
-name=$(printf '%s' "$ref" | sed -e 's/[^A-Za-z0-9._-]\{1,\}/-/g' -e 's/^[-.]*//' -e 's/[-.]*$//')
+# branch, named from the argument with only letters, digits, `.` (never two in a row), `_` and
+# `-`, and the shell's pid, so two runs of one commit do not share (and delete) one branch.
+name=$(printf '%s' "$ref" | sed -e 's/[^A-Za-z0-9._-]\{1,\}/-/g' -e 's/\.\.*/./g' -e 's/^[-.]*//' -e 's/[-.]*$//')
 case $commit in "$ref"*) name=commit ;; esac
-branch="check/${name:-commit}-$short"
+branch="check/${name:-commit}-$short-$$"
 
 # Run by `bash -s` on linuxbox. The whole script is one function, read before it runs, and runs
 # with stdin from /dev/null, so nothing it starts can read the rest of the script.
@@ -81,8 +83,8 @@ if [ $dry -eq 1 ]; then
 fi
 
 echo "check-linux: testing $short ($ref) on $host as $branch"
-"${push[@]}"
 trap '"${delete[@]}" || echo "check-linux: could not delete $branch on $host" >&2' EXIT
+"${push[@]}"
 status=0
 printf '%s\n' "$remote" | "${run[@]}" || status=$?
 if [ $status -eq 0 ]; then

@@ -407,3 +407,59 @@ pub fn is_alive(pid: u32) -> bool {
         }
     }
 }
+
+/// Whether the process with this pid has surely ended: no such pid, or one that has exited.
+/// Unlike `!is_alive`, a pid that cannot be checked (another account's or an elevated process,
+/// a refused read) counts as running, so the test folders' sweep keeps on doubt (decision 0066).
+pub fn is_gone(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: the handle is checked for null and closed once.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if h.is_null() {
+                return GetLastError() == ERROR_INVALID_PARAMETER;
+            }
+            let ended = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+            CloseHandle(h);
+            ended
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X')),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_gone_keeps_on_doubt() {
+        assert!(!is_gone(std::process::id()));
+        #[cfg(windows)]
+        {
+            // System runs and a process without rights cannot open it, or can and sees it run.
+            assert!(!is_gone(4));
+            let mut ended = std::process::Command::new("cmd")
+                .args(["/C", "exit"])
+                .spawn()
+                .unwrap();
+            ended.wait().unwrap();
+            // `ended` still holds the process's handle, so its pid is not taken again.
+            assert!(is_gone(ended.id()));
+        }
+    }
+}
