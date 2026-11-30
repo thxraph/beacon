@@ -476,9 +476,9 @@ const GOLDEN: &[Golden] = &[
     Golden {
         languages: &["Python"],
         module: "src/index/python.rs",
-        fixtures: &["sample.py", "uses.py"],
-        format: 1,
-        digest: "60f4eea2ff7b3aaf",
+        fixtures: &["sample.py", "uses.py", "self_uses.py"],
+        format: 2,
+        digest: "2cc0b336587ef0aa",
     },
     Golden {
         languages: &["PHP"],

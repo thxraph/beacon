@@ -107,7 +107,7 @@ fn method(ops: &Ops, root: &Path, name: &str, mut params: Value) -> Value {
     ops.handle(name, params).unwrap()
 }
 
-const PY_SEEN: &str = "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances (self.x()), dynamic imports, names in strings, packages outside the repo";
+const PY_SEEN: &str = "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances other than self and cls, dynamic imports, names in strings, packages outside the repo";
 
 // --- Extraction ---
 
@@ -1644,4 +1644,262 @@ fn graph_timings(repo: &Path, home: &Path) {
         SymbolGraph::build(&store, &c, &graph).unwrap();
     });
     println!("symbol graph build: median {m:.1} ms over 5 (min {lo:.1}, max {hi:.1})");
+}
+
+/// A package whose methods call each other through `self`, `cls`, `super()` and the class's
+/// name (decision 0069): `Cart` and `Order` both have a `total` and a `count`, `Cart.Line`
+/// another `count`; `Base` in its own module declares `base_only`, which `Cart` inherits.
+fn self_package() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("shop/__init__.py", ""),
+        (
+            "shop/base.py",
+            "class Base:
+    def fee_of(self, x):
+        return x
+
+    def base_only(self):
+        return 0
+",
+        ),
+        (
+            "shop/cart.py",
+            "from shop.base import Base
+
+
+class Cart(Base):
+    def total(self):
+        return self.count() + Cart.fee()
+
+    def count(self):
+        add = lambda x: self.fee_of(x)
+        return add(1)
+
+    @staticmethod
+    def fee():
+        return 1
+
+    @classmethod
+    def make(cls):
+        return cls.fee()
+
+    def fee_of(self, x):
+        return super().fee_of(x) + self.base_only()
+
+    class Line:
+        def price(self):
+            return self.count()
+
+        def count(self):
+            return 1
+
+
+class Order:
+    def total(self):
+        return self.count()
+
+    def count(self):
+        return Cart.make()
+",
+        ),
+        (
+            "shop/checkout.py",
+            "from shop.cart import Cart
+
+
+def start():
+    return Cart.make() + Cart().total()
+",
+        ),
+    ]
+}
+
+/// Decision 0069: `self.m`, `cls.m`, `super().m` and `C.m` reach the method of that name of
+/// the right class: of two classes with a `count`, the receiver's; a nested class's own; a
+/// static method through `cls` and the class's name; through a lambda; the base's through
+/// `super()` in another module; an imported class's through its name. An inherited method
+/// through `self` is not seen (decision 0069's limits).
+#[test]
+fn self_uses_reach_the_methods_of_the_class() {
+    let (_dir, repo, home) = setup("self_uses", &self_package());
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    let c = "shop/cart.py";
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "total"),
+        [
+            "shop/cart.py#Cart",
+            "shop/cart.py#Cart.count",
+            "shop/cart.py#Cart.fee"
+        ]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Order"), "total"),
+        ["shop/cart.py#Order.count"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "count"),
+        ["shop/cart.py#Cart.fee_of"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "make"),
+        ["shop/cart.py#Cart.fee"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "fee_of"),
+        ["shop/base.py#Base.fee_of"]
+    );
+    assert!(users(&sg, "shop/base.py", Some("Base"), "base_only").is_empty());
+    assert_eq!(
+        used(&sg, c, Some("Line"), "price"),
+        ["shop/cart.py#Line.count"]
+    );
+    assert_eq!(
+        users(&sg, c, Some("Cart"), "make"),
+        ["shop/cart.py#Order.count", "shop/checkout.py#start"]
+    );
+    assert_eq!(
+        users(&sg, c, Some("Cart"), "fee"),
+        ["shop/cart.py#Cart.total", "shop/cart.py#Cart.make"]
+    );
+}
+
+/// Decision 0069: `impact` of a Python method lists its callers through `self`, `cls` and the
+/// class's name, and `impact --changed` names them as the changed method's users.
+#[test]
+fn impact_of_a_python_method_lists_its_callers_through_self() {
+    let (_dir, repo, home) = setup("self_uses_impact", &self_package());
+    let ops = Ops::open(&home).unwrap();
+    let first = |name: &str| {
+        format!(
+            "approximate: users of its class that mention {name}, and its uses through self, cls, super() and the class's name; {PY_SEEN}"
+        )
+    };
+    let h = &git(&repo, &["hash-object", "shop/cart.py"])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "Cart.fee"),
+        format!(
+            "{}
+shop/cart.py:12-14  def Cart.fee()  [{h}]
+2 uses in 1 file:
+  shop/cart.py:5-6  Cart.total
+  shop/cart.py:16-18  Cart.make
+no test uses it",
+            first("fee")
+        )
+    );
+    // `Order.total`'s `self.count()`, not `Cart`'s or `Line`'s.
+    assert_eq!(
+        impact_of(&ops, &repo, "Order.count"),
+        format!(
+            "{}
+shop/cart.py:35-36  def Order.count(self)  [{h}]
+1 use in 1 file:
+  shop/cart.py:32-33  Order.total
+no test uses it",
+            first("count")
+        )
+    );
+    let text = std::fs::read_to_string(repo.join("shop/cart.py")).unwrap();
+    write(
+        &repo,
+        "shop/cart.py",
+        &text.replace(
+            "def fee():\n        return 1",
+            "def fee():\n        return 3",
+        ),
+    );
+    let h = &git(&repo, &["hash-object", "shop/cart.py"])[..7];
+    assert_eq!(
+        changed(&ops, &repo),
+        format!(
+            "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed
+shop/cart.py:12-14  def Cart.fee()  [{h}]
+changed, 2 uses in 1 file:
+  shop/cart.py:5-6  Cart.total
+  shop/cart.py:16-18  Cart.make
+no test covers the change"
+        )
+    );
+}
+
+/// Decision 0069: in a method, an attribute read through its first parameter (`self`, `cls`,
+/// any name; none for a `@staticmethod`) is a use of the receiver's member when the class
+/// declares that method; in a lambda or a nested function too, unless a parameter of its own
+/// declares the name, never in a nested class's. `super().m` is a use of the class's first
+/// base, a plain name bound by the file or a class of the file declaring `m`; `C.m`, `C` a class
+/// of the file declaring `m`, a use of `C` with member `m` beside the use of `C`.
+#[test]
+fn python_uses_through_self() {
+    let got = Extractor::default().extract("shop/cart.py", &fixture("self_uses.py"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Cart", None),
+            ("__init__", Some("Cart")),
+            ("total", Some("Cart")),
+            ("count", Some("Cart")),
+            ("fee", Some("Cart")),
+            ("make", Some("Cart")),
+            ("fee_of", Some("Cart")),
+            ("size", Some("Cart")),
+            ("other", Some("Cart")),
+            ("Line", Some("Cart")),
+            ("price", Some("Line")),
+            ("amount", Some("Line")),
+            ("Order", None),
+            ("total", Some("Order")),
+            ("count", Some("Order")),
+            ("Child", None),
+            ("total", Some("Child")),
+            ("Shadow", None),
+            ("run", Some("Shadow")),
+            ("helper", None),
+        ]
+    );
+    assert_eq!(
+        got.uses.uses,
+        [
+            use_(Some(0), "Base", None),
+            use_(Some(1), "Self", Some("total")),
+            // `self.count()`, `Cart.fee()`; not `self.items`, `self.missing()`, `Cart.LIMIT`.
+            use_(Some(2), "Cart", None),
+            use_(Some(2), "Cart", Some("fee")),
+            use_(Some(2), "Self", Some("count")),
+            // In a lambda; a method calling itself (no edge in the graph).
+            use_(Some(3), "Self", Some("count")),
+            use_(Some(3), "Self", Some("fee_of")),
+            use_(Some(4), "Cart", None),
+            // `cls.fee()`; not `cls(1).count()`.
+            use_(Some(5), "Self", Some("fee")),
+            // `super()` through the file's binding of `Base`, whatever the member; `outer()`'s
+            // `self.total()`, not `inner(self)`'s nor `Local.go`'s.
+            use_(Some(6), "Base", Some("absent")),
+            use_(Some(6), "Base", Some("fee_of")),
+            use_(Some(6), "Self", Some("total")),
+            use_(Some(7), "Self", Some("size")),
+            // A first parameter named otherwise.
+            use_(Some(8), "Self", Some("total")),
+            // A nested class's method.
+            use_(Some(10), "Self", Some("amount")),
+            use_(Some(12), "models", None),
+            use_(Some(12), "models", Some("Model")),
+            // `super()` of `models.Model`: nothing.
+            use_(Some(13), "Self", Some("count")),
+            // `Cart.make()`; `Cart.absent()` only the class.
+            use_(Some(14), "Cart", None),
+            use_(Some(14), "Cart", Some("make")),
+            // `super()` of a class of the file declaring the member.
+            use_(Some(15), "Cart", None),
+            use_(Some(16), "Cart", Some("fee")),
+            use_(Some(16), "Cart", Some("total")),
+            // A method binding its class's base itself: nothing through `super()`.
+            use_(Some(17), "Base", None),
+        ]
+    );
 }

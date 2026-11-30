@@ -665,6 +665,65 @@ export class Turns extends Base {
     );
 }
 
+/// Decision 0069: in Python, a changed method's `users` hold the method calling it through
+/// `self`, and the caller's `uses` the methods it reaches through `self` and `super()`.
+#[test]
+fn impact_changed_json_lists_users_through_self_in_python() {
+    const CART: &str = "from shop.base import Base
+
+
+class Cart(Base):
+    def total(self):
+        return self.count() + super().fee()
+
+    def count(self):
+        return 1
+";
+    let (_dir, repo, home) = setup(
+        "self_uses_python",
+        &[
+            ("shop/__init__.py", ""),
+            (
+                "shop/base.py",
+                "class Base:\n    def fee(self):\n        return 2\n",
+            ),
+            ("shop/cart.py", CART),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    write(
+        &repo,
+        "shop/cart.py",
+        &CART
+            .replace("return 1\n", "return 4\n")
+            .replace("self.count() +", "self.count() *"),
+    );
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["symbols"],
+        json!([
+            {
+                "path": "shop/cart.py", "name": "Cart.total", "kind": "method",
+                "change": "modified", "lines": [5, 6], "signature": "def total(self)",
+                "signature_changed": false,
+                "uses": [
+                    {"path": "shop/base.py", "name": "Base.fee"},
+                    {"path": "shop/cart.py", "name": "Cart.count"}
+                ],
+                "users": [], "users_truncated": false
+            },
+            {
+                "path": "shop/cart.py", "name": "Cart.count", "kind": "method",
+                "change": "modified", "lines": [8, 9], "signature": "def count(self)",
+                "signature_changed": false, "uses": [],
+                "users": [{"path": "shop/cart.py", "name": "Cart.total", "lines": [5, 6]}],
+                "users_truncated": false
+            }
+        ])
+    );
+}
+
 /// Decision 0069: in Rust, a changed method's `users` hold the method calling it through `self`,
 /// and the caller's `uses` the methods it reaches through `self` and `Self`; the shape is
 /// Dashboard's contract v1 (decision 0050).

@@ -1165,7 +1165,8 @@ export class Quiet extends Base {
 }
 
 /// Twelfth audit T5: a method defined in a TypeScript class and in a Python class; the uses
-/// through this, super and the class's name are said to be TypeScript's.
+/// through this, super and the class's name are said to be TypeScript's, those through self,
+/// cls, super() and the class's name Python's (decision 0069), in the order the files are shown.
 #[test]
 fn the_first_line_names_typescript_beside_another_language() {
     let files = [
@@ -1185,7 +1186,7 @@ fn the_first_line_names_typescript_beside_another_language() {
     let first = answer.lines().next().unwrap();
     assert!(
         first.starts_with(
-            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name; from resolved imports"
+            "approximate: users of its class that mention total, and in Python its uses through self, cls, super() and the class's name, and in TypeScript its uses through this, super and the class's name; from resolved imports"
         ),
         "{answer}"
     );

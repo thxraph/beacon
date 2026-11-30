@@ -52,13 +52,15 @@ impl Imports {
     }
 
     /// Whether a use with a member on a name that is no namespace stands for a method of the
-    /// class the name reaches (TypeScript's `this.m`, `super.m`, `C.m`; decision 0051), so a
-    /// method has resolved users. For the others the member of such a use is not looked at.
+    /// class the name reaches (TypeScript's `this.m`, `super.m`, `C.m`, decision 0051; Python's
+    /// `super().m`, `C.m`, decision 0069), and a use of the receiver (`uses::RECEIVER`) for a
+    /// method of the owner's class, so a method has resolved users. For the others the member
+    /// of such a use is not looked at.
     pub fn class_members(self) -> bool {
         match self {
             Imports::TypeScript => true,
             Imports::Rust => false,
-            Imports::Python => false,
+            Imports::Python => true,
             Imports::Php => false,
         }
     }
@@ -82,7 +84,7 @@ impl Imports {
         match self {
             Imports::TypeScript => Some(("TypeScript", "this, super and the class's name")),
             Imports::Rust => None,
-            Imports::Python => None,
+            Imports::Python => Some(("Python", "self, cls, super() and the class's name")),
             Imports::Php => None,
         }
     }
@@ -97,7 +99,7 @@ impl Imports {
                 "from resolved use paths, modules and re-exports; not seen: method calls on values other than self, macros defined in other files, #[path] modules, external crates"
             }
             Imports::Python => {
-                "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances (self.x()), dynamic imports, names in strings, packages outside the repo"
+                "from resolved imports, module attribute chains and re-exports; not seen: method calls on instances other than self and cls, dynamic imports, names in strings, packages outside the repo"
             }
             Imports::Php => {
                 "from resolved use statements, namespaces, Composer autoload maps and includes; not seen: method calls on objects ($this->m(), $obj->m()), names in strings and docblocks, dynamic includes, vendor packages"
