@@ -34,6 +34,30 @@ const TOP: usize = 20;
 const KNOWN_ACTIONS: &[&str] = &["start", "read", "search", "edit", "shell"];
 /// The prefix of Beacon's tools in a transcript.
 const BEACON: &str = "mcp__beacon__";
+/// What a search or read by a built-in or shell tool was (table 6, decision 0064): each class's
+/// key in the JSON and its row in the report, in order. Together they hold every such call.
+pub const CLASSES: &[(&str, &str)] = &[
+    ("name_known", "Search for a name Beacon knows"),
+    ("name_common", "Search for a name defined in more places"),
+    ("name_other", "Search for a plain word no symbol is named"),
+    ("pattern", "Other text search"),
+    ("files", "Search for files by name"),
+    (
+        "whole_large",
+        "Whole read of an indexed code or test file, large",
+    ),
+    (
+        "whole_small",
+        "Whole read of an indexed code or test file, small",
+    ),
+    ("ranged", "Ranged read of an indexed code or test file"),
+    ("doc", "Read of a Markdown file"),
+    ("other_file", "Read of another file"),
+    ("other", "Read of no one file"),
+];
+/// The shell commands a search for files by name starts with (`transcript`'s search words that
+/// do not search inside files).
+const FILE_SEARCHES: &[&str] = &["find", "fd", "ls", "get-childitem"];
 pub struct Options {
     pub logs: Vec<PathBuf>,
     /// Only this tracked repo: its name, common dir or main folder.
@@ -51,12 +75,9 @@ pub struct Options {
 }
 
 /// Every folder under `~/.claude/projects/`, where Claude Code keeps one logs folder per
-/// project.
+/// project (`~` as `home::user_dir` gives it, so the daemon's tests read their own logs).
 pub fn default_logs() -> Result<Vec<PathBuf>> {
-    let projects = dirs::home_dir()
-        .context("cannot find the home folder")?
-        .join(".claude")
-        .join("projects");
+    let projects = crate::home::user_dir()?.join(".claude").join("projects");
     let entries = std::fs::read_dir(&projects)
         .with_context(|| format!("cannot read logs folder {}", projects.display()))?;
     let mut dirs: Vec<PathBuf> = entries
@@ -297,6 +318,13 @@ struct Figures {
     names: HashMap<String, Count>,
     /// Per indexed file read whole over the size: reads and bytes.
     files: HashMap<String, Count>,
+    /// Every search and read by a built-in or shell tool, by its class (`CLASSES`), each with
+    /// the bytes its result returned. Searches for a plain name wait in `name_calls` until
+    /// `resolve` knows the name's definitions.
+    calls: BTreeMap<&'static str, Count>,
+    /// Per plain name a search looked for: every such search and the bytes its whole result
+    /// returned (a command after it or a pipe included), for `calls`.
+    name_calls: HashMap<String, Count>,
 }
 
 fn add_count(a: &mut Count, b: &Count) {
@@ -325,6 +353,12 @@ impl Figures {
         }
         for (k, v) in &o.files {
             add_count(self.files.entry(k.clone()).or_default(), v);
+        }
+        for (k, v) in &o.calls {
+            add_count(self.calls.entry(*k).or_default(), v);
+        }
+        for (k, v) in &o.name_calls {
+            add_count(self.name_calls.entry(k.clone()).or_default(), v);
         }
     }
 }
@@ -374,6 +408,77 @@ struct Mark {
     repeat: bool,
     /// Its entry in the pending `locate` calls.
     locate: Option<usize>,
+    /// What it was, when it is a search or a read (table 6).
+    class: Option<Class>,
+}
+
+/// What a search or read by a built-in or shell tool was, for `Figures::calls`.
+enum Class {
+    /// One of `CLASSES`.
+    Fixed(&'static str),
+    /// A search for this plain name: `resolve` classes it by its definitions.
+    Name(String),
+    /// A whole read of an indexed code or test file: large or small by the bytes it returned.
+    Whole,
+}
+
+/// What a call made in `cwd` (as the log wrote it) in `repo` was, when it is a search or a read as
+/// the baseline classes calls (`transcript::category`): a search for files by name (`Glob`,
+/// `find`, `fd`, `ls`, `Get-ChildItem`), a search for one plain name (`rules::search`), another
+/// text search; a read of one file (`rules::file_read`: the built-in `Read`, `cat`, `head`,
+/// `tail`, `sed -n`, `Get-Content`, after `cd`-like segments) by the file it reads, found as
+/// the follow check finds the file touched next (also in a worktree removed since), and whether
+/// it reads it whole; or a read of no one file (several files, a pipe, `bat`, `less`). `None`
+/// for any other call.
+fn class_of(tool: &str, input: &Value, cwd: &str, repo: &Tracked) -> Option<Class> {
+    match transcript::category(tool, input) {
+        Category::Search => {
+            let files = match tool {
+                "Glob" => true,
+                "Bash" | "PowerShell" => {
+                    let words = transcript::first_stage(input["command"].as_str().unwrap_or(""));
+                    let lead = transcript::leading(&words);
+                    FILE_SEARCHES.contains(&lead.strip_suffix(".exe").unwrap_or(&lead))
+                }
+                _ => false,
+            };
+            Some(match (files, crate::rules::search(tool, input)) {
+                (true, _) => Class::Fixed("files"),
+                (false, Some(s)) => Class::Name(s.name.to_string()),
+                (false, None) => Class::Fixed("pattern"),
+            })
+        }
+        Category::Read => {
+            let Some(read) = crate::rules::file_read(tool, input) else {
+                return Some(Class::Fixed("other"));
+            };
+            // The log does not say where `~` was.
+            let home = read
+                .cd
+                .iter()
+                .chain([&read.path])
+                .any(|p| p.starts_with('~'));
+            let indexed = !home && {
+                let at =
+                    |base: &str, p: &str| crate::rules::lexical(&crate::rules::absolute(base, p));
+                let base = read.cd.iter().fold(cwd.to_string(), |b, d| at(&b, d));
+                let path = at(&base, &read.path);
+                // A file of a worktree removed since, from the folder the call ran in or the
+                // file's own folder (`file_at`).
+                let rel = repo
+                    .file_at(&norm(&path), cwd)
+                    .or_else(|| repo.file_at(&norm(&path), path.rsplit_once('/')?.0));
+                rel.is_some_and(|r| repo.files.contains_key(&r))
+            };
+            Some(match (indexed, read.lines) {
+                (true, crate::rules::Lines::Whole) => Class::Whole,
+                (true, _) => Class::Fixed("ranged"),
+                (false, _) if classify(&read.path) == FileKind::Docs => Class::Fixed("doc"),
+                (false, _) => Class::Fixed("other_file"),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// What a file-touching call touches, for rule 4.
@@ -786,6 +891,18 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 if m.repeat {
                     f.repeat_reads.bytes += bytes;
                 }
+                match m.class {
+                    Some(Class::Fixed(k)) => f.calls.entry(k).or_default().bytes += bytes,
+                    Some(Class::Name(name)) => f.name_calls.entry(name).or_default().bytes += bytes,
+                    Some(Class::Whole) if bytes > LARGE_READ_BYTES => {
+                        f.calls.entry("whole_small").or_default().calls -= 1;
+                        let large = f.calls.entry("whole_large").or_default();
+                        large.calls += 1;
+                        large.bytes += bytes;
+                    }
+                    Some(Class::Whole) => f.calls.entry("whole_small").or_default().bytes += bytes,
+                    None => {}
+                }
                 if let Some(i) = m.locate {
                     pending[i].answer = Some(pointer_lines(&result_text(res.content)));
                     pending[i].failed = res.is_error.is_some_and(|e| e.get() == "true");
@@ -827,7 +944,14 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 whole: None,
                 repeat: false,
                 locate: None,
+                class: class_of(&call.name, input, &raw_cwd, repo),
             };
+            match &mark.class {
+                Some(Class::Fixed(k)) => f.calls.entry(*k).or_default().calls += 1,
+                Some(Class::Name(name)) => f.name_calls.entry(name.clone()).or_default().calls += 1,
+                Some(Class::Whole) => f.calls.entry("whole_small").or_default().calls += 1,
+                None => {}
+            }
             if let Some(tool) = call.name.strip_prefix(BEACON) {
                 used[r] = true;
                 *f.beacon_calls.entry(tool.to_string()).or_default() += 1;
@@ -1166,13 +1290,22 @@ fn definitions(store: &Store, views: &[View], names: &HashSet<&str>) -> HashMap<
 
 /// Sorts the names one repo's sessions searched for: a name with no definition is dropped, one
 /// with more than `MAX_DEFINITIONS` goes to the common names, the rest to the searches and stay
-/// in `names`. Returns the definitions of the names that stay.
+/// in `names`. Every search for a name goes to its class in `calls` the same way. Returns the
+/// definitions of the names that stay.
 fn resolve(f: &mut Figures, store: Option<&Store>, views: &[View]) -> HashMap<String, usize> {
     let names = std::mem::take(&mut f.names);
     let wanted: HashSet<&str> = names.keys().map(String::as_str).collect();
     let mut found = store
         .map(|s| definitions(s, views, &wanted))
         .unwrap_or_default();
+    for (name, c) in std::mem::take(&mut f.name_calls) {
+        let class = match found.get(&name) {
+            None => "name_other",
+            Some(&d) if d > MAX_DEFINITIONS => "name_common",
+            Some(_) => "name_known",
+        };
+        add_count(f.calls.entry(class).or_default(), &c);
+    }
     for (name, c) in names {
         match found.get(&name).copied() {
             None => {}
@@ -1273,6 +1406,10 @@ fn figures_json(f: &Figures) -> Value {
             "subagent_with_beacon": f.subagent_with_beacon,
         },
         "beacon_calls": f.beacon_calls,
+        "calls": CLASSES
+            .iter()
+            .map(|(k, _)| (k.to_string(), count_json(&f.calls.get(k).copied().unwrap_or_default())))
+            .collect::<serde_json::Map<_, _>>(),
     })
 }
 
@@ -1332,6 +1469,16 @@ fn summary(t: &Figures) -> Vec<String> {
     }
     last.push('.');
     out.push(last);
+    let calls: u64 = t.calls.values().map(|c| c.calls).sum();
+    if calls > 0 {
+        let none = t.calls.get("other").map_or(0, |c| c.calls);
+        out.push(format!(
+            "{} searches and reads by built-in and shell tools; table 6 says what each was, and {} of them ({}) read no one file.",
+            n(calls),
+            n(none),
+            pct(none, calls)
+        ));
+    }
     out
 }
 
@@ -1557,6 +1704,34 @@ pub fn render(d: &Value) -> String {
             o,
             "Notes and read gates the hooks gave in the period, by action: {}.\n",
             line.join(", ")
+        );
+    }
+
+    let calls = &d["total"]["calls"];
+    let all: u64 = CLASSES.iter().map(|(k, _)| u(&calls[k]["count"])).sum();
+    if all > 0 {
+        let _ = writeln!(o, "## 6. Searches and reads, by what they were\n");
+        let _ = writeln!(
+            o,
+            "Every search and read by a built-in or shell tool, as the baseline counts them (the built-in Read, Grep and Glob; a shell command line led by a read or search command). A name is a plain identifier of {MIN_NAME_CHARS} or more characters, known when defined in 1 to {MAX_DEFINITIONS} places as in table 1, and in more places as the common names; files by name are Glob, `find`, `fd`, `ls` and `Get-ChildItem`. A read is of one file when the rules of the read gate read it so (`Read`, `cat`, `head`, `tail`, `sed -n` or `Get-Content` of one file, after `cd`); a whole read of an indexed code or test file is large over {} bytes returned, and may also count in table 2. The rest read no one file (several files, a pipe, `bat`, `less`).\n",
+            n(LARGE_READ_BYTES)
+        );
+        table(
+            &mut o,
+            &["What", "Calls", "Share", "Bytes returned", "Est. tokens"],
+            CLASSES
+                .iter()
+                .map(|(k, label)| {
+                    let c = &calls[k];
+                    vec![
+                        label.to_string(),
+                        n(u(&c["count"])),
+                        pct(u(&c["count"]), all),
+                        n(u(&c["bytes"])),
+                        n(u(&c["bytes"]) / 4),
+                    ]
+                })
+                .collect(),
         );
     }
 

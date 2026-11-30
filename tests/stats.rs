@@ -48,6 +48,7 @@ fn call(time: i64, session: &str, repo: &str, tool: &str, tokens: usize, millis:
         ok: true,
         full_bytes: None,
         given: false,
+        failure: None,
     }
 }
 

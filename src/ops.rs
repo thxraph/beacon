@@ -929,6 +929,9 @@ impl Ops {
         if result.is_ok() && checkout.is_none() {
             return result;
         }
+        // Decision 0064: the failure's kind for the ledger, read before the root line below
+        // rewrites the error into text.
+        let failure = result.as_ref().err().map(crate::failure::kind);
         // Answered from a repo the session's folder is not in: say which (M4).
         let result = match (result, root_line) {
             (Ok(Value::String(text)), Some(line)) => Ok(Value::String(format!("{line}\n{text}"))),
@@ -956,6 +959,7 @@ impl Ops {
             ok: result.is_ok(),
             full_bytes,
             given,
+            failure,
         });
         lap.lap("ledger");
         if json {
