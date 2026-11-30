@@ -58,8 +58,8 @@ struct Record {
 /// How a forwarded call was paired with a record (the trace's `paired`).
 #[derive(Debug, PartialEq)]
 enum Paired {
-    /// The root (empty: none) and the agent.
-    Id(String, String),
+    /// The root (empty: none), the agent and the hook's session.
+    Id(String, String, String),
     Input(String),
     /// Records with that session, tool and input point at different worktrees: none is used.
     Ambiguous,
@@ -77,16 +77,16 @@ impl Callers {
         records.push(r);
     }
 
-    /// The root and agent of the record of the call `id` of `tool`, removed: the pairing when
-    /// both sides have the id.
-    fn take_id(&self, id: &str, tool: &str, now: Instant) -> Option<(String, String)> {
+    /// The root, agent and session (the hook's) of the record of the call `id` of `tool`,
+    /// removed: the pairing when both sides have the id.
+    fn take_id(&self, id: &str, tool: &str, now: Instant) -> Option<(String, String, String)> {
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         records.retain(|r| now.saturating_duration_since(r.at) < KEEP);
         let i = records
             .iter()
             .position(|r| r.id.as_deref() == Some(id) && r.tool == tool)?;
         let r = records.remove(i);
-        Some((r.root, r.agent))
+        Some((r.root, r.agent, r.session))
     }
 
     /// The pairing without an id on one side: the records of the first of `sessions` that has
@@ -209,8 +209,10 @@ pub(crate) fn handle(ops: &Ops, params: &Value) -> Result<Value> {
 /// (`Callers::take_input`), the record's session being the MCP process's or, after a `/clear`,
 /// one that followed it in the same Claude Code process (`hook::cleared_after`). With the line
 /// naming that worktree when it is not the one of the MCP process's folder. Paired by the id,
-/// the request gets the record's `agent` (empty for the main agent), which keys `read`'s dedup;
-/// any other request has none (decision 0020).
+/// the request gets the record's `agent` (empty for the main agent), which keys `read`'s dedup,
+/// and its session as `caller_session`: the hook's, which after a `/clear` is no longer the MCP
+/// process's, and which keys what `locate` pointed to for the read gate (decision 0068, audit 30
+/// G1); any other request has neither (decision 0020).
 pub(crate) fn place(ops: &Ops, method: &str, mut params: Value) -> (Value, Option<String>) {
     let Some(call) = params.as_object_mut().and_then(|m| m.remove("call")) else {
         return (params, None);
@@ -219,7 +221,7 @@ pub(crate) fn place(ops: &Ops, method: &str, mut params: Value) -> (Value, Optio
     let id = call["id"].as_str();
     let by_id = id.and_then(|id| ops.callers.take_id(id, method, now));
     let paired = match (by_id, params["session"].as_str()) {
-        (Some((root, agent)), _) => Paired::Id(root, agent),
+        (Some((root, agent, session)), _) => Paired::Id(root, agent, session),
         (None, None) => Paired::None,
         (None, Some(session)) => {
             let input = digest(&call["input"]);
@@ -241,8 +243,9 @@ pub(crate) fn place(ops: &Ops, method: &str, mut params: Value) -> (Value, Optio
         }
     };
     let (how, root) = match paired {
-        Paired::Id(r, agent) => {
+        Paired::Id(r, agent, session) => {
             params["agent"] = json!(agent);
+            params["caller_session"] = json!(session);
             ("id", Some(r))
         }
         Paired::Input(r) => ("input", Some(r)),
@@ -533,7 +536,7 @@ mod tests {
 
     /// The root of the record `take_id` took.
     fn take_root(c: &Callers, id: &str, tool: &str, now: Instant) -> Option<String> {
-        c.take_id(id, tool, now).map(|(root, _)| root)
+        c.take_id(id, tool, now).map(|(root, ..)| root)
     }
 
     fn s(id: &str) -> Vec<String> {
@@ -555,7 +558,7 @@ mod tests {
         assert_eq!(c.take_input(&s("s"), "read", d, false, now), Paired::None);
         assert_eq!(
             c.take_id("tu1", "read", now),
-            Some((String::new(), "a1".into()))
+            Some((String::new(), "a1".into(), "s".into()))
         );
     }
 

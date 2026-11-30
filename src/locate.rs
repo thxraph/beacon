@@ -493,7 +493,7 @@ pub(crate) fn by_rank(a: (i32, bool, &File, usize), b: (i32, bool, &File, usize)
 /// English question and function words left out of a query's terms when another term remains.
 /// `get`, `gets`, `is` and `in` are not here: they start identifiers (`getUser`, `isArchived`,
 /// `inProgress`) that queries such as `get user` must still find.
-const STOP_WORDS: &[&str] = &[
+pub(crate) const STOP_WORDS: &[&str] = &[
     "where", "what", "which", "who", "how", "why", "when", "are", "was", "does", "do", "the", "an",
     "of", "on", "to", "for", "and", "or", "with", "that", "this", "it", "be",
 ];

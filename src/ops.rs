@@ -1074,6 +1074,7 @@ impl Ops {
             m.remove("cwd");
             m.remove("session");
             m.remove("agent");
+            m.remove("caller_session");
         }
         let mut checkout = None;
         let mut full_bytes = None;
@@ -1458,8 +1459,22 @@ impl Ops {
             }
             "locate" => {
                 let (snapshot, repo) = self.answer_setup(&checkout, window, true)?;
-                let q = serde_json::from_value(params)?;
-                crate::locate::locate(&snapshot, &checkout, &repo, &q)?
+                // Paired with the pre-tool hook's record by its id, the calling agent and its
+                // session as the hook knows it are known: the read gate's deny names what it
+                // looked for (decision 0068). The hook's session, not the MCP process's, which
+                // keeps the id it was started with across a `/clear` (audit 30 G1).
+                let caller = params["caller_session"]
+                    .as_str()
+                    .zip(params["agent"].as_str())
+                    .map(|(s, a)| (s.to_string(), a.to_string()));
+                let q: crate::locate::Query = serde_json::from_value(params)?;
+                let text = crate::locate::locate(&snapshot, &checkout, &repo, &q)?;
+                if let Some((session, agent)) = caller {
+                    let now = Instant::now();
+                    self.gates
+                        .located(&session, &agent, &checkout.root, &q.text, &text, now);
+                }
+                text
             }
             "read" => {
                 let started = Instant::now();
