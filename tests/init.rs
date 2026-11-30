@@ -19,10 +19,7 @@ use std::process::{Command, Output, Stdio};
 
 /// A fresh folder for one test.
 fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("beacon-init-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    common::folder("init", name).0
 }
 
 /// A git repo at `dir/<sub>/repo` with `files` committed.

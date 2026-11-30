@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -31,10 +33,7 @@ fn fixture() -> &'static str {
 
 /// A fresh Beacon home for one test.
 fn home(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("beacon-run-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    common::folder("run", name).0
 }
 
 /// Runs `beacon run <before> -- <command>` with the given home.

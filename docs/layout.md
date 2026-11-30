@@ -12,7 +12,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/cli.rs`: tests that run the built binary, and the files `build.rs` watches (it includes `build.rs` as a module).
+- `tests/cli.rs`: tests that run the built binary, the files `build.rs` watches (it includes `build.rs` as a module), and the shared test folders' removal and sweep (decision 0066).
 - `tests/json.rs`: `status` (also with a repo list that does not parse), `impact --changed` (pinned, `--base`, renames, each cap alone, every listed test in `run`, a file not read, errors), `note --list` and `ledger` as JSON through the binary, an argument that is not Unicode, and the ignored 50-file timing.
 
 ## Daemon and transport
@@ -210,9 +210,14 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ## Shared test helpers and this list
 
-- `tests/common/mod.rs`: helpers the test files share: `exe`, `spawn_copy`, `beacon`, `hook` (with `HOOK_WAIT`), `git`, `write`, `folder`, `init`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
+- `tests/common/mod.rs`: helpers the test files share: `exe`, `spawn_copy`, `beacon`, `hook` (with `HOOK_WAIT`), `git`, `write`, `folder` (removed when its test ends; the first call in a test binary sweeps the folders of runs whose process is gone, decision 0066), `init`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
+- `src/test_folder.rs`: a fresh temp folder removed when its test ends (decision 0066), for the unit tests (`crate::test_folder`) and, included by path, `tests/common/mod.rs`.
 - `tests/docs_layout.rs`: a line in `docs/layout.md` starts with every `.rs` file under `src/`, `tests/` and `examples/`, `build.rs` and every folder under `tests/fixtures/`, and with each file under `assets/` and `tests/page/` or a folder holding it; every path a line starts with exists.
 
 ## Build
 
 - `build.rs`: embeds the git commit the binary is built from (`beacon --version`, `status --json`).
+
+## Scripts
+
+- `scripts/check-linux.sh`: runs the checks on Linux on the maintainer's `linuxbox` for a branch or commit ([development.md](development.md)).

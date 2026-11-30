@@ -17,11 +17,7 @@ const CART: &str = "export function cartTotal() {\n  return 1;\n}\n";
 
 /// A fresh test folder and its Beacon home.
 fn folder(name: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("beacon-repo-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let home = dir.join("home");
-    (dir, home)
+    common::folder("repo", name)
 }
 
 /// A repo at `dir/<name>` with `files` committed.
