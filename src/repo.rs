@@ -138,15 +138,18 @@ pub fn state_line(list: &List, common_dir: &str) -> String {
 pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let cwd = params["cwd"].as_str();
     let home = ops.home();
-    // Every method runs under the one lock, so no two write the list file at once.
-    ops.with_inner(|inner| {
+    // Every method runs under the one lock, so no two write the list file at once; the indexing
+    // `repo.add` and `repo.sync` ask for runs after it, as every refresh does (decision 0060).
+    let (mut out, index) = ops.with_inner(|inner| {
         let mut cx = Cx {
             ops,
             home,
             cwd,
             inner,
         };
-        match method {
+        let out = match method {
+            "repo.add" => return cx.add(params),
+            "repo.sync" => return cx.sync(params),
             "repo.unlisted" => {
                 if let Some(p) = params["policy"].as_str() {
                     registry::set_policy(home, Policy::parse(p)?)?;
@@ -165,18 +168,21 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 cx.read_gate()
             }
             "repo.list" => cx.list(params["counts"] != json!(false)),
-            "repo.add" => cx.add(params),
             "repo.remove" => cx.remove(params),
             "repo.pause" => cx.pause(params, true),
             "repo.resume" => cx.pause(params, false),
             "repo.worktrees" => cx.worktrees(params),
             "repo.forget" => cx.forget(params),
-            "repo.sync" => cx.sync(params),
             "repo.exclude" => cx.exclude(params),
             "repo.folders" => cx.folders(params),
             _ => bail!("unknown method {method}"),
-        }
-    })
+        }?;
+        Ok((out, None))
+    })?;
+    if let Some(checkout) = index {
+        out["index"] = json!(ops.index(&checkout)?);
+    }
+    Ok(out)
 }
 
 struct Cx<'a> {
@@ -416,7 +422,9 @@ impl Cx<'_> {
         }))
     }
 
-    fn add(&mut self, params: &Value) -> Result<Value> {
+    /// `repo.add`, with the checkout to index once the lock is released (its `index`), unless it
+    /// was a dry run.
+    fn add(&mut self, params: &Value) -> Result<(Value, Option<Checkout>)> {
         let path = match params["path"].as_str().filter(|p| !p.is_empty()) {
             Some(p) => self.path(p),
             None => PathBuf::from(self.cwd.context("the request has no path")?),
@@ -448,13 +456,12 @@ impl Cx<'_> {
             let mut out = base;
             out["dry_run"] = json!(true);
             out["profile"] = profile;
-            return Ok(out);
+            return Ok((out, None));
         }
         let message = crate::init::profile_step(self.home, &checkout, &date)?;
         registry::set(self.home, &dir, false)?;
         self.ops.list_changed();
         self.forget_in_memory(&dir)?;
-        let index = self.inner.index(self.home, &checkout)?;
         let file = profile::find(self.home, &checkout)?.map(|l| l.file);
         let mut out = base;
         out["name"] = json!(name(self.home, &checkout));
@@ -463,8 +470,7 @@ impl Cx<'_> {
             "written": applies.is_none(),
             "message": message,
         });
-        out["index"] = json!(index);
-        Ok(out)
+        Ok((out, Some(checkout)))
     }
 
     fn remove(&mut self, params: &Value) -> Result<Value> {
@@ -580,10 +586,10 @@ impl Cx<'_> {
         Ok(json!({"root": root, "blobs_pruned": pruned.blobs}))
     }
 
-    /// Syncs and indexes the worktree holding `root` now, as `beacon index` there would; with
-    /// `later`, queues it for the background thread and answers at once (`beacon upgrade`'s
-    /// re-index, decision 0053).
-    fn sync(&mut self, params: &Value) -> Result<Value> {
+    /// Syncs and indexes the worktree holding `root` now, as `beacon index` there would (the
+    /// checkout returned, indexed once the lock is released); with `later`, queues it for the
+    /// background thread and answers at once (`beacon upgrade`'s re-index, decision 0053).
+    fn sync(&mut self, params: &Value) -> Result<(Value, Option<Checkout>)> {
         let checkout = git::discover_fast(&self.path(str_param(params, "root")?))?;
         let list = self.ops.list()?;
         if let Some(line) =
@@ -593,10 +599,9 @@ impl Cx<'_> {
         }
         if params["later"] == json!(true) {
             self.ops.refresh_later(&checkout);
-            return Ok(json!({"root": checkout.root, "queued": true}));
+            return Ok((json!({"root": checkout.root, "queued": true}), None));
         }
-        let index = self.inner.index(self.home, &checkout)?;
-        Ok(json!({"root": checkout.root, "index": index}))
+        Ok((json!({"root": checkout.root}), Some(checkout)))
     }
 
     fn exclude(&mut self, params: &Value) -> Result<Value> {

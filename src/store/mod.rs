@@ -5,7 +5,9 @@ mod prune;
 mod sync;
 
 pub use prune::{PruneStats, drop_worktree, prune};
-pub use sync::{SyncStats, sync, sync_except};
+pub use sync::{
+    SyncPlan, SyncScan, SyncStats, apply_sync, plan_sync, scan_sync, sync, sync_except,
+};
 
 use crate::git::Hash;
 use anyhow::{Context, Result};

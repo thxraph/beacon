@@ -2667,6 +2667,50 @@ fn second_worktree_indexes_only_its_new_blobs() {
     assert_eq!((second.indexed, second.skipped, second.symbols), (2, 0, 2));
 }
 
+/// Audit 22 L3: an untracked file rewritten after the sync, its stat unchanged, is left
+/// pending, and its worktree's stat for it is dropped so the next sync hashes it again; also
+/// when another worktree's run wrote the same planned content first.
+#[test]
+fn a_pending_file_loses_its_stat_when_another_run_wrote_its_blob() {
+    let (dir, repo) = setup("pending-stat", &[("src/a.ts", b"export const a = 1;\n")]);
+    let wt2 = dir.join("wt2");
+    git(&repo, &["worktree", "add", "-q", wt2.to_str().unwrap()]);
+    // Older than git's racy window, so the sync keeps the rows' stats.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for root in [&repo, &wt2] {
+        write(root, "src/new.ts", b"export function shared() {}\n");
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("src/new.ts"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (a, b) = (git::discover(&repo).unwrap(), git::discover(&wt2).unwrap());
+    store::sync(&mut store, &a).unwrap();
+    store::sync(&mut store, &b).unwrap();
+    let id = store.worktree_id(&a.root).unwrap().unwrap();
+    assert!(
+        store::overlay_stat(&store, id, "src/new.ts")
+            .unwrap()
+            .is_some()
+    );
+    let mut run_a = index::Run::plan(&mut store, &a, &|_| false).unwrap();
+    let mut run_b = index::Run::plan(&mut store, &b, &|_| false).unwrap();
+    write(&repo, "src/new.ts", b"export function other() {}\n");
+    let batch_a = run_a
+        .extract(&git::SharedReader::open(&a).unwrap())
+        .unwrap();
+    let shared_b = git::SharedReader::open(&b).unwrap();
+    while let Some(batch) = run_b.extract(&shared_b) {
+        run_b.write(&mut store, batch).unwrap();
+    }
+    run_a.write(&mut store, batch_a).unwrap();
+    assert_eq!(run_a.finish().left_pending, 1);
+    assert_eq!(store::overlay_stat(&store, id, "src/new.ts").unwrap(), None);
+}
+
 #[test]
 fn cold_index_of_3000_files() {
     let dir = std::env::temp_dir().join(format!("beacon-index-{}-3000", std::process::id()));

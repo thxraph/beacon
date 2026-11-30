@@ -246,6 +246,82 @@ fn trace_of_locate_after_a_pause() {
     }
 }
 
+/// Decision 0060: `locate` calls in a repo of 200 files, each refreshing it, while another
+/// connection indexes the repo of `trace_of_locate_and_sync_on_10000_files` from cold; each
+/// call's time as the client saw it, and the cold index's trace with how long it held the
+/// store's lock each time it took it (`held`).
+#[test]
+#[ignore]
+fn trace_of_locate_in_one_repo_while_another_indexes() {
+    let (large, home) = large_repo("busy");
+    let (small, _) = setup("busy-small");
+    for i in 0..200usize {
+        write(
+            &small,
+            &format!("src/part{}/file{i}.ts", i % 10),
+            &ts_file(i),
+        );
+    }
+    commit(&small);
+    let _guard = Guard(home.clone());
+    let mut c = start(&small, &home, &[("BEACON_REFRESH_MS", "0")]);
+    let mut seen = 0;
+    let cwd = small.to_string_lossy().into_owned();
+    let locate = json!({"cwd": cwd, "text": "renderCart12"});
+    c.call("locate", locate.clone()).unwrap();
+    traces(&home, &mut seen);
+    let (busy, at) = (large.to_string_lossy().into_owned(), home.clone());
+    let indexer = std::thread::spawn(move || {
+        let mut c = Client::connect_existing(&at).unwrap().unwrap();
+        let t = Instant::now();
+        c.call("index", json!({"cwd": busy})).unwrap();
+        t.elapsed().as_secs_f64()
+    });
+    let mut times = Vec::new();
+    while !indexer.is_finished() {
+        let t = Instant::now();
+        c.call("locate", locate.clone()).unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    println!("cold index: {:.1} s", indexer.join().unwrap());
+    times.sort_by(f64::total_cmp);
+    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+    println!(
+        "locate meanwhile: {} calls, median {:.1} ms, 90th percentile {:.1} ms, max {:.1} ms",
+        times.len(),
+        at(0.5),
+        at(0.9),
+        at(1.0)
+    );
+    let total = |t: &str| -> f64 {
+        let ms = t.split(' ').find_map(|p| p.strip_prefix("total="));
+        ms.and_then(|ms| ms.parse().ok()).unwrap_or(0.0)
+    };
+    let all = traces(&home, &mut seen);
+    if let Some(t) = all
+        .iter()
+        .filter(|t| t.starts_with("locate "))
+        .max_by(|a, b| total(a).total_cmp(&total(b)))
+    {
+        println!("slowest locate: {t}");
+    }
+    for t in all {
+        if t.starts_with("index ") {
+            let held: Vec<f64> = t
+                .split(' ')
+                .filter_map(|p| p.strip_prefix("held=")?.parse().ok())
+                .collect();
+            let max = held.iter().copied().fold(0.0, f64::max);
+            let sum: f64 = held.iter().sum();
+            println!(
+                "index held the lock {} times, at most {max:.1} ms, {sum:.1} ms in all: {t}",
+                held.len()
+            );
+        }
+    }
+}
+
 /// A fresh folder holding `repo/` with the files of `trace_of_locate_and_sync_on_10000_files`
 /// committed, and the path of its Beacon home.
 fn large_repo(name: &str) -> (PathBuf, PathBuf) {

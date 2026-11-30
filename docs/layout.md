@@ -21,7 +21,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
 - `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process; on Windows outside the caller's job (breakaway, else through WMI), inside it only when both fail.
 - `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first (in the user's own home only from the same program file); stops it.
-- `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, the background thread that walks for untracked files and prunes after the answers, each worktree's profile and modules kept in memory, and the ledger row per call.
+- `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, the refresh that holds the store's lock only for its writes, one at a time per worktree (decision 0060), the background thread that walks for untracked files and prunes after the answers, each worktree's profile and modules kept in memory, and the ledger row per call.
 - `src/trace.rs`: the daemon's per-request timing lines: written for every request of 250 ms or more, and for every request with `BEACON_TRACE=1`.
 
 ### Tests
@@ -29,14 +29,14 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `examples/daemon_client.rs`: a short-lived client that `tests/daemon.rs` runs; with `--wait`, it waits on stdin before and after, so a test can put it in a job.
 - `tests/daemon.rs`: daemon lifecycle, protocol and client tests.
 - `tests/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
-- `tests/speed.rs`: ignored timing tests that print the daemon's trace on two generated repos.
+- `tests/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold.
 
 ## Index store, state file and sync
 
 - `src/git.rs`: finds a worktree and reads its index entries, working-tree changes and blobs through `gix`, read-only.
 - `src/filekind.rs`: classifies a path as code, test, docs, config, migration, generated or other.
 - `src/store/mod.rs`: the SQLite index database (schema, open, each worktree's effective path to blob view).
-- `src/store/sync.rs`: brings one worktree's view and the blob table up to date with git in one transaction.
+- `src/store/sync.rs`: brings one worktree's view and the blob table up to date with git in one transaction, in three steps: a plan read from the store, a scan of git and the disk without it, and the write when the store still holds what the plan read.
 - `src/store/prune.rs`: removes worktrees whose folder is gone and blobs no view references, with what was derived from them.
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters; a name read as a folder, a module's folder, and the one module named close to a name.
@@ -51,7 +51,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ## Indexers per language
 
-- `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows; a content whose syntax tree is deeper than `MAX_DEPTH` gets its text row only.
+- `src/index/mod.rs`: indexes a worktree's not-yet-indexed blobs in parallel and writes symbols, import edges and full-text rows, in batches the daemon writes one lock at a time (`Run`); a content whose syntax tree is deeper than `MAX_DEPTH` gets its text row only.
 - `src/index/ts.rs`: symbols and import specifiers for TypeScript, TSX and JavaScript.
 - `src/index/sql.rs`: symbols for SQL `CREATE` statements.
 - `src/index/rust.rs`: symbols for Rust items, inline modules' items and `impl` and `trait` items.

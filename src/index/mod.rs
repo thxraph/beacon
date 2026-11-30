@@ -41,8 +41,11 @@ pub(crate) const MAX_SIZE: usize = 1024 * 1024;
 pub const MAX_DEPTH: usize = 2_000;
 /// A NUL byte in this many leading bytes marks a file as binary.
 const BINARY_PROBE: usize = 8000;
-/// Blobs read and parsed in parallel, then written in one transaction.
-const BATCH: usize = 512;
+/// Blobs read and parsed in parallel, then written in one transaction. The daemon holds the
+/// store's lock for each write alone, so this bounds what a call in another worktree waits:
+/// about 10 ms for 128 TypeScript files of the speed corpus, against 50 to 130 ms for the 512
+/// it was before (decision 0060).
+const BATCH: usize = 128;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexStats {
@@ -322,6 +325,9 @@ impl Extractor {
 struct Job {
     blob_id: i64,
     hash: Hash,
+    /// The blob's state when the job was planned; its outcome is written only while it is the
+    /// same (decision 0060).
+    state: i64,
     path: String,
     overlay: bool,
     kind: String,
@@ -352,15 +358,62 @@ pub fn index_worktree_except(
     checkout: &Checkout,
     never: &dyn Fn(&str) -> bool,
 ) -> Result<IndexStats> {
-    let start = std::time::Instant::now();
-    let wt = store
-        .worktree_id(&checkout.root)?
-        .ok_or_else(|| anyhow!("{} was never synced", checkout.root))?;
-    let (jobs, excluded) = pending_jobs(store, wt, never)?;
-    exclude(store, wt, never, &excluded)?;
+    let mut run = Run::plan(store, checkout, never)?;
     let shared = SharedReader::open(checkout)?;
-    let mut stats = IndexStats::default();
-    for batch in jobs.chunks(BATCH) {
+    while let Some(batch) = run.extract(&shared) {
+        run.write(store, batch)?;
+    }
+    Ok(run.finish())
+}
+
+/// One indexing run of a worktree in steps, so that the daemon holds the store's lock only to
+/// plan it and to write each batch, and reads and parses each batch without it (decision 0060).
+pub struct Run {
+    wt: i64,
+    jobs: Vec<Job>,
+    /// How many jobs `extract` handed out.
+    next: usize,
+    stats: IndexStats,
+    start: std::time::Instant,
+}
+
+/// A batch of a [`Run`], read and parsed.
+pub struct Batch {
+    from: usize,
+    outcomes: Vec<Outcome>,
+}
+
+impl Run {
+    /// The blobs of the worktree's view to look at; the ones whose every path `never` accepts
+    /// are marked excluded now (a write).
+    pub fn plan(
+        store: &mut Store,
+        checkout: &Checkout,
+        never: &dyn Fn(&str) -> bool,
+    ) -> Result<Run> {
+        let start = std::time::Instant::now();
+        let wt = store
+            .worktree_id(&checkout.root)?
+            .ok_or_else(|| anyhow!("{} was never synced", checkout.root))?;
+        let (jobs, excluded) = pending_jobs(store, wt, never)?;
+        exclude(store, wt, never, &excluded)?;
+        Ok(Run {
+            wt,
+            jobs,
+            next: 0,
+            stats: IndexStats::default(),
+            start,
+        })
+    }
+
+    /// Whether the run has no blob to read and parse.
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// Reads and parses the next batch, without the store; `None` once every job was handed out.
+    pub fn extract(&mut self, shared: &SharedReader) -> Option<Batch> {
+        let batch = self.jobs[self.next..].chunks(BATCH).next()?;
         let outcomes: Vec<Outcome> = batch
             .par_iter()
             .map_init(
@@ -368,18 +421,25 @@ pub fn index_worktree_except(
                 |(reader, extractor), job| process(reader, extractor, job),
             )
             .collect();
-        // A blob left pending keeps its state; the others change for every view holding them.
-        let written: Vec<i64> = batch
-            .iter()
-            .zip(&outcomes)
-            .filter(|(_, o)| !matches!(o, Outcome::Pending))
-            .map(|(job, _)| job.blob_id)
-            .collect();
-        write(store, wt, batch, outcomes, &mut stats)?;
-        store.bump_holders(&written)?;
+        let from = self.next;
+        self.next += batch.len();
+        Some(Batch { from, outcomes })
     }
-    stats.millis = start.elapsed().as_millis();
-    Ok(stats)
+
+    /// Writes a batch `extract` gave, in one transaction. A blob whose state another run changed
+    /// since the plan (another worktree's indexing wrote it first, or it was excluded) keeps
+    /// what that run wrote; a content left pending drops this worktree's stat for its file
+    /// either way. Every worktree whose view holds a blob written moves its counter.
+    pub fn write(&mut self, store: &mut Store, batch: Batch) -> Result<()> {
+        let jobs = &self.jobs[batch.from..batch.from + batch.outcomes.len()];
+        let written = write(store, self.wt, jobs, batch.outcomes, &mut self.stats)?;
+        store.bump_holders(&written)
+    }
+
+    pub fn finish(mut self) -> IndexStats {
+        self.stats.millis = self.start.elapsed().as_millis();
+        self.stats
+    }
 }
 
 /// Whether a content at `path`, of `kind`, gets symbols and rows.
@@ -453,6 +513,7 @@ fn pending_jobs(
                 .as_slice()
                 .try_into()
                 .map_err(|_| anyhow!("a stored hash is not 20 bytes long"))?,
+            state,
             path,
             overlay: source == 1,
             kind,
@@ -581,15 +642,22 @@ fn count_lines(bytes: &[u8]) -> usize {
     newlines + usize::from(bytes.last().is_some_and(|&b| b != b'\n'))
 }
 
+/// Writes the outcomes of `batch` whose blob is still in the state it was planned in, and drops
+/// the stat of each overlay file left pending whatever its blob's state; returns the ids of the
+/// blobs it indexed or skipped (one left pending keeps its state).
 fn write(
     store: &mut Store,
     wt: i64,
     batch: &[Job],
     outcomes: Vec<Outcome>,
     stats: &mut IndexStats,
-) -> Result<()> {
+) -> Result<Vec<i64>> {
+    let mut written = Vec::new();
     let tx = store.conn.transaction()?;
     {
+        let mut planned = tx.prepare(
+            "SELECT EXISTS(SELECT 1 FROM blob WHERE id = ?1 AND hash = ?2 AND state = ?3)",
+        )?;
         // The kind of the path it was skipped through tells a content skipped for its kind
         // (looked at again when another path may allow it) from one skipped for its content.
         let mut skip = tx.prepare("UPDATE blob SET state = ?2, kind = ?3 WHERE id = ?1")?;
@@ -613,6 +681,16 @@ fn write(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for (job, outcome) in batch.iter().zip(outcomes) {
+            // A content left pending writes nothing to its blob: its stat is dropped whatever
+            // another run wrote meanwhile (audit 22 L3).
+            if !matches!(outcome, Outcome::Pending) {
+                let still: bool = planned
+                    .query_row(params![job.blob_id, &job.hash[..], job.state], |r| r.get(0))?;
+                if !still {
+                    continue;
+                }
+                written.push(job.blob_id);
+            }
             match outcome {
                 Outcome::Pending => {
                     if job.overlay {
@@ -678,7 +756,7 @@ fn write(
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(written)
 }
 
 /// Where a contained extraction panic or a content too deep to extract is written: the daemon's
