@@ -110,7 +110,7 @@ work/               throwaway worktrees, created and removed by the harness
 
 A failed run never stops the others. Medians in the report count runs where the agent ran and left a transcript.
 
-Setup commands, the agent and the check each run under `timeout_minutes`. At the limit the whole process tree is killed (on Unix the command runs in its own process group and the group gets `SIGKILL`; on Windows `taskkill /T /F`); a setup command that times out fails the run as `setup_failed`, a check that times out is not a pass. Once a command has exited, its output pipes are read for 5 more seconds and what arrived by then is kept: a process the command left running can hold them open. Shell lines (`setup`, `check`) run through `sh -c <line>`, or `cmd /S /C "<line>"` on Windows, so a line may start with a quoted program path.
+Setup commands, the agent and the check each run under `timeout_minutes`. At the limit the whole process tree is killed (on Unix the command runs in its own process group and the group gets `SIGKILL`; on Windows it runs in a job object of its own, joined before it runs, and the job is ended at once, all its processes together: `taskkill /T /F` only when the system refused the job); a setup command that times out fails the run as `setup_failed`, a check that times out is not a pass. Once a command has exited, its output pipes are read for 5 more seconds and what arrived by then is kept: a process the command left running can hold them open. Shell lines (`setup`, `check`) run through `sh -c <line>`, or `cmd /S /C "<line>"` on Windows, so a line may start with a quoted program path.
 
 ### Settings (`bench.toml`)
 

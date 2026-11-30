@@ -377,24 +377,27 @@ mod wmi {
     }
 }
 
-/// Whether a process with this pid is running (an exited, unreaped one counts as gone).
+/// Whether a process with this pid is running (an exited, unreaped one counts as gone). On
+/// Windows a process counts as gone only once its process object is signaled: its exit code
+/// is set earlier, while it may still hold its files, sockets and locks (under load, for
+/// hundreds of milliseconds), so a caller that went by the exit code could find the
+/// daemon's index or the page's port still taken just after `beacon daemon --stop`.
 pub fn is_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         };
         // SAFETY: the handle is checked for null and closed once.
         unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if h.is_null() {
                 return false;
             }
-            let mut code = 0u32;
-            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
             CloseHandle(h);
-            ok && code == STILL_ACTIVE as u32
+            running
         }
     }
     #[cfg(not(windows))]
