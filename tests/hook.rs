@@ -1105,20 +1105,77 @@ fn read_gate_holds_back_a_repeat_of_a_file_not_indexed_yet() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Audit 30 G2: a file of a git repo nested in the session's worktree is that repo's, not the
+/// outer one's: the outer repo's gate neither holds back nor records its reads, ranged or whole.
+/// A file the outer repo's own `.gitignore` ignores is still checked for repeats.
+#[test]
+fn read_gate_leaves_alone_a_nested_repos_file() {
+    let (dir, repo, home) = pre_setup("gate-nested");
+    let _guard = common::Guard(home.clone());
+    let big = std::fs::read_to_string(repo.join("packages/users/src/big.ts")).unwrap();
+    common::write(&repo, ".gitignore", "vendor/\ngen/\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    let nested = repo.join("vendor/lib");
+    common::init(&nested);
+    common::write(&nested, "big.ts", &big);
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-q", "-m", "one"]);
+    let read = |input: Value| pre(&home, &pre_input("v1", None, &repo, "Read", input));
+    let path = s(&nested.join("big.ts"));
+    let ranged = json!({"file_path": path, "offset": 10, "limit": 20});
+    let whole = json!({"file_path": path});
+    for input in [&ranged, &ranged, &whole, &whole] {
+        assert_eq!(read(input.clone()), None, "{input}");
+    }
+    // The outer repo's own ignored file.
+    common::write(&repo, "gen/big.ts", &big);
+    let ranged = json!({"file_path": s(&repo.join("gen/big.ts")), "offset": 10, "limit": 20});
+    assert_eq!(read(ranged.clone()), None);
+    assert_eq!(
+        deny_of(read(ranged)),
+        Some(repeat_denied("lines 10-29", "gen/big.ts"))
+    );
+    // Only that deny was logged: no row for the nested repo's file.
+    let gated: Vec<(String, Option<String>)> = rows(&home)
+        .into_iter()
+        .filter(|r| r.2.starts_with("gate"))
+        .map(|r| (r.2, r.3))
+        .collect();
+    assert_eq!(
+        gated,
+        [("gate-repeat".to_string(), Some("gen/big.ts".to_string()))]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Decision 0068: the whole read's deny names first the symbol the agent's last `locate` (through
 /// the MCP process, paired with the pre-tool hook's record by its tool-use id) pointed to in the
 /// file, with the ranged reads that return it; an agent of the same session that asked nothing
 /// gets the largest symbols.
 #[test]
 fn read_gate_names_what_the_last_locate_pointed_to() {
+    names_what_the_last_locate_pointed_to("gate-located", "l1");
+}
+
+/// Audit 30 G1: after a `/clear` the hook's session id ("l1") is no longer the one the MCP
+/// process was started with ("l0"): what `locate` pointed to is kept under the hook's.
+#[test]
+fn read_gate_names_what_the_last_locate_pointed_to_after_a_clear() {
+    names_what_the_last_locate_pointed_to("gate-located-clear", "l0");
+}
+
+/// The test of the two above: the MCP process runs with `mcp_session`, the hook's inputs carry
+/// session "l1".
+fn names_what_the_last_locate_pointed_to(name: &str, mcp_session: &str) {
     use std::io::{BufRead, Write};
-    let (dir, repo, home) = pre_setup("gate-located");
+    let (dir, repo, home) = pre_setup(name);
     let _guard = common::Guard(home.clone());
     let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
         .args(["serve", "--mcp"])
         .current_dir(&repo)
         .env("BEACON_HOME", &home)
-        .env("CLAUDE_CODE_SESSION_ID", "l1")
+        .env("CLAUDE_CODE_SESSION_ID", mcp_session)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

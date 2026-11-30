@@ -67,10 +67,12 @@ struct Session {
 /// deny to name the symbols the agent was likely after (decision 0068).
 #[derive(Default)]
 struct Located {
-    /// The worktree root, the repo-relative path and the lines of each pointer.
-    pointers: VecDeque<(String, String, usize, usize)>,
+    /// The worktree root, the repo-relative path, the lines and the hash (the file's blob
+    /// prefix, lower-case hex) of each pointer. A pointer without a hash is not kept: it could
+    /// not be told to be into the file's current version.
+    pointers: VecDeque<(String, String, usize, usize, String)>,
     /// The words of the queries of 3 or more characters, lower case, without `locate`'s stop
-    /// words.
+    /// words, whichever worktree they were asked in.
     words: VecDeque<String>,
 }
 
@@ -78,11 +80,11 @@ struct Located {
 const LOCATED_POINTERS: usize = 32;
 const LOCATED_WORDS: usize = 12;
 
-/// What an agent's last `locate` calls tell of one file: the lines of the pointers into it and
-/// the words of the queries, newest first.
+/// What an agent's last `locate` calls tell of one file: the lines and the hash of the pointers
+/// into it and the words of the queries, newest first.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Recent {
-    pub pointers: Vec<(usize, usize)>,
+    pub pointers: Vec<(usize, usize, String)>,
     pub words: Vec<String>,
 }
 
@@ -219,27 +221,29 @@ impl Gates {
         answer: &str,
         now: Instant,
     ) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let l = session_at(&mut sessions, session, now)
-            .located
-            .entry(agent.to_string())
-            .or_default();
-        // The answer's first pointer is its best: it ends up newest.
+        // Worked out before the lock is taken.
         let pointers: Vec<_> = answer
             .lines()
             .filter_map(|line| crate::pointer::parse(line).ok())
+            .filter_map(|p| Some((p.path, p.start, p.end, p.hash?)))
             .collect();
-        for p in pointers.into_iter().rev() {
-            l.pointers
-                .push_front((root.to_string(), p.path, p.start, p.end));
-        }
-        l.pointers.truncate(LOCATED_POINTERS);
         let words: Vec<String> = query
             .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
             .filter(|w| w.chars().count() >= 3)
             .map(str::to_lowercase)
             .filter(|w| !crate::locate::STOP_WORDS.contains(&w.as_str()))
             .collect();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let l = session_at(&mut sessions, session, now)
+            .located
+            .entry(agent.to_string())
+            .or_default();
+        // The answer's first pointer is its best: it ends up newest.
+        for (path, start, end, hash) in pointers.into_iter().rev() {
+            l.pointers
+                .push_front((root.to_string(), path, start, end, hash));
+        }
+        l.pointers.truncate(LOCATED_POINTERS);
         for w in words.into_iter().rev() {
             l.words.retain(|x| *x != w);
             l.words.push_front(w);
@@ -257,8 +261,8 @@ impl Gates {
             pointers: l
                 .pointers
                 .iter()
-                .filter(|(r, p, _, _)| r == root && p == path)
-                .map(|(_, _, a, b)| (*a, *b))
+                .filter(|(r, p, ..)| r == root && p == path)
+                .map(|(_, _, a, b, h)| (*a, *b, h.clone()))
                 .collect(),
             words: l.words.iter().cloned().collect(),
         }
@@ -569,32 +573,46 @@ mod tests {
         assert_eq!(check(&g, "", V1, Lines::Whole, true), Verdict::DenyWhole);
     }
 
-    /// Decision 0068: what an agent's `locate` calls asked and pointed to is kept per session,
-    /// agent and worktree, newest first (an answer's best pointer first), capped, and forgotten
-    /// with the session.
+    /// Decision 0068: what an agent's `locate` calls pointed to is kept per session, agent and
+    /// worktree, with each pointer's hash, newest first (an answer's best pointer first), and
+    /// what they asked per session and agent; a pointer without a hash is not kept; both are
+    /// capped and forgotten with the session.
     #[test]
     fn locate_calls_are_kept_per_agent_newest_first() {
         let g = Gates::default();
         let now = Instant::now();
         let answer = "src/a.ts:10-20  function alpha()  [abc1234]\n\
                       src/b.ts:1-5  function beta()  [abc1234]\n\
-                      src/a.ts:30-40  function gamma()  [abc1234]\n\
+                      src/a.ts:30-40  function gamma()  [ABC1234]\n\
+                      src/a.ts:70-80  function delta()\n\
                       (2 more left out)";
         g.located("s", "", "/r", "where is alpha Beta x", answer, now);
-        g.located("s", "", "/r", "gamma", "src/a.ts:50-60  [abc1234]", now);
+        g.located("s", "", "/r", "gamma", "src/a.ts:50-60  [def5678]", now);
+        let p = |a, b, h: &str| (a, b, h.to_string());
+        let words = vec!["gamma".to_string(), "alpha".to_string(), "beta".to_string()];
         assert_eq!(
             g.recent("s", "", "/r", "src/a.ts"),
             Recent {
-                pointers: vec![(50, 60), (10, 20), (30, 40)],
-                words: vec!["gamma".to_string(), "alpha".to_string(), "beta".to_string()],
+                pointers: vec![
+                    p(50, 60, "def5678"),
+                    p(10, 20, "abc1234"),
+                    p(30, 40, "abc1234")
+                ],
+                words: words.clone(),
             }
         );
-        // Another agent, another worktree, another file: nothing.
+        // Another agent, another file: nothing; another worktree: the words only.
         assert_eq!(
             g.recent("s", "agent-1", "/r", "src/a.ts"),
             Recent::default()
         );
-        assert!(g.recent("s", "", "/w", "src/a.ts").pointers.is_empty());
+        assert_eq!(
+            g.recent("s", "", "/w", "src/a.ts"),
+            Recent {
+                pointers: vec![],
+                words
+            }
+        );
         assert_eq!(g.recent("s", "", "/r", "src/c.ts").pointers, []);
         // Capped: the oldest go.
         let many: String = (1..=40)
@@ -603,7 +621,7 @@ mod tests {
         g.located("s", "", "/r", "", &many, now);
         let kept = g.recent("s", "", "/r", "src/a.ts").pointers;
         assert_eq!(kept.len(), LOCATED_POINTERS);
-        assert_eq!(kept[0], (1, 1));
+        assert_eq!(kept[0], p(1, 1, "abc1234"));
         g.forget("s");
         assert_eq!(g.recent("s", "", "/r", "src/a.ts"), Recent::default());
     }

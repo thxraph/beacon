@@ -145,14 +145,17 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // its path was looked up in the session folder's view, which never holds it. The note names
     // such a file by its absolute path, and so for a session whose folder is in no worktree:
     // its `read` answers for the worktree its tools serve, which may not be the file's.
-    let (checkout, absolute) = match (method, &params["name"], holder) {
+    let (checkout, absolute) = match (method, &params["name"], &holder) {
         ("hint" | "gate", Value::Null, Some(c))
             if c.root != checkout.root && c.common_dir == checkout.common_dir =>
         {
-            (c, true)
+            (c.clone(), true)
         }
         _ => (checkout, outside),
     };
+    // A file held by another repo's worktree, such as a repo nested in this one, is that repo's:
+    // this one's gate and notes do not apply to it (audit 30 G2).
+    let foreign = holder.is_some_and(|c| c.root != checkout.root);
     let session = params["session"].as_str();
     let list = ops.list()?;
     if let Some(line) = ops.refusal(&list, &checkout) {
@@ -184,7 +187,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             Ask::Name(name)
         }
         ("hint" | "gate", _, _, Value::String(raw)) => {
-            let Some(Some(rel)) = crate::hook::inside(&checkout, Path::new(cwd), raw) else {
+            let Some(Some(rel)) =
+                crate::hook::inside(&checkout, Path::new(cwd), raw).filter(|_| !foreign)
+            else {
                 return Ok(Value::Null);
             };
             // The session's `read` answers for its own folder's worktree; another worktree's
@@ -759,7 +764,8 @@ const WANTED: usize = 2;
 
 /// The symbols of `o` the agent most likely wants (decision 0068), at most `WANTED`, each with
 /// why when it is not a guess: first the smallest holding the lines of each pointer its last
-/// `locate` answers named in the file, newest first; then those whose names hold a word of its
+/// `locate` answers named in the file, newest first, when the pointer's hash is a prefix of the
+/// outline's blob (into this version of the file); then those whose names hold a word of its
 /// last queries (the name itself first); then the largest of `ranked`. None spans more than half
 /// the file (reading it would be reading the file) unless every one does.
 fn wanted<'a>(
@@ -775,7 +781,9 @@ fn wanted<'a>(
             picks.push((s, why));
         }
     };
-    for &(a, b) in &recent.pointers {
+    // A pointer into another version of the file (made before an edit) names other lines.
+    let blob = crate::pointer::hex(&o.hash);
+    for &(a, b, _) in recent.pointers.iter().filter(|(.., h)| blob.starts_with(h)) {
         if let Some(s) = o
             .symbols
             .iter()
@@ -1340,9 +1348,14 @@ mod tests {
         }
     }
 
+    /// What the agent's last `locate` calls told: pointers into `cart()`'s version of the file
+    /// (its blob `[0; 20]`), and words.
     fn recent(pointers: &[(usize, usize)], words: &[&str]) -> crate::gate::Recent {
         crate::gate::Recent {
-            pointers: pointers.to_vec(),
+            pointers: pointers
+                .iter()
+                .map(|&(a, b)| (a, b, "0000000".to_string()))
+                .collect(),
             words: words.iter().map(|w| w.to_string()).collect(),
         }
     }
@@ -1398,6 +1411,38 @@ mod tests {
             lines[3].starts_with("Other symbols: Cart.applyDiscount 61-90, helper 401-420."),
             "{guessed}"
         );
+    }
+
+    /// Audit 30 G3: a pointer whose hash is not a prefix of the outline's blob was made of
+    /// another version of the file (before an edit moved its lines): it is not used, and the
+    /// words, then the largest, are picked; a pointer into this version is picked.
+    #[test]
+    fn a_whole_read_deny_uses_only_pointers_into_this_version() {
+        let with = |hash: &str, words: &[&str]| crate::gate::Recent {
+            pointers: vec![(61, 90, hash.to_string())],
+            words: words.iter().map(|w| w.to_string()).collect(),
+        };
+        let line = |text: &str, i: usize| text.lines().nth(i).unwrap().to_string();
+        let stale = cart_denied(&with("abc1234", &["helper"]));
+        assert!(
+            line(&stale, 1).starts_with("- helper 401-420 (named like your last locate query):"),
+            "{stale}"
+        );
+        assert!(!stale.contains("pointed here"), "{stale}");
+        let stale = cart_denied(&with("abc1234", &[]));
+        assert!(
+            line(&stale, 1).starts_with("- Cart.render 91-300: Read"),
+            "{stale}"
+        );
+        let full = "0".repeat(40);
+        for hash in ["0000", full.as_str()] {
+            let current = cart_denied(&with(hash, &["helper"]));
+            assert!(
+                line(&current, 1)
+                    .starts_with("- Cart.applyDiscount 61-90 (your last locate pointed here):"),
+                "{current}"
+            );
+        }
     }
 
     /// The deny stays within `DENY_MAX`: the other symbols are dropped from the end and counted,
