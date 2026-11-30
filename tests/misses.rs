@@ -87,6 +87,16 @@ impl Log {
         self.call("Bash", json!({ "command": command }), result)
     }
 
+    /// The record a compaction leaves in the log.
+    fn compact(&mut self) -> &mut Log {
+        self.lines.push(
+            json!({"type": "system", "subtype": "compact_boundary", "timestamp": self.ts,
+                "cwd": self.cwd})
+            .to_string(),
+        );
+        self
+    }
+
     fn write(&self, path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, self.lines.join("\n") + "\n").unwrap();
@@ -554,6 +564,69 @@ fn a_repeat_is_a_second_whole_read_whose_text_came_back() {
         "{v:#}"
     );
     assert!(text.contains("## 3. Repeat whole reads"), "{text}");
+}
+
+/// Audit 32 Q2: a compaction takes the files' text out of the agent's context, so the whole
+/// read after it is no repeat; without one, the second whole read is.
+#[test]
+fn a_whole_read_after_a_compaction_is_no_repeat() {
+    let (dir, home, _) = fixture("compaction");
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let logs = dir.join("logs-compaction");
+    let read = json!({"file_path": format!("{shop}/src/big.ts")});
+    let text = format!("     1\t{}", "x".repeat(BIG - 7));
+    Log::new(&shop, 1)
+        .call("Read", read.clone(), &text)
+        .compact()
+        .call("Read", read.clone(), &text)
+        .write(&logs.join("compacted.jsonl"));
+    Log::new(&shop, 1)
+        .call("Read", read.clone(), &text)
+        .call("Read", read, &text)
+        .write(&logs.join("twice.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (_, v) = report(&home, &["--logs", &logs]);
+    assert_eq!(
+        repo_figures(&v, "shop")["repeat_reads"],
+        json!({"count": 1, "bytes": BIG}),
+        "{v:#}"
+    );
+}
+
+/// Audit 32 Q3: table 6 classes a whole read the read gate held back by what was asked for, a
+/// whole read of a large file, with the bytes of the reason that came back; any other error is
+/// classed by its bytes, and rule 2 counts only what returned the file.
+#[test]
+fn a_held_back_whole_read_is_large_in_table_6() {
+    let (dir, home, _) = fixture("held-back");
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let logs = dir.join("logs-held-back");
+    let read = |path: &str| json!({"file_path": format!("{shop}/{path}")});
+    let held = "src/big.ts:1-400  (outline)\nBeacon held back this whole read to save context.";
+    let failed = "File does not exist.";
+    Log::new(&shop, 1)
+        .answered("Read", read("src/big.ts"), json!(held), true)
+        .call("Read", read("src/big.ts"), &"x".repeat(BIG))
+        .answered("Read", read("src/small.ts"), json!(failed), true)
+        .write(&logs.join("s.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (_, v) = report(&home, &["--logs", &logs]);
+    let figures = repo_figures(&v, "shop");
+    assert_eq!(
+        figures["calls"]["whole_large"],
+        json!({"count": 2, "bytes": BIG + held.len()}),
+        "{v:#}"
+    );
+    assert_eq!(
+        figures["calls"]["whole_small"],
+        json!({"count": 1, "bytes": failed.len()}),
+        "{v:#}"
+    );
+    assert_eq!(
+        figures["whole_reads"],
+        json!({"count": 1, "bytes": BIG}),
+        "{v:#}"
+    );
 }
 
 /// Table 6 (decision 0064): every search and read by a built-in or shell tool, classed by what

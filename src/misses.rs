@@ -680,6 +680,8 @@ struct Line<'a> {
     #[serde(rename = "type", borrow)]
     kind: Option<&'a RawValue>,
     #[serde(borrow)]
+    subtype: Option<&'a RawValue>,
+    #[serde(borrow)]
     timestamp: Option<&'a RawValue>,
     #[serde(borrow)]
     cwd: Option<&'a RawValue>,
@@ -836,6 +838,13 @@ fn returned_text(res: &Block) -> bool {
     literal.is_some_and(|l| numbered(l.get()))
 }
 
+/// Whether a tool result is the read gate's deny (decision 0048): an error whose text says the
+/// read was held back. The hook asks the gate only about files over `LARGE_READ_BYTES`.
+fn held_back(res: &Block) -> bool {
+    res.is_error.is_some_and(|e| e.get() == "true")
+        && result_text(res.content).contains("held back")
+}
+
 /// Whether the text of a JSON string literal starts with spaces, at least one digit, then a tab
 /// or `→`, decoded only as far as that start, so a whole file's text is not copied.
 fn numbered(literal: &str) -> bool {
@@ -878,7 +887,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
     let mut marks: HashMap<String, Mark> = HashMap::new();
     let mut history = HashMap::new();
     // Rule 3: the file each whole built-in `Read` waiting for its result reads, by call id, and
-    // the files whose text a whole `Read` returned since their last edit.
+    // the files whose text a whole `Read` returned since their last edit and the last compaction.
     let mut whole_reads: HashMap<String, String> = HashMap::new();
     let mut returned: HashSet<String> = HashSet::new();
     let mut pending: Vec<Pending> = Vec::new();
@@ -906,6 +915,11 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             continue;
         };
         let kind = string(v.kind).unwrap_or_default();
+        // A compaction takes the files' text out of the agent's context: a whole read after it
+        // is no repeat, as the read gate forgets on `compact` (decision 0048).
+        if kind == "system" && string(v.subtype).as_deref() == Some("compact_boundary") {
+            returned.clear();
+        }
         if !matches!(kind.as_str(), "assistant" | "user") {
             continue;
         }
@@ -953,7 +967,7 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 match m.class {
                     Some(Class::Fixed(k)) => f.calls.entry(k).or_default().bytes += bytes,
                     Some(Class::Name(name)) => f.name_calls.entry(name).or_default().bytes += bytes,
-                    Some(Class::Whole) if bytes > LARGE_READ_BYTES => {
+                    Some(Class::Whole) if bytes > LARGE_READ_BYTES || held_back(res) => {
                         f.calls.entry("whole_small").or_default().calls -= 1;
                         let large = f.calls.entry("whole_large").or_default();
                         large.calls += 1;
@@ -1692,7 +1706,7 @@ pub fn render(d: &Value) -> String {
     let _ = writeln!(o, "## 3. Repeat whole reads\n");
     let _ = writeln!(
         o,
-        "The built-in Read of a whole file that returned its text when an earlier whole Read in the same session or subagent run had returned it too, with no edit of it in between. A read the read gate held back, an error, an image or an empty file returns no text: it is no repeat and makes none.\n"
+        "The built-in Read of a whole file that returned its text when an earlier whole Read in the same session or subagent run had returned it too, with no edit of it and no compaction in between. A read the read gate held back, an error, an image or an empty file returns no text: it is no repeat and makes none.\n"
     );
     bytes_table(&mut o, "repeat_reads", "Reads");
 
@@ -1777,7 +1791,7 @@ pub fn render(d: &Value) -> String {
         let _ = writeln!(o, "## 6. Searches and reads, by what they were\n");
         let _ = writeln!(
             o,
-            "Every search and read by a built-in or shell tool, as the baseline counts them (the built-in Read, Grep and Glob; a shell command line led by a read or search command). A name is a plain identifier of {MIN_NAME_CHARS} or more characters, known when defined in 1 to {MAX_DEFINITIONS} places as in table 1, and in more places as the common names; files by name are Glob, `find`, `fd`, `ls` and `Get-ChildItem`. A read is of one file when the rules of the read gate read it so (`Read`, `cat`, `head`, `tail`, `sed -n` or `Get-Content` of one file, after `cd`); a whole read of an indexed code or test file is large over {} bytes returned, and may also count in table 2. The rest read no one file (several files, a pipe, `bat`, `less`).\n",
+            "Every search and read by a built-in or shell tool, as the baseline counts them (the built-in Read, Grep and Glob; a shell command line led by a read or search command). A name is a plain identifier of {MIN_NAME_CHARS} or more characters, known when defined in 1 to {MAX_DEFINITIONS} places as in table 1, and in more places as the common names; files by name are Glob, `find`, `fd`, `ls` and `Get-ChildItem`. A read is of one file when the rules of the read gate read it so (`Read`, `cat`, `head`, `tail`, `sed -n` or `Get-Content` of one file, after `cd`); a whole read of an indexed code or test file is large over {} bytes returned or when the read gate held it back (what was asked for, not the reason that came back), and may also count in table 2. The rest read no one file (several files, a pipe, `bat`, `less`).\n",
             n(LARGE_READ_BYTES)
         );
         table(
