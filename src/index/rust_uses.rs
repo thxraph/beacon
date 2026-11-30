@@ -168,6 +168,10 @@ struct Declared {
     heads: bool,
 }
 
+/// An `impl` whose type is written as a path: its items (by position), the path's segments and
+/// the inline modules it is written in.
+type ImplPath = (Vec<u32>, Vec<String>, Rc<Vec<String>>);
+
 struct Walk<'s> {
     src: &'s [u8],
     symbols: &'s [Symbol],
@@ -185,9 +189,8 @@ struct Walk<'s> {
     declared: HashMap<Option<u32>, HashMap<String, Vec<Declared>>>,
     /// Whether a glob import other than of the file's own module could give any name.
     glob: bool,
-    /// The items (by position) of an `impl` whose type is written as a path (`impl api::User`),
-    /// with the path's segments and the inline modules it is written in.
-    impl_paths: Vec<(u32, Vec<String>, Rc<Vec<String>>)>,
+    /// Each `impl` whose type is written as a path (`impl api::User`).
+    impl_paths: Vec<ImplPath>,
 }
 
 /// A node's named children with their field names.
@@ -484,10 +487,12 @@ impl Walk<'_> {
                         if let Some(segs) = segs.filter(|_| !cx.in_body)
                             && let Some(body) = node.child_by_field_name("body")
                         {
-                            for (_, item) in kids(body) {
-                                if let Some(&k) = self.owners.get(&item.id()) {
-                                    self.impl_paths.push((k, segs.clone(), cx.mods.clone()));
-                                }
+                            let items: Vec<u32> = kids(body)
+                                .into_iter()
+                                .filter_map(|(_, item)| self.owners.get(&item.id()).copied())
+                                .collect();
+                            if !items.is_empty() {
+                                self.impl_paths.push((items, segs, cx.mods.clone()));
                             }
                         }
                     }
@@ -1102,7 +1107,7 @@ impl Walk<'_> {
         // receiver, owned by the item. A path from a name the file binds goes through that
         // binding's specifier; one from an inline module of the file is left to the item's
         // parent, as before.
-        for (k, segs, mods) in std::mem::take(&mut self.impl_paths) {
+        for (items, segs, mods) in std::mem::take(&mut self.impl_paths) {
             let head = segs[0].as_str();
             let full = match head {
                 "crate" | "self" | "super" | "" => normalize(segs, &mods),
@@ -1134,12 +1139,14 @@ impl Walk<'_> {
             let at = item_at(&full);
             let spec = full[..=at].join("::");
             self.edge(&spec);
-            self.uses.bindings.push(Binding {
-                local: RECEIVER.into(),
-                imported: full[at].clone(),
-                spec,
-                owner: Some(k),
-            });
+            for k in items {
+                self.uses.bindings.push(Binding {
+                    local: RECEIVER.into(),
+                    imported: full[at].clone(),
+                    spec: spec.clone(),
+                    owner: Some(k),
+                });
+            }
         }
         out.sort();
         out.dedup();
