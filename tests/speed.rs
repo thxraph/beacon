@@ -1,5 +1,5 @@
 //! Timing of the daemon's hot paths on generated repos, read from its trace lines
-//! (`BEACON_TRACE=1`). Both tests are ignored; run them with
+//! (`BEACON_TRACE=1`). The tests are ignored; run them with
 //! `cargo test --release --test speed -- --ignored --nocapture --test-threads 1`.
 
 mod common;
@@ -158,6 +158,54 @@ fn trace_of_locate_after_an_edit() {
             .unwrap();
         for t in traces(&home, &mut seen) {
             println!("edit {k}: {t}");
+        }
+    }
+}
+
+/// On the repo of `trace_of_locate_and_sync_on_10000_files` and a second worktree of it, every
+/// call refreshing: an edit of one file and a `locate` in the first worktree, then a `locate` in
+/// the second; the second's `index` and `modules` stages show whether the edit made it read its
+/// pending work and its file list again (decision 0058).
+#[test]
+#[ignore]
+fn trace_of_locate_in_a_worktree_after_an_edit_in_another() {
+    let (repo, home) = large_repo("worktrees");
+    let other = repo.parent().unwrap().join("other");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    let mut c = start(&repo, &home, &[("BEACON_REFRESH_MS", "0")]);
+    let mut seen = 0;
+    let (a, b) = (
+        repo.to_string_lossy().into_owned(),
+        other.to_string_lossy().into_owned(),
+    );
+    for cwd in [&a, &b] {
+        c.call("locate", json!({"cwd": cwd, "text": "renderCart1234"}))
+            .unwrap();
+    }
+    traces(&home, &mut seen);
+    for k in 0..6 {
+        let src = format!("{}// edit {k}\n", ts_file(0));
+        write(&repo, "src/modules/billing/part0/file0.ts", &src);
+        c.call("locate", json!({"cwd": a, "text": "renderCart1234"}))
+            .unwrap();
+        for t in traces(&home, &mut seen) {
+            println!("edit {k}, first worktree: {t}");
+        }
+        c.call("locate", json!({"cwd": b, "text": "renderCart1234"}))
+            .unwrap();
+        for t in traces(&home, &mut seen) {
+            println!("edit {k}, second worktree: {t}");
         }
     }
 }

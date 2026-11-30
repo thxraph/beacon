@@ -173,9 +173,9 @@ pub(crate) struct Inner {
     graphs: crate::symgraph::Cache<Graphs>,
     /// The key the next `Cached` entry gets.
     next_key: u64,
-    /// Per worktree root: the store generation right after an indexing run that left nothing
-    /// pending, under the profile still loaded. While the generation is the same, indexing
-    /// again would find nothing to do.
+    /// Per worktree root: its change counter right after an indexing run that left nothing
+    /// pending, under the profile still loaded. While the counter is the same, indexing again
+    /// would find nothing to do (decision 0058).
     indexed_at: HashMap<String, u64>,
     /// Per worktree root: its code files for `hint` and `brief`, with the key of the `Cached`
     /// entry they were worked out under.
@@ -202,7 +202,7 @@ struct ChangedKey {
 struct Cached {
     /// The profile files as they were when the profile was loaded.
     stamp: Stamp,
-    /// The store generation the modules were last checked at.
+    /// The worktree's change counter when the modules were last checked (decision 0058).
     generation: u64,
     /// A hash of the effective view the modules were computed from: each path, its content and
     /// whether that content is indexed.
@@ -865,10 +865,10 @@ impl Ops {
                         .is_ok_and(|m| m.is_file() && !walked.is_some_and(|w| before_walk(&m, w)))
                 });
                 if on_disk && !inner.walked_since(&checkout.root, started) {
-                    let generation = inner.store.generation;
+                    let generation = inner.generation(&checkout.root)?;
                     crate::trace::add("read_walk", 1);
                     (repo, _) = inner.setup_walked(home, &checkout)?;
-                    if inner.store.generation != generation {
+                    if inner.generation(&checkout.root)? != generation {
                         // What the first answer served is forgotten, so it is served again in
                         // full; what earlier calls served is not (eighth audit W1a), unless a
                         // forget came in meanwhile (second look X1).
@@ -933,34 +933,50 @@ impl Ops {
                 }
                 let graphs = inner.graphs(&checkout)?;
                 let store = &inner.store;
-                let answer = if json {
+                let mut symbols = || graphs.symbols(store, &checkout);
+                // `sure`: every text read to compare symbols was the content the view holds.
+                let (answer, sure) = if json {
                     crate::impact::changed_json(
                         store,
                         &checkout,
                         &repo,
                         &crate::repo::name(home, &checkout),
                         &graphs.import,
-                        &mut || graphs.symbols(store, &checkout),
+                        &mut symbols,
                         &t,
                     )?
-                } else {
-                    Value::String(crate::impact::impact_with(
+                } else if changed {
+                    let (text, sure) = crate::impact::changed_text(
                         store,
                         &checkout,
                         &repo,
                         &graphs.import,
-                        &mut || graphs.symbols(store, &checkout),
+                        &mut symbols,
                         &t,
-                    )?)
+                    )?;
+                    (Value::String(text), sure)
+                } else {
+                    let text = crate::impact::impact_with(
+                        store,
+                        &checkout,
+                        &repo,
+                        &graphs.import,
+                        &mut symbols,
+                        &t,
+                    )?;
+                    (Value::String(text), false)
                 };
                 if let Some(key) = key {
                     crate::trace::add("cached", 0);
                     lap.lap("changed");
                     // Kept only when `HEAD` and the base did not move while it was worked out:
                     // an answer against a later commit must not be served under the key of the
-                    // earlier one, which a reset can bring back (decision 0055).
+                    // earlier one, which a reset can bring back; nor when a changed file was
+                    // rewritten meanwhile, which a later refresh may not see (decision 0055).
                     let ids = git::commit_ids(&checkout, t.base.as_deref());
-                    if matches!(ids, Ok((head, base)) if head == key.head && base == key.base) {
+                    if sure
+                        && matches!(ids, Ok((head, base)) if head == key.head && base == key.base)
+                    {
                         let text = match &answer {
                             Value::String(s) => Arc::from(s.as_str()),
                             _ => Arc::from(answer.to_string()),
@@ -1082,6 +1098,14 @@ impl Inner {
         ))
     }
 
+    /// The change counter of the worktree `root`, 0 when it was never synced (decision 0058).
+    fn generation(&self, root: &str) -> Result<u64> {
+        Ok(self
+            .store
+            .worktree_id(root)?
+            .map_or(0, |id| self.store.generation(id)))
+    }
+
     /// Drops everything kept in memory for the worktree `root`, so its next call loads its
     /// profile again and refreshes.
     pub(crate) fn forget_root(&mut self, root: &str) {
@@ -1144,8 +1168,12 @@ impl Inner {
                 .repos
                 .get(root)
                 .is_some_and(|c| what(c.repo.profile.as_ref()) == what(loaded.as_ref()));
-            if !same && let Some(id) = self.store.worktree_id(root)? {
-                self.store.proofs.remove(&id);
+            if let Some(id) = self.store.worktree_id(root)? {
+                // What was kept for the worktree was worked out under the old profile.
+                self.store.bump(id);
+                if !same {
+                    self.store.proofs.remove(&id);
+                }
             }
         }
         // A walk due by age that a request left for the background thread; with `walk_every`
@@ -1186,7 +1214,8 @@ impl Inner {
         } else {
             String::new()
         };
-        let generation = self.store.generation;
+        let id = self.store.worktree_id(root)?;
+        let generation = id.map_or(0, |id| self.store.generation(id));
         if !reloaded
             && let Some(c) = self.repos.get(root)
             && c.generation == generation
@@ -1194,7 +1223,7 @@ impl Inner {
             lap.lap("modules");
             return Ok((c.repo.clone(), report));
         }
-        let files = match self.store.worktree_id(root)? {
+        let files = match id {
             Some(id) => store::files_shared(&self.store, id)?,
             None => Arc::new(Vec::new()),
         };
@@ -1376,13 +1405,13 @@ impl Inner {
         let synced = start.elapsed().as_millis();
         let mut lap = crate::trace::Lap::start();
         let root = &checkout.root;
-        let i = if self.indexed_at.get(root) == Some(&self.store.generation) {
+        let i = if self.indexed_at.get(root) == Some(&self.generation(root)?) {
             crate::index::IndexStats::default()
         } else {
             self.indexed_at.remove(root);
             let i = crate::index::index_worktree_except(&mut self.store, checkout, never)?;
             if i.left_pending == 0 {
-                self.indexed_at.insert(root.clone(), self.store.generation);
+                self.indexed_at.insert(root.clone(), self.generation(root)?);
             }
             i
         };
@@ -1701,6 +1730,113 @@ mod tests {
         assert!(inner.changed.iter().all(|(k, _)| k.root == "a"));
         assert_eq!(kept(&mut inner, "a", 1, Some("b3")).as_deref(), Some("b3"));
         drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh folder `beacon-ops-<name>-<pid>` holding `repo/` with `files` committed.
+    fn repo_with(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("beacon-ops-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        for (k, v) in [
+            ("core.autocrlf", "false"),
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+        ] {
+            git(&repo, &["config", k, v]);
+        }
+        for (path, content) in files {
+            let full = repo.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        (dir, repo)
+    }
+
+    /// Decision 0058: an edit refreshed in one worktree moves its counter only, so the other
+    /// worktree's next call skips its indexing and its module check; a prune that removes only
+    /// dead blobs moves no counter (audit 18).
+    #[test]
+    fn an_edit_in_one_worktree_leaves_the_other_s_caches() {
+        let (dir, repo) = repo_with("counters", &[("src/a.ts", "export const a = 1;\n")]);
+        let wt = dir.join("wt");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        let home = dir.join("home");
+        let mut inner = Inner::open(&home, Duration::from_secs(30), Arc::default()).unwrap();
+        let (a, b) = (git::discover(&repo).unwrap(), git::discover(&wt).unwrap());
+        let now = Some(Duration::ZERO);
+        for c in [&a, &b] {
+            inner.setup(&home, c, now).unwrap();
+        }
+        let generation = |inner: &Inner, c: &Checkout| inner.generation(&c.root).unwrap();
+        let gb = generation(&inner, &b);
+        assert_eq!(inner.indexed_at.get(&b.root), Some(&gb));
+        assert_eq!(inner.repos[&b.root].generation, gb);
+        let key = inner.repos[&b.root].key;
+        for k in 2..4 {
+            let ga = generation(&inner, &a);
+            std::fs::write(repo.join("src/a.ts"), format!("export const a = {k};\n")).unwrap();
+            inner.setup(&home, &a, now).unwrap();
+            assert_ne!(generation(&inner, &a), ga);
+            assert_eq!(generation(&inner, &b), gb);
+            inner.setup(&home, &b, now).unwrap();
+            assert_eq!(generation(&inner, &b), gb);
+            assert_eq!(inner.indexed_at.get(&b.root), Some(&gb));
+            assert_eq!(inner.repos[&b.root].key, key);
+        }
+        // The content `a = 2` is in no view now.
+        let ga = generation(&inner, &a);
+        assert_eq!(inner.repos[&a.root].generation, ga);
+        let p = inner.prune().unwrap();
+        assert_eq!((p.worktrees, p.blobs), (0, 1));
+        assert_eq!((generation(&inner, &a), generation(&inner, &b)), (ga, gb));
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0055 (audit 17 P2): a changed file rewritten after the refresh and before its
+    /// text is compared makes an answer with every symbol of the file changed; it is returned
+    /// but not kept, so the next call, the file back as the view has it, is worked out again.
+    #[test]
+    fn a_changed_answer_read_from_a_rewritten_file_is_not_kept() {
+        let head =
+            "export function a() {\n  return 1;\n}\n\nexport function b() {\n  return 2;\n}\n";
+        let (dir, repo) = repo_with("changed-race", &[("src/a.ts", head)]);
+        let file = repo.join("src/a.ts");
+        let edited = head.replace("return 1;", "return 10;");
+        std::fs::write(&file, &edited).unwrap();
+        let ops = Ops::open(&dir.join("home")).unwrap();
+        let cwd = repo.to_string_lossy().into_owned();
+        let ask = || -> Vec<String> {
+            let answer = ops
+                .handle(
+                    "impact",
+                    serde_json::json!({"cwd": cwd, "target": crate::impact::CHANGED, "json": true}),
+                )
+                .unwrap();
+            let names = answer["symbols"].as_array().expect("symbols");
+            names
+                .iter()
+                .map(|s| s["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let rewritten = file.clone();
+        crate::impact::BEFORE_TEXT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_: &str| {
+                std::fs::write(&rewritten, "export function a() {\n  return 99;\n}\n").unwrap()
+            }))
+        });
+        assert_eq!(ask(), ["a", "b"]);
+        std::fs::write(&file, &edited).unwrap();
+        assert_eq!(ask(), ["a"]);
+        drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

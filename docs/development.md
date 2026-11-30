@@ -98,6 +98,7 @@ Ignored tests in `tests/speed.rs` build generated repos in the temp folder and p
 - `trace_of_locate_and_sync_on_10000_files`: 10,000 TypeScript files in 40 modules with a `directory` profile, 2,000 Markdown files; ten `locate` calls and two repeat syncs.
 - `trace_of_locate_after_a_pause`: the same 10,000-file repo, a daemon with `BEACON_REFRESH_MS=500` and `BEACON_WALK_MS=3000`; five rounds of a `locate` after a 3.2-second pause (the walk due by age), one past the window and one inside it, with the time each call took as the client saw it and every trace line, the background refresh's included.
 - `trace_of_locate_after_an_edit`: the same 10,000-file repo; six rounds of an edit of one file, `index` (whose prune removes the previous edit's blob from the second round on) and a `locate`, with every trace line.
+- `trace_of_locate_in_a_worktree_after_an_edit_in_another`: the same 10,000-file repo and a second worktree of it, a daemon with `BEACON_REFRESH_MS=0`; six rounds of an edit of one file and a `locate` in the first worktree, then a `locate` in the second, with every trace line (decision 0058).
 - `trace_of_sync_with_ignored_and_untracked_trees`: 500 tracked files, an ignored `node_modules` of 30,000 files, an untracked folder of 100 copies each with its own ignored `node_modules`; three repeat syncs.
 
 ```

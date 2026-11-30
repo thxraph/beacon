@@ -221,7 +221,7 @@ pub fn sync_except(
     lap.lap("sync.write");
     tx.commit()?;
     if changed {
-        store.changed(&[]);
+        store.bump(wt);
     }
     lap.lap("sync.commit");
     Ok(SyncStats {

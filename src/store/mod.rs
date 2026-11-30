@@ -11,7 +11,7 @@ use crate::git::Hash;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,11 +133,15 @@ pub type NamedSymbol = (i64, String, StoredSymbol);
 
 pub struct Store {
     pub(crate) conn: Connection,
-    /// Bumped by every write that changes a view, a blob's state or the set of blobs (a sync
-    /// that changed the view, indexing that wrote, a prune that removed); `files` entries of an
-    /// older generation are stale.
-    pub(crate) generation: u64,
-    /// Per worktree id: its effective files and the generation they were read at.
+    /// Per worktree id: its change counter (decision 0058), moved by every write that changes
+    /// what its view holds: a sync that changed its view, indexing that wrote a blob it holds,
+    /// a profile reload. What is kept for a worktree under an older value is stale. A worktree
+    /// without an entry is at 0. In memory only.
+    counters: HashMap<i64, u64>,
+    /// The last value given to a counter; none is given twice, so nothing kept for a removed
+    /// worktree matches a new one, whatever id its row gets.
+    last: u64,
+    /// Per worktree id: its effective files and the counter they were read at.
     files: RefCell<HashMap<i64, (u64, SharedFiles)>>,
     /// Per indexed blob id: its symbols, each with its row id and its name in ASCII lower case.
     /// An indexed blob's symbols never change; a write that removes blobs or their symbols
@@ -202,7 +206,8 @@ impl Store {
         }
         Ok(Store {
             conn,
-            generation: 0,
+            counters: HashMap::new(),
+            last: 0,
             files: Default::default(),
             symbols: Default::default(),
             tests: Default::default(),
@@ -228,7 +233,8 @@ impl Store {
         }
         Ok(Some(Store {
             conn,
-            generation: 0,
+            counters: HashMap::new(),
+            last: 0,
             files: Default::default(),
             symbols: Default::default(),
             tests: Default::default(),
@@ -236,14 +242,53 @@ impl Store {
         }))
     }
 
-    /// Notes a write that changed blobs; `removed` are the blobs it deleted or took the
-    /// symbols of, whose entries kept in memory go.
-    pub(crate) fn changed(&mut self, removed: &[i64]) {
-        self.generation += 1;
+    /// The worktree's change counter (decision 0058): what was kept for it under another
+    /// value is stale.
+    pub(crate) fn generation(&self, worktree_id: i64) -> u64 {
+        self.counters.get(&worktree_id).copied().unwrap_or(0)
+    }
+
+    /// Notes a write that changed what the worktree's view holds.
+    pub(crate) fn bump(&mut self, worktree_id: i64) {
+        self.last += 1;
+        self.counters.insert(worktree_id, self.last);
+    }
+
+    /// Notes a write that changed the blobs `ids` (their state, or their rows): every worktree
+    /// whose view holds one of them moves.
+    pub(crate) fn bump_holders(&mut self, ids: &[i64]) -> Result<()> {
+        let mut holders = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT DISTINCT v.worktree_id FROM view v
+                 WHERE v.hash = (SELECT hash FROM blob WHERE id = ?1)",
+            )?;
+            for id in ids {
+                for wt in stmt.query_map([id], |r| r.get::<_, i64>(0))? {
+                    holders.insert(wt?);
+                }
+            }
+        }
+        for wt in holders {
+            self.bump(wt);
+        }
+        Ok(())
+    }
+
+    /// Drops what is kept in memory for the blobs `removed`, deleted or stripped of their
+    /// symbols, since a removed blob's id can be given to a new blob.
+    pub(crate) fn forget_blobs(&mut self, removed: &[i64]) {
         for id in removed {
             self.symbols.get_mut().remove(id);
             self.tests.get_mut().remove(id);
         }
+    }
+
+    /// Drops what is kept in memory for a removed worktree: its counter, file list and proofs.
+    pub(crate) fn forget_worktree(&mut self, worktree_id: i64) {
+        self.counters.remove(&worktree_id);
+        self.files.get_mut().remove(&worktree_id);
+        self.proofs.remove(&worktree_id);
     }
 
     /// The worktree row's id for a root, if it was ever synced.
@@ -314,11 +359,12 @@ pub fn files(store: &Store, worktree_id: i64) -> Result<Vec<File>> {
     Ok(files_shared(store, worktree_id)?.as_ref().clone())
 }
 
-/// Like [`files`], shared: read from the database only when the store changed since the last
-/// call for this worktree.
+/// Like [`files`], shared: read from the database only when the worktree's counter moved since
+/// the last call for it (decision 0058).
 pub fn files_shared(store: &Store, worktree_id: i64) -> Result<SharedFiles> {
-    if let Some((generation, files)) = store.files.borrow().get(&worktree_id)
-        && *generation == store.generation
+    let generation = store.generation(worktree_id);
+    if let Some((at, files)) = store.files.borrow().get(&worktree_id)
+        && *at == generation
     {
         return Ok(files.clone());
     }
@@ -326,7 +372,7 @@ pub fn files_shared(store: &Store, worktree_id: i64) -> Result<SharedFiles> {
     store
         .files
         .borrow_mut()
-        .insert(worktree_id, (store.generation, files.clone()));
+        .insert(worktree_id, (generation, files.clone()));
     Ok(files)
 }
 

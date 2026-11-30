@@ -368,8 +368,15 @@ pub fn index_worktree_except(
                 |(reader, extractor), job| process(reader, extractor, job),
             )
             .collect();
+        // A blob left pending keeps its state; the others change for every view holding them.
+        let written: Vec<i64> = batch
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, o)| !matches!(o, Outcome::Pending))
+            .map(|(job, _)| job.blob_id)
+            .collect();
         write(store, wt, batch, outcomes, &mut stats)?;
-        store.changed(&[]);
+        store.bump_holders(&written)?;
     }
     stats.millis = start.elapsed().as_millis();
     Ok(stats)
@@ -516,7 +523,8 @@ fn exclude(store: &mut Store, wt: i64, never: &dyn Fn(&str) -> bool, blobs: &[i6
     tx.commit()?;
     if !blobs.is_empty() || !dropped.is_empty() {
         // Dropped symbols must leave the in-memory symbols too.
-        store.changed(&dropped);
+        store.forget_blobs(&dropped);
+        store.bump_holders(&[blobs, &dropped[..]].concat())?;
     }
     Ok(())
 }

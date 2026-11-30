@@ -56,9 +56,12 @@ pub fn prune(store: &mut Store) -> Result<PruneStats> {
     }
 
     tx.commit()?;
-    if !gone.is_empty() || !dead.is_empty() {
-        store.changed(&dead);
+    // No view held a dead blob, so no worktree's counter moves; a removed worktree's go
+    // (decision 0058).
+    for id in &gone {
+        store.forget_worktree(*id);
     }
+    store.forget_blobs(&dead);
     Ok(PruneStats {
         worktrees: gone.len(),
         blobs: dead.len(),
@@ -82,8 +85,6 @@ pub fn drop_worktree(store: &mut Store, root: &str) -> Result<bool> {
     )?;
     tx.commit()?;
     // A new worktree row can be given this id again; nothing of the old one may answer for it.
-    store.proofs.remove(&id);
-    store.files.get_mut().remove(&id);
-    store.changed(&[]);
+    store.forget_worktree(id);
     Ok(true)
 }

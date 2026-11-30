@@ -3,6 +3,8 @@
 
 mod changed;
 
+#[cfg(test)]
+pub(crate) use changed::BEFORE_TEXT;
 pub(crate) use changed::{against_head, changed_json};
 
 use crate::git::{Checkout, Reader, SharedReader};
@@ -468,6 +470,28 @@ pub fn named(sg: &SymbolGraph, raw: &str) -> (Vec<u32>, bool) {
     (found.into_iter().map(|f| f.4).collect(), resolved)
 }
 
+/// `impact --changed` as text, and whether every text read to compare symbols was the content
+/// the view holds: an answer that is not may be returned but is not kept (decision 0055).
+pub(crate) fn changed_text(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    graph: &Graph,
+    symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
+    t: &Target,
+) -> Result<(String, bool)> {
+    let budget = crate::budget::capped(t.budget.unwrap_or(repo.budget()), t.cap);
+    changed::changed(
+        store,
+        checkout,
+        repo,
+        graph,
+        symbols,
+        budget,
+        t.base.as_deref(),
+    )
+}
+
 /// `impact`, with the symbol graph from `symbols`, asked for only when the target is a symbol.
 pub fn impact_with(
     store: &Store,
@@ -477,11 +501,10 @@ pub fn impact_with(
     symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
     t: &Target,
 ) -> Result<String> {
-    let budget = crate::budget::capped(t.budget.unwrap_or(repo.budget()), t.cap);
     if t.target.trim() == CHANGED {
-        let base = t.base.as_deref();
-        return changed::changed(store, checkout, repo, graph, symbols, budget, base);
+        return changed_text(store, checkout, repo, graph, symbols, t).map(|(text, _)| text);
     }
+    let budget = crate::budget::capped(t.budget.unwrap_or(repo.budget()), t.cap);
     let files = store::files_shared(store, worktree(store, checkout)?)?;
     let raw = t.target.trim();
     let path = target_path(raw);

@@ -1058,3 +1058,149 @@ fn a_kept_file_that_cannot_be_read_keeps_its_row_until_it_can() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A main checkout and a linked worktree `wt` of `repo` on a branch of its own, each synced and
+/// indexed: (main, linked).
+fn two_worktrees(store: &mut Store, dir: &Path, repo: &Path) -> (Checkout, Checkout) {
+    let wt = dir.join("wt");
+    git(
+        repo,
+        &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+    );
+    let (main, linked) = (git::discover(repo).unwrap(), git::discover(&wt).unwrap());
+    for c in [&main, &linked] {
+        store::sync(store, c).unwrap();
+        beacon::index::index_worktree(store, c).unwrap();
+    }
+    (main, linked)
+}
+
+/// The worktree's file list as the store keeps it.
+fn kept_files(store: &Store, c: &Checkout) -> store::SharedFiles {
+    store::files_shared(store, store.worktree_id(&c.root).unwrap().unwrap()).unwrap()
+}
+
+/// Decision 0058: a sync and indexing after an edit in one worktree make the store read that
+/// worktree's file list again, and keep the other worktree's.
+#[test]
+fn an_edit_in_one_worktree_leaves_the_other_s_file_list_kept() {
+    let (dir, repo) = setup("counters-edit", &[("src/a.ts", "export const a = 1;\n")]);
+    let mut store = open_store(&dir);
+    let (main, linked) = two_worktrees(&mut store, &dir, &repo);
+    let (a, b) = (kept_files(&store, &main), kept_files(&store, &linked));
+    write(&repo, "src/a.ts", "export const a = 2;\n");
+    assert!(store::sync(&mut store, &main).unwrap().changed);
+    beacon::index::index_worktree(&mut store, &main).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&b, &kept_files(&store, &linked)));
+    let now = kept_files(&store, &main);
+    assert!(!std::sync::Arc::ptr_eq(&a, &now));
+    assert_eq!(now[0].hash, hash_object(&repo, "src/a.ts"));
+    assert!(now[0].indexed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0058: indexing a content changes the file list of every worktree whose view holds
+/// it (its `indexed` flag), and of no other.
+#[test]
+fn indexing_a_content_moves_every_worktree_holding_it() {
+    let (dir, repo) = setup("counters-index", &[("src/a.ts", "export const a = 1;\n")]);
+    let mut store = open_store(&dir);
+    let (main, linked) = two_worktrees(&mut store, &dir, &repo);
+    let third = dir.join("third");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "third",
+            third.to_str().unwrap(),
+        ],
+    );
+    let third = git::discover(&third).unwrap();
+    store::sync(&mut store, &third).unwrap();
+    beacon::index::index_worktree(&mut store, &third).unwrap();
+    // The same new content in the main checkout and the linked worktree, synced, not indexed.
+    let linked_root = PathBuf::from(&linked.root);
+    for root in [&repo, &linked_root] {
+        write(root, "src/new.ts", "export const shared = 1;\n");
+    }
+    store::sync(&mut store, &main).unwrap();
+    store::sync(&mut store, &linked).unwrap();
+    let (b, c) = (kept_files(&store, &linked), kept_files(&store, &third));
+    assert!(!b.iter().find(|f| f.path == "src/new.ts").unwrap().indexed);
+    beacon::index::index_worktree(&mut store, &main).unwrap();
+    let now = kept_files(&store, &linked);
+    assert!(!std::sync::Arc::ptr_eq(&b, &now));
+    assert!(now.iter().find(|f| f.path == "src/new.ts").unwrap().indexed);
+    assert!(std::sync::Arc::ptr_eq(&c, &kept_files(&store, &third)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0058 (audit 18): a prune that removes only contents no view holds changes no
+/// worktree's files, so every file list is kept.
+#[test]
+fn a_prune_of_dead_contents_alone_keeps_every_file_list() {
+    let (dir, repo) = setup("counters-prune", &[("src/a.ts", "export const a = 1;\n")]);
+    let mut store = open_store(&dir);
+    let (main, linked) = two_worktrees(&mut store, &dir, &repo);
+    for k in 2..4 {
+        write(&repo, "src/a.ts", &format!("export const a = {k};\n"));
+        store::sync(&mut store, &main).unwrap();
+        beacon::index::index_worktree(&mut store, &main).unwrap();
+    }
+    let (a, b) = (kept_files(&store, &main), kept_files(&store, &linked));
+    let p = store::prune(&mut store).unwrap();
+    assert_eq!((p.worktrees, p.blobs), (0, 1));
+    assert!(std::sync::Arc::ptr_eq(&a, &kept_files(&store, &main)));
+    assert!(std::sync::Arc::ptr_eq(&b, &kept_files(&store, &linked)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0058: a worktree removed (by `drop_worktree` or by a prune once its folder is gone)
+/// and made again at the same root, here on another branch, is read afresh: nothing kept for
+/// the old one answers for it, whatever id its new row gets.
+#[test]
+fn a_removed_worktree_made_again_at_the_same_root_starts_fresh() {
+    let (dir, repo) = setup("counters-again", &[("src/a.ts", "export const a = 1;\n")]);
+    let mut store = open_store(&dir);
+    let (_main, linked) = two_worktrees(&mut store, &dir, &repo);
+    let wt = PathBuf::from(&linked.root);
+    let paths = |store: &Store, c: &Checkout| -> Vec<String> {
+        kept_files(store, c)
+            .iter()
+            .map(|f| f.path.clone())
+            .collect()
+    };
+    assert_eq!(paths(&store, &linked), ["src/a.ts"]);
+    for (k, by_prune) in [(1, false), (2, true)] {
+        if by_prune {
+            std::fs::remove_dir_all(&wt).unwrap();
+            git(&repo, &["worktree", "prune"]);
+            assert_eq!(store::prune(&mut store).unwrap().worktrees, 1);
+        } else {
+            assert!(store::drop_worktree(&mut store, &linked.root).unwrap());
+            git(
+                &repo,
+                &["worktree", "remove", "--force", wt.to_str().unwrap()],
+            );
+        }
+        let branch = format!("again{k}");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", &branch, wt.to_str().unwrap()],
+        );
+        write(&wt, &format!("src/n{k}.ts"), "export const n = 1;\n");
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-q", "-m", "n"]);
+        let again = git::discover(&wt).unwrap();
+        assert_eq!(again.root, linked.root);
+        store::sync(&mut store, &again).unwrap();
+        assert_eq!(
+            paths(&store, &again),
+            ["src/a.ts".to_string(), format!("src/n{k}.ts")]
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
