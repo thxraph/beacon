@@ -1183,7 +1183,10 @@ fn ranking_json_shape_and_text() {
     assert_eq!(
         keys(&v),
         [
+            "by_kind",
+            "by_words",
             "days",
+            "diagnoses",
             "files_parsed",
             "files_skipped",
             "files_skipped_old",
@@ -1200,6 +1203,9 @@ fn ranking_json_shape_and_text() {
         ]
     );
     assert_eq!(v["follow_window"], json!(5));
+    // Every replay ranks the file first: no reason to give.
+    assert_eq!(v["diagnoses"], json!([]));
+    assert_eq!(v["total"]["reasons"]["misses"], json!(0));
     assert_eq!(
         keys(&v["repos"][0]),
         [
@@ -1209,6 +1215,7 @@ fn ranking_json_shape_and_text() {
             "logged",
             "logged_replayed",
             "name",
+            "reasons",
             "repeats",
             "replay",
             "repo",
@@ -1241,16 +1248,14 @@ fn ranking_json_shape_and_text() {
     assert!(!misses(&home, &["--json", "--logs", &logs]).status.success());
 }
 
-/// The replays go through the library on the index opened read-only, never the daemon: no
-/// ledger row, no touch row, no daemon, no report file, and the index unchanged.
-#[test]
-fn ranking_replays_write_nothing() {
-    let (_dir, home, logs) = ranking_fixture("ranking-ro");
+/// Runs `beacon misses --ranking --json` on `logs` and asserts it went through the library on
+/// the index opened read-only, never the daemon: no ledger row, no touch row, no daemon, no
+/// report file, and the index unchanged. Returns the figures.
+fn ranking_read_only(home: &Path, logs: &Path) -> Value {
     let state = home.join("state.db");
     drop(beacon::state::State::open(&state).unwrap());
     let index = std::fs::read(home.join("index.db")).unwrap();
-    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
-    assert_eq!(v["replays"], json!(5));
+    let v = ranking(home, &["--logs", &logs.to_string_lossy()]);
     let conn = Connection::open(&state).unwrap();
     for table in ["ledger", "touch"] {
         let rows: i64 = conn
@@ -1259,13 +1264,22 @@ fn ranking_replays_write_nothing() {
         assert_eq!(rows, 0, "{table}");
     }
     assert!(
-        beacon::client::Client::connect_existing(&home)
+        beacon::client::Client::connect_existing(home)
             .unwrap()
             .is_none(),
         "a daemon was started"
     );
     assert!(!home.join("reports").exists());
     assert_eq!(std::fs::read(home.join("index.db")).unwrap(), index);
+    v
+}
+
+/// The replays write nothing.
+#[test]
+fn ranking_replays_write_nothing() {
+    let (_dir, home, logs) = ranking_fixture("ranking-ro");
+    let v = ranking_read_only(&home, &logs);
+    assert_eq!(v["replays"], json!(5));
 }
 
 /// A worktree inside the main folder (`.claude/worktrees/<x>`) removed before the run is in
@@ -1700,4 +1714,307 @@ fn a_call_in_the_same_message_as_a_locate_is_no_touch() {
         json!({"calls": 2, "with_pointers": 2, "not_followed": 1}),
         "{v:#}"
     );
+}
+
+/// shop for the reasons of `misses --ranking` (decision 0056): one call for each reason, each
+/// followed by a Read of the file it stands for, all in the main worktree. `src/gen/` holds 30
+/// files with `alpha` and `beta` on two lines each, so the text stage keeps them before
+/// `src/zeta.ts`, which holds both once; `.beacon.toml` hides `src/hidden/`; a linked worktree
+/// the index synced holds `src/extra.ts`, which the main worktree does not.
+fn reasons_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, home) = folder(name);
+    let mut files: Vec<(String, String)> = [
+        (".beacon.toml", "[exclude]\nsearch = [\"src/hidden/**\"]\n"),
+        (
+            "src/cart.ts",
+            "export function cartTotal(items: number[]) {\n  return items.length;\n}\n",
+        ),
+        (
+            "src/order.ts",
+            "export function orderTotal() {\n  return 3;\n}\n",
+        ),
+        (
+            "src/cart_helpers.ts",
+            "export function cartTotalHelper() {\n  return 1;\n}\n",
+        ),
+        (
+            "tests/cart.test.ts",
+            "import { cartTotal } from '../src/cart';\ntest('sums', () => cartTotal([]));\n",
+        ),
+        (
+            "src/hidden/secret.ts",
+            "export function secretThing() {\n  return 0;\n}\n",
+        ),
+        (
+            "src/notes.ts",
+            "export function noteKeeper() {\n  // delta: parse the input\n  return 'x';\n}\n",
+        ),
+        (
+            "src/zeta.ts",
+            "export function zeta() {\n  // alpha\n  return 'beta';\n}\n",
+        ),
+    ]
+    .iter()
+    .map(|(p, t)| (p.to_string(), t.to_string()))
+    .collect();
+    for i in 0..30 {
+        files.push((
+            format!("src/gen/f{i:02}.ts"),
+            format!("// alpha beta\n// alpha beta\nexport const g{i:02} = 1;\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let shop = repo(&dir, &home, "shop", &refs, false);
+    // A linked worktree the index synced, with a file the main worktree does not have.
+    let wt = dir.join("shop-extra");
+    git(
+        Path::new(&shop),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &wt.to_string_lossy(),
+            "-b",
+            "extra",
+        ],
+    );
+    write(&wt, "src/extra.ts", "export function extraThing() {}\n");
+    git(&wt, &["add", "."]);
+    git(&wt, &["commit", "-q", "-m", "extra"]);
+    let c = beacon::git::discover(&wt).unwrap();
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    beacon::index::index_worktree(&mut store, &c).unwrap();
+    drop(store);
+
+    let logs = dir.join("logs");
+    let read = |path: &str| json!({"file_path": format!("{shop}/{path}"), "offset": 1, "limit": 3});
+    let mut log = Log::new(&shop, 1);
+    for (input, path) in [
+        // Rank 1: no reason.
+        (json!({"query": "cartTotal"}), "src/cart.ts"),
+        // Below the exact name.
+        (json!({"query": "cartTotal"}), "src/cart_helpers.ts"),
+        // Ranked second, cut by a budget that shows one line; tied with the first.
+        (json!({"query": "total", "budget": 1}), "src/order.ts"),
+        // Third, below two files of the same score with shorter paths.
+        (json!({"query": "total"}), "src/cart_helpers.ts"),
+        // Below the file named `cart`, which scores higher.
+        (
+            json!({"query": "cart", "kind": "code"}),
+            "src/cart_helpers.ts",
+        ),
+        // Holds both words, but the text stage keeps the 30 files of `src/gen/`.
+        (json!({"query": "alpha beta"}), "src/zeta.ts"),
+        // Holds `delta`, and `parse`, the stem of `parsing`.
+        (json!({"query": "parsing delta omega"}), "src/notes.ts"),
+        // Holds no term.
+        (json!({"query": "kappa"}), "src/order.ts"),
+        // A test file after code answered.
+        (json!({"query": "cartTotal"}), "tests/cart.test.ts"),
+        // Hidden by the profile.
+        (json!({"query": "secretThing"}), "src/hidden/secret.ts"),
+        // Only the other worktree holds it.
+        (json!({"query": "cartTotal"}), "src/extra.ts"),
+    ] {
+        log.call("mcp__beacon__locate", input, "nothing found for \"x\"")
+            .call("Read", read(path), "x");
+    }
+    // A batch: `total` ranks the file third, `kappa` not at all; the batch keeps `below`.
+    log.batch(&[("total", "nothing found"), ("kappa", "nothing found")])
+        .call("Read", read("src/cart_helpers.ts"), "x")
+        .write(&logs.join("s1.jsonl"));
+    (dir, home, logs)
+}
+
+/// The diagnosis of one miss: the one for `query` whose file touched next is `file`.
+fn diagnosis<'a>(v: &'a Value, query: &str, file: &str) -> &'a Value {
+    v["diagnoses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["query"] == query && d["file"] == file)
+        .unwrap_or_else(|| panic!("no diagnosis for {query} / {file} in {v:#}"))
+}
+
+#[test]
+fn ranking_says_why_the_file_touched_next_was_not_first() {
+    let (_dir, home, logs) = reasons_fixture("ranking-reasons");
+    let logs = logs.to_string_lossy().into_owned();
+    let v = ranking(&home, &["--logs", &logs]);
+    let shop = repo_figures(&v, "shop");
+    assert_eq!(shop["replay"]["calls"], json!(12), "{shop:#}");
+    assert_eq!(shop["replay"]["rank1"], json!(1), "{shop:#}");
+    assert_eq!(
+        shop["reasons"],
+        json!({"misses": 11, "below": 4, "budget": 1, "text_cap": 1, "some_terms": 1,
+               "no_terms": 1, "other_kind": 1, "hidden": 1, "not_in_view": 1, "unknown": 0,
+               "stem": 1, "text_unread": 0,
+               "first_by": {"name": 1, "terms": 0, "test": 0, "score": 1, "tie": 3}}),
+        "{v:#}"
+    );
+    assert_eq!(v["total"]["reasons"], shop["reasons"]);
+    assert_eq!(v["diagnoses"].as_array().unwrap().len(), 11);
+
+    let d = diagnosis(&v, "cartTotal", "src/cart_helpers.ts");
+    assert_eq!(d["reason"], json!("below"));
+    assert_eq!(d["rank"], json!(2));
+    assert_eq!(
+        d["above"],
+        json!({"name": 1, "terms": 0, "test": 0, "score": 0, "tie": 0, "first": "name"})
+    );
+    let d = diagnosis(&v, "total", "src/order.ts");
+    assert_eq!(
+        (&d["reason"], &d["rank"], &d["full_rank"], &d["budget"]),
+        (&json!("budget"), &Value::Null, &json!(2), &json!(1))
+    );
+    assert_eq!(d["above"]["first"], json!("tie"));
+    let d = diagnosis(&v, "total", "src/cart_helpers.ts");
+    assert_eq!((&d["reason"], &d["rank"]), (&json!("below"), &json!(3)));
+    assert_eq!(d["above"]["tie"], json!(2));
+    let d = diagnosis(&v, "cart", "src/cart_helpers.ts");
+    assert_eq!(
+        (&d["reason"], &d["kind"]),
+        (&json!("below"), &json!("code"))
+    );
+    assert_eq!(d["above"]["first"], json!("score"));
+    let d = diagnosis(&v, "alpha beta", "src/zeta.ts");
+    assert_eq!(d["reason"], json!("text_cap"));
+    assert_eq!(
+        (&d["text_candidates"], &d["text_read"], &d["missing_terms"]),
+        (&json!(31), &json!(true), &json!([]))
+    );
+    let d = diagnosis(&v, "parsing delta omega", "src/notes.ts");
+    assert_eq!(d["reason"], json!("some_terms"));
+    assert_eq!(d["missing_terms"], json!(["parsing", "omega"]));
+    assert_eq!((&d["stem"], &d["words"]), (&json!(true), &json!(3)));
+    let d = diagnosis(&v, "kappa", "src/order.ts");
+    assert_eq!(
+        (&d["reason"], &d["stem"]),
+        (&json!("no_terms"), &json!(false))
+    );
+    assert_eq!(
+        diagnosis(&v, "cartTotal", "tests/cart.test.ts")["reason"],
+        json!("other_kind")
+    );
+    assert_eq!(
+        diagnosis(&v, "secretThing", "src/hidden/secret.ts")["reason"],
+        json!("hidden")
+    );
+    let d = diagnosis(&v, "cartTotal", "src/extra.ts");
+    assert_eq!(
+        (&d["reason"], &d["missing_terms"]),
+        (&json!("not_in_view"), &Value::Null)
+    );
+
+    // By words and by kind: a batch counts with the call that stands for it (`total`).
+    let words = v["by_words"].as_array().unwrap();
+    assert_eq!(
+        words.iter().map(|w| w["words"].clone()).collect::<Vec<_>>(),
+        [
+            json!("0-1"),
+            json!("2"),
+            json!("3"),
+            json!("4-5"),
+            json!("6+")
+        ]
+    );
+    assert_eq!(words[0]["replay"]["calls"], json!(10));
+    assert_eq!(words[0]["reasons"]["misses"], json!(9));
+    assert_eq!(words[1]["reasons"]["text_cap"], json!(1));
+    assert_eq!(words[2]["reasons"]["some_terms"], json!(1));
+    assert_eq!(words[3]["replay"]["calls"], json!(0));
+    let kinds = v["by_kind"].as_array().unwrap();
+    assert_eq!(
+        kinds
+            .iter()
+            .map(|k| (k["kind"].clone(), k["replay"]["calls"].clone()))
+            .collect::<Vec<_>>(),
+        [(json!("code"), json!(1)), (json!("none"), json!(11))]
+    );
+    assert_eq!(kinds[0]["reasons"]["below"], json!(1));
+
+    // The text: the reasons per repo, what ranked above, by words and by kind.
+    let out = misses(&home, &["--ranking", "--logs", &logs]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for want in [
+        "## Why the file touched next was not first",
+        "| Repo | Misses | Below others | Cut by the budget | Text stage cap | Some terms only | No term | Other kind | Hidden | Not in view | Stem would match |",
+        "| shop | 11 | 4 (36.4%) | 1 (9.1%) | 1 (9.1%) | 1 (9.1%) | 1 (9.1%) | 1 (9.1%) | 1 (9.1%) | 1 (9.1%) | 1 (9.1%) |",
+        "Of the 1 text stage cap misses, 0 were beyond the 500 files",
+        "## What ranked above it",
+        "| shop | 5 | 1 (20.0%) | 0 (0.0%) | 0 (0.0%) | 1 (20.0%) | 3 (60.0%) |",
+        "| Words | Calls | Rank 1 | MRR | Misses |",
+        "| 0-1 | 10 | 1 (10.0%) |",
+        "| Kind | Calls | Rank 1 | MRR | Misses |",
+        "| code | 1 | 0 (0.0%) | 0.500 | 1 | 1 (100.0%) |",
+        "with the reasons of 11 misses.",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+}
+
+/// The reasons, like the replays, write nothing: the git reader, the file texts and the batch's
+/// read transaction included.
+#[test]
+fn ranking_reasons_write_nothing() {
+    let (_dir, home, logs) = reasons_fixture("ranking-reasons-ro");
+    let v = ranking_read_only(&home, &logs);
+    assert_eq!(v["total"]["reasons"]["misses"], json!(11), "{v:#}");
+}
+
+/// A file touched next whose text cannot be read (an overlay file changed again since the last
+/// sync) keeps the reasons that do not need its text, and gets no reason where one would: not
+/// "no term" for a file whose indexed text holds the query's word.
+#[test]
+fn ranking_reason_of_an_unreadable_file_is_unknown_not_no_term() {
+    let (dir, home, logs) = reasons_fixture("ranking-reasons-overlay");
+    let shop = format!("{}/shop", dir.to_string_lossy());
+    let root = Path::new(&shop);
+    write(
+        root,
+        "src/order.ts",
+        "export function orderTotal() {\n  // lambda\n  return 3;\n}\n",
+    );
+    let c = beacon::git::discover(root).unwrap();
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    store::sync(&mut store, &c).unwrap();
+    beacon::index::index_worktree(&mut store, &c).unwrap();
+    drop(store);
+    write(
+        root,
+        "src/order.ts",
+        "export function orderTotal() {\n  return 4;\n}\n",
+    );
+    let read = json!({"file_path": format!("{shop}/src/order.ts"), "offset": 1, "limit": 3});
+    Log::new(&shop, 1)
+        .call(
+            "mcp__beacon__locate",
+            json!({"query": "lambda"}),
+            "nothing found",
+        )
+        .call("Read", read, "x")
+        .write(&logs.join("s2.jsonl"));
+    let v = ranking(&home, &["--logs", &logs.to_string_lossy()]);
+    let d = diagnosis(&v, "lambda", "src/order.ts");
+    assert_eq!(
+        (&d["reason"], &d["missing_terms"], &d["stem"]),
+        (&Value::Null, &Value::Null, &json!(false)),
+        "{v:#}"
+    );
+    // Ranked but cut by the budget needs no text; holding no term does.
+    let d = diagnosis(&v, "total", "src/order.ts");
+    assert_eq!(
+        (&d["reason"], &d["missing_terms"]),
+        (&json!("budget"), &Value::Null)
+    );
+    assert_eq!(
+        diagnosis(&v, "kappa", "src/order.ts")["reason"],
+        Value::Null
+    );
+    assert_eq!(v["total"]["reasons"]["unknown"], json!(2));
 }

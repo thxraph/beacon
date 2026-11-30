@@ -626,17 +626,87 @@ fn ranked(
     want: &str,
     title: &str,
 ) -> Result<Answer> {
+    let (
+        Scope {
+            budget,
+            files,
+            note,
+            mut head,
+            ..
+        },
+        hits,
+    ) = ranked_hits(store, checkout, repo, q, want)?;
+    let mut lap = crate::trace::Lap::start();
+    let whole = q.text.trim();
+    if hits.is_empty() {
+        let text = noted(&note, format!("nothing found for \"{whole}\""));
+        return Ok(Answer { text, found: false });
+    }
+    let lines = hits.iter().map(|h| {
+        let f = &files[h.file];
+        pointer::format(&f.path, h.start, h.end, &h.body, &f.hash)
+    });
+    if !title.is_empty() {
+        head = noted(&head, title.to_string());
+    }
+    let text = cut(&head, lines, budget);
+    lap.lap("format");
+    Ok(Answer { text, found: true })
+}
+
+/// One file of a code or tests answer at its first hit, before the budget cut: the parts that
+/// order it (`beacon misses --ranking`, decision 0056).
+pub(crate) struct Placed {
+    pub path: String,
+    pub stage1: bool,
+    pub covered: usize,
+    pub test: bool,
+    pub score: i32,
+}
+
+/// The files a code or tests query (`want`) ranks, each once at its first hit, in answer order,
+/// without the budget cut.
+pub(crate) fn placed(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    q: &Query,
+    want: &str,
+) -> Result<Vec<Placed>> {
+    let (sc, hits) = ranked_hits(store, checkout, repo, q, want)?;
+    let mut seen = HashSet::new();
+    Ok(hits
+        .iter()
+        .filter(|h| seen.insert(h.file))
+        .map(|h| Placed {
+            path: sc.files[h.file].path.clone(),
+            stage1: h.stage1,
+            covered: h.covered,
+            test: h.test,
+            score: h.score,
+        })
+        .collect())
+}
+
+/// The scope of a code or tests query (`want`) and its hits, best first, one per file and start
+/// line: the four stages and the order of [`ranked`], before the budget cut.
+fn ranked_hits(
+    store: &Store,
+    checkout: &Checkout,
+    repo: &Repo,
+    q: &Query,
+    want: &str,
+) -> Result<(Scope, Vec<Hit>)> {
+    let sc = scope(store, checkout, repo, q, want)?;
     let Scope {
         terms,
-        budget,
         files,
         by_blob,
         long,
         picked,
-        note,
-        mut head,
         exact,
-    } = scope(store, checkout, repo, q, want)?;
+        ..
+    } = &sc;
     let mut lap = crate::trace::Lap::start();
     let whole = q.text.trim();
     let one = one_word(whole);
@@ -666,7 +736,7 @@ fn ranked(
             if !seen.insert((s.blob_id, s.start, s.name.clone(), s.parent.clone())) {
                 continue;
             }
-            let Some((stage1, score)) = name_score(&s, whole, one, exact, &terms) else {
+            let Some((stage1, score)) = name_score(&s, whole, one, exact, terms) else {
                 continue;
             };
             let path = &files[at[0]].path;
@@ -687,18 +757,18 @@ fn ranked(
     // and every symbol the terms in the comment lines right above it.
     let mut body: HashMap<(i64, usize, usize), (u64, u64)> = HashMap::new();
     if !long.is_empty() {
-        let blobs = crate::fulltext::best(store, checkout, &files, &by_blob, &long)?;
+        let blobs = crate::fulltext::best(store, checkout, files, by_blob, long)?;
         lap.lap("fulltext");
         crate::trace::add("text_files", blobs.len());
         for (blob, text) in blobs {
             let symbols = store::symbols_of(store, blob)?;
-            let masks = line_masks(&text, &terms);
+            let masks = line_masks(&text, terms);
             let at = &by_blob[&blob];
             let path = &files[at[0]].path;
             let tc = TestCode::of(store, code, blob, path)?;
             let test: Vec<bool> = symbols.iter().map(|s| tc.holds(s)).collect();
             let (found, inside) =
-                text_hits(&text, &symbols, (&test, tc.all()), &masks, &terms, path);
+                text_hits(&text, &symbols, (&test, tc.all()), &masks, terms, path);
             body.extend(
                 inside
                     .into_iter()
@@ -737,13 +807,13 @@ fn ranked(
 
     for h in &mut hits {
         let path = &files[h.file].path;
-        h.score += place_bonus(path, &terms, picked[h.file]);
+        h.score += place_bonus(path, terms, picked[h.file]);
         if terms.len() >= 2 {
             let (inside, doc) = body
                 .get(&(files[h.file].blob_id, h.start, h.end))
                 .copied()
                 .unwrap_or((0, 0));
-            h.covered = coverage(&terms, &h.own, path, inside, doc);
+            h.covered = coverage(terms, &h.own, path, inside, doc);
         }
     }
     hits.sort_by(|a, b| {
@@ -755,21 +825,7 @@ fn ranked(
     hits.retain(|h| kept.insert((h.file, h.start)));
     crate::trace::add("hits", hits.len());
     lap.lap("score");
-
-    if hits.is_empty() {
-        let text = noted(&note, format!("nothing found for \"{whole}\""));
-        return Ok(Answer { text, found: false });
-    }
-    let lines = hits.iter().map(|h| {
-        let f = &files[h.file];
-        pointer::format(&f.path, h.start, h.end, &h.body, &f.hash)
-    });
-    if !title.is_empty() {
-        head = noted(&head, title.to_string());
-    }
-    let text = cut(&head, lines, budget);
-    lap.lap("format");
-    Ok(Answer { text, found: true })
+    Ok((sc, hits))
 }
 
 /// Whether the symbol is a stage-1 hit, and its score; `None` when its name matches nothing.

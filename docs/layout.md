@@ -191,13 +191,13 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
 - `src/report.rs`: Markdown table, number and byte-size formatting, the ISO time, percentile helpers and the JSON accessors shared by the reports and `beacon stats`.
 - `src/misses.rs`: `beacon misses`: from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON; each `locate` call with its logged answer and the file touched next, for the ranking score.
-- `src/ranking.rs`: `beacon misses --ranking`: each logged `locate` answer and a read-only replay of its query, scored against the file the session touched next (rank 1, top 3, top 5, MRR), per repo; text and JSON, no file written.
+- `src/ranking.rs`: `beacon misses --ranking`: each logged `locate` answer and a read-only replay of its query, scored against the file the session touched next (rank 1, top 3, top 5, MRR), per repo; for each replay that does not rank that file first, why (decision 0056), per repo, by number of words and by kind; text and JSON, no file written.
 - `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
 
 ### Tests
 
 - `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
-- `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, `--repo`, `--days`, the report and JSON; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, and replays writing nothing.
+- `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, `--repo`, `--days`, the report and JSON; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, replays writing nothing, and one miss for each reason a replay gives.
 - `tests/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 
