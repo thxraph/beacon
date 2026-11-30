@@ -91,6 +91,8 @@ pub struct Ops {
     later: Arc<Later>,
     /// The worktrees being refreshed now.
     flights: Flights,
+    /// What the page's answers keep between calls (decision 0065).
+    pub(crate) page: crate::stats::PageKept,
 }
 
 /// How a call brings its worktree up to date before it answers.
@@ -421,6 +423,7 @@ impl Ops {
             gate: Default::default(),
             later: Default::default(),
             flights: Default::default(),
+            page: Default::default(),
         })
     }
 

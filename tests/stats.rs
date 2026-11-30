@@ -619,6 +619,92 @@ fn overview_counts_the_index_and_says_what_needs_attention() {
     assert_eq!(full["repos"][0]["files"], json!(2), "{full}");
 }
 
+/// Decision 0065: `stats.overview` keeps what it read of the index file while no write
+/// committed, and `repo.list` keeps a worktree's symbols while its change counter stays; an
+/// edit, a deletion and their indexing show in the next answers, and the last call is the
+/// repo's latest ledger time.
+#[test]
+fn the_kept_figures_follow_the_index_and_the_ledger() {
+    let (dir, home) = folder("stats", "kept");
+    let shop = repo(&dir, "shop");
+    let ops = Ops::open(&home).unwrap();
+    let index = || {
+        ops.handle("index", json!({"cwd": shop.to_string_lossy()}))
+            .unwrap();
+    };
+    index();
+    let figures = || {
+        let v = ops.handle("stats.overview", json!({})).unwrap();
+        let list = ops.handle("repo.list", json!({})).unwrap();
+        let r = &list["repos"][0];
+        let t = &v["totals"];
+        (
+            [
+                &t["files"],
+                &t["contents"],
+                &t["symbols"],
+                &t["doc_sections"],
+            ]
+            .map(|x| x.clone()),
+            [&r["files"], &r["symbols"]].map(|x| x.clone()),
+            v["index"]["bytes"].clone(),
+            r["last_call"].clone(),
+        )
+    };
+    let first = figures();
+    assert_eq!(first.0, [json!(2), json!(2), json!(1), json!(2)]);
+    assert_eq!(first.1, [json!(2), json!(1)]);
+    assert_eq!(first.3, Value::Null);
+    // Nothing changed: the same answers, the kept ones.
+    assert_eq!(figures(), first);
+
+    // An uncommitted edit adds a symbol: the overlay row shadows the index row, so the files
+    // stay; the new content is one more.
+    write(
+        &shop,
+        "src/cart.ts",
+        "export function cartTotal() {\n  return 1;\n}\nexport function cartCount() {\n  return 2;\n}\n",
+    );
+    index();
+    let edited = figures();
+    assert_eq!(edited.0, [json!(2), json!(3), json!(3), json!(2)]);
+    assert_eq!(edited.1, [json!(2), json!(2)]);
+    // The pages as a fresh read of the file counts them.
+    let pages = || -> i64 {
+        beacon::store::table_sizes(&home.join("index.db"))
+            .unwrap()
+            .iter()
+            .map(|(_, b)| b)
+            .sum()
+    };
+    assert_eq!(edited.2, json!(pages()));
+
+    // An uncommitted deletion: a file fewer, and its doc sections out of the repo's view.
+    std::fs::remove_file(shop.join("docs/guide.md")).unwrap();
+    index();
+    let deleted = figures();
+    assert_eq!(deleted.0[0], json!(1));
+    assert_eq!(deleted.1, [json!(1), json!(2)]);
+    assert_eq!(deleted.2, json!(pages()));
+
+    // The ledger: the repo's latest time, whatever the order of the rows.
+    let list = ops.handle("repo.list", json!({})).unwrap();
+    let common = list["repos"][0]["repo"].as_str().unwrap().to_string();
+    let state = State::open(&home.join("state.db")).unwrap();
+    let t = now() - 600;
+    for (time, repo) in [
+        (t, common.as_str()),
+        (t - 60, common.as_str()),
+        (t + 60, MAPS),
+    ] {
+        state
+            .record(&call(time, "s1", repo, "locate", 10, 1))
+            .unwrap();
+    }
+    drop(state);
+    assert_eq!(figures().3, json!(t));
+}
+
 #[test]
 fn overview_counts_indexed_contents_per_language_and_the_text_only_extensions() {
     let (dir, home) = folder("stats", "languages");

@@ -77,10 +77,14 @@ fn post_input(session: &str, cwd: &Path, tool: &str, input: Value, response: Val
     .to_string()
 }
 
-/// Every touch row as (session, tool, action, path, bytes), in order.
+/// Every touch row as (session, tool, action, path, bytes), in order; none while no state file
+/// was written (`repo.list` reads the ledger on the side and creates none, decision 0065).
 type Row = (String, String, String, Option<String>, Option<i64>);
 
 fn rows(home: &Path) -> Vec<Row> {
+    if !home.join("state.db").is_file() {
+        return Vec::new();
+    }
     let conn = Connection::open(home.join("state.db")).unwrap();
     let mut stmt = conn
         .prepare("SELECT session, tool, action, path, bytes FROM touch ORDER BY id")
