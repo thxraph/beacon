@@ -1894,4 +1894,60 @@ mod tests {
         assert_eq!(arg("it's $x"), r"'it'\''s $x'");
         assert_eq!(arg(""), "''");
     }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Decision 0065: the figures are kept while the index file's `data_version` holds, and a
+    /// commit through the daemon's own writer moves it, so the next call reads them again.
+    #[test]
+    fn the_kept_figures_are_reused_until_the_daemon_writes() {
+        let dir = std::env::temp_dir().join(format!("beacon-stats-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, shop) = (dir.join("home"), dir.join("shop"));
+        std::fs::create_dir_all(shop.join("src")).unwrap();
+        git(&shop, &["init", "-q"]);
+        for (k, v) in [
+            ("core.autocrlf", "false"),
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+        ] {
+            git(&shop, &["config", k, v]);
+        }
+        let cart = shop.join("src/cart.ts");
+        std::fs::write(&cart, "export function cartTotal() {}\n").unwrap();
+        git(&shop, &["add", "."]);
+        git(&shop, &["commit", "-q", "-m", "one"]);
+        let ops = Ops::open(&home).unwrap();
+        let cwd = json!({"cwd": shop.to_string_lossy()});
+        ops.handle("index", cwd.clone()).unwrap();
+        let path = home.join("index.db");
+
+        let first = index_figures(&ops, &path).unwrap();
+        let again = index_figures(&ops, &path).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "no write, yet read again");
+
+        std::fs::write(
+            &cart,
+            "export function cartTotal() {}\nexport function cartCount() {}\n",
+        )
+        .unwrap();
+        ops.handle("index", cwd).unwrap();
+        let after = index_figures(&ops, &path).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &after),
+            "the daemon's write was not seen"
+        );
+        assert_ne!(after.totals["symbols"], first.totals["symbols"]);
+        assert_ne!(after.totals["contents"], first.totals["contents"]);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

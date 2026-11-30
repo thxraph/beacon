@@ -188,6 +188,10 @@ There is one daemon per Beacon home. `beacon daemon` runs it in the foreground; 
   | `symbol_graph` | `impact` of a symbol and the `graph.*` methods: building the worktree's symbol graph, when it was not kept for the current view |
   | `outline` | The pre-tool hook's `hint` and `gate` for a read: looking up the file's outline in the view (not for a `gate` while the read gate is off for the repo) |
   | `cached`, `changed` | `impact --changed`: whether the answer was the one kept for the same key (1) or worked out and kept (0), and the time spent rebuilding the kept answer from its text (after the store's lock is released) or working it out, graphs included (decision 0055) |
+  | `repos` | `stats.overview`: `repo.list`, the repos with their states and, unless only the attention list is asked, their counts (decision [0065](decisions/0065-page-speed.md)) |
+  | `attention` | `stats.overview`: the attention queries under the store's lock (the worktrees, the left-out folders, the pending contents), with the items for gone worktrees (decision 0065) |
+  | `kept`, `index` | `stats.overview`: `kept=1` when the index file's pages, totals and languages were the ones kept at its current `data_version`; turning the left-out folders and pending contents into items with their fixes, then reading the figures on the kept read-only connection to the index file or taking the kept ones (`index_figures`; no `index` when only the attention list is asked) (decision 0065) |
+  | `calls`, `sessions`, `recent`, `hooks` | `stats.activity`: opening the ledger read-only and reading the period's calls; the sessions per day, the share read whole, the session count and the recent sessions with the repo of each one's latest call; naming those repos; the hooks' figures (decision 0065) |
   | `ledger` | Writing the ledger row |
 
 ## The repo list

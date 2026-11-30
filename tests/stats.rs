@@ -655,6 +655,8 @@ fn the_kept_figures_follow_the_index_and_the_ledger() {
     assert_eq!(first.0, [json!(2), json!(2), json!(1), json!(2)]);
     assert_eq!(first.1, [json!(2), json!(1)]);
     assert_eq!(first.3, Value::Null);
+    // Decision 0065: `repo.list` reads the ledger read-only and creates no state file.
+    assert!(!home.join("state.db").exists());
     // Nothing changed: the same answers, the kept ones.
     assert_eq!(figures(), first);
 
