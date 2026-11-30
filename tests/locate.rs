@@ -544,7 +544,9 @@ fn a_folder_word_and_a_name_word_beat_a_name_equal_to_one() {
 /// Decision 0061: of two names covering the same terms with the same score, the one in a file
 /// whose text holds every term comes first, though its path is longer. A file the full-text
 /// table offers for every term (here by the trigrams of `disco` and `account`) but that does not
-/// hold them is no such file. A query of one term is unchanged.
+/// hold them is no such file. A term under 3 characters (`ui`, held by no file) does not keep a
+/// file from holding every term. The query `cart` is the control: without the bonus the tie goes
+/// to the shortest path, so the bonus is what puts `totals.ts` first.
 #[test]
 fn a_file_holding_every_term_breaks_a_tie_of_names() {
     let files = [
@@ -566,6 +568,11 @@ fn a_file_holding_every_term_breaks_a_tie_of_names() {
     let mut store = open_store(&dir);
     let c = refresh(&mut store, &repo);
     let out = find(&store, &c, "cart discount");
+    assert!(
+        first_line(&out).starts_with("src/shop/checkout/totals.ts:1-3  function cartTotal("),
+        "{out}"
+    );
+    let out = find(&store, &c, "cart discount ui");
     assert!(
         first_line(&out).starts_with("src/shop/checkout/totals.ts:1-3  function cartTotal("),
         "{out}"
