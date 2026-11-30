@@ -84,6 +84,38 @@ fn a_prune_drops_only_the_removed_blobs_symbols_from_memory() {
     assert_eq!(names(&store, h), ["india"]);
 }
 
+/// Decision 0024 (2026-11-30): a prune takes out of memory the test code of the blobs it
+/// removed; a new blob given a removed blob's id does not inherit it.
+#[test]
+fn a_prune_drops_the_removed_blobs_test_code_from_memory() {
+    let (dir, repo) = setup("tests-memory", &[("src/a.rs", "pub fn alpha() {}\n")]);
+    let c = git::discover(&repo).unwrap();
+    let mut store = open_store(&dir);
+    refresh(&mut store, &c);
+    // Added after the first sync, so its blob is the newest and its id is given again.
+    write(
+        &repo,
+        "src/h.rs",
+        "pub fn hotel() {}\n\n#[cfg(test)]\nmod checks {\n    #[test]\n    fn one() {}\n}\n",
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "h"]);
+    refresh(&mut store, &c);
+    let h = blob_id(&store, &repo, "src/h.rs").unwrap();
+    assert!(!store::test_ranges(&store, h).unwrap().ranges.is_empty());
+
+    git(&repo, &["rm", "-q", "src/h.rs"]);
+    git(&repo, &["commit", "-q", "-m", "rm"]);
+    refresh(&mut store, &c);
+    assert_eq!(store::prune(&mut store).unwrap().blobs, 1);
+
+    write(&repo, "src/i.rs", "pub fn india() {}\n");
+    refresh(&mut store, &c);
+    assert_eq!(blob_id(&store, &repo, "src/i.rs"), Some(h));
+    let t = store::test_ranges(&store, h).unwrap();
+    assert!(!t.whole && t.ranges.is_empty(), "{t:?}");
+}
+
 #[test]
 fn a_deleted_worktree_and_its_own_blobs_go() {
     let (dir, repo) = setup(
