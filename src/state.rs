@@ -100,6 +100,13 @@ ALTER TABLE note ADD COLUMN session TEXT;
 ALTER TABLE ledger ADD COLUMN given INTEGER NOT NULL DEFAULT 0;
 UPDATE ledger SET given = 1 WHERE length(session) = 36;
 ",
+    // Decision 0064: why a failed call failed (`failure::KINDS`; NULL for a call that succeeded
+    // and for the failed rows written before the step), and the read gate's counts by action
+    // without a scan of the whole touch log.
+    "
+ALTER TABLE ledger ADD COLUMN failure TEXT;
+CREATE INDEX touch_action ON touch(action, time);
+",
 ];
 
 pub struct State {
@@ -123,6 +130,8 @@ pub struct Call {
     pub full_bytes: Option<u64>,
     /// Whether `session` is the id Claude Code gave (`CLAUDE_CODE_SESSION_ID`).
     pub given: bool,
+    /// For a failed call: why, one of `failure::KINDS`.
+    pub failure: Option<&'static str>,
 }
 
 impl State {
@@ -178,8 +187,8 @@ impl State {
     pub fn record(&self, c: &Call) -> Result<()> {
         self.conn.execute(
             "INSERT INTO ledger(time, session, repo, worktree, tool, request_bytes, served_bytes,
-                 tokens, millis, ok, full_bytes, given)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 tokens, millis, ok, full_bytes, given, failure)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 c.time,
                 c.session,
@@ -192,7 +201,8 @@ impl State {
                 c.millis as i64,
                 c.ok,
                 c.full_bytes.map(|b| b as i64),
-                c.given
+                c.given,
+                c.failure
             ],
         )?;
         Ok(())
@@ -257,6 +267,14 @@ impl State {
             ],
             rows,
         );
+        let failures = self.failures(since, None)?;
+        if !failures.is_empty() {
+            let rows = failures
+                .into_iter()
+                .map(|(tool, kind, calls)| vec![tool, kind, n(calls)])
+                .collect();
+            table(&mut out, &["tool", "failed because", "calls"], rows);
+        }
         if let Some(w) = self.read_whole(since, None)? {
             out.push_str(&format!(
                 "read served {} tokens; reading the same files whole would be {} tokens ({} of that)",
@@ -311,6 +329,26 @@ impl State {
                 millis: r.get::<_, i64>(4)? as u64,
                 ok: r.get(5)?,
             })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The failed calls at or after `since` (unix seconds), with `repo` only that common dir's,
+    /// counted per tool and failure kind (decision 0064): by tool, then most calls first. A
+    /// failed row with no kind (written before state step 9, or by an older build) is
+    /// `failure::UNKNOWN`.
+    pub fn failures(&self, since: i64, repo: Option<&str>) -> Result<Vec<(String, String, u64)>> {
+        if !self.has_table("ledger")? {
+            return Ok(Vec::new());
+        }
+        let kind = self.failure_sql()?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT tool, {kind}, COUNT(*) FROM ledger
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND NOT ok
+             GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2"
+        ))?;
+        let rows = stmt.query_map(params![since, repo], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -431,6 +469,28 @@ impl State {
                 .or_default()
                 .insert(tool, json!({"calls": calls, "tokens": tokens}));
         }
+        // Each session's failed calls by kind (decision 0064; added to contract v1, nothing
+        // renamed).
+        let kind = self.failure_sql()?;
+        let mut failures: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT session, {kind}, COUNT(*) FROM ledger
+             WHERE time >= ?1 AND session != 'cli' AND NOT ok GROUP BY 1, 2 ORDER BY 3 DESC, 2"
+        ))?;
+        let failed = stmt.query_map([since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in failed {
+            let (session, kind, calls) = row?;
+            failures
+                .entry(session)
+                .or_default()
+                .insert(kind, json!(calls));
+        }
         // Each session's repo: that of its latest call with one.
         let mut repos: HashMap<String, String> = HashMap::new();
         let mut stmt = self.conn.prepare(
@@ -458,6 +518,7 @@ impl State {
                     .clone()
             });
             let by_tool = tools.remove(&session).unwrap_or_default();
+            let failures = failures.remove(&session).unwrap_or_default();
             sessions.push(json!({
                 "session": session,
                 "given": given,
@@ -469,6 +530,7 @@ impl State {
                 "served_bytes": served,
                 "full_bytes": full,
                 "by_tool": by_tool,
+                "failures": failures,
             }));
         }
         Ok(json!({ "sessions": sessions }))
@@ -481,6 +543,21 @@ impl State {
             [name],
             |r| r.get::<_, i64>(0),
         )? > 0)
+    }
+
+    /// A ledger row's failure kind as SQL: `failure`, or `failure::UNKNOWN` where it is NULL or
+    /// the column is absent (a read-only open of a file before step 9).
+    fn failure_sql(&self) -> Result<String> {
+        let has: bool = self.conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('ledger') WHERE name = 'failure'",
+            [],
+            |r| r.get(0),
+        )?;
+        let unknown = crate::failure::UNKNOWN;
+        Ok(match has {
+            true => format!("COALESCE(failure, '{unknown}')"),
+            false => format!("'{unknown}'"),
+        })
     }
 }
 
@@ -556,6 +633,7 @@ mod tests {
             ok,
             full_bytes: None,
             given: false,
+            failure: None,
         }
     }
 
@@ -617,7 +695,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let ids: Vec<i64> = state
             .conn
             .prepare("SELECT id FROM ledger ORDER BY id")
@@ -678,7 +756,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let rows: i64 = state
             .conn
             .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
@@ -716,7 +794,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 8);
+        assert_eq!(count("PRAGMA user_version"), 9);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(
             count("SELECT COUNT(*) FROM note WHERE text = 'next: tests'"),
@@ -757,7 +835,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 8);
+        assert_eq!(count("PRAGMA user_version"), 9);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM note WHERE text = 'keep it'"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM touch WHERE path = 'a.ts'"), 1);
@@ -796,7 +874,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 8);
+        assert_eq!(count("PRAGMA user_version"), 9);
         assert_eq!(
             count("SELECT COUNT(*) FROM ledger WHERE full_bytes IS NULL"),
             1
@@ -847,7 +925,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 8);
+        assert_eq!(count("PRAGMA user_version"), 9);
         assert_eq!(count("SELECT COUNT(*) FROM touch"), 4);
         let last = |s: &str| crate::hook::last_worktree(&state, s).unwrap();
         assert_eq!(last("s1").as_deref(), Some("/c"));
@@ -896,7 +974,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 8);
+        assert_eq!(count("PRAGMA user_version"), 9);
         let last = |s: &str| crate::hook::last_worktree(&state, s).unwrap();
         // A row written before the step counts as the main agent's.
         assert_eq!(last("old").as_deref(), Some("/old"));
@@ -1076,7 +1154,7 @@ mod tests {
 
         let state = State::open(&path).unwrap();
         let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("PRAGMA user_version"), 8);
+        assert_eq!(count("PRAGMA user_version"), 9);
         assert_eq!(count("SELECT COUNT(*) FROM ledger WHERE given = 1"), 1);
         assert_eq!(
             count("SELECT COUNT(*) FROM note WHERE text = 'keep it' AND session IS NULL"),
@@ -1094,6 +1172,101 @@ mod tests {
         record_v4(&state, &call(late, "read", true));
         assert_eq!(given(&state)[0], (late.to_string(), true));
         drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Step 9 (decision 0064): a failed call keeps its kind; a failed row from before the step
+    /// (or from an older build) is `unknown`, also when read before the step; the read gate's
+    /// counts go through the new index on `touch(action, time)`.
+    #[test]
+    fn step_9_adds_failure_kinds_and_indexes_touch_by_action() {
+        let dir = std::env::temp_dir().join(format!("beacon-state-v8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        let v8 = Connection::open(&path).unwrap();
+        for step in &STEPS[..8] {
+            v8.execute_batch(step).unwrap();
+        }
+        v8.pragma_update(None, "user_version", 8).unwrap();
+        let old = State { conn: v8 };
+        let claude = "58843f75-578d-4897-b98e-5859350d9bf7";
+        record_v4(&old, &call(claude, "read", false));
+        record_v4(&old, &call(claude, "read", true));
+        drop(old);
+        let ro = State::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(
+            ro.failures(0, None).unwrap(),
+            [("read".to_string(), "unknown".to_string(), 1)]
+        );
+        assert_eq!(
+            ro.ledger_json(&dir, 0, &[]).unwrap()["sessions"][0]["failures"],
+            json!({"unknown": 1})
+        );
+        drop(ro);
+
+        let state = State::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { state.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("PRAGMA user_version"), 9);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM ledger WHERE failure IS NULL"),
+            2
+        );
+        for (tool, kind) in [
+            ("pack", "no-modules"),
+            ("read", "no-such-file"),
+            ("read", "no-such-file"),
+            ("read", "stale-pointer"),
+        ] {
+            let mut c = call(claude, tool, false);
+            c.failure = Some(kind);
+            state.record(&c).unwrap();
+        }
+        assert_eq!(
+            state.failures(0, None).unwrap(),
+            [
+                ("pack".to_string(), "no-modules".to_string(), 1),
+                ("read".to_string(), "no-such-file".to_string(), 2),
+                ("read".to_string(), "stale-pointer".to_string(), 1),
+                ("read".to_string(), "unknown".to_string(), 1),
+            ]
+        );
+        assert!(state.failures(0, Some("/other/.git")).unwrap().is_empty());
+        let report = state.report(0, 14, 500, &Default::default()).unwrap();
+        assert!(
+            report.contains(
+                "| tool | failed because | calls |\n|---|---|---|\n\
+                 | pack | no-modules | 1 |\n| read | no-such-file | 2 |\n\
+                 | read | stale-pointer | 1 |\n| read | unknown | 1 |\n"
+            ),
+            "{report}"
+        );
+        let v = state.ledger_json(&dir, 0, &[]).unwrap();
+        assert_eq!(
+            v["sessions"][0]["failures"],
+            json!({"no-such-file": 2, "no-modules": 1, "stale-pointer": 1, "unknown": 1})
+        );
+        // The read gate's counts (`stats.savings`) read the index, not the whole log.
+        let plan: Vec<String> = state
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT MIN(time) FROM touch
+                 WHERE action IN ('gate-whole', 'gate-repeat') AND (NULL IS NULL OR repo = NULL)",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(plan.iter().any(|p| p.contains("touch_action")), "{plan:?}");
+        drop(state);
+        // A session that never failed has an empty object.
+        let fine = State::open(&path).unwrap();
+        fine.record(&call("0123456789abcdef", "locate", true))
+            .unwrap();
+        let v = fine.ledger_json(&dir, 0, &[]).unwrap();
+        assert_eq!(v["sessions"][0]["failures"], json!({}));
+        drop(fine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

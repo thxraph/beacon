@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 pub fn table(o: &mut String, head: &[&str], rows: Vec<Vec<String>>) {
     let _ = writeln!(o, "| {} |", head.join(" | "));
@@ -56,6 +57,12 @@ pub fn stamp() -> String {
 /// ISO-8601 UTC with milliseconds, so it compares as a string with log timestamps.
 pub fn iso(t: time::OffsetDateTime) -> String {
     format!("{}.000Z", ymd_hms(t, 'T'))
+}
+
+/// `<home>/reports/<kind>-<UTC date>.md`, the report of a run at `now`.
+pub fn report_file(home: &Path, kind: &str, now: time::OffsetDateTime) -> PathBuf {
+    home.join("reports")
+        .join(format!("{kind}-{}.md", &iso(now)[..10]))
 }
 
 /// Bytes in plain words: MB from a megabyte, KB from a kilobyte, else bytes.

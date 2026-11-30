@@ -417,6 +417,7 @@ fn ledger_shows_what_the_hooks_saw() {
             ok: true,
             full_bytes: None,
             given: false,
+            failure: None,
         })
         .unwrap();
     let before = ledger(&home);

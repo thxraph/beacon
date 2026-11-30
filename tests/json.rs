@@ -913,6 +913,8 @@ fn notes_and_the_ledger_as_json() {
     let sessions = v["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2, "{v}");
     let given = &sessions[1];
+    // Contract v1: fields are only ever added after the others, never renamed or removed;
+    // `failures` came with decision 0064.
     assert_eq!(
         keys(given),
         [
@@ -925,9 +927,11 @@ fn notes_and_the_ledger_as_json() {
             "tokens",
             "served_bytes",
             "full_bytes",
-            "by_tool"
+            "by_tool",
+            "failures"
         ]
     );
+    assert_eq!(given["failures"], json!({}));
     assert_eq!(given["session"], claude);
     assert_eq!(given["given"], true);
     assert_eq!(given["repo"], "repo");

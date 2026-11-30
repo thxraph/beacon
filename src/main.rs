@@ -1,6 +1,6 @@
 use beacon::cli::{Cli, Command, GraphCommand, HookEvent, NoteKind, RepoCommand, Stats};
 use beacon::json::Code;
-use beacon::report::iso;
+use beacon::report::{iso, report_file};
 use clap::{CommandFactory, Parser, ValueEnum};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -540,6 +540,7 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
         // Once `beacon ui` was run for this home, every start serves the page again.
         let page = std::sync::Arc::clone(&ops);
         let watched = home.clone();
+        let daily = home.clone();
         return beacon::daemon::run(
             &home,
             gate,
@@ -553,6 +554,8 @@ fn daemon(stop: bool) -> anyhow::Result<()> {
                 beacon::ui::resume(&page);
                 // Only the daemon that won the socket checks for a newer release (decision 0057).
                 std::thread::spawn(move || beacon::update::watch(watched));
+                // The day's misses report and the old hook rows (decision 0064).
+                std::thread::spawn(move || beacon::daily::watch(daily));
             },
         );
     }
@@ -763,10 +766,4 @@ fn misses(
 fn window(days: u32) -> (OffsetDateTime, OffsetDateTime) {
     let now = OffsetDateTime::now_utc();
     (now.saturating_sub(Duration::days(days.into())), now)
-}
-
-/// `<home>/reports/<kind>-<UTC date>.md`, the report of a run at `now`.
-fn report_file(home: &std::path::Path, kind: &str, now: OffsetDateTime) -> PathBuf {
-    home.join("reports")
-        .join(format!("{kind}-{}.md", &iso(now)[..10]))
 }

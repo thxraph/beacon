@@ -443,6 +443,7 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
     );
     assert!(text.contains("| shop | 5 | 1,070 | 267 |"), "{text}");
     assert!(text.contains("| Total | 6 | 1,193 | 298 |"), "{text}");
+
     assert!(text.contains("| shop | 5 | 3 | 1 | 33.3% |"), "{text}");
     assert!(
         text.contains("| shop | 3 | 2 | 1 | 0 | locate 5, read 1 |"),
@@ -464,6 +465,174 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
             answer
         )),
         "{text}"
+    );
+}
+
+/// Table 6 (decision 0064): every search and read by a built-in or shell tool, classed by what
+/// it was; the classes hold every such call, and a call that is no search or read is in none.
+#[test]
+fn every_search_and_read_is_classed() {
+    let (_dir, home, logs) = fixture("classes");
+    let shop = beacon::git::identity(&_dir.join("shop")).unwrap();
+    let x = |n: usize| "x".repeat(n);
+    Log::new(&shop, 1)
+        .call("Glob", json!({"pattern": "**/*.ts"}), &x(30))
+        .bash("find . -name '*.ts'", &x(40))
+        .bash("sed -n '1,5p' src/big.ts", &x(50))
+        // Whole and large, after a `cd`: here, not in table 2.
+        .bash("cd src && cat big.ts", &x(BIG))
+        .bash("tail -n 20 README.md", &x(60))
+        .call(
+            "Read",
+            json!({"file_path": format!("{shop}/package.json")}),
+            &x(70),
+        )
+        .bash("cat src/cart.ts src/small.ts", &x(80))
+        .bash("head -5 src/cart.ts | wc -l", &x(1))
+        .call(
+            "PowerShell",
+            json!({"command": "Select-String -Pattern cartTotal src/*.ts"}),
+            &x(90),
+        )
+        // Not a search or a read.
+        .bash("git status", &x(5))
+        .call(
+            "Edit",
+            json!({"file_path": format!("{shop}/src/cart.ts")}),
+            "ok",
+        )
+        .write(&logs.join("s7.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (text, v) = report(&home, &["--logs", &logs]);
+    let calls = &repo_figures(&v, "shop")["calls"];
+    let want = json!({
+        // `rg -n cartTotal`, the Grep, the subagent's `rg`, `smallHelper` after `cd` and in s5.
+        "name_known": {"count": 5, "bytes": 1070},
+        "name_common": {"count": 0, "bytes": 0},
+        "name_other": {"count": 1, "bytes": 70},
+        "pattern": {"count": 3, "bytes": 540},
+        "files": {"count": 3, "bytes": 80},
+        "whole_large": {"count": 5, "bytes": 5 * BIG},
+        "whole_small": {"count": 1, "bytes": 100},
+        "ranged": {"count": 9, "bytes": 2410},
+        "doc": {"count": 2, "bytes": BIG + 60},
+        "other_file": {"count": 1, "bytes": 70},
+        "other": {"count": 2, "bytes": 81},
+    });
+    assert_eq!(calls, &want, "{v:#}");
+    // In the order of the report's rows.
+    let keys: Vec<&String> = calls.as_object().unwrap().keys().collect();
+    let order: Vec<&String> = want.as_object().unwrap().keys().collect();
+    assert_eq!(keys, order);
+    assert_eq!(repo_figures(&v, "shop")["whole_reads"]["count"], json!(4));
+    assert_eq!(v["total"]["calls"]["name_known"]["count"], json!(6));
+    assert!(
+        text.contains("## 6. Searches and reads, by what they were"),
+        "{text}"
+    );
+    assert!(
+        text.contains("| Read of no one file | 2 | 6.1% | 81 | 20 |"),
+        "{text}"
+    );
+    assert!(
+        text.contains("| Search for a name Beacon knows | 6 | 18.2% | 1,193 | 298 |"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "- 33 searches and reads by built-in and shell tools; table 6 says what each was, and 2 of them (6.1%) read no one file."
+        ),
+        "{text}"
+    );
+}
+
+/// Decision 0064: the daemon writes the day's misses report itself, from the logs under
+/// `~/.claude/projects/` (a scratch user home here), keeps the last 30 days of reports, and
+/// deletes the hook rows older than 90 days, on its own thread.
+#[test]
+fn the_daemon_writes_the_days_report_and_forgets_old_hook_rows() {
+    let (dir, home, _) = fixture("daily");
+    let _guard = common::Guard(home.clone());
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let user = dir.join("user");
+    Log::new(&shop, 1)
+        .bash("rg cartTotal src", &"x".repeat(500))
+        .write(&user.join(".claude/projects/p/s.jsonl"));
+    let reports = home.join("reports");
+    std::fs::create_dir_all(&reports).unwrap();
+    for day in 1..=35 {
+        for ext in ["md", "json"] {
+            let date = format!("2025-{:02}-{:02}", 1 + day / 28, day % 28 + 1);
+            std::fs::write(reports.join(format!("misses-{date}.{ext}")), "{}").unwrap();
+        }
+    }
+    let state = Connection::open(home.join("state.db")).unwrap();
+    let now = beacon::note::now();
+    for (time, table) in [
+        (now - 91 * 86_400, "touch"),
+        (now - 89 * 86_400, "touch"),
+        (now - 91 * 86_400, "session_start"),
+    ] {
+        let sql = match table {
+            "touch" => {
+                "INSERT INTO touch(time, session, repo, worktree, tool, action)
+                 VALUES (?1, 's', '/r/.git', '/r', 'Read', 'read')"
+            }
+            _ => {
+                "INSERT INTO session_start(time, session, pid, source) VALUES (?1, 's', 1, 'startup')"
+            }
+        };
+        state.execute(sql, [time]).unwrap();
+    }
+    let out = Command::new(exe())
+        .arg("status")
+        .current_dir(&shop)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TEST_USER_HOME", &user)
+        .env("BEACON_TEST_DAILY_MS", "0")
+        .env("BEACON_UPDATE_URL", "off")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let today = beacon::report::report_file(&home, "misses", time::OffsetDateTime::now_utc());
+    let old = |table: &str| -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE time < ?1");
+        state
+            .query_row(&sql, [now - 90 * 86_400], |r| r.get(0))
+            .unwrap()
+    };
+    let files = || std::fs::read_dir(&reports).unwrap().count();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !(today.exists() && files() == 60 && old("touch") + old("session_start") == 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} files, {}",
+            files(),
+            std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(today.with_extension("json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        repo_figures(&v, "shop")["calls"]["name_known"],
+        json!({"count": 1, "bytes": 500}),
+        "{v:#}"
+    );
+    // The newest 29 old dates are kept beside today's; the touch row from 89 days ago too, and
+    // the fixture's rows of this month.
+    assert!(!reports.join("misses-2025-01-02.md").exists());
+    assert!(reports.join("misses-2025-02-08.json").exists());
+    let touch: i64 = state
+        .query_row("SELECT COUNT(*) FROM touch", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(touch, 6);
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("deleted 2 hook rows older than 90 days"),
+        "{log}"
     );
 }
 
@@ -683,6 +852,10 @@ fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
         v["total"]["common_names"],
         json!({"count": 2, "bytes": 1000})
     );
+    // Table 6 (decision 0064) sorts the same searches the same way.
+    let calls = &v["total"]["calls"];
+    assert_eq!(calls["name_known"], json!({"count": 1, "bytes": 250}));
+    assert_eq!(calls["name_common"], json!({"count": 2, "bytes": 1000}));
     assert_eq!(
         v["top_names"],
         json!([{"repo": "shop", "name": "noteText", "definitions": 5, "searches": 1,

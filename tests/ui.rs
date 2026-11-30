@@ -2295,6 +2295,7 @@ fn a_lan_peer_sees_no_repo_that_is_no_longer_known() {
                 ok: true,
                 full_bytes: Some(400),
                 given: true,
+                failure: None,
             })
             .unwrap();
     }

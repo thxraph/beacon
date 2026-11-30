@@ -41,10 +41,12 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/profile.rs`: the per-repo profile: lookup, parsing, exclusions and the default budget.
 - `src/modules.rs`: modules from a worktree's view through the `directory`, `manifest` and `workspaces` adapters; a name read as a folder, a module's folder, and the one module named close to a name.
 - `src/state.rs`: `<home>/state.db`, the versioned file that is never dropped, holding the ledger, notes, the hooks' touch log and task packs; `beacon ledger`'s report.
+- `src/failure.rs`: the kind of a failed tool call, from its error, kept in its ledger row (decision 0064).
 
 ### Tests
 
 - `tests/store.rs`: sync tests against throwaway git repos.
+- `tests/failures.rs`: the failure kind each failed call gets in its ledger row, from the errors the daemon really returns, and `beacon ledger`'s table of them.
 - `tests/prune.rs`: prune tests against throwaway git repos.
 - `tests/walk.rs`: the walk for untracked files only after writes (decision 0047): after a recorded write, after a shell call, by age, after the git index changed, `read`'s walk and retry, a write in another worktree.
 - `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
@@ -159,6 +161,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `assets/claude-md-section-history/`: earlier wordings of the section, one file each (the first the user's hand-written one of 2026-11-17), which `src/claude_md.rs` recognises as Beacon's; the old text goes here whenever the section changes.
 - `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing but the stored check for a newer release.
 - `src/update.rs`: the check for a newer release (decision 0057): the daemon's daily thread, `curl` against GitHub's latest release, `<home>/update.json`, the version comparison, the page's `update` field and doctor's line.
+- `src/daily.rs`: the daemon's daily work (decision 0064): the day's misses report, the newest 30 days of reports kept, the hooks' rows older than 90 days deleted.
 - `tests/update.rs`: `beacon doctor`'s line on a newer release, with curl reading a `file://` fixture through `BEACON_UPDATE_URL`: a newer release, a stored check read again, up to date, a failed check, checks off.
 - `tests/fixtures/update/`: synthetic answers of GitHub's latest-release call (`release.json`, a newer version; `older.json`) for `tests/update.rs` and `src/update.rs`.
 - `src/upgrade.rs`: `beacon upgrade` (decision 0053): installs the running build over the installed program: the `state.db` backup, the daemon stopped, the old program aside, the copy, the installed program's first start, `ui --no-open` and `doctor`, the background re-index; `--dry-run`; refusing another home, an unsure target and itself; the rollback when the installed program does not run; the names of programs moved aside.
@@ -192,7 +195,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 - `src/transcript.rs`: summarises one Claude Code session transcript into token, tool and read figures.
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
-- `src/report.rs`: Markdown table, number and byte-size formatting, the ISO time, percentile helpers and the JSON accessors shared by the reports and `beacon stats`.
+- `src/report.rs`: Markdown table, number and byte-size formatting, the ISO time, a report's file name, percentile helpers and the JSON accessors shared by the reports and `beacon stats`.
 - `src/misses.rs`: `beacon misses`: from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON; each `locate` call with its logged answer and the file touched next, for the ranking score.
 - `src/ranking.rs`: `beacon misses --ranking`: each logged `locate` answer and a read-only replay of its query, scored against the file the session touched next (rank 1, top 3, top 5, MRR), per repo; for each replay that does not rank that file first, why (decision 0056), per repo, by number of words and by kind; text and JSON, no file written.
 - `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
@@ -200,7 +203,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 ### Tests
 
 - `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
-- `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, `--repo`, `--days`, the report and JSON; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, replays writing nothing, and one miss for each reason a replay gives.
+- `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, table 6's classes, `--repo`, `--days`, the report and JSON, the daemon's daily report, report clean-up and hook row deletion; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, replays writing nothing, and one miss for each reason a replay gives.
 - `tests/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
 
