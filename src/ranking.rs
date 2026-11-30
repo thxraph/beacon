@@ -1,19 +1,20 @@
 //! `beacon misses --ranking`: how well `locate` ranked the file a session went on to touch,
 //! for the answers in the session logs and for the same queries run again now. Reads the logs,
 //! `repos.toml` and `index.db` (read-only, through the library, never the daemon); writes
-//! nothing. See docs/benchmark.md#ranking-score and decision 0046.
+//! nothing. For each replay that does not rank that file first, it says why (decision 0056).
+//! See docs/benchmark.md#ranking-score and decisions 0046 and 0056.
 
-use crate::git::Checkout;
-use crate::locate::{Query, locate};
+use crate::git::{Checkout, Reader, SharedReader};
+use crate::locate::{self, Kind, Placed, Query, Scope, holds, locate};
 use crate::misses::{self, Located, Options, Tracked};
 use crate::profile::Repo;
 use crate::report::{n, pct, rows, s, table, u};
-use crate::store::Store;
+use crate::store::{self, File, Store};
 use crate::transcript::norm;
 use anyhow::Result;
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::path::Path;
 use std::time::Instant;
@@ -65,6 +66,190 @@ impl Score {
     }
 }
 
+/// Why a replay did not rank the file touched next first (decision 0056), the closest first: a
+/// batch keeps the closest of its calls' reasons.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Why {
+    /// In the answer, below other files.
+    Below,
+    /// Ranked, but after the budget cut.
+    Budget,
+    /// Not ranked: its text holds every term the text stage looks for, but the stage kept others.
+    TextCap,
+    /// Not ranked: it holds some of the terms, none in a name or its path.
+    SomeTerms,
+    /// Not ranked: it holds none of the terms.
+    NoTerms,
+    /// Of another kind than the answer's (a test or a doc after code answered).
+    OtherKind,
+    /// Hidden by the profile, not indexed, or outside the module asked.
+    Hidden,
+    /// Not in the view of the worktree replayed.
+    NotInView,
+}
+
+/// Each reason's key in the JSON and its column in the text, in [`Why`]'s order.
+const WHYS: [(&str, &str); 8] = [
+    ("below", "Below others"),
+    ("budget", "Cut by the budget"),
+    ("text_cap", "Text stage cap"),
+    ("some_terms", "Some terms only"),
+    ("no_terms", "No term"),
+    ("other_kind", "Other kind"),
+    ("hidden", "Hidden"),
+    ("not_in_view", "Not in view"),
+];
+
+/// The parts a file ranked above another won on, in the order `locate` compares them: a
+/// stage-1 (exact name) hit, more terms covered, not test code, a higher score, and the rest
+/// (exported, code before tests, the shorter path).
+const PARTS: [(&str, &str); 5] = [
+    ("name", "Exact name"),
+    ("terms", "More terms"),
+    ("test", "Not test code"),
+    ("score", "Higher score"),
+    ("tie", "Tie"),
+];
+
+/// The query's words, as `locate` counts terms, in buckets.
+const WORDS: [&str; 5] = ["0-1", "2", "3", "4-5", "6+"];
+
+fn words_bucket(n: usize) -> usize {
+    match n {
+        0 | 1 => 0,
+        2 => 1,
+        3 => 2,
+        4 | 5 => 3,
+        _ => 4,
+    }
+}
+
+/// What a replay made of the file touched next, for a call whose batch did not rank it first.
+struct Diagnosis {
+    why: Why,
+    /// Its place among the files `locate` ranked, before the budget cut.
+    full_rank: Option<usize>,
+    /// For a ranked code or test file: how many files above it won on each of [`PARTS`], and
+    /// the part the first file won on.
+    above: Option<([u64; 5], usize)>,
+    /// The query's terms neither its path nor its text holds; `None` when the view lacks it.
+    missing: Option<Vec<String>>,
+    /// It lacks a term whose stem ([`stem`]) it holds.
+    stem: bool,
+    /// For [`Why::TextCap`]: the files of the query's scope the full-text table offers for
+    /// every term, and whether this one was among those the text stage reads.
+    text: Option<(usize, bool)>,
+}
+
+/// A term's stem as A8 would try it: a word of 5 or more letters ending in `ing`, `es`, `ed`
+/// or `s`, without that ending, when 3 or more letters are left.
+fn stem(t: &str) -> Option<&str> {
+    if t.chars().count() < 5 || !t.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    ["ing", "es", "ed", "s"]
+        .iter()
+        .find_map(|e| t.strip_suffix(e))
+        .filter(|s| s.chars().count() >= 3)
+}
+
+/// The first of [`PARTS`] on which `a` ranks before `b`.
+fn part(a: &Placed, b: &Placed) -> usize {
+    if a.stage1 != b.stage1 {
+        0
+    } else if a.covered != b.covered {
+        1
+    } else if a.test != b.test {
+        2
+    } else if a.score != b.score {
+        3
+    } else {
+        4
+    }
+}
+
+/// Counts of the reasons for the replays that did not rank the file touched next first.
+#[derive(Default, Clone, Copy)]
+struct Reasons {
+    misses: u64,
+    /// Per [`Why`].
+    why: [u64; 8],
+    /// Misses no reason could be worked out for (the worktree could not be read).
+    unknown: u64,
+    stem: u64,
+    /// Text stage cap misses whose file was beyond the shortest files the stage reads.
+    text_unread: u64,
+    /// Ranked code and test files: the part the first file won on.
+    first_by: [u64; 5],
+}
+
+impl Reasons {
+    fn add(&mut self, d: Option<&Diagnosis>) {
+        self.misses += 1;
+        let Some(d) = d else {
+            self.unknown += 1;
+            return;
+        };
+        self.why[d.why as usize] += 1;
+        self.stem += u64::from(d.stem);
+        self.text_unread += u64::from(d.text.is_some_and(|t| !t.1));
+        if let Some((_, first)) = d.above {
+            self.first_by[first] += 1;
+        }
+    }
+
+    fn sum(&mut self, o: &Reasons) {
+        self.misses += o.misses;
+        for (a, b) in self.why.iter_mut().zip(o.why) {
+            *a += b;
+        }
+        self.unknown += o.unknown;
+        self.stem += o.stem;
+        self.text_unread += o.text_unread;
+        for (a, b) in self.first_by.iter_mut().zip(o.first_by) {
+            *a += b;
+        }
+    }
+
+    fn json(&self) -> Value {
+        let mut o = serde_json::Map::new();
+        o.insert("misses".into(), json!(self.misses));
+        for ((key, _), count) in WHYS.iter().zip(self.why) {
+            o.insert(key.to_string(), json!(count));
+        }
+        o.insert("unknown".into(), json!(self.unknown));
+        o.insert("stem".into(), json!(self.stem));
+        o.insert("text_unread".into(), json!(self.text_unread));
+        let first: serde_json::Map<String, Value> = PARTS
+            .iter()
+            .zip(self.first_by)
+            .map(|((key, _), count)| (key.to_string(), json!(count)))
+            .collect();
+        o.insert("first_by".into(), Value::Object(first));
+        Value::Object(o)
+    }
+}
+
+/// The replay score and the reasons of one group of calls (by words, by kind).
+#[derive(Default, Clone)]
+struct Group {
+    replay: Score,
+    reasons: Reasons,
+}
+
+impl Group {
+    fn add(&mut self, rank: Option<usize>, d: Option<&Diagnosis>) {
+        self.replay.add(rank);
+        if rank != Some(1) {
+            self.reasons.add(d);
+        }
+    }
+
+    fn json(&self, key: &str, label: &str) -> Value {
+        json!({ key: label, "replay": self.replay.json(), "reasons": self.reasons.json() })
+    }
+}
+
 /// One repo's `locate` calls: the scores and why calls were skipped. A batch (the `locate`
 /// calls of one assistant message) counts as one call everywhere but in `calls`, `batches` and
 /// `batched_calls`.
@@ -97,6 +282,8 @@ struct Figures {
     repeats_replayed: u64,
     repeats_logged_top5: u64,
     repeats_replay_top5: u64,
+    /// Why the replays that did not rank the file touched next first did not.
+    reasons: Reasons,
 }
 
 impl Figures {
@@ -116,6 +303,7 @@ impl Figures {
         self.repeats_replayed += o.repeats_replayed;
         self.repeats_logged_top5 += o.repeats_logged_top5;
         self.repeats_replay_top5 += o.repeats_replay_top5;
+        self.reasons.sum(&o.reasons);
     }
 
     fn json(&self) -> Value {
@@ -139,6 +327,7 @@ impl Figures {
                 "logged_top5": self.repeats_logged_top5,
                 "replay_top5": self.repeats_replay_top5,
             },
+            "reasons": self.reasons.json(),
         })
     }
 }
@@ -165,16 +354,148 @@ fn worktree<'a>(t: &'a Tracked, cwd: &str) -> Option<&'a (i64, String)> {
 /// read transaction, so a sync the daemon commits meanwhile cannot give it two index states.
 /// No daemon, so no ledger row, no refresh and no session state.
 fn replay(store: &Store, c: &Checkout, repo: &Repo, input: &Value) -> Option<Vec<String>> {
-    let q: Query = serde_json::from_value(json!({
+    let q = query_of(input)?;
+    let _snapshot = store.conn.unchecked_transaction().ok()?;
+    let answer = locate(store, c, repo, &q).ok()?;
+    Some(misses::ranked_files(&misses::pointer_lines(&answer)))
+}
+
+/// The logged input as a `locate` query; `None` when `locate` cannot read it.
+fn query_of(input: &Value) -> Option<Query> {
+    serde_json::from_value(json!({
         "text": input["query"],
         "kind": input["kind"],
         "module": input["module"],
         "budget": input["budget"],
     }))
-    .ok()?;
+    .ok()
+}
+
+/// The kind of file the replay's answer was made of, and its files, each once in answer order
+/// and lower case, before the budget cut: for code and tests also the parts that ordered them.
+/// With no kind asked, as `locate` falls through: code, else tests, else docs, else code.
+fn answered(
+    store: &Store,
+    c: &Checkout,
+    repo: &Repo,
+    q: &Query,
+) -> Option<(&'static str, Vec<Placed>, Vec<String>)> {
+    let ranked = |want: &'static str| -> Option<(&'static str, Vec<Placed>, Vec<String>)> {
+        if want == "docs" {
+            let all = Query {
+                budget: Some(usize::MAX),
+                ..q.clone()
+            };
+            let text = crate::docs::locate(store, c, repo, &all).ok()?;
+            let files = misses::ranked_files(&misses::pointer_lines(&text));
+            return Some((want, Vec::new(), files));
+        }
+        let placed = locate::placed(store, c, repo, q, want).ok()?;
+        let files = placed.iter().map(|p| p.path.to_lowercase()).collect();
+        Some((want, placed, files))
+    };
+    match q.kind {
+        Some(Kind::Code) => ranked("code"),
+        Some(Kind::Tests) => ranked("test"),
+        Some(Kind::Docs) => ranked("docs"),
+        None => {
+            for want in ["code", "test", "docs"] {
+                let found = ranked(want)?;
+                if !found.2.is_empty() {
+                    return Some(found);
+                }
+            }
+            ranked("code")
+        }
+    }
+}
+
+/// Why the replay of `q` did not rank `next` (a repo-relative file in `norm` form) first;
+/// `shown` when its answer named it. Read-only, in one read transaction as [`replay`];
+/// `None` when the worktree's files cannot be read.
+fn diagnose(
+    store: &Store,
+    c: &Checkout,
+    repo: &Repo,
+    reader: &Reader,
+    q: &Query,
+    next: &str,
+    shown: bool,
+) -> Option<Diagnosis> {
     let _snapshot = store.conn.unchecked_transaction().ok()?;
-    let answer = locate(store, c, repo, &q).ok()?;
-    Some(misses::ranked_files(&misses::pointer_lines(&answer)))
+    let mut d = Diagnosis {
+        why: Why::NotInView,
+        full_rank: None,
+        above: None,
+        missing: None,
+        stem: false,
+        text: None,
+    };
+    let all = store::files_shared(store, locate::worktree(store, c).ok()?).ok()?;
+    let Some(f) = all.iter().find(|f| norm(&f.path) == next) else {
+        return Some(d);
+    };
+    let (kind, placed, files) = answered(store, c, repo, q)?;
+    let sc = locate::scope(store, c, repo, q, kind).ok()?;
+    let text = locate::file_text(reader, f)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let (lower, path) = (text.to_lowercase(), f.path.to_lowercase());
+    let in_text = |t: &str| holds(&text, &lower, t);
+    let held = |t: &str| in_text(t) || holds(&f.path, &path, t);
+    let missing: Vec<String> = sc.terms.iter().filter(|t| !held(t)).cloned().collect();
+    d.stem = missing.iter().any(|t| stem(t).is_some_and(held));
+    d.why = if !f.indexed || repo.hidden(&f.path) {
+        Why::Hidden
+    } else if f.kind != kind {
+        Why::OtherKind
+    } else if !sc.files.iter().any(|g| g.path == f.path) {
+        Why::Hidden
+    } else if let Some(i) = files.iter().position(|p| p == next) {
+        d.full_rank = Some(i + 1);
+        if let Some(mine) = placed.get(i).filter(|_| i > 0) {
+            let mut above = [0; 5];
+            for p in &placed[..i] {
+                above[part(p, mine)] += 1;
+            }
+            d.above = Some((above, part(&placed[0], mine)));
+        }
+        if shown { Why::Below } else { Why::Budget }
+    } else if !sc.long.is_empty() && sc.long.iter().all(|t| in_text(t)) {
+        d.text = Some(text_candidates(store, &sc, f));
+        Why::TextCap
+    } else if missing.len() < sc.terms.len() {
+        Why::SomeTerms
+    } else {
+        Why::NoTerms
+    };
+    d.missing = Some(missing);
+    Some(d)
+}
+
+/// The files of the scope the full-text table offers for every long term, and whether `f` is
+/// among those the text stage reads (all of them, or the `READ_MAX` with the fewest lines).
+fn text_candidates(store: &Store, sc: &Scope, f: &File) -> (usize, bool) {
+    let mut cands: Vec<(usize, i64)> = store::blobs_containing(store, &sc.long)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|b| sc.by_blob.get(&b).map(|at| (sc.files[at[0]].lines, b)))
+        .collect();
+    cands.sort_unstable();
+    let read = cands
+        .iter()
+        .take(crate::fulltext::READ_MAX)
+        .any(|&(_, b)| b == f.blob_id);
+    (cands.len(), read)
+}
+
+/// A batch's replay: its best rank, the call that stands for it (the first ranking the file
+/// first, else the one whose reason is closest) and, when the rank is not 1, why.
+struct Replayed {
+    rank: Option<usize>,
+    call: usize,
+    why: Option<Diagnosis>,
 }
 
 /// The ranking score's figures as JSON; see docs/benchmark.md#ranking-score-json.
@@ -239,39 +560,109 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
     jobs.sort_by_key(|j| j.1);
     let chunk = jobs.len().div_ceil(rayon::current_num_threads()).max(1);
     let path = home.join("index.db");
-    let answers: Vec<Option<Option<usize>>> = jobs
+    let answers: Vec<Option<Replayed>> = jobs
         .par_chunks(chunk)
         .flat_map_iter(|part| {
             let store = Store::open_read_only(&path).ok().flatten();
+            // The worktree's reader for the file texts the reasons look at.
+            let mut reader: Option<(i64, Option<Reader>)> = None;
             part.iter()
                 .map(|(calls, id, _)| {
                     let (c, r) = views[id].as_ref()?;
+                    let store = store.as_ref()?;
                     let next = calls[0].next.as_deref().unwrap_or_default();
                     let mut ranks = Vec::new();
                     for l in calls {
-                        ranks.push(rank(&replay(store.as_ref()?, c, r, &l.input)?, next));
+                        ranks.push(rank(&replay(store, c, r, &l.input)?, next));
                     }
-                    Some(best(ranks.into_iter()))
+                    let best = best(ranks.iter().copied());
+                    if best == Some(1) {
+                        let call = ranks.iter().position(|&r| r == Some(1)).unwrap_or(0);
+                        return Some(Replayed {
+                            rank: best,
+                            call,
+                            why: None,
+                        });
+                    }
+                    if reader.as_ref().is_none_or(|(i, _)| i != id) {
+                        let opened = SharedReader::open(c).ok().map(|s| s.reader());
+                        reader = Some((*id, opened));
+                    }
+                    let why = reader.as_ref().and_then(|(_, rd)| {
+                        let rd = rd.as_ref()?;
+                        calls
+                            .iter()
+                            .zip(&ranks)
+                            .enumerate()
+                            .filter_map(|(i, (l, rk))| {
+                                let q = query_of(&l.input)?;
+                                Some((i, diagnose(store, c, r, rd, &q, next, rk.is_some())?))
+                            })
+                            .min_by_key(|(_, d)| (d.why, d.full_rank.unwrap_or(usize::MAX)))
+                    });
+                    Some(Replayed {
+                        rank: best,
+                        call: why.as_ref().map_or(0, |w| w.0),
+                        why: why.map(|w| w.1),
+                    })
                 })
                 .collect::<Vec<_>>()
         })
         .collect();
     let replay_ms = start.elapsed().as_millis() as u64;
     let replays = jobs.iter().map(|j| j.0.len() as u64).sum::<u64>();
+    let mut by_words = vec![Group::default(); WORDS.len()];
+    let mut by_kind: BTreeMap<String, Group> = BTreeMap::new();
+    let mut diagnoses = Vec::new();
     for ((calls, _, logged), replayed) in jobs.iter().zip(answers) {
         let l = calls[0];
         let f = &mut per_repo[l.repo];
-        let Some(replayed) = replayed else {
+        let Some(Replayed { rank, call, why }) = replayed else {
             f.replay_failed += 1;
             continue;
         };
         f.logged_replayed.add(*logged);
-        f.replay.add(replayed);
+        f.replay.add(rank);
         if l.repeated {
             f.repeats_replayed += 1;
             f.repeats_logged_top5 += u64::from(logged.is_some_and(|r| r <= 5));
-            f.repeats_replay_top5 += u64::from(replayed.is_some_and(|r| r <= 5));
+            f.repeats_replay_top5 += u64::from(rank.is_some_and(|r| r <= 5));
         }
+        let input = &calls[call].input;
+        let words = locate::terms_of(input["query"].as_str().unwrap_or_default()).len();
+        let kind = input["kind"].as_str().unwrap_or("none");
+        let d = why.as_ref();
+        by_words[words_bucket(words)].add(rank, d);
+        by_kind.entry(kind.to_string()).or_default().add(rank, d);
+        if rank == Some(1) {
+            continue;
+        }
+        f.reasons.add(d);
+        diagnoses.push(json!({
+            "repo": repos[l.repo].name,
+            "query": input["query"],
+            "kind": input["kind"],
+            "module": input["module"],
+            "budget": input["budget"],
+            "words": words,
+            "file": l.next,
+            "rank": rank,
+            "reason": d.map(|d| WHYS[d.why as usize].0),
+            "full_rank": d.and_then(|d| d.full_rank),
+            "above": d.and_then(|d| d.above).map(|(above, first)| {
+                let mut o: serde_json::Map<String, Value> = PARTS
+                    .iter()
+                    .zip(above)
+                    .map(|((key, _), count)| (key.to_string(), json!(count)))
+                    .collect();
+                o.insert("first".into(), json!(PARTS[first].0));
+                Value::Object(o)
+            }),
+            "missing_terms": d.and_then(|d| d.missing.as_ref()),
+            "stem": d.is_some_and(|d| d.stem),
+            "text_candidates": d.and_then(|d| d.text).map(|t| t.0),
+            "text_read": d.and_then(|d| d.text).map(|t| t.1),
+        }));
     }
     let mut total = Figures::default();
     for f in &per_repo {
@@ -298,6 +689,9 @@ pub fn run(home: &Path, opts: &Options) -> Result<Value> {
             v
         }).collect::<Vec<_>>(),
         "total": total.json(),
+        "by_words": WORDS.iter().zip(&by_words).map(|(w, g)| g.json("words", w)).collect::<Vec<_>>(),
+        "by_kind": by_kind.iter().map(|(k, g)| g.json("kind", k)).collect::<Vec<_>>(),
+        "diagnoses": diagnoses,
     }))
 }
 
@@ -458,13 +852,115 @@ pub fn render(d: &Value) -> String {
             ]]
         }),
     );
+    render_reasons(&mut o, d);
     let _ = writeln!(
         o,
-        "Replayed {} calls in {:.1} s.",
+        "Replayed {} calls in {:.1} s, with the reasons of {} misses.",
         n(u(&d["replays"])),
-        u(&d["replay_ms"]) as f64 / 1000.0
+        u(&d["replay_ms"]) as f64 / 1000.0,
+        n(u(&d["total"]["reasons"]["misses"]))
     );
     o
+}
+
+/// The reasons' columns of a `reasons` object: the misses, then each reason with its share.
+fn reason_cells(r: &Value) -> Vec<String> {
+    let misses = u(&r["misses"]);
+    let mut row = vec![n(misses)];
+    row.extend(WHYS.iter().map(|(key, _)| share(u(&r[*key]), misses)));
+    row
+}
+
+/// The reasons' part of the text: per repo, what ranked above, by words and by kind.
+fn render_reasons(o: &mut String, d: &Value) {
+    let head = |first: &'static str, before: &[&'static str], after: &[&'static str]| {
+        let mut h = vec![first];
+        h.extend(before);
+        h.push("Misses");
+        h.extend(WHYS.iter().map(|(_, title)| *title));
+        h.extend(after);
+        h
+    };
+    let _ = writeln!(o, "## Why the file touched next was not first\n");
+    let _ = writeln!(
+        o,
+        "For each replayed call or batch whose replay did not rank the file touched next first (a miss), the reason this build gives from the index it replayed against; a batch counts once, with the closest reason among its calls. Below others: in the answer, not first. Cut by the budget: ranked, but after the budget's cut. Text stage cap: not ranked; its text holds every term of 3 or more characters, but no name or path matched and the text stage kept other files (it keeps the 30 with the most matching lines, of the {} with the fewest lines when more hold every term). Some terms only: not ranked; it holds some of the terms, none in a name or its path. No term: it holds none of them. Other kind: a test or docs file where code answered, or the other way round. Hidden: hidden by the profile, not indexed, or outside the module asked. Not in view: the worktree replayed does not hold it (added or deleted since, or only another worktree has it). Stem would match counts, beside the reason, the misses whose file lacks a term of 5 or more letters ending in s, es, ed or ing but holds it without that ending.\n",
+        n(crate::fulltext::READ_MAX as u64)
+    );
+    table(
+        o,
+        &head("Repo", &[], &["Stem would match"]),
+        per_repo(d, |f| {
+            let r = &f["reasons"];
+            let mut row = reason_cells(r);
+            row.push(share(u(&r["stem"]), u(&r["misses"])));
+            vec![row]
+        }),
+    );
+    let t = &d["total"]["reasons"];
+    if u(&t["text_cap"]) > 0 {
+        let _ = writeln!(
+            o,
+            "Of the {} text stage cap misses, {} were beyond the {} files with the fewest lines the text stage reads.\n",
+            n(u(&t["text_cap"])),
+            n(u(&t["text_unread"])),
+            n(crate::fulltext::READ_MAX as u64)
+        );
+    }
+    if u(&t["unknown"]) > 0 {
+        let _ = writeln!(
+            o,
+            "{} misses got no reason: their worktree's files could not be read.\n",
+            n(u(&t["unknown"]))
+        );
+    }
+
+    let _ = writeln!(o, "## What ranked above it\n");
+    let _ = writeln!(
+        o,
+        "For a code or test file below others or cut by the budget, the part on which the answer's first file ranked before it, in the order `locate` compares them: an exact name (stage 1), more of the query's terms covered, not test code, a higher score, else a tie (exported, code before tests, the shorter path). Docs answers are not split. The JSON counts, per miss, every file above it.\n"
+    );
+    let mut parts = vec!["Repo", "Ranked, not first"];
+    parts.extend(PARTS.iter().map(|(_, title)| *title));
+    table(
+        o,
+        &parts,
+        per_repo(d, |f| {
+            let by = &f["reasons"]["first_by"];
+            let all: u64 = PARTS.iter().map(|(key, _)| u(&by[*key])).sum();
+            let mut row = vec![n(all)];
+            row.extend(PARTS.iter().map(|(key, _)| share(u(&by[*key]), all)));
+            vec![row]
+        }),
+    );
+
+    let _ = writeln!(o, "## By number of words and by kind\n");
+    let _ = writeln!(
+        o,
+        "The replays by the number of terms in the query (its words of 2 or more characters, without the question and stop words `locate` drops) and by the kind asked (none: no kind): how often the replay ranked the file touched next first, its MRR, and the reasons of the misses. A batch counts with the call that stands for it: the first that ranked the file first, else the one with the closest reason.\n"
+    );
+    for (key, first) in [("by_words", "Words"), ("by_kind", "Kind")] {
+        let label = if key == "by_words" { "words" } else { "kind" };
+        let rows_of: Vec<Vec<String>> = rows(&d[key])
+            .iter()
+            .filter(|g| u(&g["replay"]["calls"]) > 0)
+            .map(|g| {
+                let sc = &g["replay"];
+                let calls = u(&sc["calls"]);
+                let mut row = vec![
+                    s(&g[label]).to_string(),
+                    n(calls),
+                    share(u(&sc["rank1"]), calls),
+                    sc["mrr"]
+                        .as_f64()
+                        .map_or("-".to_string(), |m| format!("{m:.3}")),
+                ];
+                row.extend(reason_cells(&g["reasons"]));
+                row
+            })
+            .collect();
+        table(o, &head(first, &["Calls", "Rank 1", "MRR"], &[]), rows_of);
+    }
 }
 
 #[cfg(test)]
@@ -492,5 +988,39 @@ mod tests {
                    "mrr": 0.383})
         );
         assert_eq!(Score::default().json()["mrr"], Value::Null);
+    }
+
+    #[test]
+    fn stems_parts_and_word_buckets() {
+        for (term, want) in [
+            ("parsing", Some("pars")),
+            ("classes", Some("class")),
+            ("indexed", Some("index")),
+            ("tokens", Some("token")),
+            ("uses", None),
+            ("cart", None),
+            ("total", None),
+            ("v1_files", None),
+        ] {
+            assert_eq!(stem(term), want, "{term}");
+        }
+        let at = |stage1, covered, test, score| Placed {
+            path: String::new(),
+            stage1,
+            covered,
+            test,
+            score,
+        };
+        let mine = at(false, 2, false, 40);
+        assert_eq!(part(&at(true, 1, true, 10), &mine), 0);
+        assert_eq!(part(&at(false, 3, true, 10), &mine), 1);
+        assert_eq!(part(&at(false, 2, false, 50), &at(false, 2, true, 60)), 2);
+        assert_eq!(part(&at(false, 2, false, 50), &mine), 3);
+        assert_eq!(part(&at(false, 2, false, 40), &mine), 4);
+        let buckets: Vec<&str> = [0, 1, 2, 3, 4, 5, 6, 12]
+            .iter()
+            .map(|&n| WORDS[words_bucket(n)])
+            .collect();
+        assert_eq!(buckets, ["0-1", "0-1", "2", "3", "4-5", "4-5", "6+", "6+"]);
     }
 }

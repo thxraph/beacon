@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 /// Most candidates read to order them; beyond this, the ones with the fewest lines are read.
-const READ_MAX: usize = 500;
+pub(crate) const READ_MAX: usize = 500;
 /// Blobs kept for the text stage.
 const KEEP: usize = 30;
 
