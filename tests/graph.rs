@@ -2247,3 +2247,76 @@ fn changed_follows_two_edits_in_a_row() {
     let v = ask(&ops, &repo, "graph.changed", json!({}));
     assert_eq!(v["files"][0]["path"], "src/a.ts", "{v}");
 }
+
+/// The symbol graph's build time for methods calling each other through their receiver
+/// (decision 0069, audit 33): one PHP and one Python class of 2,000, 4,000 and 8,000 methods,
+/// each calling the next through `$this` or `self`, and a one-line TypeScript bundle of 3,000
+/// classes calling a method through `this` and their class's name. Run with `cargo test
+/// --release --test graph receiver_graph_build_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn receiver_graph_build_timing() {
+    let time = |name: &str, files: &[(&str, &str)]| {
+        let (_dir, repo, home) = setup(name, files);
+        let mut store = Store::open(&home.join("index.db")).unwrap();
+        let (c, sg) = build(&mut store, &repo);
+        let graph = Graph::build(&store, &c).unwrap();
+        let mut times: Vec<f64> = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                SymbolGraph::build(&store, &c, &graph).unwrap();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{name}: {} nodes, {} edges, symbol graph build median {:.1} ms (min {:.1}, max {:.1})",
+            sg.node_count(),
+            sg.edge_count(),
+            times[2],
+            times[0],
+            times[4]
+        );
+    };
+    for n in [2_000, 4_000, 8_000] {
+        let mut php = String::from("<?php\nnamespace Shop;\n\nclass Cart\n{\n");
+        let mut py = String::from("class Cart:\n");
+        for i in 0..n {
+            let next = (i + 1) % n;
+            php.push_str(&format!(
+                "    public function m{i}()\n    {{\n        return $this->m{next}();\n    }}\n\n"
+            ));
+            py.push_str(&format!(
+                "    def m{i}(self):\n        return self.m{next}()\n\n"
+            ));
+        }
+        php.push_str("}\n");
+        time(&format!("php_{n}"), &[("src/Cart.php", &php)]);
+        time(&format!("python_{n}"), &[("shop/cart.py", &py)]);
+    }
+    let mut bundle = String::new();
+    for i in 0..3_000 {
+        bundle.push_str(&format!(
+            "export class C{i} {{ static make() {{ return 1; }} run() {{ return this.go() + C{i}.make(); }} go() {{ return 2; }} }} "
+        ));
+    }
+    bundle.push('\n');
+    time("ts_bundle_3000", &[("src/bundle.ts", &bundle)]);
+}
+
+/// Audit 33 of decision 0069: outside Rust, a binding named `Self` is an ordinary one, not the
+/// type of an `impl` item: `const Self = await import('./b')` reaches `b.ts`'s `go`.
+#[test]
+fn a_typescript_binding_named_self_is_an_ordinary_binding() {
+    let files = [
+        (
+            "src/a.ts",
+            "export async function run() {\n  const Self = await import('./b');\n  return Self.go();\n}\n",
+        ),
+        ("src/b.ts", "export function go() {}\n"),
+    ];
+    let (_dir, repo, home) = setup("binding_named_self", &files);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_c, sg) = build(&mut store, &repo);
+    assert_eq!(uses(&sg, "src/a.ts", Some("run")), ["src/b.ts#go"]);
+}

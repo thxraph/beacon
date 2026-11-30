@@ -310,7 +310,8 @@ impl SymbolGraph {
             // Glob imports (`use a::*`): the symbol they apply to and the file they name.
             let mut globs: Vec<(Option<u32>, usize)> = Vec::new();
             // Per item of a Rust `impl` of a path, the node its type's path reaches, if any
-            // (its binding named by the receiver; decision 0069).
+            // (its binding named by the receiver; decision 0069). In another language a binding
+            // of that name is an ordinary one (audit 33).
             let mut typed: HashMap<u32, Option<u32>> = HashMap::new();
             for b in &u.bindings {
                 let imported = u.str(b.imported);
@@ -332,7 +333,8 @@ impl SymbolGraph {
                             .unwrap_or(g.file_node(h))
                     }
                 });
-                if u.str(b.local) == RECEIVER
+                if type_members
+                    && u.str(b.local) == RECEIVER
                     && let Some(k) = b.owner
                 {
                     typed.insert(k, reached.filter(|_| !namespace));
@@ -394,6 +396,39 @@ impl SymbolGraph {
                     }
                 }
             }
+            // Per method of a class-like of the file (Python, PHP), the class-like whose method it
+            // is, and per class-like its methods by name (decision 0069): one forward pass over
+            // each class-like's members, a later (nested) class of the method's parent's name
+            // taking it over, as the nearest holds it (audit 33).
+            let mut owner_of: Vec<Option<usize>> = Vec::new();
+            let mut by_class: HashMap<usize, HashMap<&str, Vec<u32>>> = HashMap::new();
+            if receiver && !type_members {
+                let file = &g.files[f];
+                owner_of = vec![None; count];
+                for (c, class) in file.symbols().enumerate() {
+                    if matches!(class.kind.as_str(), "method" | "function") {
+                        continue;
+                    }
+                    for (j, x) in file.symbols().enumerate().skip(c + 1) {
+                        if x.parent.is_none() || x.start > class.end {
+                            break;
+                        }
+                        if x.kind == "method" && x.parent.as_deref() == Some(class.name.as_str()) {
+                            owner_of[j] = Some(c);
+                        }
+                    }
+                }
+                for (j, c) in owner_of.iter().enumerate() {
+                    if let Some(c) = *c {
+                        by_class
+                            .entry(c)
+                            .or_default()
+                            .entry(file.symbol(j).name.as_str())
+                            .or_default()
+                            .push(g.symbol_node(f, j));
+                    }
+                }
+            }
             for us in &u.uses {
                 let from = match us.owner {
                     None => g.file_node(f),
@@ -414,12 +449,10 @@ impl SymbolGraph {
                         if let Some(&Some(t)) = holders.get(k) {
                             pending.push((from, t, u.str(m)));
                         }
-                    } else if let Some(c) = data.owner_class(f, k) {
-                        data.methods_of(f, c, u.str(m), |t| {
-                            if t != from {
-                                edges.push((from, t));
-                            }
-                        });
+                    } else if let Some(&Some(c)) = owner_of.get(k)
+                        && let Some(targets) = by_class.get(&c).and_then(|n| n.get(u.str(m)))
+                    {
+                        edges.extend(targets.iter().filter(|&&t| t != from).map(|&t| (from, t)));
                     }
                     continue;
                 }
@@ -702,30 +735,15 @@ impl<'a> Data<'a> {
         }
     }
 
-    /// The class-like symbol (a class, or PHP's interface, trait or enum) whose method the
-    /// symbol `k` of `file` is: the nearest before it of its parent's name holding its lines
-    /// (a nested class's methods are its own).
-    fn owner_class(&self, file: usize, k: usize) -> Option<usize> {
-        let f = &self.graph.files[file];
-        let s = f.symbol(k);
-        let parent = s.parent.as_deref()?;
-        (0..k).rev().find(|&j| {
-            let c = f.symbol(j);
-            c.name == parent
-                && !matches!(c.kind.as_str(), "method" | "function")
-                && c.start <= s.start
-                && s.end <= c.end
-        })
-    }
-
-    /// Each method named `member` of the class-like symbol `c` of `file`: those after it, inside
-    /// its lines, whose parent it is.
+    /// Each method named `member` of the top-level class-like symbol `c` of `file`: those after
+    /// it, up to the next top-level symbol and inside its lines, whose parent it is (a one-line
+    /// bundle's classes end at the next one, audit 33).
     fn methods_of(&self, file: usize, c: usize, member: &str, mut edge: impl FnMut(u32)) {
         let f = &self.graph.files[file];
         let class = f.symbol(c);
         for j in c + 1..f.symbols.len() {
             let x = f.symbol(j);
-            if x.start > class.end {
+            if x.parent.is_none() || x.start > class.end {
                 break;
             }
             if x.kind == "method"
