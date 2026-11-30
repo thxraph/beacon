@@ -102,6 +102,8 @@ pub struct Ops {
     /// The idle read connections answers take their snapshots on (decision 0062). Its lock is
     /// held only to take or give back one.
     readers: Mutex<Vec<rusqlite::Connection>>,
+    /// What the page's answers keep between calls (decision 0065).
+    pub(crate) page: crate::stats::PageKept,
 }
 
 /// An answer's view of the store (decision 0062): a read connection in one read transaction,
@@ -475,6 +477,7 @@ impl Ops {
             building: Default::default(),
             changing: Default::default(),
             readers: Mutex::new(Vec::new()),
+            page: Default::default(),
         })
     }
 

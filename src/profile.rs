@@ -237,31 +237,56 @@ fn home_profiles(home: &Path) -> Vec<PathBuf> {
 /// the repository's folder name; `.beacon.toml` at the worktree root; none. Any home profile
 /// that fails to parse is an error, since it might be the one that applies.
 pub fn find(home: &Path, checkout: &Checkout) -> Result<Option<Loaded>> {
-    let mut loaded = Vec::new();
-    for file in home_profiles(home) {
-        loaded.push(parse(&file)?);
-    }
+    let loaded = home_profiles(home)
+        .iter()
+        .map(|f| parse(f))
+        .collect::<Result<Vec<_>>>()?;
+    find_among(&loaded, checkout)
+}
+
+/// [`find`] with the home profiles already parsed.
+fn find_among(loaded: &[Loaded], checkout: &Checkout) -> Result<Option<Loaded>> {
     let common = same_dir(&checkout.common_dir);
-    if let Some(i) = loaded.iter().position(|l| {
+    if let Some(l) = loaded.iter().find(|l| {
         l.profile
             .repo
             .path
             .as_deref()
             .is_some_and(|p| same_dir(p) == common)
     }) {
-        return Ok(Some(loaded.swap_remove(i)));
+        return Ok(Some(l.clone()));
     }
     let name = repo_name(&checkout.common_dir);
-    if let Some(i) = loaded.iter().position(|l| {
+    if let Some(l) = loaded.iter().find(|l| {
         l.profile.repo.path.is_none() && l.file.file_stem().is_some_and(|s| s == name.as_str())
     }) {
-        return Ok(Some(loaded.swap_remove(i)));
+        return Ok(Some(l.clone()));
     }
     let local = Path::new(&checkout.root).join(".beacon.toml");
     if local.is_file() {
         return Ok(Some(parse(&local)?));
     }
     Ok(None)
+}
+
+/// The home profiles read and parsed once, for answers that look up the profile of many repos
+/// (`repo.list`, the names in the statistics): [`find`] parses every home profile on each call
+/// (decision 0065).
+pub struct HomeProfiles(Result<Vec<Loaded>>);
+
+impl HomeProfiles {
+    pub fn load(home: &Path) -> HomeProfiles {
+        HomeProfiles(home_profiles(home).iter().map(|f| parse(f)).collect())
+    }
+
+    /// What [`find`] gives for the checkout; a home profile that does not parse gives its
+    /// error's text, as an error without its type.
+    pub fn find(&self, checkout: &Checkout) -> Result<Option<Loaded>> {
+        match &self.0 {
+            Ok(loaded) => find_among(loaded, checkout),
+            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+        }
+    }
 }
 
 /// Size and modification time of every file `find` looks at, so a daemon can tell when a

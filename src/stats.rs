@@ -11,10 +11,11 @@ use crate::report::{n, pct, percentile, size, table, u};
 use crate::state::{self, State};
 use crate::store;
 use anyhow::{Context, Result, bail};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// The daemon methods of this module.
 pub const METHODS: &[&str] = &[
@@ -84,20 +85,130 @@ fn part_of(name: &str) -> usize {
 const EFFECTIVE: &str = "(v.source = 1 OR NOT EXISTS (SELECT 1 FROM view o
     WHERE o.worktree_id = v.worktree_id AND o.source = 1 AND o.path = v.path))";
 
+/// What the page's answers keep between calls, one per daemon (decision 0065).
+#[derive(Default)]
+pub(crate) struct PageKept {
+    /// Per worktree id: its symbols as `repo.list` counts them, with the worktree's change
+    /// counter they were counted at and its root.
+    pub(crate) symbols: Mutex<HashMap<i64, (u64, String, u64)>>,
+    /// `stats.overview`'s read-only connection to the index file, and what it last read there
+    /// with the file's `data_version` it read it at.
+    index: Mutex<Option<KeptIndex>>,
+}
+
+/// A read-only connection to the index file and what was last read through it.
+type KeptIndex = (Connection, Option<(i64, Arc<IndexFigures>)>);
+
+/// What `stats.overview` reads of the whole index file.
+struct IndexFigures {
+    /// The bytes of each of `PARTS`.
+    parts: [i64; PARTS.len()],
+    /// The answer's `totals` but the repos; `worktrees` is null, in its place.
+    totals: Value,
+    /// The indexed contents per `blob.lang`.
+    by_lang: Vec<(String, u64)>,
+}
+
+/// The figures of the whole index file, read again only when another connection (the daemon's
+/// writer, another process) committed since the last read, which the file's `data_version`
+/// tells a connection kept open (decision 0065). The pages of every table (`dbstat` reads every
+/// one) and the count of the files were most of `stats.overview`'s time.
+fn index_figures(ops: &Ops, path: &Path) -> Result<Arc<IndexFigures>> {
+    let mut kept = ops.page.index.lock().unwrap_or_else(|e| e.into_inner());
+    // A read left open (a panic between `BEGIN` and `COMMIT`) would fail every later `BEGIN` and
+    // hold the write-ahead log back: start again on a new connection (audit 27 P3).
+    if kept.as_ref().is_some_and(|(conn, _)| !conn.is_autocommit()) {
+        *kept = None;
+    }
+    // Its own connection, not one of the answers' pooled readers (decision 0062): a
+    // `data_version` compares only with an earlier one of the same connection.
+    let (conn, figures) = match kept.as_mut() {
+        Some(k) => k,
+        None => kept.insert((store::Store::read_connection(path)?, None)),
+    };
+    let version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    if let Some((at, f)) = figures
+        && *at == version
+    {
+        crate::trace::add("kept", 1);
+        return Ok(f.clone());
+    }
+    // One read transaction, so the parts and the totals describe one state of the file.
+    conn.execute_batch("BEGIN")?;
+    let read = read_index_figures(conn);
+    if conn.execute_batch("COMMIT").is_err() || read.is_err() {
+        *kept = None;
+        return read.map(Arc::new);
+    }
+    let f = Arc::new(read?);
+    *figures = Some((version, f.clone()));
+    Ok(f)
+}
+
+fn read_index_figures(conn: &Connection) -> Result<IndexFigures> {
+    let mut parts = [0i64; PARTS.len()];
+    for (name, bytes) in store::sizes(conn)? {
+        parts[part_of(&name)] += bytes;
+    }
+    let count =
+        |sql: &str| -> Result<u64> { Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64) };
+    let mut states = [0u64; 4];
+    let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM blob GROUP BY state")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+        let (state, c) = row?;
+        if let Some(s) = states.get_mut(state as usize) {
+            *s = c as u64;
+        }
+    }
+    let totals = json!({
+        "worktrees": null,
+        // The effective views: overlay rows win over index rows, deleted paths are absent. The
+        // rows with a hash less the index rows an overlay row shadows; `CROSS JOIN` keeps the
+        // few overlay rows the outer loop (testing `EFFECTIVE` on every row looks up an overlay
+        // row for each, seconds on a large index).
+        "files": count(
+            "SELECT (SELECT COUNT(*) FROM view WHERE hash IS NOT NULL)
+                 - (SELECT COUNT(*) FROM view o CROSS JOIN view i ON i.worktree_id = o.worktree_id
+                    AND i.path = o.path AND i.source = 0 WHERE o.source = 1 AND i.hash IS NOT NULL)"
+        )?,
+        "contents": states.iter().sum::<u64>(),
+        "indexed": states[store::INDEXED as usize],
+        "skipped": states[store::SKIPPED as usize],
+        // Those an effective view holds: the committed content of a file modified in every
+        // worktree that holds it waits, and is in `contents` only.
+        "pending": count(&format!(
+            "SELECT COUNT(DISTINCT b.id) FROM blob b CROSS JOIN view v ON v.hash = b.hash
+             WHERE b.state = {} AND {EFFECTIVE}",
+            store::NOT_INDEXED
+        ))?,
+        // Kept from indexing by the profile's `never_index`: neither pending nor attention.
+        "excluded": states[store::EXCLUDED as usize],
+        "symbols": count("SELECT COUNT(*) FROM symbol")?,
+        "doc_sections": count("SELECT COUNT(*) FROM doc_section")?,
+    });
+    let by_lang: Vec<(String, u64)> = conn
+        .prepare("SELECT COALESCE(lang, ''), COUNT(*) FROM blob WHERE state = ?1 GROUP BY lang")?
+        .query_map([store::INDEXED], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(IndexFigures {
+        parts,
+        totals,
+        by_lang,
+    })
+}
+
 /// `stats.overview`; with `attention_only`, only `attention`: the page's count of the items, which
 /// skips the index file's pages (`dbstat` reads every one), the totals and the languages.
 fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
     let home = ops.home();
     let path = home.join("index.db");
     let file_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-    let mut parts = [0i64; PARTS.len()];
-    if path.is_file() && !attention_only {
-        for (name, bytes) in store::table_sizes(&path)? {
-            parts[part_of(&name)] += bytes;
-        }
-    }
+    let mut lap = crate::trace::Lap::start();
     // Before taking the store: `repo.list` takes it itself.
     let list = crate::repo::handle(ops, "repo.list", &json!({"counts": !attention_only}))?;
+    lap.lap("repos");
     let repos = list["repos"].as_array().cloned().unwrap_or_default();
     let mut names: HashMap<String, String> = HashMap::new();
     let mut by_state: BTreeMap<String, u64> = ["active", "paused", "unlisted"]
@@ -159,11 +270,8 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
     let mut left_out: Vec<(String, String, String)> = Vec::new();
     let mut pending: Vec<(String, i64)> = Vec::new();
     let mut pending_roots: Vec<(String, String)> = Vec::new();
-    let (totals, by_lang) = ops.with_snapshot(|store| {
+    let worktrees = ops.with_snapshot(|store| {
         let conn = &store.conn;
-        let count = |sql: &str| -> Result<u64> {
-            Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
-        };
         let worktrees: Vec<(String, String)> = conn
             .prepare("SELECT w.root, r.common_dir FROM worktree w JOIN repo r ON r.id = w.repo_id ORDER BY w.root")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -215,44 +323,9 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
             ))?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        if attention_only {
-            return Ok((Value::Null, Vec::new()));
-        }
-        let mut states = [0u64; 4];
-        let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM blob GROUP BY state")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
-            let (state, c) = row?;
-            if let Some(s) = states.get_mut(state as usize) {
-                *s = c as u64;
-            }
-        }
-        let totals = json!({
-            "worktrees": worktrees.len(),
-            // The effective views: overlay rows win over index rows, deleted paths are absent.
-            "files": count(&format!(
-                "SELECT COUNT(*) FROM view v WHERE v.hash IS NOT NULL AND {EFFECTIVE}"
-            ))?,
-            "contents": states.iter().sum::<u64>(),
-            "indexed": states[store::INDEXED as usize],
-            "skipped": states[store::SKIPPED as usize],
-            // Those an effective view holds: the committed content of a file modified in every
-            // worktree that holds it waits, and is in `contents` only.
-            "pending": count(&format!(
-                "SELECT COUNT(DISTINCT b.id) FROM blob b CROSS JOIN view v ON v.hash = b.hash
-                 WHERE b.state = {} AND {EFFECTIVE}",
-                store::NOT_INDEXED
-            ))?,
-            // Kept from indexing by the profile's `never_index`: neither pending nor attention.
-            "excluded": states[store::EXCLUDED as usize],
-            "symbols": count("SELECT COUNT(*) FROM symbol")?,
-            "doc_sections": count("SELECT COUNT(*) FROM doc_section")?,
-        });
-        let by_lang: Vec<(String, u64)> = conn
-            .prepare("SELECT COALESCE(lang, ''), COUNT(*) FROM blob WHERE state = ?1 GROUP BY lang")?
-            .query_map([store::INDEXED], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok((totals, by_lang))
+        Ok(worktrees.len())
     })?;
+    lap.lap("attention");
     // Per repo: whether the profile `repo.exclude` edits is a home profile or none; per worktree:
     // whether its own profile is (audit L2: looked up once each).
     let mut main_editable: HashMap<String, Option<bool>> = HashMap::new();
@@ -332,8 +405,12 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
     if attention_only {
         return Ok(json!({ "attention": attention }));
     }
-    let (languages, text_only, text_only_more) = languages(by_lang);
-    let mut totals = totals;
+    let index = index_figures(ops, &path)?;
+    lap.lap("index");
+    let parts = index.parts;
+    let (languages, text_only, text_only_more) = languages(index.by_lang.clone());
+    let mut totals = index.totals.clone();
+    totals["worktrees"] = json!(worktrees);
     totals["repos"] = json!(repos.len());
     totals["repos_by_state"] = json!(by_state);
     Ok(json!({
@@ -513,6 +590,7 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
     let since = period_start(now, days, offset);
     // Read-only on the side, so these queries never wait for or hold the daemon's own
     // connection, which records every tool call (decision 0030).
+    let mut lap = crate::trace::Lap::start();
     let state = State::open_read_only(&home.join("state.db"))?;
     let state = state.as_ref();
     let repo = match params["repo"].as_str().filter(|r| !r.is_empty()) {
@@ -525,6 +603,7 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
         Some(s) => s.calls(since, repo)?,
         None => Vec::new(),
     };
+    lap.lap("calls");
     let tools = state::by_tool(&rows);
     let tool_rows: Vec<Value> = tools
         .iter()
@@ -635,7 +714,9 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
             latest.insert(session, dir);
         }
     }
+    lap.lap("sessions");
     let known = listed_filter(ops, params)?;
+    let mut names = crate::repo::Names::new(home);
     let recent: Vec<Value> = recent
         .into_iter()
         .map(|s| {
@@ -643,7 +724,7 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
             let (dir, name) = match dir {
                 Some(d) if !shown(&known, &d) => (None, Some(NOT_LISTED.to_string())),
                 Some(d) => {
-                    let name = crate::repo::name_of_dir(home, &d);
+                    let name = names.of(&d);
                     (Some(d), Some(name))
                 }
                 None => (None, None),
@@ -659,11 +740,13 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
             })
         })
         .collect();
+    lap.lap("recent");
 
     let hooks = match state {
         Some(s) => hooks(home, s, since, repo)?,
         None => no_hooks(false),
     };
+    lap.lap("hooks");
 
     Ok(json!({
         "days": days,
@@ -731,6 +814,7 @@ fn hooks(home: &Path, s: &State, since: i64, repo: Option<&str>) -> Result<Value
          WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND action = 'read' AND path IS NOT NULL
          GROUP BY repo, path ORDER BY 3 DESC, 4 DESC, path",
     )?;
+    let mut names = crate::repo::Names::new(home);
     let most_read: Vec<Value> = stmt
         .query_map(params![since, repo], |r| {
             Ok((
@@ -746,7 +830,7 @@ fn hooks(home: &Path, s: &State, since: i64, repo: Option<&str>) -> Result<Value
             let (dir, path, reads, bytes) = row?;
             Ok(json!({
                 "repo": dir,
-                "name": crate::repo::name_of_dir(home, &dir),
+                "name": names.of(&dir),
                 "path": path,
                 "reads": reads,
                 "largest_bytes": bytes,
@@ -968,12 +1052,13 @@ fn savings(ops: &Ops, params: &Value) -> Result<Value> {
         })
         .collect();
     let repos_count = repo_dirs.len();
+    let mut names = crate::repo::Names::new(home);
     let mut repos: Vec<(u64, String, Value)> = per_repo
         .into_iter()
         .map(|(key, r)| {
             let (dir, name) = match key {
                 RepoRow::Dir(dir) => {
-                    let name = dir.as_deref().map(|d| crate::repo::name_of_dir(home, d));
+                    let name = dir.as_deref().map(|d| names.of(d));
                     (dir, name)
                 }
                 RepoRow::NotListed => (None, Some(NOT_LISTED.to_string())),
@@ -1809,5 +1894,93 @@ mod tests {
         assert_eq!(arg("it's"), "\"it's\"");
         assert_eq!(arg("it's $x"), r"'it'\''s $x'");
         assert_eq!(arg(""), "''");
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A repo `shop` with one committed file, indexed by a daemon whose home is in `dir` (removed
+    /// when the test ends): the daemon, the file and the call's parameters.
+    fn indexed_shop(dir: &Path) -> (Ops, PathBuf, Value) {
+        crate::test_folder::fresh(dir.to_path_buf());
+        let (home, shop) = (dir.join("home"), dir.join("shop"));
+        std::fs::create_dir_all(shop.join("src")).unwrap();
+        git(&shop, &["init", "-q"]);
+        for (k, v) in [
+            ("core.autocrlf", "false"),
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+        ] {
+            git(&shop, &["config", k, v]);
+        }
+        let cart = shop.join("src/cart.ts");
+        std::fs::write(&cart, "export function cartTotal() {}\n").unwrap();
+        git(&shop, &["add", "."]);
+        git(&shop, &["commit", "-q", "-m", "one"]);
+        let ops = Ops::open(&home).unwrap();
+        let cwd = json!({"cwd": shop.to_string_lossy()});
+        ops.handle("index", cwd.clone()).unwrap();
+        (ops, cart, cwd)
+    }
+
+    /// Decision 0065: the figures are kept while the index file's `data_version` holds, and a
+    /// commit through the daemon's own writer moves it, so the next call reads them again.
+    #[test]
+    fn the_kept_figures_are_reused_until_the_daemon_writes() {
+        let dir = std::env::temp_dir().join(format!("beacon-stats-kept-{}", std::process::id()));
+        let (ops, cart, cwd) = indexed_shop(&dir);
+        let path = dir.join("home/index.db");
+
+        let first = index_figures(&ops, &path).unwrap();
+        let again = index_figures(&ops, &path).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "no write, yet read again");
+
+        std::fs::write(
+            &cart,
+            "export function cartTotal() {}\nexport function cartCount() {}\n",
+        )
+        .unwrap();
+        ops.handle("index", cwd).unwrap();
+        let after = index_figures(&ops, &path).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &after),
+            "the daemon's write was not seen"
+        );
+        assert_ne!(after.totals["symbols"], first.totals["symbols"]);
+        assert_ne!(after.totals["contents"], first.totals["contents"]);
+    }
+
+    /// Audit 27 P3: a kept connection left inside a read transaction (as a panic between `BEGIN`
+    /// and `COMMIT` would leave it) is replaced, so the next call still reads the new figures.
+    #[test]
+    fn a_read_left_open_on_the_kept_connection_is_not_reused() {
+        let dir = std::env::temp_dir().join(format!("beacon-stats-open-{}", std::process::id()));
+        let (ops, cart, cwd) = indexed_shop(&dir);
+        let path = dir.join("home/index.db");
+        let first = index_figures(&ops, &path).unwrap();
+        {
+            let kept = ops.page.index.lock().unwrap();
+            let conn = &kept.as_ref().unwrap().0;
+            conn.execute_batch("BEGIN").unwrap();
+            conn.query_row("SELECT COUNT(*) FROM blob", [], |r| r.get::<_, i64>(0))
+                .unwrap();
+        }
+        std::fs::write(
+            &cart,
+            "export function cartTotal() {}\nexport function cartCount() {}\n",
+        )
+        .unwrap();
+        ops.handle("index", cwd).unwrap();
+        let after = index_figures(&ops, &path).unwrap();
+        assert_ne!(after.totals["symbols"], first.totals["symbols"]);
+        let kept = ops.page.index.lock().unwrap();
+        assert!(kept.as_ref().unwrap().0.is_autocommit());
     }
 }

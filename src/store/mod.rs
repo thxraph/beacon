@@ -420,6 +420,11 @@ pub fn table_sizes(path: &Path) -> Result<Vec<(String, i64)>> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| path.display().to_string())?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    sizes(&conn)
+}
+
+/// [`table_sizes`] through an open connection.
+pub(crate) fn sizes(conn: &Connection) -> Result<Vec<(String, i64)>> {
     let mut rows: Vec<(String, i64)> = conn
         .prepare("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC, 1")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

@@ -10,7 +10,7 @@ use crate::registry::{self, List, Policy, State, Switch};
 use crate::store;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The daemon methods of this module.
@@ -51,15 +51,43 @@ pub fn name_from(loaded: Option<&profile::Loaded>, checkout: &Checkout) -> Strin
 
 /// The repo's name from its common dir alone, looking the profile up from the main worktree.
 pub(crate) fn name_of_dir(home: &Path, common_dir: &str) -> String {
+    name(home, &dir_checkout(common_dir))
+}
+
+/// The checkout `name_of_dir` looks the profile up with: the main worktree's.
+fn dir_checkout(common_dir: &str) -> Checkout {
     let root = main_root(common_dir).unwrap_or_else(|| common_dir.to_string());
-    name(
-        home,
-        &Checkout {
-            common_dir: common_dir.to_string(),
-            index_file: PathBuf::from(&root).join(".git").join("index"),
-            root,
-        },
-    )
+    Checkout {
+        common_dir: common_dir.to_string(),
+        index_file: PathBuf::from(&root).join(".git").join("index"),
+        root,
+    }
+}
+
+/// [`name_of_dir`] for the many rows of one answer: the home profiles parsed once, and each
+/// common dir looked up once (decision 0065).
+pub(crate) struct Names {
+    profiles: profile::HomeProfiles,
+    seen: HashMap<String, String>,
+}
+
+impl Names {
+    pub(crate) fn new(home: &Path) -> Names {
+        Names {
+            profiles: profile::HomeProfiles::load(home),
+            seen: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn of(&mut self, common_dir: &str) -> String {
+        if let Some(name) = self.seen.get(common_dir) {
+            return name.clone();
+        }
+        let c = dir_checkout(common_dir);
+        let name = name_from(self.profiles.find(&c).ok().flatten().as_ref(), &c);
+        self.seen.insert(common_dir.to_string(), name.clone());
+        name
+    }
 }
 
 /// The common dir a `<repo>` argument names: a known repo's name or common dir, else a path
@@ -102,9 +130,10 @@ pub(crate) fn names_known(ops: &Ops, arg: &str) -> Result<bool> {
             inner,
         };
         let known = cx.known(&ops.list()?)?;
+        let profiles = profile::HomeProfiles::load(ops.home());
         Ok(known
             .iter()
-            .any(|dir| same_dir(dir) == same_dir(arg) || cx.name_of(dir) == arg))
+            .any(|dir| same_dir(dir) == same_dir(arg) || cx.name_with(&profiles, dir) == arg))
     })
 }
 
@@ -138,6 +167,9 @@ pub fn state_line(list: &List, common_dir: &str) -> String {
 pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     let cwd = params["cwd"].as_str();
     let home = ops.home();
+    // Read before the store's lock is taken, on the side (decision 0030).
+    let last_calls =
+        (method == "repo.list" && params["counts"] != json!(false)).then(|| last_calls(home));
     // Every method runs under the one lock, so no two write the list file at once; the indexing
     // `repo.add` and `repo.sync` ask for runs after it, as every refresh does (decision 0060).
     let (mut out, index) = ops.with_inner(|inner| {
@@ -167,7 +199,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 }
                 cx.read_gate()
             }
-            "repo.list" => cx.list(params["counts"] != json!(false)),
+            "repo.list" => cx.list(last_calls),
             "repo.remove" => cx.remove(params),
             "repo.pause" => cx.pause(params, true),
             "repo.resume" => cx.pause(params, false),
@@ -263,9 +295,10 @@ impl Cx<'_> {
         {
             known.push(c.common_dir);
         }
+        let profiles = profile::HomeProfiles::load(self.home);
         let found: Vec<&String> = known
             .iter()
-            .filter(|dir| same_dir(dir) == same_dir(arg) || self.name_of(dir) == arg)
+            .filter(|dir| same_dir(dir) == same_dir(arg) || self.name_with(&profiles, dir) == arg)
             .collect();
         match found.as_slice() {
             [one] => Ok(one.to_string()),
@@ -276,7 +309,8 @@ impl Cx<'_> {
                 {
                     return Ok(c.common_dir);
                 }
-                let names: Vec<String> = known.iter().map(|d| self.name_of(d)).collect();
+                let names: Vec<String> =
+                    known.iter().map(|d| self.name_with(&profiles, d)).collect();
                 bail!(
                     "no repo named {arg}; known repos: {}",
                     if names.is_empty() {
@@ -315,8 +349,13 @@ impl Cx<'_> {
     }
 
     fn name_of(&self, common_dir: &str) -> String {
+        self.name_with(&profile::HomeProfiles::load(self.home), common_dir)
+    }
+
+    /// `name_of` with the home profiles already parsed.
+    fn name_with(&self, profiles: &profile::HomeProfiles, common_dir: &str) -> String {
         match self.checkout_of(common_dir) {
-            Ok(c) => name(self.home, &c),
+            Ok(c) => name_from(profiles.find(&c).ok().flatten().as_ref(), &c),
             Err(_) => profile::repo_name(common_dir),
         }
     }
@@ -342,6 +381,39 @@ impl Cx<'_> {
             .flatten()
     }
 
+    /// The symbols of the worktree's effective view, as `worktree_info` counts them (those of
+    /// each distinct indexed content once), kept while the worktree's change counter stays the
+    /// same (decision 0065): counting them is most of a large repo's time in `repo.list`. The
+    /// root is kept too, since a removed worktree's id can be given to a new one.
+    fn symbols(&self, worktree: &Synced) -> Result<u64> {
+        let store = &self.inner.store;
+        let worktree_id = worktree.id;
+        let generation = store.generation(worktree_id);
+        let mut kept = self
+            .ops
+            .page
+            .symbols
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, root, n)) = kept.get(&worktree_id)
+            && (*at, root) == (generation, &worktree.root)
+        {
+            return Ok(*n);
+        }
+        let n: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM symbol WHERE blob_id IN (
+                 SELECT id FROM blob WHERE state = ?2 AND hash IN (
+                     SELECT hash FROM view WHERE worktree_id = ?1 AND source = 1 AND hash IS NOT NULL
+                     UNION
+                     SELECT hash FROM view i WHERE worktree_id = ?1 AND source = 0 AND NOT EXISTS
+                         (SELECT 1 FROM view o WHERE o.worktree_id = ?1 AND o.source = 1 AND o.path = i.path)))",
+            rusqlite::params![worktree_id, store::INDEXED],
+            |r| r.get(0),
+        )?;
+        kept.insert(worktree_id, (generation, worktree.root.clone(), n as u64));
+        Ok(n as u64)
+    }
+
     /// Forgets the repo's worktrees in memory, so the next call reloads and refreshes.
     fn forget_in_memory(&mut self, common_dir: &str) -> Result<()> {
         for s in self.synced(common_dir)? {
@@ -350,14 +422,17 @@ impl Cx<'_> {
         Ok(())
     }
 
-    /// `repo.list`. Without `counts` (`stats.overview`'s attention-only form), a repo's files,
-    /// symbols and last call are null: counting a large view's files is most of the answer's time.
-    fn list(&mut self, counts: bool) -> Result<Value> {
+    /// `repo.list`, with the latest ledger time of each repo (`last_calls`). Without them
+    /// (`stats.overview`'s attention-only form), a repo's files, symbols and last call are null:
+    /// counting a large view's files is most of the answer's time.
+    fn list(&mut self, last_calls: Option<HashMap<String, i64>>) -> Result<Value> {
+        let counts = last_calls.is_some();
         let list = self.ops.list()?;
+        let profiles = profile::HomeProfiles::load(self.home);
         let mut repos = Vec::new();
         for dir in self.known(&list)? {
             let checkout = self.checkout_of(&dir)?;
-            let found = profile::find(self.home, &checkout);
+            let found = profiles.find(&checkout);
             let name = name_from(found.as_ref().ok().and_then(Option::as_ref), &checkout);
             let (profile, profile_error, read_gate) = match found {
                 Ok(l) => (
@@ -371,7 +446,7 @@ impl Cx<'_> {
             let (files, symbols) = match counts.then(|| self.main_synced(&dir)).transpose()? {
                 Some(Some(s)) => (
                     json!(store::files_shared(&self.inner.store, s.id)?.len()),
-                    json!(store::worktree_info(&self.inner.store, s.id)?.symbols),
+                    json!(self.symbols(&s)?),
                 ),
                 Some(None) => (json!(0), json!(0)),
                 None => (Value::Null, Value::Null),
@@ -387,7 +462,7 @@ impl Cx<'_> {
                 "worktrees": synced.len(),
                 "files": files,
                 "symbols": symbols,
-                "last_call": if counts { json!(self.last_call("repo", &dir)) } else { Value::Null },
+                "last_call": last_calls.as_ref().map(|m| m.get(&dir)),
             }));
         }
         Ok(json!({
@@ -777,6 +852,23 @@ fn left_out_reason() -> String {
         "left out for size: more than {} untracked files",
         git::UNTRACKED_FOLDER_LIMIT
     )
+}
+
+/// The latest ledger time of each repo (the `repo` its rows store), read through a read-only
+/// connection of its own (decision 0030); none when the file or its ledger cannot be read, as a
+/// repo with no row.
+fn last_calls(home: &Path) -> HashMap<String, i64> {
+    let read = || -> Result<HashMap<String, i64>> {
+        let Some(state) = crate::state::State::open_read_only(&home.join("state.db"))? else {
+            return Ok(HashMap::new());
+        };
+        let mut stmt = state
+            .conn()
+            .prepare("SELECT repo, MAX(time) FROM ledger WHERE repo IS NOT NULL GROUP BY repo")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    read().unwrap_or_default()
 }
 
 /// The main worktree's root of a non-bare repo: the folder holding `.git`.
