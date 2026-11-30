@@ -1466,6 +1466,102 @@ fn impact_changed_through_the_cli() {
     assert!(!both.status.success());
 }
 
+/// Decision 0055: a repeated `impact --changed` with nothing changed is served the answer kept
+/// for it (the trace's `cached=1`); an edit of a tracked file, a new untracked file, a commit,
+/// a moved base, a profile change and other options each get a fresh one (`cached=0`). Every
+/// call is in the ledger.
+#[test]
+fn impact_changed_keeps_its_answer_until_something_changes() {
+    let (_dir, repo, home) = setup("changed_cache", &symbols_project());
+    let _guard = Guard(home.clone());
+    let calls = std::cell::Cell::new(0);
+    // Each call's answer, and whether the daemon's trace says it came from the cache.
+    let changed = |args: &[&str]| -> (String, bool) {
+        let mut all = vec!["impact", "--changed"];
+        all.extend(args);
+        let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
+            .args(&all)
+            .current_dir(&repo)
+            .env("BEACON_HOME", &home)
+            .env("BEACON_REFRESH_MS", "0")
+            .env("BEACON_WALK_MS", "0")
+            .env("BEACON_TRACE", "1")
+            .output()
+            .unwrap();
+        calls.set(calls.get() + 1);
+        let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains(" trace impact "))
+            .collect();
+        assert_eq!(lines.len(), calls.get(), "{log}");
+        let last = lines[lines.len() - 1];
+        assert!(last.contains(" cached="), "{last}");
+        (stdout(&out), last.contains(" cached=1"))
+    };
+    let fresh = |args: &[&str]| {
+        let (out, cached) = changed(args);
+        assert!(!cached, "{args:?}: {out}");
+        let (again, cached) = changed(args);
+        assert!(cached, "{args:?}: {again}");
+        assert_eq!(again, out);
+        out
+    };
+    write(
+        &repo,
+        "src/other.ts",
+        "import { parse } from './money';\nexport const p = parse('2');\n",
+    );
+    let text = fresh(&[]);
+    assert!(text.starts_with("1 file changed against HEAD"), "{text}");
+    assert!(!text.contains("run: "), "{text}");
+    // Other options: each answer kept for itself, even when its text is the same.
+    assert_eq!(fresh(&["--budget", "400"]), text);
+    let json = fresh(&["--json"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["v"],
+        1
+    );
+    assert_eq!(changed(&[]), (text.clone(), true));
+    // A profile change.
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"npx vitest run\"\n",
+    );
+    let text = fresh(&[]);
+    assert!(text.contains("run: npx vitest run"), "{text}");
+    // An edit of a tracked file.
+    write(
+        &repo,
+        "src/cart.ts",
+        "import { format } from './money';\nexport const show = () => format(2);\n",
+    );
+    let text = fresh(&[]);
+    assert!(text.starts_with("2 files changed against HEAD"), "{text}");
+    // A new untracked file.
+    write(&repo, "src/fresh.ts", "export const fresh = 1;\n");
+    let text = fresh(&[]);
+    assert!(text.starts_with("3 files changed against HEAD"), "{text}");
+    // A commit moves `HEAD`; the view stays the same.
+    git(&repo, &["branch", "base"]);
+    let base = fresh(&["--base", "base"]);
+    assert!(base.starts_with("3 files changed against base"), "{base}");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    assert_eq!(fresh(&[]), "nothing changed against HEAD\n");
+    // The base's answer was kept under the old `HEAD`: worked out again, the same.
+    assert_eq!(fresh(&["--base", "base"]), base);
+    // A moved base.
+    git(&repo, &["branch", "-f", "base", "HEAD"]);
+    assert_eq!(fresh(&["--base", "base"]), "nothing changed against base\n");
+    let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
+    assert!(
+        ledger.contains(&format!("| impact | {} |", calls.get())),
+        "{ledger}"
+    );
+}
+
 /// A class is changed only when its own lines outside its methods changed: a change inside a
 /// method, or a method added, reports the method alone; a new field reports the class.
 #[test]

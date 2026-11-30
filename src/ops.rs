@@ -53,6 +53,9 @@ const UNFOLLOWABLE: &str =
 /// The most repos the error for a folder holding several served repos names.
 const NAMED: usize = 8;
 
+/// The most finished `impact --changed` answers kept, over all worktrees (decision 0055).
+const CHANGED_ANSWERS: usize = 8;
+
 pub struct Ops {
     home: PathBuf,
     /// Opened on the first request, so a daemon that lost the race to bind its socket never
@@ -177,6 +180,21 @@ pub(crate) struct Inner {
     /// Per worktree root: its code files for `hint` and `brief`, with the key of the `Cached`
     /// entry they were worked out under.
     codes: HashMap<String, (u64, Arc<crate::hint::Code>)>,
+    /// The last `CHANGED_ANSWERS` finished `impact --changed` answers, most recently used last.
+    changed: Vec<(ChangedKey, Value)>,
+}
+
+/// What decides an `impact --changed` answer (decision 0055): the worktree, its `Cached` key
+/// after the call's own refresh (its profile, and every path of its view with its content and
+/// indexed state), `HEAD`'s commit, the base's commit, and the call's options.
+#[derive(PartialEq)]
+struct ChangedKey {
+    root: String,
+    view: u64,
+    head: Option<String>,
+    base: Option<String>,
+    target: crate::impact::Target,
+    json: bool,
 }
 
 /// A worktree's profile and modules, and what they were worked out from.
@@ -887,16 +905,28 @@ impl Ops {
                 let t: crate::impact::Target = serde_json::from_value(params)?;
                 // The uncommitted change is asked about right after an edit: no window, and its
                 // new files are looked for.
-                let (repo, _) = if t.target.trim() == crate::impact::CHANGED {
+                let changed = t.target.trim() == crate::impact::CHANGED;
+                let (repo, _) = if changed {
                     inner.setup_walked(home, &checkout)?
                 } else {
                     inner.setup(home, &checkout, Some(self.window))?
                 };
                 inner.prune_later(&checkout);
+                // The same question about the same state gets the answer worked out for it
+                // last time (decision 0055).
+                let key = changed
+                    .then(|| inner.changed_key(&checkout, &t, json))
+                    .flatten();
+                let mut lap = crate::trace::Lap::start();
+                if let Some(answer) = key.as_ref().and_then(|k| inner.changed_answer(k)) {
+                    crate::trace::add("cached", 1);
+                    lap.lap("changed");
+                    return Ok(answer);
+                }
                 let graphs = inner.graphs(&checkout)?;
                 let store = &inner.store;
-                if json {
-                    return crate::impact::changed_json(
+                let answer = if json {
+                    crate::impact::changed_json(
                         store,
                         &checkout,
                         &repo,
@@ -904,16 +934,23 @@ impl Ops {
                         &graphs.import,
                         &mut || graphs.symbols(store, &checkout),
                         &t,
-                    );
+                    )?
+                } else {
+                    Value::String(crate::impact::impact_with(
+                        store,
+                        &checkout,
+                        &repo,
+                        &graphs.import,
+                        &mut || graphs.symbols(store, &checkout),
+                        &t,
+                    )?)
+                };
+                if let Some(key) = key {
+                    crate::trace::add("cached", 0);
+                    lap.lap("changed");
+                    inner.keep_changed(key, answer.clone());
                 }
-                crate::impact::impact_with(
-                    store,
-                    &checkout,
-                    &repo,
-                    &graphs.import,
-                    &mut || graphs.symbols(store, &checkout),
-                    &t,
-                )?
+                return Ok(answer);
             }
             _ => bail!("unknown method {method}"),
         };
@@ -940,7 +977,49 @@ impl Inner {
             next_key: 1,
             indexed_at: HashMap::new(),
             codes: HashMap::new(),
+            changed: Vec::new(),
         })
+    }
+
+    /// The key of the worktree's `impact --changed` answer to `t` now. Call after its refresh.
+    /// `None` when `HEAD` or the base cannot be read: the answer is then worked out, and says
+    /// why.
+    fn changed_key(
+        &self,
+        checkout: &Checkout,
+        t: &crate::impact::Target,
+        json: bool,
+    ) -> Option<ChangedKey> {
+        let view = self.repos.get(&checkout.root)?.key;
+        let (head, base) = git::commit_ids(checkout, t.base.as_deref()).ok()?;
+        Some(ChangedKey {
+            root: checkout.root.clone(),
+            view,
+            head,
+            base,
+            target: t.clone(),
+            json,
+        })
+    }
+
+    /// The `impact --changed` answer kept under `key`, now the most recently used.
+    fn changed_answer(&mut self, key: &ChangedKey) -> Option<Value> {
+        let i = self.changed.iter().position(|(k, _)| k == key)?;
+        let entry = self.changed.remove(i);
+        let answer = entry.1.clone();
+        self.changed.push(entry);
+        Some(answer)
+    }
+
+    /// Keeps `answer` under `key`, in place of the worktree's answer to the same options in an
+    /// earlier state, and drops the least recently used past `CHANGED_ANSWERS`.
+    fn keep_changed(&mut self, key: ChangedKey, answer: Value) {
+        self.changed
+            .retain(|(k, _)| k.root != key.root || k.target != key.target || k.json != key.json);
+        self.changed.push((key, answer));
+        if self.changed.len() > CHANGED_ANSWERS {
+            self.changed.remove(0);
+        }
     }
 
     /// What is kept for the worktree's graphs under its current `Cached` key, with the import
@@ -996,6 +1075,7 @@ impl Inner {
         self.graphs.forget(root);
         self.indexed_at.remove(root);
         self.codes.remove(root);
+        self.changed.retain(|(k, _)| k.root != root);
     }
 
     /// Removes the worktree's view from the store and forgets it in memory, and out of the

@@ -25,7 +25,7 @@ const MAX_TESTS: usize = 20;
 /// Most defining files shown for a symbol.
 const MAX_DEFINERS: usize = 5;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub target: String,
     #[serde(default)]

@@ -1420,6 +1420,61 @@ fn impact_changed_timing() {
     println!("impact --changed: median {ms:.1} ms");
 }
 
+/// Decision 0055: `impact --changed` on the corpus of `timing_corpus` with 2,000 files changed,
+/// as text, as JSON and as JSON against a base: the first call, then the median of repeated
+/// calls with nothing changed, and how long the answer takes to turn into the line the daemon
+/// writes. Prints the daemon's trace lines of the calls.
+#[test]
+#[ignore]
+fn impact_changed_repeat_timing() {
+    // SAFETY: an ignored test run on its own; nothing else reads the environment meanwhile.
+    unsafe {
+        std::env::set_var("BEACON_REFRESH_MS", "600000");
+        std::env::set_var("BEACON_TRACE", "1");
+    }
+    let (_dir, repo, home) = timing_corpus("changed_repeat");
+    let ops = Ops::open(&home).unwrap();
+    ask(&ops, &repo, "index", json!({}));
+    for i in (0..10_000).step_by(5) {
+        let full = repo.join(format!("src/d{}/f{i}.ts", i / 100));
+        let text = std::fs::read_to_string(&full).unwrap();
+        std::fs::write(
+            &full,
+            text.replacen("return local +", "return 1 + local +", 1),
+        )
+        .unwrap();
+    }
+    ask(&ops, &repo, "index", json!({}));
+    for (what, params) in [
+        ("text", json!({"target": "--changed"})),
+        ("json", json!({"target": "--changed", "json": true})),
+        (
+            "json --base HEAD",
+            json!({"target": "--changed", "json": true, "base": "HEAD"}),
+        ),
+    ] {
+        let call = || ask(&ops, &repo, "impact", params.clone());
+        let start = Instant::now();
+        let out = call();
+        let first = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let line = out.to_string();
+        let write = start.elapsed().as_secs_f64() * 1000.0;
+        let repeat = median_ms(5, || {
+            call();
+        });
+        println!(
+            "{what}: first {first:.1} ms, repeated median {repeat:.1} ms, answer {} bytes \
+             serialized in {write:.1} ms",
+            line.len()
+        );
+    }
+    let log = std::fs::read_to_string(home.join("daemon.log")).unwrap();
+    for l in log.lines().filter(|l| l.contains(" trace impact ")) {
+        println!("{}", l.split_once(" trace ").unwrap().1);
+    }
+}
+
 // --- The second audit: graphs follow the indexed state, and what is kept with them ---
 
 /// `src/a.ts` defines `alpha`; `src/b.ts` and `src/secret/c.ts` use it, and `c.ts` also
