@@ -412,10 +412,10 @@ pub(crate) struct Graphs {
 }
 
 impl Graphs {
-    /// The symbol graph, built on first need; kept only when no read of a view file missed
-    /// while it was built (audit 20 N1). `store` is a snapshot at the key these graphs were
-    /// built for (decision 0062): any snapshot at that key holds the same view, profile and
-    /// indexed state.
+    /// The symbol graph, built on first need; kept only when no read of a view file of the
+    /// worktree missed while it was built (audit 20 N1). `store` is a snapshot at the key these
+    /// graphs were built for (decision 0062): any snapshot at that key holds the same view,
+    /// profile and indexed state.
     pub(crate) fn symbols(
         &self,
         store: &Store,
@@ -425,14 +425,14 @@ impl Graphs {
             return Ok(g.clone());
         }
         let mut lap = crate::trace::Lap::start();
-        let missed = crate::locate::missed_reads();
+        let missed = crate::locate::missed_reads(&checkout.root);
         let g = Arc::new(crate::symgraph::SymbolGraph::build(
             store,
             checkout,
             &self.import,
         )?);
         lap.lap("symbol_graph");
-        if crate::locate::missed_reads() != missed {
+        if crate::locate::missed_reads(&checkout.root) != missed {
             return Ok(g);
         }
         Ok(self.symbols.get_or_init(|| g).clone())
@@ -645,8 +645,9 @@ impl Ops {
     /// built on the snapshot now when there is none, one build at a time per worktree (a call
     /// finding one in progress waits for it, holding no lock, and looks again). A graph is kept
     /// only while the worktree is still at the snapshot's key and counter (decision 0062), and
-    /// only when no read of a view file missed while it was built (a config file rewritten
-    /// since the refresh, or unreadable): it is returned either way (audit 20 N1).
+    /// only when no read of a view file of the worktree missed while it was built (a config
+    /// file rewritten since the refresh, or unreadable): it is returned either way (audit 20
+    /// N1).
     fn graphs(&self, snapshot: &Snapshot, checkout: &Checkout) -> Result<Arc<Graphs>> {
         let root = &checkout.root;
         loop {
@@ -661,13 +662,13 @@ impl Ops {
             }
             let _flight = self.building.start(root);
             drop(held);
-            let missed = crate::locate::missed_reads();
+            let missed = crate::locate::missed_reads(root);
             let graphs = Arc::new(Graphs {
                 import: crate::impact::Graph::build(snapshot, checkout)?,
                 symbols: OnceLock::new(),
                 modules: OnceLock::new(),
             });
-            if crate::locate::missed_reads() == missed {
+            if crate::locate::missed_reads(root) == missed {
                 self.keep(snapshot, root, |inner| {
                     inner.graphs.put(root, snapshot.key, graphs.clone())
                 })?;
@@ -1570,9 +1571,10 @@ impl Ops {
                         break;
                     }
                 }
-                // A view file read while the answer is worked out that is not the content the
-                // view holds (rewritten since the refresh, or unreadable) moves this count.
-                let missed = crate::locate::missed_reads();
+                // A view file of this worktree read while the answer is worked out that is not
+                // the content the view holds (rewritten since the refresh, or unreadable) moves
+                // this count.
+                let missed = crate::locate::missed_reads(&checkout.root);
                 let graphs = self.graphs(&snapshot, &checkout)?;
                 let store: &Store = &snapshot;
                 let mut symbols = || graphs.symbols(store, &checkout);
@@ -1603,10 +1605,11 @@ impl Ops {
                     // an answer against a later commit must not be served under the key of the
                     // earlier one, which a reset can bring back; nor when a view file it read
                     // was rewritten meanwhile, which a later refresh may not see (decision 0055).
-                    // A count moved by another request only leaves this answer unkept; so does
-                    // a worktree no longer at the snapshot's key and counter (decision 0062).
+                    // A count moved by another request in this worktree only leaves this answer
+                    // unkept; so does a worktree no longer at the snapshot's key and counter
+                    // (decision 0062).
                     let ids = git::commit_ids(&checkout, t.base.as_deref());
-                    if crate::locate::missed_reads() == missed
+                    if crate::locate::missed_reads(&checkout.root) == missed
                         && matches!(ids, Ok((head, base)) if head == key.head && base == key.base)
                     {
                         let text = match &answer {
@@ -2945,6 +2948,69 @@ mod tests {
         assert_eq!(changed(), ["a", "c"]);
         drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decisions 0055 and 0062: a read of a view file that misses in another worktree, made
+    /// while an `impact --changed` answer is worked out, leaves that answer kept; the other
+    /// worktree's answer, resting on its own missed read, is not.
+    #[test]
+    fn a_missed_read_in_another_worktree_leaves_a_changed_answer_kept() {
+        let head = "export function a() {\n  return 1;\n}\n";
+        let edited = head.replace("return 1;", "return 10;");
+        let (dir_a, a) = repo_with("missed-elsewhere-a", &[("src/a.ts", head)]);
+        let (dir_b, b) = repo_with("missed-elsewhere-b", &[("src/a.ts", head)]);
+        for repo in [&a, &b] {
+            std::fs::write(repo.join("src/a.ts"), &edited).unwrap();
+        }
+        let ops = Ops::open(&dir_a.join("home")).unwrap();
+        ask(&ops, "index", &a, None);
+        ask(&ops, "index", &b, None);
+        let changed = |repo: &Path| -> Vec<String> {
+            let answer = ops
+                .handle(
+                    "impact",
+                    serde_json::json!({"cwd": repo.to_string_lossy(),
+                        "target": crate::impact::CHANGED, "json": true}),
+                )
+                .unwrap();
+            let names = answer["symbols"].as_array().expect("symbols");
+            names
+                .iter()
+                .map(|s| s["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let (slow, other) = std::thread::scope(|s| {
+            // `a`'s answer is held just before it reads its changed file's text.
+            let slow = s.spawn(|| {
+                crate::impact::BEFORE_TEXT.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move |_: &str| {
+                        entered_tx.send(()).unwrap();
+                        go_rx.recv_timeout(PATIENCE).unwrap();
+                    }))
+                });
+                changed(&a)
+            });
+            entered.recv_timeout(PATIENCE).expect("the answer began");
+            // Meanwhile `b`'s changed file is rewritten after its refresh, before it is read.
+            let rewritten = b.join("src/a.ts");
+            crate::impact::BEFORE_TEXT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |_: &str| {
+                    std::fs::write(&rewritten, "export function z() {}\n").unwrap()
+                }))
+            });
+            let other = changed(&b);
+            go.send(()).unwrap();
+            (slow.join().unwrap(), other)
+        });
+        assert_eq!(slow, ["a"]);
+        assert_eq!(other, ["a"]);
+        // `a`'s answer only: `b`'s read missed.
+        assert_eq!(kept(&ops).1, 1);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     /// Decision 0062: a repo removed or paused while an answer about it runs on its snapshot:

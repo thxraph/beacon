@@ -9,9 +9,9 @@ use crate::store::{self, File, Store, StoredSymbol};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,13 +72,15 @@ pub(crate) fn file_text(reader: &Reader, f: &File) -> Result<Option<String>> {
 }
 
 /// Reads through [`file_text_in`] that did not give the view's content (an overlay file changed
-/// or gone, or a read that failed), in this process. An answer worked out while it moved may
-/// rest on such a read and is not kept (decision 0055).
-static MISSED_READS: AtomicU64 = AtomicU64::new(0);
+/// or gone, or a read that failed), in this process, by the root of the worktree read, whatever
+/// thread read it. An answer about a worktree worked out while its count moved may rest on such
+/// a read and is not kept (decision 0055); a miss in another worktree leaves it (decision 0062).
+static MISSED_READS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
-/// The count of [`MISSED_READS`] so far.
-pub(crate) fn missed_reads() -> u64 {
-    MISSED_READS.load(AtomicOrdering::Relaxed)
+/// The count of [`MISSED_READS`] so far in the worktree `root`.
+pub(crate) fn missed_reads(root: &str) -> u64 {
+    let counts = MISSED_READS.lock().unwrap_or_else(|e| e.into_inner());
+    counts.get(Path::new(root)).copied().unwrap_or(0)
 }
 
 /// Like [`file_text`], for reading many: `worktree` keeps what an overlay file is read through
@@ -90,7 +92,8 @@ pub(crate) fn file_text_in<'r>(
 ) -> Result<Option<String>> {
     let text = view_text(reader, worktree, f);
     if !matches!(text, Ok(Some(_))) {
-        MISSED_READS.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut counts = MISSED_READS.lock().unwrap_or_else(|e| e.into_inner());
+        *counts.entry(reader.root().to_path_buf()).or_default() += 1;
     }
     text
 }

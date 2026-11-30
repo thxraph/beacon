@@ -743,22 +743,6 @@ impl<T> Default for Cache<T> {
 }
 
 impl<T> Cache<T> {
-    /// The graph of `root` built from `view`, built now if there is none or it is of another
-    /// view; keeps at most `KEEP`, dropping the least recently used.
-    pub fn get(
-        &mut self,
-        root: &str,
-        view: u64,
-        build: impl FnOnce() -> Result<T>,
-    ) -> Result<Arc<T>> {
-        if let Some(g) = self.peek(root, view) {
-            return Ok(g);
-        }
-        let g = Arc::new(build()?);
-        self.put(root, view, g.clone());
-        Ok(g)
-    }
-
     /// The graph of `root` built from `view`, now the most recently used, if there is one.
     pub fn peek(&mut self, root: &str, view: u64) -> Option<Arc<T>> {
         let i = self
