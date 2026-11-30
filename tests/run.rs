@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -31,10 +33,7 @@ fn fixture() -> &'static str {
 
 /// A fresh Beacon home for one test.
 fn home(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("beacon-run-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    common::folder("run", name).0
 }
 
 /// Runs `beacon run <before> -- <command>` with the given home.
@@ -285,15 +284,22 @@ fn a_background_process_left_holding_the_pipes_does_not_hang_the_run() {
     // Into a file, not a pipe: on Windows the sleeper inherits every inheritable
     // handle, so a pipe of ours would stay open for its 20 s whatever `run` does.
     let answer = home.join("answer.txt");
-    let start = std::time::Instant::now();
+    let pid_file = home.join("sleeper.pid");
     let status = Command::new(env!("CARGO_BIN_EXE_beacon"))
         .args(["run", "--", fixture(), "--out", "2", "--spawn-sleeper"])
+        .args(["--pid-file", pid_file.to_str().unwrap()])
         .current_dir(&home)
         .env("BEACON_HOME", &home)
         .stdout(std::fs::File::create(&answer).unwrap())
         .status()
         .unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_secs(12));
+    // The run ended while the sleeper still held the pipes: it did not wait for it. (A clock
+    // here counted the cargo build of the fixture, which waits on other builds under load.)
+    let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+    assert!(
+        beacon::daemon::spawn::is_alive(pid),
+        "the run waited for the sleeper {pid} to end"
+    );
     assert_eq!(status.code(), Some(0));
     let stdout = std::fs::read_to_string(&answer).unwrap();
     assert!(stdout.ends_with(&out_lines(1..=2)), "{stdout}");
@@ -482,6 +488,8 @@ fn vitest_failures_are_one_entry_per_test_without_preamble_or_summary() {
 fn the_timeout_ends_the_command_and_what_it_started() {
     let home = home("json_timeout");
     let pid_file = home.join("sleeper.pid");
+    // Built before the clock starts: under load the build waits on other builds.
+    fixture();
     let start = std::time::Instant::now();
     let (code, v) = run_json(
         &home,
@@ -496,22 +504,27 @@ fn the_timeout_ends_the_command_and_what_it_started() {
             "30000",
         ],
     );
-    assert!(start.elapsed() < std::time::Duration::from_secs(12));
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["timed_out"], true);
     assert_eq!(v["exit_code"], Value::Null);
     assert!(v["duration_ms"].as_u64().unwrap() >= 2000, "{v}");
     assert_eq!(v["tail"], "out 00001\nout 00002\n");
-    // The process the command started is gone too.
+    // The process the command started is gone too, seen gone before its own 20 s could have
+    // run out (it started after `start`; 2 s spare for this loop): the timeout ended it, and
+    // the run did not wait for the command's 30 s either.
     let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while beacon::daemon::spawn::is_alive(pid) && std::time::Instant::now() < deadline {
+    let deadline = start + std::time::Duration::from_secs(18);
+    let ended = loop {
+        let now = std::time::Instant::now();
+        if !beacon::daemon::spawn::is_alive(pid) {
+            break now < deadline;
+        }
+        if now >= deadline {
+            break false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(
-        !beacon::daemon::spawn::is_alive(pid),
-        "sleeper {pid} still runs"
-    );
+    };
+    assert!(ended, "sleeper {pid} was not ended by the timeout");
 
     // The text answer says so and exits 124.
     let (out, stdout) = run_fixture(&home, &["--timeout", "1"], &["--sleep-ms", "30000"]);

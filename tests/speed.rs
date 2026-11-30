@@ -322,6 +322,132 @@ fn trace_of_locate_in_one_repo_while_another_indexes() {
     }
 }
 
+/// The median, 90th percentile and largest of `times` (milliseconds), as one line.
+fn spread(times: &mut [f64]) -> String {
+    times.sort_by(f64::total_cmp);
+    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+    format!(
+        "{} calls, median {:.1} ms, 90th percentile {:.1} ms, max {:.1} ms",
+        times.len(),
+        at(0.5),
+        at(0.9),
+        at(1.0)
+    )
+}
+
+/// Calls `method` with `params` on a client of its own until `done` is set, every `pause`
+/// milliseconds, and returns each call's time as the client saw it.
+fn beside(
+    home: &Path,
+    method: &'static str,
+    params: serde_json::Value,
+    pause: u64,
+    done: &std::sync::atomic::AtomicBool,
+) -> Vec<f64> {
+    let mut c = Client::connect_existing(home).unwrap().unwrap();
+    let mut times = Vec::new();
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        let t = Instant::now();
+        c.call(method, params.clone()).unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        std::thread::sleep(std::time::Duration::from_millis(pause));
+    }
+    times
+}
+
+/// Decision 0062: on the repo of `trace_of_locate_and_sync_on_10000_files`, how long `locate`
+/// calls take when several connections ask at once, and how long `locate` calls and the
+/// pre-tool hook's outline lookups (`hint` for a read) take beside `impact --changed` calls,
+/// each after an edit, as the client saw them.
+#[test]
+#[ignore]
+fn trace_of_answers_side_by_side() {
+    let (repo, home) = large_repo("side");
+    let _guard = Guard(home.clone());
+    let mut c = start(&repo, &home, &[]);
+    let cwd = repo.to_string_lossy().into_owned();
+    let queries = [
+        "renderCart1234",
+        "ItemShape77",
+        "renderCart",
+        "Payment",
+        "updateStatus",
+        "load invoice",
+        "customer payment total",
+        "render cart item",
+        "order status update",
+        "fetch customer address",
+    ];
+    for q in queries {
+        c.call("locate", json!({"cwd": cwd, "text": q})).unwrap();
+    }
+    let mut alone = Vec::new();
+    for _ in 0..3 {
+        for q in queries {
+            let t = Instant::now();
+            c.call("locate", json!({"cwd": cwd, "text": q})).unwrap();
+            alone.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    println!("locate, one connection: {}", spread(&mut alone));
+    for n in [4, 8] {
+        let started = Instant::now();
+        let mut together: Vec<f64> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..n)
+                .map(|k| {
+                    let (home, cwd) = (&home, &cwd);
+                    s.spawn(move || {
+                        let mut c = Client::connect_existing(home).unwrap().unwrap();
+                        let mut times = Vec::new();
+                        for i in 0..30 {
+                            let q = queries[(i + k) % queries.len()];
+                            let t = Instant::now();
+                            c.call("locate", json!({"cwd": cwd, "text": q})).unwrap();
+                            times.push(t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        times
+                    })
+                })
+                .collect();
+            calls.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        println!(
+            "locate, {n} connections at once: {}; {:.1} s in all",
+            spread(&mut together),
+            started.elapsed().as_secs_f64()
+        );
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let file = "src/modules/billing/part0/file0.ts";
+    let hint = json!({"cwd": cwd, "path": "src/modules/orders/part0/file1.ts",
+        "session": "speed", "agent": "", "tool": "Read", "wait_ms": 150});
+    let (mut changed, mut located, mut hinted) = std::thread::scope(|s| {
+        let located = s.spawn(|| {
+            beside(
+                &home,
+                "locate",
+                json!({"cwd": cwd, "text": "Payment"}),
+                20,
+                &done,
+            )
+        });
+        let hinted = s.spawn(|| beside(&home, "hint", hint.clone(), 20, &done));
+        let mut changed = Vec::new();
+        for k in 0..8 {
+            write(&repo, file, &format!("{}// edit {k}\n", ts_file(0)));
+            let t = Instant::now();
+            c.call("impact", json!({"cwd": cwd, "target": "--changed"}))
+                .unwrap();
+            changed.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        (changed, located.join().unwrap(), hinted.join().unwrap())
+    });
+    println!("impact --changed after an edit: {}", spread(&mut changed));
+    println!("locate beside it: {}", spread(&mut located));
+    println!("hint for a read beside it: {}", spread(&mut hinted));
+}
+
 /// A fresh folder holding `repo/` with the files of `trace_of_locate_and_sync_on_10000_files`
 /// committed, and the path of its Beacon home.
 fn large_repo(name: &str) -> (PathBuf, PathBuf) {

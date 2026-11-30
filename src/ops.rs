@@ -57,6 +57,10 @@ const NAMED: usize = 8;
 /// The most finished `impact --changed` answers kept, over all worktrees (decision 0055).
 const CHANGED_ANSWERS: usize = 32;
 
+/// The most idle read connections kept for the next answers (decision 0062); more are opened
+/// while more answers run at once, and closed when they end.
+const READERS: usize = 8;
+
 pub struct Ops {
     home: PathBuf,
     /// Opened on the first request, so a daemon that lost the race to bind its socket never
@@ -91,6 +95,47 @@ pub struct Ops {
     later: Arc<Later>,
     /// The worktrees being refreshed now.
     flights: Flights,
+    /// The worktrees whose import graph an answer is building now (decision 0062).
+    building: Flights,
+    /// The worktrees whose `impact --changed` answer an answer is working out now.
+    changing: Flights,
+    /// The idle read connections answers take their snapshots on (decision 0062). Its lock is
+    /// held only to take or give back one.
+    readers: Mutex<Vec<rusqlite::Connection>>,
+}
+
+/// An answer's view of the store (decision 0062): a read connection in one read transaction,
+/// begun while the store's lock was held (`Ops::release`), so it reads the state the counters
+/// it keeps describe, and answered from with the lock released, beside other answers and the
+/// writer. Dropping it ends the transaction and gives the connection back.
+pub(crate) struct Snapshot<'a> {
+    readers: &'a Mutex<Vec<rusqlite::Connection>>,
+    store: Option<Store>,
+    /// The worktree's `Cached` key and change counter as the snapshot began: what the answer
+    /// works out is kept under that key only while both are still the worktree's.
+    key: u64,
+    generation: u64,
+    /// When the worktree's last walk for untracked files began, as the snapshot began.
+    walked: Option<(Instant, i64)>,
+}
+
+impl Deref for Snapshot<'_> {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        self.store.as_ref().expect("held until dropped")
+    }
+}
+
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.store.take().and_then(Store::end_snapshot) {
+            let mut idle = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < READERS {
+                idle.push(conn);
+            }
+        }
+    }
 }
 
 /// How a call brings its worktree up to date before it answers.
@@ -220,6 +265,10 @@ thread_local! {
     /// without the store's lock.
     static BEFORE_SCAN: std::cell::RefCell<Option<ScanHook>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests only: run on this thread with the worktree's root (empty for a snapshot of no
+    /// worktree) when an answer's snapshot has begun, the store's lock released.
+    static BEFORE_ANSWER: std::cell::RefCell<Option<ScanHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The worktrees `Ops::refresh_queued` brings up to date after the answers: the ones the
@@ -286,8 +335,8 @@ pub(crate) struct Inner {
     touches: Option<State>,
     /// When this daemon last pruned the store.
     pruned: Option<Instant>,
-    /// Per worktree root: its parsed schema source.
-    schemas: crate::schema::Cache,
+    /// Per worktree root: its parsed schema source, shared with the answers that use it.
+    schemas: Arc<crate::schema::Cache>,
     /// The graphs of the last few worktrees asked about, each with the key of the `Cached`
     /// entry it was built under.
     graphs: crate::symgraph::Cache<Graphs>,
@@ -363,8 +412,10 @@ pub(crate) struct Graphs {
 }
 
 impl Graphs {
-    /// The symbol graph, built on first need; kept only when no read of a view file missed
-    /// while it was built (audit 20 N1).
+    /// The symbol graph, built on first need; kept only when no read of a view file of the
+    /// worktree missed while it was built (audit 20 N1). `store` is a snapshot at the key these
+    /// graphs were built for (decision 0062): any snapshot at that key holds the same view,
+    /// profile and indexed state.
     pub(crate) fn symbols(
         &self,
         store: &Store,
@@ -374,14 +425,14 @@ impl Graphs {
             return Ok(g.clone());
         }
         let mut lap = crate::trace::Lap::start();
-        let missed = crate::locate::missed_reads();
+        let missed = crate::locate::missed_reads(&checkout.root);
         let g = Arc::new(crate::symgraph::SymbolGraph::build(
             store,
             checkout,
             &self.import,
         )?);
         lap.lap("symbol_graph");
-        if crate::locate::missed_reads() != missed {
+        if crate::locate::missed_reads(&checkout.root) != missed {
             return Ok(g);
         }
         Ok(self.symbols.get_or_init(|| g).clone())
@@ -421,6 +472,9 @@ impl Ops {
             gate: Default::default(),
             later: Default::default(),
             flights: Default::default(),
+            building: Default::default(),
+            changing: Default::default(),
+            readers: Mutex::new(Vec::new()),
         })
     }
 
@@ -501,8 +555,9 @@ impl Ops {
         }
     }
 
-    /// The store and the in-memory caches, locked, with `index.db` opened if needed; the
-    /// trace's `lock` is the wait for the lock and the opening.
+    /// The store and the in-memory caches, locked, with `index.db` opened if needed and the
+    /// overlay stats answers found stale dropped; the trace's `lock` is the wait for the lock
+    /// and the opening.
     fn lock_inner(&self) -> Result<Held<'_>> {
         let mut lap = crate::trace::Lap::start();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -514,10 +569,112 @@ impl Ops {
             )?);
         }
         lap.lap("lock");
-        Ok(Held {
+        let held = Held {
             guard,
             since: Instant::now(),
-        })
+        };
+        held.store.drop_stale_stats()?;
+        Ok(held)
+    }
+
+    /// Begins a snapshot of the store for an answer about the worktree `root` (empty for none)
+    /// on a read connection, then releases the store's lock: no write commits between the
+    /// snapshot and the counters and keys it keeps (decision 0062).
+    fn release<'a>(&'a self, held: Held<'a>, root: &str) -> Result<Snapshot<'a>> {
+        let idle = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let conn = match idle {
+            Some(conn) => conn,
+            None => Store::read_connection(&self.home.join("index.db"))?,
+        };
+        let store = held.store.snapshot(conn)?;
+        let id = held.store.worktree_id(root)?;
+        let snapshot = Snapshot {
+            readers: &self.readers,
+            store: Some(store),
+            key: held.cached(root).map_or(0, |c| c.key),
+            generation: id.map_or(0, |id| held.store.generation(id)),
+            walked: held.worktrees.get(root).and_then(|w| w.walked),
+        };
+        drop(held);
+        #[cfg(test)]
+        BEFORE_ANSWER.with(|h| {
+            if let Some(h) = h.borrow_mut().as_mut() {
+                h(root)
+            }
+        });
+        Ok(snapshot)
+    }
+
+    /// The worktree's profile and modules and a snapshot for the answer, after bringing it up
+    /// to date as `how` asks (`setup`), the store's lock released; with `prune`, the worktree
+    /// is queued for the cleanup when it is due.
+    fn answer_setup(
+        &self,
+        checkout: &Checkout,
+        how: Fresh,
+        prune: bool,
+    ) -> Result<(Snapshot<'_>, Arc<Repo>)> {
+        let (held, repo, _) = self.setup(checkout, how)?;
+        if prune {
+            held.prune_later(checkout);
+        }
+        Ok((self.release(held, &checkout.root)?, repo))
+    }
+
+    /// Runs `f` on a snapshot of the store, for an answer about no one worktree.
+    pub(crate) fn with_snapshot<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let held = self.lock_inner()?;
+        let snapshot = self.release(held, "")?;
+        f(&snapshot)
+    }
+
+    /// Runs `keep` with the store's lock held when the worktree `root` is still at the key and
+    /// counter `snapshot` began at, so what was worked out from the snapshot is kept only under
+    /// the state it describes (decision 0062).
+    fn keep(&self, snapshot: &Snapshot, root: &str, keep: impl FnOnce(&mut Inner)) -> Result<()> {
+        let mut held = self.lock_inner()?;
+        if held.cached(root).is_some_and(|c| c.key == snapshot.key)
+            && held.generation(root)? == snapshot.generation
+        {
+            keep(&mut held);
+        }
+        Ok(())
+    }
+
+    /// What is kept for the worktree's graphs under the snapshot's key, with the import graph
+    /// built on the snapshot now when there is none, one build at a time per worktree (a call
+    /// finding one in progress waits for it, holding no lock, and looks again). A graph is kept
+    /// only while the worktree is still at the snapshot's key and counter (decision 0062), and
+    /// only when no read of a view file of the worktree missed while it was built (a config
+    /// file rewritten since the refresh, or unreadable): it is returned either way (audit 20
+    /// N1).
+    fn graphs(&self, snapshot: &Snapshot, checkout: &Checkout) -> Result<Arc<Graphs>> {
+        let root = &checkout.root;
+        loop {
+            let mut held = self.lock_inner()?;
+            if let Some(g) = held.graphs.peek(root, snapshot.key) {
+                return Ok(g);
+            }
+            if self.building.running(root) {
+                drop(held);
+                self.building.wait(root);
+                continue;
+            }
+            let _flight = self.building.start(root);
+            drop(held);
+            let missed = crate::locate::missed_reads(root);
+            let graphs = Arc::new(Graphs {
+                import: crate::impact::Graph::build(snapshot, checkout)?,
+                symbols: OnceLock::new(),
+                modules: OnceLock::new(),
+            });
+            if crate::locate::missed_reads(root) == missed {
+                self.keep(snapshot, root, |inner| {
+                    inner.graphs.put(root, snapshot.key, graphs.clone())
+                })?;
+            }
+            return Ok(graphs);
+        }
     }
 
     /// Runs `f` on the store and the in-memory caches, opening `index.db` if needed.
@@ -1000,46 +1157,71 @@ impl Ops {
         )?))
     }
 
-    /// Runs `f` on the worktree's store, profile and modules, what is kept for its graphs and
-    /// its symbol graph, after refreshing it as the tools do.
+    /// Runs `f` on a snapshot of the worktree's store, its profile and modules, what is kept for
+    /// its graphs and its symbol graph, after refreshing it as the tools do.
     pub(crate) fn with_graphs<T>(
         &self,
         checkout: &Checkout,
         f: impl FnOnce(&Store, &Repo, &Graphs, &crate::symgraph::SymbolGraph) -> Result<T>,
     ) -> Result<T> {
-        let (mut held, repo, _) = self.setup(checkout, Fresh::every(self.window))?;
-        held.prune_later(checkout);
-        let graphs = held.graphs(checkout)?;
-        let symbols = graphs.symbols(&held.store, checkout)?;
-        f(&held.store, &repo, &graphs, &symbols)
+        let (snapshot, repo) = self.answer_setup(checkout, Fresh::every(self.window), true)?;
+        let graphs = self.graphs(&snapshot, checkout)?;
+        let symbols = graphs.symbols(&snapshot, checkout)?;
+        f(&snapshot, &repo, &graphs, &symbols)
     }
 
-    /// Runs `f` on the worktree's store, its profile and modules and its code files (`None`
-    /// when it was never synced); with `refresh`, after refreshing it as the tools do.
+    /// Runs `f` on a snapshot of the worktree's store, its profile and modules and, with
+    /// `code`, its code files (`None` when it was never synced, or not asked for); with
+    /// `refresh`, after refreshing it as the tools do. The code files are worked out on the
+    /// snapshot when none are kept for its key, and kept only while the worktree is still at
+    /// that key and counter (decision 0062).
     pub(crate) fn with_code<T>(
         &self,
         checkout: &Checkout,
         refresh: bool,
+        code: bool,
         f: impl FnOnce(&Store, &Repo, Option<&crate::hint::Code>) -> Result<T>,
     ) -> Result<T> {
         let how = match refresh {
             true => Fresh::every(self.window),
             false => Fresh::default(),
         };
-        let (mut held, repo, _) = self.setup(checkout, how)?;
-        let code = held.code(checkout, &repo)?;
-        f(&held.store, &repo, code.as_deref())
+        let root = &checkout.root;
+        let (held, repo, _) = self.setup(checkout, how)?;
+        let key = held.cached(root).map_or(0, |c| c.key);
+        let kept = held
+            .worktrees
+            .get(root)
+            .and_then(|w| w.code.clone())
+            .filter(|(k, _)| *k == key)
+            .map(|(_, code)| code);
+        let snapshot = self.release(held, root)?;
+        let code = match kept {
+            _ if !code => None,
+            Some(code) => Some(code),
+            None => match snapshot.worktree_id(root)? {
+                None => None,
+                Some(id) => {
+                    let code = Arc::new(crate::hint::Code::of(&snapshot, id, &repo)?);
+                    self.keep(&snapshot, root, |inner| {
+                        inner.worktree(root).code = Some((snapshot.key, code.clone()))
+                    })?;
+                    Some(code)
+                }
+            },
+        };
+        f(&snapshot, &repo, code.as_deref())
     }
 
-    /// Runs `f` on the worktree's store and its profile and modules after refreshing it now,
-    /// whatever the refresh window, with the walk for untracked files.
+    /// Runs `f` on a snapshot of the worktree's store and its profile and modules after
+    /// refreshing it now, whatever the refresh window, with the walk for untracked files.
     pub(crate) fn with_fresh_repo<T>(
         &self,
         checkout: &Checkout,
         f: impl FnOnce(&Store, &Repo) -> Result<T>,
     ) -> Result<T> {
-        let (held, repo, _) = self.setup(checkout, Fresh::WALKED)?;
-        f(&held.store, &repo)
+        let (snapshot, repo) = self.answer_setup(checkout, Fresh::WALKED, false)?;
+        f(&snapshot, &repo)
     }
 
     /// Runs `f` on `<home>/state.db`, opening it if needed.
@@ -1261,7 +1443,7 @@ impl Ops {
                     }
                     let inner = &mut *held;
                     let schema =
-                        crate::schema::offered(&inner.store, &mut inner.schemas, &checkout, &repo)?;
+                        crate::schema::offered(&inner.store, &inner.schemas, &checkout, &repo)?;
                     let pack =
                         self.with_state(|s| crate::pack::offered(s, &checkout, &repo, home))?;
                     offers = serde_json::json!({ "pack": pack, "schema": schema });
@@ -1272,15 +1454,13 @@ impl Ops {
                 return Ok(offers);
             }
             "locate" => {
-                let (held, repo, _) = self.setup(&checkout, window)?;
-                held.prune_later(&checkout);
+                let (snapshot, repo) = self.answer_setup(&checkout, window, true)?;
                 let q = serde_json::from_value(params)?;
-                crate::locate::locate(&held.store, &checkout, &repo, &q)?
+                crate::locate::locate(&snapshot, &checkout, &repo, &q)?
             }
             "read" => {
                 let started = Instant::now();
-                let (mut held, mut repo, _) = self.setup(&checkout, window)?;
-                held.prune_later(&checkout);
+                let (mut snapshot, mut repo) = self.answer_setup(&checkout, window, true)?;
                 let session = params["session"].as_str().unwrap_or(crate::served::CLI);
                 // Set when the call was paired with the pre-tool hook's record (decision 0020).
                 let agent = params["agent"].as_str();
@@ -1297,7 +1477,7 @@ impl Ops {
                     session,
                     agent,
                     again,
-                    &held.store,
+                    &snapshot,
                     &checkout,
                     &repo,
                     &req,
@@ -1307,22 +1487,19 @@ impl Ops {
                 // A target not in the view may be an untracked file made since the last walk:
                 // when one is a regular file on disk written or made after the last walk
                 // began, walk once and answer again if that found anything (decision 0047).
+                // The last walk is the one the snapshot's state came from.
                 let root = Path::new(&checkout.root);
-                let walked = held
-                    .worktrees
-                    .get(&checkout.root)
-                    .and_then(|w| w.walked)
-                    .map(|(_, secs)| secs);
+                let walked = snapshot.walked.map(|(_, secs)| secs);
                 let on_disk = missed.iter().any(|p| {
                     std::fs::symlink_metadata(root.join(p))
                         .is_ok_and(|m| m.is_file() && !walked.is_some_and(|w| before_walk(&m, w)))
                 });
-                if on_disk && !held.walked_since(&checkout.root, started) {
-                    let generation = held.generation(&checkout.root)?;
+                if on_disk && !snapshot.walked.is_some_and(|(at, _)| at >= started) {
+                    let generation = snapshot.generation;
                     crate::trace::add("read_walk", 1);
-                    drop(held);
-                    (held, repo, _) = self.setup(&checkout, Fresh::WALKED)?;
-                    if held.generation(&checkout.root)? != generation {
+                    drop(snapshot);
+                    (snapshot, repo) = self.answer_setup(&checkout, Fresh::WALKED, false)?;
+                    if snapshot.generation != generation {
                         // What the first answer served is forgotten, so it is served again in
                         // full; what earlier calls served is not (eighth audit W1a), unless a
                         // forget came in meanwhile (second look X1).
@@ -1331,7 +1508,7 @@ impl Ops {
                             session,
                             agent,
                             again,
-                            &held.store,
+                            &snapshot,
                             &checkout,
                             &repo,
                             &req,
@@ -1345,17 +1522,18 @@ impl Ops {
                 text
             }
             "pack" => {
-                let (held, repo, _) = self.setup(&checkout, window)?;
+                let (snapshot, repo) = self.answer_setup(&checkout, window, false)?;
                 let r = serde_json::from_value(params)?;
                 self.with_state(|state| {
-                    crate::pack::pack(&held.store, &checkout, &repo, home, state, &r)
+                    crate::pack::pack(&snapshot, &checkout, &repo, home, state, &r)
                 })?
             }
             "schema" => {
-                let (mut held, repo, _) = self.setup(&checkout, window)?;
+                let (held, repo, _) = self.setup(&checkout, window)?;
+                let schemas = held.schemas.clone();
+                let snapshot = self.release(held, &checkout.root)?;
                 let q = serde_json::from_value(params)?;
-                let inner = &mut *held;
-                crate::schema::schema(&inner.store, &mut inner.schemas, &checkout, &repo, &q)?
+                crate::schema::schema(&snapshot, &schemas, &checkout, &repo, &q)?
             }
             "impact" => {
                 let t: crate::impact::Target = serde_json::from_value(params)?;
@@ -1363,31 +1541,46 @@ impl Ops {
                 // new files are looked for.
                 let changed = t.target.trim() == crate::impact::CHANGED;
                 let how = if changed { Fresh::WALKED } else { window };
-                let (mut held, repo, _) = self.setup(&checkout, how)?;
-                held.prune_later(&checkout);
+                let (snapshot, repo) = self.answer_setup(&checkout, how, true)?;
                 // The same question about the same state gets the answer worked out for it
                 // last time (decision 0055).
                 let key = changed
-                    .then(|| held.changed_key(&checkout, &t, json))
+                    .then(|| changed_key(&checkout, snapshot.key, &t, json))
                     .flatten();
                 let mut lap = crate::trace::Lap::start();
-                if let Some(kept) = key.as_ref().and_then(|k| held.changed_answer(k)) {
-                    // The answer is rebuilt from its text after the store's lock is released.
-                    drop(held);
-                    let answer = if json {
-                        serde_json::from_str(&kept)?
-                    } else {
-                        Value::String(kept.to_string())
-                    };
-                    crate::trace::add("cached", 1);
-                    lap.lap("changed");
-                    return Ok(answer);
+                // One answer worked out at a time per worktree: a call finding one in progress
+                // waits for it, holding no lock, and is served what it kept (decision 0062).
+                let mut _flight = None;
+                if let Some(key) = &key {
+                    loop {
+                        let mut held = self.lock_inner()?;
+                        if let Some(kept) = held.changed_answer(key) {
+                            // The answer is rebuilt from its text after the lock is released.
+                            drop(held);
+                            let answer = if json {
+                                serde_json::from_str(&kept)?
+                            } else {
+                                Value::String(kept.to_string())
+                            };
+                            crate::trace::add("cached", 1);
+                            lap.lap("changed");
+                            return Ok(answer);
+                        }
+                        if self.changing.running(&checkout.root) {
+                            drop(held);
+                            self.changing.wait(&checkout.root);
+                            continue;
+                        }
+                        _flight = Some(self.changing.start(&checkout.root));
+                        break;
+                    }
                 }
-                // A view file read while the answer is worked out that is not the content the
-                // view holds (rewritten since the refresh, or unreadable) moves this count.
-                let missed = crate::locate::missed_reads();
-                let graphs = held.graphs(&checkout)?;
-                let store = &held.store;
+                // A view file of this worktree read while the answer is worked out that is not
+                // the content the view holds (rewritten since the refresh, or unreadable) moves
+                // this count.
+                let missed = crate::locate::missed_reads(&checkout.root);
+                let graphs = self.graphs(&snapshot, &checkout)?;
+                let store: &Store = &snapshot;
                 let mut symbols = || graphs.symbols(store, &checkout);
                 let answer = if json {
                     crate::impact::changed_json(
@@ -1416,16 +1609,20 @@ impl Ops {
                     // an answer against a later commit must not be served under the key of the
                     // earlier one, which a reset can bring back; nor when a view file it read
                     // was rewritten meanwhile, which a later refresh may not see (decision 0055).
-                    // A count moved by another request only leaves this answer unkept.
+                    // A count moved by another request in this worktree only leaves this answer
+                    // unkept; so does a worktree no longer at the snapshot's key and counter
+                    // (decision 0062).
                     let ids = git::commit_ids(&checkout, t.base.as_deref());
-                    if crate::locate::missed_reads() == missed
+                    if crate::locate::missed_reads(&checkout.root) == missed
                         && matches!(ids, Ok((head, base)) if head == key.head && base == key.base)
                     {
                         let text = match &answer {
                             Value::String(s) => Arc::from(s.as_str()),
                             _ => Arc::from(answer.to_string()),
                         };
-                        held.keep_changed(key, text);
+                        self.keep(&snapshot, &checkout.root, |inner| {
+                            inner.keep_changed(key, text)
+                        })?;
                     }
                 }
                 return Ok(answer);
@@ -1434,6 +1631,26 @@ impl Ops {
         };
         Ok(Value::String(text))
     }
+}
+
+/// The key of the worktree's `impact --changed` answer to `t` at the `Cached` key `view` (the
+/// snapshot's, after its refresh). `None` when `HEAD` or the base cannot be read: the answer is
+/// then worked out, and says why.
+fn changed_key(
+    checkout: &Checkout,
+    view: u64,
+    t: &crate::impact::Target,
+    json: bool,
+) -> Option<ChangedKey> {
+    let (head, base) = git::commit_ids(checkout, t.base.as_deref()).ok()?;
+    Some(ChangedKey {
+        root: checkout.root.clone(),
+        view,
+        head,
+        base,
+        target: t.clone(),
+        json,
+    })
 }
 
 impl Inner {
@@ -1445,31 +1662,10 @@ impl Inner {
             later,
             touches: None,
             pruned: None,
-            schemas: Default::default(),
+            schemas: Arc::default(),
             graphs: Default::default(),
             next_key: 1,
             changed: Vec::new(),
-        })
-    }
-
-    /// The key of the worktree's `impact --changed` answer to `t` now. Call after its refresh.
-    /// `None` when `HEAD` or the base cannot be read: the answer is then worked out, and says
-    /// why.
-    fn changed_key(
-        &self,
-        checkout: &Checkout,
-        t: &crate::impact::Target,
-        json: bool,
-    ) -> Option<ChangedKey> {
-        let view = self.cached(&checkout.root)?.key;
-        let (head, base) = git::commit_ids(checkout, t.base.as_deref()).ok()?;
-        Some(ChangedKey {
-            root: checkout.root.clone(),
-            view,
-            head,
-            base,
-            target: t.clone(),
-            json,
         })
     }
 
@@ -1491,47 +1687,6 @@ impl Inner {
         if self.changed.len() > CHANGED_ANSWERS {
             self.changed.remove(0);
         }
-    }
-
-    /// What is kept for the worktree's graphs under its current `Cached` key, with the import
-    /// graph built now when there is none. Call after `setup`. A graph built while a read of a
-    /// view file missed (a config file rewritten since the refresh, or unreadable) is returned
-    /// but not kept, so the next call builds it again (audit 20 N1).
-    fn graphs(&mut self, checkout: &Checkout) -> Result<Arc<Graphs>> {
-        let key = self.cached(&checkout.root).map_or(0, |c| c.key);
-        let missed = crate::locate::missed_reads();
-        let store = &self.store;
-        let graphs = self.graphs.get(&checkout.root, key, || {
-            Ok(Graphs {
-                import: crate::impact::Graph::build(store, checkout)?,
-                symbols: OnceLock::new(),
-                modules: OnceLock::new(),
-            })
-        })?;
-        if crate::locate::missed_reads() != missed {
-            self.graphs.forget(&checkout.root);
-        }
-        Ok(graphs)
-    }
-
-    /// The worktree's code files under its current `Cached` key, worked out now when there are
-    /// none; `None` when it was never synced. Call after `setup`.
-    fn code(&mut self, checkout: &Checkout, repo: &Repo) -> Result<Option<Arc<crate::hint::Code>>> {
-        let key = self.cached(&checkout.root).map_or(0, |c| c.key);
-        if let Some((k, code)) = self
-            .worktrees
-            .get(&checkout.root)
-            .and_then(|w| w.code.as_ref())
-            && *k == key
-        {
-            return Ok(Some(code.clone()));
-        }
-        let Some(id) = self.store.worktree_id(&checkout.root)? else {
-            return Ok(None);
-        };
-        let code = Arc::new(crate::hint::Code::of(&self.store, id, repo)?);
-        self.worktree(&checkout.root).code = Some((key, code.clone()));
-        Ok(Some(code))
     }
 
     /// The change counter of the worktree `root`, 0 when it was never synced (decision 0058).
@@ -1910,8 +2065,9 @@ mod tests {
     /// drops what was kept for it (second audit G12).
     #[test]
     fn import_graphs_are_bounded_and_dropped_by_prune() {
-        let dir = std::env::temp_dir().join(format!("beacon-ops-keep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_folder::fresh(
+            std::env::temp_dir().join(format!("beacon-ops-keep-{}", std::process::id())),
+        );
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         git(&repo, &["init", "-q"]);
@@ -2012,8 +2168,9 @@ mod tests {
 
     /// A fresh folder `beacon-ops-<name>-<pid>` holding `repo/` with `files` committed.
     fn repo_with(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("beacon-ops-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_folder::fresh(
+            std::env::temp_dir().join(format!("beacon-ops-{name}-{}", std::process::id())),
+        );
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);
@@ -2571,8 +2728,10 @@ mod tests {
         let checkout = git::discover(&a).unwrap();
         ops.index(&checkout).unwrap();
         let importers = || -> Vec<String> {
-            let (mut held, _, _) = ops.setup(&checkout, Fresh::default()).unwrap();
-            let graphs = held.graphs(&checkout).unwrap();
+            let (snapshot, _) = ops
+                .answer_setup(&checkout, Fresh::default(), false)
+                .unwrap();
+            let graphs = ops.graphs(&snapshot, &checkout).unwrap();
             graphs
                 .import
                 .importers("src/b.ts")
@@ -2584,6 +2743,381 @@ mod tests {
         assert_eq!(importers(), Vec::<String>::new());
         std::fs::write(a.join("tsconfig.json"), &edited).unwrap();
         assert_eq!(importers(), ["src/a.ts"]);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs `f` with the worktree's root each time an answer's snapshot begins on this thread.
+    fn on_answer(f: impl FnMut(&str) + 'static) {
+        BEFORE_ANSWER.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    /// A request answered as text or an error's text.
+    fn try_ask(ops: &Ops, method: &str, params: Value) -> String {
+        match ops.handle(method, params) {
+            Ok(Value::String(s)) => s,
+            Ok(v) => v.to_string(),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    /// Runs `slow` on a thread whose first answer is held once its snapshot began, then `meanwhile`
+    /// on this one, then lets the held answer go. Returns both results and whether the held
+    /// answer was let go by this test, not by `PATIENCE` running out (which `meanwhile` waiting
+    /// for it would cause).
+    fn while_an_answer_is_held<A: Send, B>(
+        slow: impl FnOnce() -> A + Send,
+        meanwhile: impl FnOnce() -> B,
+    ) -> (A, B, bool) {
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let (a, b) = std::thread::scope(|s| {
+            let (scans, held_released) = (scans.clone(), released.clone());
+            let slow = s.spawn(move || {
+                on_answer(hold_first(scans, entered_tx, go_rx, held_released));
+                slow()
+            });
+            entered.recv_timeout(PATIENCE).expect("the answer began");
+            let b = meanwhile();
+            go.send(()).unwrap();
+            (slow.join().unwrap(), b)
+        });
+        (a, b, released.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Decision 0062: answers run on snapshots without the store's lock, so while one answer
+    /// is held, others are answered: in the same worktree and in another, the hooks' outline
+    /// lookup and a refresh with its writes included.
+    #[test]
+    fn answers_run_at_once_in_one_worktree_and_in_two() {
+        let big = (0..600)
+            .map(|i| format!("export function part{i}() {{\n  return {i};\n}}\n"))
+            .collect::<String>();
+        let (dir_a, a) = repo_with(
+            "at-once-a",
+            &[
+                ("src/a.ts", "export function alpha() {}\n"),
+                ("src/big.ts", &big),
+            ],
+        );
+        let (dir_b, b) = repo_with("at-once-b", &[("src/b.ts", "export function beta() {}\n")]);
+        let ops = Ops::open(&dir_a.join("home")).unwrap();
+        ask(&ops, "index", &a, None);
+        ask(&ops, "index", &b, None);
+        let hint = serde_json::json!({"cwd": a.to_string_lossy(), "path": "src/big.ts",
+            "session": "s", "agent": "", "tool": "Read"});
+        let (slow, (same, other, hinted, indexed), released) = while_an_answer_is_held(
+            || ask(&ops, "locate", &a, Some("alpha")),
+            || {
+                (
+                    ask(&ops, "locate", &a, Some("alpha")),
+                    ask(&ops, "locate", &b, Some("beta")),
+                    try_ask(&ops, "hint", hint.clone()),
+                    ask(&ops, "index", &a, None),
+                )
+            },
+        );
+        assert!(released, "the other answers waited for the held one");
+        assert!(slow.contains("src/a.ts"), "{slow}");
+        assert_eq!(slow, same);
+        assert!(other.contains("src/b.ts"), "{other}");
+        assert!(hinted.contains("part0"), "{hinted}");
+        assert!(indexed.starts_with("synced "), "{indexed}");
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// Decision 0062: an answer held on its snapshot while an edit is synced and indexed
+    /// answers from the state it began at, whole; the lists and symbols it read are not served
+    /// to the calls after the write, which see the new state.
+    #[test]
+    fn an_answer_beside_a_sync_and_an_index_reads_one_state() {
+        let (dir, a) = repo_with("one-state", &[("src/a.ts", "export function alpha() {}\n")]);
+        let ops = Ops::open(&dir.join("home")).unwrap();
+        ask(&ops, "index", &a, None);
+        let (slow, after, _) = while_an_answer_is_held(
+            || ask(&ops, "locate", &a, Some("alpha")),
+            || {
+                std::fs::write(a.join("src/a.ts"), "export function gamma() {}\n").unwrap();
+                std::fs::write(a.join("src/c.ts"), "export function alphaToo() {}\n").unwrap();
+                ask(&ops, "index", &a, None);
+                ask(&ops, "locate", &a, Some("gamma"))
+            },
+        );
+        // The old state: `alpha` in `src/a.ts`, no `src/c.ts`.
+        assert!(slow.contains("src/a.ts"), "{slow}");
+        assert!(!slow.contains("src/c.ts"), "{slow}");
+        assert!(after.contains("src/a.ts"), "{after}");
+        // After the held answer filled what it could: the new state only.
+        let alpha = ask(&ops, "locate", &a, Some("alpha"));
+        assert!(alpha.contains("src/c.ts"), "{alpha}");
+        assert!(!alpha.contains("src/a.ts"), "{alpha}");
+        let gamma = ask(&ops, "locate", &a, Some("gamma"));
+        assert!(gamma.contains("src/a.ts"), "{gamma}");
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The roots whose graphs are kept, and how many `impact --changed` answers.
+    fn kept(ops: &Ops) -> (Vec<String>, usize) {
+        ops.with_inner(|i| {
+            let roots = i.graphs.roots().into_iter().map(String::from).collect();
+            Ok((roots, i.changed.len()))
+        })
+        .unwrap()
+    }
+
+    /// Decision 0062: a graph built on a snapshot the worktree has moved past while it was
+    /// built (an edit synced and indexed) is used for its answer but not kept; built on a
+    /// current snapshot, it is.
+    #[test]
+    fn a_graph_built_during_a_write_is_not_kept() {
+        let (dir, a) = repo_with(
+            "graph-race",
+            &[
+                (
+                    "src/a.ts",
+                    "import { b } from \"./b\";\nexport const a = b;\n",
+                ),
+                ("src/b.ts", "export const b = 1;\n"),
+            ],
+        );
+        let ops = Ops::open(&dir.join("home")).unwrap();
+        ask(&ops, "index", &a, None);
+        let impact = || {
+            try_ask(
+                &ops,
+                "impact",
+                serde_json::json!({"cwd": a.to_string_lossy(), "target": "src/b.ts"}),
+            )
+        };
+        let (slow, _, released) = while_an_answer_is_held(impact, || {
+            std::fs::write(a.join("src/b.ts"), "export const b = 2;\n").unwrap();
+            ask(&ops, "index", &a, None)
+        });
+        assert!(released);
+        assert!(slow.contains("src/a.ts"), "{slow}");
+        assert_eq!(kept(&ops).0, Vec::<String>::new());
+        assert!(impact().contains("src/a.ts"));
+        assert_eq!(kept(&ops).0, [git::discover(&a).unwrap().root]);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0062: an `impact --changed` answer worked out on a snapshot the worktree moved
+    /// past meanwhile (another file edited, synced and indexed: the answer reads none of it)
+    /// is returned but not kept; the next call answers for the new state, keeps it, and serves
+    /// it again to the call after.
+    #[test]
+    fn a_changed_answer_from_a_passed_snapshot_is_not_kept() {
+        let c = "export function c() {\n  return 3;\n}\n";
+        let (dir, repo) = repo_with(
+            "changed-snapshot",
+            &[
+                ("src/a.ts", "export function a() {\n  return 1;\n}\n"),
+                ("src/c.ts", c),
+            ],
+        );
+        std::fs::write(
+            repo.join("src/a.ts"),
+            "export function a() {\n  return 10;\n}\n",
+        )
+        .unwrap();
+        let ops = Ops::open(&dir.join("home")).unwrap();
+        ask(&ops, "index", &repo, None);
+        let changed = || -> Vec<String> {
+            let answer = ops
+                .handle(
+                    "impact",
+                    serde_json::json!({"cwd": repo.to_string_lossy(),
+                        "target": crate::impact::CHANGED, "json": true}),
+                )
+                .unwrap();
+            let names = answer["symbols"].as_array().expect("symbols");
+            names
+                .iter()
+                .map(|s| s["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (slow, _, released) = while_an_answer_is_held(changed, || {
+            std::fs::write(repo.join("src/c.ts"), c.replace("return 3;", "return 30;")).unwrap();
+            ask(&ops, "index", &repo, None)
+        });
+        assert!(released);
+        assert_eq!(slow, ["a"]);
+        assert_eq!(kept(&ops).1, 0);
+        assert_eq!(changed(), ["a", "c"]);
+        assert_eq!(kept(&ops).1, 1);
+        assert_eq!(changed(), ["a", "c"]);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decisions 0055 and 0062: a read of a view file that misses in another worktree, made
+    /// while an `impact --changed` answer is worked out, leaves that answer kept; the other
+    /// worktree's answer, resting on its own missed read, is not.
+    #[test]
+    fn a_missed_read_in_another_worktree_leaves_a_changed_answer_kept() {
+        let head = "export function a() {\n  return 1;\n}\n";
+        let edited = head.replace("return 1;", "return 10;");
+        let (dir_a, a) = repo_with("missed-elsewhere-a", &[("src/a.ts", head)]);
+        let (dir_b, b) = repo_with("missed-elsewhere-b", &[("src/a.ts", head)]);
+        for repo in [&a, &b] {
+            std::fs::write(repo.join("src/a.ts"), &edited).unwrap();
+        }
+        let ops = Ops::open(&dir_a.join("home")).unwrap();
+        ask(&ops, "index", &a, None);
+        ask(&ops, "index", &b, None);
+        let changed = |repo: &Path| -> Vec<String> {
+            let answer = ops
+                .handle(
+                    "impact",
+                    serde_json::json!({"cwd": repo.to_string_lossy(),
+                        "target": crate::impact::CHANGED, "json": true}),
+                )
+                .unwrap();
+            let names = answer["symbols"].as_array().expect("symbols");
+            names
+                .iter()
+                .map(|s| s["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let (slow, other) = std::thread::scope(|s| {
+            // `a`'s answer is held just before it reads its changed file's text.
+            let slow = s.spawn(|| {
+                crate::impact::BEFORE_TEXT.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move |_: &str| {
+                        entered_tx.send(()).unwrap();
+                        go_rx.recv_timeout(PATIENCE).unwrap();
+                    }))
+                });
+                changed(&a)
+            });
+            entered.recv_timeout(PATIENCE).expect("the answer began");
+            // Meanwhile `b`'s changed file is rewritten after its refresh, before it is read.
+            let rewritten = b.join("src/a.ts");
+            crate::impact::BEFORE_TEXT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |_: &str| {
+                    std::fs::write(&rewritten, "export function z() {}\n").unwrap()
+                }))
+            });
+            let other = changed(&b);
+            go.send(()).unwrap();
+            (slow.join().unwrap(), other)
+        });
+        assert_eq!(slow, ["a"]);
+        assert_eq!(other, ["a"]);
+        // `a`'s answer only: `b`'s read missed.
+        assert_eq!(kept(&ops).1, 1);
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// Decision 0062: a repo removed or paused while an answer about it runs on its snapshot:
+    /// the answer is the snapshot's, and nothing it worked out is kept for the forgotten
+    /// worktree.
+    #[test]
+    fn a_remove_or_pause_during_an_answer_keeps_nothing_of_it() {
+        for method in ["repo.remove", "repo.pause"] {
+            remove_or_pause_during_an_answer(method);
+        }
+    }
+
+    fn remove_or_pause_during_an_answer(method: &str) {
+        let (dir, a) = repo_with(
+            &method.replace('.', "-"),
+            &[
+                (
+                    "src/a.ts",
+                    "import { b } from \"./b\";\nexport const a = b;\n",
+                ),
+                ("src/b.ts", "export const b = 1;\n"),
+            ],
+        );
+        let home = dir.join("home");
+        let checkout = git::discover(&a).unwrap();
+        crate::registry::set(&home, &checkout.common_dir, false).unwrap();
+        crate::registry::set_policy(&home, crate::registry::Policy::Ignore).unwrap();
+        let ops = Ops::open(&home).unwrap();
+        ops.list_changed();
+        ask(&ops, "index", &a, None);
+        let impact = || {
+            try_ask(
+                &ops,
+                "impact",
+                serde_json::json!({"cwd": a.to_string_lossy(), "target": "src/b.ts"}),
+            )
+        };
+        let (slow, _, released) = while_an_answer_is_held(impact, || {
+            crate::repo::handle(
+                &ops,
+                method,
+                &serde_json::json!({"repo": checkout.common_dir, "cwd": a.to_string_lossy()}),
+            )
+            .unwrap()
+        });
+        assert!(released, "{method}");
+        assert!(slow.contains("src/a.ts"), "{method}: {slow}");
+        assert_eq!(kept(&ops).0, Vec::<String>::new(), "{method}");
+        let (id, known) = ops
+            .with_inner(|i| {
+                Ok((
+                    i.store.worktree_id(&checkout.root)?,
+                    i.worktrees.contains_key(&checkout.root),
+                ))
+            })
+            .unwrap();
+        assert!(!known, "{method}");
+        if method == "repo.remove" {
+            assert_eq!(id, None);
+        }
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0062: a kept stat that `read` finds stale on its snapshot, which cannot write,
+    /// is dropped by the writer at its next hold, so the next sync hashes the file again.
+    #[test]
+    fn a_stale_stat_a_read_finds_is_dropped_by_the_writer() {
+        let (dir, a) = repo_with("stale-stat", &[("src/a.ts", "export const a = 1;\n")]);
+        let notes = a.join("notes.md");
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        let write_old = |text: &str| {
+            std::fs::write(&notes, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&notes)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        write_old("# Notes A\n");
+        let ops = Ops::open(&dir.join("home")).unwrap();
+        ask(&ops, "index", &a, None);
+        let root = git::discover(&a).unwrap().root;
+        let stat = || {
+            ops.with_inner(|i| {
+                let id = i.store.worktree_id(&root)?.unwrap();
+                store::overlay_stat(&i.store, id, "notes.md")
+            })
+            .unwrap()
+        };
+        assert!(stat().is_some());
+        // Same size and time: the kept stat still matches, the content does not.
+        write_old("# Notes B\n");
+        let read = try_ask(
+            &ops,
+            "read",
+            serde_json::json!({"cwd": a.to_string_lossy(), "target": "notes.md"}),
+        );
+        assert!(read.contains("changed since the last refresh"), "{read}");
+        assert!(stat().is_none());
         drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
     }

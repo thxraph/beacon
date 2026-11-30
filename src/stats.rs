@@ -159,8 +159,8 @@ fn overview(ops: &Ops, attention_only: bool) -> Result<Value> {
     let mut left_out: Vec<(String, String, String)> = Vec::new();
     let mut pending: Vec<(String, i64)> = Vec::new();
     let mut pending_roots: Vec<(String, String)> = Vec::new();
-    let (totals, by_lang) = ops.with_inner(|inner| {
-        let conn = &inner.store.conn;
+    let (totals, by_lang) = ops.with_snapshot(|store| {
+        let conn = &store.conn;
         let count = |sql: &str| -> Result<u64> {
             Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
         };

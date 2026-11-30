@@ -292,11 +292,16 @@ impl SymbolGraph {
             lookup: 0,
         };
         let mut edges: Vec<(u32, u32)> = Vec::new();
+        // Per type or trait node and item name, the items of its `impl` and `trait` blocks; and
+        // the uses of a member on a name that reached a node, as (user, node, member).
+        let mut members: HashMap<(u32, &str), Vec<u32>> = HashMap::new();
+        let mut pending: Vec<(u32, u32, &str)> = Vec::new();
         for f in 0..g.files.len() {
             let u = data.uses[f];
             let count = g.files[f].symbols.len();
-            let class_members =
-                crate::imports::of(&g.files[f].path).is_some_and(|l| l.class_members());
+            let lang = crate::imports::of(&g.files[f].path);
+            let class_members = lang.is_some_and(|l| l.class_members());
+            let type_members = lang.is_some_and(|l| l.type_members());
             // Per binding, by the symbol it applies to (none: the whole file) and local name (its
             // index in the row's strings): the node a bare use reaches, and the file it names.
             type Bound = (Option<u32>, Option<usize>, bool);
@@ -326,6 +331,52 @@ impl SymbolGraph {
                 bound
                     .entry((b.owner, b.local))
                     .or_insert((reached, file, namespace));
+            }
+            // The items of the file's `impl` and `trait` blocks (Rust; decision 0063): each under
+            // the type or trait its parent's name reaches here, as a use of that name in the
+            // file would.
+            if type_members {
+                // The last parent resolved and its node: a block's items follow one another.
+                let mut last: Option<(&str, Option<u32>)> = None;
+                for (k, s) in g.files[f].symbols().enumerate() {
+                    // A block's items are methods, constants and types; an inline module's
+                    // functions and other items have the module as parent.
+                    let Some(p) = s.parent.as_deref() else {
+                        continue;
+                    };
+                    if !matches!(s.kind.as_str(), "method" | "const" | "type") {
+                        continue;
+                    }
+                    let holder = match last {
+                        Some((q, t)) if q == p => t,
+                        _ => {
+                            let binding = u
+                                .bindings
+                                .iter()
+                                .find(|b| b.owner.is_none() && u.str(b.local) == p)
+                                .and_then(|b| bound.get(&(None, b.local)));
+                            let t = match binding {
+                                Some(&(_, Some(_), true)) => None,
+                                Some(&(Some(reached), _, _)) => Some(reached),
+                                _ => match top(&data.tops[f], p) {
+                                    Some(j) => Some(g.symbol_node(f, j)),
+                                    None => globs
+                                        .iter()
+                                        .filter(|(o, _)| o.is_none())
+                                        .find_map(|&(_, h)| data.find_top(&mut state, h, p)),
+                                },
+                            };
+                            last = Some((p, t));
+                            t
+                        }
+                    };
+                    if let Some(t) = holder.filter(|&t| data.is_type(t)) {
+                        members
+                            .entry((t, s.name.as_str()))
+                            .or_default()
+                            .push(g.symbol_node(f, k));
+                    }
+                }
             }
             for us in &u.uses {
                 let from = match us.owner {
@@ -383,11 +434,25 @@ impl SymbolGraph {
                     }
                     continue;
                 }
+                // A member of a type or trait (Rust's `Type::m`; decision 0063): the type, and
+                // its items of that name once every file's are known.
+                if type_members
+                    && let Some(m) = us.member
+                    && !binding.is_some_and(|b| b.2)
+                    && let Some(to) = to
+                {
+                    pending.push((from, to, u.str(m)));
+                }
                 if let Some(to) = to
                     && to != from
                 {
                     edges.push((from, to));
                 }
+            }
+        }
+        for (from, to, m) in pending {
+            if let Some(items) = members.get(&(to, m)) {
+                edges.extend(items.iter().filter(|&&t| t != from).map(|&t| (from, t)));
             }
         }
         drop(data);
@@ -561,6 +626,18 @@ impl<'a> Data<'a> {
         let n = self.graph.node(id);
         n.symbol
             .is_some_and(|k| self.graph.files[n.file].symbol(k).kind == "function")
+    }
+
+    /// Whether the node is a type or trait symbol (Rust's struct, union, enum, trait or type
+    /// alias), whose `impl` and `trait` blocks hold items.
+    fn is_type(&self, id: u32) -> bool {
+        let n = self.graph.node(id);
+        n.symbol.is_some_and(|k| {
+            matches!(
+                self.graph.files[n.file].symbol(k).kind.as_str(),
+                "struct" | "enum" | "trait" | "type"
+            )
+        })
     }
 
     /// Each method named `member` of the class the node `id` stands for: the class itself, or the
@@ -743,28 +820,26 @@ impl<T> Default for Cache<T> {
 }
 
 impl<T> Cache<T> {
-    /// The graph of `root` built from `view`, built now if there is none or it is of another
-    /// view; keeps at most `KEEP`, dropping the least recently used.
-    pub fn get(
-        &mut self,
-        root: &str,
-        view: u64,
-        build: impl FnOnce() -> Result<T>,
-    ) -> Result<Arc<T>> {
-        if let Some(i) = self.entries.iter().position(|(r, _, _)| r == root) {
-            let entry = self.entries.remove(i);
-            if entry.1 == view {
-                let g = entry.2.clone();
-                self.entries.push(entry);
-                return Ok(g);
-            }
-        }
-        let g = Arc::new(build()?);
-        self.entries.push((root.to_string(), view, g.clone()));
+    /// The graph of `root` built from `view`, now the most recently used, if there is one.
+    pub fn peek(&mut self, root: &str, view: u64) -> Option<Arc<T>> {
+        let i = self
+            .entries
+            .iter()
+            .position(|(r, v, _)| r == root && *v == view)?;
+        let entry = self.entries.remove(i);
+        let g = entry.2.clone();
+        self.entries.push(entry);
+        Some(g)
+    }
+
+    /// Keeps `g` as the graph of `root` built from `view`, in place of any other of `root`;
+    /// keeps at most `KEEP`, dropping the least recently used.
+    pub fn put(&mut self, root: &str, view: u64, g: Arc<T>) {
+        self.forget(root);
+        self.entries.push((root.to_string(), view, g));
         if self.entries.len() > KEEP {
             self.entries.remove(0);
         }
-        Ok(g)
     }
 
     pub fn forget(&mut self, root: &str) {

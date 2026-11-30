@@ -471,17 +471,16 @@ fn run_limited(
     input: Option<String>,
     limit: Duration,
 ) -> std::io::Result<Finished> {
-    own_group(&mut c);
     let start = Instant::now();
-    let mut child = c
-        .stdin(if input.is_some() {
+    let (mut child, tree) = spawn_tree(
+        c.stdin(if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped()),
+    )?;
     if let Some(input) = input {
         let mut stdin = child.stdin.take().unwrap();
         // A thread, so a large request cannot block us while the agent is busy.
@@ -491,7 +490,7 @@ fn run_limited(
     }
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
-    let status = wait_limited(&mut child, start, limit)?;
+    let status = wait_limited(&mut child, &tree, start, limit)?;
     let seconds = start.elapsed().as_secs_f64();
     Ok(Finished {
         stdout: collect(stdout),
@@ -502,19 +501,177 @@ fn run_limited(
     })
 }
 
-/// Puts the command to start in a process group of its own on Unix, so `kill_tree` can end
-/// the whole tree; on Windows `kill_tree` follows the process tree instead.
-pub(crate) fn own_group(c: &mut Command) {
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(c, 0);
-    #[cfg(not(unix))]
-    let _ = c;
+/// What `kill_tree` ends at once: on Unix the command's process group, on Windows the job
+/// object it runs in (`None` when the system refused one: then its process tree).
+pub(crate) struct Tree {
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
 }
 
-/// Waits for `child`, started at `start`, until it has run for `limit`; then kills it and the
-/// processes it started (`kill_tree`, with the group from `own_group`) and gives `None`.
+/// Starts `c` so that `kill_tree` can end it and every process it starts together. On Unix it
+/// leads a process group of its own. On Windows it starts suspended, is put in a job object of
+/// its own and only then runs, so every process it starts is in the job too. `taskkill /T`
+/// ended them one by one, children first, so the command could run its next step in between
+/// (2026-11-30: a shell line's `& echo done` ran under load), and a program it started then
+/// escaped the kill. A process that asks to break away from the job (as Beacon's client does
+/// when it starts the daemon) may do so only when it could without the job
+/// (`breakaway_allowed`).
+pub(crate) fn spawn_tree(c: &mut Command) -> std::io::Result<(Child, Tree)> {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::CommandExt::process_group(c, 0);
+        Ok((c.spawn()?, Tree {}))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        let mut child = c.spawn()?;
+        let job = job_for(&child);
+        if let Err(err) = resume(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok((child, Tree { job }))
+    }
+}
+
+/// A new job object holding `child`, which lets a process break away when `breakaway_allowed`;
+/// `None` if the system refuses either step.
+#[cfg(windows)]
+fn job_for(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // Breakaway is an extended limit: the basic information class refuses it (audit 24 S1).
+    let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            LimitFlags: if breakaway_allowed() {
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            } else {
+                0
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: the job handle is checked for null and owned (closed once) from then on; the
+    // limits are a local that outlives the call; `child`'s handle is live while it is borrowed.
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return None;
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let ok = SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) != 0
+            && AssignProcessToJobObject(raw, child.as_raw_handle()) != 0;
+        ok.then_some(job)
+    }
+}
+
+/// Whether the command's job lets a process break away: as it could without that job, so only
+/// when Beacon itself is in no job or in one that allows breakaway (a breakaway request answers
+/// to the innermost job: ours, else Beacon's own). Were it allowed under a job that refuses,
+/// the process would leave our job only, stay in the outer one, and never get the access
+/// denied that sends a daemon start through WMI, outside every job (decision 0039). False when
+/// it cannot be told.
+#[cfg(windows)]
+fn breakaway_allowed() -> bool {
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut in_job = 0;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: the current process's pseudo handle needs no closing; a null job handle names the
+    // caller's own (innermost) job; the out values are locals that outlive the calls.
+    unsafe {
+        if IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) == 0 {
+            return false;
+        }
+        if in_job == 0 {
+            return true;
+        }
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        ) != 0
+            && limits.BasicLimitInformation.LimitFlags
+                & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+                != 0
+    }
+}
+
+/// Resumes the threads of the process `pid` (started suspended: its one thread). Fails with the
+/// error of the last thread that could not be resumed when none was, or when no thread of the
+/// process was found.
+#[cfg(windows)]
+fn resume(pid: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    // SAFETY: each handle is checked and closed once; `entry` is a local with its size set, as
+    // the snapshot calls require.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut resumed = false;
+        let mut failed = None;
+        let mut more = Thread32First(snap, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                let t = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if t.is_null() {
+                    failed = Some(std::io::Error::last_os_error());
+                } else {
+                    if ResumeThread(t) == u32::MAX {
+                        failed = Some(std::io::Error::last_os_error());
+                    } else {
+                        resumed = true;
+                    }
+                    CloseHandle(t);
+                }
+            }
+            more = Thread32Next(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+        match failed {
+            _ if resumed => Ok(()),
+            Some(err) => Err(err),
+            None => Err(std::io::Error::other(format!(
+                "no thread of process {pid} to resume"
+            ))),
+        }
+    }
+}
+
+/// Waits for `child`, started at `start` by `spawn_tree`, until it has run for `limit`; then
+/// kills it and the processes it started (`kill_tree`) and gives `None`.
 pub(crate) fn wait_limited(
     child: &mut Child,
+    tree: &Tree,
     start: Instant,
     limit: Duration,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -523,16 +680,29 @@ pub(crate) fn wait_limited(
             return Ok(Some(st));
         }
         if start.elapsed() >= limit {
-            kill_tree(child);
+            kill_tree(child, tree);
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// Kills `child` and the processes it started: on Unix its process group, on
-/// Windows its process tree.
-fn kill_tree(child: &mut Child) {
+/// Kills `child` and the processes it started, all at once: on Unix its process group, on
+/// Windows its job object; without a job, its process tree through `taskkill`.
+fn kill_tree(child: &mut Child, tree: &Tree) {
+    #[cfg(windows)]
+    if let Some(job) = &tree.job
+        // SAFETY: the job handle is owned by `tree`, which outlives the call.
+        && unsafe {
+            use std::os::windows::io::AsRawHandle;
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1)
+        } != 0
+    {
+        let _ = child.wait();
+        return;
+    }
+    #[cfg(unix)]
+    let _ = tree;
     let pid = child.id().to_string();
     #[cfg(unix)]
     let mut kill = {
@@ -909,20 +1079,85 @@ mod tests {
 
     #[test]
     fn the_time_limit_ends_the_processes_the_command_started() {
-        // The shell starts a 30-second grandchild that holds the output pipes.
+        // The shell starts a second shell that, once its 3-second sleep is over, writes a
+        // marker; then a long sleep, then `echo done`. The limit (1 s) ends them all at once,
+        // so the marker is never written: not by a second shell left running, nor by one that
+        // runs its next step when its sleep is killed first. And the first shell, ended with
+        // its children, never echoes `done`.
+        let dir = std::env::temp_dir().join(format!("beacon-bench-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
         #[cfg(windows)]
-        let line = "ping -n 30 127.0.0.1 & echo done";
-        #[cfg(not(windows))]
-        let line = "sleep 30; echo done";
-        let start = Instant::now();
-        let out = run_limited(shell(line), None, Duration::from_secs(1)).unwrap();
-        assert!(out.timed_out);
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "{:?}",
-            start.elapsed()
+        let line = format!(
+            "cmd /c \"ping -n 4 127.0.0.1 >nul & type nul > \"{}\"\" & ping -n 121 127.0.0.1 & echo done",
+            marker.display()
         );
+        #[cfg(not(windows))]
+        let line = format!(
+            "sh -c 'sleep 3; touch \"{}\"'; sleep 120; echo done",
+            marker.display()
+        );
+        let start = Instant::now();
+        let out = run_limited(shell(&line), None, Duration::from_secs(1)).unwrap();
+        // Past the marker's time, with room for a slow start.
+        thread::sleep(Duration::from_secs(8).saturating_sub(start.elapsed()));
+        let written = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.timed_out);
+        assert!(!written, "a process the command started outlived the limit");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("done"));
+    }
+
+    /// Audit 24 S1, S2: on Windows the command runs in a job of its own, which lets a process
+    /// break away only when Beacon's own job does.
+    #[cfg(windows)]
+    #[test]
+    fn a_command_runs_in_a_job_of_its_own() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        };
+        let mut c = shell("ping -n 31 127.0.0.1");
+        let (mut child, tree) = spawn_tree(
+            c.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        let mut in_job = 0;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let job = tree.job.as_ref().map(|j| j.as_raw_handle());
+        // SAFETY: both handles are owned by `child` and `tree`, which outlive the calls; the
+        // out values are locals.
+        let (checked, queried) = job.map_or((0, 0), |job| unsafe {
+            (
+                IsProcessInJob(child.as_raw_handle(), job, &mut in_job),
+                QueryInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw mut limits).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                ),
+            )
+        });
+        kill_tree(&mut child, &tree);
+        assert!(job.is_some(), "no job for the command");
+        assert!(checked != 0 && in_job != 0, "the command is not in its job");
+        assert_ne!(queried, 0);
+        let breakaway = limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        assert_eq!(breakaway != 0, breakaway_allowed());
+    }
+
+    /// Audit 24 S4: a failed resume says why, not the snapshot walk's last error.
+    #[cfg(windows)]
+    #[test]
+    fn a_resume_that_finds_no_thread_says_so() {
+        // Windows process ids are multiples of 4: no process has id 1.
+        let err = resume(1).unwrap_err();
+        assert!(err.to_string().contains("no thread of process 1"), "{err}");
     }
 
     #[test]

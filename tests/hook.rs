@@ -915,6 +915,22 @@ fn until_denied(home: &Path, input: &str) -> Option<String> {
 fn read_gate_holds_back_once_per_agent_and_file_version() {
     let (dir, repo, home) = pre_setup("gate-agents");
     let _guard = common::Guard(home.clone());
+    // What the gate says below depends on when the view changes, so only `beacon index`
+    // changes it: this daemon's refresh window and walk age outlast the test, and the refresh
+    // each hook answer queues finds nothing due. One that came due ran when the machine let it,
+    // and under load landed between the steps (between the edit and the reads, or as a read
+    // came, after it had synced the edit and before it had indexed the new content, when the
+    // gate has no outline and lets the read through), 2026-11-30.
+    common::stop(&home);
+    let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .arg("index")
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_REFRESH_MS", "3600000")
+        .env("BEACON_WALK_MS", "3600000")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
     let path = repo.join("packages/users/src/big.ts");
     let big = json!({"file_path": s(&path)});
     let input =
@@ -926,10 +942,9 @@ fn read_gate_holds_back_once_per_agent_and_file_version() {
     assert_eq!(read("g1", Some("agent-1")), None);
     assert_eq!(read("g1", None), None);
     // The file edited at the top, every symbol moved 41 lines down, while the view still holds
-    // the old content (no refresh runs between the edit and the read: the one queued after the
-    // last answer has run by now). Its outline would send the agent to the wrong lines, so the
-    // whole read goes ahead and is recorded (ninth audit S2).
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    // the old content (no refresh runs between the edit and the read). Its outline would send
+    // the agent to the wrong lines, so the whole read goes ahead and is recorded (ninth audit
+    // S2).
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{}{text}", short_function("prepended"))).unwrap();
     assert_eq!(read("g1", None), None);

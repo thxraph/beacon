@@ -53,40 +53,57 @@ pub fn watch(home: PathBuf) {
     }
 }
 
-/// One day's pass at `now`: the misses report (with `report`) unless one for the day exists,
-/// the old reports, the old hook rows. A failure is logged and stops only its own part.
+/// One day's pass at `now`: the misses report (with `report`) unless the day's full report
+/// exists, the old reports, the old hook rows. A failure or a panic is logged and stops only its
+/// own part.
 pub fn run(home: &Path, now: OffsetDateTime, report: bool) {
     let log = home.join("daemon.log");
-    let fail = |what: &str, e: anyhow::Error| {
-        crate::daemon::write_log(&log, &format!("error: daily {what}: {e:#}"));
+    if report {
+        part(&log, "misses report", || misses_report(home, now));
+    }
+    part(&log, "report clean-up", || prune_reports(home));
+    part(&log, "hook row clean-up", || {
+        let gone = forget_hooks(home, now.unix_timestamp())?;
+        if gone > 0 {
+            crate::daemon::write_log(
+                &log,
+                &format!("deleted {gone} hook rows older than {HOOK_DAYS} days"),
+            );
+        }
+        Ok(())
+    });
+}
+
+/// Runs one part of the day's pass. An error or a panic (a transcript of a shape the parser
+/// never met, say) is written to `daemon.log` and ends only this part, so the thread carries on
+/// and the next day runs every part again (audit 26 N1).
+fn part(log: &Path, what: &str, f: impl FnOnce() -> Result<()>) {
+    let e = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            format!("panicked: {msg}")
+        }
     };
-    if report && let Err(e) = misses_report(home, now) {
-        fail("misses report", e);
-    }
-    if let Err(e) = prune_reports(home) {
-        fail("report clean-up", e);
-    }
-    match forget_hooks(home, now.unix_timestamp()) {
-        Ok(0) => {}
-        Ok(gone) => crate::daemon::write_log(
-            &log,
-            &format!("deleted {gone} hook rows older than {HOOK_DAYS} days"),
-        ),
-        Err(e) => fail("hook row clean-up", e),
-    }
+    crate::daemon::write_log(log, &format!("error: daily {what}: {e}"));
 }
 
 /// Writes `<home>/reports/misses-<UTC date>.md` and its JSON for the last `REPORT_DAYS` days
-/// from every logs folder under `~/.claude/projects/`, unless the day's report exists (a run of
-/// `beacon misses` that day wrote it).
+/// from every logs folder under `~/.claude/projects/`, unless the day's full report exists.
 fn misses_report(home: &Path, now: OffsetDateTime) -> Result<()> {
     let out = report_file(home, "misses", now);
-    if out.exists() {
+    let logs = crate::misses::default_logs()?;
+    if is_full_report(&out.with_extension("json"), &logs) {
         return Ok(());
     }
     let since = now - time::Duration::days(REPORT_DAYS.into());
     let opts = crate::misses::Options {
-        logs: crate::misses::default_logs()?,
+        logs,
         repo: None,
         days: REPORT_DAYS,
         since: iso(since),
@@ -100,6 +117,21 @@ fn misses_report(home: &Path, now: OffsetDateTime) -> Result<()> {
         .build()?;
     pool.install(|| crate::misses::run(home, &opts))?;
     Ok(())
+}
+
+/// Whether the day's report JSON at `json` is the full report the daemon writes: the last
+/// `REPORT_DAYS` days of every repo from `logs` (audit 26 N3). A hand run of `beacon misses`
+/// with `--repo`, `--days` or `--logs` writes the same file name and does not count. The JSON is
+/// written after the Markdown, so a stop between the two files leaves the day to run again.
+fn is_full_report(json: &Path, logs: &[PathBuf]) -> bool {
+    let Some(d) = std::fs::read(json)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return false;
+    };
+    let logs: Vec<String> = logs.iter().map(|p| p.display().to_string()).collect();
+    d["days"] == REPORT_DAYS && d["repo_filter"].is_null() && d["logs"] == serde_json::json!(logs)
 }
 
 /// Deletes the misses reports (`misses-YYYY-MM-DD.md` and `.json`) of all but the newest
@@ -183,8 +215,7 @@ mod tests {
     /// folder is left alone.
     #[test]
     fn the_last_30_days_of_reports_are_kept() {
-        let home = std::env::temp_dir().join(format!("beacon-daily-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = folder("prune");
         let dir = home.join("reports");
         std::fs::create_dir_all(&dir).unwrap();
         let mut names = Vec::new();
@@ -228,15 +259,13 @@ mod tests {
         // Fewer than 30 dates: nothing goes.
         prune_reports(&home).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), want.len());
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Rows from before 90 days ago go, in batches, from both hook tables; newer rows and the
     /// ledger stay.
     #[test]
     fn hook_rows_older_than_90_days_are_deleted() {
-        let home = std::env::temp_dir().join(format!("beacon-daily-hooks-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = folder("hooks");
         assert_eq!(forget_hooks(&home, 0).unwrap(), 0);
         assert!(!home.join("state.db").exists());
         let state = State::open(&home.join("state.db")).unwrap();
@@ -276,7 +305,65 @@ mod tests {
         assert_eq!(count("SELECT COUNT(*) FROM session_start"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM ledger"), 2);
         assert_eq!(forget_hooks(&home, now).unwrap(), 0);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A panic in one part of the day's pass is logged and ends only that part: the call
+    /// returns, so the next part and the next day still run (audit 26 N1).
+    #[test]
+    fn a_panic_in_a_part_is_logged_and_the_pass_goes_on() {
+        let home = folder("panic");
+        let log = home.join("daemon.log");
+        part(&log, "misses report", || panic!("an unseen shape"));
+        part(&log, "report clean-up", || anyhow::bail!("cannot read"));
+        let mut ran = false;
+        part(&log, "hook row clean-up", || {
+            ran = true;
+            Ok(())
+        });
+        assert!(ran);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].ends_with("error: daily misses report: panicked: an unseen shape"),
+            "{text}"
+        );
+        assert!(
+            lines[1].ends_with("error: daily report clean-up: cannot read"),
+            "{text}"
+        );
+    }
+
+    /// Only the day's full report counts as done: one of 7 days, every repo, from the logs the
+    /// daemon reads, with its JSON written. A hand run with `--repo`, `--days` or `--logs`, or a
+    /// day with only the Markdown, is run again (audit 26 N3).
+    #[test]
+    fn only_the_full_report_with_its_json_counts_as_done() {
+        let home = folder("full");
+        let json = home.join("misses-2026-11-30.json");
+        let logs = vec![home.join("a"), home.join("b")];
+        let names: Vec<String> = logs.iter().map(|p| p.display().to_string()).collect();
+        let write = |days: u32, repo: Option<&str>, logs: &[String]| {
+            let d = serde_json::json!({"days": days, "repo_filter": repo, "logs": logs});
+            std::fs::write(&json, d.to_string()).unwrap();
+        };
+        std::fs::write(json.with_extension("md"), "x").unwrap();
+        assert!(!is_full_report(&json, &logs));
+        write(REPORT_DAYS, None, &names);
+        assert!(is_full_report(&json, &logs));
+        write(3, None, &names);
+        assert!(!is_full_report(&json, &logs));
+        write(REPORT_DAYS, Some("shop"), &names);
+        assert!(!is_full_report(&json, &logs));
+        write(REPORT_DAYS, None, &names[..1]);
+        assert!(!is_full_report(&json, &logs));
+        std::fs::write(&json, "{\"days\": 7, ").unwrap();
+        assert!(!is_full_report(&json, &logs));
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        crate::test_folder::fresh(
+            std::env::temp_dir().join(format!("beacon-daily-{}-{name}", std::process::id())),
+        )
     }
 }

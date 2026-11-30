@@ -529,15 +529,15 @@ fn the_session_start_hook_never_waits_on_the_daemon() {
     // A first run creates `state.db` and starts cold.
     session_start(&repo, &home, "startup");
     // Alone, a `clear` takes about 0.6 s here (0.1 s of work and the 0.5 s cap on `forget`),
-    // but under parallel tests the process start alone has taken 1.8 s. The bug waited as
-    // long as the daemon did (both phases below hold it at least 5 s), so 4 s tells them
-    // apart without failing on a loaded machine.
+    // but under parallel tests the process start alone has taken 1.8 s, and 4 s was once not
+    // enough. The bug waited as long as the daemon did: both phases below hold it 30 s (and
+    // let go once the hook has returned), so 10 s tells them apart with room on either side.
     let timed = |label: &str| {
         let start = Instant::now();
         session_start(&repo, &home, "clear");
         let took = start.elapsed();
         assert!(
-            took < Duration::from_secs(4),
+            took < Duration::from_secs(10),
             "{label}: the hook took {took:?}"
         );
     };
@@ -559,25 +559,29 @@ fn the_session_start_hook_never_waits_on_the_daemon() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let mut held = BufReader::new(beacon::ipc::connect(&home).unwrap());
-    let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": 6000}});
+    let line = json!({"id": 1, "method": "test.sleep", "params": {"ms": 30_000}});
     writeln!(held.get_mut(), "{line}").unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let mut c = Client::connect_existing(&home).unwrap().unwrap();
     c.call("shutdown", Value::Null).unwrap();
     timed("stopping daemon");
-    let mut rest = String::new();
-    let _ = held.read_line(&mut rest);
+    // Its request has done its part: not waited out.
+    let _ = daemon.kill();
     daemon.wait().unwrap();
+    drop(held);
 
-    // A daemon that does not answer `forget`.
+    // A daemon that does not answer `forget` until the hook has returned.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
     let h = home.clone();
     let thread = std::thread::spawn(move || {
         beacon::daemon::run(
             &h,
             Default::default(),
-            |method, _| {
+            move |method, _| {
                 if method == "forget" {
-                    std::thread::sleep(Duration::from_secs(5));
+                    let held = held.lock().unwrap();
+                    let _ = held.recv_timeout(Duration::from_secs(30));
                 }
                 Ok(Value::Null)
             },
@@ -590,6 +594,7 @@ fn the_session_start_hook_never_waits_on_the_daemon() {
         std::thread::sleep(Duration::from_millis(50));
     }
     timed("silent forget");
+    let _ = release.send(());
     let mut c = Client::connect_existing(&home).unwrap().unwrap();
     c.call("shutdown", Value::Null).unwrap();
     thread.join().unwrap().unwrap();
