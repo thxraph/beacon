@@ -741,7 +741,10 @@ impl<'a> Inherit<'a, '_> {
     /// The nearest class-like declaring `member` from `class`, the class itself first unless
     /// `past`: in Python's order, nothing past a base outside the repo; else (PHP, Rust) the
     /// class-like itself, then its traits (one of them, nothing when two declare it), then its
-    /// base classes in order, a base outside the repo passed over.
+    /// base classes in order, a base outside the repo passed over. So a used trait outside the
+    /// repo (`use \Vendor\SoftDeletes;`) does not stop the walk to the base class, whose method
+    /// is reached even when that trait declares it too, a wrong edge kept for the common right
+    /// ones (audit 34 WO2).
     fn find(&mut self, class: u32, member: &'a str, past: bool) -> Option<u32> {
         if self.ordered[self.graph.node(class).file] {
             let bases = self.bases;
@@ -766,7 +769,8 @@ impl<'a> Inherit<'a, '_> {
     }
 
     /// `find` for PHP and Rust, from `class` (itself looked at with `own`), `path` holding the
-    /// class-likes the lookup came through (a cycle stops there).
+    /// class-likes the lookup came through (a cycle stops there). A base outside the repo (`None`)
+    /// is passed over among the traits and the base classes alike (see `find`).
     fn grouped(
         &self,
         class: u32,

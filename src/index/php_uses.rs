@@ -181,12 +181,18 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         methods: super::methods_by_class(&symbols),
         based: HashMap::new(),
         inherited: Vec::new(),
+        aliases: HashSet::new(),
     };
     w.walk(tree.root_node());
     // A member the class-like does not declare, through its receiver: kept when it has a base
-    // or a used trait to inherit it from (decision 0070).
+    // or a used trait to inherit it from (decision 0070), and is no name a trait use gives a
+    // trait's method, which the lookup along the bases would not find (audit 34 WO2).
     for (class, u) in std::mem::take(&mut w.inherited) {
-        if w.based.contains_key(&class) {
+        let alias = u
+            .member
+            .as_ref()
+            .is_some_and(|m| w.aliases.contains(&(class, m.clone())));
+        if w.based.contains_key(&class) && !alias {
             w.refs.push(u);
         }
     }
@@ -232,6 +238,9 @@ struct Walk<'s> {
     based: HashMap<u32, u32>,
     /// Uses of a member the class-like (by position) does not declare, through its receiver.
     inherited: Vec<(u32, Use)>,
+    /// Per class-like (by position), the names its trait uses give a trait's method
+    /// (`use T { x as y; }`).
+    aliases: HashSet<(u32, String)>,
 }
 
 fn is_name(node: Node) -> bool {
@@ -618,10 +627,19 @@ impl Walk<'_> {
                     next = Some(parts.collect());
                 }
                 // A trait's method renamed (`B::bar as baz`): only the class is a name to read.
+                // The new name (not a visibility alone, `bar as protected`) is the class-like's
+                // own, so a call of it is not looked up along its bases (audit 34 WO2).
                 "use_as_clause" => {
                     let mut c = node.walk();
+                    let parts: Vec<Node> = node.named_children(&mut c).collect();
+                    if let (Some(k), [_, .., alias]) = (class, parts.as_slice())
+                        && alias.kind() == "name"
+                    {
+                        self.aliases.insert((k, node_text(self.src, *alias)));
+                    }
                     next = Some(
-                        node.named_children(&mut c)
+                        parts
+                            .into_iter()
                             .filter(|n| n.kind() == "class_constant_access_expression")
                             .collect(),
                     );

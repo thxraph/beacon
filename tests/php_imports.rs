@@ -1682,7 +1682,8 @@ no test covers the change"
 /// Decision 0070: a class's `extends` and the traits a class-like's body uses are its bases, uses
 /// whose member is `^` and the base's position, in the order written; with one, a call through
 /// its receiver of a method it does not declare is stored. An interface's `extends`, an
-/// anonymous class's, and a class-like without a base (`Lone`, the trait `Plain`) give none.
+/// anonymous class's, and a class-like without a base (`Lone`, the trait `Plain`) give none; nor
+/// does a call of a name a trait use gives a trait's method (`name as label`, audit 34 WO2).
 #[test]
 fn php_uses_of_inherited_members() {
     let got = Extractor::default().extract("src/Cart.php", &fixture("inherited.php"));
@@ -1706,6 +1707,10 @@ fn php_uses_of_inherited_members() {
             ("go", Some("Lone")),
             ("Kind", None),
             ("label", Some("Kind")),
+            ("Named", None),
+            ("name", Some("Named")),
+            ("Labelled", None),
+            ("go", Some("Labelled")),
         ]
     );
     assert_eq!(
@@ -1737,6 +1742,16 @@ fn php_uses_of_inherited_members() {
             used(Some(10), "Plain", None),
             used(Some(10), "Plain", Some("^0")),
             used(Some(11), "Self", Some("run")),
+            // `use Named { name as label; name as protected; Named::name as title; }`: the
+            // trait's class in `Named::name` is read as before.
+            used(Some(14), "Model", None),
+            used(Some(14), "Model", Some("^0")),
+            used(Some(14), "Named", None),
+            used(Some(14), "Named", Some("^1")),
+            used(Some(14), "Named", Some("name")),
+            // Not `label` or `title`, names the trait use gives `Named::name` (audit 34 WO2).
+            used(Some(15), "Self", Some("name")),
+            used(Some(15), "Self", Some("other")),
         ]
     );
 }
@@ -1852,6 +1867,11 @@ class Model extends Root
     {
         return 3;
     }
+
+    public function label()
+    {
+        return 4;
+    }
 }
 ",
         ),
@@ -1889,6 +1909,41 @@ class Cart extends Model
     public function count()
     {
         return $this->total();
+    }
+}
+",
+        ),
+        (
+            "src/Labelled.php",
+            "<?php
+namespace Shop;
+
+use Shop\\Base\\Model;
+use Shop\\Traits\\Named;
+
+class Labelled extends Model
+{
+    use Named {
+        name as label;
+    }
+
+    public function go()
+    {
+        return $this->label() + $this->name();
+    }
+}
+",
+        ),
+        (
+            "src/Traits/Named.php",
+            "<?php
+namespace Shop\\Traits;
+
+trait Named
+{
+    public function name()
+    {
+        return 'n';
     }
 }
 ",
@@ -2071,6 +2126,13 @@ fn inherited_methods_reach_the_nearest_class_like() {
     assert!(method_uses(&sg, mixed, "Ping", "go").is_empty());
     assert!(method_uses(&sg, mixed, "Pong", "back").is_empty());
     assert!(method_uses(&sg, mixed, "Far", "go").is_empty());
+    // `use Named { name as label; }`: `$this->label()` is `Named::name`, not the base's
+    // `label` (audit 34 WO2); `$this->name()` reaches the trait's.
+    assert!(method_users(&sg, "src/Base/Model.php", "Model", "label").is_empty());
+    assert_eq!(
+        method_uses(&sg, "src/Labelled.php", "Labelled", "go"),
+        ["src/Traits/Named.php#Named.name"]
+    );
 }
 
 /// Decision 0070: `impact` of a trait's method lists the methods of the classes using it that

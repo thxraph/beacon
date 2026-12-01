@@ -62,3 +62,25 @@ enum Kind
         return $this->run();
     }
 }
+
+trait Named
+{
+    public function name()
+    {
+        return 'n';
+    }
+}
+
+class Labelled extends Model
+{
+    use Named {
+        name as label;
+        name as protected;
+        Named::name as title;
+    }
+
+    public function go()
+    {
+        return $this->label() + $this->title() + $this->name() + $this->other();
+    }
+}
