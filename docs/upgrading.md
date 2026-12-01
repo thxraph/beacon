@@ -5,7 +5,7 @@ What to do when you already run Beacon and install a newer build, and what chang
 ## Which build you have
 
 ```
-beacon --version        # beacon 0.2.5 (<commit>)
+beacon --version        # beacon 0.2.6 (<commit>)
 ```
 
 Builds before 0.2.0 have no `--version` (they answer `unexpected argument '--version'`); they are all "0.1.0". `beacon status --json` gives the same `version` and `build`.
