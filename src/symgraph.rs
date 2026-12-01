@@ -828,41 +828,54 @@ impl<'a> Inherit<'a, '_> {
 
 /// Python's order of the class `class` and its bases: depth first and left to right, a class
 /// reached twice kept at its last place, which is the method resolution order wherever the two
-/// agree; `None` for a base outside the repo and past `MAX_BASE_DEPTH` or `MAX_BASE_VISITS`. A
-/// base already on the way down (a cycle) is passed over.
+/// agree; `None` for a base outside the repo, which goes with the place of the class naming it
+/// (a class's first place dropped drops it too: audit 34 WO1), and past `MAX_BASE_DEPTH` or
+/// `MAX_BASE_VISITS`, which is always kept. A base already on the way down (a cycle) is passed
+/// over.
 fn python_order(bases: &HashMap<u32, Vec<(u32, Option<u32>)>>, class: u32) -> Vec<Option<u32>> {
+    /// Each place: a class, or `None` with the place of the class whose base it is (`None` for
+    /// a limit).
+    type Place = (Option<u32>, Option<usize>);
     fn visit(
         bases: &HashMap<u32, Vec<(u32, Option<u32>)>>,
         c: u32,
         path: &mut Vec<u32>,
-        out: &mut Vec<Option<u32>>,
+        out: &mut Vec<Place>,
     ) {
         if out.len() >= MAX_BASE_VISITS || path.len() > MAX_BASE_DEPTH {
-            out.push(None);
+            out.push((None, None));
             return;
         }
-        out.push(Some(c));
+        let at = out.len();
+        out.push((Some(c), None));
         let Some(list) = bases.get(&c) else { return };
         path.push(c);
         for &(_, b) in list {
             match b {
                 Some(b) if path.contains(&b) => {}
                 Some(b) => visit(bases, b, path, out),
-                None => out.push(None),
+                None => out.push((None, Some(at))),
             }
         }
         path.pop();
     }
     let mut out = Vec::new();
     visit(bases, class, &mut Vec::new(), &mut out);
+    // Whether each place is kept: a class at its last place.
     let mut seen = std::collections::HashSet::new();
-    let mut kept: Vec<Option<u32>> = out
-        .into_iter()
-        .rev()
-        .filter(|x| x.is_none_or(|c| seen.insert(c)))
-        .collect();
-    kept.reverse();
-    kept
+    let mut last = vec![false; out.len()];
+    for (i, &(c, _)) in out.iter().enumerate().rev() {
+        last[i] = c.is_some_and(|c| seen.insert(c));
+    }
+    out.iter()
+        .enumerate()
+        .filter(|&(i, &(c, of))| match (c, of) {
+            (Some(_), _) => last[i],
+            (None, Some(o)) => last[o],
+            (None, None) => true,
+        })
+        .map(|(_, &(c, _))| c)
+        .collect()
 }
 
 /// The file's top-level symbols (exported ones only with `exported`) by name, sorted, the first

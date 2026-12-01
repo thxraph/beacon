@@ -2153,6 +2153,78 @@ fn a_dotted_or_subscripted_base_reaches_its_class() {
     );
 }
 
+/// Audit 34 WO1 of decision 0070: a class reached twice whose bases include one outside the repo
+/// is taken at its last place with its outside base, not stopped at its first place's: in
+/// `D(L, R)` over `Root(Model)`, `R.r` and `Root.m` are reached (the order D, L, R, Root,
+/// Model); in `Orders(Audited, Store)` over `Store(ABC)`, `Store.save` is.
+#[test]
+fn a_class_reached_twice_keeps_its_outside_base_at_its_last_place() {
+    let files = [
+        ("shop/__init__.py", ""),
+        (
+            "shop/tree.py",
+            "from outside import Model
+
+
+class Root(Model):
+    def m(self):
+        return 1
+
+
+class L(Root):
+    def l(self):
+        return 2
+
+
+class R(Root):
+    def r(self):
+        return 3
+
+
+class D(L, R):
+    def go(self):
+        return self.m() + self.r()
+",
+        ),
+        (
+            "shop/store.py",
+            "from abc import ABC
+
+
+class Store(ABC):
+    def save(self):
+        return 1
+",
+        ),
+        (
+            "shop/orders.py",
+            "from shop.store import Store
+
+
+class Audited(Store):
+    def audit(self):
+        return 2
+
+
+class Orders(Audited, Store):
+    def place(self):
+        return self.save() + self.audit()
+",
+        ),
+    ];
+    let (_dir, repo, home) = setup("outside_twice", &files);
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    assert_eq!(
+        used(&sg, "shop/tree.py", Some("D"), "go"),
+        ["shop/tree.py#Root.m", "shop/tree.py#R.r"]
+    );
+    assert_eq!(
+        used(&sg, "shop/orders.py", Some("Orders"), "place"),
+        ["shop/orders.py#Audited.audit", "shop/store.py#Store.save"]
+    );
+}
+
 /// Decision 0070: `impact` of a base's method lists the subclass's methods calling it through
 /// `self`, and `impact --changed` names them as the changed method's users. `Far`, whose
 /// `self.fee()` no edge reaches (a base outside the repo comes first), stays by the approximate
