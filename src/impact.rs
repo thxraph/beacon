@@ -554,8 +554,11 @@ pub fn impact_with(
                 && parent
                     .is_some_and(|p| !file.symbols().any(|m| m.kind == "module" && m.name == p))
         });
-        // Rust's `self.m()` and `Self::m()` too (decision 0069).
-        let rust = format!("its uses as {owner}::{name} and through self and Self");
+        // Rust's `self.m()` and `Self::m()` too (decision 0069), and a trait's items through
+        // the types and traits inheriting it (decision 0070).
+        let rust = format!(
+            "its uses as {owner}::{name} and through self and Self, also through the types and traits inheriting it"
+        );
         first = if resolved {
             seen
         } else if typed && langs.iter().all(|l| l.type_members()) {

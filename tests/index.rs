@@ -1962,9 +1962,11 @@ fn rust_imports_and_uses_of_every_form() {
             used(Some(6), "Measure", None),
             used(Some(6), "Pool", None),
             used(Some(6), "Thing", None),
-            // A method uses its own type.
+            // A method uses its own type. The block's first item holds its trait as a base of
+            // `Holder` (decision 0070).
             used(Some(9), "Holder", None),
             used(Some(9), "MAX", None),
+            used(Some(9), "Measure", Some("^0")),
             used(Some(12), "helper", None),
             used(Some(12), "self::run", None),
             used(Some(14), "MAX", None),
@@ -2061,6 +2063,75 @@ fn rust_uses_through_self() {
             used(Some(17), "super::pay::Fee", Some("of")),
             used(Some(20), "Self", Some("close")),
         ]
+    );
+}
+
+/// Decision 0070: the trait of an `impl Trait for Type` at item level is a base of the type, a
+/// use whose member is `^` and its position, owned by the block's first item, else by the type
+/// when the file defines it there under a plain name; a trait's bounds are its bases. A trait
+/// the file binds or defines, by its name; a path, under a binding named by its specifier; one
+/// from an inline module, by its last name. A standard or prelude trait (`Display`, `Clone`,
+/// `From`), a lifetime, an empty `impl` of a path and an `impl` in a function give none.
+#[test]
+fn rust_traits_are_bases() {
+    let got = Extractor::default().extract("src/shop.rs", &fixture("inherited.rs"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Cart", None),
+            ("Order", None),
+            ("Counted", None),
+            ("count", Some("Counted")),
+            ("Named", None),
+            ("price", Some("Cart")),
+            ("DAYS", Some("Order")),
+            ("from", Some("Order")),
+            ("fmt", Some("Cart")),
+            ("clone", Some("Order")),
+            ("inner", None),
+            ("Labelled", Some("inner")),
+            ("local", None),
+        ]
+    );
+    let bases: Vec<&Use> = got
+        .uses
+        .uses
+        .iter()
+        .filter(|u| u.member.as_deref().is_some_and(|m| m.starts_with('^')))
+        .collect();
+    assert_eq!(
+        bases,
+        [
+            // `impl Counted for Cart {}`: no item, so the type.
+            &used(Some(0), "Counted", Some("^0")),
+            // `impl crate::tags::Tagged for Order {}`.
+            &used(Some(1), "crate::tags::Tagged", Some("^0")),
+            // `trait Counted: Priced + Clone + 'static`.
+            &used(Some(2), "Priced", Some("^0")),
+            // `trait Named: inner::Labelled + crate::tags::Tagged`.
+            &used(Some(4), "Labelled", Some("^0")),
+            &used(Some(4), "crate::tags::Tagged", Some("^1")),
+            // `impl Priced for Cart`, on `price`.
+            &used(Some(5), "Priced", Some("^0")),
+            // `impl ship::Shipped for Order`, through the file's binding of `ship`.
+            &used(Some(6), "crate::ship::Shipped", Some("^0")),
+        ]
+    );
+    assert!(got.uses.bindings.contains(&bind(
+        "crate::ship::Shipped",
+        "Shipped",
+        "crate::ship::Shipped"
+    )));
+    // A call through `self` of a member the block does not declare is stored, as before.
+    assert!(
+        got.uses
+            .uses
+            .contains(&used(Some(5), "Self", Some("twice")))
     );
 }
 

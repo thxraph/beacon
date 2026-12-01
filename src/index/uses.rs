@@ -57,6 +57,24 @@ pub const WHOLE_FILE: u32 = u32::MAX;
 /// Rust `impl` item, the type that `impl` is for, written as a path (`impl api::User`).
 pub const RECEIVER: &str = "Self";
 
+/// The name of a use whose member is read from the bases of the owner's class, past the class
+/// itself (Python's `super().m`): the symbol graph looks it up along the class's bases in their
+/// order (decision 0070).
+pub const SUPER: &str = "super";
+
+/// How the member of a use starts when its name is a base of the owner class-like rather than a
+/// use with a member, followed by the base's position (`^0` for the first): Python's
+/// `class C(B, D)`, PHP's `extends B` and `use T;`, Rust's `impl Trait for Type` (owned by an
+/// item of the block, else by the type) and `trait Sub: Super`. Members are identifiers, so
+/// none starts so (decision 0070).
+pub const BASE: &str = "^";
+
+/// The member of a use whose name is a name a trait use of the owner class-like gives a trait's
+/// method (PHP's `use T { x as y; }` stores `y`): a member of that name is not looked up past
+/// that class-like along the bases, since it stands for the trait's `x` (decision 0070, audit 34
+/// WO3).
+pub const ALIAS: &str = "=";
+
 /// The first byte of an encoded row.
 const VERSION: u8 = 3;
 

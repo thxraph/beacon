@@ -6,7 +6,7 @@
 
 use crate::git::{Checkout, Hash};
 use crate::impact::Graph;
-use crate::index::uses::{RECEIVER, Row, WHOLE_FILE};
+use crate::index::uses::{ALIAS, BASE, RECEIVER, Row, SUPER, WHOLE_FILE};
 use crate::locate::worktree;
 use crate::store::{self, NamedSymbol, Store, StoredSymbol};
 use anyhow::Result;
@@ -18,6 +18,10 @@ use std::sync::Arc;
 pub const KEEP: usize = 4;
 /// Re-exports followed for one name, at most.
 const MAX_HOPS: usize = 8;
+/// Levels of bases a member is looked up through from a class-like, at most (decision 0070).
+const MAX_BASE_DEPTH: usize = 16;
+/// Class-likes one lookup of a member along the bases visits, at most.
+const MAX_BASE_VISITS: usize = 256;
 
 /// An indexed code or test file of the view.
 pub struct GraphFile {
@@ -294,8 +298,23 @@ impl SymbolGraph {
         let mut edges: Vec<(u32, u32)> = Vec::new();
         // Per type or trait node and item name, the items of its `impl` and `trait` blocks; and
         // the uses of a member on a name that reached a node, as (user, node, member).
+        // Python's and PHP's methods are there too, per class-like node (decision 0070).
         let mut members: HashMap<(u32, &str), Vec<u32>> = HashMap::new();
         let mut pending: Vec<(u32, u32, &str)> = Vec::new();
+        // Per class-like node, its bases as (position, the class-like reached, if any); and the
+        // uses of a member a class-like does not declare, looked up along its bases once every
+        // file's are known, as (user, class-like, member, from past the class-like itself)
+        // (decision 0070).
+        let mut bases: HashMap<u32, Vec<(u32, Option<u32>)>> = HashMap::new();
+        let mut inherited: Vec<(u32, u32, &str, bool)> = Vec::new();
+        // Per class-like node, the names (lowercased) its trait uses give a trait's method
+        // (`ALIAS`, PHP; audit 34 WO3).
+        let mut aliases: HashMap<u32, Vec<String>> = HashMap::new();
+        let ordered: Vec<bool> = g
+            .files
+            .iter()
+            .map(|f| crate::imports::of(&f.path).is_some_and(|l| l.ordered_bases()))
+            .collect();
         for f in 0..g.files.len() {
             let u = data.uses[f];
             let count = g.files[f].symbols.len();
@@ -303,6 +322,10 @@ impl SymbolGraph {
             let class_members = lang.is_some_and(|l| l.class_members());
             let type_members = lang.is_some_and(|l| l.type_members());
             let receiver = lang.is_some_and(|l| l.receiver_uses());
+            let super_uses = lang.is_some_and(|l| l.ordered_bases());
+            // The local names of the file's bindings, for a dotted base (`models.Model`), built on
+            // first need.
+            let mut locals: Option<HashMap<&str, u32>> = None;
             // Per binding, by the symbol it applies to (none: the whole file) and local name (its
             // index in the row's strings): the node a bare use reaches, and the file it names.
             type Bound = (Option<u32>, Option<usize>, bool);
@@ -397,11 +420,10 @@ impl SymbolGraph {
                 }
             }
             // Per method of a class-like of the file (Python, PHP), the class-like whose method it
-            // is, and per class-like its methods by name (decision 0069): one forward pass over
-            // each class-like's members, a later (nested) class of the method's parent's name
-            // taking it over, as the nearest holds it (audit 33).
+            // is, and per class-like its methods by name in `members` (decision 0069): one forward
+            // pass over each class-like's members, a later (nested) class of the method's parent's
+            // name taking it over, as the nearest holds it (audit 33).
             let mut owner_of: Vec<Option<usize>> = Vec::new();
-            let mut by_class: HashMap<usize, HashMap<&str, Vec<u32>>> = HashMap::new();
             if receiver && !type_members {
                 let file = &g.files[f];
                 owner_of = vec![None; count];
@@ -420,10 +442,8 @@ impl SymbolGraph {
                 }
                 for (j, c) in owner_of.iter().enumerate() {
                     if let Some(c) = *c {
-                        by_class
-                            .entry(c)
-                            .or_default()
-                            .entry(file.symbol(j).name.as_str())
+                        members
+                            .entry((g.symbol_node(f, c), file.symbol(j).name.as_str()))
                             .or_default()
                             .push(g.symbol_node(f, j));
                     }
@@ -435,24 +455,41 @@ impl SymbolGraph {
                     Some(k) if (k as usize) < count => g.symbol_node(f, k as usize),
                     Some(_) => continue,
                 };
+                // A name a trait use of the owner class-like gives a trait's method (`ALIAS`,
+                // PHP's `use T { x as y; }`): no edge; a member of that name, in any case, is
+                // looked up no further along the bases (audit 34 WO3).
+                if us.member.is_some_and(|m| u.str(m) == ALIAS) {
+                    if us.owner.is_some() {
+                        aliases
+                            .entry(from)
+                            .or_default()
+                            .push(u.str(us.name).to_lowercase());
+                    }
+                    continue;
+                }
                 // A member of the receiver (`self.m()`, `Self::m()`, `$this->m()`; decision
-                // 0069): the items of that name of the owner's type (Rust) or class, else
-                // nothing; never through a binding.
+                // 0069): the items of that name of the owner's type (Rust) or class, else those
+                // it inherits (decision 0070), else nothing; never through a binding. Python's
+                // `super().m` (`SUPER`) looks past the owner's class.
                 if let Some(m) = us.member
                     && receiver
-                    && u.str(us.name) == RECEIVER
+                    && (u.str(us.name) == RECEIVER || (super_uses && u.str(us.name) == SUPER))
                 {
                     let Some(k) = us.owner.map(|k| k as usize) else {
                         continue;
                     };
+                    let m = u.str(m);
                     if type_members {
                         if let Some(&Some(t)) = holders.get(k) {
-                            pending.push((from, t, u.str(m)));
+                            pending.push((from, t, m));
                         }
-                    } else if let Some(&Some(c)) = owner_of.get(k)
-                        && let Some(targets) = by_class.get(&c).and_then(|n| n.get(u.str(m)))
-                    {
-                        edges.extend(targets.iter().filter(|&&t| t != from).map(|&t| (from, t)));
+                    } else if let Some(&Some(c)) = owner_of.get(k) {
+                        let class = g.symbol_node(f, c);
+                        match members.get(&(class, m)) {
+                            Some(targets) if u.str(us.name) == RECEIVER => edges
+                                .extend(targets.iter().filter(|&&t| t != from).map(|&t| (from, t))),
+                            _ => inherited.push((from, class, m, u.str(us.name) == SUPER)),
+                        }
                     }
                     continue;
                 }
@@ -463,6 +500,57 @@ impl SymbolGraph {
                     .owner
                     .and_then(|k| bound.get(&(Some(k), us.name)))
                     .or_else(|| bound.get(&(None, us.name)));
+                // A base of the owner class-like (`BASE`, decision 0070): the class or trait its
+                // name reaches, through a binding that is no namespace, else the file's own
+                // top-level symbol or a glob's, else for a dotted name (`models.Model`) the
+                // member of a namespace binding; none for anything else, a base outside the repo.
+                if let Some(m) = us.member
+                    && let Some(at) = u.str(m).strip_prefix(BASE)
+                {
+                    let Some(k) = us.owner.map(|k| k as usize).filter(|&k| k < count) else {
+                        continue;
+                    };
+                    let own = g.symbol_node(f, k);
+                    let class = match holders.get(k) {
+                        Some(&Some(t)) => Some(t),
+                        _ => Some(own).filter(|&n| !type_members || data.is_type(n)),
+                    };
+                    let Some(class) = class else { continue };
+                    let name = u.str(us.name);
+                    let reached = match binding {
+                        Some(&(Some(reached), _, false)) => Some(reached),
+                        Some(_) => None,
+                        None => match top(&data.tops[f], name) {
+                            Some(j) => Some(g.symbol_node(f, j)),
+                            None => match name.split_once('.') {
+                                Some((head, rest)) if !rest.contains('.') => {
+                                    let locals = locals.get_or_insert_with(|| {
+                                        u.bindings
+                                            .iter()
+                                            .map(|b| (u.str(b.local), b.local))
+                                            .collect()
+                                    });
+                                    match locals.get(head).and_then(|&i| bound.get(&(None, i))) {
+                                        Some(&(_, Some(h), true)) => {
+                                            data.find_top(&mut state, h, rest)
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                Some(_) => None,
+                                None => globs
+                                    .iter()
+                                    .filter(|(o, _)| o.is_none())
+                                    .find_map(|&(_, h)| data.find_top(&mut state, h, name)),
+                            },
+                        },
+                    };
+                    bases.entry(class).or_default().push((
+                        at.parse().unwrap_or(u32::MAX),
+                        reached.filter(|&n| data.is_class_like(n)),
+                    ));
+                    continue;
+                }
                 let to = match binding {
                     Some(&(_, Some(h), true)) => match us.member {
                         Some(m) => Some(
@@ -492,17 +580,24 @@ impl SymbolGraph {
                     },
                 };
                 // A member of a class (TypeScript's `this.m`, `super.m`, `C.m`; decision 0051):
-                // the class's methods of that name, else nothing.
+                // the class's methods of that name, else those it inherits (decision 0070), else
+                // nothing.
                 if class_members
                     && let Some(m) = us.member
                     && !binding.is_some_and(|b| b.2)
                 {
-                    if let Some(to) = to {
-                        data.class_methods(to, u.str(m), |t| {
+                    if let Some((file, c)) = to.and_then(|to| data.class_of(to)) {
+                        let m = u.str(m);
+                        let mut found = false;
+                        data.methods_of(file, c, m, |t| {
+                            found = true;
                             if t != from {
                                 edges.push((from, t));
                             }
                         });
+                        if !found {
+                            inherited.push((from, g.symbol_node(file, c), m, false));
+                        }
                     }
                     continue;
                 }
@@ -523,10 +618,37 @@ impl SymbolGraph {
             }
         }
         for (from, to, m) in pending {
-            if let Some(items) = members.get(&(to, m)) {
+            match members.get(&(to, m)) {
+                Some(items) => {
+                    edges.extend(items.iter().filter(|&&t| t != from).map(|&t| (from, t)))
+                }
+                None => inherited.push((from, to, m, false)),
+            }
+        }
+        // Each inherited member, looked up once per class-like, member and start (decision
+        // 0070).
+        for list in bases.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let mut walk = Inherit {
+            graph: &g,
+            bases: &bases,
+            members: &members,
+            aliases: &aliases,
+            ordered: &ordered,
+            orders: HashMap::new(),
+        };
+        let mut found: HashMap<(u32, &str, bool), Option<u32>> = HashMap::new();
+        for (from, class, m, past) in inherited {
+            let hit = *found
+                .entry((class, m, past))
+                .or_insert_with(|| walk.find(class, m, past));
+            if let Some(items) = hit.and_then(|d| members.get(&(d, m))) {
                 edges.extend(items.iter().filter(|&&t| t != from).map(|&t| (from, t)));
             }
         }
+        drop(walk);
         drop(data);
         let (test_module, declarations) = test_module;
         g.test_module = test_module;
@@ -607,6 +729,190 @@ fn offsets(n: usize, edges: impl Iterator<Item = (u32, u32)>) -> (Vec<u32>, Vec<
     }
     targets.shrink_to_fit();
     (at, targets)
+}
+
+/// Looks a member up along the bases of class-likes (decision 0070).
+struct Inherit<'a, 'g> {
+    graph: &'g SymbolGraph,
+    /// Per class-like node, its bases in order, as `build` read them.
+    bases: &'g HashMap<u32, Vec<(u32, Option<u32>)>>,
+    /// Per class-like node and name, its methods or items.
+    members: &'g HashMap<(u32, &'a str), Vec<u32>>,
+    /// Per class-like node, the names (lowercased) its trait uses give a trait's method.
+    aliases: &'g HashMap<u32, Vec<String>>,
+    /// Per file, whether its classes' bases are walked in Python's order.
+    ordered: &'g [bool],
+    /// Per class whose bases are walked in order, that order, built on first need.
+    orders: HashMap<u32, Vec<Option<u32>>>,
+}
+
+/// What a lookup along the bases found: the class-like declaring the member, none, or no
+/// answer it can stand by (two traits declare it, a trait use renames a method to it, or a
+/// limit was reached).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    At(u32),
+    Nothing,
+    Unsure,
+}
+
+impl<'a> Inherit<'a, '_> {
+    /// The nearest class-like declaring `member` from `class`, the class itself first unless
+    /// `past`: in Python's order, nothing past a base outside the repo; else (PHP, Rust) the
+    /// class-like itself, then its traits (one of them, nothing when two declare it), then its
+    /// base classes in order, a base outside the repo passed over. So a used trait outside the
+    /// repo (`use \Vendor\SoftDeletes;`) does not stop the walk to the base class, whose method
+    /// is reached even when that trait declares it too, a wrong edge kept for the common right
+    /// ones (audit 34 WO2). A class-like (itself or a trait at any depth) a trait use of which
+    /// gives a trait's method the member's name, in any case (`use T { x as y; }`, `as Y`), ends
+    /// the lookup with nothing, since `y` stands for that trait's `x` (audit 34 WO3).
+    fn find(&mut self, class: u32, member: &'a str, past: bool) -> Option<u32> {
+        if self.ordered[self.graph.node(class).file] {
+            let bases = self.bases;
+            let order = self
+                .orders
+                .entry(class)
+                .or_insert_with(|| python_order(bases, class));
+            for &x in order.iter().skip(usize::from(past)) {
+                let x = x?;
+                if self.members.contains_key(&(x, member)) {
+                    return Some(x);
+                }
+            }
+            return None;
+        }
+        let mut path = Vec::new();
+        let mut budget = MAX_BASE_VISITS;
+        let lower = (!self.aliases.is_empty()).then(|| member.to_lowercase());
+        let alias = lower.as_deref();
+        match self.grouped(class, member, alias, !past, &mut path, &mut budget) {
+            Found::At(x) => Some(x),
+            Found::Nothing | Found::Unsure => None,
+        }
+    }
+
+    /// `find` for PHP and Rust, from `class` (itself looked at with `own`), `path` holding the
+    /// class-likes the lookup came through (a cycle stops there). A base outside the repo (`None`)
+    /// is passed over among the traits and the base classes alike (see `find`). `alias`: the
+    /// member lowercased, when some class-like has an alias.
+    fn grouped(
+        &self,
+        class: u32,
+        member: &'a str,
+        alias: Option<&str>,
+        own: bool,
+        path: &mut Vec<u32>,
+        budget: &mut usize,
+    ) -> Found {
+        if own && self.members.contains_key(&(class, member)) {
+            return Found::At(class);
+        }
+        if let Some(a) = alias
+            && self
+                .aliases
+                .get(&class)
+                .is_some_and(|names| names.iter().any(|n| n == a))
+        {
+            return Found::Unsure;
+        }
+        let Some(list) = self.bases.get(&class) else {
+            return Found::Nothing;
+        };
+        if *budget == 0 || path.len() >= MAX_BASE_DEPTH {
+            return Found::Unsure;
+        }
+        *budget -= 1;
+        path.push(class);
+        let next = |b: Option<u32>, trait_: bool, path: &[u32]| {
+            b.filter(|&b| self.is_trait(b) == trait_ && !path.contains(&b))
+        };
+        let mut hit = Found::Nothing;
+        for &(_, b) in list {
+            let Some(b) = next(b, true, path) else {
+                continue;
+            };
+            match (self.grouped(b, member, alias, true, path, budget), hit) {
+                (Found::Nothing, _) => {}
+                (Found::At(x), Found::Nothing) => hit = Found::At(x),
+                (Found::At(x), Found::At(y)) if x == y => {}
+                _ => {
+                    hit = Found::Unsure;
+                    break;
+                }
+            }
+        }
+        if hit == Found::Nothing {
+            for &(_, b) in list {
+                let Some(b) = next(b, false, path) else {
+                    continue;
+                };
+                hit = self.grouped(b, member, alias, true, path, budget);
+                if hit != Found::Nothing {
+                    break;
+                }
+            }
+        }
+        path.pop();
+        hit
+    }
+
+    fn is_trait(&self, id: u32) -> bool {
+        let n = self.graph.node(id);
+        n.symbol
+            .is_some_and(|k| self.graph.files[n.file].symbol(k).kind == "trait")
+    }
+}
+
+/// Python's order of the class `class` and its bases: depth first and left to right, a class
+/// reached twice kept at its last place, which is the method resolution order wherever the two
+/// agree; `None` for a base outside the repo, which goes with the place of the class naming it
+/// (a class's first place dropped drops it too: audit 34 WO1), and past `MAX_BASE_DEPTH` or
+/// `MAX_BASE_VISITS`, which is always kept. A base already on the way down (a cycle) is passed
+/// over.
+fn python_order(bases: &HashMap<u32, Vec<(u32, Option<u32>)>>, class: u32) -> Vec<Option<u32>> {
+    /// Each place: a class, or `None` with the place of the class whose base it is (`None` for
+    /// a limit).
+    type Place = (Option<u32>, Option<usize>);
+    fn visit(
+        bases: &HashMap<u32, Vec<(u32, Option<u32>)>>,
+        c: u32,
+        path: &mut Vec<u32>,
+        out: &mut Vec<Place>,
+    ) {
+        if out.len() >= MAX_BASE_VISITS || path.len() > MAX_BASE_DEPTH {
+            out.push((None, None));
+            return;
+        }
+        let at = out.len();
+        out.push((Some(c), None));
+        let Some(list) = bases.get(&c) else { return };
+        path.push(c);
+        for &(_, b) in list {
+            match b {
+                Some(b) if path.contains(&b) => {}
+                Some(b) => visit(bases, b, path, out),
+                None => out.push((None, Some(at))),
+            }
+        }
+        path.pop();
+    }
+    let mut out = Vec::new();
+    visit(bases, class, &mut Vec::new(), &mut out);
+    // Whether each place is kept: a class at its last place.
+    let mut seen = std::collections::HashSet::new();
+    let mut last = vec![false; out.len()];
+    for (i, &(c, _)) in out.iter().enumerate().rev() {
+        last[i] = c.is_some_and(|c| seen.insert(c));
+    }
+    out.iter()
+        .enumerate()
+        .filter(|&(i, &(c, of))| match (c, of) {
+            (Some(_), _) => last[i],
+            (None, Some(o)) => last[o],
+            (None, None) => true,
+        })
+        .map(|(_, &(c, _))| c)
+        .collect()
 }
 
 /// The file's top-level symbols (exported ones only with `exported`) by name, sorted, the first
@@ -712,16 +1018,28 @@ impl<'a> Data<'a> {
         })
     }
 
-    /// Each method named `member` of the class the node `id` stands for: the class itself, or the
-    /// first top-level class of its name in its file (`interface C` merged with `class C`), else
-    /// the class-like itself (PHP's interface, trait or enum). A getter and its setter are both.
-    fn class_methods(&self, id: u32, member: &str, edge: impl FnMut(u32)) {
+    /// Whether the node is a class or a trait, which a class-like may inherit from (decision
+    /// 0070).
+    fn is_class_like(&self, id: u32) -> bool {
         let n = self.graph.node(id);
-        let Some(k) = n.symbol else { return };
+        n.symbol.is_some_and(|k| {
+            matches!(
+                self.graph.files[n.file].symbol(k).kind.as_str(),
+                "class" | "trait"
+            )
+        })
+    }
+
+    /// The class the node `id` stands for, as (file, symbol): the class itself, or the first
+    /// top-level class of its name in its file (`interface C` merged with `class C`), else the
+    /// class-like itself (PHP's interface, trait or enum). `methods_of` gives its methods.
+    fn class_of(&self, id: u32) -> Option<(usize, usize)> {
+        let n = self.graph.node(id);
+        let k = n.symbol?;
         let f = &self.graph.files[n.file];
         let s = f.symbol(k);
         if s.parent.is_some() {
-            return;
+            return None;
         }
         let class = match s.kind.as_str() {
             "class" => Some(k),
@@ -730,9 +1048,7 @@ impl<'a> Data<'a> {
                 .position(|x| x.parent.is_none() && x.kind == "class" && x.name == s.name)
                 .or_else(|| matches!(kind, "interface" | "trait" | "enum").then_some(k)),
         };
-        if let Some(c) = class {
-            self.methods_of(n.file, c, member, edge);
-        }
+        class.map(|c| (n.file, c))
     }
 
     /// Each method named `member` of the top-level class-like symbol `c` of `file`: those after

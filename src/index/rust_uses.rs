@@ -9,10 +9,11 @@
 //! with member `new`). Inside an item of an `impl` or `trait` block, `self.m()`, `Self::m` and
 //! `<Self as Trait>::m` are uses of the member `m` of the receiver (`uses::RECEIVER`), and the
 //! items of an `impl` whose type is a path get a binding of it named by the receiver (decision
-//! 0069).
+//! 0069). The trait of an `impl Trait for Type` and a trait's bounds are bases (`uses::BASE`) of
+//! the type and the trait, through which the graph reaches a trait's items (decision 0070).
 
 use super::rust::{self, last_segment};
-use super::uses::{Binding, Export, RECEIVER, Use, Uses};
+use super::uses::{BASE, Binding, Export, RECEIVER, Use, Uses};
 use super::{Extracted, Symbol, node_text};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -83,6 +84,7 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         declared: HashMap::new(),
         glob: false,
         impl_paths: Vec::new(),
+        traits: Vec::new(),
     };
     w.walk(tree.root_node());
     let mut uses = w.finish();
@@ -191,6 +193,10 @@ struct Walk<'s> {
     glob: bool,
     /// Each `impl` whose type is written as a path (`impl api::User`).
     impl_paths: Vec<ImplPath>,
+    /// Each trait an `impl` implements or a trait extends (decision 0070): the symbol it is a
+    /// base of (by position: the block's first item, else the type the file defines there; the
+    /// trait), the trait's path and the inline modules it is written in.
+    traits: Vec<(u32, Vec<String>, Rc<Vec<String>>)>,
 }
 
 /// A node's named children with their field names.
@@ -302,6 +308,19 @@ fn impl_path(mut ty: Node, src: &[u8]) -> Option<Vec<String>> {
         return None;
     }
     segments(ty, src).filter(|s| s.len() > 1)
+}
+
+/// The segments of a trait as an `impl` or a trait's bounds write it (`Priced`, `a::Priced`,
+/// `From<User>`), its generics aside; `None` for anything else (`?Sized`, a lifetime, `for<'a>
+/// Fn(&'a T)`).
+fn trait_path(mut tr: Node, src: &[u8]) -> Option<Vec<String>> {
+    if tr.kind() == "generic_type" {
+        tr = tr.child_by_field_name("type")?;
+    }
+    if !matches!(tr.kind(), "type_identifier" | "scoped_type_identifier") {
+        return None;
+    }
+    segments(tr, src).filter(|s| !s.is_empty())
 }
 
 impl Walk<'_> {
@@ -477,10 +496,28 @@ impl Walk<'_> {
                         let segs = impl_path(ty, self.src);
                         let ty = last_segment(ty, self.src);
                         let here = cx.mods.last().map(String::as_str);
-                        if let Some(k) = self.symbols.iter().position(|s| {
+                        let defined = self.symbols.iter().position(|s| {
                             s.name == ty && s.parent.as_deref() == here && s.kind != "method"
-                        }) {
+                        });
+                        if let Some(k) = defined {
                             inner.owner = Some(k as u32);
+                        }
+                        // `impl Trait for Type` at item level: the trait is a base of the
+                        // block's type, recorded on its first item, else on the type when the
+                        // file defines it here under a plain name (decision 0070).
+                        if !cx.in_body
+                            && let Some(tr) = node.child_by_field_name("trait")
+                            && let Some(path) = trait_path(tr, self.src)
+                        {
+                            let first = node.child_by_field_name("body").and_then(|b| {
+                                kids(b)
+                                    .into_iter()
+                                    .find_map(|(_, item)| self.owners.get(&item.id()).copied())
+                            });
+                            let ty = defined.filter(|_| segs.is_none()).map(|k| k as u32);
+                            if let Some(k) = first.or(ty) {
+                                self.traits.push((k, path, cx.mods.clone()));
+                            }
                         }
                         // The items of an `impl` of a path, at item level: their type is the
                         // path's, not whatever its last segment names in the file.
@@ -493,6 +530,19 @@ impl Walk<'_> {
                                 .collect();
                             if !items.is_empty() {
                                 self.impl_paths.push((items, segs, cx.mods.clone()));
+                            }
+                        }
+                    }
+                    // `trait Sub: Super + …`: each trait bound is a base of the trait.
+                    if kind == "trait_item"
+                        && symbol
+                        && !cx.in_body
+                        && let Some(k) = cx.owner
+                        && let Some(bounds) = node.child_by_field_name("bounds")
+                    {
+                        for (_, b) in kids(bounds) {
+                            if let Some(path) = trait_path(b, self.src) {
+                                self.traits.push((k, path, cx.mods.clone()));
                             }
                         }
                     }
@@ -1108,32 +1158,7 @@ impl Walk<'_> {
         // binding's specifier; one from an inline module of the file is left to the item's
         // parent, as before.
         for (items, segs, mods) in std::mem::take(&mut self.impl_paths) {
-            let head = segs[0].as_str();
-            let full = match head {
-                "crate" | "self" | "super" | "" => normalize(segs, &mods),
-                _ if self
-                    .symbols
-                    .iter()
-                    .any(|s| s.kind == "module" && s.name == head) =>
-                {
-                    continue;
-                }
-                _ => match self
-                    .uses
-                    .bindings
-                    .iter()
-                    .find(|b| b.owner.is_none() && b.local == head)
-                {
-                    Some(b) => b
-                        .spec
-                        .split("::")
-                        .map(String::from)
-                        .chain(segs[1..].iter().cloned())
-                        .collect(),
-                    None => segs,
-                },
-            };
-            let Some(full) = self.unalias(full) else {
+            let Some(full) = self.rooted(segs, &mods) else {
                 continue;
             };
             let at = item_at(&full);
@@ -1148,10 +1173,82 @@ impl Walk<'_> {
                 });
             }
         }
+        // Each trait a type implements or a trait extends: a use of the trait whose member is
+        // `uses::BASE` and its position, owned as recorded (decision 0070). A plain name when the
+        // file knows it (a binding or an item; a glob could give any name but the prelude's),
+        // so a standard trait gives nothing; a path, under a binding named by its specifier, as
+        // a path from a root is; one from an inline module of the file, by its last name.
+        let mut count: HashMap<u32, u32> = HashMap::new();
+        for (owner, segs, mods) in std::mem::take(&mut self.traits) {
+            let last = segs.last().cloned().unwrap_or_default();
+            let name = if segs.len() == 1 {
+                let open = self.glob && !PRELUDE.contains(&last.as_str());
+                if !(bound.contains(&last) || items.contains(&last) || open) {
+                    continue;
+                }
+                last
+            } else if modules.contains(segs[0].as_str()) {
+                if !items.contains(&last) {
+                    continue;
+                }
+                last
+            } else {
+                match self.rooted(segs, &mods) {
+                    Some(full) if item_at(&full) + 1 == full.len() => {
+                        let spec = full.join("::");
+                        if by_spec.insert(spec.clone()) {
+                            self.bind(full, spec.clone(), None);
+                        }
+                        spec
+                    }
+                    _ => continue,
+                }
+            };
+            let at = count.entry(owner).or_insert(0);
+            out.push(Use {
+                owner: Some(owner),
+                name,
+                member: Some(format!("{BASE}{at}")),
+            });
+            *at += 1;
+        }
         out.sort();
         out.dedup();
         let mut uses = std::mem::take(&mut self.uses);
         uses.uses = out;
         uses
+    }
+
+    /// The path `segs`, written in the inline modules `mods`, from its root: a path from a root
+    /// as written (`self` and `super` rewritten), one from a name the file binds through that
+    /// binding's specifier, else as written; `None` for one from an inline module of the file
+    /// and for a standard crate's.
+    fn rooted(&self, segs: Vec<String>, mods: &[String]) -> Option<Vec<String>> {
+        let head = segs[0].as_str();
+        let full = match head {
+            "crate" | "self" | "super" | "" => normalize(segs, mods),
+            _ if self
+                .symbols
+                .iter()
+                .any(|s| s.kind == "module" && s.name == head) =>
+            {
+                return None;
+            }
+            _ => match self
+                .uses
+                .bindings
+                .iter()
+                .find(|b| b.owner.is_none() && b.local == head)
+            {
+                Some(b) => b
+                    .spec
+                    .split("::")
+                    .map(String::from)
+                    .chain(segs[1..].iter().cloned())
+                    .collect(),
+                None => segs,
+            },
+        };
+        self.unalias(full)
     }
 }
