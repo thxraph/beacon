@@ -1,6 +1,6 @@
 # Layout
 
-Which file holds what: a line for every Rust source, test and example file and every folder of test fixtures; the page's files and the assets under the line of their folder where they share one. Grouped by area. Add a line when you add a file, and move or remove it when the file moves or goes; `tests/docs_layout.rs` checks that the list is complete.
+Which file holds what: a line for every Rust source, test and example file and every folder of test fixtures; the page's files and the assets under the line of their folder where they share one. Grouped by area. Add a line when you add a file, and move or remove it when the file moves or goes; `tests/it/docs_layout.rs` checks that the list is complete.
 
 ## Commands and dispatch
 
@@ -12,8 +12,8 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/cli.rs`: tests that run the built binary, the files `build.rs` watches (it includes `build.rs` as a module), and the shared test folders' removal and sweep (decision 0066).
-- `tests/json.rs`: `status` (also with a repo list that does not parse), `impact --changed` (pinned, `--base`, renames, each cap alone, every listed test in `run`, a file not read, errors), `note --list` and `ledger` as JSON through the binary, an argument that is not Unicode, and the ignored 50-file timing.
+- `tests/it/cli.rs`: tests that run the built binary, the files `build.rs` watches (it includes `build.rs` as a module), and the shared test folders' removal and sweep (decision 0066).
+- `tests/it/json.rs`: `status` (also with a repo list that does not parse), `impact --changed` (pinned, `--base`, renames, each cap alone, every listed test in `run`, a file not read, errors), `note --list` and `ledger` as JSON through the binary, an argument that is not Unicode, and the ignored 50-file timing.
 
 ## Daemon and transport
 
@@ -26,10 +26,10 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `examples/daemon_client.rs`: a short-lived client that `tests/daemon.rs` runs; with `--wait`, it waits on stdin before and after, so a test can put it in a job.
-- `tests/daemon.rs`: daemon lifecycle, protocol and client tests.
-- `tests/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
-- `tests/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold, and a change of one language's format number.
+- `examples/daemon_client.rs`: a short-lived client that `tests/it/daemon.rs` runs; with `--wait`, it waits on stdin before and after, so a test can put it in a job.
+- `tests/it/daemon.rs`: daemon lifecycle, protocol and client tests.
+- `tests/it/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
+- `tests/it/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold, and a change of one language's format number.
 
 ## Index store, state file and sync
 
@@ -45,11 +45,11 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/store.rs`: sync tests against throwaway git repos.
-- `tests/failures.rs`: the failure kind each failed call gets in its ledger row, from the errors the daemon really returns, and `beacon ledger`'s table of them.
-- `tests/prune.rs`: prune tests against throwaway git repos.
-- `tests/walk.rs`: the walk for untracked files only after writes (decision 0047): after a recorded write, after a shell call, by age, after the git index changed, `read`'s walk and retry, a write in another worktree.
-- `tests/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
+- `tests/it/store.rs`: sync tests against throwaway git repos.
+- `tests/it/failures.rs`: the failure kind each failed call gets in its ledger row, from the errors the daemon really returns, and `beacon ledger`'s table of them.
+- `tests/it/prune.rs`: prune tests against throwaway git repos.
+- `tests/it/walk.rs`: the walk for untracked files only after writes (decision 0047): after a recorded write, after a shell call, by age, after the git index changed, `read`'s walk and retry, a write in another worktree.
+- `tests/it/profile.rs`: profile lookup, the adapters, `locate --module`, picked modules, exclusions, and the daemon following profile edits.
 
 ## Indexers per language
 
@@ -69,9 +69,9 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
-- `tests/index_size.rs`: ignored; builds a generated corpus and prints the index file's size per table and the text stage's times.
-- `tests/extractor_safety.rs`: every fixture through `index::check`, and each grammar's deep nesting at 3,000, 6,000 and 20,000 levels: no crash, linear time, the text row only (the depth limit); a new language adds its fixtures and deep cases here. Each extractor's output on `tests/fixtures/format/` pinned to its format number (decision 0067).
+- `tests/it/index.rs`: symbol extraction golden tests and indexing tests against throwaway git repos.
+- `tests/it/index_size.rs`: ignored; builds a generated corpus and prints the index file's size per table and the text stage's times.
+- `tests/it/extractor_safety.rs`: every fixture through `index::check`, and each grammar's deep nesting at 3,000, 6,000 and 20,000 levels: no crash, linear time, the text row only (the depth limit); a new language adds its fixtures and deep cases here. Each extractor's output on `tests/fixtures/format/` pinned to its format number (decision 0067).
 
 ### Fixtures
 
@@ -81,7 +81,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/fixtures/self_uses.rs`: the synthetic Rust module of the uses through `self` and `Self` golden test (decision 0069).
 - `tests/fixtures/inherited.rs`: the synthetic Rust module of the traits-as-bases golden test (`impl Trait for Type` with and without items, trait bounds, paths, standard traits; decision 0070).
 - `tests/fixtures/sample.py`: the synthetic Python sample for the Python golden test.
-- `tests/fixtures/uses.py`: the synthetic Python sample of every import and use form, for `tests/python_imports.rs`.
+- `tests/fixtures/uses.py`: the synthetic Python sample of every import and use form, for `tests/it/python_imports.rs`.
 - `tests/fixtures/self_uses.py`: the synthetic Python module of the uses through `self`, `cls`, `super()` and the class's name golden test (decision 0069).
 - `tests/fixtures/inherited.py`: the synthetic Python module of the bases and inherited members golden test (bases of every form, calls of members a class does not declare, `super()`; decision 0070).
 - `tests/fixtures/sample.php`: the synthetic PHP sample for the PHP golden test (inline HTML, namespace, every class-like, each visibility, a closure, an anonymous class, a syntax error).
@@ -89,8 +89,8 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/fixtures/self_uses.php`: the synthetic PHP file of the uses through `$this`, `self`, `static`, `parent` and the class's name golden test (decision 0069).
 - `tests/fixtures/inherited.php`: the synthetic PHP file of the bases and inherited members golden test (`extends`, used traits, a trait using a trait, an enum using one; decision 0070).
 - `tests/fixtures/sample.sh`: the synthetic shell script of the Shell golden test (both definition forms, docs, heredoc, `case`, nested functions).
-- `tests/fixtures/md/`: synthetic Markdown files (`guide.md`, `plain.md`, `empty.md`) for the splitter and docs tests in `tests/docs.rs`.
-- `tests/fixtures/format/`: copies of the language fixtures above, which no other test uses, whose extraction `tests/extractor_safety.rs` pins to each extractor's format number (decision 0067); they only grow, by the case an extractor change is about.
+- `tests/fixtures/md/`: synthetic Markdown files (`guide.md`, `plain.md`, `empty.md`) for the splitter and docs tests in `tests/it/docs.rs`.
+- `tests/fixtures/format/`: copies of the language fixtures above, which no other test uses, whose extraction `tests/it/extractor_safety.rs` pins to each extractor's format number (decision 0067); they only grow, by the case an extractor change is about.
 - `tests/fixtures/format/sample.rs`: the frozen copy of `tests/fixtures/sample.rs` for the Rust extractor's golden output.
 - `tests/fixtures/format/uses.rs`: the frozen copy of `tests/fixtures/uses.rs` for the Rust extractor's golden output.
 - `tests/fixtures/format/self_uses.rs`: the frozen copy of `tests/fixtures/self_uses.rs` for the Rust extractor's golden output.
@@ -111,11 +111,11 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/impact.rs`: specifier resolution, tsconfig path aliases, impact for files and symbols, the budget cut, `impact --changed`, the CLI, and a small TypeScript repo's answers pinned whole.
-- `tests/graph.rs`: resolution, the graph following edits and worktrees, the cache, each `graph.*` method, the CLI, and the build, `graph.map` and `impact --changed` timings (ignored).
-- `tests/rust_imports.rs`: Rust imports and uses on synthetic Cargo workspaces: resolution, the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, a pack, TypeScript beside Rust (a name both define, the `run:` line), and the fifth audit's cases.
-- `tests/python_imports.rs`: Python imports and uses: the golden extraction, locals, globs, resolution (flat, `src/` and declared layouts, relative imports, namespace packages, the standard library), the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, the `run:` line, and Python beside TypeScript and Rust.
-- `tests/php_imports.rs`: PHP imports and uses on synthetic Composer repos: extraction, resolution (PSR-4, PSR-0, declared names, includes, a monorepo, vendor), the symbol graph, `impact` of a file, a class, a method and `--changed`, the `graph.*` methods, the `run:` line, PHP beside TypeScript, and the build timing (ignored).
+- `tests/it/impact.rs`: specifier resolution, tsconfig path aliases, impact for files and symbols, the budget cut, `impact --changed`, the CLI, and a small TypeScript repo's answers pinned whole.
+- `tests/it/graph.rs`: resolution, the graph following edits and worktrees, the cache, each `graph.*` method, the CLI, and the build, `graph.map` and `impact --changed` timings (ignored).
+- `tests/it/rust_imports.rs`: Rust imports and uses on synthetic Cargo workspaces: resolution, the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, a pack, TypeScript beside Rust (a name both define, the `run:` line), and the fifth audit's cases.
+- `tests/it/python_imports.rs`: Python imports and uses: the golden extraction, locals, globs, resolution (flat, `src/` and declared layouts, relative imports, namespace packages, the standard library), the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, the `run:` line, and Python beside TypeScript and Rust.
+- `tests/it/php_imports.rs`: PHP imports and uses on synthetic Composer repos: extraction, resolution (PSR-4, PSR-0, declared names, includes, a monorepo, vendor), the symbol graph, `impact` of a file, a class, a method and `--changed`, the `graph.*` methods, the `run:` line, PHP beside TypeScript, and the build timing (ignored).
 
 ## Answers: locate, read, pack, schema, notes, run
 
@@ -134,15 +134,15 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
-- `tests/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
-- `tests/served.rs`: session dedup through the daemon, the session-start hook and the MCP process.
-- `tests/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
-- `tests/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).
-- `tests/note.rs`: notes in-process against temp repos, and through the CLI.
-- `tests/lenient.rs`: decision 0045 on throwaway repos: `locate --module` and `pack` with names that are no module, the MCP answer cap with and without `MAX_MCP_OUTPUT_TOKENS`, schema discovery from migrations and dumps, a handoff given a module, and one test per seventh-audit finding (L1 to L13).
-- `tests/run.rs`: `beacon run` tests, with `--json` and `--timeout`.
-- `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/run.rs` runs; it can start a sleeping child and write its pid.
+- `tests/it/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
+- `tests/it/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
+- `tests/it/served.rs`: session dedup through the daemon, the session-start hook and the MCP process.
+- `tests/it/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
+- `tests/it/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).
+- `tests/it/note.rs`: notes in-process against temp repos, and through the CLI.
+- `tests/it/lenient.rs`: decision 0045 on throwaway repos: `locate --module` and `pack` with names that are no module, the MCP answer cap with and without `MAX_MCP_OUTPUT_TOKENS`, schema discovery from migrations and dumps, a handoff given a module, and one test per seventh-audit finding (L1 to L13).
+- `tests/it/run.rs`: `beacon run` tests, with `--json` and `--timeout`.
+- `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/it/run.rs` runs; it can start a sleeping child and write its pid.
 
 ### Fixtures
 
@@ -162,10 +162,10 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon; the read gate's whole and repeat reads per agent, after edits and clears, and where it never applies; the outline in new and nested worktrees), `beacon brief`, and the hook part of `beacon ledger`.
-- `tests/caller.rs`: answers for the caller's worktree: the pre-tool hook and the MCP process against a real daemon, linked worktrees, pairing by id, two agents with the same input, a call that never arrived, the fallback without ids, a paused repo, after a clear, absolute and mixed targets, share paths, the trace.
-- `tests/agents.rs`: the hook's skipped brief and doctor's line against synthetic definitions in a temp repo and a temp claude dir.
-- `tests/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
+- `tests/it/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon; the read gate's whole and repeat reads per agent, after edits and clears, and where it never applies; the outline in new and nested worktrees), `beacon brief`, and the hook part of `beacon ledger`.
+- `tests/it/caller.rs`: answers for the caller's worktree: the pre-tool hook and the MCP process against a real daemon, linked worktrees, pairing by id, two agents with the same input, a call that never arrived, the fallback without ids, a paused repo, after a clear, absolute and mixed targets, share paths, the trace.
+- `tests/it/agents.rs`: the hook's skipped brief and doctor's line against synthetic definitions in a temp repo and a temp claude dir.
+- `tests/it/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
 
 ## Setup: init, doctor and the user's settings
 
@@ -177,14 +177,14 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing but the stored check for a newer release.
 - `src/update.rs`: the check for a newer release (decision 0057): the daemon's daily thread, `curl` against GitHub's latest release, `<home>/update.json`, the version comparison, the page's `update` field and doctor's line.
 - `src/daily.rs`: the daemon's daily work (decision 0064): the day's misses report, the newest 30 days of reports kept, the hooks' rows older than 90 days deleted.
-- `tests/update.rs`: `beacon doctor`'s line on a newer release, with curl reading a `file://` fixture through `BEACON_UPDATE_URL`: a newer release, a stored check read again, up to date, a failed check, checks off.
-- `tests/fixtures/update/`: synthetic answers of GitHub's latest-release call (`release.json`, a newer version; `older.json`) for `tests/update.rs` and `src/update.rs`.
+- `tests/it/update.rs`: `beacon doctor`'s line on a newer release, with curl reading a `file://` fixture through `BEACON_UPDATE_URL`: a newer release, a stored check read again, up to date, a failed check, checks off.
+- `tests/fixtures/update/`: synthetic answers of GitHub's latest-release call (`release.json`, a newer version; `older.json`) for `tests/it/update.rs` and `src/update.rs`.
 - `src/upgrade.rs`: `beacon upgrade` (decision 0053): installs the running build over the installed program: the `state.db` backup, the daemon stopped, the old program aside, the copy, the installed program's first start, `ui --no-open` and `doctor`, the background re-index; `--dry-run`; refusing another home, an unsure target and itself; the rollback when the installed program does not run; the names of programs moved aside.
-- `tests/upgrade.rs`: `beacon upgrade` against a scratch install and home (the settings' target, the page's address kept, the `state.db` backup, the re-index, a dry run, refusing itself, an old program still running on Windows, another home, `--to` and settings it cannot be sure of, the rollback, an open MCP session across an upgrade), the development-build guard per entry point (with `--json`), and the same-program-file rule.
+- `tests/it/upgrade.rs`: `beacon upgrade` against a scratch install and home (the settings' target, the page's address kept, the `state.db` backup, the re-index, a dry run, refusing itself, an old program still running on Windows, another home, `--to` and settings it cannot be sure of, the rollback, an open MCP session across an upgrade), the development-build guard per entry point (with `--json`), and the same-program-file rule.
 
 ### Tests
 
-- `tests/init.rs`: profile proposals, install, update, uninstall, the CLAUDE.md section and `doctor`, against temp homes and temp Claude folders.
+- `tests/it/init.rs`: profile proposals, install, update, uninstall, the CLAUDE.md section and `doctor`, against temp homes and temp Claude folders.
 
 ## Repo list, page and statistics
 
@@ -200,9 +200,9 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/repo.rs`: paused and ignored repos through the daemon, hooks and MCP; each `beacon repo` subcommand; caches after forget and remove.
-- `tests/stats.rs`: the `stats.*` methods against synthetic `state.db` rows (`stats.savings`: totals, days, repos, tools, the read gate, `cli` left out, the period), an index, baseline reports and bench results; `beacon stats`.
-- `tests/ui.rs`: the page and API over raw HTTP: access rules, headers, the fonts, one full flow, `beacon ui --no-open`, the address kept across daemon restarts, a LAN peer read-only, every method in one of the two lists, the listener's limits, the port shared with nothing, `doctor`'s LAN line, the `daemon` answer's newer release.
+- `tests/it/repo.rs`: paused and ignored repos through the daemon, hooks and MCP; each `beacon repo` subcommand; caches after forget and remove.
+- `tests/it/stats.rs`: the `stats.*` methods against synthetic `state.db` rows (`stats.savings`: totals, days, repos, tools, the read gate, `cli` left out, the period), an index, baseline reports and bench results; `beacon stats`.
+- `tests/it/ui.rs`: the page and API over raw HTTP: access rules, headers, the fonts, one full flow, `beacon ui --no-open`, the address kept across daemon restarts, a LAN peer read-only, every method in one of the two lists, the listener's limits, the port shared with nothing, `doctor`'s LAN line, the `daemon` answer's newer release.
 - `tests/page/`: the page checks in headless Edge (Node 22, not `cargo test`): `run.js` (the runner), `checks.js`, `lib.js` (scratch home, driver), `gen.js` (synthetic repos), `speed/` (figures only).
 - `tests/page/shots.js`: screenshots of the Graph tab's four 2D levels on the generated `big` repo, to compare a change pixel for pixel (`--sw`); asserts nothing.
 
@@ -217,20 +217,21 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ### Tests
 
-- `tests/baseline.rs`: `beacon baseline` on synthetic session logs.
-- `tests/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, table 6's classes, `--repo`, `--days`, the report and JSON, the daemon's daily report, report clean-up and hook row deletion; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, replays writing nothing, and one miss for each reason a replay gives.
-- `tests/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
-- `examples/fake_agent.rs`: a stand-in for `claude` that `tests/bench.rs` runs.
+- `tests/it/baseline.rs`: `beacon baseline` on synthetic session logs.
+- `tests/it/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, table 6's classes, `--repo`, `--days`, the report and JSON, the daemon's daily report, report clean-up and hook row deletion; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, replays writing nothing, and one miss for each reason a replay gives.
+- `tests/it/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
+- `examples/fake_agent.rs`: a stand-in for `claude` that `tests/it/bench.rs` runs.
 
 ### Fixtures
 
-- `tests/fixtures/logs/`: a synthetic session log with a subagent's log (`sess-1.jsonl`, `sess-1/subagents/`), read by `tests/baseline.rs` and `tests/stats.rs`.
+- `tests/fixtures/logs/`: a synthetic session log with a subagent's log (`sess-1.jsonl`, `sess-1/subagents/`), read by `tests/it/baseline.rs` and `tests/it/stats.rs`.
 
 ## Shared test helpers and this list
 
-- `tests/common/mod.rs`: helpers the test files share: `exe`, `spawn_copy`, `beacon`, `hook` (with `HOOK_WAIT`), `git`, `write`, `folder` (removed when its test ends; the first call in a test binary sweeps the folders of runs whose process is gone, decision 0066), `init`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
+- `tests/it/main.rs`: the one integration test binary (decision 0071): `common` and a `mod` line for each test file in `tests/it/`; a new test file gets its line here.
+- `tests/common/mod.rs`: helpers the test files share (`use crate::common;`, included by path from `tests/it/main.rs`): `exe`, `spawn_copy`, `beacon`, `hook` (with `HOOK_WAIT`), `git`, `write`, `folder` (removed when its test ends; the first call in a test binary sweeps the folders of runs whose process is gone, decision 0066), `init`, `repo`, `open_store`, `stdout`, `stop` and the daemon `Guard`.
 - `src/test_folder.rs`: a fresh temp folder removed when its test ends (decision 0066), for the unit tests (`crate::test_folder`) and, included by path, `tests/common/mod.rs`.
-- `tests/docs_layout.rs`: a line in `docs/layout.md` starts with every `.rs` file under `src/`, `tests/` and `examples/`, `build.rs` and every folder under `tests/fixtures/`, and with each file under `assets/` and `tests/page/` or a folder holding it; every path a line starts with exists.
+- `tests/it/docs_layout.rs`: a line in `docs/layout.md` starts with every `.rs` file under `src/`, `tests/` and `examples/`, `build.rs` and every folder under `tests/fixtures/`, and with each file under `assets/` and `tests/page/` or a folder holding it; every path a line starts with exists.
 
 ## Build
 

@@ -1,4 +1,4 @@
-//! A short-lived client for tests/daemon.rs: `daemon_client <beacon exe>` connects to the
+//! A short-lived client for tests/it/daemon.rs: `daemon_client <beacon exe>` connects to the
 //! daemon of `BEACON_HOME` (starting it from that executable), prints its pid and exits.
 //! `daemon_client <beacon exe> --wait` first reads one line from stdin, and after printing the
 //! pid stays until stdin closes, so a test can place it in a job before it starts the daemon.

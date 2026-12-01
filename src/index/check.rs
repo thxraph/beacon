@@ -1,6 +1,6 @@
 //! The invariants of what an extractor returns (`Extracted`), for every language, present and
 //! future. `Extractor::extract` checks them after every extraction in debug builds (a broken one
-//! panics there, outside `contained`, so a test fails), and `tests/extractor_safety.rs` checks
+//! panics there, outside `contained`, so a test fails), and `tests/it/extractor_safety.rs` checks
 //! them over every fixture and over deep inputs of every grammar.
 
 use super::Extracted;

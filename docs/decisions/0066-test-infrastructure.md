@@ -26,3 +26,7 @@ B1 of the architecture review (Dashboard artifact 34), parts (a), (c) and (d).
 - A test that calls `common::folder` from a thread it spawns loses the folder when that thread ends; call it on the test's own thread.
 - A pid reused by an unrelated running process keeps a dead run's folder until that process ends, and so does a pid of a process that cannot be checked (another account's or an elevated one): the sweep errs towards keeping, so an elevated run's or another account's live folders sharing the temp folder are not deleted.
 - Pointing `TMP` and `TEMP` (or `TMPDIR`) at a run's scratch folder is still advised: the folders of a run killed mid-way otherwise wait in the system temp folder for the next run's sweep.
+
+## Changes
+
+- **2026-12-01 (B1 b, decision [0071](0071-one-test-crate.md)):** the integration tests are one test binary, `tests/it/main.rs`, which includes `tests/common/mod.rs` by path; so the sweep at the first `common::folder` call runs once per run of the integration tests instead of once per test file, and the test files' folders all carry the one process's pid, told apart by each file's own tag. A clean full test build's `target/` went from 4.8 GB to 2.0 GB on Windows.

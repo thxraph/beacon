@@ -7,7 +7,7 @@ use tree_sitter::{Node, Tree, TreeCursor};
 
 /// The format of the rows the indexer writes for TypeScript, TSX and JavaScript contents,
 /// recorded per language in `index.db` (decision 0067): raise it by one with any change to
-/// them, and pin the new digest in `tests/extractor_safety.rs` (docs/adding-a-language.md).
+/// them, and pin the new digest in `tests/it/extractor_safety.rs` (docs/adding-a-language.md).
 pub(super) const FORMAT: i64 = 1;
 
 pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {

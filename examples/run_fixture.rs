@@ -1,4 +1,4 @@
-//! A command for tests/run.rs to run through `beacon run`. Arguments:
+//! A command for tests/it/run.rs to run through `beacon run`. Arguments:
 //! `--out N` stdout lines `out 00001`..., `--err N` stderr lines `err 00001`...,
 //! `--fail-at L` (repeatable) makes stdout line L `out L FAILED: expected 1, got 2`,
 //! `--color` wraps each stdout line in a red colour code, `--exit S` exits with S,
