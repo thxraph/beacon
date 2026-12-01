@@ -857,6 +857,122 @@ impl Cart {
     );
 }
 
+/// Decision 0070: in Rust, a changed default method of a trait has for `users` the implementing
+/// type's method calling it through `self`, in another file; the shape is Dashboard's contract v1
+/// (decision 0050).
+#[test]
+fn impact_changed_json_lists_users_through_an_implementing_type_in_rust() {
+    const PRICING: &str = "pub trait Priced {
+    fn twice(&self) -> usize {
+        2
+    }
+}
+";
+    let (_dir, repo, home) = setup(
+        "inherited_rust",
+        &[
+            ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+            ("src/lib.rs", "pub mod cart;\npub mod pricing;\n"),
+            ("src/pricing.rs", PRICING),
+            (
+                "src/cart.rs",
+                "use crate::pricing::Priced;\n\npub struct Cart;\n\nimpl Priced for Cart {}\n\nimpl Cart {\n    pub fn total(&self) -> usize {\n        self.twice()\n    }\n}\n",
+            ),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    write(&repo, "src/pricing.rs", &PRICING.replace("2\n", "3\n"));
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["symbols"],
+        json!([
+            {
+                "path": "src/pricing.rs", "name": "Priced.twice", "kind": "method",
+                "change": "modified", "lines": [2, 4], "signature": "fn twice(&self) -> usize",
+                "signature_changed": false, "uses": [],
+                "users": [{"path": "src/cart.rs", "name": "Cart.total", "lines": [8, 10]}],
+                "users_truncated": false
+            }
+        ])
+    );
+}
+
+/// Decision 0070: in Python, a changed method of a base class has for `users` the subclass's
+/// method calling it through `self`, in another module.
+#[test]
+fn impact_changed_json_lists_users_through_a_subclass_in_python() {
+    const BASE: &str = "class Base:\n    def fee(self):\n        return 2\n";
+    let (_dir, repo, home) = setup(
+        "inherited_python",
+        &[
+            ("shop/__init__.py", ""),
+            ("shop/base.py", BASE),
+            (
+                "shop/cart.py",
+                "from shop.base import Base\n\n\nclass Cart(Base):\n    def total(self):\n        return self.fee()\n",
+            ),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    write(&repo, "shop/base.py", &BASE.replace("return 2", "return 3"));
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["symbols"],
+        json!([
+            {
+                "path": "shop/base.py", "name": "Base.fee", "kind": "method",
+                "change": "modified", "lines": [2, 3], "signature": "def fee(self)",
+                "signature_changed": false, "uses": [],
+                "users": [{"path": "shop/cart.py", "name": "Cart.total", "lines": [5, 6]}],
+                "users_truncated": false
+            }
+        ])
+    );
+}
+
+/// Decision 0070: in PHP, a changed method of a used trait has for `users` the method of the
+/// class using it that calls it through `$this`, in another file.
+#[test]
+fn impact_changed_json_lists_users_through_a_trait_s_user_in_php() {
+    const COUNTS: &str = "<?php\nnamespace Shop\\Traits;\n\ntrait Counts\n{\n    public function tally()\n    {\n        return 1;\n    }\n}\n";
+    let (_dir, repo, home) = setup(
+        "inherited_php",
+        &[
+            (
+                "composer.json",
+                r#"{"autoload": {"psr-4": {"Shop\\": "src/"}}}"#,
+            ),
+            ("src/Traits/Counts.php", COUNTS),
+            (
+                "src/Cart.php",
+                "<?php\nnamespace Shop;\n\nuse Shop\\Traits\\Counts;\n\nclass Cart\n{\n    use Counts;\n\n    public function total()\n    {\n        return $this->tally();\n    }\n}\n",
+            ),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    write(
+        &repo,
+        "src/Traits/Counts.php",
+        &COUNTS.replace("return 1;", "return 2;"),
+    );
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["symbols"],
+        json!([
+            {
+                "path": "src/Traits/Counts.php", "name": "Counts.tally", "kind": "method",
+                "change": "modified", "lines": [6, 9], "signature": "public function tally()",
+                "signature_changed": false, "uses": [],
+                "users": [{"path": "src/Cart.php", "name": "Cart.total", "lines": [10, 13]}],
+                "users_truncated": false
+            }
+        ])
+    );
+}
+
 /// The uses cap alone sets `truncated` (tenth audit I5).
 #[test]
 fn impact_changed_json_cuts_the_uses_at_100() {

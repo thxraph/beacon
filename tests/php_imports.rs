@@ -202,14 +202,18 @@ fn php_imports_and_uses_of_every_form() {
         u.uses,
         [
             // A class's attributes, `extends`, `implements`, traits, constants and property
-            // types are the class's.
+            // types are the class's; its `extends` and its traits are also its bases, in the
+            // order written (decision 0070), not an interface's `extends` nor an anonymous
+            // class's.
             used(Some(0), "Contracts\\Payable", None),
             used(Some(0), "Document", None),
+            used(Some(0), "Document", Some("^0")),
             used(Some(0), "Kind", None),
             used(Some(0), "Kind", Some("INVOICE")),
             used(Some(0), "Logger", None),
             used(Some(0), "Service", None),
             used(Some(0), "Traits\\HasLines", None),
+            used(Some(0), "Traits\\HasLines", Some("^1")),
             used(Some(0), "\\JsonSerializable", None),
             // Promoted and variadic parameters' types; a static call keeps its member, beside
             // the class's use (decision 0069).
@@ -219,7 +223,8 @@ fn php_imports_and_uses_of_every_form() {
             used(Some(1), "User", None),
             // Calls, constants, `instanceof`, `new`, `catch`, an arrow function's types, `X::Y`;
             // `self::class` and `static::KIND` are not uses; `parent::total()` is one of the
-            // class's `extends` name with its member (decision 0069).
+            // class's `extends` name with its member (decision 0069); `$this->send()`, which
+            // `Invoice` does not declare, one it may inherit (decision 0070).
             used(Some(2), "CURRENCY", None),
             used(Some(2), "Clock", None),
             used(Some(2), "Document", Some("total")),
@@ -231,6 +236,7 @@ fn php_imports_and_uses_of_every_form() {
             used(Some(2), "Order", None),
             used(Some(2), "Refund", None),
             used(Some(2), "Route", None),
+            used(Some(2), "Self", Some("send")),
             used(Some(2), "Status", None),
             used(Some(2), "Status", Some("FAILED")),
             used(Some(2), "ZONE", None),
@@ -315,6 +321,8 @@ namespace {
             used(Some(0), "VERSION", None),
             used(Some(0), "label", None),
             used(Some(1), "Cart", None),
+            // `extends Cart`: its base (decision 0070).
+            used(Some(1), "Cart", Some("^0")),
         ]
     );
 }
@@ -748,7 +756,7 @@ run: vendor/bin/phpunit tests/Billing/InvoiceTest.php"
     assert_eq!(
         ask(&store, &c, &r, &graph, "Invoice.total"),
         format!(
-            "approximate: users of its class that mention total, and its uses through $this, self, static, parent and the class's name; {PHP_SEEN}
+            "approximate: users of its class that mention total, and its uses through $this, self, static, parent and the class's name, its subclasses' and its trait's users' included; {PHP_SEEN}
 src/Billing/Invoice.php:13-16  public function Invoice.total(User $user): Money  [{h}]
 1 use in 1 file, 1 of them tests:
   tests/Billing/InvoiceTest.php:11-14  InvoiceTest.testTotal
@@ -1565,8 +1573,8 @@ fn method_users(sg: &SymbolGraph, path: &str, class: &str, name: &str) -> Vec<St
 /// Decision 0069: `$this->m()`, `self::m()` and `static::m()` reach the method of that name of
 /// the method's own class-like (a trait's too), of two classes with a `count` only the
 /// receiver's, through a closure too; `parent::m()` the base's in another file; `C::m()` the
-/// class's, beside the class. A method of a used trait or of the base, through `$this`, is not
-/// seen (decision 0069's limits), nor a call on another object.
+/// class's, beside the class. A method of a used trait or of the base through `$this` is reached
+/// since decision 0070; a call on another object is not.
 #[test]
 fn self_uses_reach_the_methods_of_the_class_like() {
     let (_dir, repo, home) = setup("self_uses", &self_app());
@@ -1579,7 +1587,7 @@ fn self_uses_reach_the_methods_of_the_class_like() {
     );
     assert_eq!(
         method_uses(&sg, "src/Order.php", "Order", "total"),
-        ["src/Order.php#Order.count"]
+        ["src/Counts.php#Counts.tally", "src/Order.php#Order.count"]
     );
     assert_eq!(
         method_uses(&sg, cart, "Cart", "count"),
@@ -1591,9 +1599,15 @@ fn self_uses_reach_the_methods_of_the_class_like() {
     );
     assert_eq!(
         method_uses(&sg, cart, "Cart", "feeOf"),
-        ["src/Base/Model.php#Model.feeOf"]
+        [
+            "src/Base/Model.php#Model.feeOf",
+            "src/Base/Model.php#Model.baseOnly"
+        ]
     );
-    assert!(method_users(&sg, "src/Base/Model.php", "Model", "baseOnly").is_empty());
+    assert_eq!(
+        method_users(&sg, "src/Base/Model.php", "Model", "baseOnly"),
+        ["src/Cart.php#Cart.feeOf"]
+    );
     assert_eq!(
         method_uses(&sg, "src/Counts.php", "Counts", "tally"),
         ["src/Counts.php#Counts.step"]
@@ -1616,7 +1630,7 @@ fn impact_of_a_php_method_lists_its_callers_through_this() {
     let ops = Ops::open(&home).unwrap();
     let first = |name: &str| {
         format!(
-            "approximate: users of its class that mention {name}, and its uses through $this, self, static, parent and the class's name; {PHP_SEEN}"
+            "approximate: users of its class that mention {name}, and its uses through $this, self, static, parent and the class's name, its subclasses' and its trait's users' included; {PHP_SEEN}"
         )
     };
     let cart = &git(&repo, &["hash-object", "src/Cart.php"])[..7];
@@ -1665,13 +1679,75 @@ no test covers the change"
     );
 }
 
+/// Decision 0070: a class's `extends` and the traits a class-like's body uses are its bases, uses
+/// whose member is `^` and the base's position, in the order written; with one, a call through
+/// its receiver of a method it does not declare is stored. An interface's `extends`, an
+/// anonymous class's, and a class-like without a base (`Lone`, the trait `Plain`) give none.
+#[test]
+fn php_uses_of_inherited_members() {
+    let got = Extractor::default().extract("src/Cart.php", &fixture("inherited.php"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Priced", None),
+            ("price", Some("Priced")),
+            ("Totals", None),
+            ("total", Some("Totals")),
+            ("Plain", None),
+            ("run", Some("Plain")),
+            ("Cart", None),
+            ("price", Some("Cart")),
+            ("Lone", None),
+            ("go", Some("Lone")),
+            ("Kind", None),
+            ("label", Some("Kind")),
+        ]
+    );
+    assert_eq!(
+        got.uses.uses,
+        [
+            used(Some(0), "Base\\Pricing", None),
+            // A trait using a trait.
+            used(Some(2), "Counts", None),
+            used(Some(2), "Counts", Some("^0")),
+            used(Some(3), "Self", Some("missing")),
+            used(Some(3), "Self", Some("tally")),
+            // `extends Model`, `use Totals, Plain;`, `use \Shop\Traits\Logs;`.
+            used(Some(6), "Model", None),
+            used(Some(6), "Model", Some("^0")),
+            used(Some(6), "Plain", None),
+            used(Some(6), "Plain", Some("^2")),
+            used(Some(6), "Priced", None),
+            used(Some(6), "Totals", None),
+            used(Some(6), "Totals", Some("^1")),
+            used(Some(6), "\\Shop\\Traits\\Logs", None),
+            used(Some(6), "\\Shop\\Traits\\Logs", Some("^3")),
+            // Not `$this->items`.
+            used(Some(7), "Model", Some("make")),
+            used(Some(7), "Self", Some("fee")),
+            used(Some(7), "Self", Some("make")),
+            used(Some(7), "Self", Some("total")),
+            used(Some(9), "Model", None),
+            // An enum using a trait.
+            used(Some(10), "Plain", None),
+            used(Some(10), "Plain", Some("^0")),
+            used(Some(11), "Self", Some("run")),
+        ]
+    );
+}
+
 /// Decision 0069: in a method (and its closures and arrow functions, not an anonymous class
 /// inside it), `$this->m()`, `$this?->m()`, `self::m()` and `static::m()` are uses of the
 /// receiver's member when its class-like (a trait too) declares a method `m`; `parent::m()` a
 /// use of the class's `extends` name with member `m`, alone; `X::m()` and `X::CONST` a use of
 /// `X` with the member beside the use of `X`. A property, a member the class-like does not
-/// declare (a used trait's, the base's), `parent::` without `extends`, `$obj->m()` and anything
-/// in a class declared inside a method give nothing.
+/// declare unless it has a base or a used trait (decision 0070), `parent::` without `extends`,
+/// `$obj->m()` and anything in a class declared inside a method give nothing.
 #[test]
 fn php_uses_through_this() {
     let got = Extractor::default().extract("src/Cart.php", &fixture("self_uses.php"));
@@ -1705,11 +1781,14 @@ fn php_uses_through_this() {
     assert_eq!(
         got.uses.uses,
         [
+            // `extends Model`: its base (decision 0070).
             used(Some(0), "Model", None),
-            // `$this->count()`, `self::fee()`, `static::fee()`; not `$this->items`,
-            // `$this->missing()`.
+            used(Some(0), "Model", Some("^0")),
+            // `$this->count()`, `self::fee()`, `static::fee()`, and `$this->missing()`, which
+            // `Cart` may inherit from its base (decision 0070); not `$this->items`.
             used(Some(1), "Self", Some("count")),
             used(Some(1), "Self", Some("fee")),
+            used(Some(1), "Self", Some("missing")),
             // In a closure and an arrow function; a method calling itself (no edge).
             used(Some(2), "Self", Some("count")),
             used(Some(2), "Self", Some("feeOf")),
@@ -1724,15 +1803,305 @@ fn php_uses_through_this() {
             used(Some(5), "Model", Some("feeOf")),
             used(Some(5), "Self", Some("size")),
             used(Some(6), "Self", Some("size")),
-            // A trait's own method; not `count`, which it does not declare.
+            // A trait's own method; not `count`, which it does not declare and, without a base
+            // or a used trait of its own, cannot inherit.
             used(Some(8), "Self", Some("step")),
+            // `use Counts;`: a base of `Order`.
             used(Some(10), "Counts", None),
-            // Not the trait's `tally`, nor `parent::` without `extends`.
+            used(Some(10), "Counts", Some("^0")),
+            // The trait's `tally` (decision 0070); not `parent::` without `extends`.
             used(Some(11), "Self", Some("count")),
+            used(Some(11), "Self", Some("tally")),
             used(Some(12), "Cart", None),
             used(Some(12), "Cart", Some("make")),
             // Nothing from `Builder.build`: `$this` in the class `Helper` it declares is a
             // `Helper` (audit 33).
         ]
+    );
+}
+
+/// A Composer package whose class-likes inherit (decision 0070): `Cart extends Base\Model`
+/// (which extends `Root`) and uses `Counts`, which declares a `fee` as `Model` does; `Order`,
+/// of no base, has a `fee` of its own; `Both` uses `Counts` and `Steps` (which uses `Logs`),
+/// two traits with a `tally`; `Twice` uses `Counts` and `Tallies`, which uses `Counts` too;
+/// `Ping` and `Pong` extend each other; `Far` extends a class outside the repo.
+fn inherited_app() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "composer.json",
+            r#"{"autoload": {"psr-4": {"Shop\\": "src/"}}}"#,
+        ),
+        (
+            "src/Base/Model.php",
+            "<?php
+namespace Shop\\Base;
+
+class Model extends Root
+{
+    public function fee()
+    {
+        return 1;
+    }
+
+    public function total()
+    {
+        return 2;
+    }
+
+    public static function make()
+    {
+        return 3;
+    }
+}
+",
+        ),
+        (
+            "src/Base/Root.php",
+            "<?php
+namespace Shop\\Base;
+
+class Root
+{
+    public function deep()
+    {
+        return 0;
+    }
+}
+",
+        ),
+        (
+            "src/Cart.php",
+            "<?php
+namespace Shop;
+
+use Shop\\Base\\Model;
+use Shop\\Traits\\Counts;
+
+class Cart extends Model
+{
+    use Counts;
+
+    public function total()
+    {
+        return $this->fee() + parent::total() + parent::deep() + static::make();
+    }
+
+    public function count()
+    {
+        return $this->total();
+    }
+}
+",
+        ),
+        (
+            "src/Order.php",
+            "<?php
+namespace Shop;
+
+class Order
+{
+    public function fee()
+    {
+        return 9;
+    }
+
+    public function run()
+    {
+        return $this->fee();
+    }
+}
+",
+        ),
+        (
+            "src/Mixed.php",
+            "<?php
+namespace Shop;
+
+use Shop\\Traits\\Counts;
+use Shop\\Traits\\Steps;
+use Shop\\Traits\\Tallies;
+
+class Both
+{
+    use Counts, Steps;
+
+    public function go()
+    {
+        return $this->tally() + $this->log();
+    }
+}
+
+class Twice
+{
+    use Counts, Tallies;
+
+    public function go()
+    {
+        return $this->tally();
+    }
+}
+
+class Ping extends Pong
+{
+    public function go()
+    {
+        return $this->loop();
+    }
+}
+
+class Pong extends Ping
+{
+    public function back()
+    {
+        return $this->loop();
+    }
+}
+
+class Far extends \\Vendor\\Remote
+{
+    public function go()
+    {
+        return $this->fee();
+    }
+}
+",
+        ),
+        (
+            "src/Traits/Counts.php",
+            "<?php
+namespace Shop\\Traits;
+
+trait Counts
+{
+    public function tally()
+    {
+        return 1;
+    }
+
+    public function fee()
+    {
+        return 5;
+    }
+}
+",
+        ),
+        (
+            "src/Traits/Logs.php",
+            "<?php
+namespace Shop\\Traits;
+
+trait Logs
+{
+    public function log()
+    {
+        return 1;
+    }
+
+    public function tally()
+    {
+        return 2;
+    }
+}
+",
+        ),
+        (
+            "src/Traits/Steps.php",
+            "<?php
+namespace Shop\\Traits;
+
+trait Steps
+{
+    use Logs;
+}
+",
+        ),
+        (
+            "src/Traits/Tallies.php",
+            "<?php
+namespace Shop\\Traits;
+
+trait Tallies
+{
+    use Counts;
+}
+",
+        ),
+    ]
+}
+
+/// Decision 0070: a method a class-like does not declare reaches, through `$this`, `self`,
+/// `static` and `parent`, the nearest declaring one: its traits first (a trait's own traits
+/// too), then its base class and on up. The class's own method wins; a used trait's wins over
+/// the base's; of two unrelated classes with a `fee`, only the receiver's chain is followed;
+/// `parent::deep()` reaches the base's base; two traits that both have the member give
+/// nothing, one trait reached twice gives its own; a cycle of bases ends with nothing; a base
+/// outside the repo gives nothing.
+#[test]
+fn inherited_methods_reach_the_nearest_class_like() {
+    let (_dir, repo, home) = setup("inherited", &inherited_app());
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    let (cart, mixed) = ("src/Cart.php", "src/Mixed.php");
+    assert_eq!(
+        method_uses(&sg, cart, "Cart", "total"),
+        [
+            "src/Base/Model.php#Model.total",
+            "src/Base/Model.php#Model.make",
+            "src/Base/Root.php#Root.deep",
+            "src/Traits/Counts.php#Counts.fee"
+        ]
+    );
+    assert_eq!(
+        method_uses(&sg, cart, "Cart", "count"),
+        ["src/Cart.php#Cart.total"]
+    );
+    assert_eq!(
+        method_uses(&sg, "src/Order.php", "Order", "run"),
+        ["src/Order.php#Order.fee"]
+    );
+    assert!(method_users(&sg, "src/Base/Model.php", "Model", "fee").is_empty());
+    assert_eq!(
+        method_uses(&sg, mixed, "Both", "go"),
+        ["src/Traits/Logs.php#Logs.log"]
+    );
+    assert_eq!(
+        method_uses(&sg, mixed, "Twice", "go"),
+        ["src/Traits/Counts.php#Counts.tally"]
+    );
+    assert!(method_uses(&sg, mixed, "Ping", "go").is_empty());
+    assert!(method_uses(&sg, mixed, "Pong", "back").is_empty());
+    assert!(method_uses(&sg, mixed, "Far", "go").is_empty());
+}
+
+/// Decision 0070: `impact` of a trait's method lists the methods of the classes using it that
+/// call it through `$this`; `impact --changed` names them as the changed method's users.
+#[test]
+fn impact_of_a_php_trait_method_lists_its_callers_in_the_classes_using_it() {
+    let (_dir, repo, home) = setup("inherited_impact", &inherited_app());
+    let ops = Ops::open(&home).unwrap();
+    let path = "src/Traits/Counts.php";
+    let h = &git(&repo, &["hash-object", path])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "Counts.fee"),
+        format!(
+            "approximate: users of its class that mention fee, and its uses through $this, self, static, parent and the class's name, its subclasses' and its trait's users' included; {PHP_SEEN}
+src/Traits/Counts.php:11-14  public function Counts.fee()  [{h}]
+1 use in 1 file:
+  src/Cart.php:11-14  Cart.total
+no test uses it"
+        )
+    );
+    let text = std::fs::read_to_string(repo.join(path)).unwrap();
+    write(&repo, path, &text.replace("return 5;", "return 6;"));
+    let h = &git(&repo, &["hash-object", path])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "--changed"),
+        format!(
+            "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed
+src/Traits/Counts.php:11-14  public function Counts.fee()  [{h}]
+changed, 1 use in 1 file:
+  src/Cart.php:11-14  Cart.total
+no test covers the change"
+        )
     );
 }

@@ -2304,6 +2304,111 @@ fn receiver_graph_build_timing() {
     time("ts_bundle_3000", &[("src/bundle.ts", &bundle)]);
 }
 
+/// Decision 0070: the cost of the lookup along the bases. Per language a hierarchy of 8,020
+/// methods: 400 classes (Rust: traits), each extending the one before, of 20 methods each
+/// calling its base's method of the same rank through `self` (`$this`), `super()` (`parent::`)
+/// and a method of the root, which the lookup passes `MAX_BASE_DEPTH` levels to reach; then
+/// the extraction of that file (median of 15) and the symbol graph build (median of 5). Run
+/// with `cargo test --release --test graph inherited_graph_build_timing -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn inherited_graph_build_timing() {
+    let (classes, per) = (400, 20);
+    let (mut py, mut php, mut rs) = (
+        String::new(),
+        String::from("<?php\nnamespace Shop;\n\n"),
+        String::new(),
+    );
+    for k in 0..classes {
+        let base = k.max(1) - 1;
+        if k == 0 {
+            py.push_str("class C0:\n");
+            php.push_str("class C0\n{\n");
+            rs.push_str("pub trait C0 {\n");
+            for j in 0..per {
+                py.push_str(&format!("    def r{j}(self):\n        return {j}\n\n"));
+                php.push_str(&format!(
+                    "    public function r{j}()\n    {{\n        return {j};\n    }}\n\n"
+                ));
+                rs.push_str(&format!(
+                    "    fn r{j}(&self) -> usize {{\n        {j}\n    }}\n\n"
+                ));
+            }
+        } else {
+            py.push_str(&format!("class C{k}(C{base}):\n"));
+            php.push_str(&format!("class C{k} extends C{base}\n{{\n"));
+            rs.push_str(&format!("pub trait C{k}: C{base} {{\n"));
+        }
+        for j in 0..per {
+            let (p, h, r) = if k == 0 {
+                (
+                    format!("self.r{j}()"),
+                    format!("$this->r{j}()"),
+                    format!("self.r{j}()"),
+                )
+            } else {
+                (
+                    format!("self.m{base}_{j}() + self.r{j}() + super().m{base}_{j}()"),
+                    format!("$this->m{base}_{j}() + $this->r{j}() + parent::m{base}_{j}()"),
+                    format!("self.m{base}_{j}() + self.r{j}()"),
+                )
+            };
+            py.push_str(&format!("    def m{k}_{j}(self):\n        return {p}\n\n"));
+            php.push_str(&format!(
+                "    public function m{k}_{j}()\n    {{\n        return {h};\n    }}\n\n"
+            ));
+            rs.push_str(&format!(
+                "    fn m{k}_{j}(&self) -> usize {{\n        {r}\n    }}\n\n"
+            ));
+        }
+        php.push_str("}\n\n");
+        rs.push_str("}\n\n");
+    }
+    let median = |times: &mut Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    for (name, path, src) in [
+        ("python", "shop/tree.py", &py),
+        ("php", "src/Tree.php", &php),
+        ("rust", "src/tree.rs", &rs),
+    ] {
+        let mut uses = 0;
+        let mut times: Vec<f64> = (0..15)
+            .map(|_| {
+                let start = Instant::now();
+                let got = beacon::index::Extractor::default().extract(path, src.as_bytes());
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                uses = got.uses.uses.len();
+                ms
+            })
+            .collect();
+        println!(
+            "{name}: {} KB, {uses} uses, extraction median {:.1} ms",
+            src.len() / 1024,
+            median(&mut times)
+        );
+        let (_dir, repo, home) = setup(&format!("tree_{name}"), &[(path, src.as_str())]);
+        let mut store = Store::open(&home.join("index.db")).unwrap();
+        let (c, sg) = build(&mut store, &repo);
+        let graph = Graph::build(&store, &c).unwrap();
+        let mut times: Vec<f64> = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                SymbolGraph::build(&store, &c, &graph).unwrap();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        println!(
+            "{name}: {} nodes, {} edges, symbol graph build median {:.1} ms",
+            sg.node_count(),
+            sg.edge_count(),
+            median(&mut times)
+        );
+    }
+}
+
 /// Audit 33 of decision 0069: outside Rust, a binding named `Self` is an ordinary one, not the
 /// type of an `impl` item: `const Self = await import('./b')` reaches `b.ts`'s `go`.
 #[test]

@@ -251,9 +251,10 @@ fn python_imports_and_uses_of_every_form() {
             use_(None, "Cart", None),
             use_(None, "TYPE_CHECKING", None),
             use_(None, "helper", None),
-            // A decorator, a base class, a metaclass the glob import may give, and the class
-            // body.
+            // A decorator, a base class (also as the class's base, decision 0070; a metaclass
+            // is none), a metaclass the glob import may give, and the class body.
             use_(Some(0), "Item", None),
+            use_(Some(0), "Item", Some("^0")),
             use_(Some(0), "Meta", None),
             use_(Some(0), "budget.LIMIT", None),
             use_(Some(0), "budget.track", None),
@@ -1718,7 +1719,7 @@ def start():
 /// the right class: of two classes with a `count`, the receiver's; a nested class's own; a
 /// static method through `cls` and the class's name; through a lambda; the base's through
 /// `super()` in another module; an imported class's through its name. An inherited method
-/// through `self` is not seen (decision 0069's limits).
+/// through `self` is reached since decision 0070.
 #[test]
 fn self_uses_reach_the_methods_of_the_class() {
     let (_dir, repo, home) = setup("self_uses", &self_package());
@@ -1747,9 +1748,12 @@ fn self_uses_reach_the_methods_of_the_class() {
     );
     assert_eq!(
         used(&sg, c, Some("Cart"), "fee_of"),
-        ["shop/base.py#Base.fee_of"]
+        ["shop/base.py#Base.fee_of", "shop/base.py#Base.base_only"]
     );
-    assert!(users(&sg, "shop/base.py", Some("Base"), "base_only").is_empty());
+    assert_eq!(
+        users(&sg, "shop/base.py", Some("Base"), "base_only"),
+        ["shop/cart.py#Cart.fee_of"]
+    );
     assert_eq!(
         used(&sg, c, Some("Line"), "price"),
         ["shop/cart.py#Line.count"]
@@ -1772,7 +1776,7 @@ fn impact_of_a_python_method_lists_its_callers_through_self() {
     let ops = Ops::open(&home).unwrap();
     let first = |name: &str| {
         format!(
-            "approximate: users of its class that mention {name}, and its uses through self, cls, super() and the class's name; {PY_SEEN}"
+            "approximate: users of its class that mention {name}, and its uses through self, cls, super() and the class's name, its subclasses' included; {PY_SEEN}"
         )
     };
     let h = &git(&repo, &["hash-object", "shop/cart.py"])[..7];
@@ -1823,12 +1827,77 @@ no test covers the change"
     );
 }
 
+/// Decision 0070: a class with a base the file knows stores each base in order, a use whose
+/// member is `^` and its position (a name, a dotted name, a subscript's value, `?` for any other
+/// expression; not `object` nor a keyword argument); with one, a `self.m()`, `cls.m()` or
+/// `C.m()` call of a member the class does not declare, and `super().m` as a use named `super`.
+/// A class without a base, or whose only base the file does not know (`Exception`), stores
+/// none of these; an attribute that is not called (`self.size`, `Cart.LIMIT`) and a member read
+/// further along a chain (`self.helper.run()`) neither.
+#[test]
+fn python_uses_of_inherited_members() {
+    let got = Extractor::default().extract("shop/cart.py", &fixture("inherited.py"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Plain", None),
+            ("run", Some("Plain")),
+            ("go", Some("Plain")),
+            ("Error", None),
+            ("show", Some("Error")),
+            ("Cart", None),
+            ("total", Some("Cart")),
+            ("make", Some("Cart")),
+            ("Order", None),
+            ("count", Some("Order")),
+        ]
+    );
+    assert_eq!(
+        got.uses.uses,
+        [
+            // No base: `self.missing()` gives nothing.
+            use_(Some(1), "Self", Some("go")),
+            // `Cart(Mixin, Base, object, metaclass=type)`.
+            use_(Some(5), "Base", None),
+            use_(Some(5), "Base", Some("^1")),
+            use_(Some(5), "Mixin", None),
+            use_(Some(5), "Mixin", Some("^0")),
+            use_(Some(6), "Self", Some("base_only")),
+            use_(Some(6), "Self", Some("total")),
+            use_(Some(7), "Self", Some("create")),
+            use_(Some(7), "super", Some("make")),
+            // `Order(models.Model, shop.extra.Extra, Repo[Item], make_base())`.
+            use_(Some(8), "?", Some("^3")),
+            use_(Some(8), "Item", None),
+            use_(Some(8), "Repo", None),
+            use_(Some(8), "Repo", Some("^2")),
+            use_(Some(8), "models", None),
+            use_(Some(8), "models", Some("Model")),
+            use_(Some(8), "models.Model", Some("^0")),
+            use_(Some(8), "shop.extra.Extra", None),
+            use_(Some(8), "shop.extra.Extra", Some("^1")),
+            // `Cart.create()`, which `Cart` may inherit; not `Cart.LIMIT`, nor `Plain.missing()`
+            // of a class without a base.
+            use_(Some(9), "Cart", None),
+            use_(Some(9), "Cart", Some("create")),
+            use_(Some(9), "Plain", None),
+            use_(Some(9), "Self", Some("count_all")),
+        ]
+    );
+}
+
 /// Decision 0069: in a method, an attribute read through its first parameter (`self`, `cls`,
 /// any name; none for a `@staticmethod`) is a use of the receiver's member when the class
 /// declares that method; in a lambda or a nested function too, unless a parameter of its own
-/// declares the name, never in a nested class's. `super().m` is a use of the class's first
-/// base, a plain name bound by the file or a class of the file declaring `m`; `C.m`, `C` a class
-/// of the file declaring `m`, a use of `C` with member `m` beside the use of `C`.
+/// declares the name, never in a nested class's. `C.m`, `C` a class of the file declaring `m`, a
+/// use of `C` with member `m` beside the use of `C`. Decision 0070: a class with a base the file
+/// knows stores its bases in order, `super().m` as a use named `super`, and a `self.m()` or
+/// `C.m()` call of a member it does not declare.
 #[test]
 fn python_uses_through_self() {
     let got = Extractor::default().extract("shop/cart.py", &fixture("self_uses.py"));
@@ -1865,41 +1934,261 @@ fn python_uses_through_self() {
     assert_eq!(
         got.uses.uses,
         [
+            // `Cart(Base)`: its base (decision 0070).
             use_(Some(0), "Base", None),
+            use_(Some(0), "Base", Some("^0")),
             use_(Some(1), "Self", Some("total")),
-            // `self.count()`, `Cart.fee()`; not `self.items`, `self.missing()`, `Cart.LIMIT`.
+            // `self.count()`, `Cart.fee()`, and `self.missing()`, which `Cart` may inherit
+            // (decision 0070); not `self.items`, `Cart.LIMIT`.
             use_(Some(2), "Cart", None),
             use_(Some(2), "Cart", Some("fee")),
             use_(Some(2), "Self", Some("count")),
+            use_(Some(2), "Self", Some("missing")),
             // In a lambda; a method calling itself (no edge in the graph).
             use_(Some(3), "Self", Some("count")),
             use_(Some(3), "Self", Some("fee_of")),
             use_(Some(4), "Cart", None),
             // `cls.fee()`; not `cls(1).count()`.
             use_(Some(5), "Self", Some("fee")),
-            // `super()` through the file's binding of `Base`, whatever the member; `outer()`'s
-            // `self.total()`, not `inner(self)`'s nor `Local.go`'s.
-            use_(Some(6), "Base", Some("absent")),
-            use_(Some(6), "Base", Some("fee_of")),
+            // `super()`, whatever the member, looked up along the bases (decision 0070);
+            // `outer()`'s `self.total()`, not `inner(self)`'s nor `Local.go`'s.
             use_(Some(6), "Self", Some("total")),
+            use_(Some(6), "super", Some("absent")),
+            use_(Some(6), "super", Some("fee_of")),
             use_(Some(7), "Self", Some("size")),
             // A first parameter named otherwise.
             use_(Some(8), "Self", Some("total")),
             // A nested class's method.
             use_(Some(10), "Self", Some("amount")),
+            // `Order(models.Model)`: a dotted base.
             use_(Some(12), "models", None),
             use_(Some(12), "models", Some("Model")),
-            // `super()` of `models.Model`: nothing.
+            use_(Some(12), "models.Model", Some("^0")),
             use_(Some(13), "Self", Some("count")),
-            // `Cart.make()`; `Cart.absent()` only the class.
+            use_(Some(13), "super", Some("total")),
+            // `Cart.make()`, and `Cart.absent()`, which `Cart` may inherit.
             use_(Some(14), "Cart", None),
+            use_(Some(14), "Cart", Some("absent")),
             use_(Some(14), "Cart", Some("make")),
-            // `super()` of a class of the file declaring the member.
+            // `Child(Cart)`, a class of the file.
             use_(Some(15), "Cart", None),
-            use_(Some(16), "Cart", Some("fee")),
-            use_(Some(16), "Cart", Some("total")),
-            // A method binding its class's base itself: nothing through `super()`.
+            use_(Some(15), "Cart", Some("^0")),
+            use_(Some(16), "super", Some("fee")),
+            use_(Some(16), "super", Some("total")),
+            // A method binding its class's base itself: `super()` still reads the class's
+            // bases, which the class's own lines name.
             use_(Some(17), "Base", None),
+            use_(Some(17), "Base", Some("^0")),
+            use_(Some(18), "super", Some("run")),
         ]
+    );
+}
+
+/// A package whose classes inherit (decision 0070): `Cart(Base)` overrides `total`; `Order`, of
+/// no base, has a `fee` of its own; `Both(Left, Right)` is a diamond over `Base`; `Ping` and
+/// `Pong` are each other's base; `Far(Remote, Base)` has a base outside the repo first.
+fn inherited_package() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("shop/__init__.py", ""),
+        (
+            "shop/base.py",
+            "class Base:
+    def fee(self):
+        return 1
+
+    def total(self):
+        return 2
+
+    def shared(self):
+        return 0
+
+
+class Left(Base):
+    def side(self):
+        return 1
+
+
+class Right(Base):
+    def side(self):
+        return 2
+
+    def total(self):
+        return 3
+",
+        ),
+        (
+            "shop/cart.py",
+            "from outside import Remote
+from shop.base import Base, Left, Right
+
+
+class Cart(Base):
+    def total(self):
+        return self.fee() + super().total()
+
+    def count(self):
+        return self.total()
+
+
+class Order:
+    def fee(self):
+        return 5
+
+    def run(self):
+        return self.fee()
+
+
+class Both(Left, Right):
+    def run(self):
+        return self.side() + self.total() + super().side()
+
+
+class Ping(Pong):
+    def go(self):
+        return self.loop()
+
+
+class Pong(Ping):
+    def back(self):
+        return self.loop()
+
+
+class Far(Remote, Base):
+    def go(self):
+        return self.fee()
+
+
+def make():
+    return Cart.shared()
+",
+        ),
+        (
+            "shop/checkout.py",
+            "from shop.cart import Cart
+
+
+def start():
+    return Cart.shared()
+",
+        ),
+    ]
+}
+
+/// Decision 0070: a member a class does not declare reaches the nearest class declaring it in
+/// Python's order of its bases, across modules: through `self`, `super()` (past the class),
+/// the class's name and an imported class's name. The class's own method wins over its
+/// base's; of two unrelated classes with a `fee`, only the receiver's chain is followed; in a
+/// diamond, `Right.total` comes before `Base.total`; a cycle of bases ends with nothing; a base
+/// outside the repo before the one declaring the member gives nothing.
+#[test]
+fn inherited_members_reach_the_nearest_base() {
+    let (_dir, repo, home) = setup("inherited", &inherited_package());
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    let (b, c) = ("shop/base.py", "shop/cart.py");
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "total"),
+        ["shop/base.py#Base.fee", "shop/base.py#Base.total"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "count"),
+        ["shop/cart.py#Cart.total"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Order"), "run"),
+        ["shop/cart.py#Order.fee"]
+    );
+    assert_eq!(
+        users(&sg, b, Some("Base"), "fee"),
+        ["shop/cart.py#Cart.total"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Both"), "run"),
+        ["shop/base.py#Left.side", "shop/base.py#Right.total"]
+    );
+    assert!(used(&sg, c, Some("Ping"), "go").is_empty());
+    assert!(used(&sg, c, Some("Pong"), "back").is_empty());
+    assert!(used(&sg, c, Some("Far"), "go").is_empty());
+    assert_eq!(
+        used(&sg, c, None, "make"),
+        ["shop/base.py#Base.shared", "shop/cart.py#Cart"]
+    );
+    assert_eq!(
+        users(&sg, b, Some("Base"), "shared"),
+        ["shop/cart.py#make", "shop/checkout.py#start"]
+    );
+}
+
+/// Decision 0070: a base written as a dotted name reaches its class through a module binding
+/// (`from shop import base` then `base.Base`) or an `import` chain (`import shop.base` then
+/// `shop.base.Base`); a subscript's value (`Repo[int]`) is the base.
+#[test]
+fn a_dotted_or_subscripted_base_reaches_its_class() {
+    let files = [
+        ("shop/__init__.py", ""),
+        (
+            "shop/base.py",
+            "class Base:\n    def fee(self):\n        return 1\n\n\nclass Repo:\n    def get(self):\n        return 0\n",
+        ),
+        (
+            "shop/cart.py",
+            "import shop.base\nfrom shop import base\n\n\nclass Cart(base.Base):\n    def total(self):\n        return self.fee()\n\n\nclass Order(shop.base.Base):\n    def total(self):\n        return self.fee()\n\n\nclass Store(base.Repo[int]):\n    def load(self):\n        return self.get()\n",
+        ),
+    ];
+    let (_dir, repo, home) = setup("dotted_base", &files);
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    let c = "shop/cart.py";
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "total"),
+        ["shop/base.py#Base.fee"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Order"), "total"),
+        ["shop/base.py#Base.fee"]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Store"), "load"),
+        ["shop/base.py#Repo.get"]
+    );
+}
+
+/// Decision 0070: `impact` of a base's method lists the subclass's methods calling it through
+/// `self`, and `impact --changed` names them as the changed method's users. `Far`, whose
+/// `self.fee()` no edge reaches (a base outside the repo comes first), stays by the approximate
+/// rule: a user of `Base` mentioning `fee`.
+#[test]
+fn impact_of_a_python_base_method_lists_its_subclass_callers() {
+    let (_dir, repo, home) = setup("inherited_impact", &inherited_package());
+    let ops = Ops::open(&home).unwrap();
+    let h = &git(&repo, &["hash-object", "shop/base.py"])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "Base.fee"),
+        format!(
+            "approximate: users of its class that mention fee, and its uses through self, cls, super() and the class's name, its subclasses' included; {PY_SEEN}
+shop/base.py:2-3  def Base.fee(self)  [{h}]
+2 uses in 1 file:
+  shop/cart.py:6-7  Cart.total
+  shop/cart.py:36-38  Far
+no test uses it"
+        )
+    );
+    let text = std::fs::read_to_string(repo.join("shop/base.py")).unwrap();
+    write(
+        &repo,
+        "shop/base.py",
+        &text.replacen("return 1\n", "return 9\n", 1),
+    );
+    let h = &git(&repo, &["hash-object", "shop/base.py"])[..7];
+    assert_eq!(
+        changed(&ops, &repo),
+        format!(
+            "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed
+shop/base.py:2-3  def Base.fee(self)  [{h}]
+changed, 2 uses in 1 file:
+  shop/cart.py:6-7  Cart.total
+  shop/cart.py:36-38  Far
+no test covers the change"
+        )
     );
 }

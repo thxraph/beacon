@@ -90,6 +90,20 @@ impl Imports {
         }
     }
 
+    /// Whether a member a class does not declare is looked up along its bases in Python's order
+    /// (depth first and left to right, a class reached twice taken at its last place), stopping
+    /// at a base outside the repo, and a use named `uses::SUPER` reads one past the owner's class;
+    /// else the used traits come first, then the base class, and a base outside the repo is
+    /// passed over (PHP, Rust's traits; decision 0070).
+    pub fn ordered_bases(self) -> bool {
+        match self {
+            Imports::TypeScript => false,
+            Imports::Rust => false,
+            Imports::Python => true,
+            Imports::Php => false,
+        }
+    }
+
     /// The language's name and the uses of a method `class_members` resolves, for the first
     /// line of `impact <symbol>`; `None` without such uses (Rust's are its type's, decision
     /// 0063).
@@ -97,8 +111,14 @@ impl Imports {
         match self {
             Imports::TypeScript => Some(("TypeScript", "this, super and the class's name")),
             Imports::Rust => None,
-            Imports::Python => Some(("Python", "self, cls, super() and the class's name")),
-            Imports::Php => Some(("PHP", "$this, self, static, parent and the class's name")),
+            Imports::Python => Some((
+                "Python",
+                "self, cls, super() and the class's name, its subclasses' included",
+            )),
+            Imports::Php => Some((
+                "PHP",
+                "$this, self, static, parent and the class's name, its subclasses' and its trait's users' included",
+            )),
         }
     }
 

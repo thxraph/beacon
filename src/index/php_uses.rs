@@ -10,10 +10,12 @@
 //! method, `$this->m()`, `self::m()` and `static::m()` are uses of the receiver's member
 //! (`uses::RECEIVER`) when its class-like declares a method `m`, and `parent::m()` a use of the
 //! class's `extends` name with member `m`; `X::m()` and `X::CONST` are uses of `X` with the
-//! member besides the use of `X` (decision 0069).
+//! member besides the use of `X` (decision 0069). A class-like's `extends` and used traits are
+//! also stored as its bases (`uses::BASE`), and with one, a call through its receiver of a
+//! method it does not declare, which the graph looks up along them (decision 0070).
 
 use super::php;
-use super::uses::{Binding, Export, RECEIVER, Use, Uses};
+use super::uses::{BASE, Binding, Export, RECEIVER, Use, Uses};
 use super::{Extracted, Symbol, node_text};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
@@ -177,8 +179,17 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
             .collect(),
         bases: HashMap::new(),
         methods: super::methods_by_class(&symbols),
+        based: HashMap::new(),
+        inherited: Vec::new(),
     };
     w.walk(tree.root_node());
+    // A member the class-like does not declare, through its receiver: kept when it has a base
+    // or a used trait to inherit it from (decision 0070).
+    for (class, u) in std::mem::take(&mut w.inherited) {
+        if w.based.contains_key(&class) {
+            w.refs.push(u);
+        }
+    }
     let mut refs = std::mem::take(&mut w.refs);
     refs.sort();
     refs.dedup();
@@ -216,6 +227,11 @@ struct Walk<'s> {
     bases: HashMap<u32, String>,
     /// Per class-like (by position), the names of its methods.
     methods: HashMap<u32, HashSet<&'s str>>,
+    /// Per class-like (by position) with an `extends` or a used trait, how many such bases it
+    /// has stored (`uses::BASE`, decision 0070).
+    based: HashMap<u32, u32>,
+    /// Uses of a member the class-like (by position) does not declare, through its receiver.
+    inherited: Vec<(u32, Use)>,
 }
 
 fn is_name(node: Node) -> bool {
@@ -395,23 +411,36 @@ impl Walk<'_> {
     }
 
     /// A member of the receiver, `$this->m()`, `self::m()` or `static::m()` in a method of
-    /// `class`: a use when the class-like declares `m`.
+    /// `class`: a use when the class-like declares `m`, else one kept if it has a base
+    /// (`extract`).
     fn receiver(&mut self, class: Option<u32>, owner: Option<u32>, member: Option<Node>) {
         let (Some(class), Some(m)) = (class, member.filter(|m| m.kind() == "name")) else {
             return;
         };
         let m = node_text(self.src, m);
-        if self
+        let declared = self
             .methods
             .get(&class)
-            .is_some_and(|n| n.contains(m.as_str()))
-        {
-            self.refs.push(Use {
-                owner,
-                name: RECEIVER.into(),
-                member: Some(m),
-            });
+            .is_some_and(|n| n.contains(m.as_str()));
+        let u = Use {
+            owner,
+            name: RECEIVER.into(),
+            member: Some(m),
+        };
+        if declared {
+            self.refs.push(u);
+        } else {
+            self.inherited.push((class, u));
         }
+    }
+
+    /// A base of the class-like `class`, the class-like name written `w`: its `extends` or a
+    /// trait it uses, a use whose member is `uses::BASE` and the base's position.
+    fn base(&mut self, class: u32, w: String) {
+        let at = self.based.entry(class).or_insert(0);
+        let member = format!("{BASE}{at}");
+        *at += 1;
+        self.reference_text(w, Space::Class, Some(class), Some(member), false);
     }
 
     /// The walk, in source order with its own stack; each node carries the symbol it is in and,
@@ -600,6 +629,16 @@ impl Walk<'_> {
                 "named_label_statement" | "goto_statement" => continue,
                 _ if CLASS_HOLDERS.contains(&kind) => {
                     let mut rest = Vec::new();
+                    // A class's `extends` and the traits a class-like's body uses (`use T;`) are
+                    // its bases too (decision 0070).
+                    let mut based = class.filter(|&k| {
+                        owner == Some(k)
+                            && match kind {
+                                "use_declaration" => true,
+                                "base_clause" => self.symbols[k as usize].kind == "class",
+                                _ => false,
+                            }
+                    });
                     let mut c = node.walk();
                     for (i, child) in node.children(&mut c).enumerate() {
                         if !child.is_named() || node.field_name_for_child(i as u32) == Some("name")
@@ -607,6 +646,14 @@ impl Walk<'_> {
                             continue;
                         }
                         if is_name(child) {
+                            if let Some(k) = based {
+                                let w = written(self.src, child);
+                                self.base(k, w);
+                                // A class extends one class.
+                                if kind == "base_clause" {
+                                    based = None;
+                                }
+                            }
                             self.reference(child, Space::Class, owner, None);
                         } else {
                             rest.push(child);

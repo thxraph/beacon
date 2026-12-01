@@ -1350,7 +1350,7 @@ fn impact_of_a_rust_method_lists_its_callers_through_the_type() {
     assert_eq!(
         ask(&store, &c, &r, &graph, "Cart::total"),
         format!(
-            "resolved: its uses as Cart::total and through self and Self; approximate: users of its type that mention total; {RUST_SEEN}
+            "resolved: its uses as Cart::total and through self and Self, also through the types and traits inheriting it; approximate: users of its type that mention total; {RUST_SEEN}
 src/pay.rs:4-6  pub fn Cart.total(&self) -> usize  [{pay}]
 1 use in 1 file:
   src/checkout.rs:4-7  start
@@ -1362,7 +1362,7 @@ no test uses it"
     assert_eq!(
         ask(&store, &c, &r, &graph, "Order::new"),
         format!(
-            "resolved: its uses as Order::new and through self and Self; approximate: users of its type that mention new; {RUST_SEEN}
+            "resolved: its uses as Order::new and through self and Self, also through the types and traits inheriting it; approximate: users of its type that mention new; {RUST_SEEN}
 src/order.rs:4-6  pub fn Order.new() -> Order  [{order}]
 2 uses in 2 files:
   src/checkout.rs:9-11  place
@@ -1394,7 +1394,7 @@ fn the_first_line_names_rust_type_uses_beside_typescript() {
     let first = answer.lines().next().unwrap();
     assert!(
         first.starts_with(
-            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, and in Rust its uses as Cart::total and through self and Self; "
+            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, and in Rust its uses as Cart::total and through self and Self, also through the types and traits inheriting it; "
         ),
         "{answer}"
     );
@@ -1567,10 +1567,9 @@ pub fn make() -> User {
 
 /// Decision 0069: `self.m()`, `Self::m()` and `<Type as Trait>::m()` reach the items of that
 /// name of the type of the `impl` or `trait` holding them, in any file; of two types with a
-/// `count`, only the receiver's; through a closure too; not from an `impl` nested in a function,
-/// nor to a trait's default method through an implementing type (inherited, decision 0069's
-/// limits). An `impl` of a path files its items under that path's type, a root path keeps its
-/// member.
+/// `count`, only the receiver's; through a closure too; not from an `impl` nested in a function.
+/// A trait's default method through an implementing type is reached since decision 0070. An
+/// `impl` of a path files its items under that path's type, a root path keeps its member.
 #[test]
 fn self_uses_reach_the_items_of_the_impl_s_type() {
     let (_dir, repo, home) = setup("self_uses", &self_crate());
@@ -1592,12 +1591,15 @@ fn self_uses_reach_the_items_of_the_impl_s_type() {
             "src/cart.rs#Cart.price"
         ]
     );
-    // Through a closure; a trait's default method through the type: not seen.
+    // Through a closure; a trait's default method through the type (decision 0070).
     assert_eq!(
         used(&sg, c, Some("Cart"), "count"),
         ["src/cart.rs#Cart.fee_of"]
     );
-    assert!(used(&sg, c, Some("Cart"), "fee_of").is_empty());
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "fee_of"),
+        ["src/cart.rs#Priced.twice"]
+    );
     // An `impl` nested in a function has its own `self`.
     assert!(used(&sg, c, Some("Cart"), "nested").is_empty());
     // In a trait's default method, the trait's own item; in a trait impl, the type's.
@@ -1656,7 +1658,7 @@ fn impact_of_a_rust_method_lists_its_callers_through_self() {
     assert_eq!(
         ask(&store, &c, &r, &graph, "Cart::fee"),
         format!(
-            "resolved: its uses as Cart::fee and through self and Self; approximate: users of its type that mention fee; {RUST_SEEN}
+            "resolved: its uses as Cart::fee and through self and Self, also through the types and traits inheriting it; approximate: users of its type that mention fee; {RUST_SEEN}
 src/cart.rs:25-27  fn Cart.fee() -> usize  [{cart}]
 3 uses in 2 files:
   src/cart.rs:16-18  Cart.total
@@ -1669,7 +1671,7 @@ no test uses it"
     assert_eq!(
         ask(&store, &c, &r, &graph, "Order::count"),
         format!(
-            "resolved: its uses as Order::count and through self and Self; approximate: users of its type that mention count; {RUST_SEEN}
+            "resolved: its uses as Order::count and through self and Self, also through the types and traits inheriting it; approximate: users of its type that mention count; {RUST_SEEN}
 src/cart.rs:53-55  fn Order.count(&self) -> usize  [{cart}]
 1 use in 1 file:
   src/cart.rs:49-51  Order.total
@@ -1697,6 +1699,212 @@ changed, 3 uses in 2 files:
   src/cart.rs:16-18  Cart.total
   src/pay.rs
   src/pay.rs:4-6  Cart.pay
+no test covers the change"
+        )
+    );
+}
+
+/// A crate whose types implement traits with default methods (decision 0070): `Priced: Base`
+/// has `twice` and a `fee`, which `Cart`'s `impl Priced` overrides; `Counted` has a `fee` too;
+/// `Order` has a `fee` of its own; `Both` implements `Priced`, `Counted` and `Base`; `Ping` and
+/// `Pong` extend each other; `Far` implements a trait of an outside crate.
+fn traits_crate() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+        (
+            "src/lib.rs",
+            "pub mod cart;\npub mod mixed;\npub mod order;\npub mod pricing;\n",
+        ),
+        (
+            "src/pricing.rs",
+            "pub trait Base {
+    fn base(&self) -> usize {
+        0
+    }
+}
+
+pub trait Priced: Base {
+    fn price(&self) -> usize;
+
+    fn twice(&self) -> usize {
+        self.price() * 2 + self.base()
+    }
+
+    fn fee(&self) -> usize {
+        1
+    }
+}
+
+pub trait Counted {
+    fn fee(&self) -> usize {
+        2
+    }
+}
+",
+        ),
+        (
+            "src/cart.rs",
+            "use crate::pricing::{Base, Priced};
+
+pub struct Cart;
+
+impl Cart {
+    pub fn total(&self) -> usize {
+        self.twice() + Cart::twice(self) + self.fee()
+    }
+
+    pub fn count(&self) -> usize {
+        self.total()
+    }
+}
+
+impl Priced for Cart {
+    fn price(&self) -> usize {
+        3
+    }
+
+    fn fee(&self) -> usize {
+        4
+    }
+}
+
+impl Base for Cart {}
+",
+        ),
+        (
+            "src/order.rs",
+            "pub struct Order;
+
+impl Order {
+    fn fee(&self) -> usize {
+        9
+    }
+
+    pub fn run(&self) -> usize {
+        self.fee()
+    }
+}
+",
+        ),
+        (
+            "src/mixed.rs",
+            "use crate::pricing::{Base, Counted, Priced};
+
+pub struct Both;
+
+impl Priced for Both {
+    fn price(&self) -> usize {
+        1
+    }
+}
+
+impl Counted for Both {}
+
+impl Base for Both {}
+
+impl Both {
+    pub fn go(&self) -> usize {
+        self.fee() + self.base()
+    }
+}
+
+pub trait Ping: Pong {
+    fn go(&self) -> usize {
+        self.spin()
+    }
+}
+
+pub trait Pong: Ping {
+    fn back(&self) -> usize {
+        self.spin()
+    }
+}
+
+pub struct Far;
+
+impl serde::Serialize for Far {}
+
+impl Far {
+    pub fn go(&self) -> usize {
+        self.serialize()
+    }
+}
+",
+        ),
+    ]
+}
+
+/// Decision 0070: an item a type does not declare, through `self` or the type's name, reaches
+/// the item of a trait it implements, and in a trait's default method the item of a trait it
+/// extends. The type's own item wins (`Cart`'s `fee` over `Priced`'s); of two unrelated types
+/// with a `fee`, only the receiver's; two traits with the item give nothing; a trait reached
+/// twice (`Base`, through `Priced` and directly) gives its own; a cycle of traits ends with
+/// nothing; a trait outside the repo gives nothing.
+#[test]
+fn trait_items_are_reached_through_the_implementing_types() {
+    let (_dir, repo, home) = setup("traits", &traits_crate());
+    let mut store = open(&home);
+    let (_c, _r, _graph, sg) = refresh(&mut store, &home, &repo);
+    let (c, p, m) = ("src/cart.rs", "src/pricing.rs", "src/mixed.rs");
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "total"),
+        [
+            "src/cart.rs#Cart",
+            "src/cart.rs#Cart.fee",
+            "src/pricing.rs#Priced.twice"
+        ]
+    );
+    assert_eq!(
+        used(&sg, c, Some("Cart"), "count"),
+        ["src/cart.rs#Cart.total"]
+    );
+    assert_eq!(
+        used(&sg, p, Some("Priced"), "twice"),
+        ["src/pricing.rs#Base.base", "src/pricing.rs#Priced.price"]
+    );
+    assert_eq!(
+        used(&sg, "src/order.rs", Some("Order"), "run"),
+        ["src/order.rs#Order.fee"]
+    );
+    assert!(users(&sg, p, Some("Priced"), "fee").is_empty());
+    assert_eq!(
+        used(&sg, m, Some("Both"), "go"),
+        ["src/pricing.rs#Base.base"]
+    );
+    assert!(used(&sg, m, Some("Ping"), "go").is_empty());
+    assert!(used(&sg, m, Some("Pong"), "back").is_empty());
+    assert!(used(&sg, m, Some("Far"), "go").is_empty());
+}
+
+/// Decision 0070: `impact` of a trait's default method lists the implementing type's methods
+/// calling it through `self` and the type's name; `impact --changed` names them as the changed
+/// method's users.
+#[test]
+fn impact_of_a_trait_s_default_method_lists_its_callers_through_the_types() {
+    let (_dir, repo, home) = setup("traits_impact", &traits_crate());
+    let ops = Ops::open(&home).unwrap();
+    let path = "src/pricing.rs";
+    let h = &git(&repo, &["hash-object", path])[..7];
+    assert_eq!(
+        impact_of(&ops, &repo, "Priced::twice"),
+        format!(
+            "resolved: its uses as Priced::twice and through self and Self, also through the types and traits inheriting it; approximate: users of its type that mention twice; {RUST_SEEN}
+src/pricing.rs:10-12  fn Priced.twice(&self) -> usize  [{h}]
+1 use in 1 file:
+  src/cart.rs:6-8  Cart.total
+no test uses it"
+        )
+    );
+    let text = std::fs::read_to_string(repo.join(path)).unwrap();
+    write(&repo, path, &text.replace("* 2", "* 3"));
+    let h = &git(&repo, &["hash-object", path])[..7];
+    assert_eq!(
+        changed(&ops, &repo),
+        format!(
+            "1 file changed against HEAD: 1 symbol changed, 0 added, 0 removed
+src/pricing.rs:10-12  fn Priced.twice(&self) -> usize  [{h}]
+changed, 1 use in 1 file:
+  src/cart.rs:6-8  Cart.total
 no test covers the change"
         )
     );
