@@ -1,4 +1,5 @@
-//! Helpers shared by the test files. Each test crate uses only some of them.
+//! Helpers shared by the test files, the modules of the one integration test binary
+//! `tests/it/main.rs` (decision 0071).
 #![allow(dead_code)]
 
 #[path = "../../src/test_folder.rs"]

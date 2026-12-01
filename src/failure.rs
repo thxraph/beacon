@@ -2,7 +2,7 @@
 //! error the handler returned, by its type where it has one, else by the fixed start or end of
 //! its message. A new error message that matches none of these is `other` until it is added
 //! here. A reworded message fails a test only where a test makes that message happen: the
-//! errors `tests/failures.rs` gets through the daemon, and those the unit test below builds by
+//! errors `tests/it/failures.rs` gets through the daemon, and those the unit test below builds by
 //! calling the code that writes them; the messages the unit test copies by hand (they need a
 //! store or a repo to happen) can be reworded with every test still passing.
 
@@ -166,7 +166,7 @@ mod tests {
     }
 
     /// Each kind from a copy of the message its source writes, for the messages that need a
-    /// store or a repo (the daemon's errors `tests/failures.rs` makes happen); a message no rule
+    /// store or a repo (the daemon's errors `tests/it/failures.rs` makes happen); a message no rule
     /// knows is `other`.
     #[test]
     fn kinds_from_the_messages() {

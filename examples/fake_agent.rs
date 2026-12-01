@@ -1,4 +1,4 @@
-//! Stands in for `claude -p --output-format json` in tests/bench.rs.
+//! Stands in for `claude -p --output-format json` in tests/it/bench.rs.
 //! Reads the request from stdin, writes `value.txt` (fixed only when the
 //! request says "make the fix"), writes a transcript under `--projects <dir>`
 //! and prints a result object. With `--linger` it first starts a copy of itself

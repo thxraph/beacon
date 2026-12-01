@@ -4,7 +4,7 @@
 use std::process::Command;
 
 /// `git <args>`'s output, trimmed; `None` when it fails or prints nothing. Public, as `watched`,
-/// for `tests/cli.rs`.
+/// for `tests/it/cli.rs`.
 pub fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     out.status

@@ -5,7 +5,7 @@ use tree_sitter::{Node, Tree};
 
 /// The format of the rows the indexer writes for Python contents, its symbols here and its
 /// imports and uses in `python_uses`, recorded per language in `index.db` (decision 0067): raise
-/// it by one with any change to them, and pin the new digest in `tests/extractor_safety.rs`
+/// it by one with any change to them, and pin the new digest in `tests/it/extractor_safety.rs`
 /// (docs/adding-a-language.md).
 pub(super) const FORMAT: i64 = 3;
 
