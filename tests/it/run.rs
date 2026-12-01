@@ -252,11 +252,16 @@ fn run_logs(home: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// The fixture, whose folder is the test's, outlives the killed run: the test waits for it to
+/// end, so Windows lets the folder go at the test's end. It sleeps 10 s, long past the kill.
 #[test]
 fn a_killed_run_leaves_the_output_so_far_in_its_log() {
     let home = home("killed");
+    let pid_file = home.join("fixture.pid");
     let mut child = Command::new(env!("CARGO_BIN_EXE_beacon"))
-        .args(["run", "--", fixture(), "--out", "3", "--sleep-ms", "20000"])
+        .args(["run", "--", fixture(), "--out", "3", "--sleep-ms", "10000"])
+        .arg("--pid-file")
+        .arg(&pid_file)
         .current_dir(&home)
         .env("BEACON_HOME", &home)
         .stdout(std::process::Stdio::null())
@@ -271,11 +276,24 @@ fn a_killed_run_leaves_the_output_so_far_in_its_log() {
     while !has_output() && start.elapsed() < std::time::Duration::from_secs(15) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    let fixture_pid: u32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+    assert!(
+        !beacon::daemon::spawn::is_gone(fixture_pid),
+        "the fixture ended before the kill"
+    );
     child.kill().unwrap();
     child.wait().unwrap();
     let logs = run_logs(&home);
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert_eq!(std::fs::read_to_string(&logs[0]).unwrap(), out_lines(1..=3));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !beacon::daemon::spawn::is_gone(fixture_pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fixture still runs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 #[test]

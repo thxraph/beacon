@@ -2873,8 +2873,7 @@ fn a_pending_file_loses_its_stat_when_another_run_wrote_its_blob() {
 
 #[test]
 fn cold_index_of_3000_files() {
-    let dir = std::env::temp_dir().join(format!("beacon-index-{}-3000", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::folder("index", "3000").0;
     let repo = dir.join("repo");
     for i in 0..3000usize {
         let src = format!(

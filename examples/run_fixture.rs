@@ -4,8 +4,8 @@
 //! `--color` wraps each stdout line in a red colour code, `--exit S` exits with S,
 //! `--sleep-ms M` waits M ms before exiting, `--spawn-sleeper` starts, after the lines, a
 //! copy of itself that holds stdout and stderr for 20 s and does not wait for it,
-//! `--pid-file P` writes that copy's pid to the file P, `--line T` (repeatable) prints T on
-//! stdout after the numbered lines.
+//! `--pid-file P` writes that copy's pid to the file P (without `--spawn-sleeper`, its own pid,
+//! before the lines), `--line T` (repeatable) prints T on stdout after the numbered lines.
 use std::io::Write;
 
 fn main() {
@@ -26,6 +26,10 @@ fn main() {
             .map(|w| w[1].clone())
             .collect::<Vec<_>>()
     };
+    let sleeper = args.iter().any(|a| a == "--spawn-sleeper");
+    if let (false, Some(path)) = (sleeper, text("--pid-file").first()) {
+        std::fs::write(path, std::process::id().to_string()).unwrap();
+    }
     let mut out = std::io::stdout().lock();
     for i in 1..=out_lines {
         let mut line = format!("out {i:05}");
@@ -46,7 +50,7 @@ fn main() {
         writeln!(err, "err {i:05}").unwrap();
     }
     err.flush().unwrap();
-    if args.iter().any(|a| a == "--spawn-sleeper") {
+    if sleeper {
         // After the lines, so they are out however slow the start is under load. Left running
         // on purpose: it stands for a forgotten background process.
         #[allow(clippy::zombie_processes)]
