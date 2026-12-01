@@ -1682,8 +1682,9 @@ no test covers the change"
 /// Decision 0070: a class's `extends` and the traits a class-like's body uses are its bases, uses
 /// whose member is `^` and the base's position, in the order written; with one, a call through
 /// its receiver of a method it does not declare is stored. An interface's `extends`, an
-/// anonymous class's, and a class-like without a base (`Lone`, the trait `Plain`) give none; nor
-/// does a call of a name a trait use gives a trait's method (`name as label`, audit 34 WO2).
+/// anonymous class's, and a class-like without a base (`Lone`, the trait `Plain`) give none. A
+/// name a trait use gives a trait's method (`name as label`, not a visibility alone) is a use
+/// owned by the class-like whose member is `=` (audit 34 WO3).
 #[test]
 fn php_uses_of_inherited_members() {
     let got = Extractor::default().extract("src/Cart.php", &fixture("inherited.php"));
@@ -1749,9 +1750,14 @@ fn php_uses_of_inherited_members() {
             used(Some(14), "Named", None),
             used(Some(14), "Named", Some("^1")),
             used(Some(14), "Named", Some("name")),
-            // Not `label` or `title`, names the trait use gives `Named::name` (audit 34 WO2).
+            // The names the trait use gives `Named::name`, which end the lookup along the bases
+            // for `$this->label()` and `$this->title()` (audit 34 WO3).
+            used(Some(14), "label", Some("=")),
+            used(Some(14), "title", Some("=")),
+            used(Some(15), "Self", Some("label")),
             used(Some(15), "Self", Some("name")),
             used(Some(15), "Self", Some("other")),
+            used(Some(15), "Self", Some("title")),
         ]
     );
 }
@@ -1910,6 +1916,88 @@ class Cart extends Model
     {
         return $this->total();
     }
+}
+",
+        ),
+        (
+            "src/Alias/Base.php",
+            "<?php
+namespace Shop\\Alias;
+
+class Base
+{
+    public function label()
+    {
+        return 1;
+    }
+
+    public function title()
+    {
+        return 2;
+    }
+
+    public function caps()
+    {
+        return 3;
+    }
+}
+",
+        ),
+        (
+            "src/Alias/Named.php",
+            "<?php
+namespace Shop\\Alias;
+
+trait Named
+{
+    public function name()
+    {
+        return 'n';
+    }
+}
+",
+        ),
+        (
+            "src/Alias/Wrapper.php",
+            "<?php
+namespace Shop\\Alias;
+
+trait Wrapper
+{
+    use Named {
+        name as title;
+    }
+}
+",
+        ),
+        (
+            "src/Alias/Cart.php",
+            "<?php
+namespace Shop\\Alias;
+
+class Cart extends Base
+{
+    use Named {
+        name as label;
+        name as Caps;
+    }
+    use Wrapper;
+
+    public function go()
+    {
+        return $this->label() + $this->title() + $this->caps();
+    }
+}
+",
+        ),
+        (
+            "src/Alias/Shop.php",
+            "<?php
+namespace Shop\\Alias;
+
+function sell()
+{
+    return Cart::label();
 }
 ",
         ),
@@ -2133,6 +2221,25 @@ fn inherited_methods_reach_the_nearest_class_like() {
         method_uses(&sg, "src/Labelled.php", "Labelled", "go"),
         ["src/Traits/Named.php#Named.name"]
     );
+    // Audit 34 WO3: an alias in the class (`name as label`), in another case (`name as Caps`
+    // for `caps`) and in a used trait (`Wrapper`'s `name as title`) ends the lookup, through
+    // `$this` and through the class's name (`Cart::label()` in another file).
+    let base = "src/Alias/Base.php";
+    for name in ["label", "title", "caps"] {
+        assert!(method_users(&sg, base, "Base", name).is_empty(), "{name}");
+    }
+    assert!(method_uses(&sg, "src/Alias/Cart.php", "Cart", "go").is_empty());
+    let i = sg.file_of("src/Alias/Shop.php").unwrap();
+    let k = sg.files()[i]
+        .symbols()
+        .position(|s| s.name == "sell")
+        .unwrap();
+    let sell: Vec<String> = sg
+        .uses(sg.symbol_node(i, k))
+        .iter()
+        .map(|&u| label(&sg, u))
+        .collect();
+    assert_eq!(sell, ["src/Alias/Cart.php#Cart"]);
 }
 
 /// Decision 0070: `impact` of a trait's method lists the methods of the classes using it that

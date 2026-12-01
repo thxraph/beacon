@@ -69,6 +69,12 @@ pub const SUPER: &str = "super";
 /// none starts so (decision 0070).
 pub const BASE: &str = "^";
 
+/// The member of a use whose name is a name a trait use of the owner class-like gives a trait's
+/// method (PHP's `use T { x as y; }` stores `y`): a member of that name is not looked up past
+/// that class-like along the bases, since it stands for the trait's `x` (decision 0070, audit 34
+/// WO3).
+pub const ALIAS: &str = "=";
+
 /// The first byte of an encoded row.
 const VERSION: u8 = 3;
 

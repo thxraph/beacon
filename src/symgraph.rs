@@ -6,7 +6,7 @@
 
 use crate::git::{Checkout, Hash};
 use crate::impact::Graph;
-use crate::index::uses::{BASE, RECEIVER, Row, SUPER, WHOLE_FILE};
+use crate::index::uses::{ALIAS, BASE, RECEIVER, Row, SUPER, WHOLE_FILE};
 use crate::locate::worktree;
 use crate::store::{self, NamedSymbol, Store, StoredSymbol};
 use anyhow::Result;
@@ -307,6 +307,9 @@ impl SymbolGraph {
         // (decision 0070).
         let mut bases: HashMap<u32, Vec<(u32, Option<u32>)>> = HashMap::new();
         let mut inherited: Vec<(u32, u32, &str, bool)> = Vec::new();
+        // Per class-like node, the names (lowercased) its trait uses give a trait's method
+        // (`ALIAS`, PHP; audit 34 WO3).
+        let mut aliases: HashMap<u32, Vec<String>> = HashMap::new();
         let ordered: Vec<bool> = g
             .files
             .iter()
@@ -452,6 +455,18 @@ impl SymbolGraph {
                     Some(k) if (k as usize) < count => g.symbol_node(f, k as usize),
                     Some(_) => continue,
                 };
+                // A name a trait use of the owner class-like gives a trait's method (`ALIAS`,
+                // PHP's `use T { x as y; }`): no edge; a member of that name, in any case, is
+                // looked up no further along the bases (audit 34 WO3).
+                if us.member.is_some_and(|m| u.str(m) == ALIAS) {
+                    if us.owner.is_some() {
+                        aliases
+                            .entry(from)
+                            .or_default()
+                            .push(u.str(us.name).to_lowercase());
+                    }
+                    continue;
+                }
                 // A member of the receiver (`self.m()`, `Self::m()`, `$this->m()`; decision
                 // 0069): the items of that name of the owner's type (Rust) or class, else those
                 // it inherits (decision 0070), else nothing; never through a binding. Python's
@@ -620,6 +635,7 @@ impl SymbolGraph {
             graph: &g,
             bases: &bases,
             members: &members,
+            aliases: &aliases,
             ordered: &ordered,
             orders: HashMap::new(),
         };
@@ -722,6 +738,8 @@ struct Inherit<'a, 'g> {
     bases: &'g HashMap<u32, Vec<(u32, Option<u32>)>>,
     /// Per class-like node and name, its methods or items.
     members: &'g HashMap<(u32, &'a str), Vec<u32>>,
+    /// Per class-like node, the names (lowercased) its trait uses give a trait's method.
+    aliases: &'g HashMap<u32, Vec<String>>,
     /// Per file, whether its classes' bases are walked in Python's order.
     ordered: &'g [bool],
     /// Per class whose bases are walked in order, that order, built on first need.
@@ -729,7 +747,8 @@ struct Inherit<'a, 'g> {
 }
 
 /// What a lookup along the bases found: the class-like declaring the member, none, or no
-/// answer it can stand by (two traits declare it, or a limit was reached).
+/// answer it can stand by (two traits declare it, a trait use renames a method to it, or a
+/// limit was reached).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Found {
     At(u32),
@@ -744,7 +763,9 @@ impl<'a> Inherit<'a, '_> {
     /// base classes in order, a base outside the repo passed over. So a used trait outside the
     /// repo (`use \Vendor\SoftDeletes;`) does not stop the walk to the base class, whose method
     /// is reached even when that trait declares it too, a wrong edge kept for the common right
-    /// ones (audit 34 WO2).
+    /// ones (audit 34 WO2). A class-like (itself or a trait at any depth) a trait use of which
+    /// gives a trait's method the member's name, in any case (`use T { x as y; }`, `as Y`), ends
+    /// the lookup with nothing, since `y` stands for that trait's `x` (audit 34 WO3).
     fn find(&mut self, class: u32, member: &'a str, past: bool) -> Option<u32> {
         if self.ordered[self.graph.node(class).file] {
             let bases = self.bases;
@@ -762,7 +783,9 @@ impl<'a> Inherit<'a, '_> {
         }
         let mut path = Vec::new();
         let mut budget = MAX_BASE_VISITS;
-        match self.grouped(class, member, !past, &mut path, &mut budget) {
+        let lower = (!self.aliases.is_empty()).then(|| member.to_lowercase());
+        let alias = lower.as_deref();
+        match self.grouped(class, member, alias, !past, &mut path, &mut budget) {
             Found::At(x) => Some(x),
             Found::Nothing | Found::Unsure => None,
         }
@@ -770,17 +793,27 @@ impl<'a> Inherit<'a, '_> {
 
     /// `find` for PHP and Rust, from `class` (itself looked at with `own`), `path` holding the
     /// class-likes the lookup came through (a cycle stops there). A base outside the repo (`None`)
-    /// is passed over among the traits and the base classes alike (see `find`).
+    /// is passed over among the traits and the base classes alike (see `find`). `alias`: the
+    /// member lowercased, when some class-like has an alias.
     fn grouped(
         &self,
         class: u32,
         member: &'a str,
+        alias: Option<&str>,
         own: bool,
         path: &mut Vec<u32>,
         budget: &mut usize,
     ) -> Found {
         if own && self.members.contains_key(&(class, member)) {
             return Found::At(class);
+        }
+        if let Some(a) = alias
+            && self
+                .aliases
+                .get(&class)
+                .is_some_and(|names| names.iter().any(|n| n == a))
+        {
+            return Found::Unsure;
         }
         let Some(list) = self.bases.get(&class) else {
             return Found::Nothing;
@@ -798,7 +831,7 @@ impl<'a> Inherit<'a, '_> {
             let Some(b) = next(b, true, path) else {
                 continue;
             };
-            match (self.grouped(b, member, true, path, budget), hit) {
+            match (self.grouped(b, member, alias, true, path, budget), hit) {
                 (Found::Nothing, _) => {}
                 (Found::At(x), Found::Nothing) => hit = Found::At(x),
                 (Found::At(x), Found::At(y)) if x == y => {}
@@ -813,7 +846,7 @@ impl<'a> Inherit<'a, '_> {
                 let Some(b) = next(b, false, path) else {
                     continue;
                 };
-                hit = self.grouped(b, member, true, path, budget);
+                hit = self.grouped(b, member, alias, true, path, budget);
                 if hit != Found::Nothing {
                     break;
                 }

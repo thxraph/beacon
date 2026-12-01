@@ -499,7 +499,7 @@ const GOLDEN: &[Golden] = &[
         module: "src/index/php.rs",
         fixtures: &["sample.php", "uses.php", "self_uses.php", "inherited.php"],
         format: 3,
-        digest: "5651c899463feedb",
+        digest: "22c8692f621106aa",
     },
     Golden {
         languages: &["Shell"],
