@@ -1048,36 +1048,42 @@ fn doc_owner(lines: &[&str], marks: &[&str], symbols: &[StoredSymbol], n: usize)
         .map(|(k, _)| k)
 }
 
-/// How a line that starts an import or re-export statement starts, after its indentation:
-/// JavaScript and TypeScript, Python, Rust and PHP.
-const IMPORT_HEADS: [&str; 12] = [
-    "import ",
-    "import{",
-    "export {",
-    "export{",
-    "export *",
-    "export type {",
-    "export type{",
-    "from ",
-    "use ",
-    "pub use ",
-    "pub(crate) use ",
-    "pub(super) use ",
-];
+/// How a line that starts an import or re-export statement starts, after its indentation, in
+/// the language `path` is written in, by its extension; none for the others (audit 37).
+fn import_heads(path: &str) -> &'static [&'static str] {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    match ext.to_ascii_lowercase().as_str() {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => &[
+            "import ",
+            "import{",
+            "export {",
+            "export{",
+            "export *",
+            "export type {",
+            "export type{",
+        ],
+        "py" | "pyi" => &["import ", "from "],
+        "rs" => &["use ", "pub use ", "pub(crate) use ", "pub(super) use "],
+        "php" => &["use "],
+        "go" | "java" => &["import "],
+        _ => &[],
+    }
+}
 
 /// Per line of a file: whether it belongs to an import or re-export statement. A statement
-/// starts on a line starting with one of [`IMPORT_HEADS`] and goes on while it has brackets
-/// open (`{`, `(`, `[`), so the names of a multi-line import are in it too; a blank line ends it.
-fn import_lines(lines: &[&str]) -> Vec<bool> {
+/// starts on a line starting with one of `heads` ([`import_heads`]) and goes on while it has
+/// brackets open (`{`, `(`, `[`) or its line ends with `\`, so the names of a multi-line import
+/// are in it too; a blank line ends it.
+fn import_lines(lines: &[&str], heads: &[&str]) -> Vec<bool> {
     let mut out = vec![false; lines.len()];
     let mut open: Option<i32> = None;
     for (i, line) in lines.iter().enumerate() {
-        let t = line.trim_start();
+        let t = line.trim();
         if t.is_empty() {
             open = None;
             continue;
         }
-        if open.is_none() && IMPORT_HEADS.iter().any(|h| t.starts_with(h)) {
+        if open.is_none() && heads.iter().any(|h| t.starts_with(h)) {
             open = Some(0);
         }
         let Some(depth) = open.as_mut() else {
@@ -1091,7 +1097,7 @@ fn import_lines(lines: &[&str]) -> Vec<bool> {
                 _ => {}
             }
         }
-        if *depth <= 0 {
+        if *depth <= 0 && !t.ends_with('\\') {
             open = None;
         }
     }
@@ -1120,6 +1126,7 @@ fn text_hits(
     let by_cover = terms.len() >= 2;
     let lines: Vec<&str> = text.lines().collect();
     let marks = comment_marks(path);
+    let heads = import_heads(path);
     // Per symbol: matching lines, and the terms on its own lines and on its comment lines.
     let mut in_symbol: HashMap<usize, (usize, u64, u64)> = HashMap::new();
     let mut out = Vec::new();
@@ -1151,9 +1158,11 @@ fn text_hits(
                 *e = (e.0 + 1, e.1 | mask, e.2);
             }
             None => {
-                let shown: String = line.trim().chars().take(LINE_CHARS).collect();
+                let shown = pointer::clip(line.trim(), LINE_CHARS).into_owned();
                 // An import's line covers terms through its path only (decision 0072).
-                let import = imports.get_or_insert_with(|| import_lines(&lines))[i];
+                let import = by_cover
+                    && !heads.is_empty()
+                    && imports.get_or_insert_with(|| import_lines(&lines, heads))[i];
                 let own = if import { String::new() } else { shown.clone() };
                 let covered = if by_cover {
                     coverage(terms, &own, path, 0, 0)
@@ -1212,7 +1221,7 @@ fn text_hits(
 
 #[cfg(test)]
 mod tests {
-    use super::{holds, import_lines, qualified};
+    use super::{holds, import_heads, import_lines, qualified};
 
     fn has(hay: &str, term: &str) -> bool {
         holds(hay, &hay.to_lowercase(), term)
@@ -1220,19 +1229,36 @@ mod tests {
 
     #[test]
     fn the_lines_of_an_import_statement_are_found_to_its_end() {
-        let marked = |text: &str| -> Vec<usize> {
+        let marked = |path: &str, text: &str| -> Vec<usize> {
             let lines: Vec<&str> = text.lines().collect();
-            let m = import_lines(&lines);
+            let m = import_lines(&lines, import_heads(path));
             (1..=lines.len()).filter(|&n| m[n - 1]).collect()
         };
         let ts = "import { cart } from './cart.js';\nimport {\n  addItem,\n  type Price,\n} from './shop.js'\nimport stock from './stock'\nsetUp(\n  addItem,\n)\nexport { cart, stock };\nexport * from './more.js';\nexport type {\n  Price,\n} from './shop.js';\nexport type Total = number;\nexport const x = 1;\n";
-        assert_eq!(marked(ts), [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14]);
+        assert_eq!(marked("a.ts", ts), [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14]);
         let py = "import os\nfrom shop.cart import (\n    add_item,\n    total,\n)\nrun(\n    total,\n)\n";
-        assert_eq!(marked(py), [1, 2, 3, 4, 5]);
+        assert_eq!(marked("a.py", py), [1, 2, 3, 4, 5]);
+        // A Python line ending in `\` goes on to the next.
+        let py = "from shop import add_item, \\\n    total\nrun(total)\n";
+        assert_eq!(marked("a.py", py), [1, 2]);
         let rs = "use crate::shop::{\n    cart::Cart,\n    price,\n};\npub use stock::Stock;\npub(crate) use a::b;\nfn main() {}\n";
-        assert_eq!(marked(rs), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(marked("a.rs", rs), [1, 2, 3, 4, 5, 6]);
+        let php =
+            "<?php\nuse App\\Shop\\Cart;\nuse App\\Shop\\{Price, Stock};\n$cart = new Cart();\n";
+        assert_eq!(marked("a.php", php), [2, 3]);
+        let go = "package shop\n\nimport (\n  \"fmt\"\n  \"shop/cart\"\n)\n\nvar q = `select a\nfrom orders`\n";
+        assert_eq!(marked("a.go", go), [3, 4, 5, 6]);
         // A statement left open ends at a blank line.
-        assert_eq!(marked("import {\n  a,\n\nrun(a,\n"), [1, 2]);
+        assert_eq!(marked("a.ts", "import {\n  a,\n\nrun(a,\n"), [1, 2]);
+        // Heads are those of the file's language: SQL's `from`, CSS's `from {` and prose in
+        // HTML are no imports, nor is `from` in a TypeScript file.
+        let none: [usize; 0] = [];
+        let sql = "select o.id\nfrom orders o join customers c on c.id = o.customer_id\nwhere o.total > 0;\n";
+        assert_eq!(marked("a.sql", sql), none);
+        let css = "@keyframes fade {\n  from {\n    opacity: 0;\n  }\n}\n";
+        assert_eq!(marked("a.css", css), none);
+        assert_eq!(marked("a.html", "use the checkout form\n"), none);
+        assert_eq!(marked("a.ts", "from orders\nuse a;\n"), none);
     }
 
     #[test]

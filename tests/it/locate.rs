@@ -2290,6 +2290,33 @@ fn import_lines_rank_after_the_definitions_they_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Audit 37 (decision 0072): the import heads are those of the file's language, so a `from`
+/// clause in an SQL file keeps the terms of its line.
+#[test]
+fn a_from_clause_in_sql_is_no_import() {
+    let (dir, repo) = setup(
+        "sql-from",
+        &[
+            (
+                "src/reports/summary.sql",
+                "select o.id, c.name\nfrom orders o join customers c on c.id = o.customer_id\nwhere o.total > 0;\n",
+            ),
+            (
+                "src/shop/list.ts",
+                "export function listCustomers(): string[] {\n  return [];\n}\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "orders customers");
+    assert!(
+        first_line(&out).starts_with("src/reports/summary.sql:2-2  from orders o join customers"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Decision 0074: a pointer's body (signature and doc) is cut to 160 characters, with `…`.
 #[test]
 fn a_long_signature_is_cut_in_the_pointer() {
