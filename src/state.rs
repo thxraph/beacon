@@ -231,8 +231,10 @@ impl State {
     }
 
     fn ledger_report(&self, since: i64, days: u32, overhead: usize) -> Result<String> {
-        let tools = by_tool(&self.calls(since, None)?);
-        if tools.is_empty() {
+        let (cli, agents): (Vec<CallRow>, Vec<CallRow>) =
+            self.calls(since, None)?.into_iter().partition(|r| r.cli);
+        let (tools, cli) = (by_tool(&agents), by_tool(&cli));
+        if tools.is_empty() && cli.is_empty() {
             return Ok("no calls recorded".into());
         }
         let calls: u64 = tools.values().map(|t| t.calls).sum();
@@ -284,6 +286,25 @@ impl State {
             ));
             out.push_str("\n\n");
         }
+        if !cli.is_empty() {
+            out.push_str(&format!(
+                "command line: {} calls, {} tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n",
+                n(cli.values().map(|t| t.calls).sum()),
+                n(cli.values().map(|t| t.tokens).sum())
+            ));
+            let rows = cli
+                .iter()
+                .map(|(name, t)| {
+                    vec![
+                        name.clone(),
+                        n(t.calls),
+                        n(t.tokens),
+                        n(percentile(t.millis.clone(), 50)),
+                    ]
+                })
+                .collect();
+            table(&mut out, &["tool", "calls", "tokens", "median ms"], rows);
+        }
 
         let rows = self
             .sessions(since, None, 20)?
@@ -311,13 +332,14 @@ impl State {
     }
 
     /// The ledger rows at or after `since` (unix seconds), in call order; with `repo`, only
-    /// that common dir's. Empty when the file has no ledger.
+    /// that common dir's. Empty when the file has no ledger. The command line's rows are among
+    /// them, marked `cli`.
     pub fn calls(&self, since: i64, repo: Option<&str>) -> Result<Vec<CallRow>> {
         if !self.has_table("ledger")? {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT time, tool, served_bytes, tokens, millis, ok FROM ledger
+            "SELECT time, tool, served_bytes, tokens, millis, ok, session FROM ledger
              WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) ORDER BY id",
         )?;
         let rows = stmt.query_map(params![since, repo], |r| {
@@ -328,15 +350,16 @@ impl State {
                 tokens: r.get::<_, i64>(3)? as u64,
                 millis: r.get::<_, i64>(4)? as u64,
                 ok: r.get(5)?,
+                cli: r.get::<_, String>(6)? == crate::served::CLI,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The failed calls at or after `since` (unix seconds), with `repo` only that common dir's,
-    /// counted per tool and failure kind (decision 0064): by tool, then most calls first. A
-    /// failed row with no kind (written before state step 9, or by an older build) is
-    /// `failure::UNKNOWN`.
+    /// The failed agent calls at or after `since` (unix seconds), with `repo` only that common
+    /// dir's, counted per tool and failure kind (decision 0064): by tool, then most calls first.
+    /// A failed row with no kind (written before state step 9, or by an older build) is
+    /// `failure::UNKNOWN`. The command line's calls (`cli`) are left out.
     pub fn failures(&self, since: i64, repo: Option<&str>) -> Result<Vec<(String, String, u64)>> {
         if !self.has_table("ledger")? {
             return Ok(Vec::new());
@@ -344,7 +367,7 @@ impl State {
         let kind = self.failure_sql()?;
         let mut stmt = self.conn.prepare(&format!(
             "SELECT tool, {kind}, COUNT(*) FROM ledger
-             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND NOT ok
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND session != 'cli' AND NOT ok
              GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2"
         ))?;
         let rows = stmt.query_map(params![since, repo], |r| {
@@ -353,8 +376,8 @@ impl State {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// What `read` served against the whole files its targets named, when some row has the
-    /// figure (state step 5 and later). A comparison, not a measured saving.
+    /// What `read` served agents against the whole files its targets named, when some row has
+    /// the figure (state step 5 and later). A comparison, not a measured saving.
     pub fn read_whole(&self, since: i64, repo: Option<&str>) -> Result<Option<ReadWhole>> {
         if !self.has_table("ledger")? {
             return Ok(None);
@@ -369,7 +392,8 @@ impl State {
         }
         let (rows, tokens, full): (i64, Option<i64>, Option<i64>) = self.conn.query_row(
             "SELECT COUNT(*), SUM(tokens), SUM(full_bytes) FROM ledger
-             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND full_bytes IS NOT NULL",
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND session != 'cli'
+               AND full_bytes IS NOT NULL",
             params![since, repo],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
@@ -569,6 +593,8 @@ pub struct CallRow {
     pub tokens: u64,
     pub millis: u64,
     pub ok: bool,
+    /// A command-line call (session `served::CLI`), which no agent saw.
+    pub cli: bool,
 }
 
 /// One tool's calls: counts, sums, and each call's milliseconds.

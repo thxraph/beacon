@@ -609,7 +609,7 @@
       const dayTable = (cols) => el('div', { class: 'table-scroll' }, grid([['Day'], ...cols.map((c) => [c[0], 1])],
         days.slice().reverse().map((d) => [d.date, ...cols.map((c) => num(d[c[1]]))])));
       if (!a.totals.calls) {
-        body.append(card({ title: 'Calls per day', span: 12 }, sentence('No Beacon tool was called ' + (act.days === 1 ? 'today' : 'in ' + period) + (a.repo ? ' in ' + a.repo.name : '') + '.')));
+        body.append(card({ title: 'Calls per day', span: 12 }, sentence('No agent called a Beacon tool ' + (act.days === 1 ? 'today' : 'in ' + period) + (a.repo ? ' in ' + a.repo.name : '') + '.')));
       } else {
         const calls = chartAndTable(dayBars(days, [{ key: 'calls', cls: 'm-sent', label: 'calls' }], 'Calls per day',
           (d) => [num(d.tokens) + ' tokens served', num(d.sessions) + ' sessions', num(d.failed) + ' failed'], chartWidth(7)),
@@ -618,14 +618,15 @@
         const latency = chartAndTable(latencyChart(tools, chartWidth(5)), grid([['Tool'], ['Calls', 1], ['Median ms', 1], ['90th ms', 1], ['99th ms', 1]],
           tools.map((t) => [t.tool, num(t.calls), num(t.median_ms), num(t.p90_ms), num(t.p99_ms)])));
         body.append(
-          card({ title: 'Calls per day', sub: 'Every tool call' + where + '; its table adds sessions and failed calls.', span: 7, extra: calls.extra }, ...calls.body),
+          card({ title: 'Calls per day', sub: 'Every tool call of an agent' + where + '; its table adds sessions and failed calls.', span: 7, extra: calls.extra }, ...calls.body),
           card({ title: 'Answer time by tool', sub: 'Milliseconds in the handler, log scale.', span: 5, extra: latency.extra }, ...latency.body));
       }
       body.append(
         card({ title: 'Per tool', span: 12, extra: cmd('beacon stats activity --days ' + act.days) },
           a.tools.length ? grid([['Tool'], ['Calls', 1], ['Tokens served', 1], ['Median ms', 1], ['90th ms', 1], ['99th ms', 1], ['Failed', 1]],
             a.tools.slice().sort((x, y) => y.calls - x.calls).map((t) => [t.tool, num(t.calls), num(t.tokens), num(t.median_ms), num(t.p90_ms), num(t.p99_ms), num(t.failed)])) : null,
-          sentence(num(a.totals.calls) + ' calls and ' + num(a.totals.tokens) + ' tokens served in ' + period + ', command-line calls included. ' + zone)),
+          sentence(num(a.totals.calls) + ' calls and ' + num(a.totals.tokens) + ' tokens served to agents in ' + period + '. ' + zone),
+          a.cli.calls ? sentence('Command line: ' + num(a.cli.calls) + ' calls, ' + num(a.cli.tokens) + ' tokens served (beacon commands from a shell or a program), not counted above.') : null),
         card({ title: 'Recent sessions', span: 12, sub: num(a.sessions.count) + ' sessions called a Beacon tool in ' + period + ' (command-line calls, session "cli", are no session).' },
           a.sessions.recent.length ? grid([['Session'], ['Repo'], ['Calls', 1], ['Tokens sent', 1], ['First call', 1], ['Last call', 1]],
             a.sessions.recent.map((r) => [el('code', { title: r.session, text: r.session.slice(0, 8) }), r.name || '-', num(r.calls), num(r.tokens), stamp(r.first), stamp(r.last)]))
@@ -641,9 +642,9 @@
     const slow = a.tools.filter((x) => x.calls).sort((x, y) => y.p99_ms - x.p99_ms)[0];
     const failed = t.calls ? t.failed / t.calls : 0;
     return kpis(
-      kpi({ label: 'Calls', value: num(t.calls), sub: num(Math.round(t.calls / Math.max(1, a.per_day.length))) + ' a day · command line included' }),
+      kpi({ label: 'Calls', value: num(t.calls), sub: num(Math.round(t.calls / Math.max(1, a.per_day.length))) + ' a day · agents only' }),
       kpi({ label: 'Sessions', value: num(a.sessions.count), sub: 'that called a Beacon tool' }),
-      kpi({ label: 'Tokens served', value: short(t.tokens), title: num(t.tokens) + ' tokens', sub: 'in the answers of every tool' }),
+      kpi({ label: 'Tokens served', value: short(t.tokens), title: num(t.tokens) + ' tokens', sub: 'in the answers agents got' }),
       kpi({ label: 'Slowest 99th percentile', value: slow ? num(slow.p99_ms) : '-', unit: slow ? 'ms' : null,
         sub: slow ? slow.tool + ' · median ' + num(slow.median_ms) + ' ms' : 'no call', chip: slow ? (slow.p99_ms < 250 ? OK : slow.p99_ms < 1000 ? WATCH : ACT) : null }),
       kpi({ label: 'Failed calls', value: num(t.failed), sub: t.calls ? share(t.failed, t.calls) + ' of the calls' : 'no call',

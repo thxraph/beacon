@@ -599,11 +599,23 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
     };
     let repo = repo.as_deref();
 
-    let rows = match state {
-        Some(s) => s.calls(since, repo)?,
-        None => Vec::new(),
+    // The figures count the agents' calls; the command line's are shown apart, as `cli`.
+    let (cli, rows): (Vec<_>, Vec<_>) = match state {
+        Some(s) => s.calls(since, repo)?.into_iter().partition(|r| r.cli),
+        None => Default::default(),
     };
     lap.lap("calls");
+    let cli = state::by_tool(&cli);
+    let cli = json!({
+        "calls": cli.values().map(|t| t.calls).sum::<u64>(),
+        "tokens": cli.values().map(|t| t.tokens).sum::<u64>(),
+        "tools": cli.iter().map(|(name, t)| json!({
+            "tool": name,
+            "calls": t.calls,
+            "tokens": t.tokens,
+            "median_ms": percentile(t.millis.clone(), 50),
+        })).collect::<Vec<_>>(),
+    });
     let tools = state::by_tool(&rows);
     let tool_rows: Vec<Value> = tools
         .iter()
@@ -761,6 +773,7 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
             "failed": tools.values().map(|t| t.failed).sum::<u64>(),
         },
         "tools": tool_rows,
+        "cli": cli,
         "per_day": per_day,
         "read_whole": read_whole,
         "sessions": {"count": session_count, "recent": recent},
@@ -1551,6 +1564,14 @@ pub fn render(method: &str, v: &Value) -> String {
                     num(&w["tokens"]),
                     num(&w["whole_tokens"]),
                     w["share"].as_str().unwrap_or_default()
+                ));
+            }
+            let cli = &v["cli"];
+            if cli["calls"].as_u64().unwrap_or(0) > 0 {
+                o.push_str(&format!(
+                    "command line: {} calls, {} tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n",
+                    num(&cli["calls"]),
+                    num(&cli["tokens"])
                 ));
             }
             let s = &v["sessions"];

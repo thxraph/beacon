@@ -1240,6 +1240,10 @@ module.exports = [
     repos: ['small'],
     async run(p, x, h) {
       await mcp(h, h.dir('small'), 'act-pagecheck', await reads(h.dir('small'), 2));
+      // A command-line call (session `cli`): left out of the figures, in one note under Per tool.
+      const env = Object.assign({}, process.env, { BEACON_HOME: h.home, BEACON_UPDATE_URL: 'off' });
+      delete env.CLAUDE_PROJECT_DIR;
+      require('child_process').execFileSync(h.exe, ['locate', 'cart'], { cwd: h.dir('small'), env, stdio: 'ignore' });
       await x.open('');
       await p.waitFor(`[...document.querySelectorAll('.panel h2')].some((q) => q.textContent === 'Recent sessions')`);
       const heads = await p.eval(`[...document.querySelectorAll('.panel h2')].map((q) => q.textContent).join('|')`);
@@ -1250,6 +1254,9 @@ module.exports = [
       const f = await p.eval(`[...document.querySelectorAll('.kpis .kpi')].map((k) => k.querySelector('.label').textContent + '=' + k.querySelector('.v').textContent + (k.querySelector('.chip') ? ' ' + k.querySelector('.chip').textContent : ''))`);
       ok(f.length === 5 && f[0] === 'Calls=' + a.totals.calls.toLocaleString('en-US') && f[1] === 'Sessions=' + a.sessions.count.toLocaleString('en-US') && /^Failed calls=[0-9,]+ (OK|Watch|Act now)$/.test(f[4]) && /^Slowest 99th percentile=[0-9,]+ms (OK|Watch|Act now)$/.test(f[3]),
         'the figures: ' + f.join(' | '));
+      const note = await p.eval(`[...[...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Per tool').closest('section').querySelectorAll('.panel-foot')].map((q) => q.textContent).find((t) => t.startsWith('Command line:')) || null`);
+      ok(a.cli.calls > 0 && note === 'Command line: ' + a.cli.calls.toLocaleString('en-US') + ' calls, ' + a.cli.tokens.toLocaleString('en-US') + ' tokens served (beacon commands from a shell or a program), not counted above.',
+        'the command line apart, under Per tool: ' + note);
       const row = await p.eval(`[...[...document.querySelectorAll('.panel h2')].find((q) => q.textContent === 'Recent sessions').closest('section').querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.textContent)).find((r) => r[0] === 'act-page')`);
       const title = await p.eval(`[...document.querySelectorAll('td code, th code')].map((c) => c.title).find((t) => t === 'act-pagecheck') || null`);
       ok(!!row && row[1] === 'small' && title === 'act-pagecheck', 'its own recent session with its repo: ' + JSON.stringify(row) + ', ' + title);

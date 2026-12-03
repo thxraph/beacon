@@ -152,14 +152,14 @@ The period (today, 7 days, 30 days, all) and a repo filter in the view's header.
 
 | Figure | Meaning and source |
 | --- | --- |
-| Calls (figure) | Ledger rows in the period, command-line calls included, and the mean per day |
+| Calls (figure) | Agents' ledger rows in the period (command-line calls, session `cli`, left out), and the mean per day |
 | Sessions (figure) | Sessions with a ledger row in the period (command-line calls, session `cli`, are no session) |
-| Tokens served (figure) | Tokens of every tool's answers in the period, the exact number in its tooltip |
-| Slowest 99th percentile (figure) | The highest 99th percentile of any tool, with that tool and its median. OK under 250 ms (where the daemon starts tracing a request as slow), WATCH under a second, ACT NOW from there |
-| Failed calls (figure) | Ledger rows that answered an error, and their share of the calls. OK at none, WATCH under 5 %, ACT NOW from there |
-| Calls per day | Ledger rows per day (command-line calls included); its tooltip and its table add tokens served, sessions and failed calls per day |
-| Answer time by tool | Median, 90th and 99th percentile of the milliseconds in the handler, per tool, on a log scale from the decade under the fastest median |
-| Per tool | Calls, tokens served (`budget::tokens` of the answer), median, 90th and 99th percentile milliseconds, failed calls |
+| Tokens served (figure) | Tokens of the answers agents got in the period (command-line calls left out), the exact number in its tooltip |
+| Slowest 99th percentile (figure) | The highest 99th percentile of any tool over the agents' calls, with that tool and its median. OK under 250 ms (where the daemon starts tracing a request as slow), WATCH under a second, ACT NOW from there |
+| Failed calls (figure) | Agents' ledger rows that answered an error, and their share of the calls. OK at none, WATCH under 5 %, ACT NOW from there |
+| Calls per day | Agents' ledger rows per day (command-line calls left out); its tooltip and its table add tokens served, sessions and failed calls per day |
+| Answer time by tool | Median, 90th and 99th percentile of the milliseconds in the handler, per tool, over the agents' calls, on a log scale from the decade under the fastest median |
+| Per tool | Calls, tokens served (`budget::tokens` of the answer), median, 90th and 99th percentile milliseconds, failed calls, of the agents' calls. When the period has command-line calls (`beacon` commands run from a shell or a program, such as `--json` callers), one note under the table: `Command line: N calls, T tokens served (beacon commands from a shell or a program), not counted above.` (the answer's `cli`: calls, tokens, and per tool calls, tokens and median ms) |
 | Recent sessions | How many sessions called a tool in the period, and the 20 most recent: the id's first eight characters (the whole id as its tooltip), the repo of its latest call, calls, tokens, first and last call |
 | What still goes around Beacon | Only when the hooks recorded rows in the period, else one sentence why (not installed, or nothing in this period). Sessions the hooks saw in repos listed and active and how many of them called a Beacon tool, a subagent counted with its session, then, when there are any, the sessions seen only in unlisted repos Beacon serves and only in repos it does not serve (paused, or unlisted while ignored) and how many of those called one; when the hooks saw no session in a listed repo but some in unlisted repos Beacon serves (no repo listed), those lead instead. The bytes, the table and the files below count the leading line's repos only, and the sentence says which; with the repo filter on, the leading line is that repo's kind, so a paused repo shows its own figures (matched on the session id; after a `/clear` the hooks record a new id that the ledger never has, since the MCP process keeps its old one, so this count is low for sessions that were cleared); bytes of files opened through Beacon's `read` (bytes served) against the built-in Read and shell reads (`cat`, `sed`, `head`, ... as the hook classifies them); the hook's rows per action; the ten files read most often through the built-in Read and the shell, with reads and the largest size one read returned (the log does not record whether a read took the whole file) |
 

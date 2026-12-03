@@ -309,9 +309,10 @@ fn schema_through_the_daemon_and_the_cli() {
         "public.customers.phone  text"
     );
 
-    // Each call has its ledger row.
+    // Each call has its ledger row; the command line's are counted apart.
     let ledger = stdout(&beacon(&dir, &home, &["ledger"]));
-    assert!(ledger.contains("| schema | 6 | 1 |"), "{ledger}");
+    assert!(ledger.contains("command line: 7 calls, "), "{ledger}");
+    assert!(ledger.contains("| schema | 6 | "), "{ledger}");
 }
 
 #[test]

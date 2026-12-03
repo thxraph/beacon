@@ -1413,7 +1413,9 @@ fn pack_and_card_through_the_cli_and_mcp() {
     assert_eq!(child.wait().unwrap().code(), Some(0));
 
     let ledger = stdout(&beacon(&root, &home, &["ledger"]));
-    assert!(ledger.contains("| pack | 8 | 1 |"), "{ledger}");
+    // Three calls of the session; the command line's five are counted apart.
+    assert!(ledger.contains("| pack | 3 | 0 |"), "{ledger}");
+    assert!(ledger.contains("command line: 5 calls, "), "{ledger}");
 
     // A decision saved with `beacon note` shows in the pack.
     let saved = stdout(&beacon(

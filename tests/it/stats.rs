@@ -298,6 +298,103 @@ fn activity_sessions_and_hook_figures() {
     );
 }
 
+/// The command line's calls (session `cli`: `beacon` commands from a shell or a program) are
+/// counted apart from the agents' in `beacon ledger` and `stats.activity`: no agent saw them.
+#[test]
+fn ledger_and_activity_count_the_command_line_apart() {
+    let (_dir, home) = folder("stats", "clirows");
+    let t = now() - 60;
+    let state = State::open(&home.join("state.db")).unwrap();
+    state.record(&call(t, "s1", SHOP, "locate", 10, 4)).unwrap();
+    state
+        .record(&read_call(t, "s1", SHOP, 100, Some(3999)))
+        .unwrap();
+    for ms in [30, 50] {
+        state
+            .record(&call(t, "cli", SHOP, "impact", 100_000, ms))
+            .unwrap();
+    }
+    let mut failed = read_call(t, "cli", SHOP, 5, Some(40_000));
+    failed.ok = false;
+    failed.failure = Some("no-such-file");
+    state.record(&failed).unwrap();
+    drop(state);
+
+    let report = State::open_read_only(&home.join("state.db"))
+        .unwrap()
+        .unwrap()
+        .report(0, 14, 500, &Default::default())
+        .unwrap();
+    assert!(
+        report.starts_with(
+            "2 calls, 110 tokens served in the last 14 days\n\n\
+             | tool | calls | failed | bytes served | tokens | median ms |\n\
+             |---|---|---|---|---|---|\n\
+             | locate | 1 | 0 | 40 | 10 | 4 |\n\
+             | read | 1 | 0 | 400 | 100 | 3 |\n\n\
+             read served 100 tokens; reading the same files whole would be 1,000 tokens (10.0% of that)\n\n\
+             command line: 3 calls, 200,005 tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n\
+             | tool | calls | tokens | median ms |\n\
+             |---|---|---|---|\n\
+             | impact | 2 | 200,000 | 30 |\n\
+             | read | 1 | 5 | 3 |\n\n\
+             | session |"
+        ),
+        "{report}"
+    );
+    assert!(!report.contains("failed because"), "{report}");
+    assert!(!report.contains("| cli |"), "{report}");
+
+    let v = stats(&home, "stats.activity", json!({"days": 7}));
+    assert_eq!(
+        v["totals"],
+        json!({"calls": 2, "tokens": 110, "failed": 0}),
+        "{v}"
+    );
+    let tools: Vec<&str> = v["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["tool"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["locate", "read"]);
+    let days: Vec<&Value> = v["per_day"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["tools"] != json!({}))
+        .collect();
+    assert_eq!(days.len(), 1, "{v}");
+    assert_eq!(
+        days[0]["tools"],
+        json!({"locate": {"calls": 1, "tokens": 10}, "read": {"calls": 1, "tokens": 100}})
+    );
+    assert_eq!(days[0]["failed"], json!(0));
+    assert_eq!(
+        v["read_whole"],
+        json!({"tokens": 100, "whole_tokens": 1000, "share": "10.0%"})
+    );
+    assert_eq!(
+        v["cli"],
+        json!({"calls": 3, "tokens": 200_005, "tools": [
+            {"tool": "impact", "calls": 2, "tokens": 200_000, "median_ms": 30},
+            {"tool": "read", "calls": 1, "tokens": 5, "median_ms": 3},
+        ]})
+    );
+    let text = beacon::stats::render("stats.activity", &v);
+    assert!(
+        text.contains(
+            "command line: 3 calls, 200,005 tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n"
+        ),
+        "{text}"
+    );
+    // None: no line.
+    let mut v = v;
+    v["cli"] = json!({"calls": 0, "tokens": 0, "tools": []});
+    let text = beacon::stats::render("stats.activity", &v);
+    assert!(!text.contains("command line:"), "{text}");
+}
+
 /// A `read` call of `tokens` tokens whose targets' whole files were `full` bytes.
 fn read_call(time: i64, session: &str, repo: &str, tokens: usize, full: Option<u64>) -> Call {
     let mut c = call(time, session, repo, "read", tokens, 3);

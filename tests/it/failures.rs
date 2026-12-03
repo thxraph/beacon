@@ -106,23 +106,19 @@ fn each_failure_is_recorded_with_its_kind() {
     }
     assert_eq!(rows(&home), want);
 
-    // `beacon ledger` counts them by tool and kind.
+    // `beacon ledger` counts the session's failures by tool and kind; the command line's calls
+    // are counted apart, with no failure table.
     let out = beacon(&repo, &home, &["ledger"]);
     let text = common::stdout(&out);
-    for row in [
-        "| tool | failed because | calls |",
-        "| read | no-such-file | 4 |",
-        "| read | no-such-name | 2 |",
-        "| read | bad-args | 2 |",
-        "| note | bad-args | 1 |",
-        "| note | no-such-name | 1 |",
-        "| pack | no-modules | 1 |",
-        "| pack | no-such-name | 1 |",
-        "| pack | bad-args | 2 |",
-        "| schema | no-schema | 1 |",
-        "| locate | not-in-repo | 1 |",
-        "| locate | paused | 1 |",
-    ] {
-        assert!(text.contains(row), "{row}\n{text}");
-    }
+    assert!(
+        text.contains(
+            "| tool | failed because | calls |\n\
+             |---|---|---|\n\
+             | locate | not-in-repo | 1 |\n\
+             | locate | paused | 1 |\n\n\
+             command line: 17 calls, "
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("| no-such-file |"), "{text}");
 }

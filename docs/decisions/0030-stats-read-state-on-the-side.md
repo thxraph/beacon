@@ -20,3 +20,7 @@ Wave 7.2 adds `stats.*` daemon methods for the page's statistics tabs. `stats.ac
 - Opening the file costs about a millisecond per request; the page asks once per view.
 - On Linux the page's days end at UTC midnight, not local midnight.
 - Around a daylight-saving change, days before it are cut an hour off.
+
+## 2026-12-03: the ledger and Activity count agent calls only
+
+`beacon ledger` and `stats.activity` (the page's Activity view, `beacon stats activity`) counted the command line's calls (ledger rows with session `cli`: `beacon` commands run from a shell or a program, such as `--json` callers) with the agents', though no agent saw that text; `stats.savings` and the sessions already left them out. In two days, 127 command-line `impact --json` calls on one repo were 57 MB, 14.4 million "tokens", 86% of all the tokens the ledger reported. Now the headline, the tool table, the failures table and the `read` line of `beacon ledger`, and the totals, `tools`, `per_day` and `read_whole` of `stats.activity` (so the page's Calls, Tokens served, slowest 99th percentile and Failed calls), count the agents' calls only. The command line's calls are shown apart: in `beacon ledger` a line and a table by tool (calls, tokens, median ms) after the agents' part; in `stats.activity` a `cli` object (calls, tokens, per tool), one line in `beacon stats activity` and one note under the page's Per tool table. `State::calls` still returns every row, each marked `cli`, and its callers split them; `State::failures` and `State::read_whole` leave `cli` out. No state step.

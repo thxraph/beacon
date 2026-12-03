@@ -277,8 +277,8 @@ fn a_session_through_the_mcp_process() {
     mcp.finish();
 
     // 6. `beacon note --list` shows the note; the ledger shows the session's four calls, with
-    // one for note; the command line's call counts in the tools' figures but is no session
-    // (decision 0050).
+    // one for note; the command line's call is no session (decision 0050) and is counted apart
+    // from the session's.
     let listed = beacon(&repo, &home, &["note", "--list"]);
     assert!(
         String::from_utf8_lossy(&listed.stdout).ends_with(
@@ -293,9 +293,10 @@ fn a_session_through_the_mcp_process() {
         [("test-session-1".into(), "4".into())],
         "{out}"
     );
-    assert!(out.starts_with("5 calls, "), "{out}");
+    assert!(out.starts_with("4 calls, "), "{out}");
     assert!(out.contains("| read | 2 | 1 |"), "{out}");
-    assert!(out.contains("| note | 2 | 0 |"), "{out}");
+    assert!(out.contains("| note | 1 | 0 |"), "{out}");
+    assert!(out.contains("command line: 1 calls, "), "{out}");
     assert!(
         out.trim_end().ends_with(&format!(
             "fixed overhead per session: {} tokens (tool definitions and routing rule)",
@@ -310,7 +311,8 @@ fn a_session_through_the_mcp_process() {
         [("test-session-1".into(), "4".into())],
         "{out}"
     );
-    assert!(out.starts_with("6 calls, "), "{out}");
+    assert!(out.starts_with("4 calls, "), "{out}");
+    assert!(out.contains("command line: 2 calls, "), "{out}");
 }
 
 #[test]

@@ -916,7 +916,11 @@ run: pnpm exec vitest run src/b.test.ts
 "
     );
     let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
-    assert!(ledger.contains("| impact | 2 | 0 |"), "{ledger}");
+    // The command line's calls, counted apart from the agents'.
+    assert!(
+        ledger.contains("command line: 2 calls, ") && ledger.contains("| impact | 2 | "),
+        "{ledger}"
+    );
 }
 
 #[test]
@@ -1461,7 +1465,11 @@ fn impact_changed_through_the_cli() {
         "{out}"
     );
     let ledger = stdout(&beacon(&repo, &home, &["ledger"]));
-    assert!(ledger.contains("| impact | 2 | 0 |"), "{ledger}");
+    // The command line's calls, counted apart from the agents'.
+    assert!(
+        ledger.contains("command line: 2 calls, ") && ledger.contains("| impact | 2 | "),
+        "{ledger}"
+    );
     // A target and `--changed` together are refused.
     let both = beacon(&repo, &home, &["impact", "src/money.ts", "--changed"]);
     assert!(!both.status.success());
