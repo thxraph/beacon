@@ -612,6 +612,7 @@ fn activity(ops: &Ops, params: &Value) -> Result<Value> {
         "tools": cli.iter().map(|(name, t)| json!({
             "tool": name,
             "calls": t.calls,
+            "failed": t.failed,
             "tokens": t.tokens,
             "median_ms": percentile(t.millis.clone(), 50),
         })).collect::<Vec<_>>(),
@@ -810,7 +811,8 @@ fn hooks(home: &Path, s: &State, since: i64, repo: Option<&str>) -> Result<Value
     if s.has_table("ledger")? {
         let mut stmt = s.conn().prepare(
             "SELECT repo, SUM(served_bytes) FROM ledger
-             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND tool = 'read' GROUP BY repo",
+             WHERE time >= ?1 AND (?2 IS NULL OR repo = ?2) AND tool = 'read'
+               AND session != 'cli' GROUP BY repo",
         )?;
         // A call that failed before a repo was found has none, and is in no scope.
         for row in stmt.query_map(params![since, repo], |r| {
@@ -1506,14 +1508,14 @@ pub fn render(method: &str, v: &Value) -> String {
                 .map_or(String::new(), |r| format!(" in {r}"));
             let t = &v["totals"];
             o.push_str(&format!(
-                "{} calls, {} tokens served{repo} in {period} (days cut in {} time)\n\n",
+                "{} calls, {} tokens served to agents{repo} in {period} (days cut in {} time)\n\n",
                 num(&t["calls"]),
                 num(&t["tokens"]),
                 v["zone"].as_str().unwrap_or_default()
             ));
             let tools = arr(&v["tools"]);
             if tools.is_empty() {
-                o.push_str("no calls recorded\n\n");
+                o.push_str("no agent calls recorded\n\n");
             } else {
                 table(
                     &mut o,
@@ -1567,12 +1569,10 @@ pub fn render(method: &str, v: &Value) -> String {
                 ));
             }
             let cli = &v["cli"];
-            if cli["calls"].as_u64().unwrap_or(0) > 0 {
-                o.push_str(&format!(
-                    "command line: {} calls, {} tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n",
-                    num(&cli["calls"]),
-                    num(&cli["tokens"])
-                ));
+            let calls = cli["calls"].as_u64().unwrap_or(0);
+            if calls > 0 {
+                o.push_str(&state::cli_line(calls, cli["tokens"].as_u64().unwrap_or(0)));
+                o.push_str("\n\n");
             }
             let s = &v["sessions"];
             o.push_str(&format!(

@@ -327,17 +327,17 @@ fn ledger_and_activity_count_the_command_line_apart() {
         .unwrap();
     assert!(
         report.starts_with(
-            "2 calls, 110 tokens served in the last 14 days\n\n\
+            "2 calls, 110 tokens served to agents in the last 14 days\n\n\
              | tool | calls | failed | bytes served | tokens | median ms |\n\
              |---|---|---|---|---|---|\n\
              | locate | 1 | 0 | 40 | 10 | 4 |\n\
              | read | 1 | 0 | 400 | 100 | 3 |\n\n\
              read served 100 tokens; reading the same files whole would be 1,000 tokens (10.0% of that)\n\n\
              command line: 3 calls, 200,005 tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n\
-             | tool | calls | tokens | median ms |\n\
-             |---|---|---|---|\n\
-             | impact | 2 | 200,000 | 30 |\n\
-             | read | 1 | 5 | 3 |\n\n\
+             | tool | calls | failed | tokens | median ms |\n\
+             |---|---|---|---|---|\n\
+             | impact | 2 | 0 | 200,000 | 30 |\n\
+             | read | 1 | 1 | 5 | 3 |\n\n\
              | session |"
         ),
         "{report}"
@@ -377,11 +377,15 @@ fn ledger_and_activity_count_the_command_line_apart() {
     assert_eq!(
         v["cli"],
         json!({"calls": 3, "tokens": 200_005, "tools": [
-            {"tool": "impact", "calls": 2, "tokens": 200_000, "median_ms": 30},
-            {"tool": "read", "calls": 1, "tokens": 5, "median_ms": 3},
+            {"tool": "impact", "calls": 2, "failed": 0, "tokens": 200_000, "median_ms": 30},
+            {"tool": "read", "calls": 1, "failed": 1, "tokens": 5, "median_ms": 3},
         ]})
     );
     let text = beacon::stats::render("stats.activity", &v);
+    assert!(
+        text.starts_with("2 calls, 110 tokens served to agents in the last 7 days"),
+        "{text}"
+    );
     assert!(
         text.contains(
             "command line: 3 calls, 200,005 tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n"
@@ -393,6 +397,115 @@ fn ledger_and_activity_count_the_command_line_apart() {
     v["cli"] = json!({"calls": 0, "tokens": 0, "tools": []});
     let text = beacon::stats::render("stats.activity", &v);
     assert!(!text.contains("command line:"), "{text}");
+}
+
+/// Only command-line calls in the window: both texts say no agent call was recorded and still
+/// show the command line's; Beacon's read bytes in the hook part are the agents' only.
+#[test]
+fn only_command_line_calls() {
+    let (_dir, home) = folder("stats", "clionly");
+    let t = now() - 60;
+    let state = State::open(&home.join("state.db")).unwrap();
+    state
+        .record(&call(t, "cli", SHOP, "locate", 10, 4))
+        .unwrap();
+    state
+        .record(&read_call(t, "cli", SHOP, 50, Some(400)))
+        .unwrap();
+    drop(state);
+    touch(
+        &home,
+        t,
+        "a",
+        SHOP,
+        ("Read", "read", Some("src/big.ts"), Some(900)),
+    );
+
+    let report = State::open_read_only(&home.join("state.db"))
+        .unwrap()
+        .unwrap()
+        .report(0, 14, 500, &Default::default())
+        .unwrap();
+    assert!(
+        report.starts_with(
+            "0 calls, 0 tokens served to agents in the last 14 days\n\n\
+             no agent calls recorded\n\n\
+             command line: 2 calls, 60 tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n\
+             | tool | calls | failed | tokens | median ms |\n\
+             |---|---|---|---|---|\n\
+             | locate | 1 | 0 | 10 | 4 |\n\
+             | read | 1 | 0 | 50 | 3 |\n\n\
+             | session |"
+        ),
+        "{report}"
+    );
+
+    let v = stats(&home, "stats.activity", json!({"days": 7}));
+    assert_eq!(v["totals"]["calls"], json!(0), "{v}");
+    assert_eq!(v["hooks"]["opened"]["built_in_read"], json!(900), "{v}");
+    assert_eq!(v["hooks"]["opened"]["beacon_read"], json!(0), "{v}");
+    let text = beacon::stats::render("stats.activity", &v);
+    assert!(
+        text.contains(
+            "no agent calls recorded\n\n\
+             command line: 2 calls, 60 tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n"
+        ),
+        "{text}"
+    );
+}
+
+/// The command line's calls in `stats.activity`: left out of Beacon's read bytes, counted per
+/// repo under a repo filter, and not where `days: 0` starts.
+#[test]
+fn activity_command_line_with_hooks_repo_and_all_days() {
+    let (_dir, home) = folder("stats", "clirepo");
+    let n = now();
+    let state = State::open(&home.join("state.db")).unwrap();
+    // The agent's read of 100 bytes two days ago; the command line's read today, an older call
+    // and one in another repo.
+    state
+        .record(&read_call(n - 2 * 86_400, "a", SHOP, 25, None))
+        .unwrap();
+    state
+        .record(&read_call(n - 60, "cli", SHOP, 50, None))
+        .unwrap();
+    state
+        .record(&call(n - 10 * 86_400, "cli", SHOP, "locate", 7, 1))
+        .unwrap();
+    state
+        .record(&call(n - 60, "cli", MAPS, "locate", 9, 1))
+        .unwrap();
+    drop(state);
+    touch(
+        &home,
+        n - 60,
+        "a",
+        SHOP,
+        ("Read", "read", Some("src/big.ts"), Some(900)),
+    );
+
+    let v = stats(&home, "stats.activity", json!({"days": 7}));
+    assert_eq!(v["hooks"]["opened"]["beacon_read"], json!(100), "{v}");
+    assert_eq!(v["cli"]["calls"], json!(2), "{v}");
+
+    let shop = stats(&home, "stats.activity", json!({"days": 7, "repo": SHOP}));
+    assert_eq!(shop["totals"]["calls"], json!(1), "{shop}");
+    assert_eq!(
+        shop["cli"],
+        json!({"calls": 1, "tokens": 50, "tools": [
+            {"tool": "read", "calls": 1, "failed": 0, "tokens": 50, "median_ms": 3},
+        ]}),
+        "{shop}"
+    );
+
+    // From the first agent call's day, though the command line called earlier.
+    let all = stats(&home, "stats.activity", json!({"days": 0}));
+    assert_eq!(all["cli"]["calls"], json!(3), "{all}");
+    assert_eq!(
+        all["per_day"][0]["tools"],
+        json!({"read": {"calls": 1, "tokens": 25}}),
+        "{all}"
+    );
 }
 
 /// A `read` call of `tokens` tokens whose targets' whole files were `full` bytes.
@@ -1134,7 +1247,7 @@ fn stats_command_prints_text_and_json() {
     };
     let text = run(&["stats", "activity"]);
     assert!(
-        text.starts_with("2 calls, 2,468 tokens served in the last 7 days"),
+        text.starts_with("2 calls, 2,468 tokens served to agents in the last 7 days"),
         "{text}"
     );
     assert!(

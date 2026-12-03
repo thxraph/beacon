@@ -240,35 +240,39 @@ impl State {
         let calls: u64 = tools.values().map(|t| t.calls).sum();
         let tokens: u64 = tools.values().map(|t| t.tokens).sum();
         let mut out = format!(
-            "{} calls, {} tokens served in the last {days} days\n\n",
+            "{} calls, {} tokens served to agents in the last {days} days\n\n",
             n(calls),
             n(tokens)
         );
-        let rows = tools
-            .iter()
-            .map(|(name, t)| {
-                vec![
-                    name.clone(),
-                    n(t.calls),
-                    n(t.failed),
-                    n(t.bytes),
-                    n(t.tokens),
-                    n(percentile(t.millis.clone(), 50)),
-                ]
-            })
-            .collect();
-        table(
-            &mut out,
-            &[
-                "tool",
-                "calls",
-                "failed",
-                "bytes served",
-                "tokens",
-                "median ms",
-            ],
-            rows,
-        );
+        if tools.is_empty() {
+            out.push_str("no agent calls recorded\n\n");
+        } else {
+            let rows = tools
+                .iter()
+                .map(|(name, t)| {
+                    vec![
+                        name.clone(),
+                        n(t.calls),
+                        n(t.failed),
+                        n(t.bytes),
+                        n(t.tokens),
+                        n(percentile(t.millis.clone(), 50)),
+                    ]
+                })
+                .collect();
+            table(
+                &mut out,
+                &[
+                    "tool",
+                    "calls",
+                    "failed",
+                    "bytes served",
+                    "tokens",
+                    "median ms",
+                ],
+                rows,
+            );
+        }
         let failures = self.failures(since, None)?;
         if !failures.is_empty() {
             let rows = failures
@@ -287,23 +291,28 @@ impl State {
             out.push_str("\n\n");
         }
         if !cli.is_empty() {
-            out.push_str(&format!(
-                "command line: {} calls, {} tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above\n\n",
-                n(cli.values().map(|t| t.calls).sum()),
-                n(cli.values().map(|t| t.tokens).sum())
+            out.push_str(&cli_line(
+                cli.values().map(|t| t.calls).sum(),
+                cli.values().map(|t| t.tokens).sum(),
             ));
+            out.push_str("\n\n");
             let rows = cli
                 .iter()
                 .map(|(name, t)| {
                     vec![
                         name.clone(),
                         n(t.calls),
+                        n(t.failed),
                         n(t.tokens),
                         n(percentile(t.millis.clone(), 50)),
                     ]
                 })
                 .collect();
-            table(&mut out, &["tool", "calls", "tokens", "median ms"], rows);
+            table(
+                &mut out,
+                &["tool", "calls", "failed", "tokens", "median ms"],
+                rows,
+            );
         }
 
         let rows = self
@@ -621,6 +630,16 @@ pub fn by_tool(rows: &[CallRow]) -> BTreeMap<String, ToolFigures> {
     tools
 }
 
+/// The line `beacon ledger` and `beacon stats activity` print for the command line's calls
+/// (session `served::CLI`), which their other figures leave out.
+pub fn cli_line(calls: u64, tokens: u64) -> String {
+    format!(
+        "command line: {} calls, {} tokens served to `beacon` commands run from a shell or a program (such as `--json` callers), not counted above",
+        n(calls),
+        n(tokens)
+    )
+}
+
 /// `read`'s tokens served, and the tokens of the whole files its targets resolved to.
 pub struct ReadWhole {
     pub tokens: u64,
@@ -736,7 +755,7 @@ mod tests {
         let ro = State::open_read_only(&path).unwrap().unwrap();
         let report = ro.report(0, 14, 500, &Default::default()).unwrap();
         assert!(
-            report.starts_with("2 calls, 200 tokens served in the last 14 days"),
+            report.starts_with("2 calls, 200 tokens served to agents in the last 14 days"),
             "{report}"
         );
         assert!(
