@@ -294,9 +294,10 @@ fn a_session_through_the_mcp_process() {
         "{out}"
     );
     assert!(out.starts_with("4 calls, "), "{out}");
-    assert!(out.contains("| read | 2 | 1 |"), "{out}");
-    assert!(out.contains("| note | 1 | 0 |"), "{out}");
-    assert!(out.contains("command line: 1 calls, "), "{out}");
+    // The agents' rows, before the command line's table, whose `note` row looks alike.
+    let (agents, _) = out.split_once("command line: 1 calls, ").expect(&out);
+    assert!(agents.contains("| read | 2 | 1 |"), "{out}");
+    assert!(agents.contains("| note | 1 | 0 |"), "{out}");
     assert!(
         out.trim_end().ends_with(&format!(
             "fixed overhead per session: {} tokens (tool definitions and routing rule)",
