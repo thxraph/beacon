@@ -318,6 +318,46 @@ One hour.
     assert_eq!(docs(&store, &c, "what does the invitation expiry do"), out);
 }
 
+/// Decision 0073: the sections of a file the query names, by its name, its stem or every part
+/// of its stem, come before sections of other files that cover more terms.
+#[test]
+fn the_sections_of_a_file_the_query_names_come_first() {
+    let (dir, repo) = setup(
+        "named-file",
+        &[
+            ("RULES.md", "# Rules\n\n## Writing\n\nShort lines.\n"),
+            (
+                "docs/steps/step-12.md",
+                "# Step\n\n## Writing\n\nThe plan.\n",
+            ),
+            (
+                "docs/guide.md",
+                "# Writing style\n\nStep 12 and the rules for writing style.\n",
+            ),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let first = |q: &str| docs(&store, &c, q).lines().next().unwrap().to_string();
+    assert!(
+        first("RULES.md writing style").starts_with("RULES.md:3-5  Rules > Writing"),
+        "{}",
+        docs(&store, &c, "RULES.md writing style")
+    );
+    assert!(
+        first("step 12 writing style").starts_with("docs/steps/step-12.md:3-5  Step > Writing"),
+        "{}",
+        docs(&store, &c, "step 12 writing style")
+    );
+    // Naming no file, the section covering most terms comes first.
+    assert!(
+        first("writing style").starts_with("docs/guide.md:1-3  Writing style"),
+        "{}",
+        docs(&store, &c, "writing style")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn read_sections_by_pointer_and_name() {
     let notes = "# Guide\n\n## Linux\n\n### Notes\n\nA.\n\n## Windows\n\n### Notes\n\nB.\n";

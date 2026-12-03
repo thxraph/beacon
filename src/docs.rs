@@ -195,15 +195,19 @@ pub(crate) fn answer(
             ((covered.len(), named), c)
         })
         .collect();
+    // The sections of a file the query names come first (decision 0073).
+    let named: Vec<bool> = files.iter().map(|f| names_file(&f.path, &terms)).collect();
     ranked.sort_by(|(na, a), (nb, b)| {
         let (pa, pb) = (&files[a.file].path, &files[b.file].path);
         (
+            Reverse(named[a.file]),
             Reverse(na.0),
             Reverse(na.1),
             Reverse(a.score),
             a.section.level,
         )
             .cmp(&(
+                Reverse(named[b.file]),
                 Reverse(nb.0),
                 Reverse(nb.1),
                 Reverse(b.score),
@@ -301,6 +305,18 @@ fn one_per_branch(ranked: Vec<((usize, usize), Cand)>) -> Vec<Cand> {
         }
     }
     out
+}
+
+/// Whether the query names the file at `path`: a term is its name or its stem (the name up to
+/// its first `.`), or every part of the stem (split on what is not a letter or digit) is a term.
+fn names_file(path: &str, terms: &[String]) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let stem = name.split('.').next().unwrap_or(&name);
+    let term = |w: &str| terms.iter().any(|t| t == w);
+    let mut parts = stem
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|p| !p.is_empty());
+    term(&name) || term(stem) || parts.clone().next().is_some() && parts.all(term)
 }
 
 /// The last heading of a trail.
