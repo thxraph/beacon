@@ -2290,6 +2290,33 @@ fn import_lines_rank_after_the_definitions_they_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0074: a pointer's body (signature and doc) is cut to 160 characters, with `…`.
+#[test]
+fn a_long_signature_is_cut_in_the_pointer() {
+    let params: Vec<String> = (0..30).map(|i| format!("field{i}: string")).collect();
+    let source = format!(
+        "/** Builds the shop's order from every field of the form. */\nexport function buildOrder({}): void {{\n  return;\n}}\n",
+        params.join(", ")
+    );
+    let (dir, repo) = setup("long-signature", &[("src/order.ts", &source)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "buildOrder");
+    let line = first_line(&out);
+    let body = line
+        .strip_prefix("src/order.ts:2-4  ")
+        .and_then(|l| l.rsplit_once("  ["))
+        .map(|(b, _)| b)
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        body.starts_with("function buildOrder(field0: string"),
+        "{out}"
+    );
+    assert!(body.ends_with('…'), "{out}");
+    assert_eq!(body.chars().count(), 161, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Audit 14 N7: test code the `uses` row lists (a `#[cfg(test)]` module of another name, a
 /// top-level `#[test]`, a file under `#![cfg(test)]`) ranks after the code of equal coverage.
 #[test]

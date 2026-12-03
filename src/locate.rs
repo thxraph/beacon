@@ -38,8 +38,9 @@ pub struct Query {
 
 /// Pointers (or docs sections) one file may get from the text stage.
 pub(crate) const TEXT_PER_FILE: usize = 3;
-/// Longest matching line shown in a text hit, in characters.
-const LINE_CHARS: usize = 160;
+/// Longest matching line shown in a text hit, and longest pointer body in an answer, in
+/// characters (decision 0074).
+pub(crate) const LINE_CHARS: usize = 160;
 /// Longest symbol, in lines, whose body counts toward the terms it covers.
 const SHORT_LINES: usize = 40;
 
@@ -674,7 +675,8 @@ fn ranked(
     }
     let lines = hits.iter().map(|h| {
         let f = &files[h.file];
-        pointer::format(&f.path, h.start, h.end, &h.body, &f.hash)
+        let body = pointer::clip(&h.body, LINE_CHARS);
+        pointer::format(&f.path, h.start, h.end, &body, &f.hash)
     });
     if !title.is_empty() {
         head = noted(&head, title.to_string());

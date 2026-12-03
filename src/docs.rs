@@ -4,7 +4,8 @@
 use crate::budget::cut;
 use crate::git::Checkout;
 use crate::locate::{
-    Answer, PICKED_BONUS, Query, Scope, TEXT_PER_FILE, holds, noted, one_word, scope, worktree,
+    Answer, LINE_CHARS, PICKED_BONUS, Query, Scope, TEXT_PER_FILE, holds, noted, one_word, scope,
+    worktree,
 };
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
@@ -227,7 +228,8 @@ pub(crate) fn answer(
     }
     let lines = ranked.iter().map(|c| {
         let (f, s) = (&files[c.file], &c.section);
-        pointer::format(&f.path, s.start, s.end, &s.trail, &f.hash)
+        let body = pointer::clip(&s.trail, LINE_CHARS);
+        pointer::format(&f.path, s.start, s.end, &body, &f.hash)
     });
     if !title.is_empty() {
         head = noted(&head, title.to_string());
