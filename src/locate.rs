@@ -1046,6 +1046,56 @@ fn doc_owner(lines: &[&str], marks: &[&str], symbols: &[StoredSymbol], n: usize)
         .map(|(k, _)| k)
 }
 
+/// How a line that starts an import or re-export statement starts, after its indentation:
+/// JavaScript and TypeScript, Python, Rust and PHP.
+const IMPORT_HEADS: [&str; 12] = [
+    "import ",
+    "import{",
+    "export {",
+    "export{",
+    "export *",
+    "export type {",
+    "export type{",
+    "from ",
+    "use ",
+    "pub use ",
+    "pub(crate) use ",
+    "pub(super) use ",
+];
+
+/// Per line of a file: whether it belongs to an import or re-export statement. A statement
+/// starts on a line starting with one of [`IMPORT_HEADS`] and goes on while it has brackets
+/// open (`{`, `(`, `[`), so the names of a multi-line import are in it too; a blank line ends it.
+fn import_lines(lines: &[&str]) -> Vec<bool> {
+    let mut out = vec![false; lines.len()];
+    let mut open: Option<i32> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.is_empty() {
+            open = None;
+            continue;
+        }
+        if open.is_none() && IMPORT_HEADS.iter().any(|h| t.starts_with(h)) {
+            open = Some(0);
+        }
+        let Some(depth) = open.as_mut() else {
+            continue;
+        };
+        out[i] = true;
+        for c in t.chars() {
+            match c {
+                '{' | '(' | '[' => *depth += 1,
+                '}' | ')' | ']' => *depth -= 1,
+                _ => {}
+            }
+        }
+        if *depth <= 0 {
+            open = None;
+        }
+    }
+    out
+}
+
 /// A symbol's start and end lines, the terms on its own lines (when its body counts) and the
 /// terms on its comment lines, as `line_masks` gives them.
 type Body = (usize, usize, u64, u64);
@@ -1055,7 +1105,8 @@ type Body = (usize, usize, u64, u64);
 /// symbol around it, or to the symbol below when it is in that symbol's comment lines
 /// ([`doc_owner`]) and inside the same symbols. With two or more terms, a hit covering more of
 /// them (in its own text, its comment lines or its body) comes first; then, of equal coverage,
-/// those that are not test code (`test`: per symbol, and whether the whole file is).
+/// those that are not test code (`test`: per symbol, and whether the whole file is). A line
+/// outside every symbol that belongs to an import ([`import_lines`]) covers through its path only.
 fn text_hits(
     text: &str,
     symbols: &[StoredSymbol],
@@ -1070,6 +1121,7 @@ fn text_hits(
     // Per symbol: matching lines, and the terms on its own lines and on its comment lines.
     let mut in_symbol: HashMap<usize, (usize, u64, u64)> = HashMap::new();
     let mut out = Vec::new();
+    let mut imports: Option<Vec<bool>> = None;
     for ((i, line), &mask) in lines.iter().enumerate().zip(masks) {
         if mask == 0 {
             continue;
@@ -1098,7 +1150,9 @@ fn text_hits(
             }
             None => {
                 let shown: String = line.trim().chars().take(LINE_CHARS).collect();
-                let own = shown.clone();
+                // An import's line covers terms through its path only (decision 0072).
+                let import = imports.get_or_insert_with(|| import_lines(&lines))[i];
+                let own = if import { String::new() } else { shown.clone() };
                 let covered = if by_cover {
                     coverage(terms, &own, path, 0, 0)
                 } else {
@@ -1156,10 +1210,27 @@ fn text_hits(
 
 #[cfg(test)]
 mod tests {
-    use super::{holds, qualified};
+    use super::{holds, import_lines, qualified};
 
     fn has(hay: &str, term: &str) -> bool {
         holds(hay, &hay.to_lowercase(), term)
+    }
+
+    #[test]
+    fn the_lines_of_an_import_statement_are_found_to_its_end() {
+        let marked = |text: &str| -> Vec<usize> {
+            let lines: Vec<&str> = text.lines().collect();
+            let m = import_lines(&lines);
+            (1..=lines.len()).filter(|&n| m[n - 1]).collect()
+        };
+        let ts = "import { cart } from './cart.js';\nimport {\n  addItem,\n  type Price,\n} from './shop.js'\nimport stock from './stock'\nsetUp(\n  addItem,\n)\nexport { cart, stock };\nexport * from './more.js';\nexport type {\n  Price,\n} from './shop.js';\nexport type Total = number;\nexport const x = 1;\n";
+        assert_eq!(marked(ts), [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14]);
+        let py = "import os\nfrom shop.cart import (\n    add_item,\n    total,\n)\nrun(\n    total,\n)\n";
+        assert_eq!(marked(py), [1, 2, 3, 4, 5]);
+        let rs = "use crate::shop::{\n    cart::Cart,\n    price,\n};\npub use stock::Stock;\npub(crate) use a::b;\nfn main() {}\n";
+        assert_eq!(marked(rs), [1, 2, 3, 4, 5, 6]);
+        // A statement left open ends at a blank line.
+        assert_eq!(marked("import {\n  a,\n\nrun(a,\n"), [1, 2]);
     }
 
     #[test]
