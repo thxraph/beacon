@@ -729,7 +729,7 @@ fn misses(
 ) -> anyhow::Result<()> {
     let home = beacon::home::dir()?;
     let logs = if logs.is_empty() {
-        beacon::misses::default_logs()?
+        beacon::misses::default_logs(&home)?
     } else {
         logs
     };

@@ -1042,6 +1042,113 @@ fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
     assert_eq!(v["logs"].as_array().unwrap().len(), 4);
 }
 
+/// Decision 0077: without `--logs`, the report reads the folders under the user's
+/// `.claude/projects` and under every logs root a session-start hook remembered, here a second
+/// config folder, each once; a remembered root that is gone is skipped. The header counts the
+/// folders under each root.
+#[test]
+fn the_logs_roots_the_hooks_saw_are_read() {
+    let (dir, home) = folder("roots");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[("src/cart.ts", "export function cartTotal() {}\n")],
+        false,
+    );
+    let user = dir.join("user");
+    let projects = user.join(".claude/projects");
+    let second = user.join(".claude-two/projects");
+    Log::new(&shop, 1)
+        .bash("rg cartTotal src", &"x".repeat(500))
+        .write(&projects.join("p1/s1.jsonl"));
+    Log::new(&shop, 1)
+        .bash("rg cartTotal src", &"x".repeat(300))
+        .write(&second.join("p2/s2.jsonl"));
+    for f in [projects.join("p3"), second.join("p4")] {
+        std::fs::create_dir_all(f).unwrap();
+    }
+    let run = |args: &[&str], stdin: Option<String>| {
+        let mut cmd = Command::new(exe());
+        cmd.args(args)
+            .env("BEACON_HOME", &home)
+            .env("BEACON_TEST_USER_HOME", &user)
+            .env("CLAUDE_CONFIG_DIR", home.join("no-claude-dir"))
+            .env_remove("CLAUDE_PID")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(text) = stdin {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out
+    };
+    let start = |transcript: &Path| {
+        let input = json!({"session_id": "s", "transcript_path": transcript.to_string_lossy(),
+            "cwd": shop, "hook_event_name": "SessionStart", "source": "startup"});
+        run(&["hook", "session-start"], Some(input.to_string()));
+    };
+    // The default root is not written down; the second is, once.
+    start(&projects.join("p1/s1.jsonl"));
+    assert!(!home.join("logs-roots.txt").exists());
+    start(&second.join("p2/s2.jsonl"));
+    start(&second.join("p2/s2.jsonl"));
+    let roots = std::fs::read_to_string(home.join("logs-roots.txt")).unwrap();
+    let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    assert_eq!(roots, format!("{}\n", slash(&second)));
+    // A root whose folder is gone since.
+    std::fs::write(
+        home.join("logs-roots.txt"),
+        format!("{roots}{}\n", slash(&dir.join("gone/projects"))),
+    )
+    .unwrap();
+
+    let out = run(&["misses"], None);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let md = PathBuf::from(stdout.trim_end().lines().last().unwrap());
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(md.with_extension("json")).unwrap()).unwrap();
+    let logs: Vec<String> = v["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| slash(Path::new(l.as_str().unwrap())))
+        .collect();
+    let want: Vec<String> = [
+        projects.join("p1"),
+        projects.join("p3"),
+        second.join("p2"),
+        second.join("p4"),
+    ]
+    .iter()
+    .map(|p| slash(p))
+    .collect();
+    assert_eq!(logs, want);
+    assert_eq!(
+        repo_figures(&v, "shop")["calls"]["name_known"],
+        json!({"count": 2, "bytes": 800}),
+        "{v:#}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "- Logs folders: 2 under `{}`, 2 under `{}`",
+            slash(&projects),
+            slash(&second)
+        )),
+        "{stdout}"
+    );
+}
+
 /// The time of `beacon misses` on a generated repo of 3,000 files and 90,000 symbols, with 1
 /// and with 11 synced worktrees, without logs and with 100 recent transcripts of 3,000 calls
 /// each (an `rg` for a symbol, a whole Read and a ranged Read, each returning 2,000 bytes;

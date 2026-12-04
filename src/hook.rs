@@ -29,6 +29,9 @@ const ANSWER_MARGIN: Duration = Duration::from_millis(10);
 /// block is cut to the default budget (3,200 bytes), below Claude Code's 10,000-character cap.
 pub fn session_start(home: &Path, input: &str) -> Option<String> {
     let input: Value = serde_json::from_str(input).ok()?;
+    if let Some(transcript) = input["transcript_path"].as_str() {
+        let _ = remember_logs_root(home, transcript);
+    }
     let session = input["session_id"].as_str()?;
     let source = input["source"].as_str();
     // After a clear or a compact the session no longer holds what `read` served it. A clear
@@ -86,6 +89,49 @@ pub fn session_start(home: &Path, input: &str) -> Option<String> {
         "additionalContext": block,
     }});
     Some(out.to_string())
+}
+
+/// Decision 0077: for a transcript `<root>/projects/<project>/<session>.jsonl`, adds
+/// `<root>/projects` to the logs roots the misses report reads (`misses::LOGS_ROOTS` in the
+/// home), unless it is there already or is `~/.claude/projects`, which is always read. One
+/// line appended, so hooks running at once at worst write a root twice (read once). Only the
+/// folder is kept, never the transcript's name; any failure is nothing to do.
+fn remember_logs_root(home: &Path, transcript: &str) -> Option<()> {
+    use std::io::Write;
+    let path = Path::new(transcript);
+    let root = path.parent()?.parent()?;
+    if !path.is_absolute() || !root.file_name()?.eq_ignore_ascii_case("projects") {
+        return None;
+    }
+    let root = root.to_string_lossy().replace('\\', "/");
+    let key = crate::misses::root_key(&root);
+    let file = home.join(crate::misses::LOGS_ROOTS);
+    let known = std::fs::read_to_string(&file).unwrap_or_default();
+    if known
+        .lines()
+        .any(|l| crate::misses::root_key(l.trim()) == key)
+    {
+        return None;
+    }
+    let default = crate::home::user_dir()
+        .ok()?
+        .join(".claude")
+        .join("projects");
+    if crate::misses::root_key(&default.to_string_lossy()) == key {
+        return None;
+    }
+    // A line left without its end (a write cut short) is ended first.
+    let sep = if known.is_empty() || known.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&file)
+        .ok()?;
+    f.write_all(format!("{sep}{root}\n").as_bytes()).ok()
 }
 
 /// Records a session's start for the follow across `/clear` (decision 0010, fourth audit M3):

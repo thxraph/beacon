@@ -223,7 +223,7 @@ pub enum Command {
     /// Reports what sessions in tracked repos did around Beacon, from Claude Code's session logs
     Misses {
         /// A Claude Code logs folder, such as ~/.claude/projects/<project>; defaults to every
-        /// folder under ~/.claude/projects
+        /// folder under ~/.claude/projects and under the other logs roots the hooks saw
         #[arg(long)]
         logs: Vec<PathBuf>,
         /// Only this tracked repo: its name or folder

@@ -94,10 +94,11 @@ fn part(log: &Path, what: &str, f: impl FnOnce() -> Result<()>) {
 }
 
 /// Writes `<home>/reports/misses-<UTC date>.md` and its JSON for the last `REPORT_DAYS` days
-/// from every logs folder under `~/.claude/projects/`, unless the day's full report exists.
+/// from every logs folder under `~/.claude/projects/` and the logs roots the hooks remembered
+/// (decision 0077), unless the day's full report exists.
 fn misses_report(home: &Path, now: OffsetDateTime) -> Result<()> {
     let out = report_file(home, "misses", now);
-    let logs = crate::misses::default_logs()?;
+    let logs = crate::misses::default_logs(home)?;
     if is_full_report(&out.with_extension("json"), &logs) {
         return Ok(());
     }

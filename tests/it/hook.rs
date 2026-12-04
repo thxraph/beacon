@@ -181,6 +181,54 @@ fn session_start_prints_nothing_without_a_handoff_or_a_repo_or_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0077: the session-start hook remembers its transcript's logs root,
+/// `<config>/projects`, once; an input without `transcript_path`, or one that is not under a
+/// `projects` folder, adds nothing; a home it cannot write to fails nothing.
+#[test]
+fn session_start_remembers_the_logs_root_once() {
+    let (dir, repo, home) = setup("logs-root");
+    // The hook makes no home of its own for the file: `beacon init` made it.
+    std::fs::create_dir_all(&home).unwrap();
+    let roots = home.join("logs-roots.txt");
+    let config = dir.join("config-two");
+    let start = |transcript: Option<&Path>| {
+        let mut input: Value = serde_json::from_str(&session_start_input(&repo)).unwrap();
+        match transcript {
+            Some(t) => input["transcript_path"] = json!(s(t)),
+            None => drop(input.as_object_mut().unwrap().remove("transcript_path")),
+        }
+        let out = hook(&home, "session-start", &input.to_string());
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    };
+    let transcript = config.join("projects").join("p").join("sess-1.jsonl");
+    start(Some(&transcript));
+    let root = format!("{}\n", s(&config.join("projects")).replace('\\', "/"));
+    assert_eq!(std::fs::read_to_string(&roots).unwrap(), root);
+    // Known already, the same root by another project, or no root: nothing added.
+    start(Some(&transcript));
+    start(Some(&config.join("projects/q/sess-2.jsonl")));
+    start(None);
+    start(Some(&config.join("elsewhere/p/sess-3.jsonl")));
+    start(Some(Path::new("projects/p/sess-4.jsonl")));
+    assert_eq!(std::fs::read_to_string(&roots).unwrap(), root);
+    // Six start rows: every run still did the rest of its work.
+    assert_eq!(rows(&home).len(), 6);
+
+    // A home where the file cannot be written: the hook still records its start row.
+    let (other_dir, other_repo, other_home) = setup("logs-root-unwritable");
+    std::fs::create_dir_all(other_home.join("logs-roots.txt")).unwrap();
+    let mut input: Value = serde_json::from_str(&session_start_input(&other_repo)).unwrap();
+    input["transcript_path"] = json!(s(&transcript));
+    let out = hook(&other_home, "session-start", &input.to_string());
+    assert!(
+        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+        "{out:?}"
+    );
+    assert_eq!(rows(&other_home).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
 /// Second look F2: from a folder in no repo, the post-tool hook finds the repo of `cd <repo> &&
 /// ...` and `cd <repo>; ...` (the rest taken from there), of quoted paths with spaces, of
 /// `~/...` (the user's home folder), and on Windows of Git Bash's `/c/...`. A Grep or Glob

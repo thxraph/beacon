@@ -749,17 +749,7 @@ pub fn render(d: &Value) -> String {
         u(&d["days"])
     );
     let logs: Vec<&str> = rows(&d["logs"]).iter().map(s).collect();
-    if logs.len() > 3 {
-        let _ = writeln!(
-            o,
-            "- Logs folders: {} under `{}`",
-            n(logs.len() as u64),
-            misses::common_parent(&logs)
-        );
-    } else {
-        let list: Vec<String> = logs.iter().map(|l| format!("`{l}`")).collect();
-        let _ = writeln!(o, "- Logs folders: {}", list.join(", "));
-    }
+    let _ = writeln!(o, "{}", misses::logs_line(&logs));
     let names: Vec<&str> = rows(&d["repos"]).iter().map(|r| s(&r["name"])).collect();
     let _ = writeln!(
         o,

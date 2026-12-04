@@ -12,7 +12,7 @@ use crate::report::{n, pct, rows, s, size, table, u};
 use crate::state::State;
 use crate::store::Store;
 use crate::transcript::{self, Category, Count, inside, norm};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use rayon::prelude::*;
 use rusqlite::params;
 use serde::Deserialize;
@@ -74,18 +74,79 @@ pub struct Options {
     pub out: PathBuf,
 }
 
-/// Every folder under `~/.claude/projects/`, where Claude Code keeps one logs folder per
-/// project (`~` as `home::user_dir` gives it, so the daemon's tests read their own logs).
-pub fn default_logs() -> Result<Vec<PathBuf>> {
+/// The file in the Beacon home where the session-start hook keeps the logs roots it saw that
+/// are not `~/.claude/projects` (decision 0077): one absolute path per line, with `/`.
+pub(crate) const LOGS_ROOTS: &str = "logs-roots.txt";
+
+/// How two logs roots are compared: `/` for `\`, no trailing `/`, and in lower case where the
+/// system ignores case (`desktop::PATHS_IGNORE_CASE`).
+pub(crate) fn root_key(root: &str) -> String {
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    match crate::desktop::PATHS_IGNORE_CASE {
+        true => root.to_lowercase(),
+        false => root.to_string(),
+    }
+}
+
+/// The logs roots the session-start hook remembered in `home`, each once, in the order they
+/// were first written; none when the file is missing or unreadable.
+pub(crate) fn remembered_roots(home: &Path) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string(home.join(LOGS_ROOTS)).unwrap_or_default();
+    let mut seen = HashSet::new();
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && seen.insert(root_key(l)))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Every logs folder of Claude Code, one per project: the folders under `~/.claude/projects/`
+/// (`~` as `home::user_dir` gives it, so the daemon's tests read their own logs), then those
+/// under each logs root the session-start hook remembered in `home` that can still be read
+/// (decision 0077), each root once and its folders sorted.
+pub fn default_logs(home: &Path) -> Result<Vec<PathBuf>> {
     let projects = crate::home::user_dir()?.join(".claude").join("projects");
-    let entries = std::fs::read_dir(&projects)
-        .with_context(|| format!("cannot read logs folder {}", projects.display()))?;
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    Ok(dirs)
+    logs_under(&projects, &remembered_roots(home))
+}
+
+/// The folders under `projects` and under each of `remembered` not the same root. An error
+/// only when no root can be read: `projects`' own.
+fn logs_under(projects: &Path, remembered: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut roots = vec![projects.to_path_buf()];
+    for r in remembered {
+        let key = root_key(&r.to_string_lossy());
+        if !roots.iter().any(|k| root_key(&k.to_string_lossy()) == key) {
+            roots.push(r.clone());
+        }
+    }
+    let mut dirs = Vec::new();
+    let mut error = None;
+    let mut read = false;
+    for (i, root) in roots.iter().enumerate() {
+        match std::fs::read_dir(root) {
+            Ok(entries) => {
+                read = true;
+                let mut under: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                under.sort();
+                dirs.extend(under);
+            }
+            Err(e) if i == 0 => {
+                error = Some(
+                    anyhow::Error::new(e)
+                        .context(format!("cannot read logs folder {}", root.display())),
+                )
+            }
+            Err(_) => (),
+        }
+    }
+    match error {
+        Some(e) if !read => Err(e),
+        _ => Ok(dirs),
+    }
 }
 
 // ---- the tracked repos ----
@@ -1663,32 +1724,33 @@ pub(crate) fn repo_rows<'a>(
     out
 }
 
-/// The longest folder path all `paths` start with, by whole folder names, with `/`.
-pub(crate) fn common_parent(paths: &[&str]) -> String {
-    let split = |p: &str| -> Vec<String> { p.split(['/', '\\']).map(str::to_string).collect() };
-    let mut common = split(paths[0]);
-    for p in &paths[1..] {
-        let parts = split(p);
-        let same = common
-            .iter()
-            .zip(&parts)
-            .take_while(|(a, b)| a == b)
-            .count();
-        common.truncate(same);
+/// A report header's line of the logs folders read: each folder when there are at most 3, else
+/// how many lie under each parent folder (a logs root, decision 0077), in the order first met,
+/// as `- Logs folders: 99 under `<root>`, 18 under `<root>``, with `/`.
+pub(crate) fn logs_line(logs: &[&str]) -> String {
+    if logs.len() <= 3 {
+        let list: Vec<String> = logs.iter().map(|l| format!("`{l}`")).collect();
+        return format!("- Logs folders: {}", list.join(", "));
     }
-    common.join("/")
+    let mut roots: Vec<(String, u64)> = Vec::new();
+    for l in logs {
+        let l = l.replace('\\', "/");
+        let root = l.rsplit_once('/').map_or("", |(root, _)| root).to_string();
+        match roots.iter_mut().find(|(r, _)| *r == root) {
+            Some((_, count)) => *count += 1,
+            None => roots.push((root, 1)),
+        }
+    }
+    let parts: Vec<String> = roots
+        .iter()
+        .map(|(root, count)| format!("{} under `{root}`", n(*count)))
+        .collect();
+    format!("- Logs folders: {}", parts.join(", "))
 }
 
 /// The Markdown report, rendered from the figures `run` worked out.
 pub fn render(d: &Value) -> String {
     let mut o = String::new();
-    let list = |v: &Value| {
-        rows(v)
-            .iter()
-            .map(|x| format!("`{}`", s(x)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let _ = writeln!(o, "# Beacon misses\n");
     let _ = writeln!(
         o,
@@ -1698,16 +1760,7 @@ pub fn render(d: &Value) -> String {
         u(&d["days"])
     );
     let logs: Vec<&str> = rows(&d["logs"]).iter().map(s).collect();
-    if logs.len() > 3 {
-        let _ = writeln!(
-            o,
-            "- Logs folders: {} under `{}`",
-            n(logs.len() as u64),
-            common_parent(&logs)
-        );
-    } else {
-        let _ = writeln!(o, "- Logs folders: {}", list(&d["logs"]));
-    }
+    let _ = writeln!(o, "{}", logs_line(&logs));
     let names: Vec<&str> = rows(&d["repos"]).iter().map(|r| s(&r["name"])).collect();
     let _ = writeln!(
         o,
@@ -1943,13 +1996,61 @@ pub fn render(d: &Value) -> String {
 mod tests {
     use super::*;
 
+    /// Decision 0077: up to 3 folders are listed, more are counted under each root.
     #[test]
-    fn common_parents() {
+    fn the_logs_line_counts_the_folders_under_each_root() {
         assert_eq!(
-            common_parent(&[r"C:\u\.claude\projects\a", "C:/u/.claude/projects/ab"]),
-            "C:/u/.claude/projects"
+            logs_line(&["/u/.claude/projects/a", "/u/.claude/projects/b"]),
+            "- Logs folders: `/u/.claude/projects/a`, `/u/.claude/projects/b`"
         );
-        assert_eq!(common_parent(&["/x/a", "/y/b"]), "");
+        assert_eq!(
+            logs_line(&[
+                r"C:\u\.claude\projects\a",
+                "C:/u/.claude/projects/ab",
+                "C:/u/.claude/projects/b",
+                "C:/u/.claude-two/projects/c",
+            ]),
+            "- Logs folders: 3 under `C:/u/.claude/projects`, 1 under `C:/u/.claude-two/projects`"
+        );
+    }
+
+    /// Decision 0077: the folders under `~/.claude/projects` and under each remembered root,
+    /// each root once (another spelling of a root is the same root), a root that is gone
+    /// skipped; an error only when `~/.claude/projects` cannot be read and no other root can.
+    #[test]
+    fn logs_folders_come_from_the_default_root_and_the_remembered_ones() {
+        let dir = std::env::temp_dir().join(format!("beacon-misses-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let projects = dir.join("user/.claude/projects");
+        let other = dir.join("user/.claude-two/projects");
+        for f in [projects.join("b"), projects.join("a"), other.join("c")] {
+            std::fs::create_dir_all(f).unwrap();
+        }
+        std::fs::write(other.join("not-a-folder.jsonl"), "").unwrap();
+        let spelled = other.to_string_lossy().replace('/', "\\") + "/";
+        let remembered = [
+            other.clone(),
+            PathBuf::from(spelled),
+            projects.clone(),
+            dir.join("gone/projects"),
+        ];
+        let got = logs_under(&projects, &remembered).unwrap();
+        assert_eq!(
+            got,
+            [projects.join("a"), projects.join("b"), other.join("c")]
+        );
+
+        let missing = dir.join("nobody/.claude/projects");
+        assert_eq!(
+            logs_under(&missing, std::slice::from_ref(&other)).unwrap(),
+            [other.join("c")]
+        );
+        let err = logs_under(&missing, &[dir.join("gone/projects")]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot read logs folder"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
