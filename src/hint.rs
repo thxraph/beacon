@@ -240,6 +240,8 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
                 checked = gated_file(repo, rel);
                 None
             }
+            // No note is given for a Markdown file: without the gate its outline is not needed.
+            (Ask::Path(rel, _), _) if !gating && markdown(rel) => None,
             (Ask::Path(rel, _), _) => {
                 let mut lap = crate::trace::Lap::start();
                 match read_note(store, &checkout, repo, rel)? {
@@ -593,10 +595,9 @@ fn gated_file(repo: &Repo, path: &str) -> bool {
         && !repo.never_indexed(path)
 }
 
-/// Whether `path` is a Markdown file the index keeps sections of (a docs file, as the indexer
-/// tells them).
+/// Whether `path` is a Markdown file the index keeps sections of (`md::keeps_sections`).
 fn markdown(path: &str) -> bool {
-    store::kind_name(path) == "docs" && crate::index::md::is_markdown(path)
+    crate::index::md::keeps_sections(&store::kind_name(path), path)
 }
 
 /// For a worktree with no view yet, the blob of its file `path` as it is now, when the view
@@ -735,14 +736,7 @@ fn deny_whole_text(
             .iter()
             .map(|(s, why)| {
                 let name = qualified(s);
-                format!(
-                    "- {name} {}-{}{why}: Read with offset {} and limit {}, or Beacon's read with \
-                     {shown}#{name}",
-                    s.start,
-                    s.end,
-                    s.start,
-                    s.end + 1 - s.start
-                )
+                pick_line(&name, s.start, s.end, why, &format!("{shown}#{name}"))
             })
             .collect();
         let reads = reads.join("\n");
@@ -781,9 +775,11 @@ fn deny_whole_text(
 /// bytes: first the one or two sections the agent most likely wants by what its last `locate`
 /// calls pointed to or asked (`wanted`; no section is guessed), each with the ranged `Read` and
 /// Beacon's `read` that return it; then the file's headings, indented by level, with their lines;
-/// then `again`. To fit, the deepest level of headings is dropped first, then headings from the
-/// end (counted), then the second pick. `None` when no section is at most half the file (no
-/// heading, or one that spans it all): the outline would not split it.
+/// then `again`. To fit, the deepest levels of headings are dropped first, down to the shallowest
+/// level that still splits the file (a heading there or above whose section is at most half the
+/// file); at that level headings are cut from the end (counted), never before the first such
+/// one; then the second pick, then the first; else no deny. `None` too when the file is not
+/// split (`splits`).
 fn deny_sections_text(
     path: &str,
     shown: &str,
@@ -792,19 +788,33 @@ fn deny_sections_text(
     recent: &crate::gate::Recent,
 ) -> Option<String> {
     let heads: Vec<&StoredSection> = o.sections.iter().filter(|s| s.level > 0).collect();
-    if !heads
-        .iter()
-        .any(|s| (s.end.saturating_sub(s.start) + 1) * 2 <= o.lines)
-    {
+    if !splits(&heads, o.lines) {
         return None;
     }
+    let half = |s: &StoredSection| (s.end.saturating_sub(s.start) + 1) * 2 <= o.lines;
     let top = heads.iter().map(|s| s.level).min()?;
     let deepest = heads.iter().map(|s| s.level).max()?;
-    let last = |s: &StoredSection| crate::docs::last_heading(&s.trail).to_lowercase();
-    // A heading another section shares is named by its trail, which `read` takes too.
-    let name = |s: &StoredSection| match o.sections.iter().filter(|t| last(t) == last(s)).count() {
-        1 => crate::docs::last_heading(&s.trail).to_string(),
-        _ => s.trail.clone(),
+    let cut = heads.iter().filter(|s| half(s)).map(|s| s.level).min()?;
+    // How many sections `read` would find by each heading and each trail (`docs::named`).
+    let mut by_heading: HashMap<String, usize> = HashMap::new();
+    let mut by_trail: HashMap<String, usize> = HashMap::new();
+    for s in &o.sections {
+        let heading = crate::docs::last_heading(&s.trail).to_lowercase();
+        *by_heading.entry(heading).or_default() += 1;
+        *by_trail.entry(s.trail.to_lowercase()).or_default() += 1;
+    }
+    // A heading another section shares is named by its trail; a trail another section shares,
+    // or an empty heading, is read by its lines.
+    let pick = |s: &StoredSection, why: &str| {
+        let heading = crate::docs::last_heading(&s.trail);
+        let (name, target) = if heading.is_empty() || by_trail[&s.trail.to_lowercase()] > 1 {
+            (s.trail.as_str(), format!("{shown}:{}-{}", s.start, s.end))
+        } else if by_heading[&heading.to_lowercase()] > 1 {
+            (s.trail.as_str(), format!("{shown}#{}", s.trail))
+        } else {
+            (heading, format!("{shown}#{heading}"))
+        };
+        pick_line(name, s.start, s.end, why, &target)
     };
     let intro = format!(
         "Beacon: {path} has {} lines in {} sections. This whole read was held back to save \
@@ -812,58 +822,102 @@ fn deny_sections_text(
         o.lines,
         heads.len()
     );
-    let any = format!(
-        "Any section: Beacon's read with {shown}#<heading>, or Read with offset <start> and \
-         limit <lines>."
-    );
+    let any = match by_heading.values().any(|n| *n > 1) {
+        false => format!(
+            "Any section: Beacon's read with {shown}#<heading>, or Read with offset <start> and \
+             limit <lines>."
+        ),
+        true => format!(
+            "Any section: Beacon's read with {shown}#<heading> (a repeated heading by its trail, \
+             <parent> > <heading>, or by {shown}:<start>-<end>), or Read with offset <start> and \
+             limit <lines>."
+        ),
+    };
     let mut picks = wanted(&o.sections, o.lines, &o.hash, &[], recent);
     loop {
-        let reads: Vec<String> = picks
-            .iter()
-            .map(|(s, why)| {
-                let name = name(s);
-                format!(
-                    "- {name} {}-{}{why}: Read with offset {} and limit {}, or Beacon's read with \
-                     {shown}#{name}",
-                    s.start,
-                    s.end,
-                    s.start,
-                    s.end + 1 - s.start
-                )
-            })
-            .collect();
+        let reads: Vec<String> = picks.iter().map(|(s, why)| pick(s, why)).collect();
         let lead = match reads.is_empty() {
             true => format!("{intro}."),
             false => format!("{intro}, for example:\n{}", reads.join("\n")),
         };
-        for depth in (top..=deepest).rev() {
-            let listed: Vec<String> = heads
-                .iter()
-                .filter(|s| s.level <= depth)
-                .map(|s| {
-                    let indent = "  ".repeat(usize::from(s.level - top));
-                    let heading = crate::docs::last_heading(&s.trail);
-                    format!("{indent}{heading} {}-{}", s.start, s.end)
-                })
-                .collect();
-            // Only the top level is cut from the end; a deeper one goes whole first.
-            let fewest = if depth == top { 1 } else { listed.len() };
-            for count in (fewest..=listed.len()).rev() {
+        let fixed = format!("{lead}\nSections:\n").len() + 1 + any.len() + 1 + again.len();
+        let room = DENY_MAX.saturating_sub(fixed);
+        for depth in (cut..=deepest).rev() {
+            let listed = heads.iter().filter(|s| s.level <= depth);
+            let total = listed.clone().count();
+            // The fewest headings to list at the cut level: up to the first that splits.
+            let fewest = match depth == cut {
+                true => listed
+                    .clone()
+                    .position(|s| half(s))
+                    .map_or(total, |i| i + 1),
+                false => total,
+            };
+            // One pass: headings are added while they fit, so a huge outline costs what fits.
+            let mut lines: Vec<String> = Vec::new();
+            let mut used = 0;
+            let mut fits = None;
+            for s in listed {
+                let indent = "  ".repeat(usize::from(s.level - top));
+                let heading = crate::docs::last_heading(&s.trail);
+                let line = format!("{indent}{heading} {}-{}", s.start, s.end);
+                used += line.len() + usize::from(!lines.is_empty());
+                if used > room {
+                    break;
+                }
+                lines.push(line);
+                let more = match heads.len() - lines.len() {
+                    0 => 0,
+                    n => format!("\n({n} more headings left out)").len(),
+                };
+                if lines.len() >= fewest && used + more <= room {
+                    fits = Some(lines.len());
+                }
+            }
+            if let Some(count) = fits {
                 let more = match heads.len() - count {
                     0 => String::new(),
                     n => format!("\n({n} more headings left out)"),
                 };
-                let text = format!(
+                return Some(format!(
                     "{lead}\nSections:\n{}{more}\n{any}\n{again}",
-                    listed[..count].join("\n")
-                );
-                if text.len() <= DENY_MAX {
-                    return Some(text);
-                }
+                    lines[..count].join("\n")
+                ));
             }
         }
         picks.pop()?;
     }
+}
+
+/// Whether the headings `heads` split a file of `lines` lines enough to outline it: the sections
+/// of at most half the file cover, together, at least half of its lines (no heading, one title
+/// over it all, or one short section after a long preamble do not).
+fn splits(heads: &[&StoredSection], lines: usize) -> bool {
+    let mut parts: Vec<(usize, usize)> = heads
+        .iter()
+        .filter(|s| (s.end.saturating_sub(s.start) + 1) * 2 <= lines)
+        .map(|s| (s.start, s.end))
+        .collect();
+    parts.sort_unstable();
+    let (mut covered, mut reach) = (0, 0);
+    for (a, b) in parts {
+        let a = a.max(reach + 1);
+        if b >= a {
+            covered += b + 1 - a;
+        }
+        reach = reach.max(b);
+    }
+    lines > 0 && covered * 2 >= lines
+}
+
+/// One line of the whole read's deny offering a part of the file: its `name`, lines and why,
+/// with the ranged `Read` and Beacon's `read` of `target` that return it (decision 0068).
+fn pick_line(name: &str, start: usize, end: usize, why: &str, target: &str) -> String {
+    format!(
+        "- {name} {start}-{end}{why}: Read with offset {start} and limit {}, or Beacon's read \
+         with {target}",
+        end + 1 - start
+    )
 }
 
 /// A part of a file the whole read's deny may name first: a symbol, or a Markdown section.
@@ -1701,8 +1755,9 @@ mod tests {
                  Sections:\n\
                  Guide 3-400\n  Install 5-120\n    Windows 20-60\n    Linux 61-120\n  \
                  Usage 121-300\n    Linux 200-300\n  Notes 301-400\n\
-                 Any section: Beacon's read with docs/guide.md#<heading>, or Read with offset \
-                 <start> and limit <lines>.\n\
+                 Any section: Beacon's read with docs/guide.md#<heading> (a repeated heading by \
+                 its trail, <parent> > <heading>, or by docs/guide.md:<start>-<end>), or Read \
+                 with offset <start> and limit <lines>.\n\
                  If you really need all of it, read the whole file again: the same read goes \
                  ahead the second time."
             )
@@ -1800,6 +1855,108 @@ mod tests {
             text.contains(" more headings left out)\nAny section:"),
             "{text}"
         );
+    }
+
+    /// A title over 60 releases of 33 lines each, as a changelog.
+    fn changelog() -> Outline {
+        let mut sections = vec![sec(1, "Changelog", 1, 2000)];
+        for i in 0..60 {
+            let start = 2 + i * 33;
+            let trail = format!("Changelog > [0.9.{i:02}] - 2026-01-{i:02}");
+            sections.push(sec(2, &trail, start, start + 32));
+        }
+        let mut o = guide(sections);
+        o.lines = 2000;
+        o
+    }
+
+    /// Audit 38, 1: headings are cut from the end at the shallowest level that still splits the
+    /// file, not dropped down to a title alone; with two picks too.
+    #[test]
+    fn a_markdown_deny_cuts_at_the_level_that_splits_the_file() {
+        let text = guide_denied(&changelog(), &recent(&[], &[])).unwrap();
+        assert!(text.len() <= DENY_MAX, "{}", text.len());
+        assert!(
+            text.contains("\nChangelog 1-2000\n  [0.9.00] - 2026-01-00 2-34\n  [0.9.01]"),
+            "{text}"
+        );
+        let listed = text.lines().filter(|l| l.starts_with("  [0.9.")).count();
+        assert!(listed > 20, "{text}");
+        assert!(
+            text.contains(&format!("\n({} more headings left out)\n", 60 - listed)),
+            "{text}"
+        );
+        // Two picks: a pointer, and a query word every heading holds.
+        let picked = guide_denied(&changelog(), &recent(&[(400, 410)], &["2026"])).unwrap();
+        assert!(picked.len() <= DENY_MAX, "{}", picked.len());
+        assert_eq!(picked.lines().filter(|l| l.starts_with("- ")).count(), 2);
+        assert!(
+            picked.contains("\nChangelog 1-2000\n  [0.9.00] - 2026-01-00 2-34\n"),
+            "{picked}"
+        );
+        assert!(picked.contains(" more headings left out)\n"), "{picked}");
+    }
+
+    /// Audit 38, 4: a pick whose trail another section shares, or whose heading is empty, is
+    /// read by its lines: `read` would return the first section of that name.
+    #[test]
+    fn a_markdown_pick_read_does_not_tell_apart_is_given_by_its_lines() {
+        let o = guide(vec![
+            sec(1, "Guide", 1, 400),
+            sec(2, "Guide > Example", 10, 50),
+            sec(2, "Guide > ", 51, 150),
+            sec(2, "Guide > Example", 151, 250),
+            sec(2, "Guide > Notes", 251, 400),
+        ]);
+        let text = guide_denied(&o, &recent(&[(210, 220), (60, 70)], &[])).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[1],
+            "- Guide > Example 151-250 (your last locate pointed here): Read with offset 151 and \
+             limit 100, or Beacon's read with docs/guide.md:151-250"
+        );
+        assert_eq!(
+            lines[2],
+            "- Guide >  51-150 (your last locate pointed here): Read with offset 51 and limit \
+             100, or Beacon's read with docs/guide.md:51-150"
+        );
+    }
+
+    /// Audit 38, 5: held back only when the sections of at most half the file cover at least
+    /// half of it: not for one short section after a long preamble, nor for a title with one
+    /// short section.
+    #[test]
+    fn a_markdown_file_mostly_unsplit_is_not_held_back() {
+        let none = recent(&[], &[]);
+        let mut late = guide(vec![sec(0, "(top)", 1, 900), sec(1, "Appendix", 901, 1000)]);
+        late.lines = 1000;
+        assert_eq!(guide_denied(&late, &none), None);
+        let mut license = guide(vec![
+            sec(1, "Project", 1, 2000),
+            sec(2, "Project > License", 1996, 2000),
+        ]);
+        license.lines = 2000;
+        assert_eq!(guide_denied(&license, &none), None);
+    }
+
+    /// Audit 38, 2: the outline is fitted in one pass: 100,000 headings take well under a second,
+    /// in a debug build too.
+    #[test]
+    fn a_markdown_deny_of_many_headings_is_quick() {
+        let sections: Vec<StoredSection> = (0..100_000)
+            .map(|i| sec(1, &format!("Entry {i:06}"), i * 10 + 1, i * 10 + 10))
+            .collect();
+        let mut o = guide(sections);
+        o.lines = 1_000_000;
+        let started = Instant::now();
+        let text = guide_denied(&o, &recent(&[], &[])).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(text.len() <= DENY_MAX, "{}", text.len());
+        assert!(text.contains("\nEntry 000000 1-10\n"), "{text}");
     }
 
     /// At most `READ_SYMBOLS` are named, then how many more there are; symbols inside another
