@@ -1154,6 +1154,131 @@ fn read_gate_leaves_alone_a_nested_repos_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0048, 2026-12-04: the first whole read of a large indexed Markdown file is held back
+/// with its sections and their lines, through `Read` and `cat`; the retry goes ahead; an edit
+/// starts it over with the new sections; a repeat range is held back once; a small file, one with
+/// no heading and one whose only heading spans it all go ahead (the last two are checked for
+/// repeats); a paused repo is not gated.
+#[test]
+fn read_gate_holds_back_the_first_whole_read_of_a_large_markdown_file() {
+    let (dir, repo, home) = pre_setup("gate-markdown");
+    let _guard = common::Guard(home.clone());
+    let para = "Some words about the guide, long enough to fill the file.\n".repeat(100);
+    let guide = format!(
+        "# Guide\n\n## Install\n\n{para}### Windows\n\n{para}## Usage\n\n{para}## Notes\n\n{para}"
+    );
+    assert!(guide.len() > 16 * 1024 && guide.len() < 30_000);
+    common::write(&repo, "docs/guide.md", &guide);
+    common::write(&repo, "docs/flat.md", &para.repeat(4));
+    common::write(&repo, "docs/small.md", "# Small\n\n## One\n\nA line.\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "docs"]);
+    // Only `beacon index` changes the view (as in
+    // `read_gate_holds_back_once_per_agent_and_file_version`).
+    common::stop(&home);
+    let out = Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .arg("index")
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_REFRESH_MS", "3600000")
+        .env("BEACON_WALK_MS", "3600000")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let shown = "docs/guide.md";
+    let path = repo.join(shown);
+    let read =
+        |session: &str, input: Value| pre(&home, &pre_input(session, None, &repo, "Read", input));
+    let whole = json!({"file_path": s(&path)});
+    let sections = "Guide 1-410\n  Install 3-206\n    Windows 105-206\n  Usage 207-308\n  \
+                    Notes 309-410";
+    let want = |sections: &str, lines: usize, count: usize| {
+        format!(
+            "Beacon: {shown} has {lines} lines in {count} sections. This whole read was held back \
+             to save context: read only the sections you need.\nSections:\n{sections}\nAny \
+             section: Beacon's read with {shown}#<heading>, or Read with offset <start> and limit \
+             <lines>.\n{AGAIN_WHOLE}"
+        )
+    };
+    assert_eq!(
+        deny_of(read("m1", whole.clone())),
+        Some(want(sections, 410, 5))
+    );
+    assert_eq!(read("m1", whole.clone()), None);
+    let bash = |session: &str, command: &str| {
+        let input = json!({"command": command, "description": "Show"});
+        pre(&home, &pre_input(session, None, &repo, "Bash", input))
+    };
+    assert_eq!(
+        deny_of(bash("m2", "cat docs/guide.md")),
+        Some(want(sections, 410, 5))
+    );
+    assert_eq!(bash("m2", "cat docs/guide.md"), None);
+    // A repeat range: held back once.
+    let ranged = json!({"file_path": s(&path), "offset": 105, "limit": 50});
+    assert_eq!(read("m3", ranged.clone()), None);
+    assert_eq!(
+        deny_of(read("m3", ranged.clone())),
+        Some(repeat_denied("lines 105-154", shown))
+    );
+    assert_eq!(read("m3", ranged), None);
+    // A small file; one with no heading and one whose only heading spans it all (`docs/big.md`
+    // of `pre_setup`): no outline splits them, so their first whole read goes ahead. A repeat of
+    // it is held back once; `Read` returned only the first 2,000 of `docs/big.md`'s 2,002 lines,
+    // so a whole read of it again is no repeat.
+    let small = json!({"file_path": s(&repo.join("docs/small.md"))});
+    assert_eq!(read("m4", small.clone()), None);
+    assert_eq!(read("m4", small), None);
+    let flat = json!({"file_path": s(&repo.join("docs/flat.md"))});
+    assert_eq!(read("m4", flat.clone()), None);
+    assert_eq!(
+        deny_of(read("m4", flat.clone())),
+        Some(repeat_denied("all", "docs/flat.md"))
+    );
+    assert_eq!(read("m4", flat), None);
+    let titled = json!({"file_path": s(&repo.join("docs/big.md"))});
+    assert_eq!(read("m4", titled.clone()), None);
+    assert_eq!(read("m4", titled), None);
+    // An edit starts it over: once the view holds the new content (past the sync's racy window,
+    // third look Y4), the same agent's whole read is held back again with the new sections.
+    std::fs::write(&path, format!("{guide}## More\n\n{para}")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    beacon_in(&repo, &home, &["index"]);
+    let more = format!("{}\n  More 411-512", sections.replace("1-410", "1-512"));
+    assert_eq!(
+        deny_of(read("m1", whole.clone())),
+        Some(want(&more, 512, 6))
+    );
+    assert_eq!(read("m1", whole.clone()), None);
+    let gated: Vec<(String, String, String)> = rows(&home)
+        .into_iter()
+        .filter(|r| r.2.starts_with("gate"))
+        .map(|r| (r.0, r.2, r.3.unwrap_or_default()))
+        .collect();
+    let row = |session: &str, action: &str, path: &str| {
+        (session.to_string(), action.to_string(), path.to_string())
+    };
+    assert_eq!(
+        gated,
+        [
+            row("m1", "gate-whole", shown),
+            row("m1", "gate-then-whole", shown),
+            row("m2", "gate-whole", shown),
+            row("m2", "gate-then-whole", shown),
+            row("m3", "gate-repeat", shown),
+            row("m4", "gate-repeat", "docs/flat.md"),
+            row("m1", "gate-whole", shown),
+            row("m1", "gate-then-whole", shown),
+        ]
+    );
+    // A paused repo: never gated.
+    beacon_in(&repo, &home, &["repo", "pause", "."]);
+    assert_eq!(read("m5", whole.clone()), None);
+    beacon_in(&repo, &home, &["repo", "resume", "."]);
+    assert!(deny_of(read("m5", whole)).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Decision 0068: the whole read's deny names first the symbol the agent's last `locate` (through
 /// the MCP process, paired with the pre-tool hook's record by its tool-use id) pointed to in the
 /// file, with the ranged reads that return it; an agent of the same session that asked nothing

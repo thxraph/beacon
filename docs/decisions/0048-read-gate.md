@@ -89,3 +89,42 @@ The user chose a switch for the gate, "global and per repo" (2026-11-21). Before
 ## 2026-11-30: the deny leads to a ranged read, and a file with no outline is checked for repeats ([decision 0068](0068-read-gate-ranges-and-repeats.md))
 
 Measured on the user's logs, the repeat whole reads `beacon misses` counts are, apart from images and files the gate never checks, the whole read tried again right after this gate held the first one back (74 of 134 in 7 days, 1.89 MB of 1.93 MB); no repeat of a gated file that had come back went through. The whole read's deny now names first the one or two symbols the agent most likely wants (from its last `locate` calls, else the largest) with the exact ranged `Read` and Beacon's `read` for each, then the other symbols. The gate checks a file for repeats whatever the index holds of it: one whose new content is synced but not indexed yet, or not in the view, no longer goes through unrecorded ("Never gated" above no longer lists a file that is not indexed, only one the profile keeps out of the index); a `gate` request looks no outline up. The deny-once rule is unchanged.
+
+## 2026-12-04: Markdown files
+
+`beacon misses --days 2` on the user's logs put "Read of a Markdown file" at 79 calls and 563 KB; the gate checked none of them. **Measured** read-only over the 14 days to 2026-12-04 00:50 UTC (the session logs under `~/.claude/projects`, the repo list and `index.db`; a scratch script, aggregates only): reads of a Markdown file the index holds in a tracked repo, built-in `Read` and the shell's `cat` of one file, the size being the file's text as the read returned it (`Read`'s line numbers taken off).
+
+| Whole reads, file size | Reads | Returned | Files |
+| --- | --- | --- | --- |
+| any | 221 (215 `Read`, 6 `cat`) | 5.26 MB | 126 |
+| over 8 KB | 156 | 4.92 MB | 78 |
+| over 16 KB | 113 | 4.43 MB | 50 |
+| over 32 KB | 63 | 3.28 MB | 29 |
+
+Every whole read over 8 KB was of a file with headings (over 16 KB, 2 headings at the least). None was a repeat: no agent read the same file whole twice with no edit between. The ranged reads were 997 (6.55 MB); 62 of them (876 KB, 57 of files over 16 KB) asked for lines the same agent had already read from the unchanged file. The files read most were dated specs and a repo's `CLAUDE.md`. (In the last 2 days: 94 reads, 683 KB, 14 of them whole, 210 KB; `misses`' row counts every Markdown read, indexed or not, by its own window.)
+
+**The threshold stays at 16 KB** (`rules::LARGE_READ_BYTES`): the reads over it hold 84% of the whole reads' bytes in half the reads; from 8 to 16 KB come 43 more reads of about 11.5 KB each, where a deny of up to 1.5 KB and a lost turn would save little.
+
+**The rule.** Markdown is one more outline source for the same gate, not a second gate:
+
+- The hook asks about a Markdown file's reads as about a code file's (`hook::gated_file`: a name `filekind` calls `Docs`, `.md`, `.mdx` and `.markdown`), over 16 KB on disk, and the daemon checks them (`hint::gated_file`: a `docs` file `index::md::is_markdown` takes, the files the indexer keeps sections of). The repeat gate applies to them unchanged.
+- The whole read's outline is the file's sections from `doc_section` (`hint::deny_sections_text`), each heading with the lines of its section and its subsections, indented two spaces a level:
+
+  ```
+  Beacon: docs/guide.md has 410 lines in 5 sections. This whole read was held back to save context: read only the sections you need, for example:
+  - Windows 105-206 (your last locate pointed here): Read with offset 105 and limit 102, or Beacon's read with docs/guide.md#Windows
+  Sections:
+  Guide 1-410
+    Install 3-206
+      Windows 105-206
+    Usage 207-308
+    Notes 309-410
+  Any section: Beacon's read with docs/guide.md#<heading>, or Read with offset <start> and limit <lines>.
+  If you really need all of it, read the whole file again: the same read goes ahead the second time.
+  ```
+
+  The picks are decision 0068's (`hint::wanted`, now over a symbol or a section): the smallest section holding a pointer of the agent's last `locate` answers into this version of the file, then sections whose heading holds a word of its last queries; no section is guessed (code fills up with its largest symbols, a document's outline already lists them all), and without a pick the line reads `... the sections you need.` A heading another section of the file shares is named by its trail (`Guide > Usage > Linux`), which `read` takes as it takes the last heading. Within `DENY_MAX`: the deepest level of headings goes first, then top-level headings from the end, counted (`(N more headings left out)`), then the second pick. The last line is the code deny's (what the retry returns).
+- **Not held back:** a Markdown file none of whose sections is at most half its lines: one with no heading, or one title over it all. The outline would not split it; its reads are still checked for repeats.
+- **Unchanged:** the deny-once rule, the stale-outline rule (S2, X2: the outline only when the indexed blob is the file on disk), the 150 ms wait, no daemon or a paused or ignored repo, the switch, the `touch` rows (`gate-whole`, `gate-repeat`, `gate-then-whole`, `gate-then-ranged`, which `beacon misses` counts as before; its "Read of a Markdown file" row keeps counting the reads). A Markdown file gets no read note (decision 0033): where the gate does not apply, its reads get nothing, as before.
+
+**Consequences.** An agent told to read a large `CLAUDE.md` or spec whole loses one turn the first time, as for code; the first figures to watch are `gate-then-whole` against `gate-then-ranged` for Markdown paths.

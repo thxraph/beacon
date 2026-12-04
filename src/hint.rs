@@ -11,7 +11,7 @@ use crate::ops::Ops;
 use crate::pointer;
 use crate::profile::Repo;
 use crate::rules::{LARGE_READ_BYTES, MAX_DEFINITIONS, is_identifier};
-use crate::store::{self, File, SharedFiles, Store, StoredSymbol};
+use crate::store::{self, File, SharedFiles, Store, StoredSection, StoredSymbol};
 use anyhow::{Result, bail};
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -206,7 +206,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     // the worktree is brought up to date after the answer instead.
     let mut unviewed = false;
     let mut outline = None;
-    // Whether the gate checks the read: a code or test file the repo indexes, whatever the
+    // Whether the gate checks the read: a code, test or Markdown file the repo indexes, whatever the
     // index holds of it yet (decision 0068). The hook asks only about files over 16 KB on disk.
     let mut checked = false;
     // A read the gate is asked about is recorded even when the hook has stopped waiting, since
@@ -258,7 +258,8 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
     if let (Ask::Path(rel, _), true) = (&ask, unviewed)
         && let Some(hash) = unviewed_hash(&checkout, rel, || late() && !gating)?
     {
-        outline = ops.with_snapshot(|store| blob_outline(store, &hash, Source::File))?;
+        outline =
+            ops.with_snapshot(|store| blob_outline(store, &hash, Source::File, markdown(rel)))?;
     }
     // The read gate (decision 0048), when the hook asks for it and it is on for the repo. A file
     // with no outline (its new content not indexed yet, say) is still checked for repeats
@@ -531,10 +532,11 @@ pub(crate) enum ReadNote {
 }
 
 /// What a read note and the read gate tell of a large indexed file: its line count and its
-/// symbols, in file order.
+/// symbols, in file order; of a Markdown file, its sections instead.
 pub(crate) struct Outline {
     lines: usize,
     symbols: Vec<StoredSymbol>,
+    sections: Vec<StoredSection>,
     /// The blob it was read from.
     hash: git::Hash,
     /// Where that blob came from, for telling whether it is the file on disk now.
@@ -553,8 +555,8 @@ enum Source {
     File,
 }
 
-/// The outline of `path` for a whole read's note or the read gate, when it is an indexed code
-/// or test file larger than `LARGE_READ_BYTES`.
+/// The outline of `path` for a whole read's note or the read gate, when it is an indexed code,
+/// test or Markdown file larger than `LARGE_READ_BYTES`.
 pub(crate) fn read_note(
     store: &Store,
     checkout: &Checkout,
@@ -577,17 +579,24 @@ pub(crate) fn read_note(
                     true => Source::Overlay(store::overlay_stat(store, id, path)?),
                     false => Source::Index,
                 };
-                blob_outline(store, &f.hash, source)?
+                blob_outline(store, &f.hash, source, markdown(path))?
             }
             None => None,
         },
     ))
 }
 
-/// Whether the read gate checks reads of `path` (when over 16 KB on disk): a code or test file
-/// the repo's profile does not keep out of the index.
+/// Whether the read gate checks reads of `path` (when over 16 KB on disk): a code, test or
+/// Markdown file the repo's profile does not keep out of the index.
 fn gated_file(repo: &Repo, path: &str) -> bool {
-    matches!(store::kind_name(path).as_str(), "code" | "test") && !repo.never_indexed(path)
+    (matches!(store::kind_name(path).as_str(), "code" | "test") || markdown(path))
+        && !repo.never_indexed(path)
+}
+
+/// Whether `path` is a Markdown file the index keeps sections of (a docs file, as the indexer
+/// tells them).
+fn markdown(path: &str) -> bool {
+    store::kind_name(path) == "docs" && crate::index::md::is_markdown(path)
 }
 
 /// For a worktree with no view yet, the blob of its file `path` as it is now, when the view
@@ -625,8 +634,13 @@ fn worth_hashing(size: u64) -> bool {
 }
 
 /// The outline of the blob `hash` from `source`, when it is indexed and larger than
-/// `LARGE_READ_BYTES`.
-fn blob_outline(store: &Store, hash: &git::Hash, source: Source) -> Result<Option<Outline>> {
+/// `LARGE_READ_BYTES`: its symbols, or its sections when it is `markdown`.
+fn blob_outline(
+    store: &Store,
+    hash: &git::Hash,
+    source: Source,
+    markdown: bool,
+) -> Result<Option<Outline>> {
     let row: Option<(i64, i64, Option<i64>, Option<i64>)> = store
         .conn
         .query_row(
@@ -641,10 +655,14 @@ fn blob_outline(store: &Store, hash: &git::Hash, source: Source) -> Result<Optio
         }
         _ => return Ok(None),
     };
-    let symbols = store::symbols_of(store, blob)?;
+    let (symbols, sections) = match markdown {
+        true => (Vec::new(), store::sections_of(store, blob)?),
+        false => (store::symbols_of(store, blob)?, Vec::new()),
+    };
     Ok(Some(Outline {
         lines,
         symbols,
+        sections,
         hash: *hash,
         source,
     }))
@@ -664,7 +682,7 @@ fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) ->
 /// `DENY_SYMBOLS` of them, largest first; then what the same read tried again does. `None` when
 /// there is no symbol to name. `r`: what the same read tried again returns, as the reason says:
 /// all of the file, only part of it when that is known (second look X3), else what the tool may
-/// cut.
+/// cut. A Markdown file's outline is its sections (`deny_sections_text`).
 fn deny_whole_text(
     path: &str,
     shown: &str,
@@ -698,6 +716,9 @@ fn deny_whole_text(
              a command's output."
         }
     };
+    if !o.sections.is_empty() {
+        return deny_sections_text(path, shown, o, again, recent);
+    }
     let (ranked, within) = largest(&o.symbols, o.lines);
     let within = within.map_or_else(String::new, |s| {
         format!(", most of them in {} {}-{}", qualified(s), s.start, s.end)
@@ -708,7 +729,7 @@ fn deny_whole_text(
         o.lines
     );
     let any = format!("Any lines: Beacon's read with {shown}:<start>-<end>.");
-    let mut picks = wanted(o, &ranked, recent);
+    let mut picks = wanted(&o.symbols, o.lines, &o.hash, &ranked, recent);
     while !picks.is_empty() {
         let reads: Vec<String> = picks
             .iter()
@@ -756,49 +777,165 @@ fn deny_whole_text(
     None
 }
 
+/// The whole read's deny for a Markdown file (decision 0048, 2026-12-04), within `DENY_MAX`
+/// bytes: first the one or two sections the agent most likely wants by what its last `locate`
+/// calls pointed to or asked (`wanted`; no section is guessed), each with the ranged `Read` and
+/// Beacon's `read` that return it; then the file's headings, indented by level, with their lines;
+/// then `again`. To fit, the deepest level of headings is dropped first, then headings from the
+/// end (counted), then the second pick. `None` when no section is at most half the file (no
+/// heading, or one that spans it all): the outline would not split it.
+fn deny_sections_text(
+    path: &str,
+    shown: &str,
+    o: &Outline,
+    again: &str,
+    recent: &crate::gate::Recent,
+) -> Option<String> {
+    let heads: Vec<&StoredSection> = o.sections.iter().filter(|s| s.level > 0).collect();
+    if !heads
+        .iter()
+        .any(|s| (s.end.saturating_sub(s.start) + 1) * 2 <= o.lines)
+    {
+        return None;
+    }
+    let top = heads.iter().map(|s| s.level).min()?;
+    let deepest = heads.iter().map(|s| s.level).max()?;
+    let last = |s: &StoredSection| crate::docs::last_heading(&s.trail).to_lowercase();
+    // A heading another section shares is named by its trail, which `read` takes too.
+    let name = |s: &StoredSection| match o.sections.iter().filter(|t| last(t) == last(s)).count() {
+        1 => crate::docs::last_heading(&s.trail).to_string(),
+        _ => s.trail.clone(),
+    };
+    let intro = format!(
+        "Beacon: {path} has {} lines in {} sections. This whole read was held back to save \
+         context: read only the sections you need",
+        o.lines,
+        heads.len()
+    );
+    let any = format!(
+        "Any section: Beacon's read with {shown}#<heading>, or Read with offset <start> and \
+         limit <lines>."
+    );
+    let mut picks = wanted(&o.sections, o.lines, &o.hash, &[], recent);
+    loop {
+        let reads: Vec<String> = picks
+            .iter()
+            .map(|(s, why)| {
+                let name = name(s);
+                format!(
+                    "- {name} {}-{}{why}: Read with offset {} and limit {}, or Beacon's read with \
+                     {shown}#{name}",
+                    s.start,
+                    s.end,
+                    s.start,
+                    s.end + 1 - s.start
+                )
+            })
+            .collect();
+        let lead = match reads.is_empty() {
+            true => format!("{intro}."),
+            false => format!("{intro}, for example:\n{}", reads.join("\n")),
+        };
+        for depth in (top..=deepest).rev() {
+            let listed: Vec<String> = heads
+                .iter()
+                .filter(|s| s.level <= depth)
+                .map(|s| {
+                    let indent = "  ".repeat(usize::from(s.level - top));
+                    let heading = crate::docs::last_heading(&s.trail);
+                    format!("{indent}{heading} {}-{}", s.start, s.end)
+                })
+                .collect();
+            // Only the top level is cut from the end; a deeper one goes whole first.
+            let fewest = if depth == top { 1 } else { listed.len() };
+            for count in (fewest..=listed.len()).rev() {
+                let more = match heads.len() - count {
+                    0 => String::new(),
+                    n => format!("\n({n} more headings left out)"),
+                };
+                let text = format!(
+                    "{lead}\nSections:\n{}{more}\n{any}\n{again}",
+                    listed[..count].join("\n")
+                );
+                if text.len() <= DENY_MAX {
+                    return Some(text);
+                }
+            }
+        }
+        picks.pop()?;
+    }
+}
+
+/// A part of a file the whole read's deny may name first: a symbol, or a Markdown section.
+trait Part {
+    /// Its first and last lines.
+    fn lines(&self) -> (usize, usize);
+    /// What a query word is matched against: a symbol's name, a section's heading.
+    fn name(&self) -> &str;
+}
+
+impl Part for StoredSymbol {
+    fn lines(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Part for StoredSection {
+    fn lines(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+    fn name(&self) -> &str {
+        crate::docs::last_heading(&self.trail)
+    }
+}
+
 /// The most symbols the whole read's deny names first, with their ranged reads.
 const WANTED: usize = 2;
 
-/// The symbols of `o` the agent most likely wants (decision 0068), at most `WANTED`, each with
-/// why when it is not a guess: first the smallest holding the lines of each pointer its last
-/// `locate` answers named in the file, newest first, when the pointer's hash is a prefix of the
-/// outline's blob (into this version of the file); then those whose names hold a word of its
-/// last queries (the name itself first); then the largest of `ranked`. None spans more than half
-/// the file (reading it would be reading the file) unless every one does.
-fn wanted<'a>(
-    o: &'a Outline,
-    ranked: &[&'a StoredSymbol],
+/// The parts of a file of `lines` lines (its symbols or sections, `items`, of the blob `hash`)
+/// the agent most likely wants (decision 0068), at most `WANTED`, each with why when it is not a
+/// guess: first the smallest holding the lines of each pointer its last `locate` answers named in
+/// the file, newest first, when the pointer's hash is a prefix of the outline's blob (into this
+/// version of the file); then those whose names hold a word of its last queries (the name itself
+/// first); then the largest of `ranked`. None spans more than half the file (reading it would be
+/// reading the file) unless every one does.
+fn wanted<'a, T: Part>(
+    items: &'a [T],
+    lines: usize,
+    hash: &git::Hash,
+    ranked: &[&'a T],
     recent: &crate::gate::Recent,
-) -> Vec<(&'a StoredSymbol, &'static str)> {
-    let span = |s: &StoredSymbol| s.end.saturating_sub(s.start) + 1;
-    let part = |s: &&StoredSymbol| span(s) * 2 <= o.lines;
-    let mut picks: Vec<(&StoredSymbol, &'static str)> = Vec::new();
-    let mut add = |s: &'a StoredSymbol, why: &'static str| {
+) -> Vec<(&'a T, &'static str)> {
+    let span = |s: &T| s.lines().1.saturating_sub(s.lines().0) + 1;
+    let part = |s: &&T| span(s) * 2 <= lines;
+    let mut picks: Vec<(&T, &'static str)> = Vec::new();
+    let mut add = |s: &'a T, why: &'static str| {
         if picks.len() < WANTED && !picks.iter().any(|(p, _)| std::ptr::eq(*p, s)) {
             picks.push((s, why));
         }
     };
     // A pointer into another version of the file (made before an edit) names other lines.
-    let blob = crate::pointer::hex(&o.hash);
+    let blob = crate::pointer::hex(hash);
     for &(a, b, _) in recent.pointers.iter().filter(|(.., h)| blob.starts_with(h)) {
-        if let Some(s) = o
-            .symbols
+        if let Some(s) = items
             .iter()
             .filter(part)
-            .filter(|s| s.start <= a && b <= s.end)
+            .filter(|s| s.lines().0 <= a && b <= s.lines().1)
             .min_by_key(|s| span(s))
         {
             add(s, " (your last locate pointed here)");
         }
     }
     for w in &recent.words {
-        let mut named: Vec<&StoredSymbol> = o
-            .symbols
+        let mut named: Vec<&T> = items
             .iter()
             .filter(part)
-            .filter(|s| s.name.to_lowercase().contains(w.as_str()))
+            .filter(|s| s.name().to_lowercase().contains(w.as_str()))
             .collect();
-        named.sort_by_key(|s| (s.name.to_lowercase() != *w, s.start));
+        named.sort_by_key(|s| (s.name().to_lowercase() != *w, s.lines().0));
         for s in named {
             add(s, " (named like your last locate query)");
         }
@@ -1340,6 +1477,7 @@ mod tests {
                 sym("render", Some("Cart"), 91, 300),
                 sym("helper", None, 401, 420),
             ],
+            sections: Vec::new(),
             hash: [0; 20],
             source: Source::Index,
         }
@@ -1464,6 +1602,7 @@ mod tests {
         let o = Outline {
             lines: 600,
             symbols,
+            sections: Vec::new(),
             hash: [0; 20],
             source: Source::Index,
         };
@@ -1483,6 +1622,7 @@ mod tests {
         let one = Outline {
             lines: 600,
             symbols: vec![sym(&long, None, 1, 10)],
+            sections: Vec::new(),
             hash: [0; 20],
             source: Source::Index,
         };
@@ -1496,6 +1636,169 @@ mod tests {
                 &recent(&[], &[])
             ),
             None
+        );
+    }
+
+    fn sec(level: u8, trail: &str, start: usize, end: usize) -> StoredSection {
+        StoredSection {
+            blob_id: 1,
+            level,
+            trail: trail.to_string(),
+            start,
+            end,
+            own_end: end,
+        }
+    }
+
+    /// A Markdown file of 400 lines: text before its first heading, then one title over the
+    /// rest, and two sections named `Linux`.
+    fn guide(sections: Vec<StoredSection>) -> Outline {
+        Outline {
+            lines: 400,
+            symbols: Vec::new(),
+            sections,
+            hash: [0; 20],
+            source: Source::Index,
+        }
+    }
+
+    fn guide_sections() -> Vec<StoredSection> {
+        vec![
+            sec(0, "(top)", 1, 2),
+            sec(1, "Guide", 3, 400),
+            sec(2, "Guide > Install", 5, 120),
+            sec(3, "Guide > Install > Windows", 20, 60),
+            sec(3, "Guide > Install > Linux", 61, 120),
+            sec(2, "Guide > Usage", 121, 300),
+            sec(3, "Guide > Usage > Linux", 200, 300),
+            sec(2, "Guide > Notes", 301, 400),
+        ]
+    }
+
+    fn guide_denied(o: &Outline, recent: &crate::gate::Recent) -> Option<String> {
+        let all = crate::gate::Returned {
+            lines: Some(crate::rules::Lines::Whole),
+            cut: false,
+        };
+        deny_whole_text("docs/guide.md", "docs/guide.md", o, "Read", &all, recent)
+    }
+
+    /// Decision 0048, 2026-12-04: a Markdown file's whole read is held back with its headings,
+    /// indented by level, with their lines; first the section the agent's last `locate` pointed
+    /// into (the smallest holding the pointer) and one whose heading holds a word of its queries.
+    #[test]
+    fn a_markdown_deny_gives_the_sections() {
+        let text = guide_denied(&guide(guide_sections()), &recent(&[(25, 30)], &["usage"]));
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "Beacon: docs/guide.md has 400 lines in 7 sections. This whole read was held back \
+                 to save context: read only the sections you need, for example:\n\
+                 - Windows 20-60 (your last locate pointed here): Read with offset 20 and limit \
+                 41, or Beacon's read with docs/guide.md#Windows\n\
+                 - Usage 121-300 (named like your last locate query): Read with offset 121 and \
+                 limit 180, or Beacon's read with docs/guide.md#Usage\n\
+                 Sections:\n\
+                 Guide 3-400\n  Install 5-120\n    Windows 20-60\n    Linux 61-120\n  \
+                 Usage 121-300\n    Linux 200-300\n  Notes 301-400\n\
+                 Any section: Beacon's read with docs/guide.md#<heading>, or Read with offset \
+                 <start> and limit <lines>.\n\
+                 If you really need all of it, read the whole file again: the same read goes \
+                 ahead the second time."
+            )
+        );
+    }
+
+    /// No section is guessed: with nothing known the outline alone; a heading two sections
+    /// share is named by its trail, which `read` takes.
+    #[test]
+    fn a_markdown_deny_names_a_shared_heading_by_its_trail() {
+        let o = guide(guide_sections());
+        let plain = guide_denied(&o, &recent(&[], &[])).unwrap();
+        assert!(
+            plain.starts_with(
+                "Beacon: docs/guide.md has 400 lines in 7 sections. This whole read was held \
+                 back to save context: read only the sections you need.\nSections:\nGuide 3-400\n"
+            ),
+            "{plain}"
+        );
+        let linux = guide_denied(&o, &recent(&[], &["linux"])).unwrap();
+        let lines: Vec<&str> = linux.lines().collect();
+        assert_eq!(
+            lines[1],
+            "- Guide > Install > Linux 61-120 (named like your last locate query): Read with \
+             offset 61 and limit 60, or Beacon's read with docs/guide.md#Guide > Install > Linux"
+        );
+        assert!(
+            lines[2].starts_with("- Guide > Usage > Linux 200-300 (named like"),
+            "{linux}"
+        );
+    }
+
+    /// A Markdown file is not held back when its headings do not split it: none at all, or one
+    /// title over the whole file.
+    #[test]
+    fn a_markdown_file_its_headings_do_not_split_is_not_held_back() {
+        let none = recent(&[], &[]);
+        assert_eq!(
+            guide_denied(&guide(vec![sec(0, "(top)", 1, 400)]), &none),
+            None
+        );
+        let title = vec![sec(0, "(top)", 1, 2), sec(1, "Guide", 3, 400)];
+        assert_eq!(guide_denied(&guide(title), &none), None);
+    }
+
+    /// Within `DENY_MAX`: the deepest level of headings goes first, and is counted; then, at
+    /// the top level, headings from the end.
+    #[test]
+    fn a_markdown_deny_stays_within_its_cap() {
+        let mut sections = vec![sec(1, "Handbook", 1, 1000)];
+        for i in 0..30 {
+            let start = 2 + i * 33;
+            sections.push(sec(
+                2,
+                &format!("Handbook > Part {i:02}"),
+                start,
+                start + 32,
+            ));
+            for j in 0..4 {
+                let at = start + 1 + j * 8;
+                sections.push(sec(
+                    3,
+                    &format!("Handbook > Part {i:02} > Detail {i:02}.{j} with a longer heading"),
+                    at,
+                    at + 7,
+                ));
+            }
+        }
+        let mut o = guide(sections);
+        o.lines = 1000;
+        let text = guide_denied(&o, &recent(&[], &[])).unwrap();
+        assert!(text.len() <= DENY_MAX, "{}", text.len());
+        assert!(
+            text.contains("\n  Part 29 959-991\n(120 more headings left out)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("Detail"), "{text}");
+        // Only top-level headings, too many for the cap: cut from the end.
+        let flat: Vec<StoredSection> = (0..200)
+            .map(|i| {
+                sec(
+                    1,
+                    &format!("Chapter {i:03} of the book"),
+                    i * 5 + 1,
+                    i * 5 + 5,
+                )
+            })
+            .collect();
+        let mut o = guide(flat);
+        o.lines = 1000;
+        let text = guide_denied(&o, &recent(&[], &[])).unwrap();
+        assert!(text.len() <= DENY_MAX, "{}", text.len());
+        assert!(text.contains("\nChapter 000 of the book 1-5\n"), "{text}");
+        assert!(
+            text.contains(" more headings left out)\nAny section:"),
+            "{text}"
         );
     }
 

@@ -362,7 +362,7 @@ fn cut_trail(trail: &str) -> Cow<'_, str> {
 }
 
 /// The last heading of a trail.
-fn last_heading(trail: &str) -> &str {
+pub(crate) fn last_heading(trail: &str) -> &str {
     trail.rsplit(" > ").next().unwrap_or(trail)
 }
 
