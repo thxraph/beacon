@@ -151,7 +151,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ## Hooks, MCP and agent rules
 
-- `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, logs touched paths and sizes, asks a running daemon for a note or a subagent brief, and tells it the folder each call of Beacon's tools comes from; what the hooks saw, with sessions split by the repo list, for `beacon ledger` and `stats.activity`.
+- `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, appends a new logs root to `<home>/logs-roots.txt` (decision 0077), logs touched paths and sizes, asks a running daemon for a note or a subagent brief, and tells it the folder each call of Beacon's tools comes from; what the hooks saw, with sessions split by the repo list, for `beacon ledger` and `stats.activity`.
 - `src/rules.rs`: the rules the hooks and `beacon misses` share: what counts as a search for one plain name and as a whole read of one file, the options that take a value per search command, shell words with their `cd` targets, Git Bash paths, and the limits (name length, 16 KB, 5 definitions).
 - `src/hint.rs`: the daemon's `hint` and `brief`: notes beside searches and whole reads (a file's largest symbols, from the worktree holding it) with their per-session caps, and the subagent brief behind the hook and `beacon brief`.
 - `src/gate.rs`: the read gate (decision 0048): what each agent of each session read of each large indexed file and which reads were held back, per file version, in the daemon's memory.
@@ -211,7 +211,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/transcript.rs`: summarises one Claude Code session transcript into token, tool and read figures.
 - `src/baseline.rs`: finds transcripts in logs folders, aggregates them and writes the baseline report.
 - `src/report.rs`: Markdown table, number and byte-size formatting, the ISO time, a report's file name, percentile helpers and the JSON accessors shared by the reports and `beacon stats`.
-- `src/misses.rs`: `beacon misses`: from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON; each `locate` call with its logged answer and the file touched next, for the ranking score.
+- `src/misses.rs`: `beacon misses`: the logs folders to read by default (`default_logs`: `~/.claude/projects` and the roots in `<home>/logs-roots.txt`, decision 0077); from the session logs, the repo list and the index (read-only), what sessions in tracked repos did around Beacon; the report and its JSON; each `locate` call with its logged answer and the file touched next, for the ranking score.
 - `src/ranking.rs`: `beacon misses --ranking`: each logged `locate` answer and a read-only replay of its query, scored against the file the session touched next (rank 1, top 3, top 5, MRR), per repo; for each replay that does not rank that file first, why (decision 0056), per repo, by number of words and by kind; text and JSON, no file written.
 - `src/bench.rs`: runs a bench suite's tasks through headless Claude Code in throwaway worktrees and writes the results and report.
 

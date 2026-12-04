@@ -41,3 +41,7 @@ Measured on a copy of the user's home (2026-11-30): the read gate's counts in `s
 ## 2026-11-30: a held-back whole read is large
 
 Table 6 classes a whole read the read gate held back ([decision 0048](0048-read-gate.md)), an error result whose text says the read was held back, as `whole_large`: by what the agent asked for, a whole read of a file the gate only holds back when it is over 16,384 bytes, not by the few hundred bytes of the reason that came back, which had made it `whole_small` (audit 32 Q3). Its bytes are still what came back. Rule 2 still counts only the reads that returned more than 16,384 bytes.
+
+## 2026-12-04: the logs folders also come from the remembered roots
+
+Without `--logs`, the daily report and `beacon misses` read the folders under `~/.claude/projects/` and under every logs root the session-start hook remembered in `<home>/logs-roots.txt` (decision [0077](0077-logs-folders-from-the-hooks.md)), each folder once. A new root is read from the daemon's next pass; a day whose full report exists is written again only by a pass after a restart, since the logs folders differ.
