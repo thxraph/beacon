@@ -307,7 +307,7 @@ fn symbol_name(word: &str, files: &[File]) -> Option<Exact> {
 /// The module a file's top-level symbols are named under (`util::parse_it`, `models.User`):
 /// its file name without the extension, or, for `mod.rs`, `__init__.py` and `index.*`, its
 /// folder's name.
-fn module_name(path: &str) -> Option<&str> {
+pub(crate) fn module_name(path: &str) -> Option<&str> {
     let (folder, file) = path
         .rsplit_once('/')
         .map_or((None, path), |(d, f)| (Some(d), f));
@@ -359,18 +359,21 @@ fn by_name(
         out
     };
     let mut found = with_files(rows);
+    let whole = with_files(whole);
     if let Some(p) = parent {
-        // A module-qualified name only when no symbol has the parent (audit 39 F2).
+        // A module-qualified name only when no symbol has the parent (audit 39 F2) and none's
+        // whole name is the word (N3: `log::info` beside an `info` in `log.sh`).
         let has = found.iter().any(|(_, s)| s.parent.as_ref() == Some(p));
+        let module = !has && whole.is_empty();
         found.retain(|(f, s)| {
             if has {
                 s.parent.as_ref() == Some(p)
             } else {
-                s.parent.is_none() && module_name(&f.path) == Some(p.as_str())
+                module && s.parent.is_none() && module_name(&f.path) == Some(p.as_str())
             }
         });
     }
-    found.extend(with_files(whole));
+    found.extend(whole);
     let found = locate::rank_definitions(found, |f| i32::from(f.kind == "code"));
     let body = |s: &StoredSymbol| {
         let body =
@@ -555,15 +558,19 @@ pub(crate) fn relative(root: &str, target: &str) -> Result<Option<String>> {
 }
 
 /// A target split where its path ends for the path cleanup: before a Markdown file's heading
-/// (`.md#`, `.mdx#`, `.markdown#`, any case), which may hold `/`, `//` or `\` and is kept as
-/// written (audit 38 W2); else before a pointer line's two spaces.
+/// (`.md#`, `.mdx#`, `.markdown#`, any case, before the target's first two spaces), which may
+/// hold `/`, `//`, `\` or two spaces and is kept as written (audit 38 W2); else before a pointer
+/// line's two spaces.
 fn location(t: &str) -> (&str, &str) {
-    let lower = t.to_ascii_lowercase();
+    let place = t.find("  ").unwrap_or(t.len());
+    // Only a heading in the place: a pointer line's body may name a Markdown file too (audit 39
+    // N1).
+    let lower = t[..place].to_ascii_lowercase();
     let heading = [".md#", ".mdx#", ".markdown#"]
         .iter()
         .filter_map(|e| lower.find(e).map(|i| i + e.len() - 1))
         .min();
-    t.split_at(heading.or_else(|| t.find("  ")).unwrap_or(t.len()))
+    t.split_at(heading.unwrap_or(place))
 }
 
 /// `loc` as an absolute path with `/` and its `.` and `..` resolved, when it is one (`/...`,
@@ -956,6 +963,28 @@ mod tests {
             ("C:\\shop\\docs\\a.md:3-9", "docs/a.md:3-9"),
         ] {
             assert_eq!(relative(ROOT, target).unwrap(), Some(rel.to_string()));
+        }
+        // A pointer line whose body names a Markdown heading is split at its two spaces (audit
+        // 39 N1).
+        for (path, rest) in [
+            (
+                "src/x.rs",
+                ":1-3  fn up()  # see a/../docs/b.md#x  [abc1234]",
+            ),
+            (
+                "src/lib.rs",
+                ":9-9  pub fn linked()  # See docs/a.md#Build / Test for how.  [733bf61]",
+            ),
+        ] {
+            let target = format!("C:/shop/{path}{rest}");
+            assert_eq!(
+                relative(ROOT, &target).unwrap(),
+                Some(format!("{path}{rest}"))
+            );
+            assert_eq!(
+                absolute_target(ROOT, &target),
+                Some((format!("C:/shop/{path}"), rest.to_string()))
+            );
         }
         assert_eq!(relative(ROOT, "docs/a.md#Build / Test").unwrap(), None);
         assert_eq!(

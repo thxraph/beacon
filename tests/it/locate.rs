@@ -1368,7 +1368,10 @@ fn a_symbol_name_alone_in_its_other_forms() {
                 "web/widgets/index.ts",
                 "export function make(): number {\n  return 2;\n}\n",
             ),
-            ("scripts/log.sh", "log::info() {\n  echo \"$1\"\n}\n"),
+            (
+                "scripts/log.sh",
+                "log::info() {\n  echo \"$1\"\n}\n\ninfo() {\n  echo \"$1\"\n}\n",
+            ),
             ("src/w.ts", "export function widget(): void {}\n"),
             ("widget/a.ts", "export const a = 1;\n"),
         ],
@@ -1422,7 +1425,11 @@ fn a_symbol_name_alone_in_its_other_forms() {
         );
     }
     // A symbol whose whole name holds a separator.
-    assert!(read_ok("log::info").starts_with("scripts/log.sh:1-3  "));
+    // Read alone though `log.sh` also holds a top-level `info`: the module fallback is not
+    // taken while a symbol's whole name is the word (audit 39 N3).
+    let info = read_ok("log::info");
+    assert!(info.starts_with("scripts/log.sh:1-3  "), "{info}");
+    assert!(read_ok("info").starts_with("scripts/log.sh:5-7  "));
     // A top-level symbol by its module: the file's stem, or the folder of `mod.rs`,
     // `__init__.py` and `index.*`.
     for (name, at) in [
