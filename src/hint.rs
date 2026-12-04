@@ -432,27 +432,18 @@ fn exact(
         .filter(|m| locate::picks(m, &terms))
         .map(|m| m.name.as_str())
         .collect();
-    let mut hits: Vec<(i32, &File, StoredSymbol)> = code
+    let found: Vec<(&File, StoredSymbol)> = code
         .named(store, name)?
         .into_iter()
         .filter(|(_, s)| parent.is_none_or(|p| s.parent.as_deref() == Some(p)))
-        .map(|(f, s)| {
-            let in_picked = repo
-                .module_of(&f.path)
-                .is_some_and(|m| picked.contains(&m.name.as_str()));
-            let score = locate::place_bonus(&f.path, &terms, in_picked);
-            (score, f, s)
-        })
         .collect();
-    hits.sort_by(|(sa, fa, a), (sb, fb, b)| {
-        locate::by_rank(
-            (*sa, a.exported, fa, a.start),
-            (*sb, b.exported, fb, b.start),
-        )
+    let hits = locate::rank_definitions(found, |f| {
+        let in_picked = repo
+            .module_of(&f.path)
+            .is_some_and(|m| picked.contains(&m.name.as_str()));
+        locate::place_bonus(&f.path, &terms, in_picked)
     });
-    let mut kept = HashSet::new();
-    hits.retain(|(_, f, s)| kept.insert((f.path.as_str(), s.start)));
-    Ok(hits.into_iter().map(|(_, f, s)| (f.clone(), s)).collect())
+    Ok(hits.into_iter().map(|(f, s)| (f.clone(), s)).collect())
 }
 
 /// A symbol's pointer line, its body without the doc and cut to `BODY_CHARS`.

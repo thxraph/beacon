@@ -22,7 +22,7 @@ pub struct Target {
 }
 
 pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<String> {
-    Ok(match answer(&open(store, checkout)?, repo, t)? {
+    Ok(match answer(&open(store, checkout)?, repo, t)?.0 {
         Found::Lines(r) => r.render().0,
         Found::Choices(text) => text,
     })
@@ -120,15 +120,16 @@ pub fn read_many(
     let mut items = req.items()?;
     let view = open(store, checkout)?;
     let per = repo.budget();
-    let mut note = |e: &anyhow::Error| {
-        if let Some(NotAFile(path, _)) = e.downcast_ref() {
-            missed.push(path.clone());
-        }
+    let note = |e: &anyhow::Error| {
+        e.downcast_ref::<NotAFile>()
+            .map(|NotAFile(path, _)| path.clone())
     };
     if items.len() == 1 {
         let mut t = items.remove(0);
         t.budget = Some(crate::budget::capped(req.budget.unwrap_or(per), req.cap));
-        return Ok(match answer(&view, repo, &t).inspect_err(&mut note)? {
+        let (found, also) = answer(&view, repo, &t).inspect_err(|e| missed.extend(note(e)))?;
+        missed.extend(also);
+        return Ok(match found {
             Found::Lines(r) => (serve(&r), r.text.len()),
             Found::Choices(text) => (text, 0),
         });
@@ -147,10 +148,11 @@ pub fn read_many(
         t.budget = Some(left);
         let piece = match answer(&view, repo, &t) {
             Err(e) => {
-                note(&e);
+                missed.extend(note(&e));
                 format!("{e:#}").replace('\n', " ")
             }
-            Ok(found) => {
+            Ok((found, also)) => {
+                missed.extend(also);
                 let least = match &found {
                     Found::Lines(r) => r.least(),
                     Found::Choices(text) => text.len().div_ceil(4),
@@ -245,16 +247,20 @@ impl std::error::Error for NotAFile {}
 const CHOICES: usize = 10;
 
 /// A target resolved as [`resolve`] does; one that names no file of the view and looks like a
-/// symbol name ([`symbol_name`]) is looked up by that name (decision 0076).
-fn answer(v: &View, repo: &Repo, t: &Target) -> Result<Found> {
+/// symbol name ([`symbol_name`]) is looked up by that name (decision 0076). With the path such
+/// a target missed, so `read`'s walk still finds an untracked file of that name made since the
+/// last walk (audit 39 F3).
+fn answer(v: &View, repo: &Repo, t: &Target) -> Result<(Found, Option<String>)> {
     let e = match resolve(v, repo, t) {
-        Ok(r) => return Ok(Found::Lines(r)),
+        Ok(r) => return Ok((Found::Lines(r), None)),
         Err(e) => e,
     };
     let Some(NotAFile(path, _)) = e.downcast_ref::<NotAFile>() else {
         return Err(e);
     };
+    // A trailing `()`, which `locate` strips too.
     let word = t.target.trim();
+    let word = word.strip_suffix("()").unwrap_or(word);
     let Some(exact) = t
         .symbol
         .is_none()
@@ -265,15 +271,19 @@ fn answer(v: &View, repo: &Repo, t: &Target) -> Result<Found> {
     };
     let budget = t.budget.unwrap_or(repo.budget());
     match by_name(v, repo, &exact, word, budget)? {
-        Some(found) => Ok(found),
+        Some(found) => Ok((found, Some(path.clone()))),
         None => Err(NotAFile(path.clone(), Some(word.to_string())).into()),
     }
 }
 
 /// `word` as a symbol name: an identifier, or a qualified name as `locate` reads one
-/// (`Cart.total`, `Cart::total`, `cart.Cart.total`, `App\Models\User`; `locate::exact_of`,
-/// so a word a path of the view holds, such as `cart.ts`, is none), each part an identifier.
+/// (`Cart.total`, `Cart::total`, `cart.Cart.total`; `locate::exact_of`, so a word a path of the
+/// view holds, such as `cart.ts`, is none), each part an identifier. A word holding `\` is a
+/// path, never a name (audit 39 F1).
 fn symbol_name(word: &str, files: &[File]) -> Option<Exact> {
+    if word.contains('\\') {
+        return None;
+    }
     let ident = |s: &str| {
         s.chars().next().is_some_and(|c| !c.is_ascii_digit())
             && s.chars()
@@ -294,10 +304,27 @@ fn symbol_name(word: &str, files: &[File]) -> Option<Exact> {
     locate::exact_of(word, files).map(|(exact, _)| exact)
 }
 
-/// The symbols of the view's code and test files named `name` (and, for a qualified name,
-/// whose parent is `parent`), code before tests, then in `locate`'s tie order. One, or one in
-/// code beside tests, is read as `path#symbol` reads it, with its pointer line as the header;
-/// several answer a line counting them and the first [`CHOICES`] pointers; none is `None`.
+/// The module a file's top-level symbols are named under (`util::parse_it`, `models.User`):
+/// its file name without the extension, or, for `mod.rs`, `__init__.py` and `index.*`, its
+/// folder's name.
+fn module_name(path: &str) -> Option<&str> {
+    let (folder, file) = path
+        .rsplit_once('/')
+        .map_or((None, path), |(d, f)| (Some(d), f));
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    if file == "mod.rs" || file == "__init__.py" || stem == "index" {
+        folder.map(|d| d.rsplit('/').next().unwrap_or(d))
+    } else {
+        Some(stem)
+    }
+}
+
+/// The symbols of the view's code and test files named `name`: for a qualified name, those
+/// whose parent is `parent`, else, when none has it, the top-level ones of a file whose module
+/// ([`module_name`]) it is; and the symbols whose whole name is `word` (a Shell function
+/// `log::info`). Code before tests, then `locate`'s tie order. One, or one in code beside tests,
+/// is read as `path#symbol` reads it, with its pointer line as the header; several answer a line
+/// counting them and the first [`CHOICES`] pointers; none is `None`.
 fn by_name(
     v: &View,
     repo: &Repo,
@@ -305,31 +332,46 @@ fn by_name(
     word: &str,
     budget: usize,
 ) -> Result<Option<Found>> {
+    let rows = store::symbols_named(v.store, name)?;
+    let whole = if word != name {
+        store::symbols_named(v.store, word)?
+    } else {
+        Vec::new()
+    };
+    if rows.is_empty() && whole.is_empty() {
+        return Ok(None);
+    }
+    // Only the files holding one of the rows' blobs (audit 39 F6).
+    let blobs: HashSet<i64> = rows.iter().chain(&whole).map(|s| s.blob_id).collect();
     let mut files: HashMap<i64, Vec<&File>> = HashMap::new();
-    for f in v.files.iter() {
+    for f in v.files.iter().filter(|f| blobs.contains(&f.blob_id)) {
         if locate::visible(f, repo, "code") || locate::visible(f, repo, "test") {
             files.entry(f.blob_id).or_default().push(f);
         }
     }
-    let mut found: Vec<(&File, StoredSymbol)> = Vec::new();
-    for s in store::symbols_named(v.store, name)? {
-        if parent
-            .as_ref()
-            .is_some_and(|p| s.parent.as_ref() != Some(p))
-        {
-            continue;
+    let with_files = |rows: Vec<StoredSymbol>| {
+        let mut out: Vec<(&File, StoredSymbol)> = Vec::new();
+        for s in rows {
+            for &f in files.get(&s.blob_id).into_iter().flatten() {
+                out.push((f, s.clone()));
+            }
         }
-        for &f in files.get(&s.blob_id).into_iter().flatten() {
-            found.push((f, s.clone()));
-        }
+        out
+    };
+    let mut found = with_files(rows);
+    if let Some(p) = parent {
+        // A module-qualified name only when no symbol has the parent (audit 39 F2).
+        let has = found.iter().any(|(_, s)| s.parent.as_ref() == Some(p));
+        found.retain(|(f, s)| {
+            if has {
+                s.parent.as_ref() == Some(p)
+            } else {
+                s.parent.is_none() && module_name(&f.path) == Some(p.as_str())
+            }
+        });
     }
-    found.sort_by(|(fa, a), (fb, b)| {
-        (fa.kind != "code").cmp(&(fb.kind != "code")).then_with(|| {
-            locate::by_rank((0, a.exported, fa, a.start), (0, b.exported, fb, b.start))
-        })
-    });
-    let mut kept = HashSet::new();
-    found.retain(|(f, s)| kept.insert((f.path.as_str(), s.start)));
+    found.extend(with_files(whole));
+    let found = locate::rank_definitions(found, |f| i32::from(f.kind == "code"));
     let body = |s: &StoredSymbol| {
         let body =
             pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());

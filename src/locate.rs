@@ -491,6 +491,26 @@ pub(crate) fn by_rank(a: (i32, bool, &File, usize), b: (i32, bool, &File, usize)
         .then(la.cmp(&lb))
 }
 
+/// Definitions of one name, each a symbol with a file holding its blob, in the order stage 1
+/// gives exact names: higher `score` first, then [`by_rank`]; one per path and start line. The
+/// pre-tool hook's notes and `read` by name share it.
+pub(crate) fn rank_definitions(
+    found: Vec<(&File, StoredSymbol)>,
+    score: impl Fn(&File) -> i32,
+) -> Vec<(&File, StoredSymbol)> {
+    let mut hits: Vec<(i32, &File, StoredSymbol)> =
+        found.into_iter().map(|(f, s)| (score(f), f, s)).collect();
+    hits.sort_by(|(sa, fa, a), (sb, fb, b)| {
+        by_rank(
+            (*sa, a.exported, fa, a.start),
+            (*sb, b.exported, fb, b.start),
+        )
+    });
+    let mut kept = HashSet::new();
+    hits.retain(|(_, f, s)| kept.insert((f.path.as_str(), s.start)));
+    hits.into_iter().map(|(_, f, s)| (f, s)).collect()
+}
+
 /// English question and function words left out of a query's terms when another term remains.
 /// `get`, `gets`, `is` and `in` are not here: they start identifiers (`getUser`, `isArchived`,
 /// `inProgress`) that queries such as `get user` must still find.
