@@ -2237,6 +2237,113 @@ fn a_comment_run_longer_than_thirty_lines_counts_for_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0072: a line of an import statement covers terms only through its path, so the
+/// definitions of the names it lists rank before it; it stays in the answer.
+#[test]
+fn import_lines_rank_after_the_definitions_they_name() {
+    let (dir, repo) = setup(
+        "import-lines",
+        &[
+            (
+                "src/shop/cart.ts",
+                "export function addItem(id: string): void {\n  return;\n}\n",
+            ),
+            (
+                "src/shop/price.ts",
+                "export function totalPrice(): number {\n  return 0;\n}\n",
+            ),
+            (
+                "src/shop/stock.ts",
+                "export function reserveStock(): void {\n  return;\n}\n",
+            ),
+            (
+                "src/shop/checkout.ts",
+                "import { addItem, totalPrice } from './cart.js';\nimport {\n  reserveStock, totalPrice as total,\n} from './stock.js';\n\nexport function pay(): void {\n  return;\n}\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "addItem totalPrice");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("src/shop/cart.ts:1-3  function addItem")
+            || lines[0].starts_with("src/shop/price.ts:1-3  function totalPrice"),
+        "{out}"
+    );
+    assert!(lines[1].starts_with("src/shop/"), "{out}");
+    assert!(!lines[1].starts_with("src/shop/checkout.ts"), "{out}");
+    assert!(
+        out.contains("src/shop/checkout.ts:1-1  import { addItem, totalPrice }"),
+        "{out}"
+    );
+    // A continuation line of a multi-line import counts the same.
+    let out = find(&store, &c, "reserveStock totalPrice");
+    assert!(
+        !first_line(&out).starts_with("src/shop/checkout.ts"),
+        "{out}"
+    );
+    assert!(
+        out.contains("src/shop/checkout.ts:3-3  reserveStock, totalPrice as total,"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 37 (decision 0072): the import heads are those of the file's language, so a `from`
+/// clause in an SQL file keeps the terms of its line.
+#[test]
+fn a_from_clause_in_sql_is_no_import() {
+    let (dir, repo) = setup(
+        "sql-from",
+        &[
+            (
+                "src/reports/summary.sql",
+                "select o.id, c.name\nfrom orders o join customers c on c.id = o.customer_id\nwhere o.total > 0;\n",
+            ),
+            (
+                "src/shop/list.ts",
+                "export function listCustomers(): string[] {\n  return [];\n}\n",
+            ),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "orders customers");
+    assert!(
+        first_line(&out).starts_with("src/reports/summary.sql:2-2  from orders o join customers"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0074: a pointer's body (signature and doc) is cut to 160 characters, with `…`.
+#[test]
+fn a_long_signature_is_cut_in_the_pointer() {
+    let params: Vec<String> = (0..30).map(|i| format!("field{i}: string")).collect();
+    let source = format!(
+        "/** Builds the shop's order from every field of the form. */\nexport function buildOrder({}): void {{\n  return;\n}}\n",
+        params.join(", ")
+    );
+    let (dir, repo) = setup("long-signature", &[("src/order.ts", &source)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "buildOrder");
+    let line = first_line(&out);
+    let body = line
+        .strip_prefix("src/order.ts:2-4  ")
+        .and_then(|l| l.rsplit_once("  ["))
+        .map(|(b, _)| b)
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        body.starts_with("function buildOrder(field0: string"),
+        "{out}"
+    );
+    assert!(body.ends_with('…'), "{out}");
+    assert_eq!(body.chars().count(), 161, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Audit 14 N7: test code the `uses` row lists (a `#[cfg(test)]` module of another name, a
 /// top-level `#[test]`, a file under `#![cfg(test)]`) ranks after the code of equal coverage.
 #[test]

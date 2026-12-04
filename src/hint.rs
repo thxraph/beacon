@@ -458,10 +458,7 @@ fn exact(
 /// A symbol's pointer line, its body without the doc and cut to `BODY_CHARS`.
 fn line(f: &File, s: &StoredSymbol) -> String {
     let body = pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), None);
-    let body = match body.char_indices().nth(BODY_CHARS) {
-        Some((i, _)) => format!("{}…", &body[..i]),
-        None => body,
-    };
+    let body = pointer::clip(&body, BODY_CHARS);
     pointer::format(&f.path, s.start, s.end, &body, &f.hash)
 }
 

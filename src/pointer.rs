@@ -47,6 +47,14 @@ pub fn symbol_body(signature: &str, name: &str, parent: Option<&str>, doc: Optio
     body
 }
 
+/// `body` cut to `max` characters, with `…` after the cut when it was longer.
+pub fn clip(body: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    match body.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &body[..i]).into(),
+        None => body.into(),
+    }
+}
+
 /// The byte offset of the first `name` in `sig` that no identifier character touches.
 fn word_at(sig: &str, name: &str) -> Option<usize> {
     let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
@@ -125,6 +133,21 @@ mod tests {
         );
         assert!(parse("src/a.ts").is_err());
         assert!(parse("src/a.ts:9-3").is_err());
+    }
+
+    #[test]
+    fn clip_cuts_at_characters_and_marks_the_cut() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("exactly10!", 10), "exactly10!");
+        assert_eq!(clip("élan vital", 4), "élan…");
+        // A line built from a cut body still parses to its path, range and hash.
+        let body = symbol_body("function f(a: string)", "f", None, Some("Does f.  [x]"));
+        let line = format("src/a.ts", 3, 9, &clip(&body, 12), &[0xab; 20]);
+        let p = parse(&line).unwrap();
+        assert_eq!(
+            (p.path.as_str(), p.start, p.end, p.hash.as_deref()),
+            ("src/a.ts", 3, 9, Some("abababa"))
+        );
     }
 
     #[test]
