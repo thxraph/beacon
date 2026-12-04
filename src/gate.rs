@@ -1,6 +1,7 @@
-//! The read gate (decision 0048): what each agent of each session read of each large code file,
-//! kept in the daemon's memory beside session dedup, so the pre-tool hook can hold back the first
-//! whole read of such a file (when the index has its outline, which goes back instead) and a
+//! The read gate (decision 0048): what each agent of each session read of each large code or
+//! Markdown file, kept in the daemon's memory beside session dedup, so the pre-tool hook can hold
+//! back the first whole read of such a file (when the index has its outline, which goes back
+//! instead: its symbols, or a Markdown file's sections) and a
 //! repeat read of lines the agent already has from the same version of the file (indexed yet or
 //! not, decision 0068). Each read is held back at most once per agent and file version: the same
 //! read tried again passes, so an agent that really needs it loses one turn and never gets stuck.

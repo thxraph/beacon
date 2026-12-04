@@ -466,7 +466,7 @@ impl Run {
 
 /// Whether a content at `path`, of `kind`, gets symbols and rows.
 fn indexable(kind: &str, path: &str) -> bool {
-    kind == "code" || kind == "test" || (kind == "docs" && md::is_markdown(path))
+    kind == "code" || kind == "test" || md::keeps_sections(kind, path)
 }
 
 /// The blobs of the worktree's effective view to look at, each once: those not yet indexed,
@@ -613,7 +613,7 @@ fn exclude(store: &mut Store, wt: i64, never: &dyn Fn(&str) -> bool, blobs: &[i6
 }
 
 fn process(reader: &crate::git::Reader, extractor: &mut Extractor, job: &Job) -> Outcome {
-    let markdown = job.kind == "docs" && md::is_markdown(&job.path);
+    let markdown = md::keeps_sections(&job.kind, &job.path);
     if job.kind != "code" && job.kind != "test" && !markdown {
         return Outcome::Skipped;
     }

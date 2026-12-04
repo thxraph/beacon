@@ -24,6 +24,13 @@ pub fn is_markdown(path: &str) -> bool {
     super::grammar(path) == Some(super::Grammar::Markdown)
 }
 
+/// Whether a content of `kind` at `path` gets Markdown sections: a `docs` file
+/// `is_markdown` takes (a Markdown file under a test folder is a `test` file, indexed as one).
+/// The read gate outlines the same files (decision 0048, 2026-12-04).
+pub fn keeps_sections(kind: &str, path: &str) -> bool {
+    kind == "docs" && is_markdown(path)
+}
+
 /// The file's sections in line order.
 pub fn sections(text: &str) -> Vec<Section> {
     let lines: Vec<&str> = text.lines().collect();

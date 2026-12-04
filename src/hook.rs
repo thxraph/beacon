@@ -489,10 +489,10 @@ fn search_paths(cwd: &str, search: &rules::Search) -> Vec<String> {
 }
 
 /// The absolute path of the file a read names, taken from the folder its `cd`-like segments
-/// moved to, when its name is a code or test file's; `None` for a place the hook cannot follow
-/// (`cd -`, `~`, a variable).
+/// moved to, when its name is a code, test or Markdown file's; `None` for a place the hook cannot
+/// follow (`cd -`, `~`, a variable).
 fn read_path(cwd: &str, read: &rules::FileRead) -> Option<String> {
-    code_file(&cd_base(cwd, &read.cd)?, &read.path)
+    gated_file(&cd_base(cwd, &read.cd)?, &read.path)
 }
 
 /// The folder that `cd`, the targets of a command line's `cd`-like segments in order, moves to
@@ -512,12 +512,13 @@ fn unknown_place(w: &str) -> bool {
     w.starts_with(['-', '~']) || w.contains(['$', '%', '`', '"', '\''])
 }
 
-/// The path of `raw` (relative to `cwd`) when its name is a code or test file's.
-fn code_file(cwd: &str, raw: &str) -> Option<String> {
+/// The path of `raw` (relative to `cwd`) when its name is a code, test or Markdown file's (the
+/// files the read gate checks).
+fn gated_file(cwd: &str, raw: &str) -> Option<String> {
     let path = rules::absolute(cwd, raw);
     let name = path.rsplit('/').next()?;
     let kind = crate::filekind::classify(name);
-    matches!(kind, FileKind::Code | FileKind::Test).then_some(path)
+    matches!(kind, FileKind::Code | FileKind::Test | FileKind::Docs).then_some(path)
 }
 
 fn len(v: &Value) -> Option<usize> {
