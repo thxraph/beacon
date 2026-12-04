@@ -207,7 +207,7 @@ pub fn qualified(word: &str) -> Option<Qualified<'_>> {
 /// stay one word, which the text stage looks for as written), or its parts give no term. When
 /// the parts give no term of 3 or more characters (`Db.id`, `fs::rm`, `v1.x`), the word, lower
 /// case, is a term too, so the text stage still looks for it as written (audit 14 Q1).
-fn exact_of(text: &str, all: &[File]) -> Option<(Exact, Vec<String>)> {
+pub(crate) fn exact_of(text: &str, all: &[File]) -> Option<(Exact, Vec<String>)> {
     let word = one_word(text.trim());
     let q = qualified(word)?;
     if q.parts

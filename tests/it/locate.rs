@@ -1201,6 +1201,130 @@ fn a_plain_path_reads_as_the_pointer_to_its_whole_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// --- read by a symbol name alone (decision 0076) ---
+
+#[test]
+fn a_symbol_name_alone_reads_its_one_definition_or_lists_several() {
+    let price = "export function price(): number {\n  return 1;\n}\n";
+    let mut files = vec![
+        ("src/cart.ts", CART.to_string()),
+        ("src/a.ts", price.to_string()),
+        ("src/b.ts", price.to_string()),
+        ("tests/price.test.ts", price.to_string()),
+        (
+            "tests/cart.test.ts",
+            "export function emptyCart(): void {}\n".to_string(),
+        ),
+        ("src/doc.ts", "export class README {}\n".to_string()),
+        ("README", "shop\n".to_string()),
+        ("Makefile", "all:\n\techo shop\n".to_string()),
+    ];
+    let many: Vec<String> = (0..12).map(|i| format!("src/m{i:02}.ts")).collect();
+    for path in &many {
+        files.push((
+            path.as_str(),
+            "export function many(): void {}\n".to_string(),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let (dir, repo) = setup("by_name", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    // The answer of `path#symbol` with `locate`'s pointer line as its header.
+    let with_header = |by_symbol: &str, header: &str| {
+        let (_, rest) = by_symbol.split_once('\n').unwrap();
+        format!("{header}\n{rest}")
+    };
+
+    // One definition in code beside one in a test file: the code one, headed by its pointer.
+    let one = read_target(&store, &c, "emptyCart").unwrap();
+    let cart = hash7(&repo, "src/cart.ts");
+    assert_eq!(
+        one,
+        with_header(
+            &read_target(&store, &c, "src/cart.ts#emptyCart").unwrap(),
+            &format!("src/cart.ts:13-16  function emptyCart(): Cart  [{cart}]")
+        )
+    );
+
+    // A qualified name, written as `locate` reads one: the header is `locate`'s first line.
+    let total = with_header(
+        &read_target(&store, &c, "src/cart.ts#Cart.total").unwrap(),
+        find(&store, &c, "Cart.total").lines().next().unwrap(),
+    );
+    assert!(
+        total.starts_with("src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  ["),
+        "{total}"
+    );
+    for name in ["Cart.total", "Cart::total", "Cart#total", "cart.Cart.total"] {
+        assert_eq!(read_target(&store, &c, name).unwrap(), total, "{name}");
+    }
+
+    // Several: one line counting them, then their pointers, code before tests.
+    let (a, b, t) = (
+        hash7(&repo, "src/a.ts"),
+        hash7(&repo, "src/b.ts"),
+        hash7(&repo, "tests/price.test.ts"),
+    );
+    let several = format!(
+        "price has 3 definitions:\n\
+         src/a.ts:1-3  function price(): number  [{a}]\n\
+         src/b.ts:1-3  function price(): number  [{b}]\n\
+         tests/price.test.ts:1-3  function price(): number  [{t}]"
+    );
+    assert_eq!(read_target(&store, &c, "price").unwrap(), several);
+    // At most ten pointers.
+    let out = read_target(&store, &c, "many").unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "many has 12 definitions, the first 10:");
+    assert_eq!(lines.len(), 11, "{out}");
+    assert!(lines[1].starts_with("src/m00.ts:1-1  "), "{out}");
+
+    // None: the error of a missing path, and one line saying no symbol has the name.
+    assert_eq!(
+        read_target(&store, &c, "Nowhere").unwrap_err().to_string(),
+        "Nowhere is not a file in this worktree\nno symbol is named Nowhere either"
+    );
+    // A word a path of the view holds stays a path, and so does a path with a folder.
+    for target in ["cart.ts", "src/nowhere.ts"] {
+        assert_eq!(
+            read_target(&store, &c, target).unwrap_err().to_string(),
+            format!("{target} is not a file in this worktree")
+        );
+    }
+
+    // A file whose name looks like an identifier is still read as the file, even when a
+    // symbol has that name.
+    let readme = read_target(&store, &c, "README").unwrap();
+    assert_eq!(
+        readme,
+        format!("README:1-1  [{}]\nshop", hash7(&repo, "README"))
+    );
+    let make = read_target(&store, &c, "Makefile").unwrap();
+    assert!(make.starts_with("Makefile:1-2  ["), "{make}");
+
+    // Among several targets: each answers in its place; the list and a miss count no bytes.
+    let mut missed = Vec::new();
+    let (out, bytes) = read_many(
+        &store,
+        &c,
+        &Repo::default(),
+        &targets(&["emptyCart", "price", "Nowhere"]),
+        &mut missed,
+        |r| r.render().0,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "{one}\n\n{several}\n\nNowhere is not a file in this worktree no symbol is named \
+             Nowhere either"
+        )
+    );
+    assert_eq!(bytes, CART.len());
+    assert_eq!(missed, ["Nowhere"]);
+}
+
 #[test]
 fn a_plain_path_with_a_colon_is_a_path_unless_it_parses_as_a_pointer() {
     // Windows cannot hold `:` in a file name: the files live only in git's index, kept out of

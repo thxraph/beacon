@@ -147,7 +147,7 @@ mod tests {
                 "stale-pointer",
             ),
             (
-                crate::read::NotAFile("src/a.ts".into()).into(),
+                crate::read::NotAFile("src/a.ts".into(), None).into(),
                 "no-such-file",
             ),
             (crate::profile::Repo::default().no_modules(), "no-modules"),
@@ -161,7 +161,7 @@ mod tests {
             assert_eq!(kind(&e), want, "{e:#}");
         }
         // Through context added on top, the type still decides.
-        let e = anyhow::Error::from(crate::read::NotAFile("src/a.ts".into())).context("read");
+        let e = anyhow::Error::from(crate::read::NotAFile("src/a.ts".into(), None)).context("read");
         assert_eq!(kind(&e), "no-such-file");
     }
 

@@ -116,7 +116,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "description": "Pointer, path or path#symbol"},
+                    "target": {"type": "string", "description": "Pointer, path, path#symbol or a name defined once"},
                     "targets": {"type": "array", "items": {"type": "string"}},
                     "symbol": {"type": "string"},
                     "budget": {"type": "integer", "description": "Max tokens"},

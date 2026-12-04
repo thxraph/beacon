@@ -412,6 +412,35 @@ fn read_of_plain_paths_through_the_mcp_process() {
     );
 }
 
+/// Decision 0076: a symbol name alone, through the MCP tool and the command line.
+#[test]
+fn read_of_a_symbol_name_through_the_mcp_process_and_the_command_line() {
+    let (_dir, repo, home) = setup("by_name");
+    let _guard = Guard(home.clone());
+    let mut mcp = Mcp::start(&repo, &home, Some("test-by-name"));
+    mcp.initialize();
+    let hash = &git(&repo, &["hash-object", "src/cart.ts"])[..7];
+    let total = format!(
+        "src/cart.ts:6-8  Cart.total(): number  # Sum of the items.  [{hash}]\n  total(): number {{\n    return this.items.reduce((a, b) => a + b, 0);\n  }}"
+    );
+    let r = mcp.call(2, "read", json!({"target": "Cart.total"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert_eq!(text(&r), total);
+    let r = mcp.call(3, "read", json!({"target": "Nowhere"}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(
+        text(&r),
+        "Nowhere is not a file in this worktree\nno symbol is named Nowhere either"
+    );
+    mcp.finish();
+    let out = beacon(&repo, &home, &["read", "total"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        total,
+        "{out:?}"
+    );
+}
+
 #[test]
 fn impact_through_the_mcp_process() {
     let (_dir, repo, home) = setup("impact");

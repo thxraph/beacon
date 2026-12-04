@@ -2,15 +2,16 @@
 
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::index::md::is_markdown;
-use crate::locate::worktree;
+use crate::locate::{self, Exact, LINE_CHARS, worktree};
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
-use crate::store::{self, File, Store};
+use crate::store::{self, File, Store, StoredSymbol};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
-/// A pointer line or `path:start-end[ [hash]]`; a path, read whole; `path#symbol`; or, with
-/// `symbol`, a path.
+/// A pointer line or `path:start-end[ [hash]]`; a path, read whole; `path#symbol`; with
+/// `symbol`, a path; or a symbol name alone (decision 0076).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Target {
     pub target: String,
@@ -21,7 +22,10 @@ pub struct Target {
 }
 
 pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<String> {
-    Ok(resolve(&open(store, checkout)?, repo, t)?.render().0)
+    Ok(match answer(&open(store, checkout)?, repo, t)? {
+        Found::Lines(r) => r.render().0,
+        Found::Choices(text) => text,
+    })
 }
 
 /// What one `read` call works on, opened once: the worktree's row and files, and one reader.
@@ -117,15 +121,17 @@ pub fn read_many(
     let view = open(store, checkout)?;
     let per = repo.budget();
     let mut note = |e: &anyhow::Error| {
-        if let Some(NotAFile(path)) = e.downcast_ref() {
+        if let Some(NotAFile(path, _)) = e.downcast_ref() {
             missed.push(path.clone());
         }
     };
     if items.len() == 1 {
         let mut t = items.remove(0);
         t.budget = Some(crate::budget::capped(req.budget.unwrap_or(per), req.cap));
-        let r = resolve(&view, repo, &t).inspect_err(&mut note)?;
-        return Ok((serve(&r), r.text.len()));
+        return Ok(match answer(&view, repo, &t).inspect_err(&mut note)? {
+            Found::Lines(r) => (serve(&r), r.text.len()),
+            Found::Choices(text) => (text, 0),
+        });
     }
     let budget = crate::budget::capped(
         req.budget
@@ -139,13 +145,17 @@ pub fn read_many(
         let sep = if i == 0 { "" } else { "\n\n" };
         let left = budget.saturating_sub((out.len() + sep.len()).div_ceil(4));
         t.budget = Some(left);
-        let piece = match resolve(&view, repo, &t) {
+        let piece = match answer(&view, repo, &t) {
             Err(e) => {
                 note(&e);
                 format!("{e:#}").replace('\n', " ")
             }
-            Ok(r) => {
-                if i > 0 && r.least() > left {
+            Ok(found) => {
+                let least = match &found {
+                    Found::Lines(r) => r.least(),
+                    Found::Choices(text) => text.len().div_ceil(4),
+                };
+                if i > 0 && least > left {
                     // At most ten names, so the line stays inside the room an MCP answer has
                     // past its budget (second look LL2).
                     let left_out = items.len() - i;
@@ -160,11 +170,16 @@ pub fn read_many(
                     ));
                     break;
                 }
-                if !files.contains(&r.file.path) {
-                    files.push(r.file.path.clone());
-                    bytes += r.text.len();
+                match found {
+                    Found::Lines(r) => {
+                        if !files.contains(&r.file.path) {
+                            files.push(r.file.path.clone());
+                            bytes += r.text.len();
+                        }
+                        serve(&r)
+                    }
+                    Found::Choices(text) => text,
                 }
-                serve(&r)
             }
         };
         out.push_str(sep);
@@ -193,24 +208,157 @@ pub struct Resolved {
     more: Option<String>,
     budget: usize,
     text: String,
+    /// The header's body, as `locate` prints it: the symbol's, when it was read by its name
+    /// alone; else empty.
+    body: String,
+}
+
+/// What one target resolves to: lines to serve, or, for a symbol name with several
+/// definitions, the line saying so and their pointers (decision 0076).
+enum Found {
+    Lines(Resolved),
+    Choices(String),
 }
 
 /// What `read` says after the path of a target that is not in the worktree's view.
 const NOT_A_FILE: &str = "is not a file in this worktree";
 
 /// The error of a target whose repo-relative path the view does not hold: `<path>`
-/// [`NOT_A_FILE`]. Typed, so `read_many` can tell which paths it missed and `failure::kind`
-/// its kind.
+/// [`NOT_A_FILE`], with a second line when the target, read as a symbol name, named none
+/// either. Typed, so `read_many` can tell which paths it missed and `failure::kind` its kind.
 #[derive(Debug)]
-pub(crate) struct NotAFile(pub(crate) String);
+pub(crate) struct NotAFile(pub(crate) String, pub(crate) Option<String>);
 
 impl std::fmt::Display for NotAFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {NOT_A_FILE}", self.0)
+        write!(f, "{} {NOT_A_FILE}", self.0)?;
+        match &self.1 {
+            Some(name) => write!(f, "\nno symbol is named {name} either"),
+            None => Ok(()),
+        }
     }
 }
 
 impl std::error::Error for NotAFile {}
+
+/// Most definitions a name with several lists.
+const CHOICES: usize = 10;
+
+/// A target resolved as [`resolve`] does; one that names no file of the view and looks like a
+/// symbol name ([`symbol_name`]) is looked up by that name (decision 0076).
+fn answer(v: &View, repo: &Repo, t: &Target) -> Result<Found> {
+    let e = match resolve(v, repo, t) {
+        Ok(r) => return Ok(Found::Lines(r)),
+        Err(e) => e,
+    };
+    let Some(NotAFile(path, _)) = e.downcast_ref::<NotAFile>() else {
+        return Err(e);
+    };
+    let word = t.target.trim();
+    let Some(exact) = t
+        .symbol
+        .is_none()
+        .then(|| symbol_name(word, &v.files))
+        .flatten()
+    else {
+        return Err(e);
+    };
+    let budget = t.budget.unwrap_or(repo.budget());
+    match by_name(v, repo, &exact, word, budget)? {
+        Some(found) => Ok(found),
+        None => Err(NotAFile(path.clone(), Some(word.to_string())).into()),
+    }
+}
+
+/// `word` as a symbol name: an identifier, or a qualified name as `locate` reads one
+/// (`Cart.total`, `Cart::total`, `cart.Cart.total`, `App\Models\User`; `locate::exact_of`,
+/// so a word a path of the view holds, such as `cart.ts`, is none), each part an identifier.
+fn symbol_name(word: &str, files: &[File]) -> Option<Exact> {
+    let ident = |s: &str| {
+        s.chars().next().is_some_and(|c| !c.is_ascii_digit())
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    };
+    if ident(word) {
+        return Some((None, word.to_string()));
+    }
+    // A `#` that starts the name is part of it (`P.#secret`).
+    let q = locate::qualified(word)?;
+    if !q
+        .parts
+        .iter()
+        .all(|p| ident(p.strip_prefix('#').unwrap_or(p)))
+    {
+        return None;
+    }
+    locate::exact_of(word, files).map(|(exact, _)| exact)
+}
+
+/// The symbols of the view's code and test files named `name` (and, for a qualified name,
+/// whose parent is `parent`), code before tests, then in `locate`'s tie order. One, or one in
+/// code beside tests, is read as `path#symbol` reads it, with its pointer line as the header;
+/// several answer a line counting them and the first [`CHOICES`] pointers; none is `None`.
+fn by_name(
+    v: &View,
+    repo: &Repo,
+    (parent, name): &Exact,
+    word: &str,
+    budget: usize,
+) -> Result<Option<Found>> {
+    let mut files: HashMap<i64, Vec<&File>> = HashMap::new();
+    for f in v.files.iter() {
+        if locate::visible(f, repo, "code") || locate::visible(f, repo, "test") {
+            files.entry(f.blob_id).or_default().push(f);
+        }
+    }
+    let mut found: Vec<(&File, StoredSymbol)> = Vec::new();
+    for s in store::symbols_named(v.store, name)? {
+        if parent
+            .as_ref()
+            .is_some_and(|p| s.parent.as_ref() != Some(p))
+        {
+            continue;
+        }
+        for &f in files.get(&s.blob_id).into_iter().flatten() {
+            found.push((f, s.clone()));
+        }
+    }
+    found.sort_by(|(fa, a), (fb, b)| {
+        (fa.kind != "code").cmp(&(fb.kind != "code")).then_with(|| {
+            locate::by_rank((0, a.exported, fa, a.start), (0, b.exported, fb, b.start))
+        })
+    });
+    let mut kept = HashSet::new();
+    found.retain(|(f, s)| kept.insert((f.path.as_str(), s.start)));
+    let body = |s: &StoredSymbol| {
+        let body =
+            pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());
+        pointer::clip(&body, LINE_CHARS).into_owned()
+    };
+    // Sorted code first, so with one code definition beside tests it is the first.
+    let one = found.len() == 1 || found.iter().filter(|(f, _)| f.kind == "code").count() == 1;
+    match found.first() {
+        None => Ok(None),
+        Some((f, s)) if one => {
+            let mut r = load(v, f, s.start, s.end, "", None, budget)?;
+            r.body = body(s);
+            Ok(Some(Found::Lines(r)))
+        }
+        _ => {
+            let n = found.len();
+            let mut text = if n > CHOICES {
+                format!("{word} has {n} definitions, the first {CHOICES}:")
+            } else {
+                format!("{word} has {n} definitions:")
+            };
+            for (f, s) in found.iter().take(CHOICES) {
+                text.push('\n');
+                text.push_str(&pointer::format(&f.path, s.start, s.end, &body(s), &f.hash));
+            }
+            Ok(Some(Found::Choices(text)))
+        }
+    }
+}
 
 /// Resolves the pointer or symbol against the caller's current file and loads its text.
 fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
@@ -228,7 +376,7 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
         v.files
             .iter()
             .find(|f| f.path == path)
-            .ok_or_else(|| NotAFile(path.to_string()).into())
+            .ok_or_else(|| NotAFile(path.to_string(), None).into())
     };
 
     let listed = |path: &str| tidy(path).is_some_and(|p| v.files.iter().any(|f| f.path == p));
@@ -631,6 +779,7 @@ fn load(
         more,
         budget,
         text,
+        body: String::new(),
     })
 }
 
@@ -640,7 +789,7 @@ impl Resolved {
         let f = &self.file;
         format!(
             "{}{}",
-            pointer::format(&f.path, self.start, self.end, "", &f.hash),
+            pointer::format(&f.path, self.start, self.end, &self.body, &f.hash),
             self.note
         )
     }
