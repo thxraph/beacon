@@ -2,15 +2,16 @@
 
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::index::md::is_markdown;
-use crate::locate::worktree;
+use crate::locate::{self, Exact, LINE_CHARS, worktree};
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
-use crate::store::{self, File, Store};
+use crate::store::{self, File, Store, StoredSymbol};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
-/// A pointer line or `path:start-end[ [hash]]`; a path, read whole; `path#symbol`; or, with
-/// `symbol`, a path.
+/// A pointer line or `path:start-end[ [hash]]`; a path, read whole; `path#symbol`; with
+/// `symbol`, a path; or a symbol name alone (decision 0076).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Target {
     pub target: String,
@@ -21,7 +22,10 @@ pub struct Target {
 }
 
 pub fn read(store: &Store, checkout: &Checkout, repo: &Repo, t: &Target) -> Result<String> {
-    Ok(resolve(&open(store, checkout)?, repo, t)?.render().0)
+    Ok(match answer(&open(store, checkout)?, repo, t)?.0 {
+        Found::Lines(r) => r.render().0,
+        Found::Choices(text) => text,
+    })
 }
 
 /// What one `read` call works on, opened once: the worktree's row and files, and one reader.
@@ -116,16 +120,19 @@ pub fn read_many(
     let mut items = req.items()?;
     let view = open(store, checkout)?;
     let per = repo.budget();
-    let mut note = |e: &anyhow::Error| {
-        if let Some(NotAFile(path)) = e.downcast_ref() {
-            missed.push(path.clone());
-        }
+    let note = |e: &anyhow::Error| {
+        e.downcast_ref::<NotAFile>()
+            .map(|NotAFile(path, _)| path.clone())
     };
     if items.len() == 1 {
         let mut t = items.remove(0);
         t.budget = Some(crate::budget::capped(req.budget.unwrap_or(per), req.cap));
-        let r = resolve(&view, repo, &t).inspect_err(&mut note)?;
-        return Ok((serve(&r), r.text.len()));
+        let (found, also) = answer(&view, repo, &t).inspect_err(|e| missed.extend(note(e)))?;
+        missed.extend(also);
+        return Ok(match found {
+            Found::Lines(r) => (serve(&r), r.text.len()),
+            Found::Choices(text) => (text, 0),
+        });
     }
     let budget = crate::budget::capped(
         req.budget
@@ -139,13 +146,18 @@ pub fn read_many(
         let sep = if i == 0 { "" } else { "\n\n" };
         let left = budget.saturating_sub((out.len() + sep.len()).div_ceil(4));
         t.budget = Some(left);
-        let piece = match resolve(&view, repo, &t) {
+        let piece = match answer(&view, repo, &t) {
             Err(e) => {
-                note(&e);
+                missed.extend(note(&e));
                 format!("{e:#}").replace('\n', " ")
             }
-            Ok(r) => {
-                if i > 0 && r.least() > left {
+            Ok((found, also)) => {
+                missed.extend(also);
+                let least = match &found {
+                    Found::Lines(r) => r.least(),
+                    Found::Choices(text) => text.len().div_ceil(4),
+                };
+                if i > 0 && least > left {
                     // At most ten names, so the line stays inside the room an MCP answer has
                     // past its budget (second look LL2).
                     let left_out = items.len() - i;
@@ -160,11 +172,16 @@ pub fn read_many(
                     ));
                     break;
                 }
-                if !files.contains(&r.file.path) {
-                    files.push(r.file.path.clone());
-                    bytes += r.text.len();
+                match found {
+                    Found::Lines(r) => {
+                        if !files.contains(&r.file.path) {
+                            files.push(r.file.path.clone());
+                            bytes += r.text.len();
+                        }
+                        serve(&r)
+                    }
+                    Found::Choices(text) => text,
                 }
-                serve(&r)
             }
         };
         out.push_str(sep);
@@ -193,24 +210,200 @@ pub struct Resolved {
     more: Option<String>,
     budget: usize,
     text: String,
+    /// The header's body, as `locate` prints it: the symbol's, when it was read by its name
+    /// alone; else empty.
+    body: String,
+}
+
+/// What one target resolves to: lines to serve, or, for a symbol name with several
+/// definitions, the line saying so and their pointers (decision 0076).
+enum Found {
+    Lines(Resolved),
+    Choices(String),
 }
 
 /// What `read` says after the path of a target that is not in the worktree's view.
 const NOT_A_FILE: &str = "is not a file in this worktree";
 
 /// The error of a target whose repo-relative path the view does not hold: `<path>`
-/// [`NOT_A_FILE`]. Typed, so `read_many` can tell which paths it missed and `failure::kind`
-/// its kind.
+/// [`NOT_A_FILE`], with a second line when the target, read as a symbol name, named none
+/// either. Typed, so `read_many` can tell which paths it missed and `failure::kind` its kind.
 #[derive(Debug)]
-pub(crate) struct NotAFile(pub(crate) String);
+pub(crate) struct NotAFile(pub(crate) String, pub(crate) Option<String>);
 
 impl std::fmt::Display for NotAFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {NOT_A_FILE}", self.0)
+        write!(f, "{} {NOT_A_FILE}", self.0)?;
+        match &self.1 {
+            Some(name) => write!(f, "\nno symbol is named {name} either"),
+            None => Ok(()),
+        }
     }
 }
 
 impl std::error::Error for NotAFile {}
+
+/// Most definitions a name with several lists.
+const CHOICES: usize = 10;
+
+/// A target resolved as [`resolve`] does; one that names no file of the view and looks like a
+/// symbol name ([`symbol_name`]) is looked up by that name (decision 0076). With the path such
+/// a target missed, so `read`'s walk still finds an untracked file of that name made since the
+/// last walk (audit 39 F3).
+fn answer(v: &View, repo: &Repo, t: &Target) -> Result<(Found, Option<String>)> {
+    let e = match resolve(v, repo, t) {
+        Ok(r) => return Ok((Found::Lines(r), None)),
+        Err(e) => e,
+    };
+    let Some(NotAFile(path, _)) = e.downcast_ref::<NotAFile>() else {
+        return Err(e);
+    };
+    // A trailing `()`, which `locate` strips too.
+    let word = t.target.trim();
+    let word = word.strip_suffix("()").unwrap_or(word);
+    let Some(exact) = t
+        .symbol
+        .is_none()
+        .then(|| symbol_name(word, &v.files))
+        .flatten()
+    else {
+        return Err(e);
+    };
+    let budget = t.budget.unwrap_or(repo.budget());
+    match by_name(v, repo, &exact, word, budget)? {
+        Some(found) => Ok((found, Some(path.clone()))),
+        None => Err(NotAFile(path.clone(), Some(word.to_string())).into()),
+    }
+}
+
+/// `word` as a symbol name: an identifier, or a qualified name as `locate` reads one
+/// (`Cart.total`, `Cart::total`, `cart.Cart.total`; `locate::exact_of`, so a word a path of the
+/// view holds, such as `cart.ts`, is none), each part an identifier. A word holding `\` is a
+/// path, never a name (audit 39 F1).
+fn symbol_name(word: &str, files: &[File]) -> Option<Exact> {
+    if word.contains('\\') {
+        return None;
+    }
+    let ident = |s: &str| {
+        s.chars().next().is_some_and(|c| !c.is_ascii_digit())
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    };
+    if ident(word) {
+        return Some((None, word.to_string()));
+    }
+    // A `#` that starts the name is part of it (`P.#secret`).
+    let q = locate::qualified(word)?;
+    if !q
+        .parts
+        .iter()
+        .all(|p| ident(p.strip_prefix('#').unwrap_or(p)))
+    {
+        return None;
+    }
+    locate::exact_of(word, files).map(|(exact, _)| exact)
+}
+
+/// The module a file's top-level symbols are named under (`util::parse_it`, `models.User`):
+/// its file name without the extension, or, for `mod.rs`, `__init__.py` and `index.*`, its
+/// folder's name.
+pub(crate) fn module_name(path: &str) -> Option<&str> {
+    let (folder, file) = path
+        .rsplit_once('/')
+        .map_or((None, path), |(d, f)| (Some(d), f));
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    if file == "mod.rs" || file == "__init__.py" || stem == "index" {
+        folder.map(|d| d.rsplit('/').next().unwrap_or(d))
+    } else {
+        Some(stem)
+    }
+}
+
+/// The symbols of the view's code and test files named `name`: for a qualified name, those
+/// whose parent is `parent`, else, when none has it, the top-level ones of a file whose module
+/// ([`module_name`]) it is; and the symbols whose whole name is `word` (a Shell function
+/// `log::info`). Code before tests, then `locate`'s tie order. One, or one in code beside tests,
+/// is read as `path#symbol` reads it, with its pointer line as the header; several answer a line
+/// counting them and the first [`CHOICES`] pointers; none is `None`.
+fn by_name(
+    v: &View,
+    repo: &Repo,
+    (parent, name): &Exact,
+    word: &str,
+    budget: usize,
+) -> Result<Option<Found>> {
+    let rows = store::symbols_named(v.store, name)?;
+    let whole = if word != name {
+        store::symbols_named(v.store, word)?
+    } else {
+        Vec::new()
+    };
+    if rows.is_empty() && whole.is_empty() {
+        return Ok(None);
+    }
+    // Only the files holding one of the rows' blobs (audit 39 F6).
+    let blobs: HashSet<i64> = rows.iter().chain(&whole).map(|s| s.blob_id).collect();
+    let mut files: HashMap<i64, Vec<&File>> = HashMap::new();
+    for f in v.files.iter().filter(|f| blobs.contains(&f.blob_id)) {
+        if locate::visible(f, repo, "code") || locate::visible(f, repo, "test") {
+            files.entry(f.blob_id).or_default().push(f);
+        }
+    }
+    let with_files = |rows: Vec<StoredSymbol>| {
+        let mut out: Vec<(&File, StoredSymbol)> = Vec::new();
+        for s in rows {
+            for &f in files.get(&s.blob_id).into_iter().flatten() {
+                out.push((f, s.clone()));
+            }
+        }
+        out
+    };
+    let mut found = with_files(rows);
+    let whole = with_files(whole);
+    if let Some(p) = parent {
+        // A module-qualified name only when no symbol has the parent (audit 39 F2) and none's
+        // whole name is the word (N3: `log::info` beside an `info` in `log.sh`).
+        let has = found.iter().any(|(_, s)| s.parent.as_ref() == Some(p));
+        let module = !has && whole.is_empty();
+        found.retain(|(f, s)| {
+            if has {
+                s.parent.as_ref() == Some(p)
+            } else {
+                module && s.parent.is_none() && module_name(&f.path) == Some(p.as_str())
+            }
+        });
+    }
+    found.extend(whole);
+    let found = locate::rank_definitions(found, |f| i32::from(f.kind == "code"));
+    let body = |s: &StoredSymbol| {
+        let body =
+            pointer::symbol_body(&s.signature, &s.name, s.parent.as_deref(), s.doc.as_deref());
+        pointer::clip(&body, LINE_CHARS).into_owned()
+    };
+    // Sorted code first, so with one code definition beside tests it is the first.
+    let one = found.len() == 1 || found.iter().filter(|(f, _)| f.kind == "code").count() == 1;
+    match found.first() {
+        None => Ok(None),
+        Some((f, s)) if one => {
+            let mut r = load(v, f, s.start, s.end, "", None, budget)?;
+            r.body = body(s);
+            Ok(Some(Found::Lines(r)))
+        }
+        _ => {
+            let n = found.len();
+            let mut text = if n > CHOICES {
+                format!("{word} has {n} definitions, the first {CHOICES}:")
+            } else {
+                format!("{word} has {n} definitions:")
+            };
+            for (f, s) in found.iter().take(CHOICES) {
+                text.push('\n');
+                text.push_str(&pointer::format(&f.path, s.start, s.end, &body(s), &f.hash));
+            }
+            Ok(Some(Found::Choices(text)))
+        }
+    }
+}
 
 /// Resolves the pointer or symbol against the caller's current file and loads its text.
 fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
@@ -228,7 +421,7 @@ fn resolve(v: &View, repo: &Repo, t: &Target) -> Result<Resolved> {
         v.files
             .iter()
             .find(|f| f.path == path)
-            .ok_or_else(|| NotAFile(path.to_string()).into())
+            .ok_or_else(|| NotAFile(path.to_string(), None).into())
     };
 
     let listed = |path: &str| tidy(path).is_some_and(|p| v.files.iter().any(|f| f.path == p));
@@ -339,8 +532,7 @@ fn whole(path: &str) -> Pointer {
 /// system resolves it (an 8.3 short name, a junction: second look F5); a share is not, since
 /// resolving it can wait on the network.
 pub(crate) fn relative(root: &str, target: &str) -> Result<Option<String>> {
-    let t = target.trim();
-    let (loc, rest) = t.split_at(t.find("  ").unwrap_or(t.len()));
+    let (loc, rest) = location(target.trim());
     let Some(abs) = absolute_form(root, loc) else {
         return Ok(None);
     };
@@ -363,6 +555,22 @@ pub(crate) fn relative(root: &str, target: &str) -> Result<Option<String>> {
         bail!("{abs} is the worktree's root folder, not a file");
     }
     bail!("{abs} is outside this worktree ({root})")
+}
+
+/// A target split where its path ends for the path cleanup: before a Markdown file's heading
+/// (`.md#`, `.mdx#`, `.markdown#`, any case, before the target's first two spaces), which may
+/// hold `/`, `//`, `\` or two spaces and is kept as written (audit 38 W2); else before a pointer
+/// line's two spaces.
+fn location(t: &str) -> (&str, &str) {
+    let place = t.find("  ").unwrap_or(t.len());
+    // Only a heading in the place: a pointer line's body may name a Markdown file too (audit 39
+    // N1).
+    let lower = t[..place].to_ascii_lowercase();
+    let heading = [".md#", ".mdx#", ".markdown#"]
+        .iter()
+        .filter_map(|e| lower.find(e).map(|i| i + e.len() - 1))
+        .min();
+    t.split_at(heading.unwrap_or(place))
 }
 
 /// `loc` as an absolute path with `/` and its `.` and `..` resolved, when it is one (`/...`,
@@ -410,8 +618,7 @@ fn absolute_form(root: &str, loc: &str) -> Option<String> {
 /// `#symbol`, a pointer's signature), which comes second; `None` when the target does not start
 /// with an absolute path. For `caller::by_path` (decision 0044).
 pub(crate) fn absolute_target(root: &str, target: &str) -> Option<(String, String)> {
-    let t = target.trim();
-    let (loc, rest) = t.split_at(t.find("  ").unwrap_or(t.len()));
+    let (loc, rest) = location(target.trim());
     let abs = absolute_form(root, loc)?;
     // The path ends at a `:` or `#` in its last part; a drive's colon is in the first.
     let name = abs.rfind('/').map_or(0, |i| i + 1);
@@ -631,6 +838,7 @@ fn load(
         more,
         budget,
         text,
+        body: String::new(),
     })
 }
 
@@ -640,7 +848,7 @@ impl Resolved {
         let f = &self.file;
         format!(
             "{}{}",
-            pointer::format(&f.path, self.start, self.end, "", &f.hash),
+            pointer::format(&f.path, self.start, self.end, &self.body, &f.hash),
             self.note
         )
     }
@@ -698,5 +906,90 @@ impl Resolved {
             out.push_str(more);
         }
         (out, last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: &str = "C:/shop";
+
+    #[test]
+    fn a_markdown_heading_after_an_absolute_path_is_kept_as_written() {
+        // Audit 38 W2: the heading is not cleaned as a path.
+        for heading in [
+            "#Build / Test",
+            "#Windows/Linux",
+            "#See https://example.org",
+            "#A\\B or C",
+            "#Two  spaces",
+        ] {
+            for path in [
+                "C:/shop/docs/a.md",
+                "C:\\shop\\docs\\a.md",
+                "c:/shop/docs/./a.md",
+            ] {
+                assert_eq!(
+                    relative(ROOT, &format!("{path}{heading}")).unwrap(),
+                    Some(format!("docs/a.md{heading}")),
+                    "{path}{heading}"
+                );
+            }
+            assert_eq!(
+                absolute_target(ROOT, &format!("C:/shop/docs/a.md{heading}")),
+                Some(("C:/shop/docs/a.md".to_string(), heading.to_string())),
+                "{heading}"
+            );
+        }
+        for name in ["A.MD", "a.mdx", "a.Markdown"] {
+            assert_eq!(
+                relative(ROOT, &format!("C:/shop/docs/{name}#x//y")).unwrap(),
+                Some(format!("docs/{name}#x//y"))
+            );
+        }
+    }
+
+    #[test]
+    fn other_absolute_targets_are_split_as_before() {
+        for (target, rel) in [
+            ("C:/shop/src/cart.ts", "src/cart.ts"),
+            ("C:/shop/src/cart.ts#Cart.total", "src/cart.ts#Cart.total"),
+            ("C:/shop/src/c#/cart.ts", "src/c#/cart.ts"),
+            (
+                "C:/shop/src/cart.ts:8-10  Cart.total(): number  [abc1234]",
+                "src/cart.ts:8-10  Cart.total(): number  [abc1234]",
+            ),
+            ("C:\\shop\\docs\\a.md:3-9", "docs/a.md:3-9"),
+        ] {
+            assert_eq!(relative(ROOT, target).unwrap(), Some(rel.to_string()));
+        }
+        // A pointer line whose body names a Markdown heading is split at its two spaces (audit
+        // 39 N1).
+        for (path, rest) in [
+            (
+                "src/x.rs",
+                ":1-3  fn up()  # see a/../docs/b.md#x  [abc1234]",
+            ),
+            (
+                "src/lib.rs",
+                ":9-9  pub fn linked()  # See docs/a.md#Build / Test for how.  [733bf61]",
+            ),
+        ] {
+            let target = format!("C:/shop/{path}{rest}");
+            assert_eq!(
+                relative(ROOT, &target).unwrap(),
+                Some(format!("{path}{rest}"))
+            );
+            assert_eq!(
+                absolute_target(ROOT, &target),
+                Some((format!("C:/shop/{path}"), rest.to_string()))
+            );
+        }
+        assert_eq!(relative(ROOT, "docs/a.md#Build / Test").unwrap(), None);
+        assert_eq!(
+            absolute_target(ROOT, "C:/shop/src/cart.ts#Cart.total"),
+            Some(("C:/shop/src/cart.ts".to_string(), "#Cart.total".to_string()))
+        );
     }
 }

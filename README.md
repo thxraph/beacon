@@ -29,7 +29,7 @@ Six MCP tools. Each has the same command on the command line, so you can see exa
 | Tool | Answers |
 | --- | --- |
 | `locate` | "Where is X" and "how does X work": ranked pointers to symbols, tests or doc sections |
-| `read` | The lines of pointers, several in one call; a whole file by path; a symbol by `path#name` |
+| `read` | The lines of pointers, several in one call; a whole file by path; a symbol by `path#name`, or by its name alone when defined in one place |
 | `pack` | A module's context: its files, public surface, what it needs, its tests, recorded decisions. `--card` gives just the public surface |
 | `schema` | A table's columns, keys, indexes and references, from the repo's schema dump |
 | `impact` | The files that import a file, or the symbols and files that use a symbol, and the tests to run for it; with `--changed`, the same for every symbol the uncommitted change touched |

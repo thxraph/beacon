@@ -1201,6 +1201,265 @@ fn a_plain_path_reads_as_the_pointer_to_its_whole_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// --- read by a symbol name alone (decision 0076) ---
+
+#[test]
+fn a_symbol_name_alone_reads_its_one_definition_or_lists_several() {
+    let price = "export function price(): number {\n  return 1;\n}\n";
+    let mut files = vec![
+        ("src/cart.ts", CART.to_string()),
+        ("src/a.ts", price.to_string()),
+        ("src/b.ts", price.to_string()),
+        ("tests/price.test.ts", price.to_string()),
+        (
+            "tests/cart.test.ts",
+            "export function emptyCart(): void {}\n".to_string(),
+        ),
+        ("src/doc.ts", "export class README {}\n".to_string()),
+        ("README", "shop\n".to_string()),
+        ("Makefile", "all:\n\techo shop\n".to_string()),
+    ];
+    let many: Vec<String> = (0..12).map(|i| format!("src/m{i:02}.ts")).collect();
+    for path in &many {
+        files.push((
+            path.as_str(),
+            "export function many(): void {}\n".to_string(),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let (dir, repo) = setup("by_name", &refs);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    // The answer of `path#symbol` with `locate`'s pointer line as its header.
+    let with_header = |by_symbol: &str, header: &str| {
+        let (_, rest) = by_symbol.split_once('\n').unwrap();
+        format!("{header}\n{rest}")
+    };
+
+    // One definition in code beside one in a test file: the code one, headed by its pointer.
+    let one = read_target(&store, &c, "emptyCart").unwrap();
+    let cart = hash7(&repo, "src/cart.ts");
+    assert_eq!(
+        one,
+        with_header(
+            &read_target(&store, &c, "src/cart.ts#emptyCart").unwrap(),
+            &format!("src/cart.ts:13-16  function emptyCart(): Cart  [{cart}]")
+        )
+    );
+
+    // A qualified name, written as `locate` reads one: the header is `locate`'s first line.
+    let total = with_header(
+        &read_target(&store, &c, "src/cart.ts#Cart.total").unwrap(),
+        find(&store, &c, "Cart.total").lines().next().unwrap(),
+    );
+    assert!(
+        total.starts_with("src/cart.ts:8-10  Cart.total(): number  # Sum of the items.  ["),
+        "{total}"
+    );
+    for name in ["Cart.total", "Cart::total", "Cart#total", "cart.Cart.total"] {
+        assert_eq!(read_target(&store, &c, name).unwrap(), total, "{name}");
+    }
+
+    // Several: one line counting them, then their pointers, code before tests.
+    let (a, b, t) = (
+        hash7(&repo, "src/a.ts"),
+        hash7(&repo, "src/b.ts"),
+        hash7(&repo, "tests/price.test.ts"),
+    );
+    let several = format!(
+        "price has 3 definitions:\n\
+         src/a.ts:1-3  function price(): number  [{a}]\n\
+         src/b.ts:1-3  function price(): number  [{b}]\n\
+         tests/price.test.ts:1-3  function price(): number  [{t}]"
+    );
+    assert_eq!(read_target(&store, &c, "price").unwrap(), several);
+    // At most ten pointers.
+    let out = read_target(&store, &c, "many").unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "many has 12 definitions, the first 10:");
+    assert_eq!(lines.len(), 11, "{out}");
+    assert!(lines[1].starts_with("src/m00.ts:1-1  "), "{out}");
+
+    // None: the error of a missing path, and one line saying no symbol has the name.
+    assert_eq!(
+        read_target(&store, &c, "Nowhere").unwrap_err().to_string(),
+        "Nowhere is not a file in this worktree\nno symbol is named Nowhere either"
+    );
+    // A word a path of the view holds stays a path, and so does a path with a folder.
+    for target in ["cart.ts", "src/nowhere.ts"] {
+        assert_eq!(
+            read_target(&store, &c, target).unwrap_err().to_string(),
+            format!("{target} is not a file in this worktree")
+        );
+    }
+
+    // A file whose name looks like an identifier is still read as the file, even when a
+    // symbol has that name.
+    let readme = read_target(&store, &c, "README").unwrap();
+    assert_eq!(
+        readme,
+        format!("README:1-1  [{}]\nshop", hash7(&repo, "README"))
+    );
+    let make = read_target(&store, &c, "Makefile").unwrap();
+    assert!(make.starts_with("Makefile:1-2  ["), "{make}");
+
+    // Among several targets: each answers in its place; the list and a miss count no bytes.
+    let mut missed = Vec::new();
+    let (out, bytes) = read_many(
+        &store,
+        &c,
+        &Repo::default(),
+        &targets(&["emptyCart", "price", "Nowhere"]),
+        &mut missed,
+        |r| r.render().0,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "{one}\n\n{several}\n\nNowhere is not a file in this worktree no symbol is named \
+             Nowhere either"
+        )
+    );
+    assert_eq!(bytes, CART.len());
+    // A target answered by name is missed as a path too, so an untracked file of that name
+    // made since the last walk is still found (audit 39 F3).
+    assert_eq!(missed, ["emptyCart", "price", "Nowhere"]);
+    // A list alone counts no bytes.
+    let (_, bytes) = read_many(
+        &store,
+        &c,
+        &Repo::default(),
+        &targets(&["price"]),
+        &mut Vec::new(),
+        |r| r.render().0,
+    )
+    .unwrap();
+    assert_eq!(bytes, 0);
+}
+
+/// Audit 39: the forms around a symbol name alone (decision 0076).
+#[test]
+fn a_symbol_name_alone_in_its_other_forms() {
+    let (dir, repo) = setup(
+        "by_name_forms",
+        &[
+            ("src/cart.ts", CART),
+            (
+                "src/size.ts",
+                "export function size(): number {\n  return 0;\n}\n\nexport class Box {\n  size(): number {\n    return 1;\n  }\n}\n",
+            ),
+            (
+                "src/Box.ts",
+                "export function size(): number {\n  return 5;\n}\n",
+            ),
+            (
+                "tests/fixture.test.ts",
+                "export function fixture(): void {}\nexport function helper(): void {}\n",
+            ),
+            ("tests/other.test.ts", "export function helper(): void {}\n"),
+            ("src/util.rs", "pub fn parse_it() -> u32 {\n    1\n}\n"),
+            ("src/shop/mod.rs", "pub fn open_it() {}\n"),
+            (
+                "app/models.py",
+                "class User:\n    pass\n\n\ndef load_all():\n    return []\n",
+            ),
+            (
+                "web/widgets/index.ts",
+                "export function make(): number {\n  return 2;\n}\n",
+            ),
+            (
+                "scripts/log.sh",
+                "log::info() {\n  echo \"$1\"\n}\n\ninfo() {\n  echo \"$1\"\n}\n",
+            ),
+            ("src/w.ts", "export function widget(): void {}\n"),
+            ("widget/a.ts", "export const a = 1;\n"),
+        ],
+    );
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let read_ok = |t: &str| read_target(&store, &c, t).unwrap();
+    let read_err = |t: &str| read_target(&store, &c, t).unwrap_err().to_string();
+
+    // A target with `symbol` is never looked up by name.
+    let with_symbol = Target {
+        target: "emptyCart".into(),
+        symbol: Some("x".into()),
+        budget: None,
+    };
+    assert_eq!(
+        read(&store, &c, &Repo::default(), &with_symbol)
+            .unwrap_err()
+            .to_string(),
+        "emptyCart is not a file in this worktree"
+    );
+    // A parent no symbol has, and no file is named after: none.
+    assert_eq!(
+        read_err("Other.total"),
+        "Other.total is not a file in this worktree\nno symbol is named Other.total either"
+    );
+    // A function and a method of one name: a list; the parent picks the method, and is not
+    // loosened to the top-level `size` of `src/Box.ts` while a method of `Box` has the name.
+    let sizes = read_ok("size");
+    assert!(sizes.starts_with("size has 3 definitions:\n"), "{sizes}");
+    assert!(
+        read_ok("Box.size").starts_with("src/size.ts:6-8  Box.size(): number  ["),
+        "{}",
+        read_ok("Box.size")
+    );
+    // Only in test files: one is read, two are listed.
+    assert!(
+        read_ok("fixture").starts_with("tests/fixture.test.ts:1-1  function fixture(): void  ["),
+        "{}",
+        read_ok("fixture")
+    );
+    assert!(read_ok("helper").starts_with("helper has 2 definitions:\n"));
+    // A target holding `\` is a path, never a name.
+    for (target, path) in [
+        ("src\\emptyCart", "src/emptyCart"),
+        ("nowhere\\emptyCart", "nowhere/emptyCart"),
+    ] {
+        assert_eq!(
+            read_err(target),
+            format!("{path} is not a file in this worktree")
+        );
+    }
+    // A symbol whose whole name holds a separator.
+    // Read alone though `log.sh` also holds a top-level `info`: the module fallback is not
+    // taken while a symbol's whole name is the word (audit 39 N3).
+    let info = read_ok("log::info");
+    assert!(info.starts_with("scripts/log.sh:1-3  "), "{info}");
+    assert!(read_ok("info").starts_with("scripts/log.sh:5-7  "));
+    // A top-level symbol by its module: the file's stem, or the folder of `mod.rs`,
+    // `__init__.py` and `index.*`.
+    for (name, at) in [
+        ("util::parse_it", "src/util.rs:1-3  "),
+        ("shop::open_it", "src/shop/mod.rs:1-1  "),
+        ("models.User", "app/models.py:1-2  "),
+        ("models.load_all", "app/models.py:5-6  "),
+        ("widgets.make", "web/widgets/index.ts:1-3  "),
+    ] {
+        let out = read_ok(name);
+        assert!(out.starts_with(at), "{name}: {out}");
+    }
+    // A folder wins over a name.
+    assert_eq!(read_err("widget"), "widget is a folder, not a file");
+    // A trailing `()` is left out, as `locate` does.
+    assert_eq!(read_ok("emptyCart()"), read_ok("emptyCart"));
+    assert_eq!(read_ok("Cart.total()"), read_ok("Cart.total"));
+    // A list after another target, with too little budget left, is named as left out.
+    let req = Request {
+        targets: Some(vec!["src/cart.ts:2-2".into(), "size".into()]),
+        budget: Some(20),
+        ..Request::default()
+    };
+    let out = read_req(&store, &c, req);
+    assert!(
+        out.ends_with("\n… 1 more left out (budget 20): size"),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_plain_path_with_a_colon_is_a_path_unless_it_parses_as_a_pointer() {
     // Windows cannot hold `:` in a file name: the files live only in git's index, kept out of

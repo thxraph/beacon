@@ -429,6 +429,52 @@ fn read_after_a_walk_keeps_what_earlier_calls_served() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Audit 39 F3: an untracked file made since the last walk, named like a symbol, is read as
+/// the file, not as the symbol (decision 0076).
+#[test]
+fn read_of_a_name_walks_for_an_untracked_file_of_that_name() {
+    let (dir, repo, home) = setup("by-name");
+    let guard = Guard(home.clone());
+    locate(&repo, &home, "alpha");
+    write(&repo, "alpha", "the alpha notes\n");
+    let out = stdout(&beacon(&repo, &home, NEVER, &["read", "alpha"]));
+    assert!(out.starts_with("alpha:1-1  ["), "{out}");
+    assert!(out.contains("the alpha notes"), "{out}");
+    assert!(log(&home).contains("read_walk=1"), "{}", log(&home));
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0076: a read by name is served once per session like `path#symbol`; a list of
+/// definitions is never recorded.
+#[test]
+fn a_read_by_name_is_deduplicated_and_a_list_is_not() {
+    let (dir, repo, home) = setup("by-name-dedup");
+    write(&repo, "src/b.ts", "export function gamma() {}\n");
+    write(&repo, "src/c.ts", "export function gamma() {}\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    let guard = Guard(home.clone());
+    locate(&repo, &home, "alpha");
+    let first = read_in_session(&home, &repo, json!(["alpha"]));
+    assert!(
+        first.starts_with("src/a.ts:1-3  function alpha()"),
+        "{first}"
+    );
+    assert!(first.contains("return 1;"), "{first}");
+    let again = read_in_session(&home, &repo, json!(["alpha"]));
+    assert!(again.contains("already served"), "{again}");
+    assert!(!again.contains("return 1;"), "{again}");
+    for _ in 0..2 {
+        let list = read_in_session(&home, &repo, json!(["gamma"]));
+        assert!(list.starts_with("gamma has 2 definitions:\n"), "{list}");
+    }
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn read_of_a_path_not_on_disk_does_not_walk() {
     let (dir, repo, home) = setup("missing");

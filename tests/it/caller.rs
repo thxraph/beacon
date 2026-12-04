@@ -539,6 +539,33 @@ fn an_absolute_path_in_another_worktree_is_answered_from_it() {
     );
 }
 
+/// Audit 38 W2: a Markdown section by an absolute path in another worktree, its heading holding
+/// `/` and `//`, is read there as written.
+#[test]
+fn an_absolute_markdown_path_with_a_heading_in_another_worktree() {
+    let (_dir, repo, wts, home) = setup("md-heading", &["agent-a"]);
+    let _guard = Guard(home.clone());
+    write(
+        &wts[0],
+        "docs/a.md",
+        "# Guide\n\n## Build / Test\n\nrun the checks\n\n## See https://example.org\n\nthe site\n",
+    );
+    let mut mcp = Mcp::start(&repo, &home, "s9");
+    let a = root(&wts[0]) + "/docs/a.md";
+    let (text, failed) = mcp.call("read", json!({"target": format!("{a}#Build / Test")}));
+    assert!(!failed, "{text}");
+    let text = from(&text, &wts[0]);
+    assert!(text.starts_with("docs/a.md:3-6  ["), "{text}");
+    assert!(text.contains("run the checks"), "{text}");
+    assert!(!text.contains("the site"), "{text}");
+    let (text, failed) = mcp.call(
+        "read",
+        json!({"target": format!("{a}#See https://example.org")}),
+    );
+    assert!(!failed, "{text}");
+    assert!(from(&text, &wts[0]).contains("the site"), "{text}");
+}
+
 /// Audit 7 K8: a share path is never looked at (that can wait on the network) and moves
 /// nothing; this machine's administrative share is read as its drive, as `read` reads it.
 #[test]

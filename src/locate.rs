@@ -207,7 +207,7 @@ pub fn qualified(word: &str) -> Option<Qualified<'_>> {
 /// stay one word, which the text stage looks for as written), or its parts give no term. When
 /// the parts give no term of 3 or more characters (`Db.id`, `fs::rm`, `v1.x`), the word, lower
 /// case, is a term too, so the text stage still looks for it as written (audit 14 Q1).
-fn exact_of(text: &str, all: &[File]) -> Option<(Exact, Vec<String>)> {
+pub(crate) fn exact_of(text: &str, all: &[File]) -> Option<(Exact, Vec<String>)> {
     let word = one_word(text.trim());
     let q = qualified(word)?;
     if q.parts
@@ -489,6 +489,26 @@ pub(crate) fn by_rank(a: (i32, bool, &File, usize), b: (i32, bool, &File, usize)
         .then(fa.path.len().cmp(&fb.path.len()))
         .then(fa.path.cmp(&fb.path))
         .then(la.cmp(&lb))
+}
+
+/// Definitions of one name, each a symbol with a file holding its blob, in the order stage 1
+/// gives exact names: higher `score` first, then [`by_rank`]; one per path and start line. The
+/// pre-tool hook's notes and `read` by name share it.
+pub(crate) fn rank_definitions(
+    found: Vec<(&File, StoredSymbol)>,
+    score: impl Fn(&File) -> i32,
+) -> Vec<(&File, StoredSymbol)> {
+    let mut hits: Vec<(i32, &File, StoredSymbol)> =
+        found.into_iter().map(|(f, s)| (score(f), f, s)).collect();
+    hits.sort_by(|(sa, fa, a), (sb, fb, b)| {
+        by_rank(
+            (*sa, a.exported, fa, a.start),
+            (*sb, b.exported, fb, b.start),
+        )
+    });
+    let mut kept = HashSet::new();
+    hits.retain(|(_, f, s)| kept.insert((f.path.as_str(), s.start)));
+    hits.into_iter().map(|(_, f, s)| (f, s)).collect()
 }
 
 /// English question and function words left out of a query's terms when another term remains.

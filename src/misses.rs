@@ -535,12 +535,20 @@ fn touch_of(tool: &str, input: &Value) -> Option<Touch> {
 
 /// Whether a touch reaches a file the answer named: a path or command line that names one of
 /// its paths, or a `read` target whose path is one of them or, for a target that is not a path,
-/// that is a name in its pointer lines.
-fn follows(t: &Touch, paths: &[String], names: &HashSet<String>) -> bool {
+/// that is a name in its pointer lines (`lines`; for a qualified name, [`qualified_line`]).
+fn follows(
+    t: &Touch,
+    paths: &[String],
+    names: &HashSet<String>,
+    lines: &[(String, Vec<String>)],
+) -> bool {
     let named = |s: &str| paths.iter().any(|p| names_path(s, p));
     match t {
         Touch::Text(s) => named(s),
         Touch::Targets(ts) => ts.iter().any(|t| {
+            if let Some(q) = qualified_target(t, |p| paths.iter().any(|q| q == p)) {
+                return qualified_line(&q, lines).is_some();
+            }
             let t = t.replace('\\', "/");
             if t.contains(['/', ':', '#']) || paths.contains(&t) {
                 let path = t.split('#').next().unwrap_or("");
@@ -553,6 +561,62 @@ fn follows(t: &Touch, paths: &[String], names: &HashSet<String>) -> bool {
             }
         }),
     }
+}
+
+/// A `read` target that names a symbol by a qualified name (decision 0076), lower case.
+struct QualifiedTarget {
+    /// As the names of pointer lines hold it: `parent.name`, or `name` without a parent.
+    key: String,
+    parent: Option<String>,
+    name: String,
+    /// The target as written (`log::info`).
+    written: String,
+}
+
+/// The target `t` as a qualified name (`Cart::total`, `Cart#total`, `Cart->total`,
+/// `Cart.total`, `util::parse_it`, `log::info`). `None` for a pointer, `path:N`, a target holding
+/// `/` or `\` (a path, as `read` takes it), one that is a file or whose part before `#` is
+/// (`is_file`), and a word that is no qualified name.
+fn qualified_target(t: &str, is_file: impl Fn(&str) -> bool) -> Option<QualifiedTarget> {
+    let t = t.trim();
+    let single_colon = t.replace("::", "").contains(':');
+    if t.contains(['/', '\\']) || single_colon || crate::pointer::parse(t).is_ok() {
+        return None;
+    }
+    if is_file(t) || is_file(t.split('#').next().unwrap_or(t)) {
+        return None;
+    }
+    let q = crate::locate::qualified(t)?;
+    let key = match q.parent {
+        Some(p) => format!("{p}.{}", q.name),
+        None => q.name.to_string(),
+    };
+    Some(QualifiedTarget {
+        key: key.to_lowercase(),
+        parent: q.parent.map(str::to_lowercase),
+        name: q.name.to_lowercase(),
+        written: t.to_lowercase(),
+    })
+}
+
+/// The file of the first pointer line a qualified `read` target names: one whose names hold
+/// `parent.name`; else one whose signature starts with the target as written (`log::info(`), or
+/// whose names hold `name` and whose file's module is the parent (`util::parse_it` over
+/// `src/util.rs`; `read::module_name`), as `read` finds them (audit 39 N2).
+fn qualified_line<'l>(q: &QualifiedTarget, lines: &'l [(String, Vec<String>)]) -> Option<&'l str> {
+    let holds = |names: &[String], n: &str| names.iter().any(|x| x == n);
+    lines
+        .iter()
+        .find(|(_, names)| holds(names, &q.key))
+        .or_else(|| {
+            lines.iter().find(|(path, names)| {
+                holds(names, &q.written)
+                    || q.parent.as_deref().is_some_and(|p| {
+                        holds(names, &q.name) && crate::read::module_name(path) == Some(p)
+                    })
+            })
+        })
+        .map(|(path, _)| path.as_str())
 }
 
 /// Whether `text` holds `path` as a whole path: not inside a longer file or folder name, so
@@ -569,23 +633,18 @@ fn names_path(text: &str, path: &str) -> bool {
     })
 }
 
-/// The files a `locate` answer names (lower case) and the names in its pointer lines: the
-/// words of each signature before its parameters, type or value (`function cartTotal`,
-/// `Cart.total` and `total`), lower case; not the path, the parameters, the doc or the hash.
-#[cfg(test)]
-fn answer_of(text: &str) -> (Vec<String>, HashSet<String>) {
-    let lines = pointer_lines(text);
-    split_answer(&lines)
-}
-
-/// The paths and the names of an answer's pointer lines, as `answer_of` gives them.
+/// The files an answer's pointer lines name (lower case) and the names in them: the words of
+/// each signature before its parameters, type or value (`function cartTotal`, `Cart.total` and
+/// `total`), lower case; not the path, the parameters, the doc or the hash.
 fn split_answer(lines: &[(String, Vec<String>)]) -> (Vec<String>, HashSet<String>) {
     let paths = lines.iter().map(|(p, _)| p.clone()).collect();
     let names = lines.iter().flat_map(|(_, n)| n.iter().cloned()).collect();
     (paths, names)
 }
 
-/// Each pointer line of an answer, in order: its file (lower case) and the names in it.
+/// Each pointer line of an answer, in order: its file (lower case) and the names in it, with
+/// the signature before its `(` when that holds no whitespace (`log::info`), so a `read` of the
+/// name as written follows it.
 pub(crate) fn pointer_lines(text: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -603,6 +662,12 @@ pub(crate) fn pointer_lines(text: &str) -> Vec<(String, Vec<String>)> {
                 let w = w.to_lowercase();
                 names.extend(w.split('.').filter(|p| !p.is_empty()).map(str::to_string));
                 names.push(w);
+            }
+            if let Some((sig, _)) = body.split_once('(') {
+                let sig = sig.trim().to_lowercase();
+                if !sig.is_empty() && !sig.contains(char::is_whitespace) && !names.contains(&sig) {
+                    names.push(sig);
+                }
             }
         }
         out.push((p.path.to_lowercase(), names));
@@ -647,6 +712,9 @@ fn touched_file(
                 .find_map(|a| repo.file_at(&crate::rules::absolute(&base, a), cwd))
         }),
         Touch::Targets(ts) => ts.iter().find_map(|t| {
+            if let Some(q) = qualified_target(t, |p| repo.known.contains(p)) {
+                return qualified_line(&q, lines).map(str::to_string);
+            }
             let t = t.replace('\\', "/");
             if t.contains(['/', ':', '#']) || repo.known.contains(&t) {
                 let path = t.split('#').next().unwrap_or("");
@@ -1143,7 +1211,11 @@ fn follow(run: &mut Run, p: &Pending, next: Option<String>, repeated: bool) {
     }
     let f = &mut run.repos[p.repo];
     f.locate_with_pointers += 1;
-    if !p.touches.iter().any(|(t, _)| follows(t, &paths, &names)) {
+    if !p
+        .touches
+        .iter()
+        .any(|(t, _)| follows(t, &paths, &names, lines))
+    {
         f.locate_not_followed += 1;
     }
 }
@@ -2050,10 +2122,11 @@ mod tests {
 
     #[test]
     fn follow_check() {
-        let (paths, names) = answer_of(
+        let lines = pointer_lines(
             "modules: web\nsrc/a.ts:1-3  function cartTotal(items: number[])  [abc1234]\n\
              src/c.ts:4-9  Cart.total(): number  # The sum.  [abc1234]\nnot a pointer",
         );
+        let (paths, names) = split_answer(&lines);
         assert_eq!(paths, vec!["src/a.ts", "src/c.ts"]);
         for name in ["carttotal", "cart.total", "total"] {
             assert!(names.contains(name), "{name}: {names:?}");
@@ -2062,19 +2135,84 @@ mod tests {
             assert!(!names.contains(word), "{word}: {names:?}");
         }
         let text = |s: &str| Touch::Text(s.to_string());
-        assert!(follows(&text("d:/r/src/a.ts"), &paths, &names));
-        assert!(follows(&text("sed -n 1,3p src/a.ts"), &paths, &names));
-        assert!(!follows(&text("d:/r/src/b.ts"), &paths, &names));
-        assert!(!follows(&text("d:/r/legacy-src/a.tsx"), &paths, &names));
-        assert!(!follows(&text("cat src/a.ts.bak"), &paths, &names));
+        assert!(follows(&text("d:/r/src/a.ts"), &paths, &names, &lines));
+        assert!(follows(
+            &text("sed -n 1,3p src/a.ts"),
+            &paths,
+            &names,
+            &lines
+        ));
+        assert!(!follows(&text("d:/r/src/b.ts"), &paths, &names, &lines));
+        assert!(!follows(
+            &text("d:/r/legacy-src/a.tsx"),
+            &paths,
+            &names,
+            &lines
+        ));
+        assert!(!follows(&text("cat src/a.ts.bak"), &paths, &names, &lines));
         let targets = |t: &[&str]| Touch::Targets(t.iter().map(|s| s.to_string()).collect());
-        assert!(follows(&targets(&["carttotal"]), &paths, &names));
-        assert!(follows(&targets(&["cart.total"]), &paths, &names));
-        assert!(follows(&targets(&["src/a.ts#carttotal"]), &paths, &names));
-        assert!(follows(&targets(&["src/c.ts:4-9"]), &paths, &names));
-        assert!(!follows(&targets(&["other"]), &paths, &names));
-        assert!(!follows(&targets(&["src/other.ts"]), &paths, &names));
-        assert!(!follows(&targets(&["src/b.ts#carttotal"]), &paths, &names));
-        assert!(!follows(&targets(&["items"]), &paths, &names));
+        assert!(follows(&targets(&["carttotal"]), &paths, &names, &lines));
+        assert!(follows(&targets(&["cart.total"]), &paths, &names, &lines));
+        assert!(follows(
+            &targets(&["src/a.ts#carttotal"]),
+            &paths,
+            &names,
+            &lines
+        ));
+        assert!(follows(&targets(&["src/c.ts:4-9"]), &paths, &names, &lines));
+        assert!(!follows(&targets(&["other"]), &paths, &names, &lines));
+        assert!(!follows(
+            &targets(&["src/other.ts"]),
+            &paths,
+            &names,
+            &lines
+        ));
+        assert!(!follows(
+            &targets(&["src/b.ts#carttotal"]),
+            &paths,
+            &names,
+            &lines
+        ));
+        assert!(!follows(&targets(&["items"]), &paths, &names, &lines));
+        // Qualified names in every form `read` takes (decision 0076, audit 39 WO-2).
+        for name in ["cart::total", "cart#total", "cart->total", "Cart::total"] {
+            assert!(follows(&targets(&[name]), &paths, &names, &lines), "{name}");
+        }
+        for name in ["other::total", "other#total", "cart\\total", "src/c.ts:4"] {
+            let followed = follows(&targets(&[name]), &paths, &names, &lines);
+            assert_eq!(followed, name == "src/c.ts:4", "{name}");
+        }
+        let repo = Tracked {
+            name: "r".into(),
+            common_dir: "d:/r/.git".into(),
+            roots: vec!["d:/r".into()],
+            synced: Vec::new(),
+            indexed: true,
+            files: HashMap::new(),
+            known: ["src/a.ts".to_string(), "src/c.ts".to_string()]
+                .into_iter()
+                .collect(),
+        };
+        let touched = |t: &str| touched_file(&targets(&[t]), "d:/r", &repo, &lines);
+        assert_eq!(touched("Cart::total").as_deref(), Some("src/c.ts"));
+        assert_eq!(touched("cart#total").as_deref(), Some("src/c.ts"));
+        assert_eq!(touched("other::total"), None);
+        assert_eq!(touched("src/a.ts#cartTotal").as_deref(), Some("src/a.ts"));
+
+        // A module-qualified name and a whole name, as `read` finds them (audit 39 N2).
+        let lines = pointer_lines(
+            "src/util.rs:1-3  pub fn parse_it() -> u8  [abc1234]\n\
+             scripts/log.sh:2-4  log::info()  [abc1234]",
+        );
+        let (paths, names) = split_answer(&lines);
+        let followed = |t: &str| follows(&targets(&[t]), &paths, &names, &lines);
+        assert!(followed("util::parse_it"));
+        assert!(followed("log::info"));
+        assert!(!followed("other::parse_it"));
+        assert!(!followed("other::info"));
+        let touched = |t: &str| touched_file(&targets(&[t]), "d:/r", &repo, &lines);
+        assert_eq!(touched("util::parse_it").as_deref(), Some("src/util.rs"));
+        assert_eq!(touched("log::info").as_deref(), Some("scripts/log.sh"));
+        assert_eq!(touched("other::parse_it"), None);
     }
 }
