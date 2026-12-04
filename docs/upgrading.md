@@ -106,6 +106,19 @@ Off, no read is held back: a whole read of a large indexed file gets the outline
 
 **The page** answers its views from what it counted while nothing changed, and reads the ledger on the side ([decision 0065](decisions/0065-page-speed.md)): Repos and Activity open in tens of milliseconds instead of seconds. Address, token and bookmarks are unchanged.
 
+## From 0.2.6 to 0.2.7
+
+Nothing to migrate: the state file and the index format are unchanged, so no index rebuilds and `beacon upgrade` copies nothing aside. The address of the page, its token and bookmarks are unchanged.
+
+**What agents get.**
+- **`locate` ranks better**, measured on 14 days of real `locate` calls (MRR 0.552 to 0.571, the file touched next first in 777 calls instead of 734, every repo up): an import or re-export line no longer outranks the definitions it names ([decision 0072](decisions/0072-import-lines-cover-no-names.md)); in docs answers, the sections of a file the query names come first ([decision 0073](decisions/0073-docs-named-file-first.md)); each pointer's body is cut to 160 characters, a docs section keeping its own heading, so more pointers fit the budget ([decision 0074](decisions/0074-pointer-body-cap.md)).
+- **The read gate covers Markdown** ([decision 0048](decisions/0048-read-gate.md), 2026-12-04): the first whole read of an indexed Markdown file over 16 KB is held back with the file's section outline (headings and line ranges) and the way to read a section, and a repeat read of lines the agent already has is held back once; the same read tried again goes ahead. An agent told to read a large `CLAUDE.md` or spec whole loses one turn the first time. `beacon repo read-gate off <folder>` or `[hooks] read_gate = false` turns it off, as for code.
+- **`read` takes a symbol name** ([decision 0076](decisions/0076-read-by-symbol-name.md)): `read Cart.total`, `read util::parse_it` or `read emptyCart` reads the definition when the name is defined in one place, and lists the places when there are several. A real file or folder of that name still wins; a target holding `\` is always a path. `read <absolute path>/x.md#<heading>` now works when the heading holds `/` or `\`.
+
+**What you see.**
+- **`beacon ledger` and the page's Activity tab count agents' calls only** ([decision 0030](decisions/0030-stats-read-state-on-the-side.md), 2026-12-03). Calls of `beacon` commands from a shell or a program (such as Dashboard's `--json` callers) are shown apart, with their failed calls, instead of in the totals; the ledger's first line now reads `N calls, M tokens served to agents in the last D days`, and with only such calls in the window `no agent calls recorded` follows it. A program that reads that line sees the new wording. (The 0.2.0 section's "still count in the totals" no longer holds.)
+- No Beacon tool lists every occurrence of a text: measured and not built ([decision 0075](decisions/0075-no-occurrences-tool.md)).
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:
