@@ -529,8 +529,7 @@ fn whole(path: &str) -> Pointer {
 /// system resolves it (an 8.3 short name, a junction: second look F5); a share is not, since
 /// resolving it can wait on the network.
 pub(crate) fn relative(root: &str, target: &str) -> Result<Option<String>> {
-    let t = target.trim();
-    let (loc, rest) = t.split_at(t.find("  ").unwrap_or(t.len()));
+    let (loc, rest) = location(target.trim());
     let Some(abs) = absolute_form(root, loc) else {
         return Ok(None);
     };
@@ -553,6 +552,18 @@ pub(crate) fn relative(root: &str, target: &str) -> Result<Option<String>> {
         bail!("{abs} is the worktree's root folder, not a file");
     }
     bail!("{abs} is outside this worktree ({root})")
+}
+
+/// A target split where its path ends for the path cleanup: before a Markdown file's heading
+/// (`.md#`, `.mdx#`, `.markdown#`, any case), which may hold `/`, `//` or `\` and is kept as
+/// written (audit 38 W2); else before a pointer line's two spaces.
+fn location(t: &str) -> (&str, &str) {
+    let lower = t.to_ascii_lowercase();
+    let heading = [".md#", ".mdx#", ".markdown#"]
+        .iter()
+        .filter_map(|e| lower.find(e).map(|i| i + e.len() - 1))
+        .min();
+    t.split_at(heading.or_else(|| t.find("  ")).unwrap_or(t.len()))
 }
 
 /// `loc` as an absolute path with `/` and its `.` and `..` resolved, when it is one (`/...`,
@@ -600,8 +611,7 @@ fn absolute_form(root: &str, loc: &str) -> Option<String> {
 /// `#symbol`, a pointer's signature), which comes second; `None` when the target does not start
 /// with an absolute path. For `caller::by_path` (decision 0044).
 pub(crate) fn absolute_target(root: &str, target: &str) -> Option<(String, String)> {
-    let t = target.trim();
-    let (loc, rest) = t.split_at(t.find("  ").unwrap_or(t.len()));
+    let (loc, rest) = location(target.trim());
     let abs = absolute_form(root, loc)?;
     // The path ends at a `:` or `#` in its last part; a drive's colon is in the first.
     let name = abs.rfind('/').map_or(0, |i| i + 1);
@@ -889,5 +899,68 @@ impl Resolved {
             out.push_str(more);
         }
         (out, last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: &str = "C:/shop";
+
+    #[test]
+    fn a_markdown_heading_after_an_absolute_path_is_kept_as_written() {
+        // Audit 38 W2: the heading is not cleaned as a path.
+        for heading in [
+            "#Build / Test",
+            "#Windows/Linux",
+            "#See https://example.org",
+            "#A\\B or C",
+            "#Two  spaces",
+        ] {
+            for path in [
+                "C:/shop/docs/a.md",
+                "C:\\shop\\docs\\a.md",
+                "c:/shop/docs/./a.md",
+            ] {
+                assert_eq!(
+                    relative(ROOT, &format!("{path}{heading}")).unwrap(),
+                    Some(format!("docs/a.md{heading}")),
+                    "{path}{heading}"
+                );
+            }
+            assert_eq!(
+                absolute_target(ROOT, &format!("C:/shop/docs/a.md{heading}")),
+                Some(("C:/shop/docs/a.md".to_string(), heading.to_string())),
+                "{heading}"
+            );
+        }
+        for name in ["A.MD", "a.mdx", "a.Markdown"] {
+            assert_eq!(
+                relative(ROOT, &format!("C:/shop/docs/{name}#x//y")).unwrap(),
+                Some(format!("docs/{name}#x//y"))
+            );
+        }
+    }
+
+    #[test]
+    fn other_absolute_targets_are_split_as_before() {
+        for (target, rel) in [
+            ("C:/shop/src/cart.ts", "src/cart.ts"),
+            ("C:/shop/src/cart.ts#Cart.total", "src/cart.ts#Cart.total"),
+            ("C:/shop/src/c#/cart.ts", "src/c#/cart.ts"),
+            (
+                "C:/shop/src/cart.ts:8-10  Cart.total(): number  [abc1234]",
+                "src/cart.ts:8-10  Cart.total(): number  [abc1234]",
+            ),
+            ("C:\\shop\\docs\\a.md:3-9", "docs/a.md:3-9"),
+        ] {
+            assert_eq!(relative(ROOT, target).unwrap(), Some(rel.to_string()));
+        }
+        assert_eq!(relative(ROOT, "docs/a.md#Build / Test").unwrap(), None);
+        assert_eq!(
+            absolute_target(ROOT, "C:/shop/src/cart.ts#Cart.total"),
+            Some(("C:/shop/src/cart.ts".to_string(), "#Cart.total".to_string()))
+        );
     }
 }
