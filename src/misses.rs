@@ -541,6 +541,9 @@ fn follows(t: &Touch, paths: &[String], names: &HashSet<String>) -> bool {
     match t {
         Touch::Text(s) => named(s),
         Touch::Targets(ts) => ts.iter().any(|t| {
+            if let Some(key) = qualified_target(t, |p| paths.iter().any(|q| q == p)) {
+                return names.contains(&key);
+            }
             let t = t.replace('\\', "/");
             if t.contains(['/', ':', '#']) || paths.contains(&t) {
                 let path = t.split('#').next().unwrap_or("");
@@ -553,6 +556,28 @@ fn follows(t: &Touch, paths: &[String], names: &HashSet<String>) -> bool {
             }
         }),
     }
+}
+
+/// A `read` target that names a symbol by a qualified name (`Cart::total`, `Cart#total`,
+/// `Cart->total`, `Cart.total`; decision 0076) as the names of pointer lines hold it, lower
+/// case: `parent.name`, or `name` without a parent. `None` for a pointer, `path:N`, a target
+/// holding `/` or `\` (a path, as `read` takes it), one that is a file or whose part before `#`
+/// is (`is_file`), and a word that is no qualified name.
+fn qualified_target(t: &str, is_file: impl Fn(&str) -> bool) -> Option<String> {
+    let t = t.trim();
+    let single_colon = t.replace("::", "").contains(':');
+    if t.contains(['/', '\\']) || single_colon || crate::pointer::parse(t).is_ok() {
+        return None;
+    }
+    if is_file(t) || is_file(t.split('#').next().unwrap_or(t)) {
+        return None;
+    }
+    let q = crate::locate::qualified(t)?;
+    let key = match q.parent {
+        Some(p) => format!("{p}.{}", q.name),
+        None => q.name.to_string(),
+    };
+    Some(key.to_lowercase())
 }
 
 /// Whether `text` holds `path` as a whole path: not inside a longer file or folder name, so
@@ -647,6 +672,12 @@ fn touched_file(
                 .find_map(|a| repo.file_at(&crate::rules::absolute(&base, a), cwd))
         }),
         Touch::Targets(ts) => ts.iter().find_map(|t| {
+            if let Some(key) = qualified_target(t, |p| repo.known.contains(p)) {
+                return lines
+                    .iter()
+                    .find(|(_, names)| names.contains(&key))
+                    .map(|(p, _)| p.clone());
+            }
             let t = t.replace('\\', "/");
             if t.contains(['/', ':', '#']) || repo.known.contains(&t) {
                 let path = t.split('#').next().unwrap_or("");
@@ -2076,5 +2107,33 @@ mod tests {
         assert!(!follows(&targets(&["src/other.ts"]), &paths, &names));
         assert!(!follows(&targets(&["src/b.ts#carttotal"]), &paths, &names));
         assert!(!follows(&targets(&["items"]), &paths, &names));
+        // Qualified names in every form `read` takes (decision 0076, audit 39 WO-2).
+        for name in ["cart::total", "cart#total", "cart->total", "Cart::total"] {
+            assert!(follows(&targets(&[name]), &paths, &names), "{name}");
+        }
+        for name in ["other::total", "other#total", "cart\\total", "src/c.ts:4"] {
+            let followed = follows(&targets(&[name]), &paths, &names);
+            assert_eq!(followed, name == "src/c.ts:4", "{name}");
+        }
+        let lines = pointer_lines(
+            "src/a.ts:1-3  function cartTotal(items: number[])  [abc1234]\n\
+             src/c.ts:4-9  Cart.total(): number  # The sum.  [abc1234]",
+        );
+        let repo = Tracked {
+            name: "r".into(),
+            common_dir: "d:/r/.git".into(),
+            roots: vec!["d:/r".into()],
+            synced: Vec::new(),
+            indexed: true,
+            files: HashMap::new(),
+            known: ["src/a.ts".to_string(), "src/c.ts".to_string()]
+                .into_iter()
+                .collect(),
+        };
+        let touched = |t: &str| touched_file(&targets(&[t]), "d:/r", &repo, &lines);
+        assert_eq!(touched("Cart::total").as_deref(), Some("src/c.ts"));
+        assert_eq!(touched("cart#total").as_deref(), Some("src/c.ts"));
+        assert_eq!(touched("other::total"), None);
+        assert_eq!(touched("src/a.ts#cartTotal").as_deref(), Some("src/a.ts"));
     }
 }
