@@ -366,6 +366,83 @@ fn the_sections_of_a_file_the_query_names_come_first() {
             "{query}: {out}"
         );
     }
+    // With no kind, the docs that answer when code and tests find nothing put it first too.
+    let query = Query {
+        text: "chapter 12 writing style".to_string(),
+        ..Query::default()
+    };
+    let out = locate(&store, &c, &Repo::default(), &query).unwrap();
+    let mut lines = out.lines();
+    assert_eq!(
+        lines.next(),
+        Some("nothing in code or tests; from docs:"),
+        "{out}"
+    );
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .starts_with("docs/chapters/chapter-12.md:3-5  Chapter > Writing"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0073, audit 37 D1: a word of one character names a stem's part only next to the
+/// stem's other part, so `1-hour … chapter` does not name `chapter-1.md`.
+#[test]
+fn a_short_word_away_from_the_stem_names_no_file() {
+    let (dir, repo) = setup(
+        "short-word",
+        &[
+            (
+                "docs/chapters/chapter-1.md",
+                "# Chapter\n\n## Intro\n\nText.\n",
+            ),
+            (
+                "docs/sessions.md",
+                "# Sessions\n\n## Expiry\n\nA session token expires after a 1-hour idle time, see the chapter on tokens.\n",
+            ),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let out = docs(&store, &c, "session token expiry 1-hour chapter");
+    assert!(
+        out.lines()
+            .next()
+            .unwrap()
+            .starts_with("docs/sessions.md:3-5  Sessions > Expiry"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0073, audit 37 D2: a path in the query names its own file, not every file of that
+/// name.
+#[test]
+fn a_path_names_only_its_own_file() {
+    let index = "# Overview\n\nThe pages of this part.\n";
+    let (dir, repo) = setup(
+        "path-named",
+        &[
+            ("docs/api/index.md", index),
+            ("docs/ops/index.md", index),
+            ("docs/pages/index.md", index),
+        ],
+    );
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    for query in ["docs\\ops\\index.md overview", "docs/ops/index.md overview"] {
+        let out = docs(&store, &c, query);
+        assert!(
+            out.lines()
+                .next()
+                .unwrap()
+                .starts_with("docs/ops/index.md:1-3  Overview"),
+            "{query}: {out}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

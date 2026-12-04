@@ -9,7 +9,7 @@ Agents often name the document they want in a docs query: its file name (`CLAUDE
 
 ## Decision
 
-- **A Markdown file is named by the query** (`docs::names_file`) when a term equals its file name (`claude.md`), its stem (the name up to its first `.`, `install`) or its path, or ends with `/` and its name (`docs/handoff.md`, `\` read as `/`); or when the stem splits, on what is not a letter or digit, into two or more parts that are all words of the query, its text split the same way (`chapter-12` for `chapter 12`, `development-rules` for `development rules`, `chapter-7` for `chapter 7`, `how-to-install` for `how to install`). Terms are those of `locate` (lower case, ends cleaned, stop words and words under two characters dropped); the parts are compared with the query's words instead, so a part of one character or a stop word counts (audit 37, below). The file name is compared ignoring case.
+- **A Markdown file is named by the query** (`docs::names_file`) when a term, with `\` read as `/`, equals its file name (`claude.md`), its stem (the name up to its first `.`, `install`) or its path, ends with `/` and its path (`./docs/handoff.md`, an absolute path), or is what its path ends with after a `/` (`ops/index.md`), so a path names no other file of the same name; or when the stem splits, on what is not a letter or digit, into two or more parts that are all words of the query, its text split the same way (`chapter-12` for `chapter 12`, `development-rules` for `development rules`, `chapter-7` for `chapter 7`, `how-to-install` for `how to install`), at least one part is strong (two or more characters and not a stop word), and each weak part (one character or a stop word) stands in the query's words directly after the stem's part before it or directly before the part after it (so `1-hour … chapter` does not name `chapter-1.md`, nor `what to do …` `to-do.md`). Terms are those of `locate` (lower case, ends cleaned, stop words and words under two characters dropped); the parts are compared with the query's words instead, so a weak part can count (audit 37, below). The file name is compared ignoring case.
 - **The sections of a named file sort before all others**, as a key before the terms covered; among themselves, and among the others, the order is as before (coverage, then the trail's coverage, score, level, path, line). The key is per file, so `docs::one_per_branch`, whose branches lie within one file, groups as before.
 - It applies wherever the docs layer answers: `kind: docs`, and the fall-through when code and tests find nothing (decision 0008, 2026-11-24).
 - **Not adopted: one more covered term for a named file instead of a tier** (variant 2′). It gained less (below).
@@ -33,7 +33,7 @@ Agents often name the document they want in a docs query: its file name (`CLAUDE
 
 - A query naming a document gets that document's sections first, in the usual order among them; the best section of another document comes after the last of them.
 - A query whose ordinary word is a document's stem (`install`, `profile`, `architecture`, `readme`) puts that document first even when it is about something else. Leaving such a word out of the query, or naming the other document, avoids it.
-- A stem of one part is named by that one term, not by a part of a longer word; a stem of several parts only when every part is a word of the query, so `0059-all-terms-but-one` is named only by a query holding all five of its parts.
+- A stem of one part is named by that one term, not by a part of a longer word; a stem of several parts only when every part is a word of the query, so `0059-all-terms-but-one` is named only by a query holding all five of its parts. A stem made only of weak parts (`to-do`, `how-to`) is named only by its name or stem typed whole.
 - A stem many files share (`README.md`, `index.md` in many folders) is named in every one of them by its one word, and all their sections come first.
 - A dotted name's stem is its first part: `2026.12.03.md` is named by any query holding `2026`, as in code's stage 4.
 
@@ -53,3 +53,18 @@ Agents often name the document they want in a docs query: its file name (`CLAUDE
 | The same, a named file first only for a section covering another term (not kept) | 774 | 1,034 | 1,129 | 1,198 | 0.570 | 0.599, 0.491, 0.629, 0.597, 0.621 | 183, 301, 0.585 | 63 / 13 |
 
 Against the branch before audit 37: 4 replays better, 2 worse. The better ones were queries naming a decision or a spec by its number and the words of its stem, now named through parts the terms had dropped (`up`, a number) or kept whole (`start-up`), from 3, 4, 4 and 9 to rank 1. The worse ones (1 to 2, 5 to 6) are docs queries whose words, split on `-` and the like, now name another document by the parts of its stem, one of them through a word of one character; the cost of comparing parts with words rather than terms.
+
+### 2026-12-04: audit 37's second look, weak parts and paths
+
+**Context.** Comparing every part with every word of the query let a word of one character or a stop word anywhere in it name a file: `session token expiry 1-hour chapter` named `chapter-1.md`, `what to do when the cart is empty` named `to-do.md`, each before the section holding the whole query. And a term ending with `/` and a file's name named every file of that name: `docs\ops\index.md overview` answered `docs/api/index.md` first.
+
+**Decision.** The rule above, as it now reads: a stem of several parts needs a strong part, and a weak part counts only beside the stem's part next to it in the query's words; a term naming a file by its path matches the path at a folder boundary (equal to it, ending with `/` and the path, or the end of the path after a `/`). The terms' `/` forms are made once per query.
+
+**Evidence.** Replayed as above on a fresh copy of the user's index, state and repo list and a fresh frozen copy of the logs, the window ending 2026-12-04 00:30 UTC: 1,964 replays, 1,622 scored replay calls; each build in its own target folder, two runs of the `dev` build identical.
+
+| Run | Rank 1 | Top 3 | Top 5 | Anywhere | MRR | Per repo | Docs: rank 1, top 5, MRR | Better / worse against `dev` |
+|---|---|---|---|---|---|---|---|---|
+| `dev` (ff218a1) | 793 | 1,052 | 1,144 | 1,215 | 0.578 | 0.611, 0.502, 0.634, 0.597, 0.625 | 188, 302, 0.593 | |
+| **Weak parts and paths (kept)** | 793 | 1,052 | 1,144 | 1,215 | 0.578 | 0.611, 0.502, 0.634, 0.597, 0.625 | 188, 302, 0.593 | 1 / 0 |
+
+One replay changed: a docs query holding a word joined to a one-character number, which had named a numbered document by that number, rose from 7 to 6. No other answer moved, so the gains of the note above are kept; a correctness fix, kept at equal figures.

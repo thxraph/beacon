@@ -4,8 +4,8 @@
 use crate::budget::cut;
 use crate::git::Checkout;
 use crate::locate::{
-    Answer, LINE_CHARS, PICKED_BONUS, Query, Scope, TEXT_PER_FILE, holds, noted, one_word, scope,
-    worktree,
+    Answer, LINE_CHARS, PICKED_BONUS, Query, STOP_WORDS, Scope, TEXT_PER_FILE, holds, noted,
+    one_word, scope, worktree,
 };
 use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
@@ -199,9 +199,10 @@ pub(crate) fn answer(
         .collect();
     // The sections of a file the query names come first (decision 0073).
     let words = words_of(whole);
+    let slashed: Vec<String> = terms.iter().map(|t| t.replace('\\', "/")).collect();
     let named: Vec<bool> = files
         .iter()
-        .map(|f| names_file(&f.path, &terms, &words))
+        .map(|f| names_file(&f.path, &slashed, &words))
         .collect();
     ranked.sort_by(|(na, a), (nb, b)| {
         let (pa, pb) = (&files[a.file].path, &files[b.file].path);
@@ -314,25 +315,48 @@ fn one_per_branch(ranked: Vec<((usize, usize), Cand)>) -> Vec<Cand> {
     out
 }
 
-/// Whether the query names the file at `path`: a term is its name, or its stem (the name up
-/// to its first `.`), or its path or ends with `/` and its name (`\` read as `/`); or, for a
-/// stem of two or more parts (split on what is not a letter or digit), every part is one of the
-/// query's `words` ([`words_of`]), so a part of one character or a stop word counts too (audit
-/// 37).
-fn names_file(path: &str, terms: &[String], words: &[String]) -> bool {
+/// Whether the query names the file at `path`. `slashed` are the query's terms with `\` read
+/// as `/`, `words` its words ([`words_of`]). A term names it when it is its name, its stem (the
+/// name up to its first `.`) or its path, ends with `/` and its path, or its path ends with `/`
+/// and the term (`ops/index.md`), so a path names no other file of that name. A stem of two or
+/// more parts (split on what is not a letter or digit) is named when every part is one of the
+/// query's words, at least one part is strong (two or more characters and no stop word), and
+/// each weak part stands in the words directly after the stem's part before it or directly
+/// before the part after it, so `chapter 7` names `chapter-7.md` and `1-hour … chapter` does
+/// not (audit 37).
+fn names_file(path: &str, slashed: &[String], words: &[String]) -> bool {
     let lower = path.to_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     let stem = name.split('.').next().unwrap_or(name);
-    let whole = |t: &String| {
-        let t = t.replace('\\', "/");
-        t == name || t == stem || t == lower || t.ends_with(&format!("/{name}"))
-    };
+    let whole =
+        |t: &String| t == name || t == stem || *t == lower || below(t, &lower) || below(&lower, t);
+    if slashed.iter().any(whole) {
+        return true;
+    }
     let parts: Vec<&str> = stem
         .split(|c: char| !c.is_alphanumeric())
         .filter(|p| !p.is_empty())
         .collect();
-    terms.iter().any(whole)
-        || parts.len() >= 2 && parts.iter().all(|p| words.iter().any(|w| w == p))
+    let weak = |p: &str| p.chars().count() < 2 || STOP_WORDS.contains(&p);
+    // Part `i` as word `j` stands next to the part before it or the part after it.
+    let next_to = |i: usize, j: usize| {
+        i > 0 && j > 0 && words[j - 1] == parts[i - 1]
+            || i + 1 < parts.len() && j + 1 < words.len() && words[j + 1] == parts[i + 1]
+    };
+    parts.len() >= 2
+        && parts.iter().any(|p| !weak(p))
+        && parts.iter().enumerate().all(|(i, p)| {
+            words
+                .iter()
+                .enumerate()
+                .any(|(j, w)| w == p && (!weak(p) || next_to(i, j)))
+        })
+}
+
+/// Whether `long` ends with `/` and `short`.
+fn below(long: &str, short: &str) -> bool {
+    long.strip_suffix(short)
+        .is_some_and(|rest| rest.ends_with('/'))
 }
 
 /// The query's text, lower case, split on what is not a letter or digit.
@@ -428,7 +452,11 @@ mod tests {
     use crate::locate::{LINE_CHARS, terms_of};
 
     fn named(path: &str, query: &str) -> bool {
-        names_file(path, &terms_of(query), &words_of(query))
+        let slashed: Vec<String> = terms_of(query)
+            .iter()
+            .map(|t| t.replace('\\', "/"))
+            .collect();
+        names_file(path, &slashed, &words_of(query))
     }
 
     #[test]
@@ -438,9 +466,18 @@ mod tests {
             ("docs/chapters/chapter-7.md", "chapter 7 writing"),
             ("docs/plan-b.md", "plan b"),
             ("docs/how-to-install.md", "how to install"),
+            (
+                "docs/decisions/0049-hook-start-up.md",
+                "0049 the hook's start-up",
+            ),
             ("docs/handoff.md", "handoff.md state"),
             ("docs/handoff.md", "docs/handoff.md state"),
             ("docs/handoff.md", "docs\\handoff.md state"),
+            ("docs/handoff.md", "d:\\proj\\docs\\handoff.md state"),
+            ("docs/handoff.md", "./docs/handoff.md state"),
+            ("docs/ops/index.md", "ops/index.md overview"),
+            ("docs/to-do.md", "to-do"),
+            ("docs/how-to.md", "how-to.md"),
             ("README.md", "readme"),
             ("docs/Install.md", "install steps"),
         ] {
@@ -451,6 +488,17 @@ mod tests {
             ("docs/handoff.md", "handoffs"),
             ("docs/handoff-notes.md", "handoff"),
             ("docs/guide.md", "chapter 12 writing"),
+            (
+                "docs/chapters/chapter-1.md",
+                "session token expiry 1-hour chapter",
+            ),
+            ("docs/chapters/chapter-2.md", "phase 2 chapter 12"),
+            ("docs/chapters/chapter-3.md", "chapter 12 version 0.3.1"),
+            ("docs/chapters/chapter-1.md", "chapter 12 version 0.3.1"),
+            ("docs/to-do.md", "what to do when the cart is empty"),
+            ("docs/how-to.md", "how to configure the daemon"),
+            ("docs/api/index.md", "docs/ops/index.md overview"),
+            ("docs/api/index.md", "docs\\ops\\index.md overview"),
         ] {
             assert!(!named(path, query), "{path} by {query}");
         }

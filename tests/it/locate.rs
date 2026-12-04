@@ -2317,6 +2317,30 @@ fn a_from_clause_in_sql_is_no_import() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0074, audit 37 S3: a text hit's line over 160 characters is cut with `…` too.
+#[test]
+fn a_long_text_line_is_cut_in_the_pointer() {
+    let columns: Vec<String> = (0..30).map(|i| format!("o.field{i}")).collect();
+    let source = format!(
+        "select {} from orders o join customers c on c.id = o.customer_id;\n",
+        columns.join(", ")
+    );
+    let (dir, repo) = setup("long-text-line", &[("src/reports/wide.sql", &source)]);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+    let out = find(&store, &c, "orders customers");
+    let line = first_line(&out);
+    let body = line
+        .strip_prefix("src/reports/wide.sql:1-1  ")
+        .and_then(|l| l.rsplit_once("  ["))
+        .map(|(b, _)| b)
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(body.starts_with("select o.field0, o.field1"), "{out}");
+    assert!(body.ends_with('…'), "{out}");
+    assert_eq!(body.chars().count(), 161, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Decision 0074: a pointer's body (signature and doc) is cut to 160 characters, with `…`.
 #[test]
 fn a_long_signature_is_cut_in_the_pointer() {
