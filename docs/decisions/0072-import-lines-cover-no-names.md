@@ -33,3 +33,18 @@ A replay of 14 days of logged `locate` calls (`beacon misses --ranking`, [0046](
 - With several identifiers in a query, their definitions rank before the files importing them; a query that names what one file imports no longer finds that file by its import lines, only by its symbols, its text elsewhere or its path.
 - A line outside every symbol that starts like an import of its file's language covers through its path only; the brackets rule can run past a statement whose brackets do not balance (a bracket in a comment on the line, say), up to the next blank line.
 - The time of the text stage grows by one pass over the lines of a file that has a matching line outside every symbol.
+
+## 2026-12-04: audit 37, import heads by language
+
+**Context.** The heads were tested on every file the text stage reads, whatever its language. In a file without symbols (Go, Java, C#, Ruby, C, CSS, HTML) every line is outside every symbol, and in SQL only `create` statements are symbols, so `from ` and `use ` marked ordinary lines and the brackets rule the lines after them: a `from` clause in SQL (in a `.sql` file or in a string), `from {` in a CSS `@keyframes` block, prose in HTML. Such a line then covered no term, and a file holding all the words on one such line fell behind a definition holding one.
+
+**Decision.** The heads are now those of the file's language, by its extension (`locate::import_heads`, as the Decision above lists them); files of other languages are not scanned, nor is any file for a query of one term, whose coverage is not counted. A line ending in `\` keeps a statement open (a Python import continued so).
+
+**Evidence.** `beacon misses --ranking --days 14 --json` replayed as above on a fresh copy of the user's index, state and repo list and a fresh frozen copy of the logs, the window ending 2026-12-03 23:30 UTC: 1,958 replays, 1,613 scored replay calls. Each build was built in its own target folder, and two runs of the `dev` build were identical. Figures: rank 1, top 3, top 5, anywhere, MRR; per repo (dashboard, monorepo, beacon, planapp, kioskapp), MRR. Against the branch before audit 37, no code or tests answer changed (the four replays that moved were docs answers, decisions [0073](0073-docs-named-file-first.md) and [0074](0074-pointer-body-cap.md)): no replayed call of the window met a non-import line starting like one.
+
+| Run | Rank 1 | Top 3 | Top 5 | Anywhere | MRR | Per repo | Docs: rank 1, top 5, MRR | Better / worse against `dev` |
+|---|---|---|---|---|---|---|---|---|
+| `dev` (7a1343a) | 734 | 1,012 | 1,115 | 1,190 | 0.552 | 0.588, 0.473, 0.610, 0.589, 0.572 | 155, 293, 0.534 | |
+| The three changes before audit 37 (644f26b) | 774 | 1,035 | 1,128 | 1,199 | 0.570 | 0.603, 0.492, 0.626, 0.601, 0.613 | 183, 300, 0.585 | 63 / 19 |
+| **The three changes after audit 37 (kept)** | 777 | 1,038 | 1,128 | 1,199 | 0.571 | 0.603, 0.492, 0.630, 0.597, 0.621 | 186, 300, 0.591 | 67 / 20 |
+| The same, a named file first only for a section covering another term (not kept) | 774 | 1,034 | 1,129 | 1,198 | 0.570 | 0.599, 0.491, 0.629, 0.597, 0.621 | 183, 301, 0.585 | 63 / 13 |
