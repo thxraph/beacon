@@ -78,48 +78,66 @@ pub struct Options {
 /// are not `~/.claude/projects` (decision 0077): one absolute path per line, with `/`.
 pub(crate) const LOGS_ROOTS: &str = "logs-roots.txt";
 
-/// How two logs roots are compared: `/` for `\`, no trailing `/`, and in lower case where the
-/// system ignores case (`desktop::PATHS_IGNORE_CASE`).
-pub(crate) fn root_key(root: &str) -> String {
-    let root = root.replace('\\', "/");
-    let root = root.trim_end_matches('/');
-    match crate::desktop::PATHS_IGNORE_CASE {
-        true => root.to_lowercase(),
-        false => root.to_string(),
+/// The text of `<home>/logs-roots.txt`, invalid UTF-8 replaced (audit 40 F2): empty when there
+/// is no file, `None` when it cannot be read or holds more than `max` bytes.
+pub(crate) fn roots_text(home: &Path, max: u64) -> Option<String> {
+    use std::io::Read;
+    let mut file = match File::open(home.join(LOGS_ROOTS)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(String::new()),
+        Err(_) => return None,
+    };
+    if file.metadata().ok()?.len() > max {
+        return None;
     }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The logs roots the session-start hook remembered in `home`, each once, in the order they
-/// were first written; none when the file is missing or unreadable.
-pub(crate) fn remembered_roots(home: &Path) -> Vec<PathBuf> {
-    let text = std::fs::read_to_string(home.join(LOGS_ROOTS)).unwrap_or_default();
-    let mut seen = HashSet::new();
+/// The roots that `text`, the file's text, holds, in its order, duplicates kept: each line
+/// trimmed, and only an absolute path whose last folder is named `projects` (a line cut short
+/// or edited by hand into anything else is left out).
+pub(crate) fn roots_in(text: &str) -> Vec<PathBuf> {
     text.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && seen.insert(root_key(l)))
         .map(PathBuf::from)
+        .filter(|p| {
+            p.is_absolute()
+                && p.file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("projects"))
+        })
         .collect()
 }
 
-/// Every logs folder of Claude Code, one per project: the folders under `~/.claude/projects/`
-/// (`~` as `home::user_dir` gives it, so the daemon's tests read their own logs), then those
-/// under each logs root the session-start hook remembered in `home` that can still be read
-/// (decision 0077), each root once and its folders sorted.
-pub fn default_logs(home: &Path) -> Result<Vec<PathBuf>> {
-    let projects = crate::home::user_dir()?.join(".claude").join("projects");
-    logs_under(&projects, &remembered_roots(home))
+/// Claude Code's logs root when `CLAUDE_CONFIG_DIR` is unset, `~/.claude/projects` (`~` as
+/// `home::user_dir` gives it, so the daemon's tests read their own logs): always read, never
+/// written to `logs-roots.txt`.
+pub(crate) fn default_root() -> Result<PathBuf> {
+    Ok(crate::home::user_dir()?.join(".claude").join("projects"))
 }
 
-/// The folders under `projects` and under each of `remembered` not the same root. An error
-/// only when no root can be read: `projects`' own.
+/// Every logs folder of Claude Code, one per project: the folders under `~/.claude/projects/`,
+/// then those under each logs root the session-start hook remembered in `home` that can still
+/// be read (decision 0077), each root once and its folders sorted.
+pub fn default_logs(home: &Path) -> Result<Vec<PathBuf>> {
+    let remembered = roots_in(&roots_text(home, u64::MAX).unwrap_or_default());
+    logs_under(&default_root()?, &remembered)
+}
+
+/// The folders under `projects` and under each of `remembered` that is not the same folder as
+/// one before it (on disk when it exists, so another spelling or a link to it is the same,
+/// else by `home::path_key`), the first spelling kept. An error only when no root can be read:
+/// `projects`' own.
 fn logs_under(projects: &Path, remembered: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut roots = vec![projects.to_path_buf()];
-    for r in remembered {
-        let key = root_key(&r.to_string_lossy());
-        if !roots.iter().any(|k| root_key(&k.to_string_lossy()) == key) {
-            roots.push(r.clone());
-        }
-    }
+    let identity = |p: &Path| {
+        crate::home::path_key(&std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+    };
+    let mut seen = HashSet::new();
+    let roots: Vec<&Path> = std::iter::once(projects)
+        .chain(remembered.iter().map(PathBuf::as_path))
+        .filter(|r| seen.insert(identity(r)))
+        .collect();
     let mut dirs = Vec::new();
     let mut error = None;
     let mut read = false;
@@ -1728,13 +1746,15 @@ pub(crate) fn repo_rows<'a>(
 /// how many lie under each parent folder (a logs root, decision 0077), in the order first met,
 /// as `- Logs folders: 99 under `<root>`, 18 under `<root>``, with `/`.
 pub(crate) fn logs_line(logs: &[&str]) -> String {
+    let slashed = |l: &str| crate::home::slashed(l);
     if logs.len() <= 3 {
-        let list: Vec<String> = logs.iter().map(|l| format!("`{l}`")).collect();
+        let list: Vec<String> = logs.iter().map(|l| format!("`{}`", slashed(l))).collect();
         return format!("- Logs folders: {}", list.join(", "));
     }
     let mut roots: Vec<(String, u64)> = Vec::new();
     for l in logs {
-        let l = l.replace('\\', "/");
+        let l = slashed(l);
+        let l = l.trim_end_matches('/');
         let root = l.rsplit_once('/').map_or("", |(root, _)| root).to_string();
         match roots.iter_mut().find(|(r, _)| *r == root) {
             Some((_, count)) => *count += 1,
@@ -2003,37 +2023,63 @@ mod tests {
             logs_line(&["/u/.claude/projects/a", "/u/.claude/projects/b"]),
             "- Logs folders: `/u/.claude/projects/a`, `/u/.claude/projects/b`"
         );
+        // A folder given with a trailing separator counts under its parent (audit 40 F4).
+        let mut logs = vec![
+            "C:/u/.claude/projects/a/",
+            "C:/u/.claude/projects/ab",
+            "C:/u/.claude/projects/b/",
+            "C:/u/.claude-two/projects/c",
+        ];
+        if std::path::MAIN_SEPARATOR == '\\' {
+            logs.extend([r"C:\u\.claude\projects\d\", r"C:\u\.claude-two\projects\e"]);
+        }
+        let (default, other) = match logs.len() {
+            4 => (3, 1),
+            _ => (4, 2),
+        };
         assert_eq!(
-            logs_line(&[
-                r"C:\u\.claude\projects\a",
-                "C:/u/.claude/projects/ab",
-                "C:/u/.claude/projects/b",
-                "C:/u/.claude-two/projects/c",
-            ]),
-            "- Logs folders: 3 under `C:/u/.claude/projects`, 1 under `C:/u/.claude-two/projects`"
+            logs_line(&logs),
+            format!(
+                "- Logs folders: {default} under `C:/u/.claude/projects`, {other} under `C:/u/.claude-two/projects`"
+            )
         );
+        if std::path::MAIN_SEPARATOR == '\\' {
+            assert_eq!(
+                logs_line(&[r"C:\u\.claude\projects\a"]),
+                "- Logs folders: `C:/u/.claude/projects/a`"
+            );
+        }
     }
 
     /// Decision 0077: the folders under `~/.claude/projects` and under each remembered root,
-    /// each root once (another spelling of a root is the same root), a root that is gone
-    /// skipped; an error only when `~/.claude/projects` cannot be read and no other root can.
+    /// each root once (another spelling of a root, or of the default root, is the same root;
+    /// audit 40 F1), a root that is gone skipped; an error only when `~/.claude/projects`
+    /// cannot be read and no other root can.
     #[test]
     fn logs_folders_come_from_the_default_root_and_the_remembered_ones() {
-        let dir = std::env::temp_dir().join(format!("beacon-misses-roots-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let projects = dir.join("user/.claude/projects");
-        let other = dir.join("user/.claude-two/projects");
+        let dir = crate::test_folder::fresh(
+            std::env::temp_dir().join(format!("beacon-misses-roots-{}", std::process::id())),
+        );
+        let projects = dir.join("user").join(".claude").join("projects");
+        let other = dir.join("user").join(".claude-two").join("projects");
         for f in [projects.join("b"), projects.join("a"), other.join("c")] {
             std::fs::create_dir_all(f).unwrap();
         }
         std::fs::write(other.join("not-a-folder.jsonl"), "").unwrap();
-        let spelled = other.to_string_lossy().replace('/', "\\") + "/";
-        let remembered = [
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let user = text(&dir.join("user"));
+        let mut remembered = vec![
             other.clone(),
-            PathBuf::from(spelled),
+            PathBuf::from(text(&other) + "/"),
             projects.clone(),
+            PathBuf::from(format!("{user}/.claude-two/../.claude/projects")),
+            PathBuf::from(format!("{user}/.claude//projects")),
             dir.join("gone/projects"),
         ];
+        if std::path::MAIN_SEPARATOR == '\\' {
+            remembered.push(PathBuf::from(text(&other).replace('\\', "/")));
+            remembered.push(PathBuf::from(text(&projects).to_uppercase()));
+        }
         let got = logs_under(&projects, &remembered).unwrap();
         assert_eq!(
             got,
@@ -2050,7 +2096,28 @@ mod tests {
             format!("{err:#}").contains("cannot read logs folder"),
             "{err:#}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit 40 F2, F3: the file's lines trimmed (spaces, a CR), blank ones, a line cut short,
+    /// a relative one and one not ending in `projects` left out, duplicates kept (the readers
+    /// take each root once).
+    #[test]
+    fn the_roots_file_keeps_only_absolute_projects_folders() {
+        let root = std::env::temp_dir().join("cfg").join("projects");
+        let r = crate::home::slashed(&root.to_string_lossy());
+        let cut = &r[..r.len() - 3];
+        let text = format!(
+            "\n  {r}  \r\n{r}\r\n\nrel/projects\n{r}/p\n{cut}\n{}\n{cut}",
+            r.to_uppercase()
+        );
+        assert_eq!(
+            roots_in(&text),
+            [
+                PathBuf::from(&r),
+                PathBuf::from(&r),
+                PathBuf::from(r.to_uppercase()),
+            ]
+        );
     }
 
     #[test]

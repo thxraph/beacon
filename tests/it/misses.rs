@@ -1106,12 +1106,15 @@ fn the_logs_roots_the_hooks_saw_are_read() {
     let roots = std::fs::read_to_string(home.join("logs-roots.txt")).unwrap();
     let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
     assert_eq!(roots, format!("{}\n", slash(&second)));
-    // A root whose folder is gone since.
-    std::fs::write(
-        home.join("logs-roots.txt"),
-        format!("{roots}{}\n", slash(&dir.join("gone/projects"))),
-    )
-    .unwrap();
+    // A line that is not UTF-8 (audit 40 F2), and a root whose folder is gone since.
+    let mut bytes = roots.clone().into_bytes();
+    bytes.extend(b"\xEB\n");
+    bytes.extend(format!("{}\n", slash(&dir.join("gone/projects"))).into_bytes());
+    std::fs::write(home.join("logs-roots.txt"), &bytes).unwrap();
+    for _ in 0..3 {
+        start(&second.join("p2/s2.jsonl"));
+    }
+    assert_eq!(std::fs::read(home.join("logs-roots.txt")).unwrap(), bytes);
 
     let out = run(&["misses"], None);
     let stdout = String::from_utf8(out.stdout).unwrap();

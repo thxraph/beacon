@@ -210,9 +210,40 @@ fn session_start_remembers_the_logs_root_once() {
     start(None);
     start(Some(&config.join("elsewhere/p/sess-3.jsonl")));
     start(Some(Path::new("projects/p/sess-4.jsonl")));
+    // A root holding a line break (audit 40 F3).
+    start(Some(&dir.join("a\nb").join("projects/p/sess-5.jsonl")));
     assert_eq!(std::fs::read_to_string(&roots).unwrap(), root);
-    // Six start rows: every run still did the rest of its work.
-    assert_eq!(rows(&home).len(), 6);
+    // Seven start rows: every run still did the rest of its work.
+    assert_eq!(rows(&home).len(), 7);
+
+    // Audit 40 F5: known in another case and with `\`, where the system ignores case and `\`
+    // is its separator: nothing added.
+    if beacon::desktop::PATHS_IGNORE_CASE && std::path::MAIN_SEPARATOR == '\\' {
+        let other_spelling = format!("{}\n", root.trim_end().replace('/', "\\").to_uppercase());
+        std::fs::write(&roots, &other_spelling).unwrap();
+        start(Some(&transcript));
+        assert_eq!(std::fs::read_to_string(&roots).unwrap(), other_spelling);
+    }
+    // A line cut short is ended before the root is appended.
+    std::fs::write(&roots, "C:/cut/.cla").unwrap();
+    start(Some(&transcript));
+    assert_eq!(
+        std::fs::read_to_string(&roots).unwrap(),
+        format!("C:/cut/.cla\n{root}")
+    );
+    // A file over 64 KiB is neither read nor added to (audit 40 F7).
+    let big = "x".repeat(64 * 1024) + "\n";
+    std::fs::write(&roots, &big).unwrap();
+    start(Some(&transcript));
+    assert_eq!(std::fs::read_to_string(&roots).unwrap(), big);
+
+    // A home that does not exist, from a folder in no repo: the hook makes none.
+    let no_home = dir.join("no-home");
+    let mut input: Value = serde_json::from_str(&session_start_input(&dir)).unwrap();
+    input["transcript_path"] = json!(s(&transcript));
+    let out = hook(&no_home, "session-start", &input.to_string());
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(!no_home.exists());
 
     // A home where the file cannot be written: the hook still records its start row.
     let (other_dir, other_repo, other_home) = setup("logs-root-unwritable");

@@ -94,16 +94,28 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         return a == b;
     }
-    let key = |p: &Path| {
-        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let text = p.to_string_lossy().replace('\\', "/");
-        let text = text.trim_end_matches('/');
-        match crate::desktop::PATHS_IGNORE_CASE {
-            true => text.to_lowercase(),
-            false => text.to_string(),
-        }
-    };
-    key(a) == key(b)
+    path_key(a) == path_key(b)
+}
+
+/// How a path is compared by its text: made absolute, with `/` (`slashed`), without a trailing
+/// `/`, and in lower case where the system ignores case.
+pub fn path_key(p: &Path) -> String {
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let text = slashed(&p.to_string_lossy());
+    let text = text.trim_end_matches('/');
+    match crate::desktop::PATHS_IGNORE_CASE {
+        true => text.to_lowercase(),
+        false => text.to_string(),
+    }
+}
+
+/// `text` with `/` for the system's `\` separator; unchanged where `\` is no separator but a
+/// character a file name may hold (Linux).
+pub fn slashed(text: &str) -> String {
+    match std::path::MAIN_SEPARATOR {
+        '\\' => text.replace('\\', "/"),
+        _ => text.to_string(),
+    }
 }
 
 #[cfg(test)]

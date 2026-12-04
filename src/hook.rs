@@ -1,6 +1,7 @@
 //! The commands Claude Code hooks run. `session_start` hands the branch's handoff to a new
-//! session; `post_tool` logs which files a session read, searched and edited, as paths and sizes
-//! only. Both write `<home>/state.db` directly, without the daemon. `pre_tool` asks a running
+//! session and appends a new logs root to `<home>/logs-roots.txt` (decision 0077); `post_tool`
+//! logs which files a session read, searched and edited, as paths and sizes only. Both write
+//! `<home>/state.db` directly, without the daemon. `pre_tool` asks a running
 //! daemon for a note beside a search or a whole read, the read gate's deny of a read (decision
 //! 0048), or a brief for a subagent's prompt. None of them ever fails a session.
 
@@ -23,6 +24,9 @@ use std::time::{Duration, Instant};
 const PRE_TOOL_WAIT: Duration = Duration::from_millis(150);
 /// Of that wait, what is left for the answer to come back once the daemon is done.
 const ANSWER_MARGIN: Duration = Duration::from_millis(10);
+/// The largest `logs-roots.txt` the session-start hook reads (audit 40 F7): one line per config
+/// folder ever used is far less.
+const ROOTS_MAX: u64 = 64 * 1024;
 
 /// For a `SessionStart` hook input: records the start and returns the JSON that adds the
 /// branch's resume block to the session, or `None` when there is none or anything fails. The
@@ -93,33 +97,35 @@ pub fn session_start(home: &Path, input: &str) -> Option<String> {
 
 /// Decision 0077: for a transcript `<root>/projects/<project>/<session>.jsonl`, adds
 /// `<root>/projects` to the logs roots the misses report reads (`misses::LOGS_ROOTS` in the
-/// home), unless it is there already or is `~/.claude/projects`, which is always read. One
-/// line appended, so hooks running at once at worst write a root twice (read once). Only the
-/// folder is kept, never the transcript's name; any failure is nothing to do.
+/// home), unless it is there already (by `home::path_key`) or is `~/.claude/projects`, which is
+/// always read. One line appended, so hooks running at once at worst write a root twice (read
+/// once). Only the folder is kept, never the transcript's name. Nothing is done when the file
+/// cannot be read or is over `ROOTS_MAX` (audit 40 F2, F7), nor for a root holding a line
+/// break; any failure is nothing to do.
 fn remember_logs_root(home: &Path, transcript: &str) -> Option<()> {
     use std::io::Write;
     let path = Path::new(transcript);
     let root = path.parent()?.parent()?;
-    if !path.is_absolute() || !root.file_name()?.eq_ignore_ascii_case("projects") {
-        return None;
-    }
-    let root = root.to_string_lossy().replace('\\', "/");
-    let key = crate::misses::root_key(&root);
-    let file = home.join(crate::misses::LOGS_ROOTS);
-    let known = std::fs::read_to_string(&file).unwrap_or_default();
-    if known
-        .lines()
-        .any(|l| crate::misses::root_key(l.trim()) == key)
+    if !path.is_absolute()
+        || !root.file_name()?.eq_ignore_ascii_case("projects")
+        || transcript.contains(['\n', '\r'])
     {
         return None;
     }
-    let default = crate::home::user_dir()
-        .ok()?
-        .join(".claude")
-        .join("projects");
-    if crate::misses::root_key(&default.to_string_lossy()) == key {
+    let key = crate::home::path_key(root);
+    let known = crate::misses::roots_text(home, ROOTS_MAX)?;
+    if crate::misses::roots_in(&known)
+        .iter()
+        .any(|r| crate::home::path_key(r) == key)
+    {
         return None;
     }
+    let default = crate::misses::default_root().ok()?;
+    if crate::home::path_key(&default) == key || crate::home::same_path(&default, root) {
+        return None;
+    }
+    let root = crate::home::slashed(&root.to_string_lossy());
+    let file = home.join(crate::misses::LOGS_ROOTS);
     // A line left without its end (a write cut short) is ended first.
     let sep = if known.is_empty() || known.ends_with('\n') {
         ""
