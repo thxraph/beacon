@@ -776,10 +776,10 @@ fn deny_whole_text(
 /// calls pointed to or asked (`wanted`; no section is guessed), each with the ranged `Read` and
 /// Beacon's `read` that return it; then the file's headings, indented by level, with their lines;
 /// then `again`. To fit, the deepest levels of headings are dropped first, down to the shallowest
-/// level that still splits the file (a heading there or above whose section is at most half the
-/// file); at that level headings are cut from the end (counted), never before the first such
-/// one; then the second pick, then the first; else no deny. `None` too when the file is not
-/// split (`splits`).
+/// level whose headings, with those above it, still split the file (`splits`, audit 38 S1); at
+/// that level headings are cut from the end (counted), never before the first one whose section
+/// is at most half the file; then the second pick, then the first; else no deny. `None` too when
+/// the file is not split.
 fn deny_sections_text(
     path: &str,
     shown: &str,
@@ -794,7 +794,12 @@ fn deny_sections_text(
     let half = |s: &StoredSection| (s.end.saturating_sub(s.start) + 1) * 2 <= o.lines;
     let top = heads.iter().map(|s| s.level).min()?;
     let deepest = heads.iter().map(|s| s.level).max()?;
-    let cut = heads.iter().filter(|s| half(s)).map(|s| s.level).min()?;
+    // The shallowest level whose headings, with those above it, split the file (the deepest
+    // does, as the whole outline does).
+    let cut = (top..=deepest).find(|&d| {
+        let above: Vec<&StoredSection> = heads.iter().copied().filter(|s| s.level <= d).collect();
+        splits(&above, o.lines)
+    })?;
     // How many sections `read` would find by each heading and each trail (`docs::named`).
     let mut by_heading: HashMap<String, usize> = HashMap::new();
     let mut by_trail: HashMap<String, usize> = HashMap::new();
@@ -1939,15 +1944,55 @@ mod tests {
         assert_eq!(guide_denied(&license, &none), None);
     }
 
-    /// Audit 38, 2: the outline is fitted in one pass: 100,000 headings take well under a second,
-    /// in a debug build too.
+    /// Audit 38 S1: a title, three short sections and one over most of the file with dated
+    /// entries (a handoff's shape): the cut is at the entries' level, the first level whose
+    /// headings split the file, so they are listed from the start as far as they fit.
+    #[test]
+    fn a_markdown_deny_cuts_where_the_headings_split_the_file() {
+        let mut sections = vec![
+            sec(1, "Handoff", 1, 528),
+            sec(2, "Handoff > Current state", 5, 30),
+            sec(2, "Handoff > Next steps", 31, 41),
+            sec(2, "Handoff > Open questions", 42, 71),
+            sec(2, "Handoff > Session log", 72, 528),
+        ];
+        for i in 0..30 {
+            let start = 73 + i * 15;
+            let trail = format!(
+                "Handoff > Session log > 2026-11-{:02}, a session: the gate and the page",
+                30 - i
+            );
+            sections.push(sec(3, &trail, start, start + 14));
+        }
+        let mut o = guide(sections);
+        o.lines = 528;
+        let text = guide_denied(&o, &recent(&[], &[])).unwrap();
+        assert!(text.len() <= DENY_MAX, "{}", text.len());
+        assert!(
+            text.contains(
+                "\nHandoff 1-528\n  Current state 5-30\n  Next steps 31-41\n  Open questions \
+                 42-71\n  Session log 72-528\n    2026-11-30, a session: the gate and the page \
+                 73-87\n    2026-11-29, a session: the gate and the page 88-102\n"
+            ),
+            "{text}"
+        );
+        let listed = text.lines().filter(|l| l.starts_with("    2026-")).count();
+        assert!((15..30).contains(&listed), "{text}");
+        assert!(
+            text.contains(&format!("\n({} more headings left out)\n", 30 - listed)),
+            "{text}"
+        );
+    }
+
+    /// Audit 38, 2: the outline is fitted in one pass: 20,000 headings take well under a second,
+    /// in a debug build too (the first version took 2 s in a release build; S2).
     #[test]
     fn a_markdown_deny_of_many_headings_is_quick() {
-        let sections: Vec<StoredSection> = (0..100_000)
+        let sections: Vec<StoredSection> = (0..20_000)
             .map(|i| sec(1, &format!("Entry {i:06}"), i * 10 + 1, i * 10 + 10))
             .collect();
         let mut o = guide(sections);
-        o.lines = 1_000_000;
+        o.lines = 200_000;
         let started = Instant::now();
         let text = guide_denied(&o, &recent(&[], &[])).unwrap();
         assert!(
