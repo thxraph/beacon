@@ -140,6 +140,14 @@ mod tests {
         assert_eq!(clip("short", 10), "short");
         assert_eq!(clip("exactly10!", 10), "exactly10!");
         assert_eq!(clip("élan vital", 4), "élan…");
+        // A line built from a cut body still parses to its path, range and hash.
+        let body = symbol_body("function f(a: string)", "f", None, Some("Does f.  [x]"));
+        let line = format("src/a.ts", 3, 9, &clip(&body, 12), &[0xab; 20]);
+        let p = parse(&line).unwrap();
+        assert_eq!(
+            (p.path.as_str(), p.start, p.end, p.hash.as_deref()),
+            ("src/a.ts", 3, 9, Some("abababa"))
+        );
     }
 
     #[test]

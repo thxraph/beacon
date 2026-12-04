@@ -11,6 +11,7 @@ use crate::pointer::{self, Pointer};
 use crate::profile::Repo;
 use crate::store::{self, File, Store, StoredSection};
 use anyhow::Result;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
@@ -197,7 +198,11 @@ pub(crate) fn answer(
         })
         .collect();
     // The sections of a file the query names come first (decision 0073).
-    let named: Vec<bool> = files.iter().map(|f| names_file(&f.path, &terms)).collect();
+    let words = words_of(whole);
+    let named: Vec<bool> = files
+        .iter()
+        .map(|f| names_file(&f.path, &terms, &words))
+        .collect();
     ranked.sort_by(|(na, a), (nb, b)| {
         let (pa, pb) = (&files[a.file].path, &files[b.file].path);
         (
@@ -228,7 +233,7 @@ pub(crate) fn answer(
     }
     let lines = ranked.iter().map(|c| {
         let (f, s) = (&files[c.file], &c.section);
-        let body = pointer::clip(&s.trail, LINE_CHARS);
+        let body = cut_trail(&s.trail);
         pointer::format(&f.path, s.start, s.end, &body, &f.hash)
     });
     if !title.is_empty() {
@@ -309,16 +314,51 @@ fn one_per_branch(ranked: Vec<((usize, usize), Cand)>) -> Vec<Cand> {
     out
 }
 
-/// Whether the query names the file at `path`: a term is its name or its stem (the name up to
-/// its first `.`), or every part of the stem (split on what is not a letter or digit) is a term.
-fn names_file(path: &str, terms: &[String]) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    let stem = name.split('.').next().unwrap_or(&name);
-    let term = |w: &str| terms.iter().any(|t| t == w);
-    let mut parts = stem
+/// Whether the query names the file at `path`: a term is its name, or its stem (the name up
+/// to its first `.`), or its path or ends with `/` and its name (`\` read as `/`); or, for a
+/// stem of two or more parts (split on what is not a letter or digit), every part is one of the
+/// query's `words` ([`words_of`]), so a part of one character or a stop word counts too (audit
+/// 37).
+fn names_file(path: &str, terms: &[String], words: &[String]) -> bool {
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let stem = name.split('.').next().unwrap_or(name);
+    let whole = |t: &String| {
+        let t = t.replace('\\', "/");
+        t == name || t == stem || t == lower || t.ends_with(&format!("/{name}"))
+    };
+    let parts: Vec<&str> = stem
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|p| !p.is_empty());
-    term(&name) || term(stem) || parts.clone().next().is_some() && parts.all(term)
+        .filter(|p| !p.is_empty())
+        .collect();
+    terms.iter().any(whole)
+        || parts.len() >= 2 && parts.iter().all(|p| words.iter().any(|w| w == p))
+}
+
+/// The query's text, lower case, split on what is not a letter or digit.
+fn words_of(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A section's trail as its pointer shows it: at most [`LINE_CHARS`] characters (decision
+/// 0074), and when it is longer, the headings before its last one cut, with `…`, so that the
+/// last heading, which tells the sections of a file apart, stays (audit 37). A last heading
+/// that alone leaves no room is itself cut.
+fn cut_trail(trail: &str) -> Cow<'_, str> {
+    if trail.chars().count() <= LINE_CHARS {
+        return trail.into();
+    }
+    let last = last_heading(trail);
+    let room = LINE_CHARS.saturating_sub(last.chars().count() + 3);
+    if last.len() == trail.len() || room == 0 {
+        return pointer::clip(last, LINE_CHARS);
+    }
+    let before = &trail[..trail.len() - last.len() - 3];
+    format!("{} > {last}", pointer::clip(before, room)).into()
 }
 
 /// The last heading of a trail.
@@ -380,4 +420,53 @@ pub(crate) fn moved(
         .min_by_key(|s| s.start.abs_diff(old.start))
         .map(|s| (s.start, s.end))
         .ok_or_else(|| stale(format!("{} is no longer in it", old.trail)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cut_trail, names_file, words_of};
+    use crate::locate::{LINE_CHARS, terms_of};
+
+    fn named(path: &str, query: &str) -> bool {
+        names_file(path, &terms_of(query), &words_of(query))
+    }
+
+    #[test]
+    fn a_query_names_a_file_by_its_name_stem_parts_or_path() {
+        for (path, query) in [
+            ("docs/chapters/chapter-12.md", "chapter 12 writing"),
+            ("docs/chapters/chapter-7.md", "chapter 7 writing"),
+            ("docs/plan-b.md", "plan b"),
+            ("docs/how-to-install.md", "how to install"),
+            ("docs/handoff.md", "handoff.md state"),
+            ("docs/handoff.md", "docs/handoff.md state"),
+            ("docs/handoff.md", "docs\\handoff.md state"),
+            ("README.md", "readme"),
+            ("docs/Install.md", "install steps"),
+        ] {
+            assert!(named(path, query), "{path} by {query}");
+        }
+        for (path, query) in [
+            ("docs/decisions/0024-speed.md", "0024"),
+            ("docs/handoff.md", "handoffs"),
+            ("docs/handoff-notes.md", "handoff"),
+            ("docs/guide.md", "chapter 12 writing"),
+        ] {
+            assert!(!named(path, query), "{path} by {query}");
+        }
+    }
+
+    #[test]
+    fn a_long_trail_keeps_its_last_heading() {
+        let trail = format!("{} > Context", "T".repeat(170));
+        let cut = cut_trail(&trail);
+        assert!(cut.ends_with("… > Context"), "{cut}");
+        assert_eq!(cut.chars().count(), LINE_CHARS + 1);
+        assert_eq!(cut_trail("Guide > Install"), "Guide > Install");
+        let alone = "H".repeat(200);
+        assert_eq!(cut_trail(&alone).chars().count(), LINE_CHARS + 1);
+        let trail = format!("Guide > {}", "L".repeat(170));
+        let long_last = cut_trail(&trail);
+        assert!(long_last.starts_with("LLL"), "{long_last}");
+    }
 }

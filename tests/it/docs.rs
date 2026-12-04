@@ -318,8 +318,9 @@ One hour.
     assert_eq!(docs(&store, &c, "what does the invitation expiry do"), out);
 }
 
-/// Decision 0073: the sections of a file the query names, by its name, its stem or every part
-/// of its stem, come before sections of other files that cover more terms.
+/// Decision 0073: the sections of a file the query names, by its name, its path, its stem or
+/// every part of its stem (a part of one character too, audit 37), come before sections of
+/// other files that cover more terms.
 #[test]
 fn the_sections_of_a_file_the_query_names_come_first() {
     let (dir, repo) = setup(
@@ -327,34 +328,65 @@ fn the_sections_of_a_file_the_query_names_come_first() {
         &[
             ("RULES.md", "# Rules\n\n## Writing\n\nShort lines.\n"),
             (
-                "docs/steps/step-12.md",
-                "# Step\n\n## Writing\n\nThe plan.\n",
+                "docs/chapters/chapter-12.md",
+                "# Chapter\n\n## Writing\n\nThe plan.\n",
+            ),
+            (
+                "docs/chapters/chapter-7.md",
+                "# Chapter\n\n## Writing\n\nThe outline.\n",
             ),
             (
                 "docs/guide.md",
-                "# Writing style\n\nStep 12 and the rules for writing style.\n",
+                "# Writing style\n\nChapter 12, chapter 7 and the rules for writing style.\n",
             ),
         ],
     );
     let mut store = Store::open(&db_path(&dir)).unwrap();
     let (c, _) = refresh(&mut store, &repo);
-    let first = |q: &str| docs(&store, &c, q).lines().next().unwrap().to_string();
-    assert!(
-        first("RULES.md writing style").starts_with("RULES.md:3-5  Rules > Writing"),
-        "{}",
-        docs(&store, &c, "RULES.md writing style")
-    );
-    assert!(
-        first("step 12 writing style").starts_with("docs/steps/step-12.md:3-5  Step > Writing"),
-        "{}",
-        docs(&store, &c, "step 12 writing style")
-    );
-    // Naming no file, the section covering most terms comes first.
-    assert!(
-        first("writing style").starts_with("docs/guide.md:1-3  Writing style"),
-        "{}",
-        docs(&store, &c, "writing style")
-    );
+    for (query, want) in [
+        ("RULES.md writing style", "RULES.md:3-5  Rules > Writing"),
+        (
+            "chapter 12 writing style",
+            "docs/chapters/chapter-12.md:3-5  Chapter > Writing",
+        ),
+        (
+            "chapter 7 writing style",
+            "docs/chapters/chapter-7.md:3-5  Chapter > Writing",
+        ),
+        (
+            "docs/chapters/chapter-12.md writing style",
+            "docs/chapters/chapter-12.md:3-5  Chapter > Writing",
+        ),
+        // Naming no file, the section covering most terms comes first.
+        ("writing style", "docs/guide.md:1-3  Writing style"),
+    ] {
+        let out = docs(&store, &c, query);
+        assert!(
+            out.lines().next().unwrap().starts_with(want),
+            "{query}: {out}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0074, audit 37: a trail longer than the cut keeps its last heading, so the sections
+/// of a file under a long title stay apart.
+#[test]
+fn a_long_trail_keeps_its_last_heading_in_the_pointer() {
+    let title = format!("0001: {}", "The order keeps its lines ".repeat(7));
+    let text = format!("# {title}\n\n## Context\n\nThe cart.\n\n## Decision\n\nThe cart again.\n");
+    let (dir, repo) = setup("long-trail", &[("docs/decisions/0001-long.md", &text)]);
+    let mut store = Store::open(&db_path(&dir)).unwrap();
+    let (c, _) = refresh(&mut store, &repo);
+    let out = docs(&store, &c, "cart");
+    let bodies: Vec<&str> = out
+        .lines()
+        .filter_map(|l| l.split_once("  ").map(|(_, b)| b))
+        .filter_map(|b| b.rsplit_once("  [").map(|(b, _)| b))
+        .collect();
+    assert!(bodies.iter().any(|b| b.ends_with("… > Context")), "{out}");
+    assert!(bodies.iter().any(|b| b.ends_with("… > Decision")), "{out}");
+    assert!(bodies.iter().all(|b| b.chars().count() <= 161), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
