@@ -36,6 +36,7 @@ Agents often name the document they want in a docs query: its file name (`CLAUDE
 - A stem of one part is named by that one term, not by a part of a longer word; a stem of several parts only when every part is a word of the query, so `0059-all-terms-but-one` is named only by a query holding all five of its parts. A stem made only of weak parts (`to-do`, `how-to`) is named only by its name or stem typed whole.
 - A stem many files share (`README.md`, `index.md` in many folders) is named in every one of them by its one word, and all their sections come first.
 - A dotted name's stem is its first part: `2026.12.03.md` is named by any query holding `2026`, as in code's stage 4.
+- A path to a file in a folder also names a file of the same name at the repo's root (`docs/README.md` names `README.md` too, since a term ending with `/` and a path names that path's file), so both come first; with the `\` form the root file may lead. Left as is after audit 37's third look (one extra file in the first tier).
 
 ## 2026-12-04: audit 37, the parts of a stem and a file given with its folder
 
