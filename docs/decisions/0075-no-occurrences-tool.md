@@ -27,5 +27,5 @@ Where such a tool would be worse: 27% of the searches (a third of the bytes) are
 
 ## Consequences
 
-- Text searches stay with grep and `rg`. Most of the layout saving is available without Beacon: `rg -n --heading` prints each path once. Whether to ask agents for it in the routing rule waits on the user (not measured).
+- Text searches stay with grep and `rg`. Most of the layout saving is available without Beacon: `rg -n --heading` prints each path once. The user chose on 2026-12-04 not to ask agents for it for now: the routing rule has 4 tokens of room under its 700-token cap, the gain depends on agents following the tip, and `rg` may not be on the agents' shell `PATH`; if it is ever tried, the hook's note beside a grep call is the place, measured with `beacon misses`.
 - A later look should start from `beacon misses`' table 6 and this record's figures; the probe's code was not kept.
