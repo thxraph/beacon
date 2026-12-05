@@ -2251,3 +2251,62 @@ run the Rust tests: cargo test --test it -- store:: cli::"
         "{got}"
     );
 }
+
+/// Audit 42, second look: a file declaring a module on the way from the root that holds tests of
+/// its own is named for it: a root's test runs the whole binary, a parent module's test its
+/// filter, which covers the child's.
+#[test]
+fn a_declaring_file_with_tests_of_its_own_is_among_the_tests() {
+    let profile = "[tests]\ncommand = \"cargo test {files}\"\n";
+    let (_dir, repo, home) = setup(
+        "one_binary_root_test",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub mod store;\n"),
+            ("src/store.rs", "pub fn open() -> usize {\n    7\n}\n"),
+            (
+                "tests/it/main.rs",
+                "mod store;\n\n#[test]\nfn smoke() {\n    assert_eq!(store::fixture(), 7);\n}\n",
+            ),
+            (
+                "tests/it/store.rs",
+                "pub fn fixture() -> usize {\n    kit::store::open()\n}\n\n#[test]\nfn s() {\n    assert_eq!(fixture(), 7);\n}\n",
+            ),
+        ],
+    );
+    write(&home, "profiles/repo.toml", profile);
+    let ops = Ops::open(&home).unwrap();
+    for target in ["tests/it/store.rs", "src/store.rs"] {
+        let got = impact_of(&ops, &repo, target);
+        assert!(got.contains("\n  tests/it/main.rs  "), "{target}: {got}");
+        assert!(
+            got.ends_with("\nrun the Rust tests: cargo test --test it"),
+            "{target}: {got}"
+        );
+    }
+
+    let mut files = one_binary();
+    files.retain(|(p, _)| *p != "tests/it/deep/mod.rs");
+    files.push((
+        "tests/it/deep/mod.rs",
+        "mod more;\n\n#[test]\nfn parent() {\n    assert_eq!(more::helper(), 3);\n}\n",
+    ));
+    files.retain(|(p, _)| *p != "tests/it/deep/more.rs");
+    files.push((
+        "tests/it/deep/more.rs",
+        "pub fn helper() -> usize {\n    3\n}\n\n#[test]\nfn opens_too() {\n    assert_eq!(kit::store::open(), crate::common::one());\n}\n",
+    ));
+    let (_dir2, repo, home) = setup("one_binary_parent_test", &files);
+    write(&home, "profiles/repo.toml", profile);
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "tests/it/deep/more.rs");
+    assert!(
+        got.ends_with(
+            "tests to run (2):
+  tests/it/deep/more.rs  its own tests
+  tests/it/deep/mod.rs  imports it
+run the Rust tests: cargo test --test it deep::"
+        ),
+        "{got}"
+    );
+}

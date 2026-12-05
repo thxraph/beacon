@@ -1700,12 +1700,14 @@ fn tests_of(
         out.push((path.to_string(), "its own tests"));
     }
     // The files declaring such a module from its root, which reach it by declaring it: none of
-    // them is named for it.
+    // them is named for it unless it holds tests of its own (a root's `#[test]` calling into the
+    // module, a parent's test of its child: audit 42, second look).
     let chain: Vec<&str> = if own {
         declared(path, files, graph).map_or_else(Vec::new, |(_, chain)| chain)
     } else {
         Vec::new()
     };
+    let declares_only = |c: &[&str], p: &str| c.contains(&p) && !holds_in(sg, p);
     let mut seen: HashSet<&str> = HashSet::from([path]);
     for p in same_name_tests(path, files) {
         if to_name(p, files, sg) && seen.insert(p) {
@@ -1715,7 +1717,7 @@ fn tests_of(
     let mut first: Vec<&str> = direct.iter().copied().filter(|p| is_test(p)).collect();
     first.sort_unstable();
     for p in first {
-        if !chain.contains(&p) && to_name(p, files, sg) && seen.insert(p) {
+        if !declares_only(&chain, p) && to_name(p, files, sg) && seen.insert(p) {
             out.push((p.to_string(), why.0));
         }
     }
@@ -1745,9 +1747,9 @@ fn tests_of(
         .flat_map(|&d| graph.importers(d).into_iter().map(move |p| (d, p)))
         .filter(|&(d, p)| {
             is_test(p)
-                && !(chain.contains(&d) && chain.contains(&p))
+                && !(chain.contains(&d) && declares_only(&chain, p))
                 && !(seen.contains(d)
-                    && declared(d, files, graph).is_some_and(|(_, c)| c.contains(&p)))
+                    && declared(d, files, graph).is_some_and(|(_, c)| declares_only(&c, p)))
                 && !(test_module(p, files).is_some_and(|t| t.root == d)
                     && only_declares(d, graph, sg))
         })
