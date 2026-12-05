@@ -265,27 +265,33 @@ fn deepest_within(path: &str, text: fn(usize) -> String) -> usize {
     lo
 }
 
-/// The best of three times of extracting the case at `n` levels, on a thread with a 2 MB stack
-/// (rayon's and the daemon's), with `after` found.
+/// The best of five times of extracting the case at each of the `levels`, on a thread with a
+/// 2 MB stack (rayon's and the daemon's), with `after` found. Each round runs every size, so a
+/// busy spell that slows one size's runs slows the other's in the same round: the sizes are
+/// compared under the same load (2026-12-05: Shell's deepest case, timed after its third,
+/// once took 147 ms against a bound of 140 ms).
 fn extracted_on_2_mb(
     name: &'static str,
     path: &'static str,
     text: fn(usize) -> String,
-    n: usize,
-) -> Duration {
+    levels: [usize; 2],
+) -> [Duration; 2] {
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
-            let src = with_after(path, text, n);
-            let mut best = Duration::MAX;
-            for _ in 0..3 {
-                let (took, got, _) = timed(name, path, &src);
-                assert!(
-                    got.symbols.iter().any(|s| s.name == "after"),
-                    "{name} at {n} levels: {:?}",
-                    got.symbols
-                );
-                best = best.min(took);
+            let sources = levels.map(|n| with_after(path, text, n));
+            let mut best = [Duration::MAX; 2];
+            for _ in 0..5 {
+                for (i, src) in sources.iter().enumerate() {
+                    let (took, got, _) = timed(name, path, src);
+                    assert!(
+                        got.symbols.iter().any(|s| s.name == "after"),
+                        "{name} at {} levels: {:?}",
+                        levels[i],
+                        got.symbols
+                    );
+                    best[i] = best[i].min(took);
+                }
             }
             best
         })
@@ -306,7 +312,8 @@ fn extracted_on_2_mb(
 ///
 /// Within the limit: at the most levels whose tree is within `MAX_DEPTH`, the extractor runs on
 /// a 2 MB stack and finds `after`, and takes at most six times as long as at a third of those
-/// levels (three times for linear time, nine for quadratic), plus 100 ms.
+/// levels (three times for linear time, nine for quadratic), plus 100 ms, both the best of five
+/// rounds over the two sizes.
 fn deep_inputs_are_safe(languages: &[&str]) {
     let mut ran = 0;
     for (name, path, text) in deep_cases() {
@@ -334,8 +341,7 @@ fn deep_inputs_are_safe(languages: &[&str]) {
             continue;
         }
         let deepest = deepest_within(path, text);
-        let third = extracted_on_2_mb(name, path, text, deepest / 3);
-        let whole = extracted_on_2_mb(name, path, text, deepest);
+        let [third, whole] = extracted_on_2_mb(name, path, text, [deepest / 3, deepest]);
         assert!(
             whole <= third * 6 + Duration::from_millis(100),
             "{name}: {third:?} at {} levels, {whole:?} at {deepest}",

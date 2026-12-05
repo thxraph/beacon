@@ -394,27 +394,46 @@ fn a_slow_request_traces_itself() {
     if started.elapsed() < std::time::Duration::from_millis(250) {
         assert_eq!(quick, 0, "{:?}", traces(&home, "locate"));
     }
-    // Behind a request that holds the store's lock for 2 s.
-    let held = std::thread::spawn({
-        let home = home.clone();
-        move || {
-            let mut c = Client::connect_existing(&home).unwrap().unwrap();
-            c.call("test.sleep", json!({"ms": 2000, "lock": true}))
-                .unwrap();
+    // Behind a request that holds the store's lock for 2 s. Under load the hold can reach the
+    // daemon after the `locate` started 500 ms later (2026-12-05: once in a full run); then the
+    // `locate` did not wait and returned about 2 s before the hold ended, so that round proves
+    // nothing and runs again. One that waited returns as the hold ends.
+    for round in 1.. {
+        let (before, sleeps) = (
+            traces(&home, "locate").len(),
+            traces(&home, "test.sleep").len(),
+        );
+        let held = std::thread::spawn({
+            let home = home.clone();
+            move || {
+                let mut c = Client::connect_existing(&home).unwrap().unwrap();
+                c.call("test.sleep", json!({"ms": 2000, "lock": true}))
+                    .unwrap();
+                std::time::Instant::now()
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(run(&["locate", "gamma"]).contains("src/g.ts"));
+        let located = std::time::Instant::now();
+        let released = held.join().unwrap();
+        if released.saturating_duration_since(located) >= std::time::Duration::from_secs(1) {
+            assert!(
+                round < 3,
+                "the hold never came before the locate in {round} rounds"
+            );
+            continue;
         }
-    });
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    assert!(run(&["locate", "gamma"]).contains("src/g.ts"));
-    held.join().unwrap();
-    let lines = traces(&home, "locate");
-    assert_eq!(lines.len(), quick + 1, "{lines:?}");
-    let lock = lines[quick]
-        .split(" lock=")
-        .skip(1)
-        .map(|v| v.split(' ').next().unwrap().parse::<f64>().unwrap())
-        .fold(0.0, f64::max);
-    assert!(lock >= 250.0, "{lines:?}");
-    assert_eq!(traces(&home, "test.sleep").len(), 1);
+        let lines = traces(&home, "locate");
+        assert_eq!(lines.len(), before + 1, "{lines:?}");
+        let lock = lines[before]
+            .split(" lock=")
+            .skip(1)
+            .map(|v| v.split(' ').next().unwrap().parse::<f64>().unwrap())
+            .fold(0.0, f64::max);
+        assert!(lock >= 250.0, "{lines:?}");
+        assert_eq!(traces(&home, "test.sleep").len(), sleeps + 1);
+        break;
+    }
 }
 
 /// Decision 0023, 2026-11-24 (audit F1 of the fix-now wave): a profile written for another repo

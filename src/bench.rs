@@ -1098,11 +1098,23 @@ mod tests {
             "sh -c 'sleep 3; touch \"{}\"'; sleep 120; echo done",
             marker.display()
         );
-        let start = Instant::now();
-        let out = run_limited(shell(&line), None, Duration::from_secs(1)).unwrap();
-        // Past the marker's time, with room for a slow start.
-        thread::sleep(Duration::from_secs(8).saturating_sub(start.elapsed()));
-        let written = marker.exists();
+        // A round whose kill ended 2.5 s or more after the start (a machine so busy that the
+        // 100 ms polls and the kill lagged) may have let the second shell's sleep run out
+        // first, so its marker proves nothing: it runs again, up to three rounds, the last
+        // taken as it comes.
+        let mut round = 0;
+        let (out, written) = loop {
+            round += 1;
+            let _ = std::fs::remove_file(&marker);
+            let start = Instant::now();
+            let out = run_limited(shell(&line), None, Duration::from_secs(1)).unwrap();
+            if out.seconds >= 2.5 && round < 3 {
+                continue;
+            }
+            // Past the marker's time, with room for a slow start.
+            thread::sleep(Duration::from_secs(8).saturating_sub(start.elapsed()));
+            break (out, marker.exists());
+        };
         let _ = std::fs::remove_dir_all(&dir);
         assert!(out.timed_out);
         assert!(!written, "a process the command started outlived the limit");
