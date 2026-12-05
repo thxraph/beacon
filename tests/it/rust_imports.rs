@@ -1394,7 +1394,7 @@ fn the_first_line_names_rust_type_uses_beside_typescript() {
     let first = answer.lines().next().unwrap();
     assert!(
         first.starts_with(
-            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, and in Rust its uses as Cart::total and through self and Self, also through the types and traits inheriting it; "
+            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, its subclasses' included, and in Rust its uses as Cart::total and through self and Self, also through the types and traits inheriting it; "
         ),
         "{answer}"
     );

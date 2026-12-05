@@ -349,7 +349,9 @@ export class Child extends Local {
 }
 
 /// Twelfth audit T1: a method that binds its class's name, or the name its class extends,
-/// through a dynamic import does not send `this.m` or `super.m` into the imported file.
+/// through a dynamic import does not send `this.m` or `super.m` into the imported file. Since
+/// decision 0078 `super.m` is read from the class's own base, as the language reads it, so the
+/// method's binding does not change it: `super.shared()` reaches this file's `Local.shared`.
 #[test]
 fn a_method_binding_the_class_name_takes_no_member_use_elsewhere() {
     let files = [
@@ -390,11 +392,252 @@ export class Shadow extends Local {
     };
     // Only the bare read of the binding reaches the other file.
     assert_eq!(method("b"), ["src/other.ts#Shadow"]);
-    assert_eq!(method("c"), ["src/other.ts#Local"]);
+    assert_eq!(
+        method("c"),
+        ["src/cases.ts#Local.shared", "src/other.ts#Local"]
+    );
     let other = sg.file_of("src/other.ts").unwrap();
     for k in [1, 3] {
         assert!(sg.used_by(sg.symbol_node(other, k)).is_empty());
     }
+}
+
+/// Decision 0078: a TypeScript or JavaScript project whose classes inherit methods across files.
+fn inherited_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "src/base.ts",
+            "export class Root {
+  deep() {
+    return 0;
+  }
+  static create() {
+    return 1;
+  }
+}
+export class Base extends Root {
+  fee() {
+    return 1;
+  }
+  total() {
+    return 2;
+  }
+}
+export class Other {
+  fee() {
+    return 3;
+  }
+}
+",
+        ),
+        (
+            "src/cart.ts",
+            "import { Base } from './base';
+import * as shop from './base';
+import { Widget } from 'widgets';
+
+export class Cart extends Base {
+  handler = () => this.fee();
+  total() {
+    return this.fee() + this.deep() + super.total();
+  }
+  static make() {
+    return this.create() + Cart.create();
+  }
+}
+export class Override extends Base {
+  fee() {
+    return 9;
+  }
+  go() {
+    return this.fee();
+  }
+}
+export class Arrow extends Base {
+  fee = () => 4;
+  go() {
+    return this.fee();
+  }
+}
+export class Sized extends shop.Base {
+  go() {
+    return this.fee();
+  }
+}
+export class Component extends Widget {
+  mount() {
+    return this.setState();
+  }
+}
+class Ping extends Pong {
+  go() {
+    return this.loop();
+  }
+}
+class Pong extends Ping {
+  back() {
+    return this.loop();
+  }
+}
+",
+        ),
+        (
+            "src/grand.ts",
+            "import { Cart } from './cart';
+export class Grand extends Cart {
+  go() {
+    return super.fee() + super.total();
+  }
+}
+",
+        ),
+        (
+            "src/merged.ts",
+            "export interface Merged {
+  fee(): number;
+}
+export class Merged {
+  fee() {
+    return 1;
+  }
+}
+",
+        ),
+        (
+            "src/user.ts",
+            "import { Merged } from './merged';
+export class Uses extends Merged {
+  go() {
+    return this.fee();
+  }
+}
+",
+        ),
+        (
+            "src/tool.js",
+            "import { Base } from './base';
+export class Tool extends Base {
+  go() {
+    return this.deep();
+  }
+}
+export default class extends Base {
+  run() {
+    return this.fee();
+  }
+}
+",
+        ),
+    ]
+}
+
+/// Decision 0078: a call through `this` (or the class's name) of a member the class does not
+/// declare reaches the nearest base class declaring it, across files and in JavaScript: through
+/// an imported base, a namespace's (`extends shop.Base`), a base's base, a static method through
+/// a static `this`, a field initializer's arrow function, and `super.m` past a base that does
+/// not declare `m`. The class's own method wins over its base's, and so does its own field (an
+/// arrow function), with no edge; an unrelated class with a `fee` gets none; a base imported from
+/// a package and a cycle of bases give nothing. A base whose name first reaches an interface
+/// merged with a class of that name is the class.
+#[test]
+fn inherited_methods_reach_the_nearest_base_class() {
+    let (_dir, repo, home) = setup("inherited", &inherited_project());
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (_, sg) = build(&mut store, &repo);
+    let node = |path: &str, class: &str, name: Option<&str>| {
+        let i = sg.file_of(path).expect(path);
+        let k = sg.files()[i]
+            .symbols()
+            .position(|s| match name {
+                Some(name) => s.name == name && s.parent.as_deref() == Some(class),
+                None => s.name == class && s.parent.is_none(),
+            })
+            .expect(class);
+        sg.symbol_node(i, k)
+    };
+    let labels = |ids: &[u32]| ids.iter().map(|&t| label(&sg, t)).collect::<Vec<_>>();
+    let used = |path: &str, class: &str, name: &str| labels(sg.uses(node(path, class, Some(name))));
+    let c = "src/cart.ts";
+    assert_eq!(
+        labels(sg.uses(node(c, "Cart", None))),
+        ["src/base.ts#Base", "src/base.ts#Base.fee"]
+    );
+    assert_eq!(
+        used(c, "Cart", "total"),
+        [
+            "src/base.ts#Root.deep",
+            "src/base.ts#Base.fee",
+            "src/base.ts#Base.total"
+        ]
+    );
+    assert_eq!(
+        used(c, "Cart", "make"),
+        ["src/base.ts#Root.create", "src/cart.ts#Cart"]
+    );
+    assert_eq!(used(c, "Override", "go"), ["src/cart.ts#Override.fee"]);
+    assert!(used(c, "Arrow", "go").is_empty());
+    assert_eq!(used(c, "Sized", "go"), ["src/base.ts#Base.fee"]);
+    assert!(used(c, "Component", "mount").is_empty());
+    assert!(used(c, "Ping", "go").is_empty());
+    assert!(used(c, "Pong", "back").is_empty());
+    assert_eq!(
+        used("src/grand.ts", "Grand", "go"),
+        ["src/base.ts#Base.fee", "src/cart.ts#Cart.total"]
+    );
+    assert_eq!(used("src/tool.js", "Tool", "go"), ["src/base.ts#Root.deep"]);
+    // A base whose import reaches `interface Merged`, merged with `class Merged`: the class
+    // (audit 44 WO3).
+    assert_eq!(
+        used("src/user.ts", "Uses", "go"),
+        ["src/merged.ts#Merged.fee"]
+    );
+    assert_eq!(
+        used("src/tool.js", "default", "run"),
+        ["src/base.ts#Base.fee"]
+    );
+    assert_eq!(
+        labels(sg.used_by(node("src/base.ts", "Base", Some("fee")))),
+        [
+            "src/cart.ts#Cart",
+            "src/cart.ts#Cart.total",
+            "src/cart.ts#Sized.go",
+            "src/grand.ts#Grand.go",
+            "src/tool.js#default.run"
+        ]
+    );
+    assert!(
+        sg.used_by(node("src/base.ts", "Other", Some("fee")))
+            .is_empty()
+    );
+}
+
+/// Decision 0078: `impact` of a method of a base's base lists the subclasses' methods calling it
+/// through `this` in other files, TypeScript and JavaScript, and `impact --changed` names them
+/// as the changed method's users.
+#[test]
+fn impact_of_a_typescript_base_method_lists_its_subclass_callers() {
+    let (_dir, repo, home) = setup("inherited_impact", &inherited_project());
+    let ops = Ops::open(&home).unwrap();
+    let answer = impact_text(&ops, &repo, "Root.deep");
+    assert!(
+        answer.contains(
+            "\n2 uses in 2 files:\n  src/cart.ts:7-9  Cart.total\n  src/tool.js:3-5  Tool.go\n"
+        ),
+        "{answer}"
+    );
+    let text = std::fs::read_to_string(repo.join("src/base.ts")).unwrap();
+    write(
+        &repo,
+        "src/base.ts",
+        &text.replacen("return 0;", "return 7;", 1),
+    );
+    let changed = impact_text(&ops, &repo, "--changed");
+    assert!(
+        changed.contains(
+            "\nchanged, 2 uses in 2 files:\n  src/cart.ts:7-9  Cart.total\n  src/tool.js:3-5  Tool.go\n"
+        ),
+        "{changed}"
+    );
 }
 
 #[test]
@@ -2306,8 +2549,9 @@ fn receiver_graph_build_timing() {
 
 /// Decision 0070: the cost of the lookup along the bases. Per language a hierarchy of 8,020
 /// methods: 400 classes (Rust: traits), each extending the one before, of 20 methods each
-/// calling its base's method of the same rank through `self` (`$this`), `super()` (`parent::`)
-/// and a method of the root, which the lookup passes `MAX_BASE_DEPTH` levels to reach; then
+/// calling its base's method of the same rank through `self` (`$this`, `this`), `super()`
+/// (`parent::`, `super.`) and a method of the root, which the lookup passes `MAX_BASE_DEPTH`
+/// levels to reach (TypeScript since decision 0078); then
 /// the extraction of that file (median of 15) and the symbol graph build (median of 5). Run
 /// with `cargo test --release --test it graph::inherited_graph_build_timing -- --ignored
 /// --nocapture`.
@@ -2315,9 +2559,10 @@ fn receiver_graph_build_timing() {
 #[ignore]
 fn inherited_graph_build_timing() {
     let (classes, per) = (400, 20);
-    let (mut py, mut php, mut rs) = (
+    let (mut py, mut php, mut rs, mut ts) = (
         String::new(),
         String::from("<?php\nnamespace Shop;\n\n"),
+        String::new(),
         String::new(),
     );
     for k in 0..classes {
@@ -2326,8 +2571,10 @@ fn inherited_graph_build_timing() {
             py.push_str("class C0:\n");
             php.push_str("class C0\n{\n");
             rs.push_str("pub trait C0 {\n");
+            ts.push_str("export class C0 {\n");
             for j in 0..per {
                 py.push_str(&format!("    def r{j}(self):\n        return {j}\n\n"));
+                ts.push_str(&format!("  r{j}() {{\n    return {j};\n  }}\n\n"));
                 php.push_str(&format!(
                     "    public function r{j}()\n    {{\n        return {j};\n    }}\n\n"
                 ));
@@ -2339,21 +2586,25 @@ fn inherited_graph_build_timing() {
             py.push_str(&format!("class C{k}(C{base}):\n"));
             php.push_str(&format!("class C{k} extends C{base}\n{{\n"));
             rs.push_str(&format!("pub trait C{k}: C{base} {{\n"));
+            ts.push_str(&format!("export class C{k} extends C{base} {{\n"));
         }
         for j in 0..per {
-            let (p, h, r) = if k == 0 {
+            let (p, h, r, t) = if k == 0 {
                 (
                     format!("self.r{j}()"),
                     format!("$this->r{j}()"),
                     format!("self.r{j}()"),
+                    format!("this.r{j}()"),
                 )
             } else {
                 (
                     format!("self.m{base}_{j}() + self.r{j}() + super().m{base}_{j}()"),
                     format!("$this->m{base}_{j}() + $this->r{j}() + parent::m{base}_{j}()"),
                     format!("self.m{base}_{j}() + self.r{j}()"),
+                    format!("this.m{base}_{j}() + this.r{j}() + super.m{base}_{j}()"),
                 )
             };
+            ts.push_str(&format!("  m{k}_{j}() {{\n    return {t};\n  }}\n\n"));
             py.push_str(&format!("    def m{k}_{j}(self):\n        return {p}\n\n"));
             php.push_str(&format!(
                 "    public function m{k}_{j}()\n    {{\n        return {h};\n    }}\n\n"
@@ -2364,6 +2615,7 @@ fn inherited_graph_build_timing() {
         }
         php.push_str("}\n\n");
         rs.push_str("}\n\n");
+        ts.push_str("}\n\n");
     }
     let median = |times: &mut Vec<f64>| {
         times.sort_by(f64::total_cmp);
@@ -2373,6 +2625,7 @@ fn inherited_graph_build_timing() {
         ("python", "shop/tree.py", &py),
         ("php", "src/Tree.php", &php),
         ("rust", "src/tree.rs", &rs),
+        ("typescript", "src/tree.ts", &ts),
     ] {
         let mut uses = 0;
         let mut times: Vec<f64> = (0..15)
@@ -2407,6 +2660,102 @@ fn inherited_graph_build_timing() {
             median(&mut times)
         );
     }
+}
+
+/// Decision 0078: what calls into a base outside the repo cost the rows. 1,000 component-like
+/// TypeScript files, each a class extending a package's base (`import { Component } from
+/// 'widgets'`) that makes five calls through `this` of members it does not declare
+/// (`setState`, `forceUpdate`, `emit`) besides its own methods and reads of `this.props`; the
+/// uses stored, the bytes of their encoded rows and the time to extract and encode all of them
+/// (median of 5). Run with `cargo test --release --test it graph::outside_base_rows --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn outside_base_rows() {
+    let files: Vec<String> = (0..1_000)
+        .map(|i| {
+            format!(
+                "import {{ Component }} from 'widgets';
+import {{ helper }} from './helper';
+
+export class Panel{i} extends Component<Props, State> {{
+  state = {{ open: false }};
+  mount() {{
+    this.setState({{ open: true }});
+    this.load();
+  }}
+  load() {{
+    return helper(this.props.id).then((x) => this.setState({{ x }}));
+  }}
+  toggle() {{
+    this.setState({{ open: !this.state.open }});
+    this.forceUpdate();
+  }}
+  render() {{
+    this.emit('render');
+    this.toggle();
+    return this.props.title;
+  }}
+}}
+"
+            )
+        })
+        .collect();
+    let mut extractor = beacon::index::Extractor::default();
+    let (mut uses, mut bytes) = (0, 0);
+    let mut times: Vec<f64> = (0..5)
+        .map(|_| {
+            (uses, bytes) = (0, 0);
+            let start = Instant::now();
+            for (i, src) in files.iter().enumerate() {
+                let got = extractor.extract(&format!("src/panel{i}.ts"), src.as_bytes());
+                uses += got.uses.uses.len();
+                bytes += got.uses.encode().len();
+            }
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    println!(
+        "{} files, {} KB: {uses} uses, {bytes} bytes of uses rows, extraction and encoding median {:.1} ms",
+        files.len(),
+        files.iter().map(String::len).sum::<usize>() / 1024,
+        times[2]
+    );
+}
+
+/// Audit 44 WO1 of decision 0078: the pass that finds each method's class reads each
+/// class-like's members alone, so a TypeScript file of 20,000 top-level constants and a class
+/// costs the graph linear time in its symbols. Run with `cargo test --release --test it
+/// graph::many_top_level_symbols_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn many_top_level_symbols_timing() {
+    let mut src = String::new();
+    for i in 0..20_000 {
+        src.push_str(&format!("export const a{i} = {i};\n"));
+    }
+    src.push_str("export class Cart {\n  total() {\n    return this.fee();\n  }\n  fee() {}\n}\n");
+    let (_dir, repo, home) = setup("many_tops", &[("src/many.ts", src.as_str())]);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (c, sg) = build(&mut store, &repo);
+    let graph = Graph::build(&store, &c).unwrap();
+    let mut times: Vec<f64> = (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            SymbolGraph::build(&store, &c, &graph).unwrap();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    println!(
+        "{} nodes, {} edges, symbol graph build median {:.1} ms (min {:.1}, max {:.1})",
+        sg.node_count(),
+        sg.edge_count(),
+        times[2],
+        times[0],
+        times[4]
+    );
 }
 
 /// Audit 33 of decision 0069: outside Rust, a binding named `Self` is an ordinary one, not the

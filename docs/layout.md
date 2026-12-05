@@ -76,6 +76,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 ### Fixtures
 
 - `tests/fixtures/`: synthetic TypeScript, TSX, SQL and Markdown samples for the golden tests (`uses.ts`, `uses.tsx`: every binding, export and use form; `this_uses.ts`: uses through `this`, `super` and a class's name).
+- `tests/fixtures/inherited.ts` and `tests/fixtures/inherited.js`: the synthetic TypeScript and JavaScript modules of the bases and inherited members golden tests (bases of every form, inherited calls through `this`, `super` and the class's name, own fields and abstract methods, a base from a package, a global, a call and a class expression; decision 0078).
 - `tests/fixtures/sample.rs`: the synthetic Rust sample for the Rust golden test (every item kind, `impl`, `trait`, nested modules).
 - `tests/fixtures/uses.rs`: the synthetic Rust module of the Rust imports and uses golden test (every `use` form, `mod`, `extern crate`, paths, macros, `#[cfg(test)]`).
 - `tests/fixtures/self_uses.rs`: the synthetic Rust module of the uses through `self` and `Self` golden test (decision 0069).
@@ -99,6 +100,8 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/fixtures/format/inherited.py`: the frozen copy of `tests/fixtures/inherited.py` for the Python extractor's golden output.
 - `tests/fixtures/format/self_uses.php`: the frozen copy of `tests/fixtures/self_uses.php` for the PHP extractor's golden output.
 - `tests/fixtures/format/inherited.php`: the frozen copy of `tests/fixtures/inherited.php` for the PHP extractor's golden output.
+- `tests/fixtures/format/inherited.ts`: the frozen copy of `tests/fixtures/inherited.ts` for the TypeScript extractor's golden output.
+- `tests/fixtures/format/inherited.js`: the frozen copy of `tests/fixtures/inherited.js` for the TypeScript extractor's golden output (JavaScript).
 
 ## Imports, symbol graph and impact
 

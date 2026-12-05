@@ -714,7 +714,7 @@ nothing uses it and no test covers it"
     assert_eq!(
         ask(&store, &c, &r, &graph, "Wallet.total"),
         format!(
-            "approximate: users of its class that mention total, and its uses through this, super and the class's name; {RESOLVED}
+            "approximate: users of its class that mention total, and its uses through this, super and the class's name, its subclasses' included; {RESOLVED}
 src/money.ts:11-13  Wallet.total(): number  [{money}]
 1 use in 1 file:
   src/pay.ts:2-2  t
@@ -1053,7 +1053,7 @@ fn methods_used_through_this_and_super() {
     let base = &git(&root, &["hash-object", "src/base.ts"])[..7];
     let approximate = |name: &str| {
         format!(
-            "approximate: users of its class that mention {name}, and its uses through this, super and the class's name; {RESOLVED}"
+            "approximate: users of its class that mention {name}, and its uses through this, super and the class's name, its subclasses' included; {RESOLVED}"
         )
     };
     // Through `this` in an arrow function; not from the nested function's `this`.
@@ -1128,8 +1128,10 @@ tests to run (1):
 }
 
 /// Twelfth audit T4: a class using the method's class stays among the approximate users when a
-/// member that is not listed on its own mentions the method (an inherited `this.start()`, which
-/// no edge reaches), or when its own lines do.
+/// member that is not listed on its own mentions the method (an inherited `this.start` read, not
+/// called, which no edge reaches), or when its own lines do. Since decision 0078 the inherited
+/// call `this.start()` of `Inherits.go` reaches `Base.start`: the method is listed, its class
+/// is not.
 #[test]
 fn a_class_user_stays_for_a_mention_no_listed_member_holds() {
     let files = [
@@ -1148,6 +1150,11 @@ export class Inherits extends Base {
 export class Field extends Base {
   first = 'start';
 }
+export class Reads extends Base {
+  go() {
+    return this.start;
+  }
+}
 export class Quiet extends Base {
   go() {
     return 2;
@@ -1162,7 +1169,7 @@ export class Quiet extends Base {
     let answer = ask(&store, &c, &repo, &graph, "Base.start");
     assert!(
         answer.contains(
-            "\n2 uses in 1 file:\n  src/users.ts:2-6  Inherits\n  src/users.ts:7-9  Field\n"
+            "\n3 uses in 1 file:\n  src/users.ts:3-5  Inherits.go\n  src/users.ts:7-9  Field\n  src/users.ts:10-14  Reads\n"
         ),
         "{answer}"
     );
@@ -1190,7 +1197,7 @@ fn the_first_line_names_typescript_beside_another_language() {
     let first = answer.lines().next().unwrap();
     assert!(
         first.starts_with(
-            "approximate: users of its class that mention total, and in Python its uses through self, cls, super() and the class's name, its subclasses' included, and in TypeScript its uses through this, super and the class's name; from resolved imports"
+            "approximate: users of its class that mention total, and in Python its uses through self, cls, super() and the class's name, its subclasses' included, and in TypeScript its uses through this, super and the class's name, its subclasses' included; from resolved imports"
         ),
         "{answer}"
     );
@@ -1891,7 +1898,7 @@ run: vitest run web/src/money.test.ts web/src/cart.spec.ts"
     assert_eq!(
         ask("Cart.total"),
         format!(
-            "approximate: users of its class that mention total, and its uses through this, super and the class's name; {SEEN}
+            "approximate: users of its class that mention total, and its uses through this, super and the class's name, its subclasses' included; {SEEN}
 web/src/cart.ts:3-5  Cart.total(): string  [e8b2be1]
 1 use in 1 file, 1 of them tests:
   web/src/cart.spec.ts

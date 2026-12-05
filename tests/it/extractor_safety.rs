@@ -482,9 +482,11 @@ const GOLDEN: &[Golden] = &[
             "dynamic.ts",
             "sample.tsx",
             "uses.tsx",
+            "inherited.ts",
+            "inherited.js",
         ],
-        format: 1,
-        digest: "5438b922cfda2a3e",
+        format: 2,
+        digest: "8720f170bc082766",
     },
     Golden {
         languages: &["Rust"],

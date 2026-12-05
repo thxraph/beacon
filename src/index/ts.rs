@@ -1,6 +1,6 @@
 //! Symbols and import specifiers for TypeScript, TSX and JavaScript.
 
-use super::uses::{Binding, Export, Use, Uses};
+use super::uses::{BASE, Binding, Export, SUPER, Use, Uses};
 use super::{Extracted, Symbol, first_line, node_text, tidy};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree, TreeCursor};
@@ -8,7 +8,7 @@ use tree_sitter::{Node, Tree, TreeCursor};
 /// The format of the rows the indexer writes for TypeScript, TSX and JavaScript contents,
 /// recorded per language in `index.db` (decision 0067): raise it by one with any change to
 /// them, and pin the new digest in `tests/it/extractor_safety.rs` (docs/adding-a-language.md).
-pub(super) const FORMAT: i64 = 1;
+pub(super) const FORMAT: i64 = 2;
 
 pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
     let statements = statements(tree.root_node());
@@ -47,7 +47,14 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
             exports(*st, src, &by_local, &mut uses.exports);
         }
     }
-    uses.uses = references(tree.root_node(), src, &out, &uses.bindings, &dynamic);
+    uses.uses = references(
+        tree.root_node(),
+        &statements,
+        src,
+        &out,
+        &uses.bindings,
+        &dynamic,
+    );
     Extracted {
         symbols: out.symbols,
         imports: imports_found,
@@ -581,6 +588,7 @@ fn exports(st: Node, src: &[u8], bindings: &HashMap<&str, &Binding>, out: &mut V
 /// innermost symbol holding it; a name declared inside a symbol hides the outer one there.
 fn references(
     root: Node,
+    statements: &[Node],
     src: &[u8],
     out: &Out,
     bindings: &[Binding],
@@ -640,9 +648,42 @@ fn references(
             _ => {}
         }
     }
+    // Per stored class, by position, the base it extends when the file knows it, and the names
+    // of its members (decision 0078).
+    let heirs: HashMap<u32, Heir> = stored_classes(statements, out)
+        .map(|(k, class)| {
+            let base = known_base(class, src, |name, whole| {
+                if whole {
+                    wanted.get(name) == Some(&false)
+                } else {
+                    file_bound.contains(name)
+                }
+            });
+            (k, Heir::of(class, base, src))
+        })
+        .collect();
+    // A member `m` of the class at `k` that it may inherit: it has a base the file knows and
+    // declares no member of that name (a method of either kind, a field, an abstract method),
+    // and `m` is not `#private`.
+    let inherits = |k: u32, m: &str| {
+        !m.starts_with('#')
+            && heirs
+                .get(&k)
+                .is_some_and(|h| h.base.is_some() && !h.own.contains(m))
+    };
     let mut found: Vec<Use> = Vec::new();
-    // Members of a class through `this` and `super`: no name a symbol declares hides them.
-    let mut members: Vec<Use> = Vec::new();
+    // Members of a class through `this` and `super`, and the bases of classes: no name a symbol
+    // declares hides them.
+    let mut members: Vec<Use> = heirs
+        .iter()
+        .filter_map(|(&k, h)| {
+            Some(Use {
+                owner: Some(k),
+                name: h.base.clone()?,
+                member: Some(format!("{BASE}0")),
+            })
+        })
+        .collect();
     let mut declared: HashMap<Option<u32>, HashSet<String>> = HashMap::new();
     // Declaration names, not references.
     let mut skip: HashSet<usize> = HashSet::new();
@@ -681,8 +722,7 @@ fn references(
                     .owners
                     .get(&node.id())
                     .copied()
-                    .filter(|&o| out.symbols[o as usize].kind == "class")
-                    .map(|o| (o, node));
+                    .filter(|&o| out.symbols[o as usize].kind == "class");
                 Some(This::Class(class))
             }
             // A class's members sit two levels below it, in its body.
@@ -743,17 +783,19 @@ fn references(
                         } else {
                             None
                         };
-                        // `C.m`, `C` a class of the file that declares a static method `m`: also
-                        // a use of `C.m`.
+                        // `C.m`, `C` a class of the file that declares a static method `m`, or
+                        // `C.m()` of a member `C` may inherit (decision 0078): also a use of
+                        // `C.m`.
                         let bound = owner.is_some_and(|o| owned.contains_key(&(o, name.as_str())))
                             || file_bound.contains(name.as_str());
                         if !namespace
                             && !bound
-                            && let Some(c) = classes.get(name.as_str())
+                            && let Some(&c) = classes.get(name.as_str())
                             && let Some(m) = member_read(&mut cursor, src)
-                            && methods
-                                .get(c)
+                            && (methods
+                                .get(&c)
                                 .is_some_and(|ms| ms.contains(&(m.as_str(), true)))
+                                || inherits(c, &m) && called(&mut cursor))
                         {
                             found.push(Use {
                                 owner,
@@ -769,9 +811,9 @@ fn references(
                     }
                 }
             }
-            // `this.m` and `super.m` inside a stored class (decision 0051).
+            // `this.m` and `super.m` inside a stored class (decisions 0051 and 0078).
             "this" | "super" => {
-                if let Some(&(_, This::Member((c, class), is_static))) = this_at.last()
+                if let Some(&(_, This::Member(c, is_static))) = this_at.last()
                     && let Some(m) = member_read(&mut cursor, src)
                 {
                     // A method of the class of that name, static in a static member and an
@@ -781,24 +823,33 @@ fn references(
                             .get(k)
                             .is_some_and(|ms| ms.contains(&(m.as_str(), is_static)))
                     };
-                    // A binding the symbol declares itself would take the use over in the graph,
-                    // which resolves the symbol's bindings first: nothing is stored then.
-                    let rebound =
-                        |name: &str| owner.is_some_and(|o| owned.contains_key(&(o, name)));
                     let name = if node.kind() == "this" {
+                        // A binding the symbol declares itself would take the use over in the
+                        // graph, which resolves the symbol's bindings first: nothing is stored
+                        // then. A member the class may inherit only when it is called.
                         let name = &out.symbols[c as usize].name;
-                        (declares(&c) && !rebound(name)).then(|| name.clone())
+                        let rebound =
+                            owner.is_some_and(|o| owned.contains_key(&(o, name.as_str())));
+                        (!rebound && (declares(&c) || inherits(c, &m) && called(&mut cursor)))
+                            .then(|| name.clone())
                     } else {
-                        // `extends B`, read at the class's level: a binding of the file that is
-                        // no namespace, or a class of the file that declares `m`.
-                        heritage(class, src).filter(|b| {
-                            !rebound(b)
-                                && if file_bound.contains(b.as_str()) {
-                                    wanted.get(b) == Some(&false)
-                                } else {
-                                    classes.get(b.as_str()).is_some_and(declares)
+                        // `super.m`, read from the class's bases past itself, when the file knows
+                        // its base: any member of a binding's or a chain's; of a class of the
+                        // file, a method of the kind `this` would need, or a member it may
+                        // inherit itself (decision 0078).
+                        heirs
+                            .get(&c)
+                            .and_then(|h| h.base.as_deref())
+                            .filter(|b| match classes.get(b) {
+                                Some(k) if !file_bound.contains(b) => {
+                                    declares(k)
+                                        || heirs.get(k).is_some_and(|h| {
+                                            h.base.is_some() && !h.own.contains(m.as_str())
+                                        })
                                 }
-                        })
+                                _ => true,
+                            })
+                            .map(|_| SUPER.to_string())
                     };
                     if let Some(name) = name {
                         members.push(Use {
@@ -888,15 +939,15 @@ fn member_of(node: Node, src: &[u8]) -> Option<String> {
 
 /// What `this` is from one node of the walk on (decision 0051).
 #[derive(Clone, Copy)]
-enum This<'t> {
+enum This {
     /// A function, an object literal's method, a decorator, a class member's computed key or a
     /// member of a class Beacon does not store: `this.m` names nothing.
     Fresh,
     /// A class's body outside its members (its heritage, its methods' decorators): nothing; its
-    /// members get the stored class (its position and node), if any.
-    Class(Option<(u32, Node<'t>)>),
+    /// members get the stored class (its position), if any.
+    Class(Option<u32>),
     /// A member of a stored class, and whether it is static (a static method, field or block).
-    Member((u32, Node<'t>), bool),
+    Member(u32, bool),
 }
 
 /// Whether a class member is written `static`: a static method, field or block.
@@ -908,7 +959,8 @@ fn is_static(member: Node) -> bool {
 }
 
 /// The member read from the node at `cursor` when it is the object of `x.m`, `x?.m` or `x['m']`
-/// (a string literal): `m`, a `#private` name as written. Reaches the parent through the cursor
+/// (a string literal): `m`, a `#private` name as written; none for an empty name (`x['']`, or
+/// the missing name of a broken `x.`, audit 44 WO2). Reaches the parent through the cursor
 /// (`Node::parent` walks down from the root) and leaves the cursor on the node.
 fn member_read(cursor: &mut TreeCursor, src: &[u8]) -> Option<String> {
     if cursor.field_name() != Some("object") {
@@ -921,17 +973,59 @@ fn member_read(cursor: &mut TreeCursor, src: &[u8]) -> Option<String> {
     let parent = cursor.node();
     cursor.goto_first_child();
     while cursor.node().id() != id && cursor.goto_next_sibling() {}
-    match parent.kind() {
+    let member = match parent.kind() {
         "member_expression" => parent
             .child_by_field_name("property")
             .map(|p| node_text(src, p)),
         "subscript_expression" => string_value(parent.child_by_field_name("index")?, src),
         _ => None,
-    }
+    };
+    member.filter(|m| !m.is_empty())
 }
 
-/// The name a class `extends` when it is a plain name: `class C extends B` gives `B`.
-fn heritage(class: Node, src: &[u8]) -> Option<String> {
+/// Whether the member read at `cursor` (the object of `x.m` or `x['m']`, as `member_read` found
+/// it) is called: `x.m()`, `x?.m()`, `x.m?.()`, `x.m!()`, a tagged template. Leaves the cursor
+/// on the node.
+fn called(cursor: &mut TreeCursor) -> bool {
+    let id = cursor.node().id();
+    if !cursor.goto_parent() {
+        return false;
+    }
+    let mut call = cursor.field_name() == Some("function");
+    // `x.m!()`: the member wrapped in a non-null assertion (audit 44).
+    let member = cursor.node().id();
+    if !call && cursor.goto_parent() {
+        call = cursor.node().kind() == "non_null_expression"
+            && cursor.field_name() == Some("function");
+        cursor.goto_first_child();
+        while cursor.node().id() != member && cursor.goto_next_sibling() {}
+    }
+    cursor.goto_first_child();
+    while cursor.node().id() != id && cursor.goto_next_sibling() {}
+    call
+}
+
+/// The stored classes among the program's statements, as (position, node): declared, exported
+/// or the default export's (decision 0078).
+fn stored_classes<'t>(statements: &[Node<'t>], out: &Out) -> impl Iterator<Item = (u32, Node<'t>)> {
+    statements.iter().filter_map(|&st| {
+        let node = if st.kind() == "export_statement" {
+            st.child_by_field_name("declaration")
+                .or_else(|| st.child_by_field_name("value"))?
+        } else {
+            st
+        };
+        let &k = out.owners.get(&node.id())?;
+        (out.symbols[k as usize].kind == "class").then_some((k, node))
+    })
+}
+
+/// The base a class `extends`, named as a use of it is, when the file knows it (`knows(name,
+/// true)` for a plain name, `knows(head, false)` for the first name of a chain): a plain name
+/// (`extends Base`, `extends Base<T>`), or a chain of names (`extends ns.Base`, `a.b.Base`).
+/// A call (`mixin(Base)`), a class expression or any other expression gives none (decision
+/// 0078).
+fn known_base(class: Node, src: &[u8], knows: impl Fn(&str, bool) -> bool) -> Option<String> {
     let mut cursor = class.walk();
     let heritage = class
         .named_children(&mut cursor)
@@ -940,10 +1034,88 @@ fn heritage(class: Node, src: &[u8]) -> Option<String> {
     let extends = heritage
         .named_children(&mut cursor)
         .find(|n| n.kind() == "extends_clause")?;
-    extends
-        .child_by_field_name("value")
-        .filter(|v| v.kind() == "identifier")
-        .map(|v| node_text(src, v))
+    let mut value = extends.child_by_field_name("value")?;
+    // The chain's names from the last, walking down the objects.
+    let mut names = Vec::new();
+    while value.kind() == "member_expression" {
+        let property = value
+            .child_by_field_name("property")
+            .filter(|p| p.kind() == "property_identifier")
+            .filter(|_| value.child_by_field_name("optional_chain").is_none())?;
+        names.push(node_text(src, property));
+        value = value.child_by_field_name("object")?;
+    }
+    if value.kind() != "identifier" {
+        return None;
+    }
+    let head = node_text(src, value);
+    if !knows(&head, names.is_empty()) {
+        return None;
+    }
+    names.push(head);
+    names.reverse();
+    Some(names.join("."))
+}
+
+/// A stored class's base and the names of its members (decision 0078).
+struct Heir {
+    /// The base it extends, when the file knows it (`known_base`).
+    base: Option<String>,
+    /// The names of its methods, fields and abstract methods and signatures, as `this.m` reads
+    /// them (a quoted name without its quotes, a `#private` one with its `#`).
+    own: HashSet<String>,
+}
+
+impl Heir {
+    fn of(class: Node, base: Option<String>, src: &[u8]) -> Heir {
+        let mut own = HashSet::new();
+        if base.is_some()
+            && let Some(body) = class.child_by_field_name("body")
+        {
+            let mut cursor = body.walk();
+            for member in body.named_children(&mut cursor) {
+                if matches!(
+                    member.kind(),
+                    "method_definition"
+                        | "public_field_definition"
+                        | "abstract_method_signature"
+                        | "method_signature"
+                ) && let Some(n) = member.child_by_field_name("name")
+                    && let Some(name) = name_text(n, src)
+                {
+                    if name == "constructor"
+                        && let Some(params) = member.child_by_field_name("parameters")
+                    {
+                        parameter_properties(params, src, &mut own);
+                    }
+                    own.insert(name);
+                }
+            }
+        }
+        Heir { base, own }
+    }
+}
+
+/// The names of a constructor's parameter properties (`constructor(private pay: Payer)`,
+/// `readonly`, `override`), which are fields of its class, added to `own`.
+fn parameter_properties(params: Node, src: &[u8], own: &mut HashSet<String>) {
+    let mut cursor = params.walk();
+    for p in params.named_children(&mut cursor) {
+        let mut inner = p.walk();
+        let property = p.children(&mut inner).any(|c| {
+            matches!(
+                c.kind(),
+                "accessibility_modifier" | "override_modifier" | "readonly"
+            )
+        });
+        if property
+            && let Some(pattern) = p
+                .child_by_field_name("pattern")
+                .filter(|n| n.kind() == "identifier")
+        {
+            own.insert(node_text(src, pattern));
+        }
+    }
 }
 
 fn field_is(parent: Node, field: &str, node: Node) -> bool {
