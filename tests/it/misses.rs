@@ -629,6 +629,34 @@ fn a_held_back_whole_read_is_large_in_table_6() {
     );
 }
 
+/// Decision 0048, 2026-12-05: a shell read after variable assignments, or with a last
+/// `| head -N`, is a read of one file in table 6; one through a variable never assigned is not.
+#[test]
+fn shell_reads_through_variables_and_head_are_of_one_file() {
+    let (dir, home, _) = fixture("shell-vars");
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let logs = dir.join("logs-shell-vars");
+    Log::new(&shop, 1)
+        .bash(&format!("W='{shop}'; sed -n 1,5p \"$W/src/big.ts\""), "a")
+        .bash(
+            &format!("W='{shop}'; R=$W/src; cd \"$R\" && cat big.ts"),
+            "b",
+        )
+        .bash("cat src/big.ts | head -40", "c")
+        .bash("sed -n 1,5p $NOT_SET/src/big.ts", "d")
+        .write(&logs.join("s.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (_, v) = report(&home, &["--logs", &logs]);
+    let calls = &repo_figures(&v, "shop")["calls"];
+    assert_eq!(calls["ranged"], json!({"count": 2, "bytes": 2}), "{v:#}");
+    assert_eq!(
+        calls["whole_small"],
+        json!({"count": 1, "bytes": 1}),
+        "{v:#}"
+    );
+    assert_eq!(calls["other"], json!({"count": 1, "bytes": 1}), "{v:#}");
+}
+
 /// Table 6 (decision 0064): every search and read by a built-in or shell tool, classed by what
 /// it was; the classes hold every such call, and a call that is no search or read is in none.
 #[test]

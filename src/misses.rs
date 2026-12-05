@@ -504,10 +504,10 @@ enum Class {
 /// the baseline classes calls (`transcript::category`): a search for files by name (`Glob`,
 /// `find`, `fd`, `ls`, `Get-ChildItem`), a search for one plain name (`rules::search`), another
 /// text search; a read of one file (`rules::file_read`: the built-in `Read`, `cat`, `head`,
-/// `tail`, `sed -n`, `Get-Content`, after `cd`-like segments) by the file it reads, found as
-/// the follow check finds the file touched next (also in a worktree removed since), and whether
-/// it reads it whole; or a read of no one file (several files, a pipe, `bat`, `less`). `None`
-/// for any other call.
+/// `tail`, `sed -n`, `Get-Content`, after `cd`-like and assignment segments) by the file it
+/// reads, found as the follow check finds the file touched next (also in a worktree removed
+/// since), and whether it reads it whole; or a read of no one file (several files, another pipe,
+/// `bat`, `less`). `None` for any other call.
 fn class_of(tool: &str, input: &Value, cwd: &str, repo: &Tracked) -> Option<Class> {
     match transcript::category(tool, input) {
         Category::Search => {
@@ -1936,7 +1936,7 @@ pub fn render(d: &Value) -> String {
         let _ = writeln!(o, "## 6. Searches and reads, by what they were\n");
         let _ = writeln!(
             o,
-            "Every search and read by a built-in or shell tool, as the baseline counts them (the built-in Read, Grep and Glob; a shell command line led by a read or search command). A name is a plain identifier of {MIN_NAME_CHARS} or more characters, known when defined in 1 to {MAX_DEFINITIONS} places as in table 1, and in more places as the common names; files by name are Glob, `find`, `fd`, `ls` and `Get-ChildItem`. A read is of one file when the rules of the read gate read it so (`Read`, `cat`, `head`, `tail`, `sed -n` or `Get-Content` of one file, after `cd`); a whole read of an indexed code or test file is large over {} bytes returned or when the read gate held it back (what was asked for, not the reason that came back), and may also count in table 2. The rest read no one file (several files, a pipe, `bat`, `less`).\n",
+            "Every search and read by a built-in or shell tool, as the baseline counts them (the built-in Read, Grep and Glob; a shell command line led by a read or search command). A name is a plain identifier of {MIN_NAME_CHARS} or more characters, known when defined in 1 to {MAX_DEFINITIONS} places as in table 1, and in more places as the common names; files by name are Glob, `find`, `fd`, `ls` and `Get-ChildItem`. A read is of one file when the rules of the read gate read it so (`Read`, `cat`, `head`, `tail`, `sed -n` or `Get-Content` of one file, after `cd` and `NAME=value` segments whose variables it may use, perhaps with a last `| head -N`); a whole read of an indexed code or test file is large over {} bytes returned or when the read gate held it back (what was asked for, not the reason that came back), and may also count in table 2. The rest read no one file (several files, another pipe, a variable not assigned on the line, `bat`, `less`).\n",
             n(LARGE_READ_BYTES)
         );
         table(
