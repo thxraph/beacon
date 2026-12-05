@@ -200,8 +200,11 @@ pub fn shell_args(cmd: &str) -> (Vec<String>, Vec<String>) {
         expanded_words(text, vars).unwrap_or_else(|| shell_words(text))
     };
     let mut cd = Vec::new();
-    for seg in cmd[..start].split(['\n', ';', '&', '|']) {
-        if assign(seg, &mut vars) != Some(false) {
+    let segments: Vec<&str> = cmd[..start].split(['\n', ';', '&', '|']).collect();
+    for (i, seg) in segments.iter().enumerate() {
+        // The last is the command's own segment up to it: its `NAME=value` words are given to
+        // the command alone, after bash has put in its arguments' variables (audit 43).
+        if i + 1 < segments.len() && assign(seg, &mut vars) != Some(false) {
             continue;
         }
         let mut words = split(seg, &vars).into_iter();
@@ -216,9 +219,34 @@ pub fn shell_args(cmd: &str) -> (Vec<String>, Vec<String>) {
 /// Shell variables a command line assigned, in order: the last of a name holds.
 type Vars = [(String, String)];
 
-/// For a segment that is only plain assignments (`NAME=value ...`, or after `export`): adds
-/// them to `vars`, each value with the variables before it put in, and gives `Some(true)`;
-/// `Some(false)` for any other segment; `None` when a value names a variable not assigned.
+/// Variables bash gives a meaning of its own (word splitting, `cd`'s search path, the home
+/// folder, values it sets itself): an assignment of one is not a plain one (audit 43).
+const SPECIAL_VARS: &[&str] = &[
+    "_",
+    "IFS",
+    "CDPATH",
+    "HOME",
+    "PWD",
+    "OLDPWD",
+    "RANDOM",
+    "SRANDOM",
+    "SECONDS",
+    "LINENO",
+    "BASHPID",
+    "EPOCHSECONDS",
+    "EPOCHREALTIME",
+    "UID",
+    "EUID",
+    "PPID",
+    "BASHOPTS",
+    "SHELLOPTS",
+];
+
+/// For a segment that is only plain assignments (`NAME=value ...`, or after `export`; none of
+/// `SPECIAL_VARS`): adds them to `vars`, each value with the variables before it put in, and
+/// gives `Some(true)`; `Some(false)` for any other segment; `None` when a value names a variable
+/// not assigned, its name and the later ones of the segment then taken out of `vars` (their
+/// values are not known).
 fn assign(seg: &str, vars: &mut Vec<(String, String)>) -> Option<bool> {
     let raw = raw_words(seg);
     let words = match raw.split_first() {
@@ -229,11 +257,17 @@ fn assign(seg: &str, vars: &mut Vec<(String, String)>) -> Option<bool> {
         .iter()
         .map_while(|w| w.split_once('=').filter(|(n, _)| is_identifier(n)))
         .collect();
-    if words.is_empty() || pairs.len() < words.len() {
+    if words.is_empty()
+        || pairs.len() < words.len()
+        || pairs.iter().any(|(n, _)| SPECIAL_VARS.contains(n))
+    {
         return Some(false);
     }
-    for (name, value) in pairs {
-        let value = expand(value, vars, true)?;
+    for (i, &(name, value)) in pairs.iter().enumerate() {
+        let Some(value) = expand(value, vars, true) else {
+            vars.retain(|(n, _)| !pairs[i..].iter().any(|(m, _)| m == n));
+            return None;
+        };
         vars.push((name.to_string(), value));
     }
     Some(true)
@@ -265,12 +299,17 @@ fn raw_words(text: &str) -> Vec<&str> {
 }
 
 /// The words of `text` as bash splits them (`shell_words`), with `$NAME` and `${NAME}` outside
-/// single quotes replaced by their values in `vars` (`expand`).
+/// single quotes replaced by their values in `vars` (`expand`). A word without quotes that
+/// comes out empty is dropped, as bash drops it (audit 43: `cd $W` with `W` empty is `cd`).
 fn expanded_words(text: &str, vars: &Vars) -> Option<Vec<String>> {
-    raw_words(text)
-        .into_iter()
-        .map(|w| expand(w, vars, false))
-        .collect()
+    let mut words = Vec::new();
+    for w in raw_words(text) {
+        let word = expand(w, vars, false)?;
+        if !word.is_empty() || w.contains(['"', '\'']) {
+            words.push(word);
+        }
+    }
+    Some(words)
 }
 
 /// One shell word without its quotes, with `$NAME` and `${NAME}` outside single quotes replaced
@@ -1242,9 +1281,24 @@ mod tests {
             "export; cat a.ts",
             "W=/r ls; cat a.ts",
             "W=/r cat $W/a.ts",
+            "W=/x; W=/r cat $W/a.ts",
+            "W=/a; W=$NOPE/b; cat $W/c.ts",
+            // Audit 43: variables bash gives a meaning of its own.
+            "IFS=/; cat a.ts",
+            "_=/r; cat $_/a.ts",
+            "CDPATH=/x; cd src && cat big.ts",
+            "export HOME=/r; cat a.ts",
+            "W=/r RANDOM=1; cat $W/a.ts",
+            // An empty value put in outside quotes is no word: `cat` of nothing.
+            "W=; cat $W",
         ] {
             assert_eq!(read(cmd), None, "{cmd}");
         }
+        // Audit 43: a `cd` whose folder comes out empty is a bare `cd`, to the home folder.
+        assert_eq!(
+            read("W=; cd $W && cat src/big.ts"),
+            s("src/big.ts", &["~"], Lines::Whole)
+        );
         // PowerShell is unchanged: no assignments, and `$x` is kept as written.
         let ps = |c: &str| file_read("PowerShell", &json!({ "command": c })).map(|r| r.path);
         assert_eq!(ps("W=x; cat a.ts"), None);
@@ -1362,5 +1416,33 @@ mod tests {
             (s(&["$HOME"]), s(&["$X/a.ts"]))
         );
         assert_eq!(raw_words(" a 'b c'd  \"e\" "), ["a", "'b c'd", "\"e\""]);
+        // Audit 43: the command's own `NAME=value` words are its alone, after its arguments'
+        // variables are put in; a value not known makes its name unknown.
+        assert_eq!(shell_args("W=/r cat $W/a.ts"), (s(&[]), s(&["$W/a.ts"])));
+        assert_eq!(
+            shell_args("W=/x; W=/r cat $W/a.ts"),
+            (s(&[]), s(&["/x/a.ts"]))
+        );
+        assert_eq!(
+            shell_args("W=/a; W=$NOPE/b; cat $W/c.ts"),
+            (s(&[]), s(&["$W/c.ts"]))
+        );
+        assert_eq!(
+            shell_args("W=/a; V=/v W=$NOPE/b; cat $V/$W/c.ts"),
+            (s(&[]), s(&["$V/$W/c.ts"]))
+        );
+        assert_eq!(
+            shell_args("W=/a; V=/v W=$NOPE/b; cat $V/c.ts"),
+            (s(&[]), s(&["/v/c.ts"]))
+        );
+        // Bash's own variables are not taken; an empty folder is a bare `cd`.
+        assert_eq!(
+            shell_args("CDPATH=/x; cd src && cat $CDPATH/a.ts"),
+            (s(&["src"]), s(&["$CDPATH/a.ts"]))
+        );
+        assert_eq!(
+            shell_args("W=; cd $W && cat a.ts"),
+            (s(&["~"]), s(&["a.ts"]))
+        );
     }
 }
