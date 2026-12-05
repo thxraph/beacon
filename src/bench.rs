@@ -1101,14 +1101,14 @@ mod tests {
         // A round whose kill ended 2.5 s or more after the start (a machine so busy that the
         // 100 ms polls and the kill lagged) may have let the second shell's sleep run out
         // first, so its marker proves nothing: it runs again, up to three rounds, the last
-        // taken as it comes.
+        // taken as it comes. A round that did not time out is never rerun.
         let mut round = 0;
         let (out, written) = loop {
             round += 1;
             let _ = std::fs::remove_file(&marker);
             let start = Instant::now();
             let out = run_limited(shell(&line), None, Duration::from_secs(1)).unwrap();
-            if out.seconds >= 2.5 && round < 3 {
+            if out.timed_out && out.seconds >= 2.5 && round < 3 {
                 continue;
             }
             // Past the marker's time, with room for a slow start.

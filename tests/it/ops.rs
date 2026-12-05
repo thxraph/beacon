@@ -416,10 +416,14 @@ fn a_slow_request_traces_itself() {
         assert!(run(&["locate", "gamma"]).contains("src/g.ts"));
         let located = std::time::Instant::now();
         let released = held.join().unwrap();
-        if released.saturating_duration_since(located) >= std::time::Duration::from_secs(1) {
+        let gap = released.saturating_duration_since(located);
+        if gap >= std::time::Duration::from_secs(1) {
             assert!(
                 round < 3,
-                "the hold never came before the locate in {round} rounds"
+                "in {round} rounds the locate returned 1 s or more before the hold ended (last \
+                 gap {gap:?}): the hold reached the daemon late each time, or locate no longer \
+                 waits on the store's lock; locate traces: {:?}",
+                traces(&home, "locate")
             );
             continue;
         }

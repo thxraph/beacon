@@ -901,7 +901,7 @@ fn the_kept_figures_follow_the_index_and_the_ledger() {
     assert_eq!(deleted.1, [json!(1), json!(2)]);
     assert_eq!(deleted.2, json!(pages()));
 
-    // The ledger: the repo's latest time, whatever the order of the rows.
+    // The ledger: the repo's latest agent call, whatever the order of the rows.
     let list = ops.handle("repo.list", json!({})).unwrap();
     let common = list["repos"][0]["repo"].as_str().unwrap().to_string();
     let state = State::open(&home.join("state.db")).unwrap();

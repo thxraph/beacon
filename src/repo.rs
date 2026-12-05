@@ -426,7 +426,7 @@ impl Cx<'_> {
         Ok(())
     }
 
-    /// `repo.list`, with the latest ledger time of each repo (`last_calls`). Without them
+    /// `repo.list`, with the time of each repo's latest agent call (`last_calls`). Without them
     /// (`stats.overview`'s attention-only form), a repo's files, symbols and last call are null:
     /// counting a large view's files is most of the answer's time.
     fn list(&mut self, last_calls: Option<HashMap<String, i64>>) -> Result<Value> {
