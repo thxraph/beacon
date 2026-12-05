@@ -1909,3 +1909,157 @@ no test covers the change"
         )
     );
 }
+
+// --- One test binary (decision 0071, 2026-12-05) ---
+
+/// A package whose integration tests are mostly one binary, `it` (`tests/it/main.rs` with
+/// `mod` lines and a function of its own: two modules with tests, one in a folder and using the
+/// root's function, and shared helpers without), beside a binary `api` whose root declares its
+/// module through `#[path]`, and a flat test target.
+fn one_binary() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+        ("src/lib.rs", "pub mod cli;\npub mod store;\n"),
+        ("src/store.rs", "pub fn open() -> usize {\n    1\n}\n"),
+        ("src/cli.rs", "pub fn run() -> usize {\n    2\n}\n"),
+        (
+            "tests/it/main.rs",
+            "mod cli;\nmod deep;\nmod helpers;\nmod store;\n\npub fn one() -> usize {\n    1\n}\n",
+        ),
+        (
+            "tests/it/store.rs",
+            "#[test]\nfn opens() {\n    assert_eq!(kit::store::open(), 1);\n}\n",
+        ),
+        ("tests/it/deep/mod.rs", "mod more;\n"),
+        (
+            "tests/it/deep/more.rs",
+            "#[test]\nfn opens_too() {\n    assert_eq!(kit::store::open(), crate::one());\n}\n",
+        ),
+        (
+            "tests/it/helpers.rs",
+            "pub fn run_twice() -> usize {\n    kit::cli::run() * 2\n}\n",
+        ),
+        (
+            "tests/it/cli.rs",
+            "use crate::helpers::run_twice;\n\n#[test]\nfn runs() {\n    assert_eq!(run_twice(), 4);\n}\n",
+        ),
+        ("tests/api.rs", "#[path = \"api/orders.rs\"]\nmod orders;\n"),
+        (
+            "tests/api/orders.rs",
+            "#[test]\nfn orders_open() {\n    assert_eq!(kit::store::open(), 1);\n}\n",
+        ),
+        (
+            "tests/flat.rs",
+            "#[test]\nfn f() {\n    assert_eq!(kit::store::open(), 1);\n}\n",
+        ),
+    ]
+}
+
+/// A module of a test target with tests is run by its module path, not the whole target; the
+/// modules of one target share one command; a flat test target stays `--test <name>`.
+#[test]
+fn a_module_of_one_test_binary_is_run_by_its_module_path() {
+    let (_dir, repo, home) = setup("one_binary", &one_binary());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "open");
+    assert!(
+        got.ends_with(
+            "tests to run (4):
+  tests/it/store.rs  same name
+  tests/api/orders.rs  uses it
+  tests/flat.rs  uses it
+  tests/it/deep/more.rs  uses it
+run the Rust tests: cargo test --test it -- store:: deep::more::; cargo test --test api orders::; cargo test --test flat"
+        ),
+        "{got}"
+    );
+    // The file's answer names the same commands.
+    let file = impact_of(&ops, &repo, "src/store.rs");
+    assert!(
+        file.ends_with(
+            "\nrun the Rust tests: cargo test --test it -- store:: deep::more::; cargo test --test api orders::; cargo test --test flat"
+        ),
+        "{file}"
+    );
+    assert!(!file.contains("tests/it/main.rs  "), "{file}");
+
+    // A module file asked about is its own test, in place of the root that declares it; a
+    // module using the root's own function imports no importer through it.
+    let own = impact_of(&ops, &repo, "tests/it/store.rs");
+    assert!(
+        own.ends_with(
+            "tests to run (1):
+  tests/it/store.rs  its own tests
+run the Rust tests: cargo test --test it store::"
+        ),
+        "{own}"
+    );
+}
+
+/// Shared helpers of a test binary hold no tests: a change they see runs the whole binary,
+/// whose root declares them, and the module filters it holds add nothing beside it.
+#[test]
+fn a_helper_module_of_one_test_binary_runs_the_whole_binary() {
+    let (_dir, repo, home) = setup("one_binary_helpers", &one_binary());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "run");
+    assert!(
+        got.contains("\n  tests/it/helpers.rs:1-3  run_twice\n"),
+        "{got}"
+    );
+    assert!(!got.contains("\n  tests/it/helpers.rs  "), "{got}");
+    assert!(
+        got.ends_with(
+            "tests to run (2):
+  tests/it/cli.rs  same name
+  tests/it/main.rs  imports a user
+run the Rust tests: cargo test --test it"
+        ),
+        "{got}"
+    );
+}
+
+/// `impact --changed` of an edited module of a test binary names the module's filter, in the
+/// text and in the JSON answer of contract v1 (`tests` paths, `run` commands).
+#[test]
+fn a_changed_module_of_one_test_binary_is_run_by_its_module_path() {
+    let (_dir, repo, home) = setup("one_binary_changed", &one_binary());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    write(
+        &repo,
+        "tests/it/store.rs",
+        "#[test]\nfn opens() {\n    assert_eq!(kit::store::open(), 1);\n    assert!(true);\n}\n",
+    );
+    let got = changed(&ops, &repo);
+    assert!(
+        got.ends_with(
+            "tests to run (1):
+  tests/it/store.rs  changed
+run the Rust tests: cargo test --test it store::"
+        ),
+        "{got}"
+    );
+    let params = json!({"cwd": repo.to_string_lossy(), "target": "--changed", "json": true});
+    let answer = ops.handle("impact", params).unwrap();
+    assert_eq!(answer["tests"], json!(["tests/it/store.rs"]), "{answer}");
+    assert_eq!(
+        answer["run"],
+        json!(["cargo test --test it store::"]),
+        "{answer}"
+    );
+}

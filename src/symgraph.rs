@@ -150,6 +150,12 @@ impl SymbolGraph {
         !self.is_test_file(file) && !self.test_ranges(file).is_empty()
     }
 
+    /// Whether a file holds test items of its own (`#[test]` functions, `#[cfg(test)]` items),
+    /// test file or not: a module of a Rust test target with tests, not one of shared helpers.
+    pub fn holds_tests(&self, file: usize) -> bool {
+        !self.test_ranges(file).is_empty()
+    }
+
     fn test_ranges(&self, file: usize) -> &[(u32, usize, usize)] {
         let f = file as u32;
         let a = self.test_code.partition_point(|t| t.0 < f);

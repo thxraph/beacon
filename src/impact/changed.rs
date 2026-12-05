@@ -3,9 +3,9 @@
 //! docs/decisions/0032-impact-of-the-uncommitted-change.md and decision 0050.
 
 use super::{
-    Graph, Runs, Section, Texts, file_head, importers_of_gone, inline_in, is_test_in, label,
-    lines_of, marker, node_section, push_cut, run_line, runnable, runs, section,
-    test_code_language, test_file_in, tests_block,
+    Graph, Runs, Section, Texts, file_head, holds_in, importers_of_gone, inline_in, is_test_in,
+    label, lines_of, marker, node_section, push_cut, run_line, runs, section, test_code_language,
+    test_file_in, tests_block, to_name,
 };
 use crate::git::{self, Checkout, Hash, SharedReader};
 use crate::index::{Extractor, MAX_SIZE, Symbol};
@@ -565,6 +565,7 @@ fn find<'a>(
     }
     let is_test = |p: &str| is_test_in(files, p) || test_file_in(sg.as_deref(), p);
     let inline_of = |p: &str| inline_in(sg.as_deref(), p);
+    let holds = |p: &str| holds_in(sg.as_deref(), p);
 
     // One section per changed or added symbol, then per file changed outside its symbols.
     let mut texts = Texts {
@@ -579,7 +580,7 @@ fn find<'a>(
                 files,
                 graph,
                 g,
-                (&is_test, &inline_of),
+                (&is_test, &inline_of, &holds),
                 g.symbol_node(t.at, t.k),
                 &mut texts,
             )?;
@@ -597,7 +598,7 @@ fn find<'a>(
             graph.importers(p),
             files,
             graph,
-            (&is_test, &inline_of),
+            (&is_test, &inline_of, &holds),
             inline,
         ));
     }
@@ -611,7 +612,7 @@ fn find<'a>(
             direct,
             files,
             graph,
-            (&is_test, &inline_of),
+            (&is_test, &inline_of, &holds),
             false,
         );
         s.count = format!("deleted, {}", s.count);
@@ -623,7 +624,7 @@ fn find<'a>(
     let mut seen: HashSet<&str> = HashSet::new();
     let mut tests: Vec<(String, &'static str)> = Vec::new();
     for &p in &changed_tests {
-        if runnable(p, files) && seen.insert(p) {
+        if to_name(p, files, &holds) && seen.insert(p) {
             tests.push((p.to_string(), "changed"));
         }
     }
