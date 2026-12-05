@@ -45,6 +45,12 @@ const BODY_CHARS: usize = 100;
 /// symbols its outline names.
 pub const DENY_MAX: usize = 1500;
 const DENY_SYMBOLS: usize = 40;
+/// The whole read's deny line on getting ready for an Edit (decision 0048, 2026-12-05): Claude
+/// Code's Edit needs the file read with its built-in Read, a few lines of it are enough, and
+/// Beacon's `read` does not count.
+const EDIT_FIRST: &str = "Before an Edit, Read just the lines you change (offset and limit): \
+                          Edit needs part of the file read with Read; Beacon's read does not \
+                          count.";
 /// A session not seen for this long is dropped the next time any note is counted.
 const IDLE: Duration = Duration::from_secs(24 * 3600);
 
@@ -671,8 +677,10 @@ fn size_note(path: &str, shown: &str, lines: usize, symbols: &[StoredSymbol]) ->
 /// within `DENY_MAX` bytes (decision 0068): first the one or two symbols the agent most likely
 /// wants (`wanted`, from `recent`, what its last `locate` calls asked and pointed to), each with
 /// the exact ranged `Read` and Beacon's `read` that return it; then the other symbols, up to
-/// `DENY_SYMBOLS` of them, largest first; then what the same read tried again does. `None` when
-/// there is no symbol to name. `r`: what the same read tried again returns, as the reason says:
+/// `DENY_SYMBOLS` of them, largest first; then `EDIT_FIRST`, how to get ready for an Edit; then
+/// what the same read tried again does. To fit, the other symbols are dropped from the end, then
+/// the second pick, then the first; then the same again without `EDIT_FIRST`. `None` when no
+/// symbol can be named. `r`: what the same read tried again returns, as the reason says:
 /// all of the file, only part of it when that is known (second look X3), else what the tool may
 /// cut. A Markdown file's outline is its sections (`deny_sections_text`).
 fn deny_whole_text(
@@ -721,43 +729,46 @@ fn deny_whole_text(
         o.lines
     );
     let any = format!("Any lines: Beacon's read with {shown}:<start>-<end>.");
-    let mut picks = wanted(&o.symbols, o.lines, &o.hash, &ranked, recent);
-    while !picks.is_empty() {
-        let reads: Vec<String> = picks
-            .iter()
-            .map(|(s, why)| {
-                let name = qualified(s);
-                pick_line(&name, s.start, s.end, why, &format!("{shown}#{name}"))
-            })
-            .collect();
-        let reads = reads.join("\n");
-        // The other symbols, largest first, dropped from the end until the reason fits.
-        let others: Vec<&StoredSymbol> = ranked
-            .iter()
-            .filter(|s| !picks.iter().any(|(p, _)| std::ptr::eq(*p, **s)))
-            .copied()
-            .collect();
-        for count in (0..=others.len().min(DENY_SYMBOLS)).rev() {
-            let list = match count {
-                0 => String::new(),
-                _ => {
-                    let names: Vec<String> = others[..count]
-                        .iter()
-                        .map(|s| format!("{} {}-{}", qualified(s), s.start, s.end))
-                        .collect();
-                    let more = match others.len() - count {
-                        0 => String::new(),
-                        n => format!(" and {n} more"),
-                    };
-                    format!("Other symbols: {}{more}. ", names.join(", "))
+    // How to get ready for an Edit is dropped last: only when not one ranged read fits beside it.
+    for edit in [format!("\n{EDIT_FIRST}"), String::new()] {
+        let mut picks = wanted(&o.symbols, o.lines, &o.hash, &ranked, recent);
+        while !picks.is_empty() {
+            let reads: Vec<String> = picks
+                .iter()
+                .map(|(s, why)| {
+                    let name = qualified(s);
+                    pick_line(&name, s.start, s.end, why, &format!("{shown}#{name}"))
+                })
+                .collect();
+            let reads = reads.join("\n");
+            // The other symbols, largest first, dropped from the end until the reason fits.
+            let others: Vec<&StoredSymbol> = ranked
+                .iter()
+                .filter(|s| !picks.iter().any(|(p, _)| std::ptr::eq(*p, **s)))
+                .copied()
+                .collect();
+            for count in (0..=others.len().min(DENY_SYMBOLS)).rev() {
+                let list = match count {
+                    0 => String::new(),
+                    _ => {
+                        let names: Vec<String> = others[..count]
+                            .iter()
+                            .map(|s| format!("{} {}-{}", qualified(s), s.start, s.end))
+                            .collect();
+                        let more = match others.len() - count {
+                            0 => String::new(),
+                            n => format!(" and {n} more"),
+                        };
+                        format!("Other symbols: {}{more}. ", names.join(", "))
+                    }
+                };
+                let text = format!("{head}\n{reads}\n{list}{any}{edit}\n{again}");
+                if text.len() <= DENY_MAX {
+                    return Some(text);
                 }
-            };
-            let text = format!("{head}\n{reads}\n{list}{any}\n{again}");
-            if text.len() <= DENY_MAX {
-                return Some(text);
             }
+            picks.pop();
         }
-        picks.pop();
     }
     None
 }
@@ -766,11 +777,11 @@ fn deny_whole_text(
 /// bytes: first the one or two sections the agent most likely wants by what its last `locate`
 /// calls pointed to or asked (`wanted`; no section is guessed), each with the ranged `Read` and
 /// Beacon's `read` that return it; then the file's headings, indented by level, with their lines;
-/// then `again`. To fit, the deepest levels of headings are dropped first, down to the shallowest
-/// level whose headings, with those above it, still split the file (`splits`, audit 38 S1); at
-/// that level headings are cut from the end (counted), never before the first one whose section
-/// is at most half the file; then the second pick, then the first; else no deny. `None` too when
-/// the file is not split.
+/// then `EDIT_FIRST` and `again`. To fit, the deepest levels of headings are dropped first, down
+/// to the shallowest level whose headings, with those above it, still split the file (`splits`,
+/// audit 38 S1); at that level headings are cut from the end (counted), never before the first
+/// one whose section is at most half the file; then the second pick, then the first; then the
+/// same again without `EDIT_FIRST`; else no deny. `None` too when the file is not split.
 fn deny_sections_text(
     path: &str,
     shown: &str,
@@ -829,60 +840,66 @@ fn deny_sections_text(
              limit <lines>."
         ),
     };
-    let mut picks = wanted(&o.sections, o.lines, &o.hash, &[], recent);
-    loop {
-        let reads: Vec<String> = picks.iter().map(|(s, why)| pick(s, why)).collect();
-        let lead = match reads.is_empty() {
-            true => format!("{intro}."),
-            false => format!("{intro}, for example:\n{}", reads.join("\n")),
-        };
-        let fixed = format!("{lead}\nSections:\n").len() + 1 + any.len() + 1 + again.len();
-        let room = DENY_MAX.saturating_sub(fixed);
-        for depth in (cut..=deepest).rev() {
-            let listed = heads.iter().filter(|s| s.level <= depth);
-            let total = listed.clone().count();
-            // The fewest headings to list at the cut level: up to the first that splits.
-            let fewest = match depth == cut {
-                true => listed
-                    .clone()
-                    .position(|s| half(s))
-                    .map_or(total, |i| i + 1),
-                false => total,
+    // How to get ready for an Edit is dropped last: only when not even the outline fits beside it.
+    for any in [format!("{any}\n{EDIT_FIRST}"), any.clone()] {
+        let mut picks = wanted(&o.sections, o.lines, &o.hash, &[], recent);
+        loop {
+            let reads: Vec<String> = picks.iter().map(|(s, why)| pick(s, why)).collect();
+            let lead = match reads.is_empty() {
+                true => format!("{intro}."),
+                false => format!("{intro}, for example:\n{}", reads.join("\n")),
             };
-            // One pass: headings are added while they fit, so a huge outline costs what fits.
-            let mut lines: Vec<String> = Vec::new();
-            let mut used = 0;
-            let mut fits = None;
-            for s in listed {
-                let indent = "  ".repeat(usize::from(s.level - top));
-                let heading = crate::docs::last_heading(&s.trail);
-                let line = format!("{indent}{heading} {}-{}", s.start, s.end);
-                used += line.len() + usize::from(!lines.is_empty());
-                if used > room {
-                    break;
-                }
-                lines.push(line);
-                let more = match heads.len() - lines.len() {
-                    0 => 0,
-                    n => format!("\n({n} more headings left out)").len(),
+            let fixed = format!("{lead}\nSections:\n").len() + 1 + any.len() + 1 + again.len();
+            let room = DENY_MAX.saturating_sub(fixed);
+            for depth in (cut..=deepest).rev() {
+                let listed = heads.iter().filter(|s| s.level <= depth);
+                let total = listed.clone().count();
+                // The fewest headings to list at the cut level: up to the first that splits.
+                let fewest = match depth == cut {
+                    true => listed
+                        .clone()
+                        .position(|s| half(s))
+                        .map_or(total, |i| i + 1),
+                    false => total,
                 };
-                if lines.len() >= fewest && used + more <= room {
-                    fits = Some(lines.len());
+                // One pass: headings are added while they fit, so a huge outline costs what fits.
+                let mut lines: Vec<String> = Vec::new();
+                let mut used = 0;
+                let mut fits = None;
+                for s in listed {
+                    let indent = "  ".repeat(usize::from(s.level - top));
+                    let heading = crate::docs::last_heading(&s.trail);
+                    let line = format!("{indent}{heading} {}-{}", s.start, s.end);
+                    used += line.len() + usize::from(!lines.is_empty());
+                    if used > room {
+                        break;
+                    }
+                    lines.push(line);
+                    let more = match heads.len() - lines.len() {
+                        0 => 0,
+                        n => format!("\n({n} more headings left out)").len(),
+                    };
+                    if lines.len() >= fewest && used + more <= room {
+                        fits = Some(lines.len());
+                    }
+                }
+                if let Some(count) = fits {
+                    let more = match heads.len() - count {
+                        0 => String::new(),
+                        n => format!("\n({n} more headings left out)"),
+                    };
+                    return Some(format!(
+                        "{lead}\nSections:\n{}{more}\n{any}\n{again}",
+                        lines[..count].join("\n")
+                    ));
                 }
             }
-            if let Some(count) = fits {
-                let more = match heads.len() - count {
-                    0 => String::new(),
-                    n => format!("\n({n} more headings left out)"),
-                };
-                return Some(format!(
-                    "{lead}\nSections:\n{}{more}\n{any}\n{again}",
-                    lines[..count].join("\n")
-                ));
+            if picks.pop().is_none() {
+                break;
             }
         }
-        picks.pop()?;
     }
+    None
 }
 
 /// Whether the headings `heads` split a file of `lines` lines enough to outline it: the sections
@@ -1569,6 +1586,8 @@ mod tests {
              limit 210, or Beacon's read with src/cart.ts#Cart.render\n\
              Other symbols: Cart.total 10-60, helper 401-420. Any lines: Beacon's read with \
              src/cart.ts:<start>-<end>.\n\
+             Before an Edit, Read just the lines you change (offset and limit): Edit needs part \
+             of the file read with Read; Beacon's read does not count.\n\
              If you really need all of it, read the whole file again: the same read goes ahead \
              the second time."
         );
@@ -1754,10 +1773,64 @@ mod tests {
                  Any section: Beacon's read with docs/guide.md#<heading> (a repeated heading by \
                  its trail, <parent> > <heading>, or by docs/guide.md:<start>-<end>), or Read \
                  with offset <start> and limit <lines>.\n\
+                 Before an Edit, Read just the lines you change (offset and limit): Edit needs \
+                 part of the file read with Read; Beacon's read does not count.\n\
                  If you really need all of it, read the whole file again: the same read goes \
                  ahead the second time."
             )
         );
+    }
+
+    /// Decision 0048, 2026-12-05: how to get ready for an Edit is what the whole read's deny
+    /// drops last: a deny that fits only without it is given without it, for code and for
+    /// Markdown alike.
+    #[test]
+    fn a_whole_read_deny_drops_the_edit_line_last() {
+        let all = crate::gate::Returned {
+            lines: Some(crate::rules::Lines::Whole),
+            cut: false,
+        };
+        let none = recent(&[], &[]);
+        let code = |n: usize| {
+            let o = Outline {
+                lines: 600,
+                symbols: vec![sym(&"x".repeat(n), None, 1, 10)],
+                sections: Vec::new(),
+                hash: [0; 20],
+                source: Source::Index,
+            };
+            deny_whole_text("src/long.ts", "src/long.ts", &o, "Read", &all, &none)
+        };
+        let short = code(10).unwrap();
+        assert!(
+            short.contains(&format!("\n{EDIT_FIRST}\nIf you really")),
+            "{short}"
+        );
+        // The longest name that still fits: its ranged read is kept, the edit line goes.
+        let last = (10..DENY_MAX).rev().find_map(code).unwrap();
+        assert!(
+            last.len() <= DENY_MAX && !last.contains(EDIT_FIRST),
+            "{last}"
+        );
+        assert!(last.contains("- xxxxxxxxxx"), "{last}");
+        // The sections, then the pick, go before the edit line.
+        let markdown = |n: usize| {
+            let path = format!("docs/{}.md", "x".repeat(n));
+            let o = guide(guide_sections());
+            deny_whole_text(&path, &path, &o, "Read", &all, &recent(&[(25, 30)], &[]))
+        };
+        assert!(markdown(10).unwrap().contains(EDIT_FIRST));
+        assert!(
+            (10..DENY_MAX)
+                .filter_map(markdown)
+                .any(|t| t.contains(EDIT_FIRST) && !t.contains("pointed here"))
+        );
+        let last = (10..DENY_MAX).rev().find_map(markdown).unwrap();
+        assert!(
+            last.len() <= DENY_MAX && !last.contains(EDIT_FIRST),
+            "{last}"
+        );
+        assert!(!last.contains("(your last locate pointed here)"), "{last}");
     }
 
     /// No section is guessed: with nothing known the outline alone; a heading two sections

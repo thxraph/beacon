@@ -629,6 +629,60 @@ fn a_held_back_whole_read_is_large_in_table_6() {
     );
 }
 
+/// Decision 0048, 2026-12-05: a shell read after variable assignments, or with a last
+/// `| head -N`, is a read of one file in table 6; one through a variable never assigned is not.
+#[test]
+fn shell_reads_through_variables_and_head_are_of_one_file() {
+    let (dir, home, _) = fixture("shell-vars");
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let logs = dir.join("logs-shell-vars");
+    Log::new(&shop, 1)
+        .bash(&format!("W='{shop}'; sed -n 1,5p \"$W/src/big.ts\""), "a")
+        .bash(
+            &format!("W='{shop}'; R=$W/src; cd \"$R\" && cat big.ts"),
+            "b",
+        )
+        .bash("cat src/big.ts | head -40", "c")
+        .bash("sed -n 1,5p $NOT_SET/src/big.ts", "d")
+        .write(&logs.join("s.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (_, v) = report(&home, &["--logs", &logs]);
+    let calls = &repo_figures(&v, "shop")["calls"];
+    assert_eq!(calls["ranged"], json!({"count": 2, "bytes": 2}), "{v:#}");
+    assert_eq!(
+        calls["whole_small"],
+        json!({"count": 1, "bytes": 1}),
+        "{v:#}"
+    );
+    assert_eq!(calls["other"], json!({"count": 1, "bytes": 1}), "{v:#}");
+}
+
+/// Decision 0048, 2026-12-05: table 2 counts the whole reads of the read gate's rules: a shell
+/// `cat` of one file after `cd` or assignment segments too, from the folder they moved to; not a
+/// read with a last `| head`, which is a range.
+#[test]
+fn table_2_counts_a_whole_cat_after_cd_and_assignments() {
+    let (dir, home, _) = fixture("cd-cat");
+    let shop = beacon::git::identity(&dir.join("shop")).unwrap();
+    let logs = dir.join("logs-cd-cat");
+    let big = "x".repeat(BIG);
+    Log::new(&shop, 1)
+        .bash(&format!("W='{shop}'; cat \"$W/src/big.ts\""), &big)
+        .bash("cd src && cat big.ts", &big)
+        .bash("cd src && cat src/big.ts", &big)
+        .bash("cat -n src/big.ts", &big)
+        .bash("cat src/big.ts | head -40", &big)
+        .write(&logs.join("s.jsonl"));
+    let logs = logs.to_string_lossy().into_owned();
+    let (_, v) = report(&home, &["--logs", &logs]);
+    // The `W=` read, `cd src && cat big.ts` and `cat -n`; `src/src/big.ts` is no file.
+    assert_eq!(
+        repo_figures(&v, "shop")["whole_reads"],
+        json!({"count": 3, "bytes": 3 * BIG}),
+        "{v:#}"
+    );
+}
+
 /// Table 6 (decision 0064): every search and read by a built-in or shell tool, classed by what
 /// it was; the classes hold every such call, and a call that is no search or read is in none.
 #[test]
@@ -640,7 +694,8 @@ fn every_search_and_read_is_classed() {
         .call("Glob", json!({"pattern": "**/*.ts"}), &x(30))
         .bash("find . -name '*.ts'", &x(40))
         .bash("sed -n '1,5p' src/big.ts", &x(50))
-        // Whole and large, after a `cd`: here, not in table 2.
+        // Whole and large, after a `cd`: here and, since decision 0048's 2026-12-05 section, in
+        // table 2.
         .bash("cd src && cat big.ts", &x(BIG))
         .bash("tail -n 20 README.md", &x(60))
         .call(
@@ -685,7 +740,7 @@ fn every_search_and_read_is_classed() {
     let keys: Vec<&String> = calls.as_object().unwrap().keys().collect();
     let order: Vec<&String> = want.as_object().unwrap().keys().collect();
     assert_eq!(keys, order);
-    assert_eq!(repo_figures(&v, "shop")["whole_reads"]["count"], json!(4));
+    assert_eq!(repo_figures(&v, "shop")["whole_reads"]["count"], json!(5));
     assert_eq!(v["total"]["calls"]["name_known"]["count"], json!(6));
     assert!(
         text.contains("## 6. Searches and reads, by what they were"),

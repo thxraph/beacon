@@ -185,7 +185,9 @@ fn is_cd(w: &str) -> bool {
 /// What a shell command line names, for the post-tool hook: the folders its `cd`-like segments
 /// before the command that counts (`transcript::first_stage`) move to, in order, and that
 /// command's arguments; each word split as a shell does, on whitespace outside quotes, with
-/// the quotes taken off (second look F2).
+/// the quotes taken off (second look F2). The variables the `NAME=value` segments before it
+/// assign are put in for `$NAME` and `${NAME}` (`expanded_words`); a word with another one is
+/// kept as written.
 pub fn shell_args(cmd: &str) -> (Vec<String>, Vec<String>) {
     let words = transcript::first_stage(cmd);
     let (Some(first), Some(last)) = (words.first(), words.last()) else {
@@ -193,15 +195,169 @@ pub fn shell_args(cmd: &str) -> (Vec<String>, Vec<String>) {
     };
     let start = first.as_ptr() as usize - cmd.as_ptr() as usize;
     let end = last.as_ptr() as usize - cmd.as_ptr() as usize + last.len();
-    let cd = cmd[..start]
-        .split(['\n', ';', '&', '|'])
-        .filter_map(|seg| {
-            let mut words = shell_words(seg).into_iter();
-            is_cd(&words.next()?).then(|| words.next().unwrap_or_else(|| "~".to_string()))
-        })
-        .collect();
-    let args = shell_words(&cmd[start..end]).into_iter().skip(1).collect();
+    let mut vars = Vec::new();
+    let split = |text: &str, vars: &[(String, String)]| {
+        expanded_words(text, vars).unwrap_or_else(|| shell_words(text))
+    };
+    let mut cd = Vec::new();
+    let segments: Vec<&str> = cmd[..start].split(['\n', ';', '&', '|']).collect();
+    for (i, seg) in segments.iter().enumerate() {
+        // The last is the command's own segment up to it: its `NAME=value` words are given to
+        // the command alone, after bash has put in its arguments' variables (audit 43).
+        if i + 1 < segments.len() && assign(seg, &mut vars) != Some(false) {
+            continue;
+        }
+        let mut words = split(seg, &vars).into_iter();
+        if words.next().is_some_and(|c| is_cd(&c)) {
+            cd.push(words.next().unwrap_or_else(|| "~".to_string()));
+        }
+    }
+    let args = split(&cmd[start..end], &vars).into_iter().skip(1).collect();
     (cd, args)
+}
+
+/// Shell variables a command line assigned, in order: the last of a name holds.
+type Vars = [(String, String)];
+
+/// Variables bash gives a meaning of its own (word splitting, `cd`'s search path, the home
+/// folder, values it sets itself): an assignment of one is not a plain one (audit 43).
+const SPECIAL_VARS: &[&str] = &[
+    "_",
+    "IFS",
+    "CDPATH",
+    "HOME",
+    "PWD",
+    "OLDPWD",
+    "RANDOM",
+    "SRANDOM",
+    "SECONDS",
+    "LINENO",
+    "BASHPID",
+    "EPOCHSECONDS",
+    "EPOCHREALTIME",
+    "UID",
+    "EUID",
+    "PPID",
+    "BASHOPTS",
+    "SHELLOPTS",
+];
+
+/// For a segment that is only plain assignments (`NAME=value ...`, or after `export`; none of
+/// `SPECIAL_VARS`): adds them to `vars`, each value with the variables before it put in, and
+/// gives `Some(true)`; `Some(false)` for any other segment; `None` when a value names a variable
+/// not assigned, its name and the later ones of the segment then taken out of `vars` (their
+/// values are not known).
+fn assign(seg: &str, vars: &mut Vec<(String, String)>) -> Option<bool> {
+    let raw = raw_words(seg);
+    let words = match raw.split_first() {
+        Some((&"export", rest)) => rest,
+        _ => &raw[..],
+    };
+    let pairs: Vec<(&str, &str)> = words
+        .iter()
+        .map_while(|w| w.split_once('=').filter(|(n, _)| is_identifier(n)))
+        .collect();
+    if words.is_empty()
+        || pairs.len() < words.len()
+        || pairs.iter().any(|(n, _)| SPECIAL_VARS.contains(n))
+    {
+        return Some(false);
+    }
+    for (i, &(name, value)) in pairs.iter().enumerate() {
+        let Some(value) = expand(value, vars, true) else {
+            vars.retain(|(n, _)| !pairs[i..].iter().any(|(m, _)| m == n));
+            return None;
+        };
+        vars.push((name.to_string(), value));
+    }
+    Some(true)
+}
+
+/// The words of `text` split on whitespace outside quotes, the quotes kept.
+fn raw_words(text: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let (mut start, mut quote) = (None, None);
+    for (i, c) in text.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c.is_whitespace() => {
+                if let Some(s) = start.take() {
+                    words.push(&text[s..i]);
+                }
+            }
+            None => {
+                start.get_or_insert(i);
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                }
+            }
+        }
+    }
+    words.extend(start.map(|s| &text[s..]));
+    words
+}
+
+/// The words of `text` as bash splits them (`shell_words`), with `$NAME` and `${NAME}` outside
+/// single quotes replaced by their values in `vars` (`expand`). A word without quotes that
+/// comes out empty is dropped, as bash drops it (audit 43: `cd $W` with `W` empty is `cd`).
+fn expanded_words(text: &str, vars: &Vars) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    for w in raw_words(text) {
+        let word = expand(w, vars, false)?;
+        if !word.is_empty() || w.contains(['"', '\'']) {
+            words.push(word);
+        }
+    }
+    Some(words)
+}
+
+/// One shell word without its quotes, with `$NAME` and `${NAME}` outside single quotes replaced
+/// by their values in `vars`. `None` for a variable not in `vars` (the environment's included),
+/// any other `$` form (`$1`, `$?`, `${W:-x}`) but a `$` that ends the word or a double-quoted
+/// part, a `\$` in double quotes, and, outside an `assignment`, a value with whitespace put in
+/// outside quotes (bash would split it into several words).
+fn expand(word: &str, vars: &Vars, assignment: bool) -> Option<String> {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut chars = word.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some('\''), _) => out.push(c),
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(_), '\\') if chars.peek().is_some_and(|&(_, n)| n == '$') => return None,
+            (_, '$') => {
+                let rest = &word[i + 1..];
+                let (name, len) = match rest.strip_prefix('{') {
+                    Some(r) => r.find('}').map(|e| (&r[..e], e + 2))?,
+                    None => {
+                        let e = rest
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(rest.len());
+                        (&rest[..e], e)
+                    }
+                };
+                if len == 0 && (rest.is_empty() || rest.starts_with('"')) {
+                    out.push('$');
+                    continue;
+                }
+                if !is_identifier(name) {
+                    return None;
+                }
+                let value = &vars.iter().rev().find(|(n, _)| n == name)?.1;
+                if quote.is_none() && !assignment && value.contains(char::is_whitespace) {
+                    return None;
+                }
+                out.push_str(value);
+                for _ in 0..len {
+                    chars.next();
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// The words of `text` as a shell splits them: on whitespace outside quotes, each without its
@@ -245,35 +401,21 @@ pub fn reads_whole(input: &Value) -> bool {
     input["offset"].is_null() && input["limit"].is_null()
 }
 
-/// The file a call reads whole, as written: the built-in `Read` without `offset` and `limit`,
-/// or a shell command line that is one `cat` of one file (in `Bash`, options such as `-n` are
-/// fine; in `PowerShell`, where `cat` is `Get-Content` and `-Tail:20` one word, none is) and
-/// nothing else: no other command, no pipe, no redirection.
-pub fn whole_read<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
+/// The file a call reads whole: the built-in `Read` without `offset` and `limit`, or a shell
+/// command line `file_read` takes as all of one file: `cat [options] FILE` (`cat -n` too, as
+/// before: the gate holds it back without measuring it, decision 0048's second look X1), in
+/// `PowerShell` `cat`, `Get-Content`, `gc` or `type` with no option, after the `cd`-like and
+/// assignment segments `file_read` takes (decision 0048, 2026-12-05); not a read with a last
+/// `| head`, which is a range.
+pub fn whole_read(tool: &str, input: &Value) -> Option<FileRead> {
     match tool {
-        "Read" if reads_whole(input) => input["file_path"].as_str(),
-        "Bash" | "PowerShell" => {
-            let cmd = input["command"].as_str()?;
-            if cmd.contains(['\n', ';', '&', '|', '>', '<']) {
-                return None;
-            }
-            let words: Vec<&str> = cmd.split_whitespace().collect();
-            if command_name(&words) != "cat" {
-                return None;
-            }
-            if tool == "PowerShell" && words[1..].iter().any(|w| w.starts_with('-')) {
-                return None;
-            }
-            let files: Vec<&str> = words[1..]
-                .iter()
-                .copied()
-                .filter(|w| !w.starts_with('-'))
-                .collect();
-            match files[..] {
-                [one] => unquote(one),
-                _ => None,
-            }
-        }
+        "Read" if reads_whole(input) => Some(FileRead {
+            path: input["file_path"].as_str()?.to_string(),
+            cd: Vec::new(),
+            lines: Lines::Whole,
+            plain: true,
+        }),
+        "Bash" | "PowerShell" => file_read(tool, input).filter(|r| r.lines == Lines::Whole),
         _ => None,
     }
 }
@@ -329,7 +471,11 @@ pub struct FileRead {
 /// and then one `cat [options] FILE` (the whole file), `head [-n N | -N] FILE`,
 /// `tail [-n N | -N | -n +K] FILE` or `sed -n 'X,Yp' FILE` (also `Xp`, `X,$p`), with nothing
 /// after it: no pipe, redirection, background `&`, substitution or second command. In `Bash`, a
-/// backslash outside quotes is none (bash drops it, so the path is not the one written). The
+/// backslash outside quotes is none (bash drops it, so the path is not the one written);
+/// segments of plain assignments (`NAME=value`, also after `export`) may come before the read,
+/// and `$NAME` and `${NAME}` of a variable they assigned are put in for later values, `cd`
+/// folders and the read (a variable they did not assign, the environment's included, is none);
+/// and one last stage `| head [-n N | -N]` keeps the read's first `N` lines. The
 /// `PowerShell` tool has no `head`, `tail` or `sed`, and Windows PowerShell no `&&`: there only
 /// `cat`, `Get-Content`, `gc` or `type` of one file with no option, after `cd`-like segments
 /// joined by `;`.
@@ -364,17 +510,29 @@ pub fn file_read(tool: &str, input: &Value) -> Option<FileRead> {
 }
 
 fn shell_read(cmd: &str, powershell: bool) -> Option<FileRead> {
+    let (cmd, head) = match powershell {
+        true => (cmd, None),
+        false => head_pipe(cmd)?,
+    };
     let segments = plain_segments(cmd, powershell)?;
     let (last, before) = segments.split_last()?;
+    let mut vars = Vec::new();
+    let words = |text: &str, vars: &Vars| match powershell {
+        true => Some(shell_words(text)),
+        false => expanded_words(text, vars),
+    };
     let mut cd = Vec::new();
     for seg in before {
-        match shell_words(seg).as_slice() {
+        if !powershell && assign(seg, &mut vars)? {
+            continue;
+        }
+        match words(seg, &vars)?.as_slice() {
             [c] if is_cd(c) => cd.push("~".to_string()),
             [c, dir] if is_cd(c) => cd.push(dir.clone()),
             _ => return None,
         }
     }
-    let words = shell_words(last);
+    let words = words(last, &vars)?;
     let lead = words.first()?;
     let args = &words[1..];
     let mut plain = true;
@@ -394,6 +552,7 @@ fn shell_read(cmd: &str, powershell: bool) -> Option<FileRead> {
         }
         "head" | "tail" => {
             let (count, path) = count_and_file(args)?;
+            let path = path?;
             let lines = match (lead_is(lead, "head"), count) {
                 (_, Count::Lines(0)) => return None,
                 (true, Count::Lines(n)) => Lines::Range(1, n),
@@ -406,12 +565,50 @@ fn shell_read(cmd: &str, powershell: bool) -> Option<FileRead> {
         "sed" => sed_print(args)?,
         _ => return None,
     };
+    let lines = match (lines, head) {
+        (lines, None) => lines,
+        (Lines::Whole, Some(n)) => Lines::Range(1, n),
+        (Lines::Range(a, b), Some(n)) => Lines::Range(a, b.min(a.saturating_add(n - 1))),
+        (Lines::Tail(t), Some(n)) if n >= t => Lines::Tail(t),
+        (Lines::Tail(_), Some(_)) => return None,
+    };
     (!path.is_empty()).then(|| FileRead {
         path: path.clone(),
         cd,
         lines,
         plain,
     })
+}
+
+/// `cmd` without a last stage `| head [-n N | -N]` (no file), and that `N`; `cmd` as it is when
+/// it has no `|` outside quotes or only a `||`. `None` for a last stage that is anything else.
+fn head_pipe(cmd: &str) -> Option<(&str, Option<u64>)> {
+    let bytes = cmd.as_bytes();
+    let mut quote = None;
+    let mut bar = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match (quote, b) {
+            (Some(q), _) if b == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'|') => bar = Some(i),
+            _ => {}
+        }
+    }
+    let Some(i) = bar.filter(|&i| i > 0 && bytes[i - 1] != b'|') else {
+        return Some((cmd, None));
+    };
+    let stage = match plain_segments(&cmd[i + 1..], false)?[..] {
+        [one] => shell_words(one),
+        _ => return None,
+    };
+    if !stage.first().is_some_and(|w| lead_is(w, "head")) {
+        return None;
+    }
+    match count_and_file(&stage[1..])? {
+        (Count::Lines(n), None) if n > 0 => Some((&cmd[..i], Some(n))),
+        _ => None,
+    }
 }
 
 /// Whether the command word `lead` names `name` (`command_name`).
@@ -439,10 +636,10 @@ enum Count {
     From(u64),
 }
 
-/// The line count (10 when none is given) and the one file of `head` or `tail` arguments:
-/// `-n N`, `-nN`, `-n+K`, `--lines=N`, `--lines N`, `-N`, and `-q`, `-v`; any other option
-/// (`-c` counts bytes, `-f` follows) gives `None`.
-fn count_and_file(args: &[String]) -> Option<(Count, &String)> {
+/// The line count (10 when none is given) and the one file, if any, of `head` or `tail`
+/// arguments: `-n N`, `-nN`, `-n+K`, `--lines=N`, `--lines N`, `-N`, and `-q`, `-v`; any other
+/// option (`-c` counts bytes, `-f` follows) or a second file gives `None`.
+fn count_and_file(args: &[String]) -> Option<(Count, Option<&String>)> {
     let parse = |v: &str| match v.strip_prefix('+') {
         Some(k) => number(k).map(Count::From),
         None => number(v).map(Count::Lines),
@@ -467,7 +664,7 @@ fn count_and_file(args: &[String]) -> Option<(Count, &String)> {
             return None;
         }
     }
-    Some((count, file?))
+    Some((count, file))
 }
 
 /// The lines and the one file of `sed` arguments that print one range and nothing else: `-n`
@@ -744,27 +941,44 @@ mod tests {
 
     #[test]
     fn whole_reads() {
-        let read = |v: Value| whole_read("Read", &v).map(str::to_string);
+        let read = |v: Value| whole_read("Read", &v).map(|r| r.path);
         assert_eq!(
             read(json!({"file_path": "/r/a.ts"})).as_deref(),
             Some("/r/a.ts")
         );
         assert_eq!(read(json!({"file_path": "/r/a.ts", "limit": 5})), None);
         assert_eq!(read(json!({"file_path": "/r/a.ts", "offset": 5})), None);
-        let bash = |c: &str| whole_read("Bash", &json!({ "command": c })).map(str::to_string);
-        assert_eq!(bash("cat src/a.ts").as_deref(), Some("src/a.ts"));
-        assert_eq!(bash("cat -n 'a.ts'").as_deref(), Some("a.ts"));
-        assert_eq!(bash("cat.exe a.ts").as_deref(), Some("a.ts"));
-        assert_eq!(bash("cat \"a b.ts\""), None);
-        assert_eq!(bash("cat a.ts b.ts"), None);
-        assert_eq!(bash("cat a.ts > b.ts"), None);
-        assert_eq!(bash("cat a.ts | grep -c x"), None);
-        assert_eq!(bash("cat a.ts && pnpm build"), None);
-        assert_eq!(bash("cat a.ts; git log -p"), None);
-        assert_eq!(bash("cd x && cat a.ts"), None);
-        assert_eq!(bash("head a.ts"), None);
+        let bash = |c: &str| whole_read("Bash", &json!({ "command": c })).map(|r| (r.path, r.cd));
+        let s = |p: &str, cd: &[&str]| {
+            Some((p.to_string(), cd.iter().map(|d| d.to_string()).collect()))
+        };
+        assert_eq!(bash("cat src/a.ts"), s("src/a.ts", &[]));
+        assert_eq!(bash("cat.exe a.ts"), s("a.ts", &[]));
+        assert_eq!(bash("cat \"a b.ts\""), s("a b.ts", &[]));
+        assert_eq!(bash("cat -n 'a.ts'"), s("a.ts", &[]));
+        // Decision 0048, 2026-12-05: the whole reads of `file_read`, after `cd` and assignments.
+        assert_eq!(bash("cd x && cat a.ts"), s("a.ts", &["x"]));
+        assert_eq!(bash("W=/r; cat $W/src/a.ts"), s("/r/src/a.ts", &[]));
+        assert_eq!(bash("W=/r; cd \"$W\" && cat a.ts"), s("a.ts", &["/r"]));
+        // A range, or no one file.
+        for cmd in [
+            "cat a.ts | head -40",
+            "cat a.ts b.ts",
+            "cat a.ts > b.ts",
+            "cat a.ts | grep -c x",
+            "cat a.ts && pnpm build",
+            "cat a.ts; git log -p",
+            "head a.ts",
+            "sed -n '1,$p' a.ts",
+            "cat $W/a.ts",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
         let ps = json!({"command": "cat a.ts"});
-        assert_eq!(whole_read("PowerShell", &ps), Some("a.ts"));
+        assert_eq!(
+            whole_read("PowerShell", &ps).map(|r| r.path).as_deref(),
+            Some("a.ts")
+        );
     }
 
     #[test]
@@ -875,7 +1089,7 @@ mod tests {
         // Anything that reads more, less, several files or runs something else: none.
         for cmd in [
             "cat a.ts b.ts",
-            "cat a.ts | head -5",
+            "cat a.ts | grep -n x",
             "cat a.ts > b.ts",
             "head -n 5 a.ts 2>&1",
             "cat a.ts &",
@@ -948,15 +1162,21 @@ mod tests {
         }
         // Bash's `type` tells what a name is; it reads nothing.
         assert_eq!(file_read("Bash", &json!({"command": "type a.ts"})), None);
-        // The whole read of the shared rules: no option in PowerShell, as before in Bash.
-        let ps_whole =
-            |c: &str| whole_read("PowerShell", &json!({ "command": c })).map(str::to_string);
+        // The whole read of the shared rules: what `file_read` takes as all of one file, with
+        // no option (decision 0048, 2026-12-05: `Get-Content`, `gc`, `type` and `cd`-like
+        // segments too).
+        let ps_whole = |c: &str| whole_read("PowerShell", &json!({ "command": c })).map(|r| r.path);
         assert_eq!(ps_whole("cat a.ts").as_deref(), Some("a.ts"));
+        assert_eq!(ps_whole("Get-Content a.ts").as_deref(), Some("a.ts"));
+        assert_eq!(ps_whole("Set-Location x; gc a.ts").as_deref(), Some("a.ts"));
         assert_eq!(ps_whole("cat a.ts -Tail:20"), None);
         assert_eq!(ps_whole("cat -TotalCount:50 a.ts"), None);
         assert_eq!(ps_whole("cat -n a.ts"), None);
         let bash = json!({"command": "cat -n a.ts"});
-        assert_eq!(whole_read("Bash", &bash), Some("a.ts"));
+        assert_eq!(
+            whole_read("Bash", &bash).map(|r| r.path).as_deref(),
+            Some("a.ts")
+        );
     }
 
     /// Ninth audit G5: line numbers and counts are ASCII digits; `sed -n '3,+5p'` (GNU: lines 3
@@ -997,6 +1217,155 @@ mod tests {
         );
     }
 
+    /// Decision 0048, 2026-12-05: assignments before the read, and their variables in later
+    /// values, `cd` folders and the read's path.
+    #[test]
+    fn shell_reads_after_assignments() {
+        let read =
+            |c: &str| file_read("Bash", &json!({ "command": c })).map(|r| (r.path, r.cd, r.lines));
+        let s = |p: &str, cd: &[&str], l: Lines| {
+            Some((p.to_string(), cd.iter().map(|d| d.to_string()).collect(), l))
+        };
+        let lines = Lines::Range(20, 40);
+        assert_eq!(
+            read("W=D:/x/wt; sed -n 20,40p $W/src/a.ts"),
+            s("D:/x/wt/src/a.ts", &[], lines)
+        );
+        assert_eq!(
+            read("W=D:/x/wt && sed -n 20,40p ${W}/src/a.ts"),
+            s("D:/x/wt/src/a.ts", &[], lines)
+        );
+        assert_eq!(
+            read("W=D:/x/wt; R=$W/src/mod; sed -n 20,40p \"$R/b.ts\""),
+            s("D:/x/wt/src/mod/b.ts", &[], lines)
+        );
+        // Several in one segment, each seeing the ones before it; `export`.
+        assert_eq!(
+            read("W=/r R=${W}/src; export S=$R/mod; cat $S/b.ts"),
+            s("/r/src/mod/b.ts", &[], Lines::Whole)
+        );
+        assert_eq!(
+            read("W=\"D:/x/wt\"; cd $W && cat src/a.ts"),
+            s("src/a.ts", &["D:/x/wt"], Lines::Whole)
+        );
+        // Quoted values: spaces kept, single quotes put nothing in.
+        assert_eq!(
+            read("W='C:/My Dir'; cd \"$W\" && head -5 'a.ts'"),
+            s("a.ts", &["C:/My Dir"], Lines::Range(1, 5))
+        );
+        assert_eq!(read("W=x; cat '$W/a.ts'"), s("$W/a.ts", &[], Lines::Whole));
+        assert_eq!(read("W=; cat a$W.ts"), s("a.ts", &[], Lines::Whole));
+        assert_eq!(read("W=/r; cat \"$W/a$\""), s("/r/a$", &[], Lines::Whole));
+        // The last assignment of a name holds.
+        assert_eq!(
+            read("W=/a; W=/b; tail -n 3 $W/x.ts"),
+            s("/b/x.ts", &[], Lines::Tail(3))
+        );
+        for cmd in [
+            // A variable not assigned, the environment's included.
+            "sed -n 1,5p $W/a.ts",
+            "cat $HOME/a.ts",
+            "W=$TEMP/x; cat $W/a.ts",
+            "W=/r; cat $R/a.ts",
+            // A substitution or another `$` form.
+            "W=$(pwd); cat $W/a.ts",
+            "W=`pwd`; cat $W/a.ts",
+            "W=/r; cat ${W:-/x}/a.ts",
+            "cat $1",
+            "cat \"$?\"",
+            "W=/r; cat \"\\$W/a.ts\"",
+            // A value with a space, put in outside quotes: bash splits it.
+            "W='C:/My Dir'; cat $W/a.ts",
+            // Not plain assignments.
+            "W+=x; cat a.ts",
+            "export; cat a.ts",
+            "W=/r ls; cat a.ts",
+            "W=/r cat $W/a.ts",
+            "W=/x; W=/r cat $W/a.ts",
+            "W=/a; W=$NOPE/b; cat $W/c.ts",
+            // Audit 43: variables bash gives a meaning of its own.
+            "IFS=/; cat a.ts",
+            "_=/r; cat $_/a.ts",
+            "CDPATH=/x; cd src && cat big.ts",
+            "export HOME=/r; cat a.ts",
+            "W=/r RANDOM=1; cat $W/a.ts",
+            // An empty value put in outside quotes is no word: `cat` of nothing.
+            "W=; cat $W",
+        ] {
+            assert_eq!(read(cmd), None, "{cmd}");
+        }
+        // Audit 43: a `cd` whose folder comes out empty is a bare `cd`, to the home folder.
+        assert_eq!(
+            read("W=; cd $W && cat src/big.ts"),
+            s("src/big.ts", &["~"], Lines::Whole)
+        );
+        // PowerShell is unchanged: no assignments, and `$x` is kept as written.
+        let ps = |c: &str| file_read("PowerShell", &json!({ "command": c })).map(|r| r.path);
+        assert_eq!(ps("W=x; cat a.ts"), None);
+        assert_eq!(ps("cat $W/a.ts").as_deref(), Some("$W/a.ts"));
+    }
+
+    /// Decision 0048, 2026-12-05: a last stage `| head -N` keeps the read's first `N` lines.
+    #[test]
+    fn shell_reads_through_head() {
+        let read = |c: &str| file_read("Bash", &json!({ "command": c })).map(|r| (r.path, r.lines));
+        let s = |l: Lines| Some(("a.ts".to_string(), l));
+        assert_eq!(read("cat a.ts | head -40"), s(Lines::Range(1, 40)));
+        assert_eq!(read("cat a.ts | head"), s(Lines::Range(1, 10)));
+        assert_eq!(
+            read("sed -n 1,200p a.ts | head -50"),
+            s(Lines::Range(1, 50))
+        );
+        assert_eq!(
+            read("sed -n 100,120p a.ts | head -n 50"),
+            s(Lines::Range(100, 120))
+        );
+        assert_eq!(
+            read("sed -n '100,$p' a.ts | head --lines=5"),
+            s(Lines::Range(100, 104))
+        );
+        assert_eq!(read("head -n 30 a.ts | head -5"), s(Lines::Range(1, 5)));
+        assert_eq!(
+            read("tail -n +300 a.ts | head -20"),
+            s(Lines::Range(300, 319))
+        );
+        assert_eq!(read("tail -5 a.ts | head -20"), s(Lines::Tail(5)));
+        assert_eq!(
+            read("W=/r; cd $W && cat a.ts | head -3").map(|r| r.1),
+            Some(Lines::Range(1, 3))
+        );
+        assert_eq!(
+            read("cat 'a|b.ts' | head -2").map(|r| r.1),
+            Some(Lines::Range(1, 2))
+        );
+        // `plain` is the read's own: `head` keeps lines as they are.
+        let plain = |c: &str| file_read("Bash", &json!({ "command": c })).map(|r| r.plain);
+        assert_eq!(plain("cat a.ts | head -5"), Some(true));
+        assert_eq!(plain("cat -n a.ts | head -5"), Some(false));
+        for cmd in [
+            "tail -50 a.ts | head -5",
+            "cat a.ts | head -5 b.ts",
+            "cat a.ts | head -c 100",
+            "cat a.ts | head -n 0",
+            "cat a.ts | tail -5",
+            "cat a.ts | grep x | head -5",
+            "cat a.ts | head -5 | head -2",
+            "cat a.ts | head -5 > out.txt",
+            "cat a.ts | head -5; ls",
+            "cat a.ts | head -5 &",
+            "cat a.ts |& head -5",
+            "cat a.ts || head -5",
+            "| head -5",
+            "cat a.ts | head $N",
+        ] {
+            assert_eq!(read(cmd), None, "{cmd}");
+        }
+        assert_eq!(
+            file_read("PowerShell", &json!({"command": "cat a.ts | head -5"})),
+            None
+        );
+    }
+
     #[test]
     fn absolute_paths() {
         assert_eq!(absolute("d:/r", "src/a.ts"), "d:/r/src/a.ts");
@@ -1026,5 +1395,54 @@ mod tests {
         assert_eq!(shell_args("cd && cat a.ts"), (s(&["~"]), s(&["a.ts"])));
         assert_eq!(shell_args("cd x"), (s(&[]), s(&[])));
         assert_eq!(shell_words("a '' \"b c\"d"), s(&["a", "", "b cd"]));
+    }
+
+    /// Decision 0048, 2026-12-05: the post-tool hook and the follow check see the folder and the
+    /// file through the variables assigned before the command; another `$` word stays as
+    /// written.
+    #[test]
+    fn shell_args_put_in_assigned_variables() {
+        let s = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            shell_args("W=D:/x/wt; R=$W/src; sed -n 1,5p \"$R/a.ts\""),
+            (s(&[]), s(&["-n", "1,5p", "D:/x/wt/src/a.ts"]))
+        );
+        assert_eq!(
+            shell_args("export W='C:/My Dir' && cd \"$W\" && cat \"${W}/a.ts\""),
+            (s(&["C:/My Dir"]), s(&["C:/My Dir/a.ts"]))
+        );
+        assert_eq!(
+            shell_args("cd $HOME && cat $X/a.ts"),
+            (s(&["$HOME"]), s(&["$X/a.ts"]))
+        );
+        assert_eq!(raw_words(" a 'b c'd  \"e\" "), ["a", "'b c'd", "\"e\""]);
+        // Audit 43: the command's own `NAME=value` words are its alone, after its arguments'
+        // variables are put in; a value not known makes its name unknown.
+        assert_eq!(shell_args("W=/r cat $W/a.ts"), (s(&[]), s(&["$W/a.ts"])));
+        assert_eq!(
+            shell_args("W=/x; W=/r cat $W/a.ts"),
+            (s(&[]), s(&["/x/a.ts"]))
+        );
+        assert_eq!(
+            shell_args("W=/a; W=$NOPE/b; cat $W/c.ts"),
+            (s(&[]), s(&["$W/c.ts"]))
+        );
+        assert_eq!(
+            shell_args("W=/a; V=/v W=$NOPE/b; cat $V/$W/c.ts"),
+            (s(&[]), s(&["$V/$W/c.ts"]))
+        );
+        assert_eq!(
+            shell_args("W=/a; V=/v W=$NOPE/b; cat $V/c.ts"),
+            (s(&[]), s(&["/v/c.ts"]))
+        );
+        // Bash's own variables are not taken; an empty folder is a bare `cd`.
+        assert_eq!(
+            shell_args("CDPATH=/x; cd src && cat $CDPATH/a.ts"),
+            (s(&["src"]), s(&["$CDPATH/a.ts"]))
+        );
+        assert_eq!(
+            shell_args("W=; cd $W && cat a.ts"),
+            (s(&["~"]), s(&["a.ts"]))
+        );
     }
 }

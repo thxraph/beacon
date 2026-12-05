@@ -841,7 +841,8 @@ fn deny_of(printed: Option<Value>) -> Option<String> {
 /// The read gate's reason for holding back the first whole read (decision 0068): `head` (the
 /// file and its line count), the ranged reads of `picks` (name, first and last line, why), the
 /// other symbols `others` (none when empty), how to read any lines, naming the file as `shown`,
-/// then `again`: what the same read tried again does.
+/// how to get ready for an Edit (decision 0048, 2026-12-05), then `again`: what the same read
+/// tried again does.
 fn whole_denied(
     head: &str,
     picks: &[(&str, usize, usize, &str)],
@@ -865,11 +866,16 @@ fn whole_denied(
     };
     format!(
         "{head} This whole read was held back to save context: read only the part you need, for \
-         example:\n{}\n{others}Any lines: Beacon's read with {shown}:<start>-<end>.\n{again}",
+         example:\n{}\n{others}Any lines: Beacon's read with {shown}:<start>-<end>.\n{EDIT_FIRST}\n\
+         {again}",
         reads.join("\n")
     )
 }
 
+/// The whole read's deny line on getting ready for an Edit (decision 0048, 2026-12-05).
+const EDIT_FIRST: &str = "Before an Edit, Read just the lines you change (offset and limit): \
+                          Edit needs part of the file read with Read; Beacon's read does not \
+                          count.";
 /// The end of the whole read's deny when the tool returns all of the file.
 const AGAIN_WHOLE: &str = "If you really need all of it, read the whole file again: the same \
                            read goes ahead the second time.";
@@ -1044,7 +1050,7 @@ fn pre_tool_holds_back_the_first_whole_read_of_a_large_code_file() {
     let md = s(&repo.join("docs/big.md"));
     assert_eq!(read("r4", json!({"file_path": md})), None);
     for command in [
-        "cat packages/users/src/big.ts | head -50",
+        "cat packages/users/src/big.ts | grep -n x",
         "cat packages/users/src/big.ts > /tmp/x",
         "cat packages/users/src/big.ts packages/other/src/small.ts",
         "sed -n 1,40p packages/users/src/big.ts",
@@ -1054,6 +1060,9 @@ fn pre_tool_holds_back_the_first_whole_read_of_a_large_code_file() {
     ] {
         assert_eq!(bash("r5", command), None, "{command}");
     }
+    // A last `| head -N` makes a ranged read of it (decision 0048, 2026-12-05), never held back
+    // as a whole read.
+    assert_eq!(bash("r6", "cat packages/users/src/big.ts | head -50"), None);
     // Each held-back read was logged with its path and size, and so was the whole read that
     // went ahead after it; no note was given.
     let gated: Vec<Row> = rows(&home)
@@ -1223,6 +1232,65 @@ fn read_gate_holds_back_a_repeat_read_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0048, 2026-12-05: a shell read after variable assignments, or with a last
+/// `| head -N`, is checked for repeats like any other.
+#[test]
+fn read_gate_follows_shell_variables_and_a_last_head() {
+    let (dir, repo, home) = pre_setup("gate-vars");
+    let _guard = common::Guard(home.clone());
+    let shown = "packages/users/src/big.ts";
+    let bash = |command: &str| {
+        let input = json!({"command": command, "description": "Show"});
+        pre(&home, &pre_input("v1", None, &repo, "Bash", input))
+    };
+    let first = format!("W='{}'; sed -n 100,140p \"$W/{shown}\"", s(&repo));
+    assert_eq!(bash(&first), None);
+    let part = "R=packages/users; cd \"$R\" && sed -n 110,120p src/big.ts | head -5";
+    assert_eq!(
+        deny_of(bash(part)),
+        Some(repeat_denied("lines 110-114", shown))
+    );
+    assert_eq!(bash(part), None);
+    assert_eq!(bash(&format!("cat {shown} | head -50")), None);
+    let again = format!("export W='{}' && head -n 20 \"${{W}}/{shown}\"", s(&repo));
+    assert_eq!(
+        deny_of(bash(&again)),
+        Some(repeat_denied("lines 1-20", shown))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0048, 2026-12-05: a shell `cat` of one file after `cd` or assignment segments is a
+/// whole read: held back with the outline once, and the same read tried again goes ahead.
+#[test]
+fn read_gate_holds_back_a_whole_cat_after_cd_and_assignments() {
+    let (dir, repo, home) = pre_setup("gate-cd-cat");
+    let _guard = common::Guard(home.clone());
+    let shown = "packages/users/src/big.ts";
+    let bash = |session: &str, command: &str| {
+        let input = json!({"command": command, "description": "Show"});
+        pre(&home, &pre_input(session, None, &repo, "Bash", input))
+    };
+    let want = big_denied_ending(shown, AGAIN_SHELL);
+    let vars = format!("W='{}'; cat \"$W/{shown}\"", s(&repo));
+    let cd = "cd packages/users && cat src/big.ts";
+    let chained = "R=packages; export U=$R/users; cd $U && cat src/big.ts";
+    for (session, command) in [("c1", vars.as_str()), ("c2", cd), ("c3", chained)] {
+        assert_eq!(
+            deny_of(bash(session, command)),
+            Some(want.clone()),
+            "{command}"
+        );
+        assert_eq!(bash(session, command), None, "{command}");
+    }
+    let gated: Vec<Row> = rows(&home)
+        .into_iter()
+        .filter(|r| r.2 == "gate-whole")
+        .collect();
+    assert_eq!(gated.len(), 3, "{gated:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Decision 0068: a code file over 16 KB the index has no outline of (here a new file no walk
 /// has found yet; an edited file a refresh has synced but not yet indexed is the same case) is
 /// still checked for repeats: its first whole read goes ahead and is recorded, and the same read,
@@ -1358,7 +1426,7 @@ fn read_gate_holds_back_the_first_whole_read_of_a_large_markdown_file() {
             "Beacon: {shown} has {lines} lines in {count} sections. This whole read was held back \
              to save context: read only the sections you need.\nSections:\n{sections}\nAny \
              section: Beacon's read with {shown}#<heading>, or Read with offset <start> and limit \
-             <lines>.\n{AGAIN_WHOLE}"
+             <lines>.\n{EDIT_FIRST}\n{AGAIN_WHOLE}"
         )
     };
     assert_eq!(
@@ -2622,9 +2690,10 @@ fn a_huge_prompt_gets_its_brief_quickly() {
 }
 
 /// The rules shared with the misses report, through the hook: option values are not patterns,
-/// two patterns give no name, a search aimed only outside the worktree or a `cat` after a `cd`
-/// gets nothing, the `PowerShell` tool is a shell, and on Windows a Git Bash `/c/...` path is
-/// read (third audit H4, H10, H12, H15).
+/// two patterns give no name, a search aimed only outside the worktree gets nothing, a `cat`
+/// after a `cd` is read from the folder the `cd` moved to (decision 0048, 2026-12-05; third
+/// audit H4 had it get nothing), the `PowerShell` tool is a shell, and on Windows a Git Bash
+/// `/c/...` path is read (third audit H4, H10, H12, H15).
 #[test]
 fn pre_tool_follows_the_shared_rules() {
     let (dir, repo, home) = pre_setup("pre-rules");
@@ -2636,7 +2705,6 @@ fn pre_tool_follows_the_shared_rules() {
         "grep -rn formatRow ../elsewhere",
         "grep -rn formatRow /some/other/repo",
         "cd .. && grep -rn formatRow .",
-        "cd packages/other && cat ../users/src/big.ts",
         "cat -n packages/users/src/big.ts | head",
     ]
     .iter()
@@ -2669,6 +2737,8 @@ fn pre_tool_follows_the_shared_rules() {
         deny_of(pre(&home, &pre_input(session, None, &repo, "Bash", input)))
     };
     let note = bash("z1", "cat -n packages/users/src/big.ts");
+    assert!(note.is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has")));
+    let note = bash("z4", "cd packages/other && cat ../users/src/big.ts");
     assert!(note.is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has")));
     let ps = json!({"command": "rg formatRow"});
     let printed = pre(&home, &pre_input("z2", None, &repo, "PowerShell", ps));
