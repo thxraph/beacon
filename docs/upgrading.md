@@ -120,6 +120,14 @@ Nothing to migrate: the state file and the index format are unchanged, so no ind
 - No Beacon tool lists every occurrence of a text: measured and not built ([decision 0075](decisions/0075-no-occurrences-tool.md)).
 - **Session logs of every Claude Code config folder** ([decision 0077](decisions/0077-logs-folders-from-the-hooks.md); in the 0.2.7 build of 2026-12-04 evening, same version number): `beacon misses`, `misses --ranking` and the daily misses report read `~/.claude/projects` and, now, the logs folder of every other config folder (`CLAUDE_CONFIG_DIR`) a session has started, cleared or compacted in since the upgrade. The session-start hook keeps those folders in `~/.beacon/logs-roots.txt` (one path per line; it may be deleted, and is learned again; a file over 64 KiB or one that cannot be read is left alone); nothing to re-install. Until a session of another config folder has started with this build, `beacon misses --logs <folder>` reads it. The reports' header names each folder with its count (`2 under C:/…/.claude/projects, 1 under C:/…/.claude-two/projects`). The daemon reads a new folder from its next daily pass.
 
+## From 0.2.7 to 0.2.8
+
+The next build; not installed yet. Its notes so far:
+
+**TypeScript, TSX and JavaScript files are indexed again** (their index format moves from 1 to 2, [decision 0078](decisions/0078-typescript-inherited-methods.md)). `beacon upgrade` says `the index format of TypeScript moves from 1 to 2; the index format of TSX moves from 1 to 2; the index format of JavaScript moves from 1 to 2` and starts re-indexing the listed repos in the background; the daemon's first refresh clears those files' indexed contents in batches and indexes them again (`daemon.log` names the languages and how many files). Other languages' files are not touched; until a repo's turn comes, its first call re-indexes it. Why: the extractor now stores what a class `extends` and the calls through `this` of methods the class inherits.
+
+**What `impact` and the graph see** (nothing to do): in TypeScript and JavaScript, a call through `this` or the class's name of a method a class inherits from a base class in the repo, and `super.m()` past a base that does not declare `m`, are uses of the base's method ([decision 0078](decisions/0078-typescript-inherited-methods.md)), as they are in Rust, Python and PHP since 0.2.6. So `impact Base.method`, `impact --changed` (text and `--json`, whose shape is unchanged) and the page's Graph list the subclasses' methods calling it; the first line of a TypeScript answer for a method now ends `… this, super and the class's name, its subclasses' included`.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

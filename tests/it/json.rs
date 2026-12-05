@@ -932,6 +932,39 @@ fn impact_changed_json_lists_users_through_a_subclass_in_python() {
     );
 }
 
+/// Decision 0078: in TypeScript, a changed method of a base class has for `users` the
+/// subclass's method calling it through `this`, in another file.
+#[test]
+fn impact_changed_json_lists_users_through_a_subclass_in_typescript() {
+    const BASE: &str = "export class Base {\n  fee() {\n    return 2;\n  }\n}\n";
+    let (_dir, repo, home) = setup(
+        "inherited_typescript",
+        &[
+            ("src/base.ts", BASE),
+            (
+                "src/cart.ts",
+                "import { Base } from './base';\n\nexport class Cart extends Base {\n  total() {\n    return this.fee();\n  }\n}\n",
+            ),
+        ],
+    );
+    let _guard = Guard(home.clone());
+    write(&repo, "src/base.ts", &BASE.replace("return 2", "return 3"));
+    let (code, v) = answer(&repo, &home, &["impact", "--changed", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["symbols"],
+        json!([
+            {
+                "path": "src/base.ts", "name": "Base.fee", "kind": "method",
+                "change": "modified", "lines": [2, 4], "signature": "fee()",
+                "signature_changed": false, "uses": [],
+                "users": [{"path": "src/cart.ts", "name": "Cart.total", "lines": [4, 6]}],
+                "users_truncated": false
+            }
+        ])
+    );
+}
+
 /// Decision 0070: in PHP, a changed method of a used trait has for `users` the method of the
 /// class using it that calls it through `$this`, in another file.
 #[test]

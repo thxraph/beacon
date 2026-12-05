@@ -1501,7 +1501,9 @@ fn uses_in_jsx() {
 }
 
 /// Decision 0051: `this.m`, `super.m` and `C.m` are uses of the class's name with the member,
-/// for members the class declares as methods; what `this` is follows the language.
+/// for members the class declares as methods; what `this` is follows the language. Decision
+/// 0078: a class whose base the file knows stores it (`^0`) and the calls of members it may
+/// inherit, and `super.m` is a use named `super` (`ts_uses_of_inherited_members`).
 #[test]
 fn uses_through_this_and_super() {
     let got = Extractor::default().extract("this_uses.ts", &fixture("this_uses.ts"));
@@ -1554,49 +1556,62 @@ fn uses_through_this_and_super() {
     assert_eq!(
         got.uses.uses,
         [
-            // The class: its heritage, and `this.m` in a field initializer.
+            // The class: its heritage and its base, and `this.m` in a field initializer.
             used(Some(1), "Base", None),
+            used(Some(1), "Base", Some("^0")),
             used(Some(1), "Turns", Some("describe")),
-            // `super.m` through an import binding (resolved, or not, by the graph); `this.m`
-            // called, read, optional, through `['m']`, private, and in an arrow function; not
-            // `this[x]`, a member it does not declare (`missing`, the field `label`), nor in a
-            // nested function, class or object method. `restartReason()` is the function.
-            used(Some(2), "Base", Some("start")),
+            // `this.m` called, read, optional, through `['m']`, private, and in an arrow
+            // function; a call of a member it does not declare (`missing`), which it may inherit;
+            // not `this[x]`, the field `label` read, nor in a nested function, class or object
+            // method. `super.m` (resolved, or not, by the graph). `restartReason()` is the
+            // function.
             used(Some(2), "Turns", Some("#secret")),
             used(Some(2), "Turns", Some("describe")),
             used(Some(2), "Turns", Some("later")),
+            used(Some(2), "Turns", Some("missing")),
             used(Some(2), "Turns", Some("optional")),
             used(Some(2), "Turns", Some("quoted")),
             used(Some(2), "Turns", Some("restartReason")),
             used(Some(2), "restartReason", None),
+            used(Some(2), "super", Some("start")),
             // A method calling itself: recorded, no edge in the graph.
             used(Some(3), "Turns", Some("restartReason")),
             // A getter, a setter, a static method through `this`.
             used(Some(9), "Turns", Some("describe")),
             used(Some(10), "Turns", Some("optional")),
             used(Some(11), "Turns", Some("make")),
-            // `Turns.create()` is also a use of the class; `Turns.absent()` only that.
+            // `Turns.create()` is also a use of the class; `Turns.absent()`, which it may inherit,
+            // too.
             used(Some(12), "Turns", None),
+            used(Some(12), "Turns", Some("absent")),
             used(Some(12), "Turns", Some("create")),
             used(Some(15), "Local", None),
-            // `super.m` of a class of the file: only a member it declares.
-            used(Some(16), "Local", Some("shared")),
+            used(Some(15), "Local", Some("^0")),
+            // `super.m` of a class of the file without a base: only a member it declares.
             used(Some(16), "ns", Some("make")),
-            // `extends ns.Thing`: its heritage is a namespace member; `super.run()` nothing.
+            used(Some(16), "super", Some("shared")),
+            // `extends ns.Thing`: its heritage is a namespace member, its base the chain;
+            // `super.run()` is read from it.
             used(Some(17), "ns", Some("Thing")),
+            used(Some(17), "ns.Thing", Some("^0")),
+            used(Some(18), "super", Some("run")),
             // An anonymous default class.
             used(Some(20), "default", Some("second")),
-            // Twelfth audit T1: a method binding the class's name, or the name its class
-            // extends, keeps the binding's use; its `this.a()` and `super.shared()` give nothing,
-            // as the graph would resolve them through that binding.
+            // Twelfth audit T1: a method binding the class's name keeps the binding's use, and
+            // its `this.a()` gives nothing, as the graph would resolve it through that binding;
+            // `super.shared()` is read from the class's base, whatever the method binds
+            // (decision 0078).
             used(Some(22), "Local", None),
+            used(Some(22), "Local", Some("^0")),
             used(Some(24), "Shadow", None),
             used(Some(25), "Local", None),
+            used(Some(25), "super", Some("shared")),
             // T2: a static field initializer and a static block reach static methods, an
             // instance field initializer instance ones.
             used(Some(26), "Kinds", Some("other")),
             used(Some(26), "Kinds", Some("stat")),
             used(Some(26), "Local", None),
+            used(Some(26), "Local", Some("^0")),
             // A static method: not the instance method `inst`, nor `super.shared()` (an
             // instance method of `Local`).
             used(Some(27), "Kinds", Some("stat")),
@@ -1609,6 +1624,158 @@ fn uses_through_this_and_super() {
             // T3: nothing from decorators (of a method, a field, a parameter) nor from a computed
             // member key; an object literal's computed key inside a method sees the instance.
             used(Some(35), "Decorated", Some("a")),
+        ]
+    );
+}
+
+/// Decision 0078: a stored class whose `extends` the file knows (a binding that is no namespace,
+/// a top-level name of the file, or a chain whose first name is a binding) stores its base, a
+/// use whose member is `^0`; with one, a call through `this` (or the class's name) of a member
+/// the class does not declare as a method, field (a constructor's parameter property too) or
+/// abstract method, and `super.m` as a use named `super` (of a class of the file: a method of
+/// the needed kind, or any member when that class has such a base itself). A class without a base, or with a global (`Error`), a call
+/// (`mixin(Base)`) or a class expression for one, stores none of these; neither do a member
+/// only read, a `#private` one or one the symbol's own binding of the class's name would take.
+#[test]
+fn ts_uses_of_inherited_members() {
+    let got = Extractor::default().extract("inherited.ts", &fixture("inherited.ts"));
+    let names: Vec<(&str, Option<&str>)> = got
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s.parent.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Plain", None),
+            ("run", Some("Plain")),
+            ("go", Some("Plain")),
+            ("Cart", None),
+            ("total", Some("Cart")),
+            ("load", Some("Cart")),
+            ("#own", Some("Cart")),
+            ("stat", Some("Cart")),
+            ("build", Some("Cart")),
+            ("constructor", Some("Cart")),
+            ("Sized", None),
+            ("run", Some("Sized")),
+            ("Component", None),
+            ("mount", Some("Component")),
+            ("Panel", None),
+            ("open", Some("Panel")),
+            ("Failure", None),
+            ("show", Some("Failure")),
+            ("Mixed", None),
+            ("go", Some("Mixed")),
+            ("Shape", None),
+            ("describe", Some("Shape")),
+            ("Local", None),
+            ("shared", Some("Local")),
+            ("kind", Some("Local")),
+            ("Child", None),
+            ("run", Some("Child")),
+            ("make", Some("Child")),
+            ("Grand", None),
+            ("go", Some("Grand")),
+            ("Expression", None),
+            ("default", None),
+            ("go", Some("default")),
+        ]
+    );
+    assert_eq!(
+        got.uses.uses,
+        [
+            // No base: `this.missing()` gives nothing.
+            used(Some(1), "Plain", Some("go")),
+            // `Cart extends Base<number> implements Priced`: the base, and in a field initializer
+            // an inherited call.
+            used(Some(3), "Base", None),
+            used(Some(3), "Base", Some("^0")),
+            used(Some(3), "Cart", Some("fee")),
+            used(Some(3), "Priced", None),
+            // Called, optional, through `['m']`; not the field `handler` called, nor the field
+            // `count` or the undeclared `size` read; `this.stat()` of the static `stat` from an
+            // instance method gives nothing, `Cart.stat()` does; `Cart.make()` of a static `make`
+            // it may inherit; `super.total()` and the read `super.fee`.
+            used(Some(4), "Cart", None),
+            used(Some(4), "Cart", Some("#own")),
+            used(Some(4), "Cart", Some("fee")),
+            used(Some(4), "Cart", Some("make")),
+            used(Some(4), "Cart", Some("quoted")),
+            used(Some(4), "Cart", Some("rate")),
+            used(Some(4), "Cart", Some("stat")),
+            used(Some(4), "Cart", Some("tax")),
+            used(Some(4), "Cart", Some("total")),
+            used(Some(4), "super", Some("fee")),
+            used(Some(4), "super", Some("total")),
+            // A method binding the class's name keeps the binding's use and no `this.fee()`.
+            used(Some(5), "Cart", None),
+            // A static method's `this.make()`.
+            used(Some(8), "Cart", Some("make")),
+            // A constructor's call of a member it may inherit; not of its parameter property.
+            used(Some(9), "Cart", Some("plain")),
+            // `extends shop.Base`, `shop` a namespace binding.
+            used(Some(10), "shop", Some("Base")),
+            used(Some(10), "shop.Base", Some("^0")),
+            used(Some(11), "Sized", Some("fee")),
+            used(Some(11), "super", Some("run")),
+            // A base imported from a package: stored, left to the graph.
+            used(Some(12), "Widget", None),
+            used(Some(12), "Widget", Some("^0")),
+            used(Some(13), "Component", Some("setState")),
+            // `extends Kit.Panel`, `Kit` a default binding.
+            used(Some(14), "Kit", None),
+            used(Some(14), "Kit.Panel", Some("^0")),
+            used(Some(15), "Panel", Some("show")),
+            // `extends Error` and `extends mixin(Base)`: no base; `Shape`'s abstract `area`
+            // is its own.
+            used(Some(18), "Base", None),
+            used(Some(20), "Base", None),
+            used(Some(20), "Base", Some("^0")),
+            used(Some(21), "Shape", Some("fee")),
+            // `Child extends Local`, a class of the file: `super.absent()` of a member `Local`
+            // neither declares nor may inherit gives nothing, nor a static `super.shared()` of
+            // its instance method.
+            used(Some(25), "Local", None),
+            used(Some(25), "Local", Some("^0")),
+            used(Some(26), "Child", Some("absent")),
+            used(Some(26), "Child", Some("shared")),
+            used(Some(26), "super", Some("shared")),
+            used(Some(27), "super", Some("kind")),
+            // `Grand extends Child`, which has a base: any member through `super`.
+            used(Some(28), "Child", None),
+            used(Some(28), "Child", Some("^0")),
+            used(Some(29), "super", Some("absent")),
+            used(Some(29), "super", Some("run")),
+            used(Some(29), "super", Some("shared")),
+            // A class expression is not stored; an anonymous default class is.
+            used(Some(30), "Base", None),
+            used(Some(31), "Base", None),
+            used(Some(31), "Base", Some("^0")),
+            used(Some(32), "default", Some("fee")),
+        ]
+    );
+}
+
+/// Decision 0078 in JavaScript: a base through an ES import or a `require` destructuring, an
+/// inherited call through `this` in a method and in a field initializer (not the field called),
+/// `super.m`; a class without a base stores nothing more.
+#[test]
+fn js_uses_of_inherited_members() {
+    let got = Extractor::default().extract("inherited.js", &fixture("inherited.js"));
+    assert_eq!(
+        got.uses.uses,
+        [
+            used(None, "Alone", None),
+            used(None, "Tool", None),
+            used(Some(0), "Base", None),
+            used(Some(0), "Base", Some("^0")),
+            used(Some(0), "Cart", Some("fee")),
+            used(Some(1), "Cart", Some("fee")),
+            used(Some(1), "super", Some("total")),
+            used(Some(2), "Helper", None),
+            used(Some(2), "Helper", Some("^0")),
+            used(Some(3), "Tool", Some("run")),
         ]
     );
 }

@@ -322,7 +322,7 @@ impl SymbolGraph {
             let class_members = lang.is_some_and(|l| l.class_members());
             let type_members = lang.is_some_and(|l| l.type_members());
             let receiver = lang.is_some_and(|l| l.receiver_uses());
-            let super_uses = lang.is_some_and(|l| l.ordered_bases());
+            let super_uses = lang.is_some_and(|l| l.super_uses());
             // The local names of the file's bindings, for a dotted base (`models.Model`), built on
             // first need.
             let mut locals: Option<HashMap<&str, u32>> = None;
@@ -419,12 +419,12 @@ impl SymbolGraph {
                     }
                 }
             }
-            // Per method of a class-like of the file (Python, PHP), the class-like whose method it
-            // is, and per class-like its methods by name in `members` (decision 0069): one forward
-            // pass over each class-like's members, a later (nested) class of the method's parent's
-            // name taking it over, as the nearest holds it (audit 33).
+            // Per method of a class-like of the file (Python, PHP, TypeScript), the class-like whose
+            // method it is, and per class-like its methods by name in `members` (decisions 0069
+            // and 0078): one forward pass over each class-like's members, a later (nested) class
+            // of the method's parent's name taking it over, as the nearest holds it (audit 33).
             let mut owner_of: Vec<Option<usize>> = Vec::new();
-            if receiver && !type_members {
+            if (receiver || class_members) && !type_members {
                 let file = &g.files[f];
                 owner_of = vec![None; count];
                 for (c, class) in file.symbols().enumerate() {
@@ -470,10 +470,11 @@ impl SymbolGraph {
                 // A member of the receiver (`self.m()`, `Self::m()`, `$this->m()`; decision
                 // 0069): the items of that name of the owner's type (Rust) or class, else those
                 // it inherits (decision 0070), else nothing; never through a binding. Python's
-                // `super().m` (`SUPER`) looks past the owner's class.
+                // `super().m` and TypeScript's `super.m` (`SUPER`) look past the owner's class, or
+                // past the owner itself when it is a class (a TypeScript field initializer's).
                 if let Some(m) = us.member
-                    && receiver
-                    && (u.str(us.name) == RECEIVER || (super_uses && u.str(us.name) == SUPER))
+                    && ((receiver && u.str(us.name) == RECEIVER)
+                        || (super_uses && u.str(us.name) == SUPER))
                 {
                     let Some(k) = us.owner.map(|k| k as usize) else {
                         continue;
@@ -483,7 +484,13 @@ impl SymbolGraph {
                         if let Some(&Some(t)) = holders.get(k) {
                             pending.push((from, t, m));
                         }
-                    } else if let Some(&Some(c)) = owner_of.get(k) {
+                    } else if let Some(c) = owner_of.get(k).copied().flatten().or_else(|| {
+                        (g.files[f]
+                            .symbols
+                            .get(k)
+                            .is_some_and(|(_, _, s)| s.kind == "class"))
+                        .then_some(k)
+                    }) {
                         let class = g.symbol_node(f, c);
                         match members.get(&(class, m)) {
                             Some(targets) if u.str(us.name) == RECEIVER => edges

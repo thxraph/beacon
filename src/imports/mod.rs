@@ -52,7 +52,7 @@ impl Imports {
     }
 
     /// Whether a use with a member on a name that is no namespace stands for a method of the
-    /// class the name reaches (TypeScript's `this.m`, `super.m`, `C.m`, decision 0051; Python's
+    /// class the name reaches (TypeScript's `this.m`, `C.m`, decision 0051; Python's
     /// `super().m`, `C.m`, and PHP's `parent::m()`, `C::m()`, decision 0069), and a use of the
     /// receiver (`uses::RECEIVER`) for a method of the owner's class, so a method has resolved
     /// users. For the others the member of such a use is not looked at.
@@ -92,12 +92,25 @@ impl Imports {
 
     /// Whether a member a class does not declare is looked up along its bases in Python's order
     /// (depth first and left to right, a class reached twice taken at its last place), stopping
-    /// at a base outside the repo, and a use named `uses::SUPER` reads one past the owner's class;
-    /// else the used traits come first, then the base class, and a base outside the repo is
-    /// passed over (PHP, Rust's traits; decision 0070).
+    /// at a base outside the repo; else the used traits come first, then the base class, and a
+    /// base outside the repo is passed over (PHP, Rust's traits, TypeScript's base class;
+    /// decisions 0070 and 0078).
     pub fn ordered_bases(self) -> bool {
         match self {
             Imports::TypeScript => false,
+            Imports::Rust => false,
+            Imports::Python => true,
+            Imports::Php => false,
+        }
+    }
+
+    /// Whether its extractor stores a member read from the bases of a method's class, past the
+    /// class itself, as a use named `uses::SUPER` (Python's `super().m`, decision 0070;
+    /// TypeScript's `super.m`, decision 0078), which the graph looks up along the owner's
+    /// class's bases.
+    pub fn super_uses(self) -> bool {
+        match self {
+            Imports::TypeScript => true,
             Imports::Rust => false,
             Imports::Python => true,
             Imports::Php => false,
@@ -109,7 +122,10 @@ impl Imports {
     /// 0063).
     pub fn member_uses(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Imports::TypeScript => Some(("TypeScript", "this, super and the class's name")),
+            Imports::TypeScript => Some((
+                "TypeScript",
+                "this, super and the class's name, its subclasses' included",
+            )),
             Imports::Rust => None,
             Imports::Python => Some((
                 "Python",
