@@ -170,4 +170,46 @@ mod tests {
         assert!(same_path(&lower, &dir.join(".").join("beacon")));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Audit 40 (decision 0077): on Linux `\` is a character of a folder's name, not a
+    /// separator, so `slashed` and `path_key` keep it, and case still tells paths apart.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_in_a_linux_name_is_kept() {
+        assert_eq!(slashed("/home/u/a\\b/projects"), "/home/u/a\\b/projects");
+        assert_eq!(
+            path_key(Path::new("/home/u/a\\b/Projects/")),
+            "/home/u/a\\b/Projects"
+        );
+        assert_ne!(
+            path_key(Path::new("/home/u/a\\b/projects")),
+            path_key(Path::new("/home/u/a/b/projects"))
+        );
+        assert_ne!(
+            path_key(Path::new("/home/u/.claude/projects")),
+            path_key(Path::new("/home/u/.Claude/projects"))
+        );
+    }
+
+    /// Audit 40 (decision 0077): on Windows `\` is a separator, so `slashed` makes it `/`, and
+    /// `path_key` also folds case and drops a trailing separator: every spelling of one folder
+    /// gets one key.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_key_has_slashes_and_lower_case() {
+        assert_eq!(
+            slashed("C:\\Users\\U\\.claude/projects"),
+            "C:/Users/U/.claude/projects"
+        );
+        let key = "c:/users/u/.claude/projects";
+        for spelling in [
+            "C:\\Users\\U\\.claude\\projects",
+            "C:\\USERS\\u\\.Claude\\Projects\\",
+            "c:/users/u/.claude/projects/",
+            "C:/Users/U/.claude\\projects",
+        ] {
+            assert_eq!(path_key(Path::new(spelling)), key, "{spelling}");
+        }
+        assert_ne!(path_key(Path::new("C:\\Users\\U\\.claude\\project")), key);
+    }
 }

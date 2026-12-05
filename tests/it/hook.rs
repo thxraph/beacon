@@ -260,6 +260,87 @@ fn session_start_remembers_the_logs_root_once() {
     let _ = std::fs::remove_dir_all(&other_dir);
 }
 
+/// Audit 40's second look (decision 0077): the default logs root, `~/.claude/projects`, is
+/// always read, so no spelling of it is written to `logs-roots.txt`: the same text, a `..`
+/// detour, and per system the spellings only the files' identity tells apart from another
+/// folder (`same_path`: a symbolic link on Linux, a `\\?\` path on Windows) or that differ in
+/// case and separators (Windows).
+#[test]
+fn session_start_never_remembers_a_spelling_of_the_default_logs_root() {
+    use std::io::Write;
+    let (dir, repo, home) = setup("logs-root-default");
+    std::fs::create_dir_all(&home).unwrap();
+    let roots = home.join("logs-roots.txt");
+    let user = dir.join("user");
+    let default = user.join(".claude").join("projects");
+    std::fs::create_dir_all(default.join("p")).unwrap();
+    std::fs::create_dir_all(user.join(".claude").join("sub")).unwrap();
+    let start = |transcript: &Path| {
+        let mut input: Value = serde_json::from_str(&session_start_input(&repo)).unwrap();
+        input["transcript_path"] = json!(s(transcript));
+        let mut child = Command::new(common::exe())
+            .args(["hook", "session-start"])
+            .env("BEACON_HOME", &home)
+            .env("BEACON_TEST_USER_HOME", &user)
+            .env("CLAUDE_CONFIG_DIR", home.join("no-claude-dir"))
+            .env_remove("CLAUDE_PID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert!(Client::connect_existing(&home).unwrap().is_none());
+    };
+    let mut spellings = vec![
+        default.join("p").join("sess-1.jsonl"),
+        user.join(".claude/sub/../projects/p/sess-1.jsonl"),
+    ];
+    // Spellings whose text key differs from the default root's, so only `same_path` holds
+    // them back.
+    let by_identity: PathBuf;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(user.join(".claude"), dir.join("link")).unwrap();
+        by_identity = dir.join("link/projects/p/sess-1.jsonl");
+    }
+    #[cfg(windows)]
+    {
+        let text = s(&default).replace('/', "\\");
+        spellings.push(PathBuf::from(format!(
+            "{}\\P\\sess-1.jsonl",
+            text.to_uppercase()
+        )));
+        spellings.push(PathBuf::from(format!(
+            "{}/p/sess-1.jsonl",
+            text.replace('\\', "/")
+        )));
+        by_identity = PathBuf::from(format!("\\\\?\\{text}\\p\\sess-1.jsonl"));
+    }
+    let identity_root = by_identity.parent().unwrap().parent().unwrap();
+    assert_ne!(
+        beacon::home::path_key(identity_root),
+        beacon::home::path_key(&default)
+    );
+    spellings.push(by_identity.clone());
+    for spelling in &spellings {
+        start(spelling);
+        assert!(!roots.exists(), "{}", spelling.display());
+    }
+    // Another root still is: the hook did run with this user home.
+    start(&dir.join("config-two/projects/p/sess-1.jsonl"));
+    let other = format!(
+        "{}\n",
+        s(&dir.join("config-two/projects")).replace('\\', "/")
+    );
+    assert_eq!(std::fs::read_to_string(&roots).unwrap(), other);
+    assert_eq!(rows(&home).len(), spellings.len() + 1);
+}
+
 /// Second look F2: from a folder in no repo, the post-tool hook finds the repo of `cd <repo> &&
 /// ...` and `cd <repo>; ...` (the rest taken from there), of quoted paths with spaces, of
 /// `~/...` (the user's home folder), and on Windows of Git Bash's `/c/...`. A Grep or Glob
