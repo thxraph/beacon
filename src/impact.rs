@@ -171,6 +171,33 @@ impl Graph {
         Some(((t & !WHOLE) as usize, t & WHOLE != 0))
     }
 
+    /// The resolved specifiers of the file `path`, each as (path index, whether it names the
+    /// file as a whole).
+    fn specs_of(&self, path: &str) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let range = match self.path_index(path) {
+            Some(i) => self.spec_at[i] as usize..self.spec_at[i + 1] as usize,
+            None => 0..0,
+        };
+        self.spec_targets[range]
+            .iter()
+            .map(|&t| ((t & !WHOLE) as usize, t & WHOLE != 0))
+    }
+
+    /// Whether `from` has a specifier naming `to` as a whole (Rust's `mod name;`).
+    pub fn declares(&self, from: &str, to: &str) -> bool {
+        let to = self.path_index(to);
+        self.specs_of(from)
+            .any(|(at, whole)| whole && Some(at) == to)
+    }
+
+    /// Whether `path` has a specifier resolving to another file that does not name it as a
+    /// whole: an import of an item (`pub use store::fixture`).
+    pub fn imports_items(&self, path: &str) -> bool {
+        let own = self.path_index(path);
+        self.specs_of(path)
+            .any(|(at, whole)| !whole && Some(at) != own)
+    }
+
     /// The files `path` imports, sorted.
     pub fn imports(&self, path: &str) -> Vec<&str> {
         match self.paths.binary_search_by(|p| p.as_str().cmp(path)) {
@@ -507,7 +534,7 @@ pub fn impact_with(
             direct,
             &files,
             graph,
-            (&is_test, &inline_of),
+            (&is_test, &inline_of, sg.as_deref()),
             inline_of(&path),
         ));
     } else {
@@ -594,7 +621,7 @@ pub fn impact_with(
                 &files,
                 graph,
                 sg,
-                (&is_test, &inline_of),
+                (&is_test, &inline_of, Some(sg)),
                 id,
                 &mut texts,
             )?);
@@ -638,7 +665,8 @@ pub fn impact_with(
             parts.push((after.join("\n"), Vec::new()));
         }
     }
-    let last = run_line(checkout, repo, &run_tests, &files).unwrap_or_default();
+    let filter_of = |p: &str| module_filter(p, &files, graph, sg.as_deref());
+    let last = run_line(checkout, repo, &run_tests, &files, &filter_of).unwrap_or_default();
 
     let fixed_bytes: usize = std::iter::once(&first)
         .chain(parts.iter().map(|(f, _)| f))
@@ -691,13 +719,127 @@ fn inline_in(sg: Option<&SymbolGraph>, path: &str) -> bool {
     sg.is_some_and(|g| g.file_of(path).is_some_and(|i| g.has_test_code(i)))
 }
 
+/// Whether the symbol graph `sg` has tests in the file at `path`, test file or not (`#[test]`
+/// functions, `#[cfg(test)]` items).
+fn holds_in(sg: Option<&SymbolGraph>, path: &str) -> bool {
+    sg.is_some_and(|g| g.file_of(path).is_some_and(|i| g.holds_tests(i)))
+}
+
 /// Whether a test file is one to run: a Rust file under its package's `tests/` folder only when
-/// it is a test target (`cargo_target`); any other there (`tests/common/mod.rs`,
-/// `tests/common/helpers.rs`) is a module of the integration tests that declare it (fifth audit
-/// U10, V2). `files` are in path order.
+/// it is a test target (`cargo_target`) or a module in a test target's folder (`test_module`);
+/// any other there (`tests/common/mod.rs`, `tests/common/helpers.rs`) is a module of the
+/// integration tests that declare it (fifth audit U10, V2). `files` are in path order.
 fn runnable(path: &str, files: &[File]) -> bool {
     crate::imports::of(path) != Some(Imports::Rust)
-        || package_tests(path, files).is_none_or(|rest| cargo_target(rest).is_some())
+        || package_tests(path, files)
+            .is_none_or(|rest| cargo_target(rest).is_some() || test_module(path, files).is_some())
+}
+
+/// Whether a test file is one to name among the tests to run: `runnable`, and a module of a
+/// test target only when it holds tests of its own (the symbol graph `sg`); a module without
+/// (shared helpers) is left to the target's root, which declares it and runs every test that
+/// uses it.
+fn to_name(path: &str, files: &[File], sg: Option<&SymbolGraph>) -> bool {
+    runnable(path, files) && (test_module(path, files).is_none() || holds_in(sg, path))
+}
+
+/// The root of a Rust test target, its package's `tests/<name>.rs` or `tests/<name>/main.rs`.
+fn is_target_root(path: &str, files: &[File]) -> bool {
+    crate::imports::of(path) == Some(Imports::Rust)
+        && package_tests(path, files).and_then(cargo_target).is_some()
+}
+
+/// A module of a Rust test target that is not its root: a file in the target's folder of its
+/// package's `tests/` (`tests/<name>/…`, beside the target's root `tests/<name>/main.rs` or
+/// `tests/<name>.rs`), by its path alone.
+struct TestModule<'p, 'f> {
+    /// The target's root.
+    root: &'f str,
+    /// The target's name, for `cargo test --test <name>`.
+    target: &'p str,
+}
+
+/// The `TestModule` the Rust file at `path` is, if any (decision 0071, 2026-12-05). `files`
+/// are in path order.
+fn test_module<'p, 'f>(path: &'p str, files: &'f [File]) -> Option<TestModule<'p, 'f>> {
+    let rest = package_tests(path, files)?;
+    let (target, inner) = rest.split_once('/')?;
+    if !inner.ends_with(".rs") || inner == "main.rs" {
+        return None;
+    }
+    let tests = &path[..path.len() - rest.len()];
+    let root = [
+        format!("{tests}{target}/main.rs"),
+        format!("{tests}{target}.rs"),
+    ]
+    .iter()
+    .find_map(|p| file_in(files, p))?;
+    Some(TestModule {
+        root: &root.path,
+        target,
+    })
+}
+
+/// The module path of the test target's module at `path` as a test name filter, and the files
+/// declaring it on the way from the root, the root first, when they are known for sure (audit
+/// 42): the root is `tests/<name>/main.rs` and each module on the way declares the next (an
+/// import naming its file whole, `mod store;`), so `tests/it/store/mod.rs` is `store::` and
+/// `tests/it/deep/more.rs` `deep::more::`. A module of a `tests/<name>.rs` root (declared
+/// through `#[path]`, which the resolver does not read and whose module path the folders do not
+/// give) and a file no declaration reaches (a fixture) have none: their target runs whole.
+fn declared<'f>(path: &str, files: &'f [File], graph: &Graph) -> Option<(String, Vec<&'f str>)> {
+    let root = test_module(path, files)?.root;
+    let base = root.strip_suffix("main.rs")?;
+    let inner = path.strip_prefix(base)?.strip_suffix(".rs")?;
+    let module = inner.strip_suffix("/mod").unwrap_or(inner);
+    if module == "mod" {
+        return None;
+    }
+    let segs: Vec<&str> = module.split('/').collect();
+    let mut chain = vec![root];
+    for i in 0..segs.len() {
+        let next = if i + 1 == segs.len() {
+            file_in(files, path)?
+        } else {
+            let name = segs[..=i].join("/");
+            [format!("{base}{name}.rs"), format!("{base}{name}/mod.rs")]
+                .iter()
+                .find_map(|p| file_in(files, p))?
+        };
+        if !graph.declares(chain[chain.len() - 1], &next.path) {
+            return None;
+        }
+        chain.push(&next.path);
+    }
+    chain.pop();
+    Some((format!("{}::", segs.join("::")), chain))
+}
+
+/// The filter to run the test target's module at `path` by (`declared`), when it holds tests
+/// of its own; else none, and its target runs whole.
+fn module_filter(
+    path: &str,
+    files: &[File],
+    graph: &Graph,
+    sg: Option<&SymbolGraph>,
+) -> Option<String> {
+    if !holds_in(sg, path) {
+        return None;
+    }
+    declared(path, files, graph).map(|(filter, _)| filter)
+}
+
+/// Whether a test target's root only declares modules: no item of its own (the symbol graph
+/// `sg`) and no import of another file that does not name it whole (`pub use store::fixture`).
+/// A module's import of such a root (`use crate::common;`, a `#[path]` module the resolver
+/// takes for the root) reaches only modules the root declares, which are the module's own
+/// imports; a module's import of any other root may be of its items (audit 42).
+fn only_declares(root: &str, graph: &Graph, sg: Option<&SymbolGraph>) -> bool {
+    !graph.imports_items(root)
+        && sg.is_some_and(|g| {
+            g.file_of(root)
+                .is_some_and(|i| g.files()[i].symbols().all(|s| s.kind == "module"))
+        })
 }
 
 /// For a file under a package's own `tests/` folder (`<package>/tests/…`, a folder whose
@@ -720,9 +862,14 @@ fn cargo_target(rest: &str) -> Option<&str> {
     }
 }
 
-/// How `impact` tells test code: whether a file is all test code, and whether a file that is
-/// not holds some (inline tests).
-type TestCode<'a> = (&'a dyn Fn(&str) -> bool, &'a dyn Fn(&str) -> bool);
+/// How `impact` tells test code: whether a file is all test code, whether a file that is not
+/// holds some (inline tests), and the symbol graph when it was built, which tells whether a
+/// file holds tests of its own, test file or not, and what a test target's root defines.
+type TestCode<'a> = (
+    &'a dyn Fn(&str) -> bool,
+    &'a dyn Fn(&str) -> bool,
+    Option<&'a SymbolGraph>,
+);
 
 /// A file's head line: its path, with its module when it has one.
 fn file_head(repo: &Repo, path: &str) -> String {
@@ -760,10 +907,20 @@ fn tests_block<S: AsRef<str>>(tests: &[(S, &str)]) -> Vec<String> {
     out
 }
 
+/// The filter a module of a test target is run by, if any (`module_filter`); none runs its
+/// target whole.
+type ModuleFilter<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// The `run:` line of `impact`: `run_lines` with the profile's test command; none without a
 /// command or without tests. `files` are in path order.
-fn run_line(checkout: &Checkout, repo: &Repo, tests: &[&str], files: &[File]) -> Option<String> {
-    let lines = runs(checkout, repo, tests, files, MAX_TESTS)?.lines();
+fn run_line(
+    checkout: &Checkout,
+    repo: &Repo,
+    tests: &[&str],
+    files: &[File],
+    filter_of: ModuleFilter,
+) -> Option<String> {
+    let lines = runs(checkout, repo, tests, files, MAX_TESTS, filter_of)?.lines();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -775,6 +932,7 @@ fn runs(
     tests: &[&str],
     files: &[File],
     max: usize,
+    filter_of: ModuleFilter,
 ) -> Option<Runs> {
     let cmd = repo.profile.as_ref()?.profile.tests.command.as_deref()?;
     if tests.is_empty() {
@@ -782,7 +940,7 @@ fn runs(
     }
     let tests: Vec<(&str, Option<Imports>)> =
         tests.iter().map(|&p| (p, crate::imports::of(p))).collect();
-    Some(runs_of(checkout, cmd, &tests, files, max))
+    Some(runs_of(checkout, cmd, &tests, files, max, filter_of))
 }
 
 /// Whose tests a test file or a test command runs: Cargo's, Python's, PHP's, or any other
@@ -840,7 +998,8 @@ pub(crate) fn run_lines(
     tests: &[(&str, Option<Imports>)],
     files: &[File],
 ) -> Vec<String> {
-    runs_of(checkout, cmd, tests, files, MAX_TESTS).lines()
+    // A pack knows no module's path: each test target with modules among them runs whole.
+    runs_of(checkout, cmd, tests, files, MAX_TESTS, &|_| None).lines()
 }
 
 /// What `run_lines` says, before it is written as lines (tenth audit I4): the test command
@@ -918,13 +1077,16 @@ fn split((cmd, list): (String, Vec<String>)) -> Vec<String> {
     out
 }
 
-/// `run_lines`' rule, each command naming at most `max` tests.
+/// `run_lines`' rule, each command naming at most `max` tests, but for the test targets with
+/// modules among the Rust tests, each one command over all of them; `filter_of` gives the
+/// filter of each module.
 fn runs_of(
     checkout: &Checkout,
     cmd: &str,
     tests: &[(&str, Option<Imports>)],
     files: &[File],
     max: usize,
+    filter_of: ModuleFilter,
 ) -> Runs {
     let runner = Runner::of_command(cmd);
     let whole = !cmd.contains("{files}");
@@ -958,24 +1120,7 @@ fn runs_of(
     };
     let own = (!own.is_empty() || (whole && runner == Runner::Other))
         .then(|| (cmd.to_string(), first(own)));
-    let mut commands: Vec<String> = Vec::new();
-    for p in rust.iter().filter(|p| runnable(p, files)).take(max) {
-        push_new(&mut commands, cargo_test(p, files));
-    }
-    // A module filter another one holds adds nothing (`store::tests::deeper::` beside
-    // `store::tests::`).
-    let filters: Vec<String> = commands
-        .iter()
-        .filter_map(|c| c.strip_prefix("cargo test ").filter(|f| f.ends_with("::")))
-        .map(str::to_string)
-        .collect();
-    commands.retain(|c| {
-        c.strip_prefix("cargo test ").is_none_or(|f| {
-            !filters
-                .iter()
-                .any(|o| f.len() > o.len() && f.starts_with(o.as_str()))
-        })
-    });
+    let commands = cargo_commands(&rust, files, max, filter_of);
     let php_program = || {
         if has_pest(checkout, files) {
             "vendor/bin/pest"
@@ -990,6 +1135,105 @@ fn runs_of(
         php: (!php.is_empty()).then(|| (format!("{} {{files}}", php_program()), first(php))),
         other: first(other),
     }
+}
+
+/// The `cargo test` commands of the Rust tests `rust`, in the order of their first test (audit
+/// 42: a run line never runs fewer tests than the change can affect).
+/// - A test target with a module among them (`test_module`) is one command over all of them,
+///   whatever `max`: with each module's filter (`filter_of`), several after `--` (`cargo test
+///   --test it -- locate:: docs::`, which libtest takes as tests matching any of them; split past
+///   `MAX_COMMAND`); whole (`cargo test --test it`) when its root is among them or a module has
+///   no filter (no tests of its own, or a module path not known for sure). A filter another of
+///   the target holds adds nothing (`store::deep::` beside `store::`).
+/// - The other tests, at most `max`: each `cargo_test`'s command once, a `src/` filter another
+///   one holds left out (`store::tests::deeper::` beside `store::tests::`).
+fn cargo_commands(
+    rust: &[&str],
+    files: &[File],
+    max: usize,
+    filter_of: ModuleFilter,
+) -> Vec<String> {
+    enum Cmd {
+        Target(usize),
+        Plain(String),
+    }
+    let rust: Vec<&str> = rust
+        .iter()
+        .copied()
+        .filter(|p| runnable(p, files))
+        .collect();
+    // The roots of the targets with modules among the tests, with their names.
+    let mut roots: HashMap<&str, &str> = HashMap::new();
+    for p in &rust {
+        if let Some(m) = test_module(p, files) {
+            roots.insert(m.root, m.target);
+        }
+    }
+    // Per target with modules: its name, whether it runs whole, its modules' filters.
+    let mut targets: Vec<(&str, bool, Vec<String>)> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    let mut order: Vec<Cmd> = Vec::new();
+    let mut plain = 0;
+    for &p in &rust {
+        let (root, name, filter) = match test_module(p, files) {
+            Some(m) => (m.root, m.target, filter_of(p)),
+            None => match roots.get_key_value(p) {
+                Some((&root, &name)) => (root, name, None),
+                None => {
+                    if plain < max {
+                        plain += 1;
+                        let c = cargo_test(p, files);
+                        if !order.iter().any(|o| matches!(o, Cmd::Plain(x) if *x == c)) {
+                            order.push(Cmd::Plain(c));
+                        }
+                    }
+                    continue;
+                }
+            },
+        };
+        let i = *at.entry(root).or_insert_with(|| {
+            targets.push((name, false, Vec::new()));
+            order.push(Cmd::Target(targets.len() - 1));
+            targets.len() - 1
+        });
+        match filter {
+            Some(f) => push_new(&mut targets[i].2, f),
+            None => targets[i].1 = true,
+        }
+    }
+    let filters: Vec<&str> = order
+        .iter()
+        .filter_map(|c| match c {
+            Cmd::Plain(c) => c.strip_prefix("cargo test ").filter(|f| f.ends_with("::")),
+            Cmd::Target(_) => None,
+        })
+        .collect();
+    let holds = |list: &[&str], f: &str| list.iter().any(|o| f.len() > o.len() && f.starts_with(o));
+    let mut out = Vec::new();
+    for c in &order {
+        match c {
+            Cmd::Plain(c) => {
+                if !c
+                    .strip_prefix("cargo test ")
+                    .is_some_and(|f| holds(&filters, f))
+                {
+                    out.push(c.clone());
+                }
+            }
+            Cmd::Target(i) => {
+                let (name, whole, list) = &targets[*i];
+                let head = format!("cargo test --test {name}");
+                let mine: Vec<&str> = list.iter().map(String::as_str).collect();
+                let list: Vec<String> = list.iter().filter(|f| !holds(&mine, f)).cloned().collect();
+                match list.as_slice() {
+                    _ if *whole => out.push(head),
+                    [f] => out.push(format!("{head} {f}")),
+                    _ => out.extend(split((format!("{head} -- {{files}}"), list))),
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Pushes `item` unless `list` holds it.
@@ -1128,7 +1372,8 @@ fn python_command(cmd: &str) -> bool {
 /// The `cargo test` that runs the tests of the Rust file `path`: `--test <name>` for an
 /// integration test (its package's `tests/<name>.rs` or `tests/<name>/main.rs`), else a filter
 /// by its module path under `src/` (`src/store/mod.rs`: `store::`; `src/store/tests/mod.rs`:
-/// `store::tests::`), else every test. `files` are in path order.
+/// `store::tests::`), else every test. A module of a test target is `cargo_commands`'. `files`
+/// are in path order.
 fn cargo_test(path: &str, files: &[File]) -> String {
     if let Some(name) = package_tests(path, files).and_then(cargo_target) {
         return format!("cargo test --test {name}");
@@ -1260,9 +1505,10 @@ fn python_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     out
 }
 
-/// For a Rust file under a package's `src/`, the package's `tests/<stem>.rs` and
-/// `tests/<stem>/main.rs` (`src/cli.rs` has `tests/cli.rs`; `src/store/mod.rs` has
-/// `tests/store.rs`); none for a crate root.
+/// For a Rust file under a package's `src/`, the package's `tests/<stem>.rs`,
+/// `tests/<stem>/main.rs` and the modules `tests/<target>/<stem>.rs` of its test targets
+/// (`src/cli.rs` has `tests/cli.rs`, or `tests/it/cli.rs` in a target `it`; `src/store/mod.rs`
+/// has `tests/store.rs`); none for a crate root.
 fn rust_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     let (package, rest) = match path.rfind("/src/") {
         Some(i) => (&path[..=i], &path[i + 5..]),
@@ -1281,12 +1527,25 @@ fn rust_same_name_tests<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
     if stem.is_empty() {
         return Vec::new();
     }
+    let tests = format!("{package}tests/");
+    let first = files.partition_point(|f| f.path.as_str() < tests.as_str());
+    let module = format!("/{stem}.rs");
+    // A module of the same name in a test target's folder (`tests/it/cli.rs`, decision 0071).
+    let modules = files[first..]
+        .iter()
+        .take_while(|f| f.path.starts_with(&tests))
+        .filter(|f| {
+            let rest = &f.path[tests.len()..];
+            rest.ends_with(&module) && rest.matches('/').count() == 1
+        })
+        .filter(|f| test_module(&f.path, files).is_some());
     [
-        format!("{package}tests/{stem}.rs"),
-        format!("{package}tests/{stem}/main.rs"),
+        format!("{tests}{stem}.rs"),
+        format!("{tests}{stem}/main.rs"),
     ]
     .iter()
     .filter_map(|p| file_in(files, p))
+    .chain(modules)
     .filter(|f| f.kind == "test")
     .map(|f| f.path.as_str())
     .collect()
@@ -1412,30 +1671,53 @@ fn beside_by_name<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
 /// (`same name`), the test files among `direct` (`why.0`), the files among `direct` that hold
 /// inline tests (`why.1`), the Rust integration tests named after a Rust file among `direct`
 /// (`why.2`), test files importing one of `direct` (`why.3`); in that order, each group by
-/// path, without repeats, and without a test file that is no test target (`runnable`).
+/// path, without repeats, and without a test file that is not one to name (`to_name`). A test
+/// target's root is not named for a module of its own that is named, or that is `path` and
+/// holds tests (`its own tests`, named in its place): the module's filter runs those tests
+/// without the rest of the target; and a module importing its own root (`crate::common`, a
+/// `#[path]` module the resolver does not follow, or an item of the root) does not import an
+/// importer through it (decision 0071, 2026-12-05).
 fn tests_of(
     path: &str,
     inline: bool,
     direct: &[&str],
     files: &[File],
     graph: &Graph,
-    (is_test, inline_of): TestCode,
+    (is_test, inline_of, sg): TestCode,
     why: (&'static str, &'static str, &'static str, &'static str),
 ) -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = Vec::new();
     if inline {
         out.push((path.to_string(), "inline tests"));
     }
+    // A test target's root and a module of one holding tests are tests of their own: the root
+    // runs its whole target, the module its filter (audit 42).
+    let own = !inline
+        && is_test(path)
+        && (is_target_root(path, files)
+            || (test_module(path, files).is_some() && holds_in(sg, path)));
+    if own {
+        out.push((path.to_string(), "its own tests"));
+    }
+    // The files declaring such a module from its root, which reach it by declaring it: none of
+    // them is named for it unless it holds tests of its own (a root's `#[test]` calling into the
+    // module, a parent's test of its child: audit 42, second look).
+    let chain: Vec<&str> = if own {
+        declared(path, files, graph).map_or_else(Vec::new, |(_, chain)| chain)
+    } else {
+        Vec::new()
+    };
+    let declares_only = |c: &[&str], p: &str| c.contains(&p) && !holds_in(sg, p);
     let mut seen: HashSet<&str> = HashSet::from([path]);
     for p in same_name_tests(path, files) {
-        if runnable(p, files) && seen.insert(p) {
+        if to_name(p, files, sg) && seen.insert(p) {
             out.push((p.to_string(), "same name"));
         }
     }
     let mut first: Vec<&str> = direct.iter().copied().filter(|p| is_test(p)).collect();
     first.sort_unstable();
     for p in first {
-        if runnable(p, files) && seen.insert(p) {
+        if !declares_only(&chain, p) && to_name(p, files, sg) && seen.insert(p) {
             out.push((p.to_string(), why.0));
         }
     }
@@ -1456,17 +1738,25 @@ fn tests_of(
         .flat_map(|d| same_name_tests(d, files))
         .collect();
     for p in named {
-        if runnable(p, files) && seen.insert(p) {
+        if to_name(p, files, sg) && seen.insert(p) {
             out.push((p.to_string(), why.2));
         }
     }
     let second: BTreeSet<&str> = direct
         .iter()
-        .flat_map(|d| graph.importers(d))
-        .filter(|p| is_test(p))
+        .flat_map(|&d| graph.importers(d).into_iter().map(move |p| (d, p)))
+        .filter(|&(d, p)| {
+            is_test(p)
+                && !(chain.contains(&d) && declares_only(&chain, p))
+                && !(seen.contains(d)
+                    && declared(d, files, graph).is_some_and(|(_, c)| declares_only(&c, p)))
+                && !(test_module(p, files).is_some_and(|t| t.root == d)
+                    && only_declares(d, graph, sg))
+        })
+        .map(|(_, p)| p)
         .collect();
     for p in second {
-        if runnable(p, files) && seen.insert(p) {
+        if to_name(p, files, sg) && seen.insert(p) {
             out.push((p.to_string(), why.3));
         }
     }
@@ -1655,7 +1945,7 @@ fn symbol_section(
     files: &[File],
     graph: &Graph,
     sg: &SymbolGraph,
-    (is_test, inline_of): TestCode,
+    (is_test, inline_of, sg_code): TestCode,
     users: Vec<u32>,
 ) -> Section {
     // (test code, path, start, line, label and end)
@@ -1690,7 +1980,7 @@ fn symbol_section(
         &user_files,
         files,
         graph,
-        (&is_test, inline_of),
+        (&is_test, inline_of, sg_code),
         (
             "uses it",
             "inline tests of a user",

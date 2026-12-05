@@ -4,8 +4,8 @@
 
 use super::{
     Graph, Runs, Section, Texts, file_head, importers_of_gone, inline_in, is_test_in, label,
-    lines_of, marker, node_section, push_cut, run_line, runnable, runs, section,
-    test_code_language, test_file_in, tests_block,
+    lines_of, marker, module_filter, node_section, push_cut, run_line, runs, section,
+    test_code_language, test_file_in, tests_block, to_name,
 };
 use crate::git::{self, Checkout, Hash, SharedReader};
 use crate::index::{Extractor, MAX_SIZE, Symbol};
@@ -319,8 +319,9 @@ pub(crate) fn changed_json(
         truncated = true;
     }
     // Every test listed is in a command, not only the text's first 20 (tenth audit I1).
-    let run =
-        runs(checkout, repo, &tests, &files, MAX_JSON_TESTS).map_or_else(Vec::new, Runs::commands);
+    let filter_of = |p: &str| module_filter(p, &files, graph, found.sg.as_deref());
+    let run = runs(checkout, repo, &tests, &files, MAX_JSON_TESTS, &filter_of)
+        .map_or_else(Vec::new, Runs::commands);
     Ok(json!({
         "repo": name,
         "worktree": checkout.root,
@@ -579,7 +580,7 @@ fn find<'a>(
                 files,
                 graph,
                 g,
-                (&is_test, &inline_of),
+                (&is_test, &inline_of, sg.as_deref()),
                 g.symbol_node(t.at, t.k),
                 &mut texts,
             )?;
@@ -597,7 +598,7 @@ fn find<'a>(
             graph.importers(p),
             files,
             graph,
-            (&is_test, &inline_of),
+            (&is_test, &inline_of, sg.as_deref()),
             inline,
         ));
     }
@@ -611,7 +612,7 @@ fn find<'a>(
             direct,
             files,
             graph,
-            (&is_test, &inline_of),
+            (&is_test, &inline_of, sg.as_deref()),
             false,
         );
         s.count = format!("deleted, {}", s.count);
@@ -623,7 +624,7 @@ fn find<'a>(
     let mut seen: HashSet<&str> = HashSet::new();
     let mut tests: Vec<(String, &'static str)> = Vec::new();
     for &p in &changed_tests {
-        if runnable(p, files) && seen.insert(p) {
+        if to_name(p, files, sg.as_deref()) && seen.insert(p) {
             tests.push((p.to_string(), "changed"));
         }
     }
@@ -635,7 +636,8 @@ fn find<'a>(
         }
     }
     let paths: Vec<&str> = tests.iter().map(|t| t.0.as_str()).collect();
-    let run = run_line(checkout, repo, &paths, files);
+    let filter_of = |p: &str| module_filter(p, files, graph, sg.as_deref());
+    let run = run_line(checkout, repo, &paths, files, &filter_of);
     Ok(Found {
         changes,
         touched,

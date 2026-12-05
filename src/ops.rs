@@ -2288,10 +2288,15 @@ mod tests {
         }
         // The content `a = 2` is in no view now.
         let ga = generation(&a);
-        assert_eq!(kept(&a).1, ga);
+        let before = kept(&a);
+        assert_eq!(before.1, ga);
         let p = ops.with_inner(|i| i.prune()).unwrap();
         assert_eq!((p.worktrees, p.blobs), (0, 1));
         assert_eq!((generation(&a), generation(&b)), (ga, gb));
+        // So the next call after the prune keeps its modules, checked at the same counter, and
+        // its skipped indexing (audit 18).
+        setup(&a);
+        assert_eq!(kept(&a), before);
         drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
     }

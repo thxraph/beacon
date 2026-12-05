@@ -1909,3 +1909,404 @@ no test covers the change"
         )
     );
 }
+
+// --- One test binary (decision 0071, 2026-12-05) ---
+
+/// A package whose integration tests are mostly one binary, `it` (`tests/it/main.rs` with
+/// `mod` lines only, one of them a `#[path]` module outside its folder: two modules with tests,
+/// one in a folder and using the `#[path]` module through the root, and shared helpers
+/// without), beside a binary `api` whose root declares its module in a subfolder through
+/// `#[path]`, and a flat test target.
+fn one_binary() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+        ("src/lib.rs", "pub mod cli;\npub mod store;\n"),
+        ("src/store.rs", "pub fn open() -> usize {\n    1\n}\n"),
+        ("src/cli.rs", "pub fn run() -> usize {\n    2\n}\n"),
+        (
+            "tests/it/main.rs",
+            "#[path = \"../common/mod.rs\"]\nmod common;\nmod cli;\nmod deep;\nmod helpers;\nmod store;\n",
+        ),
+        ("tests/common/mod.rs", "pub fn one() -> usize {\n    1\n}\n"),
+        (
+            "tests/it/store.rs",
+            "#[test]\nfn opens() {\n    assert_eq!(kit::store::open(), 1);\n}\n",
+        ),
+        ("tests/it/deep/mod.rs", "mod more;\n"),
+        (
+            "tests/it/deep/more.rs",
+            "#[test]\nfn opens_too() {\n    assert_eq!(kit::store::open(), crate::common::one());\n}\n",
+        ),
+        (
+            "tests/it/helpers.rs",
+            "pub fn run_twice() -> usize {\n    kit::cli::run() * 2\n}\n",
+        ),
+        (
+            "tests/it/cli.rs",
+            "use crate::helpers::run_twice;\n\n#[test]\nfn runs() {\n    assert_eq!(run_twice(), 4);\n}\n",
+        ),
+        (
+            "tests/api.rs",
+            "#[path = \"api/v1/orders.rs\"]\nmod orders;\n",
+        ),
+        (
+            "tests/api/v1/orders.rs",
+            "#[test]\nfn orders_open() {\n    assert_eq!(kit::store::open(), 1);\n}\n",
+        ),
+        (
+            "tests/flat.rs",
+            "#[test]\nfn f() {\n    assert_eq!(kit::store::open(), 1);\n}\n",
+        ),
+    ]
+}
+
+/// A module of a test target with tests is run by its module path, not the whole target; the
+/// modules of one target share one command; a module `#[path]` declares runs its target whole,
+/// never by a filter made of its folders (audit 42); a flat test target stays `--test <name>`.
+#[test]
+fn a_module_of_one_test_binary_is_run_by_its_module_path() {
+    let (_dir, repo, home) = setup("one_binary", &one_binary());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "open");
+    assert!(
+        got.ends_with(
+            "tests to run (4):
+  tests/it/store.rs  same name
+  tests/api/v1/orders.rs  uses it
+  tests/flat.rs  uses it
+  tests/it/deep/more.rs  uses it
+run the Rust tests: cargo test --test it -- store:: deep::more::; cargo test --test api; cargo test --test flat"
+        ),
+        "{got}"
+    );
+    // The file's answer names the same commands.
+    let file = impact_of(&ops, &repo, "src/store.rs");
+    assert!(
+        file.ends_with(
+            "\nrun the Rust tests: cargo test --test it -- store:: deep::more::; cargo test --test api; cargo test --test flat"
+        ),
+        "{file}"
+    );
+    assert!(!file.contains("tests/it/main.rs  "), "{file}");
+
+    assert!(!file.contains("orders::"), "{file}");
+
+    // A module file asked about is its own test, in place of the root that declares it; a
+    // module importing the root that only declares modules (`crate::common`) imports no
+    // importer through it.
+    let own = impact_of(&ops, &repo, "tests/it/store.rs");
+    assert!(
+        own.ends_with(
+            "tests to run (1):
+  tests/it/store.rs  its own tests
+run the Rust tests: cargo test --test it store::"
+        ),
+        "{own}"
+    );
+}
+
+/// Shared helpers of a test binary hold no tests: a change they see runs the whole binary,
+/// whose root declares them, and the module filters it holds add nothing beside it.
+#[test]
+fn a_helper_module_of_one_test_binary_runs_the_whole_binary() {
+    let (_dir, repo, home) = setup("one_binary_helpers", &one_binary());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "run");
+    assert!(
+        got.contains("\n  tests/it/helpers.rs:1-3  run_twice\n"),
+        "{got}"
+    );
+    assert!(!got.contains("\n  tests/it/helpers.rs  "), "{got}");
+    assert!(
+        got.ends_with(
+            "tests to run (2):
+  tests/it/cli.rs  same name
+  tests/it/main.rs  imports a user
+run the Rust tests: cargo test --test it"
+        ),
+        "{got}"
+    );
+}
+
+/// `impact --changed` of an edited module of a test binary names the module's filter, in the
+/// text and in the JSON answer of contract v1 (`tests` paths, `run` commands).
+#[test]
+fn a_changed_module_of_one_test_binary_is_run_by_its_module_path() {
+    let (_dir, repo, home) = setup("one_binary_changed", &one_binary());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    write(
+        &repo,
+        "tests/it/store.rs",
+        "#[test]\nfn opens() {\n    assert_eq!(kit::store::open(), 1);\n    assert!(true);\n}\n",
+    );
+    let got = changed(&ops, &repo);
+    assert!(
+        got.ends_with(
+            "tests to run (1):
+  tests/it/store.rs  changed
+run the Rust tests: cargo test --test it store::"
+        ),
+        "{got}"
+    );
+    let params = json!({"cwd": repo.to_string_lossy(), "target": "--changed", "json": true});
+    let answer = ops.handle("impact", params).unwrap();
+    assert_eq!(answer["tests"], json!(["tests/it/store.rs"]), "{answer}");
+    assert_eq!(
+        answer["run"],
+        json!(["cargo test --test it store::"]),
+        "{answer}"
+    );
+}
+
+/// Audit 42 (WO-3): a module in a folder is its own test, not its parent's or the root's; the
+/// root asked about runs its whole target.
+#[test]
+fn a_nested_module_and_the_root_of_one_test_binary_are_their_own_tests() {
+    let (_dir, repo, home) = setup("one_binary_own", &one_binary());
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "tests/it/deep/more.rs");
+    assert!(
+        got.ends_with(
+            "tests to run (1):
+  tests/it/deep/more.rs  its own tests
+run the Rust tests: cargo test --test it deep::more::"
+        ),
+        "{got}"
+    );
+    let got = impact_of(&ops, &repo, "tests/it/main.rs");
+    assert!(
+        got.contains("tests to run (2):\n  tests/it/main.rs  its own tests\n"),
+        "{got}"
+    );
+    assert!(
+        got.ends_with("\nrun the Rust tests: cargo test --test it"),
+        "{got}"
+    );
+}
+
+/// The `one_binary` package with 22 modules of `it`, `tests/it/a00.rs` to `a21.rs`, each with a
+/// test of `open`, and with shared helpers using it too when `helpers`.
+fn many_modules(helpers: bool) -> Vec<(String, String)> {
+    let mut main = String::new();
+    let mut files: Vec<(String, String)> = vec![
+        ("Cargo.toml".into(), "[package]\nname = \"kit\"\n".into()),
+        ("src/lib.rs".into(), "pub mod store;\n".into()),
+        (
+            "src/store.rs".into(),
+            "pub fn open() -> usize {\n    1\n}\n".into(),
+        ),
+    ];
+    for i in 0..22 {
+        main.push_str(&format!("mod a{i:02};\n"));
+        files.push((
+            format!("tests/it/a{i:02}.rs"),
+            format!("#[test]\nfn t{i:02}() {{\n    assert_eq!(kit::store::open(), 1);\n}}\n"),
+        ));
+    }
+    if helpers {
+        main.push_str("mod helpers;\n");
+        files.push((
+            "tests/it/helpers.rs".into(),
+            "pub fn h() -> usize {\n    kit::store::open()\n}\n".into(),
+        ));
+    }
+    files.push(("tests/it/main.rs".into(), main));
+    files
+}
+
+/// Audit 42 (WO-1): the modules of one target are one command over every test, not the first
+/// 20; shared helpers among them run the target whole, in `impact` and in a pack.
+#[test]
+fn every_module_of_one_test_binary_is_run_past_the_cap() {
+    let profile = "[tests]\ncommand = \"cargo test {files}\"\n";
+    let filters: Vec<String> = (0..22).map(|i| format!("a{i:02}::")).collect();
+    let own = many_modules(false);
+    let own: Vec<(&str, &str)> = own.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let (_dir, repo, home) = setup("many_modules", &own);
+    write(&home, "profiles/repo.toml", profile);
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "src/store.rs");
+    assert!(got.contains("\n  … 2 more\n"), "{got}");
+    assert!(
+        got.ends_with(&format!(
+            "\nrun the Rust tests: cargo test --test it -- {}",
+            filters.join(" ")
+        )),
+        "{got}"
+    );
+
+    let with = many_modules(true);
+    let with: Vec<(&str, &str)> = with.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let (_dir2, repo, home) = setup("many_modules_helpers", &with);
+    write(&home, "profiles/repo.toml", profile);
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "src/store.rs");
+    assert!(
+        got.ends_with("\nrun the Rust tests: cargo test --test it"),
+        "{got}"
+    );
+    // A pack over the binary's folder knows no module's path: the whole binary, no `helpers::`.
+    write(
+        &home,
+        "profiles/repo.toml",
+        &format!("[modules]\nadapter = \"directory\"\nroots = [\"tests/*\"]\n\n{profile}"),
+    );
+    let pack = method(&ops, &repo, "pack", json!({"name": "it"}));
+    let pack = pack.as_str().unwrap();
+    let tests = pack.split_once("\ntests: ").expect(pack).1;
+    let tests = tests.split("\n\n").next().unwrap();
+    assert!(
+        tests.ends_with("\n  run the Rust tests: cargo test --test it"),
+        "{pack}"
+    );
+}
+
+/// Audit 42 (WO-2): a file of a test target's folder no declaration reaches (a fixture holding
+/// a test) gets no module filter: its target runs whole.
+#[test]
+fn an_undeclared_file_of_one_test_binary_runs_the_whole_binary() {
+    let mut files = one_binary();
+    files.push((
+        "tests/it/fixtures/x.rs",
+        "#[test]\nfn x() {\n    assert_eq!(kit::store::open(), 1);\n}\n",
+    ));
+    let (_dir, repo, home) = setup("one_binary_fixture", &files);
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "open");
+    assert!(
+        got.contains("\n  tests/it/fixtures/x.rs  uses it\n"),
+        "{got}"
+    );
+    assert!(
+        got.ends_with(
+            "\nrun the Rust tests: cargo test --test it; cargo test --test api; cargo test --test flat"
+        ),
+        "{got}"
+    );
+    assert!(!got.contains("fixtures::"), "{got}");
+}
+
+/// Audit 42 (WO-4): a module importing an item the root re-exports from another module
+/// depends on that module through the root.
+#[test]
+fn a_module_importing_the_root_s_re_export_is_among_the_tests() {
+    let (_dir, repo, home) = setup(
+        "one_binary_re_export",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub fn x() {}\n"),
+            (
+                "tests/it/main.rs",
+                "mod cli;\nmod store;\n\npub use store::fixture;\n",
+            ),
+            (
+                "tests/it/store.rs",
+                "pub fn fixture() -> usize {\n    1\n}\n\n#[test]\nfn s() {\n    assert_eq!(fixture(), 1);\n}\n",
+            ),
+            (
+                "tests/it/cli.rs",
+                "use crate::fixture;\n\n#[test]\nfn c() {\n    assert_eq!(fixture(), 1);\n}\n",
+            ),
+        ],
+    );
+    write(
+        &home,
+        "profiles/repo.toml",
+        "[tests]\ncommand = \"cargo test {files}\"\n",
+    );
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "tests/it/store.rs");
+    assert!(
+        got.ends_with(
+            "tests to run (2):
+  tests/it/store.rs  its own tests
+  tests/it/cli.rs  imports an importer
+run the Rust tests: cargo test --test it -- store:: cli::"
+        ),
+        "{got}"
+    );
+}
+
+/// Audit 42, second look: a file declaring a module on the way from the root that holds tests of
+/// its own is named for it: a root's test runs the whole binary, a parent module's test its
+/// filter, which covers the child's.
+#[test]
+fn a_declaring_file_with_tests_of_its_own_is_among_the_tests() {
+    let profile = "[tests]\ncommand = \"cargo test {files}\"\n";
+    let (_dir, repo, home) = setup(
+        "one_binary_root_test",
+        &[
+            ("Cargo.toml", "[package]\nname = \"kit\"\n"),
+            ("src/lib.rs", "pub mod store;\n"),
+            ("src/store.rs", "pub fn open() -> usize {\n    7\n}\n"),
+            (
+                "tests/it/main.rs",
+                "mod store;\n\n#[test]\nfn smoke() {\n    assert_eq!(store::fixture(), 7);\n}\n",
+            ),
+            (
+                "tests/it/store.rs",
+                "pub fn fixture() -> usize {\n    kit::store::open()\n}\n\n#[test]\nfn s() {\n    assert_eq!(fixture(), 7);\n}\n",
+            ),
+        ],
+    );
+    write(&home, "profiles/repo.toml", profile);
+    let ops = Ops::open(&home).unwrap();
+    for target in ["tests/it/store.rs", "src/store.rs"] {
+        let got = impact_of(&ops, &repo, target);
+        assert!(got.contains("\n  tests/it/main.rs  "), "{target}: {got}");
+        assert!(
+            got.ends_with("\nrun the Rust tests: cargo test --test it"),
+            "{target}: {got}"
+        );
+    }
+
+    let mut files = one_binary();
+    files.retain(|(p, _)| *p != "tests/it/deep/mod.rs");
+    files.push((
+        "tests/it/deep/mod.rs",
+        "mod more;\n\n#[test]\nfn parent() {\n    assert_eq!(more::helper(), 3);\n}\n",
+    ));
+    files.retain(|(p, _)| *p != "tests/it/deep/more.rs");
+    files.push((
+        "tests/it/deep/more.rs",
+        "pub fn helper() -> usize {\n    3\n}\n\n#[test]\nfn opens_too() {\n    assert_eq!(kit::store::open(), crate::common::one());\n}\n",
+    ));
+    let (_dir2, repo, home) = setup("one_binary_parent_test", &files);
+    write(&home, "profiles/repo.toml", profile);
+    let ops = Ops::open(&home).unwrap();
+    let got = impact_of(&ops, &repo, "tests/it/deep/more.rs");
+    assert!(
+        got.ends_with(
+            "tests to run (2):
+  tests/it/deep/more.rs  its own tests
+  tests/it/deep/mod.rs  imports it
+run the Rust tests: cargo test --test it deep::"
+        ),
+        "{got}"
+    );
+}
