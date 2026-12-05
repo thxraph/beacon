@@ -362,35 +362,21 @@ pub fn reads_whole(input: &Value) -> bool {
     input["offset"].is_null() && input["limit"].is_null()
 }
 
-/// The file a call reads whole, as written: the built-in `Read` without `offset` and `limit`,
-/// or a shell command line that is one `cat` of one file (in `Bash`, options such as `-n` are
-/// fine; in `PowerShell`, where `cat` is `Get-Content` and `-Tail:20` one word, none is) and
-/// nothing else: no other command, no pipe, no redirection.
-pub fn whole_read<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
+/// The file a call reads whole: the built-in `Read` without `offset` and `limit`, or a shell
+/// command line `file_read` takes as all of one file: `cat [options] FILE` (`cat -n` too, as
+/// before: the gate holds it back without measuring it, decision 0048's second look X1), in
+/// `PowerShell` `cat`, `Get-Content`, `gc` or `type` with no option, after the `cd`-like and
+/// assignment segments `file_read` takes (decision 0048, 2026-12-05); not a read with a last
+/// `| head`, which is a range.
+pub fn whole_read(tool: &str, input: &Value) -> Option<FileRead> {
     match tool {
-        "Read" if reads_whole(input) => input["file_path"].as_str(),
-        "Bash" | "PowerShell" => {
-            let cmd = input["command"].as_str()?;
-            if cmd.contains(['\n', ';', '&', '|', '>', '<']) {
-                return None;
-            }
-            let words: Vec<&str> = cmd.split_whitespace().collect();
-            if command_name(&words) != "cat" {
-                return None;
-            }
-            if tool == "PowerShell" && words[1..].iter().any(|w| w.starts_with('-')) {
-                return None;
-            }
-            let files: Vec<&str> = words[1..]
-                .iter()
-                .copied()
-                .filter(|w| !w.starts_with('-'))
-                .collect();
-            match files[..] {
-                [one] => unquote(one),
-                _ => None,
-            }
-        }
+        "Read" if reads_whole(input) => Some(FileRead {
+            path: input["file_path"].as_str()?.to_string(),
+            cd: Vec::new(),
+            lines: Lines::Whole,
+            plain: true,
+        }),
+        "Bash" | "PowerShell" => file_read(tool, input).filter(|r| r.lines == Lines::Whole),
         _ => None,
     }
 }
@@ -916,27 +902,44 @@ mod tests {
 
     #[test]
     fn whole_reads() {
-        let read = |v: Value| whole_read("Read", &v).map(str::to_string);
+        let read = |v: Value| whole_read("Read", &v).map(|r| r.path);
         assert_eq!(
             read(json!({"file_path": "/r/a.ts"})).as_deref(),
             Some("/r/a.ts")
         );
         assert_eq!(read(json!({"file_path": "/r/a.ts", "limit": 5})), None);
         assert_eq!(read(json!({"file_path": "/r/a.ts", "offset": 5})), None);
-        let bash = |c: &str| whole_read("Bash", &json!({ "command": c })).map(str::to_string);
-        assert_eq!(bash("cat src/a.ts").as_deref(), Some("src/a.ts"));
-        assert_eq!(bash("cat -n 'a.ts'").as_deref(), Some("a.ts"));
-        assert_eq!(bash("cat.exe a.ts").as_deref(), Some("a.ts"));
-        assert_eq!(bash("cat \"a b.ts\""), None);
-        assert_eq!(bash("cat a.ts b.ts"), None);
-        assert_eq!(bash("cat a.ts > b.ts"), None);
-        assert_eq!(bash("cat a.ts | grep -c x"), None);
-        assert_eq!(bash("cat a.ts && pnpm build"), None);
-        assert_eq!(bash("cat a.ts; git log -p"), None);
-        assert_eq!(bash("cd x && cat a.ts"), None);
-        assert_eq!(bash("head a.ts"), None);
+        let bash = |c: &str| whole_read("Bash", &json!({ "command": c })).map(|r| (r.path, r.cd));
+        let s = |p: &str, cd: &[&str]| {
+            Some((p.to_string(), cd.iter().map(|d| d.to_string()).collect()))
+        };
+        assert_eq!(bash("cat src/a.ts"), s("src/a.ts", &[]));
+        assert_eq!(bash("cat.exe a.ts"), s("a.ts", &[]));
+        assert_eq!(bash("cat \"a b.ts\""), s("a b.ts", &[]));
+        assert_eq!(bash("cat -n 'a.ts'"), s("a.ts", &[]));
+        // Decision 0048, 2026-12-05: the whole reads of `file_read`, after `cd` and assignments.
+        assert_eq!(bash("cd x && cat a.ts"), s("a.ts", &["x"]));
+        assert_eq!(bash("W=/r; cat $W/src/a.ts"), s("/r/src/a.ts", &[]));
+        assert_eq!(bash("W=/r; cd \"$W\" && cat a.ts"), s("a.ts", &["/r"]));
+        // A range, or no one file.
+        for cmd in [
+            "cat a.ts | head -40",
+            "cat a.ts b.ts",
+            "cat a.ts > b.ts",
+            "cat a.ts | grep -c x",
+            "cat a.ts && pnpm build",
+            "cat a.ts; git log -p",
+            "head a.ts",
+            "sed -n '1,$p' a.ts",
+            "cat $W/a.ts",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
         let ps = json!({"command": "cat a.ts"});
-        assert_eq!(whole_read("PowerShell", &ps), Some("a.ts"));
+        assert_eq!(
+            whole_read("PowerShell", &ps).map(|r| r.path).as_deref(),
+            Some("a.ts")
+        );
     }
 
     #[test]
@@ -1120,15 +1123,21 @@ mod tests {
         }
         // Bash's `type` tells what a name is; it reads nothing.
         assert_eq!(file_read("Bash", &json!({"command": "type a.ts"})), None);
-        // The whole read of the shared rules: no option in PowerShell, as before in Bash.
-        let ps_whole =
-            |c: &str| whole_read("PowerShell", &json!({ "command": c })).map(str::to_string);
+        // The whole read of the shared rules: what `file_read` takes as all of one file, with
+        // no option (decision 0048, 2026-12-05: `Get-Content`, `gc`, `type` and `cd`-like
+        // segments too).
+        let ps_whole = |c: &str| whole_read("PowerShell", &json!({ "command": c })).map(|r| r.path);
         assert_eq!(ps_whole("cat a.ts").as_deref(), Some("a.ts"));
+        assert_eq!(ps_whole("Get-Content a.ts").as_deref(), Some("a.ts"));
+        assert_eq!(ps_whole("Set-Location x; gc a.ts").as_deref(), Some("a.ts"));
         assert_eq!(ps_whole("cat a.ts -Tail:20"), None);
         assert_eq!(ps_whole("cat -TotalCount:50 a.ts"), None);
         assert_eq!(ps_whole("cat -n a.ts"), None);
         let bash = json!({"command": "cat -n a.ts"});
-        assert_eq!(whole_read("Bash", &bash), Some("a.ts"));
+        assert_eq!(
+            whole_read("Bash", &bash).map(|r| r.path).as_deref(),
+            Some("a.ts")
+        );
     }
 
     /// Ninth audit G5: line numbers and counts are ASCII digits; `sed -n '3,+5p'` (GNU: lines 3

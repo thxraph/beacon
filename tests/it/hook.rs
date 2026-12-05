@@ -1179,6 +1179,37 @@ fn read_gate_follows_shell_variables_and_a_last_head() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0048, 2026-12-05: a shell `cat` of one file after `cd` or assignment segments is a
+/// whole read: held back with the outline once, and the same read tried again goes ahead.
+#[test]
+fn read_gate_holds_back_a_whole_cat_after_cd_and_assignments() {
+    let (dir, repo, home) = pre_setup("gate-cd-cat");
+    let _guard = common::Guard(home.clone());
+    let shown = "packages/users/src/big.ts";
+    let bash = |session: &str, command: &str| {
+        let input = json!({"command": command, "description": "Show"});
+        pre(&home, &pre_input(session, None, &repo, "Bash", input))
+    };
+    let want = big_denied_ending(shown, AGAIN_SHELL);
+    let vars = format!("W='{}'; cat \"$W/{shown}\"", s(&repo));
+    let cd = "cd packages/users && cat src/big.ts";
+    let chained = "R=packages; export U=$R/users; cd $U && cat src/big.ts";
+    for (session, command) in [("c1", vars.as_str()), ("c2", cd), ("c3", chained)] {
+        assert_eq!(
+            deny_of(bash(session, command)),
+            Some(want.clone()),
+            "{command}"
+        );
+        assert_eq!(bash(session, command), None, "{command}");
+    }
+    let gated: Vec<Row> = rows(&home)
+        .into_iter()
+        .filter(|r| r.2 == "gate-whole")
+        .collect();
+    assert_eq!(gated.len(), 3, "{gated:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Decision 0068: a code file over 16 KB the index has no outline of (here a new file no walk
 /// has found yet; an edited file a refresh has synced but not yet indexed is the same case) is
 /// still checked for repeats: its first whole read goes ahead and is recorded, and the same read,
@@ -2578,9 +2609,10 @@ fn a_huge_prompt_gets_its_brief_quickly() {
 }
 
 /// The rules shared with the misses report, through the hook: option values are not patterns,
-/// two patterns give no name, a search aimed only outside the worktree or a `cat` after a `cd`
-/// gets nothing, the `PowerShell` tool is a shell, and on Windows a Git Bash `/c/...` path is
-/// read (third audit H4, H10, H12, H15).
+/// two patterns give no name, a search aimed only outside the worktree gets nothing, a `cat`
+/// after a `cd` is read from the folder the `cd` moved to (decision 0048, 2026-12-05; third
+/// audit H4 had it get nothing), the `PowerShell` tool is a shell, and on Windows a Git Bash
+/// `/c/...` path is read (third audit H4, H10, H12, H15).
 #[test]
 fn pre_tool_follows_the_shared_rules() {
     let (dir, repo, home) = pre_setup("pre-rules");
@@ -2592,7 +2624,6 @@ fn pre_tool_follows_the_shared_rules() {
         "grep -rn formatRow ../elsewhere",
         "grep -rn formatRow /some/other/repo",
         "cd .. && grep -rn formatRow .",
-        "cd packages/other && cat ../users/src/big.ts",
         "cat -n packages/users/src/big.ts | head",
     ]
     .iter()
@@ -2625,6 +2656,8 @@ fn pre_tool_follows_the_shared_rules() {
         deny_of(pre(&home, &pre_input(session, None, &repo, "Bash", input)))
     };
     let note = bash("z1", "cat -n packages/users/src/big.ts");
+    assert!(note.is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has")));
+    let note = bash("z4", "cd packages/other && cat ../users/src/big.ts");
     assert!(note.is_some_and(|n| n.starts_with("Beacon: packages/users/src/big.ts has")));
     let ps = json!({"command": "rg formatRow"});
     let printed = pre(&home, &pre_input("z2", None, &repo, "PowerShell", ps));

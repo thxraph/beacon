@@ -530,24 +530,14 @@ fn class_of(tool: &str, input: &Value, cwd: &str, repo: &Tracked) -> Option<Clas
             let Some(read) = crate::rules::file_read(tool, input) else {
                 return Some(Class::Fixed("other"));
             };
-            // The log does not say where `~` was.
-            let home = read
-                .cd
-                .iter()
-                .chain([&read.path])
-                .any(|p| p.starts_with('~'));
-            let indexed = !home && {
-                let at =
-                    |base: &str, p: &str| crate::rules::lexical(&crate::rules::absolute(base, p));
-                let base = read.cd.iter().fold(cwd.to_string(), |b, d| at(&b, d));
-                let path = at(&base, &read.path);
+            let indexed = read_at(&read, cwd).is_some_and(|path| {
                 // A file of a worktree removed since, from the folder the call ran in or the
                 // file's own folder (`file_at`).
                 let rel = repo
                     .file_at(&norm(&path), cwd)
                     .or_else(|| repo.file_at(&norm(&path), path.rsplit_once('/')?.0));
                 rel.is_some_and(|r| repo.files.contains_key(&r))
-            };
+            });
             Some(match (indexed, read.lines) {
                 (true, crate::rules::Lines::Whole) => Class::Whole,
                 (true, _) => Class::Fixed("ranged"),
@@ -557,6 +547,22 @@ fn class_of(tool: &str, input: &Value, cwd: &str, repo: &Tracked) -> Option<Clas
         }
         _ => None,
     }
+}
+
+/// The absolute path of the file `read` reads, from `cwd` and the folders its `cd`s moved to;
+/// `None` when one of them starts at `~` (the log does not say where `~` was).
+fn read_at(read: &crate::rules::FileRead, cwd: &str) -> Option<String> {
+    if read
+        .cd
+        .iter()
+        .chain([&read.path])
+        .any(|p| p.starts_with('~'))
+    {
+        return None;
+    }
+    let at = |base: &str, p: &str| crate::rules::lexical(&crate::rules::absolute(base, p));
+    let base = read.cd.iter().fold(cwd.to_string(), |b, d| at(&b, d));
+    Some(at(&base, &read.path))
 }
 
 /// What a file-touching call touches, for rule 4.
@@ -1223,10 +1229,10 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
                 f.names.entry(name.to_string()).or_default().calls += 1;
                 mark.search = search.alone.then(|| name.to_string());
             }
-            if let Some(target) = crate::rules::whole_read(&call.name, input) {
-                mark.whole = repo
-                    .indexed_file(&norm(&crate::rules::absolute(&cwd, target)))
-                    .map(str::to_string);
+            if let Some(path) =
+                crate::rules::whole_read(&call.name, input).and_then(|read| read_at(&read, &cwd))
+            {
+                mark.whole = repo.indexed_file(&norm(&path)).map(str::to_string);
             }
             if let Some(id) = string(block.id) {
                 marks.insert(id, mark);
