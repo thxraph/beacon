@@ -421,8 +421,9 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
                 let read = rules::file_read(tool, ti)?;
                 let path = read_path(cwd, &read)?;
                 // The whole reads of the shared rules get the gate's outline, or the note; any
-                // other read is only checked as a repeat.
-                let whole = rules::whole_read(tool, ti).is_some();
+                // other read is only checked as a repeat (`rules::whole_read` is this read when it
+                // is of all of the file).
+                let whole = read.lines == rules::Lines::Whole;
                 if !whole {
                     method = "gate";
                 }
