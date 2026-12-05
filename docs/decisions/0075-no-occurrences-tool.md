@@ -29,3 +29,16 @@ Where such a tool would be worse: 27% of the searches (a third of the bytes) are
 
 - Text searches stay with grep and `rg`. Most of the layout saving is available without Beacon: `rg -n --heading` prints each path once. The user chose on 2026-12-04 not to ask agents for it for now: the routing rule has 4 tokens of room under its 700-token cap, the gain depends on agents following the tip, and `rg` may not be on the agents' shell `PATH`; if it is ever tried, the hook's note beside a grep call is the place, measured with `beacon misses`.
 - A later look should start from `beacon misses`' table 6 and this record's figures; the probe's code was not kept.
+
+## 2026-12-05: the volume counted again with every logs folder
+
+The figures above came from `~/.claude/projects` only: the user's sessions also run from two other config folders, which `misses` reads since decision 0077. Counted with the installed 0.2.7 build (`beacon misses`, table 6's four search rows: names Beacon knows, names defined in more places, plain words, other text searches):
+
+| Window | Searches | Bytes | Est. tokens a day |
+| --- | --- | --- | --- |
+| This record, 14 days, one folder | 15,298 | 29.4 MB | 525k |
+| 14 days to 2026-12-05, every folder | 28,260 | 54.9 MB | 980k |
+| 2 days to 2026-12-05, every folder | 8,757 | 17.9 MB | 2.24M |
+
+At the measured 11 to 25%, a tool would save about 110k to 245k tokens a day on the 14 days, and 250k to 560k on the last 2, not 30k to 90k. This assumes the other folders' searches are like the first folder's (the same repos and the same agents), which was not measured again; the prototype was not rebuilt. The traps above (searches mixed with other commands, matches in files the index does not hold) are unchanged.
+
