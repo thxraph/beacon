@@ -833,7 +833,8 @@ fn overview_counts_the_index_and_says_what_needs_attention() {
 /// Decision 0065: `stats.overview` keeps what it read of the index file while no write
 /// committed, and `repo.list` keeps a worktree's symbols while its change counter stays; an
 /// edit, a deletion and their indexing show in the next answers, and the last call is the
-/// repo's latest ledger time.
+/// repo's latest agent call (decision 0030, 2026-12-05: the command line's rows are left out,
+/// in `repo.worktrees` too).
 #[test]
 fn the_kept_figures_follow_the_index_and_the_ledger() {
     let (dir, home) = folder("stats", "kept");
@@ -905,17 +906,28 @@ fn the_kept_figures_follow_the_index_and_the_ledger() {
     let common = list["repos"][0]["repo"].as_str().unwrap().to_string();
     let state = State::open(&home.join("state.db")).unwrap();
     let t = now() - 600;
-    for (time, repo) in [
-        (t, common.as_str()),
-        (t - 60, common.as_str()),
-        (t + 60, MAPS),
+    for (time, session, repo) in [
+        (t, "s1", common.as_str()),
+        (t - 60, "s1", common.as_str()),
+        (t + 60, "s1", MAPS),
+        (t + 30, beacon::served::CLI, common.as_str()),
     ] {
         state
-            .record(&call(time, "s1", repo, "locate", 10, 1))
+            .record(&call(time, session, repo, "locate", 10, 1))
             .unwrap();
     }
     drop(state);
     assert_eq!(figures().3, json!(t));
+    let worktrees = ops
+        .handle("repo.worktrees", json!({"repo": "shop"}))
+        .unwrap();
+    let main = worktrees["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["last_call"] != Value::Null)
+        .unwrap_or_else(|| panic!("{worktrees}"));
+    assert_eq!(main["last_call"], json!(t), "{worktrees}");
 }
 
 #[test]

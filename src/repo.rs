@@ -372,11 +372,15 @@ impl Cx<'_> {
         Ok((!all.is_empty()).then(|| all.swap_remove(i)))
     }
 
-    /// Unix seconds of the latest ledger row with `column` equal to `value`.
+    /// Unix seconds of the latest agent call with `column` equal to `value`: the command line's
+    /// rows (`served::CLI`) are no agent's, as in the ledger (decision 0030).
     fn last_call(&self, column: &str, value: &str) -> Option<i64> {
-        let sql = format!("SELECT MAX(time) FROM ledger WHERE {column} = ?1");
+        let sql = format!("SELECT MAX(time) FROM ledger WHERE {column} = ?1 AND session != ?2");
         self.ops
-            .with_state(|s| Ok(s.conn().query_row(&sql, [value], |r| r.get(0))?))
+            .with_state(|s| {
+                Ok(s.conn()
+                    .query_row(&sql, [value, crate::served::CLI], |r| r.get(0))?)
+            })
             .ok()
             .flatten()
     }
@@ -854,18 +858,19 @@ fn left_out_reason() -> String {
     )
 }
 
-/// The latest ledger time of each repo (the `repo` its rows store), read through a read-only
-/// connection of its own (decision 0030); none when the file or its ledger cannot be read, as a
-/// repo with no row.
+/// The time of each repo's latest agent call (the `repo` its rows store; the command line's rows,
+/// `served::CLI`, are no agent's, as in the ledger), read through a read-only connection of its
+/// own (decision 0030); none when the file or its ledger cannot be read, as a repo with no row.
 fn last_calls(home: &Path) -> HashMap<String, i64> {
     let read = || -> Result<HashMap<String, i64>> {
         let Some(state) = crate::state::State::open_read_only(&home.join("state.db"))? else {
             return Ok(HashMap::new());
         };
-        let mut stmt = state
-            .conn()
-            .prepare("SELECT repo, MAX(time) FROM ledger WHERE repo IS NOT NULL GROUP BY repo")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut stmt = state.conn().prepare(
+            "SELECT repo, MAX(time) FROM ledger WHERE repo IS NOT NULL AND session != ?1
+             GROUP BY repo",
+        )?;
+        let rows = stmt.query_map([crate::served::CLI], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
     read().unwrap_or_default()
