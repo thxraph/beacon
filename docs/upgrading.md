@@ -122,11 +122,21 @@ Nothing to migrate: the state file and the index format are unchanged, so no ind
 
 ## From 0.2.7 to 0.2.8
 
-The next build; not installed yet. Its notes so far:
+The state file is unchanged, so `beacon upgrade` copies nothing aside; only TypeScript, TSX and JavaScript files are indexed again (below). The address of the page, its token and bookmarks are unchanged.
 
 **TypeScript, TSX and JavaScript files are indexed again** (their index format moves from 1 to 2, [decision 0078](decisions/0078-typescript-inherited-methods.md)). `beacon upgrade` says `the index format of TypeScript moves from 1 to 2; the index format of TSX moves from 1 to 2; the index format of JavaScript moves from 1 to 2` and starts re-indexing the listed repos in the background; the daemon's first refresh clears those files' indexed contents in batches and indexes them again (`daemon.log` names the languages and how many files). Other languages' files are not touched; until a repo's turn comes, its first call re-indexes it. Why: the extractor now stores what a class `extends` and the calls through `this` of methods the class inherits.
 
 **What `impact` and the graph see** (nothing to do): in TypeScript and JavaScript, a call through `this` or the class's name of a method a class inherits from a base class in the repo, and `super.m()` past a base that does not declare `m`, are uses of the base's method ([decision 0078](decisions/0078-typescript-inherited-methods.md)), as they are in Rust, Python and PHP since 0.2.6. So `impact Base.method`, `impact --changed` (text and `--json`, whose shape is unchanged) and the page's Graph list the subclasses' methods calling it; the first line of a TypeScript answer for a method now ends `… this, super and the class's name, its subclasses' included`.
+
+**What agents get.**
+- **The read gate sees more shell reads** ([decision 0048](decisions/0048-read-gate.md), 2026-12-05). A Bash line that sets variables before reading one file (`W=<worktree>; sed -n 20,40p $W/src/a.ts`, `export R=…; cd $R && cat a.ts`) is read as that file, and a last `| head -N` makes it a read of those lines; such reads get the repeat check and the read note. A whole `cat` of one file after `cd` or such assignments, and PowerShell's `Get-Content` of one file after `Set-Location`, are now held back the first time like a whole Read. Lines whose file Beacon cannot be sure of (a variable never set on the line, `$(…)`, bash's own variables such as `IFS` or `CDPATH`) are left alone.
+- **The hold-back says how to get ready for an Edit.** Claude Code's Edit needs the file read with its own Read tool, and a ranged Read is enough; Beacon's `read` does not count. The deny of a whole read now says so in one line, the last one dropped when the deny is cut to its 1,500 bytes.
+- **`impact` names the test module to run** ([decision 0071](decisions/0071-one-test-crate.md), 2026-12-05). In a Rust repo whose integration tests are one binary (`tests/<name>/main.rs` with `mod` children), the run line names the modules affected, `cargo test --test it -- locate:: docs::`, instead of the whole binary; when a module's path is not certain (a `#[path]` module, a file nothing declares, a root or parent module with tests of its own), it runs the whole binary as before. `impact --changed --json` keeps its shape.
+
+**What you see.**
+- **The Repos view's "last call"** (the page, `beacon repo list` and `beacon repo worktrees`) is the latest agent call; calls of `beacon` commands from a shell or a program no longer move it ([decision 0030](decisions/0030-stats-read-state-on-the-side.md), 2026-12-05).
+- **`beacon misses`' table 2** (whole reads of large indexed files) also counts a whole `cat` after `cd` or variable assignments, and table 6 counts the reads through variables and `| head` as reads of one file, so their figures from this version on are higher than earlier ones for the same work.
+- The occurrences tool was measured again on every logs folder ([decision 0075](decisions/0075-no-occurrences-tool.md), 2026-12-05); it is to be built in a later version.
 
 ## Between builds before 0.2.0
 
