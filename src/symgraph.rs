@@ -423,6 +423,8 @@ impl SymbolGraph {
             // method it is, and per class-like its methods by name in `members` (decisions 0069
             // and 0078): one forward pass over each class-like's members, a later (nested) class
             // of the method's parent's name taking it over, as the nearest holds it (audit 33).
+            // The members are read from the slice, which skips to a position at once, so a symbol
+            // with none (a TypeScript constant) costs one step, not a walk to it (audit 44 WO1).
             let mut owner_of: Vec<Option<usize>> = Vec::new();
             if (receiver || class_members) && !type_members {
                 let file = &g.files[f];
@@ -431,7 +433,7 @@ impl SymbolGraph {
                     if matches!(class.kind.as_str(), "method" | "function") {
                         continue;
                     }
-                    for (j, x) in file.symbols().enumerate().skip(c + 1) {
+                    for (j, (_, _, x)) in file.symbols.iter().enumerate().skip(c + 1) {
                         if x.parent.is_none() || x.start > class.end {
                             break;
                         }
@@ -552,10 +554,19 @@ impl SymbolGraph {
                             },
                         },
                     };
-                    bases.entry(class).or_default().push((
-                        at.parse().unwrap_or(u32::MAX),
-                        reached.filter(|&n| data.is_class_like(n)),
-                    ));
+                    // A top-level symbol that is no class-like stands for the first class of its
+                    // name in its file (`interface Base` before `class Base`), as for a member
+                    // use; a PHP interface or enum stays no base (audit 44 WO3).
+                    let reached = reached
+                        .map(|n| match data.class_of(n) {
+                            Some((h, c)) if !data.is_class_like(n) => g.symbol_node(h, c),
+                            _ => n,
+                        })
+                        .filter(|&n| data.is_class_like(n));
+                    bases
+                        .entry(class)
+                        .or_default()
+                        .push((at.parse().unwrap_or(u32::MAX), reached));
                     continue;
                 }
                 let to = match binding {

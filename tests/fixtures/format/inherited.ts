@@ -23,6 +23,11 @@ export class Cart extends Base<number> implements Priced {
     this?.tax();
     this.rate?.();
     this['quoted']();
+    this[''];
+    this['']();
+    this.ship!();
+    super[''];
+    Cart['']();
     this.total();
     this.stat();
     super.total();

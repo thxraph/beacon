@@ -1693,7 +1693,9 @@ fn ts_uses_of_inherited_members() {
             used(Some(3), "Base", Some("^0")),
             used(Some(3), "Cart", Some("fee")),
             used(Some(3), "Priced", None),
-            // Called, optional, through `['m']`; not the field `handler` called, nor the field
+            // Called, optional, through `['m']`, with a non-null assertion (`this.ship!()`); not
+            // an empty name (`this['']()`, `super['']`, `Cart['']()`, audit 44 WO2), nor the field
+            // `handler` called, nor the field
             // `count` or the undeclared `size` read; `this.stat()` of the static `stat` from an
             // instance method gives nothing, `Cart.stat()` does; `Cart.make()` of a static `make`
             // it may inherit; `super.total()` and the read `super.fee`.
@@ -1703,6 +1705,7 @@ fn ts_uses_of_inherited_members() {
             used(Some(4), "Cart", Some("make")),
             used(Some(4), "Cart", Some("quoted")),
             used(Some(4), "Cart", Some("rate")),
+            used(Some(4), "Cart", Some("ship")),
             used(Some(4), "Cart", Some("stat")),
             used(Some(4), "Cart", Some("tax")),
             used(Some(4), "Cart", Some("total")),

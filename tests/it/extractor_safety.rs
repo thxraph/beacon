@@ -480,7 +480,7 @@ const GOLDEN: &[Golden] = &[
             "inherited.js",
         ],
         format: 2,
-        digest: "bf65490e36f6bd7f",
+        digest: "8720f170bc082766",
     },
     Golden {
         languages: &["Rust"],

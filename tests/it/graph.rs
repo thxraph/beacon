@@ -492,6 +492,28 @@ export class Grand extends Cart {
 ",
         ),
         (
+            "src/merged.ts",
+            "export interface Merged {
+  fee(): number;
+}
+export class Merged {
+  fee() {
+    return 1;
+  }
+}
+",
+        ),
+        (
+            "src/user.ts",
+            "import { Merged } from './merged';
+export class Uses extends Merged {
+  go() {
+    return this.fee();
+  }
+}
+",
+        ),
+        (
             "src/tool.js",
             "import { Base } from './base';
 export class Tool extends Base {
@@ -515,7 +537,8 @@ export default class extends Base {
 /// a static `this`, a field initializer's arrow function, and `super.m` past a base that does
 /// not declare `m`. The class's own method wins over its base's, and so does its own field (an
 /// arrow function), with no edge; an unrelated class with a `fee` gets none; a base imported from
-/// a package and a cycle of bases give nothing.
+/// a package and a cycle of bases give nothing. A base whose name first reaches an interface
+/// merged with a class of that name is the class.
 #[test]
 fn inherited_methods_reach_the_nearest_base_class() {
     let (_dir, repo, home) = setup("inherited", &inherited_project());
@@ -562,6 +585,12 @@ fn inherited_methods_reach_the_nearest_base_class() {
         ["src/base.ts#Base.fee", "src/cart.ts#Cart.total"]
     );
     assert_eq!(used("src/tool.js", "Tool", "go"), ["src/base.ts#Root.deep"]);
+    // A base whose import reaches `interface Merged`, merged with `class Merged`: the class
+    // (audit 44 WO3).
+    assert_eq!(
+        used("src/user.ts", "Uses", "go"),
+        ["src/merged.ts#Merged.fee"]
+    );
     assert_eq!(
         used("src/tool.js", "default", "run"),
         ["src/base.ts#Base.fee"]
@@ -2692,6 +2721,40 @@ export class Panel{i} extends Component<Props, State> {{
         files.len(),
         files.iter().map(String::len).sum::<usize>() / 1024,
         times[2]
+    );
+}
+
+/// Audit 44 WO1 of decision 0078: the pass that finds each method's class reads each
+/// class-like's members alone, so a TypeScript file of 20,000 top-level constants and a class
+/// costs the graph linear time in its symbols. Run with `cargo test --release --test it
+/// graph::many_top_level_symbols_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn many_top_level_symbols_timing() {
+    let mut src = String::new();
+    for i in 0..20_000 {
+        src.push_str(&format!("export const a{i} = {i};\n"));
+    }
+    src.push_str("export class Cart {\n  total() {\n    return this.fee();\n  }\n  fee() {}\n}\n");
+    let (_dir, repo, home) = setup("many_tops", &[("src/many.ts", src.as_str())]);
+    let mut store = Store::open(&home.join("index.db")).unwrap();
+    let (c, sg) = build(&mut store, &repo);
+    let graph = Graph::build(&store, &c).unwrap();
+    let mut times: Vec<f64> = (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            SymbolGraph::build(&store, &c, &graph).unwrap();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    println!(
+        "{} nodes, {} edges, symbol graph build median {:.1} ms (min {:.1}, max {:.1})",
+        sg.node_count(),
+        sg.edge_count(),
+        times[2],
+        times[0],
+        times[4]
     );
 }
 

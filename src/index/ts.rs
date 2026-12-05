@@ -959,7 +959,8 @@ fn is_static(member: Node) -> bool {
 }
 
 /// The member read from the node at `cursor` when it is the object of `x.m`, `x?.m` or `x['m']`
-/// (a string literal): `m`, a `#private` name as written. Reaches the parent through the cursor
+/// (a string literal): `m`, a `#private` name as written; none for an empty name (`x['']`, or
+/// the missing name of a broken `x.`, audit 44 WO2). Reaches the parent through the cursor
 /// (`Node::parent` walks down from the root) and leaves the cursor on the node.
 fn member_read(cursor: &mut TreeCursor, src: &[u8]) -> Option<String> {
     if cursor.field_name() != Some("object") {
@@ -972,23 +973,33 @@ fn member_read(cursor: &mut TreeCursor, src: &[u8]) -> Option<String> {
     let parent = cursor.node();
     cursor.goto_first_child();
     while cursor.node().id() != id && cursor.goto_next_sibling() {}
-    match parent.kind() {
+    let member = match parent.kind() {
         "member_expression" => parent
             .child_by_field_name("property")
             .map(|p| node_text(src, p)),
         "subscript_expression" => string_value(parent.child_by_field_name("index")?, src),
         _ => None,
-    }
+    };
+    member.filter(|m| !m.is_empty())
 }
 
 /// Whether the member read at `cursor` (the object of `x.m` or `x['m']`, as `member_read` found
-/// it) is called: `x.m()`, `x?.m()`, `x.m?.()`, a tagged template. Leaves the cursor on the node.
+/// it) is called: `x.m()`, `x?.m()`, `x.m?.()`, `x.m!()`, a tagged template. Leaves the cursor
+/// on the node.
 fn called(cursor: &mut TreeCursor) -> bool {
     let id = cursor.node().id();
     if !cursor.goto_parent() {
         return false;
     }
-    let call = cursor.field_name() == Some("function");
+    let mut call = cursor.field_name() == Some("function");
+    // `x.m!()`: the member wrapped in a non-null assertion (audit 44).
+    let member = cursor.node().id();
+    if !call && cursor.goto_parent() {
+        call = cursor.node().kind() == "non_null_expression"
+            && cursor.field_name() == Some("function");
+        cursor.goto_first_child();
+        while cursor.node().id() != member && cursor.goto_next_sibling() {}
+    }
     cursor.goto_first_child();
     while cursor.node().id() != id && cursor.goto_next_sibling() {}
     call
