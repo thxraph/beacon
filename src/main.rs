@@ -101,6 +101,28 @@ fn main() {
             let params = json!({"text": query, "module": module, "kind": kind, "budget": budget});
             exit_on_error("locate", call("locate", params))
         }
+        Command::Occurrences {
+            text,
+            regex,
+            path,
+            glob,
+            case,
+            mode,
+            context,
+            budget,
+            json,
+        } => {
+            let name =
+                |v: Option<clap::builder::PossibleValue>| v.map(|v| v.get_name().to_string());
+            let params = json!({"text": text, "regex": regex, "path": path, "glob": glob,
+                "case": name(case.and_then(|c| c.to_possible_value())),
+                "mode": name(mode.and_then(|m| m.to_possible_value())),
+                "context": context, "budget": budget});
+            if json {
+                emit(call_json("occurrences", params));
+            }
+            exit_on_error("occurrences", call("occurrences", params))
+        }
         Command::Pack {
             name,
             mut items,

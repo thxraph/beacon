@@ -21,7 +21,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/daemon/mod.rs`: the daemon: single instance, one thread per connection, newline-delimited JSON, `ping` and `shutdown`.
 - `src/daemon/spawn.rs`: starts `beacon daemon` as a detached process; on Windows outside the caller's job (breakaway, else through WMI), inside it only when both fail.
 - `src/client.rs`: connects to the home's daemon, starting it or replacing an older build first (in the user's own home only from the same program file); stops it.
-- `src/ops.rs`: the daemon's handler: `index`, `status` and the six tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`), with the refresh window, the refresh that holds the store's lock only for its writes, one at a time per worktree (decision 0060), the answers on snapshots of read connections without the lock, keeping what they work out only for the state they read (decision 0062), the background thread that walks for untracked files and prunes after the answers, each worktree's profile and modules kept in memory, and the ledger row per call.
+- `src/ops.rs`: the daemon's handler: `index`, `status` and the seven tools (`locate`, `read`, `pack`, `note`, `schema`, `impact`, `occurrences`), with the refresh window, the refresh that holds the store's lock only for its writes, one at a time per worktree (decision 0060), the answers on snapshots of read connections without the lock, keeping what they work out only for the state they read (decision 0062), the background thread that walks for untracked files and prunes after the answers, each worktree's profile and modules kept in memory, and the ledger row per call.
 - `src/trace.rs`: the daemon's per-request timing lines: written for every request of 250 ms or more, and for every request with `BEACON_TRACE=1`.
 
 ### Tests
@@ -29,7 +29,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `examples/daemon_client.rs`: a short-lived client that `tests/it/daemon.rs` runs; with `--wait`, it waits on stdin before and after, so a test can put it in a job.
 - `tests/it/daemon.rs`: daemon lifecycle, protocol and client tests.
 - `tests/it/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
-- `tests/it/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold, and a change of one language's format number.
+- `tests/it/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold, a change of one language's format number, and `occurrences`' times and answer sizes against grep's on 12,000 files.
 
 ## Index store, state file and sync
 
@@ -128,7 +128,8 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/fulltext.rs`: the text stage's 30 best blobs: trigram candidates read, checked and ordered by their matching lines; and the set of blobs holding every term (decision 0061).
 - `src/docs.rs`: `locate --kind docs` over Markdown sections, and the section lookups `read` uses.
 - `src/read.rs`: the source lines for one or several pointers, paths or symbols, following stale pointers to the moved symbol.
-- `src/served.rs`: session dedup: the line ranges `read` sent each agent of each session, in the daemon's memory, and `forget`.
+- `src/occurrences.rs`: `occurrences`: every line holding a text or a regex in one worktree's view, the files the index skips included, from the text cache kept by blob hash; the layout per file, the budget cut and the JSON (decision 0079).
+- `src/served.rs`: session dedup: the line ranges `read` sent each agent of each session and the `occurrences` answers each was given, in the daemon's memory, and `forget`.
 - `src/pack.rs`: `beacon pack`: the module list, a module's pack, its interface card, and hand-written contract cards.
 - `src/taskpack.rs`: task packs in the state file, served per worktree, and proposals from the hooks' touch log.
 - `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, or without one a dump or the SQL migrations found in the view (version order, down sections and files left out), the dump rule `init` shares, the parsed tables kept in memory per worktree and blobs, and the three kinds of answer.
@@ -143,6 +144,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/it/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
 - `tests/it/schema.rs`: schema golden tests on synthetic dumps, the budget cut, the daemon and CLI, and the parse timing (ignored).
 - `tests/it/note.rs`: notes in-process against temp repos, and through the CLI.
+- `tests/it/occurrences.rs`: `occurrences` through the daemon and the CLI: each mode, `path`, `glob`, `case`, `context`, the budget and `all`, files the index skips, files the profile excludes, binary files, regex errors, the JSON, untracked files, another worktree and session dedup (the MCP side is in `tests/it/mcp.rs`).
 - `tests/it/lenient.rs`: decision 0045 on throwaway repos: `locate --module` and `pack` with names that are no module, the MCP answer cap with and without `MAX_MCP_OUTPUT_TOKENS`, schema discovery from migrations and dumps, a handoff given a module, and one test per seventh-audit finding (L1 to L13).
 - `tests/it/run.rs`: `beacon run` tests, with `--json` and `--timeout`.
 - `examples/run_fixture.rs`: a command with chosen output, failure lines, colour and exit status that `tests/it/run.rs` runs; it can start a sleeping child and write its pid.
@@ -160,7 +162,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/gate.rs`: the read gate (decision 0048): what each agent of each session read of each large indexed file and which reads were held back, per file version, in the daemon's memory.
 - `src/caller.rs`: the daemon's `caller` (decision 0044): the calls of Beacon's tools the pre-tool hook announced with the caller's worktree, kept in memory by tool-use id and paired with the MCP process's forward by that id, else by session, tool and input hash; absolute paths in another worktree of the repo; paths relative to a parent session folder (decision 0045).
 - `src/agents.rs`: Claude Code agent definitions (project and user `.claude/agents`), read by one parser, telling whether a subagent can call Beacon's tools; used by the pre-tool hook (no brief) and `doctor`.
-- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the six tools to the daemon, offering only those that can work in the repo (`pack`, `schema`), with a `cap` on every call's budget for Claude Code's limit (`MAX_MCP_OUTPUT_TOKENS`) and a last-resort cut.
+- `src/mcp.rs`: `beacon serve --mcp`, the hand-written stdio MCP server that forwards the seven tools to the daemon, offering only those that can work in the repo (`pack`, `schema`), with a `cap` on every call's budget for Claude Code's limit (`MAX_MCP_OUTPUT_TOKENS`) and a last-resort cut.
 - `assets/routing-rule.md`: the routing rule the MCP server sends as its `instructions`, one line per tool so a tool left out takes its line with it.
 
 ### Tests
@@ -176,7 +178,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/settings.rs`: Beacon's entries in Claude Code's user settings (`.claude.json`, `settings.json`): paths, install, uninstall, recognition; the checked temp-file-and-rename write.
 - `src/claude_md.rs`: Beacon's section in the user's `<claude dir>/CLAUDE.md`: finding it (markers, a hand-written copy), the questions to add, update or remove it, `doctor`'s state.
 - `assets/claude-md-section.md`: the section `beacon init` offers for the user's `CLAUDE.md` (decision 0042), written between `<!-- beacon:start -->` and `<!-- beacon:end -->`.
-- `assets/claude-md-section-history/`: earlier wordings of the section, one file each (the first the user's hand-written one of 2026-11-17), which `src/claude_md.rs` recognises as Beacon's; the old text goes here whenever the section changes.
+- `assets/claude-md-section-history/`: earlier wordings of the section, one file each (the first the user's hand-written one of 2026-11-17, then the text shipped from 2026-11-18 until decision 0079 pointed at `occurrences`), which `src/claude_md.rs` recognises as Beacon's; the old text goes here whenever the section changes.
 - `src/doctor.rs`: `beacon doctor`: one `ok` or `PROBLEM` line per check, changes nothing but the stored check for a newer release.
 - `src/update.rs`: the check for a newer release (decision 0057): the daemon's daily thread, `curl` against GitHub's latest release, `<home>/update.json`, the version comparison, the page's `update` field and doctor's line.
 - `src/daily.rs`: the daemon's daily work (decision 0064): the day's misses report, the newest 30 days of reports kept, the hooks' rows older than 90 days deleted.

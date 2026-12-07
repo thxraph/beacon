@@ -288,6 +288,12 @@ fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         "mcp__beacon__read",
         json!({"target": "smallHelper"}),
         &x(40),
+    )
+    // Counted among Beacon's calls by tool (decision 0079).
+    .call(
+        "mcp__beacon__occurrences",
+        json!({"text": "smallHelper"}),
+        &x(30),
     );
     s1.write(&logs.join("s1.jsonl"));
 
@@ -386,7 +392,10 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
         shop["runs"],
         json!({"main": 3, "main_with_beacon": 2, "subagent": 1, "subagent_with_beacon": 0})
     );
-    assert_eq!(shop["beacon_calls"], json!({"locate": 5, "read": 1}));
+    assert_eq!(
+        shop["beacon_calls"],
+        json!({"locate": 5, "occurrences": 1, "read": 1})
+    );
 
     let lib = repo_figures(&v, "lib");
     assert_eq!(lib["searches"], json!({"count": 1, "bytes": 123}));
@@ -463,7 +472,7 @@ fn counts_each_rule_per_repo_and_writes_the_report_and_json() {
 
     assert!(text.contains("| shop | 5 | 3 | 1 | 33.3% |"), "{text}");
     assert!(
-        text.contains("| shop | 3 | 2 | 1 | 0 | locate 5, read 1 |"),
+        text.contains("| shop | 3 | 2 | 1 | 0 | locate 5, occurrences 1, read 1 |"),
         "{text}"
     );
     assert!(

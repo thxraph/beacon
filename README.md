@@ -24,7 +24,7 @@ Other text files are found by `locate`'s text search. Adding a language: [docs/a
 
 ## What the agent gets
 
-Six MCP tools. Each has the same command on the command line, so you can see exactly what the agent is told.
+Seven MCP tools. Each has the same command on the command line, so you can see exactly what the agent is told.
 
 | Tool | Answers |
 | --- | --- |
@@ -34,6 +34,7 @@ Six MCP tools. Each has the same command on the command line, so you can see exa
 | `schema` | A table's columns, keys, indexes and references, from the repo's schema dump |
 | `impact` | The files that import a file, or the symbols and files that use a symbol, and the tests to run for it; with `--changed`, the same for every symbol the uncommitted change touched |
 | `note` | Records a decision, a dead end, or a handoff for the next session on the branch |
+| `occurrences` | Every line holding a text or a regex, each file's path once, lines trimmed to 160 characters around the match; the files the index skips included ([decision 0079](docs/decisions/0079-occurrences-tool.md)) |
 
 A pointer is one line, built for the calling worktree:
 
@@ -92,7 +93,7 @@ beacon impact --changed        # what your uncommitted change touched, and the t
 | `beacon index`, `beacon status [--json]` | Refresh the index for the current worktree; show what it holds (`--json`: version, build, daemon and repo state) |
 | `beacon --version` | The version and the commit the program was built from |
 | `beacon upgrade [--dry-run] [--to <path>]` | Run from a new build (`target/release/beacon upgrade`): installs it over the installed program, backing up `state.db` when it moves to a new version, keeping the old program aside (for a rollback), restarting the daemon and its page, running `doctor`, re-indexing in the background when the index format changed ([docs/install.md](docs/install.md)). A build under `target/` refuses your own Beacon home for every other command ([decision 0053](docs/decisions/0053-upgrade-command.md)) |
-| `beacon locate`, `read`, `pack`, `schema`, `impact`, `note` | What the agent's tools return for the same input |
+| `beacon locate`, `read`, `pack`, `schema`, `impact`, `note`, `occurrences` | What the agent's tools return for the same input (`occurrences --json`: every file and line as JSON) |
 | `beacon brief <text>` | What the pre-tool hook appends to a subagent's prompt that says this: the files and symbols it names that Beacon knows |
 | `beacon run [--timeout <s>] [--json] -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail; `--timeout` ends it and everything it started |
 | `beacon ledger [--session <id>] [--since <time>] [--json]` | Calls and tokens served, by tool and by session |

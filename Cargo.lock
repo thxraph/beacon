@@ -101,6 +101,7 @@ dependencies = [
  "interprocess",
  "libc",
  "rayon",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

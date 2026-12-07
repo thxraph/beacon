@@ -61,6 +61,33 @@ pub enum Command {
         #[arg(long)]
         budget: Option<u32>,
     },
+    /// Lists every line holding a text in the worktree, the path once per file
+    Occurrences {
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+        /// The text is a regex (Rust regex syntax: no lookaround or backreferences)
+        #[arg(long)]
+        regex: bool,
+        /// A folder or file of the worktree, repo-relative or absolute
+        #[arg(long)]
+        path: Option<String>,
+        /// A glob over repo-relative paths; one without a `/` (`*.ts`) matches file names
+        #[arg(long)]
+        glob: Option<String>,
+        #[arg(long, value_enum)]
+        case: Option<Case>,
+        #[arg(long, value_enum)]
+        mode: Option<Occurrences>,
+        /// Lines shown around each matching line
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=3))]
+        context: Option<u8>,
+        /// Tokens the answer may use (default 2000), or all
+        #[arg(long, conflicts_with = "json")]
+        budget: Option<String>,
+        /// Print every file and line as JSON, without a budget
+        #[arg(long)]
+        json: bool,
+    },
     /// Returns the context pack for a module or task; with no name, lists the modules
     Pack {
         /// A module, task pack or contract card; with --save, the first item
@@ -435,6 +462,22 @@ pub enum Kind {
     Code,
     Docs,
     Tests,
+}
+
+#[derive(Clone, ValueEnum)]
+pub enum Case {
+    Sensitive,
+    Insensitive,
+}
+
+#[derive(Clone, ValueEnum)]
+pub enum Occurrences {
+    /// Each matching line under its file's path
+    Lines,
+    /// Each file's path with its count of matching lines
+    Files,
+    /// The totals, then each file's count
+    Count,
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]

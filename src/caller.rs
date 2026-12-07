@@ -266,14 +266,14 @@ pub(crate) fn place(ops: &Ops, method: &str, mut params: Value) -> (Value, Optio
     (params, line)
 }
 
-/// For `read` and `impact`: the worktree the targets lie in, when every target is a local
+/// For `read`, `impact` and `occurrences`' `path`: the worktree the targets lie in, when every target is a local
 /// absolute path (`read::absolute_target`; a share is never looked at, since that can wait on
 /// the network), they all lie in one worktree and it is another worktree of `checkout`'s repo;
 /// `None` otherwise, and when any of them does not exist. A relative target is never moved, so
 /// a `read` mixing both stays in the caller's worktree (audit 7 K3). `impact`'s absolute target
-/// is made relative to the worktree it lies in, this one or the other.
+/// and `occurrences`' path are made relative to the worktree they lie in, this one or the other.
 pub(crate) fn by_path(method: &str, params: &mut Value, checkout: &Checkout) -> Option<Checkout> {
-    if !matches!(method, "read" | "impact") {
+    if !matches!(method, "read" | "impact" | "occurrences") {
         return None;
     }
     let targets = paths(method, params);
@@ -291,22 +291,23 @@ pub(crate) fn by_path(method: &str, params: &mut Value, checkout: &Checkout) -> 
         there = Some(c);
     }
     let c = there.filter(|c| c.common_dir == checkout.common_dir)?;
-    if method == "impact"
-        && let Ok(Some(rel)) = crate::read::relative(&c.root, &targets[0])
+    if let ("impact" | "occurrences", Ok(Some(rel))) =
+        (method, crate::read::relative(&c.root, &targets[0]))
     {
-        params["target"] = json!(rel);
+        params[fields(method)[0]] = json!(rel);
     }
     (c.root != checkout.root).then_some(c)
 }
 
 /// The fields of a call that may name a file or folder: `read`'s `target` and `targets`,
-/// `impact`'s `target`, `locate`'s `module` and `pack`'s `name`.
+/// `impact`'s `target`, `locate`'s `module`, `pack`'s `name` and `occurrences`' `path`.
 fn fields(method: &str) -> &'static [&'static str] {
     match method {
         "read" => &["target", "targets"],
         "impact" => &["target"],
         "locate" => &["module"],
         "pack" => &["name"],
+        "occurrences" => &["path"],
         _ => &[],
     }
 }

@@ -58,3 +58,7 @@ Of the saving on all folders: the line cut and indentation 13.7%, the path once 
 
 At full use, on all folders: the tool 12 to 21% of text-search tokens, 120k to 203k tokens a day over the 14 days and 275k to 464k over the last 2 (the proposed shape 152k and 346k); `rg -n --heading` alone 64k and 147k. The other two folders behave like the first, about 1 point better for the tool.
 
+
+## 2026-12-07: built after all
+
+At the user's word of 2026-12-05 ("Build it after 0.2.8"), the tool is built in the shape this record's Decision proposed, with its own text cache for the p95 and the files the index skips read: [decision 0079](0079-occurrences-tool.md). The routing rule no longer says "Grep only to list every occurrence of a string"; it sends that to `occurrences`.

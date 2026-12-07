@@ -197,7 +197,8 @@ fn a_session_through_the_mcp_process() {
     assert!(instructions.contains("locate"), "{instructions}");
     assert_eq!(mcp.request(2, "ping", json!({}))["result"], json!({}));
 
-    // 2. tools/list: exactly locate, read, note, schema, impact and pack, within the size cap.
+    // 2. tools/list: exactly locate, read, note, schema, impact, pack and occurrences, within the
+    // size cap.
     let list = mcp.request(3, "tools/list", json!({}))["result"].clone();
     let names: Vec<&str> = list["tools"]
         .as_array()
@@ -207,7 +208,15 @@ fn a_session_through_the_mcp_process() {
         .collect();
     assert_eq!(
         names,
-        ["locate", "read", "note", "schema", "impact", "pack"]
+        [
+            "locate",
+            "read",
+            "note",
+            "schema",
+            "impact",
+            "pack",
+            "occurrences"
+        ]
     );
     for t in list["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object");
@@ -469,6 +478,63 @@ tests to run (1):
     mcp.finish();
 }
 
+/// Decision 0079: `occurrences` through the MCP process in each mode, a file the index skips
+/// included; paired with the pre-tool hook's record, a call made in another worktree answers
+/// there, and the same answer to the same call again is one line for that agent; the ledger
+/// counts the calls.
+#[test]
+fn occurrences_through_the_mcp_process() {
+    let (dir, repo, home) = setup("occurrences");
+    let _guard = Guard(home.clone());
+    common::write(&repo, "notes.txt", "total of the cart\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "notes"]);
+    let mut mcp = Mcp::start(&repo, &home, Some("s-occ"));
+    mcp.initialize();
+    let both = "notes.txt (1)\n1: total of the cart\nsrc/cart.ts (1)\n6: total(): number {";
+    let r = mcp.call(2, "occurrences", json!({"text": "total"}));
+    assert_eq!(r.get("isError"), None, "{r}");
+    assert_eq!(text(&r), both);
+    let r = mcp.call(3, "occurrences", json!({"text": "total", "mode": "files"}));
+    assert_eq!(text(&r), "notes.txt (1)\nsrc/cart.ts (1)");
+    let r = mcp.call(
+        4,
+        "occurrences",
+        json!({"text": "TOTAL", "case": "insensitive", "mode": "count"}),
+    );
+    assert_eq!(
+        text(&r),
+        "2 lines in 2 files\nnotes.txt (1)\nsrc/cart.ts (1)"
+    );
+    let r = mcp.call(5, "occurrences", json!({"text": "(?!x)", "regex": true}));
+    assert_eq!(r["isError"], true, "{r}");
+
+    // Another worktree, with an edit only there.
+    let wt = dir.join("wt");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "two", wt.to_str().unwrap()],
+    );
+    common::write(&wt, "notes.txt", "no total here\n");
+    let root = beacon::git::discover(&wt).unwrap().root;
+    let ask = json!({"text": "total", "path": "notes.txt"});
+    let there = format!("repo root: {root}\nnotes.txt (1)\n1: no total here");
+    let r = mcp.hooked(6, "occurrences", ask.clone(), (&home, "s-occ", &wt));
+    assert_eq!(text(&r), there);
+    let r = mcp.hooked(7, "occurrences", ask.clone(), (&home, "s-occ", &wt));
+    assert_eq!(
+        text(&r),
+        format!("repo root: {root}\n{}", beacon::served::SAME_ANSWER)
+    );
+    let mut again = ask.clone();
+    again["again"] = json!(true);
+    let r = mcp.hooked(8, "occurrences", again, (&home, "s-occ", &wt));
+    assert_eq!(text(&r), there);
+    mcp.finish();
+    let ledger = ledger(&repo, &home);
+    assert!(ledger.contains("occurrences"), "{ledger}");
+}
+
 #[test]
 fn two_processes_get_different_session_ids() {
     let (dir, repo, home) = setup("ids");
@@ -652,7 +718,7 @@ fn a_session_outside_git_answers_from_the_repo_its_hooks_saw() {
     let init = mcp.initialize();
     assert!(init["result"]["instructions"].is_string(), "{init}");
     let list = mcp.request(2, "tools/list", json!({}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
 
     let found = mcp.call(3, "locate", json!({"query": "total"}));
     assert_eq!(found.get("isError"), None, "{found}");
@@ -1641,7 +1707,7 @@ fn doctor(dir: &Path, repo: &Path, home: &Path) -> String {
 /// the running daemon at `initialize` and offers neither `pack` nor `schema`, nor their lines
 /// of the routing rule; `doctor` says which tools are offered and why the others are not.
 #[test]
-fn a_repo_without_modules_or_a_schema_gets_four_tools() {
+fn a_repo_without_modules_or_a_schema_gets_five_tools() {
     let (dir, repo, home) = setup("offers-four");
     let _guard = Guard(home.clone());
     assert!(beacon(&repo, &home, &["index"]).status.success());
@@ -1655,22 +1721,25 @@ fn a_repo_without_modules_or_a_schema_gets_four_tools() {
         instructions.lines().count(),
         beacon::mcp::ROUTING_RULE.lines().count() - 2
     );
-    assert_eq!(tool_names(&mut mcp), ["locate", "read", "note", "impact"]);
+    assert_eq!(
+        tool_names(&mut mcp),
+        ["locate", "read", "note", "impact", "occurrences"]
+    );
     mcp.finish();
     let said = doctor(&dir, &repo, &home);
     assert!(
         said.contains(
-            "\nok  tools offered in this repo: locate, read, note, impact; left out: schema (no \
+            "\nok  tools offered in this repo: locate, read, note, impact, occurrences; left out: schema (no \
              schema source), pack (no module, task pack or contract card)\n"
         ),
         "{said}"
     );
 }
 
-/// Decision 0010: a repo with modules and a schema source gets all six tools and the routing
+/// Decision 0010: a repo with modules and a schema source gets all seven tools and the routing
 /// rule byte for byte as before.
 #[test]
-fn a_repo_with_modules_and_a_schema_gets_six_tools_and_the_whole_rule() {
+fn a_repo_with_modules_and_a_schema_gets_seven_tools_and_the_whole_rule() {
     let (dir, repo, home) = setup("offers-six");
     let _guard = Guard(home.clone());
     common::write(
@@ -1699,13 +1768,21 @@ fn a_repo_with_modules_and_a_schema_gets_six_tools_and_the_whole_rule() {
     );
     assert_eq!(
         tool_names(&mut mcp),
-        ["locate", "read", "note", "schema", "impact", "pack"]
+        [
+            "locate",
+            "read",
+            "note",
+            "schema",
+            "impact",
+            "pack",
+            "occurrences"
+        ]
     );
     mcp.finish();
     let said = doctor(&dir, &repo, &home);
     assert!(
         said.contains(
-            "\nok  tools offered in this repo: locate, read, note, schema, impact, pack\n"
+            "\nok  tools offered in this repo: locate, read, note, schema, impact, pack, occurrences\n"
         ),
         "{said}"
     );
@@ -1750,7 +1827,15 @@ fn every_tool_with(name: &str, offers: fn() -> anyhow::Result<Value>, long: bool
     );
     assert_eq!(
         tool_names(&mut mcp),
-        ["locate", "read", "note", "schema", "impact", "pack"]
+        [
+            "locate",
+            "read",
+            "note",
+            "schema",
+            "impact",
+            "pack",
+            "occurrences"
+        ]
     );
     mcp.finish();
     let mut c = Client::connect_existing(&home).unwrap().unwrap();
@@ -1814,7 +1899,7 @@ fn a_schema_added_after_the_last_refresh_is_offered() {
     );
     assert_eq!(
         tool_names(&mut mcp),
-        ["locate", "read", "note", "schema", "impact"]
+        ["locate", "read", "note", "schema", "impact", "occurrences"]
     );
     mcp.finish();
 }

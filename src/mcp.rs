@@ -98,35 +98,35 @@ pub fn tools() -> Value {
     json!({"tools": [
         {
             "name": "locate",
-            "description": "Find code by identifier or words. Returns ranked one-line pointers: path:lines signature [hash].",
+            "description": "Find code by name or words: ranked pointers path:lines signature [hash].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "kind": {"enum": ["code", "tests", "docs"]},
                     "module": {"type": "string"},
-                    "budget": {"type": "integer", "description": "Max tokens (default 800)"}
+                    "budget": {"type": "integer"}
                 },
                 "required": ["query"]
             }
         },
         {
             "name": "read",
-            "description": "Source of several locate pointers in one call (targets), or of a path and a symbol name.",
+            "description": "Source of several locate pointers per call (targets), or of a path and a symbol.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "description": "Pointer, path, path#symbol or a name defined once"},
                     "targets": {"type": "array", "items": {"type": "string"}},
                     "symbol": {"type": "string"},
-                    "budget": {"type": "integer", "description": "Max tokens"},
+                    "budget": {"type": "integer"},
                     "again": {"type": "boolean"}
                 }
             }
         },
         {
             "name": "note",
-            "description": "Save a decision, a dead end (kept 14 days) or a handoff for the next session on this branch.",
+            "description": "Save a decision, a dead end (kept 14 days) or a handoff for this branch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -166,6 +166,25 @@ pub fn tools() -> Value {
                     "card": {"type": "boolean"},
                     "budget": {"type": "integer"}
                 }
+            }
+        },
+        {
+            "name": "occurrences",
+            "description": "Lines holding a text, by file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "regex": {"type": "boolean"},
+                    "path": {"type": "string"},
+                    "glob": {"type": "string"},
+                    "case": {"enum": ["sensitive", "insensitive"]},
+                    "mode": {"enum": ["lines", "files", "count"]},
+                    "context": {"type": "integer"},
+                    "budget": {"description": "Tokens or all"},
+                    "again": {"type": "boolean"}
+                },
+                "required": ["text"]
             }
         }
     ]})
@@ -434,6 +453,17 @@ impl Server {
                 "card": args["card"],
                 "budget": args["budget"],
             }),
+            "occurrences" => json!({
+                "text": args["text"],
+                "regex": args["regex"],
+                "path": args["path"],
+                "glob": args["glob"],
+                "case": args["case"],
+                "mode": args["mode"],
+                "context": args["context"],
+                "budget": args["budget"],
+                "again": args["again"],
+            }),
             _ => return Err(format!("Unknown tool: {name}")),
         };
         // The call's tool-use id and its arguments as the agent sent them, which the pre-tool
@@ -574,6 +604,13 @@ mod tests {
     fn the_fixed_overhead_fits_the_cap() {
         let tokens = overhead_tokens();
         assert!(tokens <= 700, "{tokens} tokens");
+        // Decision 0079: every occurrence of a text goes to `occurrences`, not to grep.
+        let find = ROUTING_RULE.lines().nth(1).unwrap();
+        assert!(
+            find.contains("`locate`") && find.contains("`occurrences`"),
+            "{find}"
+        );
+        assert!(!ROUTING_RULE.contains("Grep only"), "{ROUTING_RULE}");
     }
 
     #[test]
@@ -594,7 +631,7 @@ mod tests {
         assert_eq!(left_out(&Value::Null), Vec::<&str>::new());
         assert_eq!(
             offered_line(&["schema", "pack"]),
-            "tools offered in this repo: locate, read, note, impact; left out: schema (no \
+            "tools offered in this repo: locate, read, note, impact, occurrences; left out: schema (no \
              schema source), pack (no module, task pack or contract card)"
         );
     }

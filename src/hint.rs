@@ -501,7 +501,7 @@ fn search_note(store: &Store, repo: &Repo, code: &Code, name: &str) -> Result<Op
         return Ok(None);
     };
     let tail = format!(
-        "Beacon's read tool with {} returns just those lines; its locate tool finds a name like this in one call.",
+        "Beacon's read tool with {} returns just those lines; its locate tool finds a name like this in one call, and its occurrences tool lists every line using it.",
         range(f, s)
     );
     let mut shown = hits.len().min(SEARCH_LINES);

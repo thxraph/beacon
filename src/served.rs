@@ -1,6 +1,7 @@
 //! Session dedup: what each agent of each session was served by `read`, kept in the daemon's
 //! memory, so a repeated `read` of unchanged lines is answered with one line instead of the
-//! source. Subagents share their session's id, so the agent comes from the pre-tool hook's
+//! source; and the answers `occurrences` gave, so the same answer to the same call is one line
+//! too (decision 0079). Subagents share their session's id, so the agent comes from the pre-tool hook's
 //! record of the call (decision 0044); a call not paired with one by its tool-use id is never
 //! deduplicated (decision 0020).
 
@@ -12,7 +13,8 @@ use crate::read::{self, Request};
 use crate::store::Store;
 use anyhow::Result;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +25,13 @@ const IDLE: Duration = Duration::from_secs(24 * 3600);
 
 /// The session id of the command line, which is never deduplicated.
 pub const CLI: &str = "cli";
+
+/// The answer to an `occurrences` call this agent was already given the same answer to.
+pub const SAME_ANSWER: &str =
+    "same answer as before to this call, unchanged; pass again=true to get it anyway";
+
+/// Most `occurrences` answers remembered per agent; past it the agent's are forgotten.
+const ANSWERS: usize = 1_000;
 
 /// Who was sent what: a session id and its agent's id, empty for the main agent.
 type Key = (String, String);
@@ -50,6 +59,8 @@ pub struct Session {
     root: String,
     /// Per blob: the line ranges sent, sorted, merged and inclusive.
     blobs: HashMap<Hash, Vec<(usize, usize)>>,
+    /// A digest of each `occurrences` call and the answer it was given.
+    answers: HashSet<u64>,
 }
 
 impl Served {
@@ -74,6 +85,7 @@ impl Served {
             seen: now,
             root: String::new(),
             blobs: HashMap::new(),
+            answers: HashSet::new(),
         });
         s.seen = now;
         let ranges = s.blobs.entry(*blob).or_default();
@@ -148,6 +160,48 @@ impl Served {
         sessions.retain(|_, s| s.root != root);
         self.forgets.fetch_add(1, Ordering::SeqCst);
         format!("forgot {} sessions of {root}", before - sessions.len())
+    }
+
+    /// Whether `session`'s `agent` was already given `answer` for the `occurrences` call `call`
+    /// in the worktree `root`; remembers it when not. `again`, the `cli` session and a call
+    /// with no agent (not paired with the pre-tool hook's record) are never a repeat, and the
+    /// last two remember nothing (decision 0020).
+    pub fn repeat(
+        &self,
+        session: &str,
+        agent: Option<&str>,
+        again: bool,
+        root: &str,
+        call: &serde_json::Value,
+        answer: &str,
+    ) -> bool {
+        let Some(agent) = agent.filter(|_| session != CLI) else {
+            return false;
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (root, call.to_string(), answer).hash(&mut h);
+        let digest = h.finish();
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, s| now.saturating_duration_since(s.seen) < IDLE);
+        let s = sessions
+            .entry((session.to_string(), agent.to_string()))
+            .or_insert_with(|| Session {
+                seen: now,
+                root: String::new(),
+                blobs: HashMap::new(),
+                answers: HashSet::new(),
+            });
+        s.seen = now;
+        s.root = root.to_string();
+        if !again && s.answers.contains(&digest) {
+            return true;
+        }
+        if s.answers.len() >= ANSWERS {
+            s.answers.clear();
+        }
+        s.answers.insert(digest);
+        false
     }
 
     /// The daemon's `read`: per target the source, or one line when `session`'s `agent` (empty
@@ -319,6 +373,31 @@ mod tests {
             assert!(!s.is_repeat(&k("s"), &A, 1, 10, now), "{by_worktree}");
             assert!(!s.is_repeat(&k("s"), &B, 1, 5, now), "{by_worktree}");
         }
+    }
+
+    #[test]
+    fn the_same_occurrences_answer_is_a_repeat_for_the_same_agent_only() {
+        let s = Served::default();
+        let call = serde_json::json!({"text": "needle"});
+        let ask = |session: &str, agent: Option<&str>, again: bool, answer: &str| {
+            s.repeat(session, agent, again, "/r", &call, answer)
+        };
+        assert!(!ask("s", Some(""), false, "a (1)"));
+        assert!(ask("s", Some(""), false, "a (1)"));
+        assert!(!ask("s", Some(""), true, "a (1)"), "again");
+        assert!(!ask("s", Some(""), false, "a (2)"), "another answer");
+        assert!(!ask("s", Some("sub"), false, "a (1)"), "another agent");
+        assert!(
+            !ask("s", None, false, "b") && !ask("s", None, false, "b"),
+            "no agent"
+        );
+        assert!(!ask(CLI, Some(""), false, "c") && !ask(CLI, Some(""), false, "c"));
+        let other = serde_json::json!({"text": "needle", "mode": "files"});
+        assert!(!s.repeat("s", Some(""), false, "/r", &other, "a (1)"));
+        s.forget("s");
+        assert!(!ask("s", Some(""), false, "a (1)"), "forgotten");
+        s.forget_worktree("/r");
+        assert!(!ask("s", Some(""), false, "a (1)"), "forgotten by worktree");
     }
 
     #[test]

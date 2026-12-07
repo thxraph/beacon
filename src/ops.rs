@@ -76,8 +76,10 @@ pub struct Ops {
     trace: bool,
     /// `BEACON_TEST_SLEEP` set (tests only): the method `test.sleep` exists.
     test_sleep: bool,
-    /// What each session was served by `read`.
+    /// What each session was served by `read` and `occurrences`.
     pub(crate) served: crate::served::Served,
+    /// The contents `occurrences` read, by blob hash (decision 0079).
+    pub(crate) texts: crate::occurrences::Texts,
     /// The notes the pre-tool hook sent each session.
     pub(crate) hints: crate::hint::Hints,
     /// What each agent of each session read of large indexed files, for the read gate.
@@ -469,6 +471,7 @@ impl Ops {
             trace: std::env::var("BEACON_TRACE").is_ok_and(|v| v.trim() == "1"),
             test_sleep: std::env::var_os("BEACON_TEST_SLEEP").is_some(),
             served: Default::default(),
+            texts: Default::default(),
             hints: Default::default(),
             gates: Default::default(),
             callers: Default::default(),
@@ -1089,7 +1092,7 @@ impl Ops {
         }
         if !matches!(
             method,
-            "locate" | "read" | "note" | "schema" | "impact" | "pack"
+            "locate" | "read" | "note" | "schema" | "impact" | "pack" | "occurrences"
         ) {
             return self.answer(method, params, &mut None, &mut None, &mut None);
         }
@@ -1569,6 +1572,40 @@ impl Ops {
                 let (text, bytes) = answer?;
                 *full_bytes = Some(bytes as u64);
                 text
+            }
+            "occurrences" => {
+                let (snapshot, repo) = self.answer_setup(&checkout, window, true)?;
+                let q: crate::occurrences::Query = serde_json::from_value(params.clone())?;
+                let found = crate::occurrences::find(&snapshot, &checkout, &repo, &self.texts, &q)?;
+                drop(snapshot);
+                if json {
+                    return Ok(found.json());
+                }
+                let mut lap = crate::trace::Lap::start();
+                let text = found.text();
+                lap.lap("format");
+                // The same answer to the same call, again for the same agent: one line
+                // (decision 0020, as for `read`).
+                let session = params["session"].as_str().unwrap_or(crate::served::CLI);
+                let again = match &params["again"] {
+                    Value::Null => false,
+                    Value::Bool(b) => *b,
+                    v => bail!("again must be true or false, not {v}"),
+                };
+                let mut call = params.clone();
+                if let Some(m) = call.as_object_mut() {
+                    for volatile in ["cwd", "session", "agent", "caller_session", "again"] {
+                        m.remove(volatile);
+                    }
+                }
+                let agent = params["agent"].as_str();
+                match self
+                    .served
+                    .repeat(session, agent, again, &checkout.root, &call, &text)
+                {
+                    true => crate::served::SAME_ANSWER.to_string(),
+                    false => text,
+                }
             }
             "pack" => {
                 let (snapshot, repo) = self.answer_setup(&checkout, window, false)?;

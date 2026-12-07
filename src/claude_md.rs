@@ -18,6 +18,8 @@ pub const WORDINGS: &[&str] = &[
     SECTION,
     // The user's hand-written section the asset was made from (decision 0042).
     include_str!("../assets/claude-md-section-history/2026-11-17-hand-written.md"),
+    // Shipped from 2026-11-18 to 0.2.8, before the `occurrences` tool (decision 0079).
+    include_str!("../assets/claude-md-section-history/2026-11-18-first-shipped.md"),
 ];
 pub const START: &str = "<!-- beacon:start -->";
 pub const END: &str = "<!-- beacon:end -->";

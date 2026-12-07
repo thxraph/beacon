@@ -31,6 +31,7 @@ pub mod mcp;
 pub mod misses;
 pub mod modules;
 pub mod note;
+pub mod occurrences;
 pub mod ops;
 pub mod pack;
 pub mod pointer;

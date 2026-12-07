@@ -665,3 +665,112 @@ fn trace_of_a_language_format_change() {
     let (text, secs) = beacon(&rust, &["index"]);
     println!("  index of the Rust repo: {secs:.1} s; {}", indexed(&text));
 }
+
+/// Decision 0079: `occurrences` on the repo of `trace_of_locate_and_sync_on_10000_files`
+/// (12,000 files): the first call, which reads every file into the daemon's text cache, then 50
+/// calls each of a literal and of a regex without a literal the regex engine can look for, with
+/// the time each took as the client saw it (median, 95th percentile, maximum), the cache's
+/// bytes and the answer's size. Every call within the refresh window, as an agent's calls
+/// mostly are.
+#[test]
+#[ignore]
+fn timing_of_occurrences_on_10000_files() {
+    let (repo, home) = large_repo("occurrences");
+    let _guard = Guard(home.clone());
+    let mut c = start(&repo, &home, &[]);
+    let mut seen = 0;
+    traces(&home, &mut seen);
+    let cwd = repo.to_string_lossy().into_owned();
+    let started = Instant::now();
+    c.call("occurrences", json!({"cwd": cwd, "text": "renderCart"}))
+        .unwrap();
+    println!(
+        "first call: {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    for t in traces(&home, &mut seen) {
+        println!("first call: {t}");
+    }
+    let cases = [
+        ("literal", json!({"text": "updateStatus"})),
+        (
+            "literal, files",
+            json!({"text": "Invoice", "mode": "files"}),
+        ),
+        (
+            "regex, no literal",
+            json!({"text": r"\b[a-z]+[A-Z]\w*\d{4}\b", "regex": true}),
+        ),
+        (
+            "regex, no literal, case insensitive, count",
+            json!({"text": r"[a-z]{4}\d{3}\(", "regex": true, "case": "insensitive",
+                "mode": "count"}),
+        ),
+    ];
+    for (name, mut params) in cases {
+        params["cwd"] = json!(cwd);
+        let mut times = Vec::new();
+        let mut bytes = 0;
+        for _ in 0..50 {
+            let t = Instant::now();
+            let answer = c.call("occurrences", params.clone()).unwrap();
+            times.push(t.elapsed().as_micros() as u64);
+            bytes = answer.as_str().unwrap().len();
+        }
+        let ms = |us: u64| us as f64 / 1000.0;
+        let max = times.iter().copied().max().unwrap_or(0);
+        println!(
+            "{name}: median {:.1} ms, p95 {:.1} ms, max {:.1} ms, answer {bytes} bytes",
+            ms(beacon::report::percentile(times.clone(), 50)),
+            ms(beacon::report::percentile(times, 95)),
+            ms(max)
+        );
+        if let Some(t) = traces(&home, &mut seen).last() {
+            println!("{name}, last call: {t}");
+        }
+    }
+    // The answer's size against grep's for the same matches (`path:N:line`, as `rg -n` and
+    // `grep -rn` print them from the root), every match listed (`budget: all`).
+    let tracked = git(&repo, &["ls-files"]);
+    let texts: Vec<(String, String)> = tracked
+        .lines()
+        .map(|p| {
+            (
+                p.to_string(),
+                std::fs::read_to_string(repo.join(p)).unwrap(),
+            )
+        })
+        .collect();
+    for (text, regex) in [
+        ("updateStatus", false),
+        ("Invoice", false),
+        (r"\b[a-z]+[A-Z]\w*\d{4}\b", true),
+    ] {
+        let re = regex::Regex::new(&if regex {
+            text.to_string()
+        } else {
+            regex::escape(text)
+        })
+        .unwrap();
+        let grep: usize = texts
+            .iter()
+            .flat_map(|(p, t)| {
+                t.lines()
+                    .enumerate()
+                    .filter(|(_, l)| re.is_match(l))
+                    .map(move |(i, l)| format!("{p}:{}:{l}\n", i + 1).len())
+            })
+            .sum();
+        let answer = c
+            .call(
+                "occurrences",
+                json!({"cwd": cwd, "text": text, "regex": regex, "budget": "all"}),
+            )
+            .unwrap();
+        let ours = answer.as_str().unwrap().len() + 1;
+        println!(
+            "{text}: grep {grep} bytes, occurrences {ours} bytes ({:.1}%)",
+            ours as f64 * 100.0 / grep as f64
+        );
+    }
+}

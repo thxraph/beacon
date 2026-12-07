@@ -25,6 +25,7 @@ mod locate;
 mod mcp;
 mod misses;
 mod note;
+mod occurrences;
 mod ops;
 mod pack;
 mod php_imports;

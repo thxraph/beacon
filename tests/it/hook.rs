@@ -955,7 +955,8 @@ fn pre_tool_notes_a_search_for_a_name_beacon_knows() {
          packages/users/src/service.ts:7-9  function formatRow(row: string)  [{users}]\n\
          packages/other/src/fmt.ts:1-3  function formatRow(row: string)  [{other}]\n\
          Beacon's read tool with packages/users/src/service.ts:7-9 returns just those lines; \
-         its locate tool finds a name like this in one call."
+         its locate tool finds a name like this in one call, and its occurrences tool lists \
+         every line using it."
     );
     // The built-in Grep, and each shell search form.
     let grep = json!({"pattern": "formatRow", "path": s(&repo), "output_mode": "content"});
