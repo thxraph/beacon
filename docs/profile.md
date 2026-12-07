@@ -59,7 +59,7 @@ read_gate = false
 | `repo.path` | The repo's common git dir; makes a home profile apply to that repo (lookup step 1). |
 | `repo.default_branch` | Kept; nothing uses it yet. |
 | `exclude.search` | Globs. Matching files are never returned by `locate`, of any kind. `read` still serves them. `occurrences` searches them and counts their matching lines on one line (`+ R in F files the profile excludes (not listed)`), never listing them. |
-| `exclude.never_index` | Globs. Matching files are never read by the indexer, never returned by `locate`, and `read` refuses them with `<path> is excluded by the profile`. The adapters do not read them either, and the sync does not read or hash a matching modified or untracked file. `occurrences` neither reads nor counts them: they leave its scope before anything is read, and a `path` naming one answers as a path naming nothing. |
+| `exclude.never_index` | Globs. Matching files are never read by the indexer, never returned by `locate`, and `read` refuses them with `<path> is excluded by the profile`. The adapters do not read them either, and the sync does not read or hash a matching modified or untracked file. `occurrences` neither reads nor counts them: they leave its scope before anything is read, and a `path` they match answers `<path> is excluded by the profile`, as `read` does, whether or not the file exists. |
 | `modules.adapter` | `directory`, `manifest` or `workspaces` (below). Without it the repo has no modules. |
 | `modules.roots` | Globs matched against folders, for `directory` and `manifest`. |
 | `modules.tests` | Globs with `{module}` replaced by each module's name, matched against files; each matching file joins that module. For `directory` and `manifest`. |

@@ -9,7 +9,8 @@ use crate::profile::Repo;
 use crate::store::{self, File, SharedFiles, Store};
 use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
-use regex::bytes::{Regex, RegexBuilder};
+use regex_automata::Input;
+use regex_automata::meta::{self, Regex};
 use regex_syntax::hir::{Class, Hir, HirKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -125,7 +126,9 @@ impl Texts {
     }
 
     /// Keeps `read`, the new contents of the call `tick`, while they fit under [`CACHE_MAX`]:
-    /// first drops the least recently used contents that call did not use, as many as needed;
+    /// when they do not, first drops the least recently used contents that call did not use,
+    /// down to [`CACHE_MAX`] less the larger of what `read` takes and a sixteenth of the cap, so
+    /// a full cache sorts its entries once per 16 MB read and not on every call (audit 45 S2);
     /// a content that still does not fit is not kept.
     fn keep(&self, read: Vec<(Hash, Content)>, tick: u64) {
         if read.is_empty() {
@@ -134,6 +137,7 @@ impl Texts {
         let mut k = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let need: usize = read.iter().map(|(_, c)| len(c)).sum();
         if k.bytes + need > CACHE_MAX {
+            let target = CACHE_MAX - need.clamp(CACHE_MAX / 16, CACHE_MAX);
             let mut old: Vec<(u64, Hash)> = k
                 .map
                 .iter()
@@ -142,7 +146,7 @@ impl Texts {
                 .collect();
             old.sort_unstable();
             for (_, hash) in old {
-                if k.bytes + need <= CACHE_MAX {
+                if k.bytes <= target {
                     break;
                 }
                 if let Some((c, _)) = k.map.remove(&hash) {
@@ -227,11 +231,12 @@ fn newline(hir: &Hir) -> bool {
 }
 
 /// The lines of `text` holding a match, each once, in order. A match is a line's when it
-/// starts and ends on it, so every match is within one line, as for grep: a regex that can
-/// match a line break is run on each line alone, from the line of its first match in the whole
-/// text (no line before can hold one), since a search of the whole text would scan on past
-/// each line, to the end of the file for `[^;]*;` (audit 45 F1). Any other is run on the whole
-/// text; a match that still runs past its line's end is tried again on that line alone.
+/// starts and ends on it, so every match is within one line, as for grep; `\n` or `\r\n` ends a
+/// line, and anchors and `\b` see the line's neighbours in the file. A regex that can match a
+/// line break is run on each line as a range of the whole text, from the line of its first
+/// match in the whole text (no line before can hold one), since a search of the whole text
+/// would scan on past each line, to the end of the file for `[^;]*;` (audit 45 F1). Any other
+/// is run on the whole text.
 fn hits(p: &Pattern, text: &[u8]) -> Vec<Hit> {
     if p.by_line {
         return line_by_line(&p.re, text);
@@ -240,7 +245,7 @@ fn hits(p: &Pattern, text: &[u8]) -> Vec<Hit> {
     let mut out = Vec::new();
     let (mut pos, mut line, mut counted) = (0, 1, 0);
     while pos <= text.len() {
-        let Some(m) = re.find_at(text, pos) else {
+        let Some(m) = re.search(&Input::new(text).range(pos..)) else {
             break;
         };
         let start = text[..m.start()]
@@ -258,10 +263,13 @@ fn hits(p: &Pattern, text: &[u8]) -> Vec<Hit> {
             .map_or(text.len(), |i| start + i);
         line += text[counted..start].iter().filter(|&&b| b == b'\n').count();
         counted = start;
+        // A guard: a regex `newline` finds no line break in never runs past its line's end;
+        // if one did, its line is searched alone, as a range.
         let at = if m.end() <= end {
             Some(m.start())
         } else {
-            re.find(&text[start..end]).map(|m| start + m.start())
+            re.search(&Input::new(text).range(start..end))
+                .map(|m| m.start())
         };
         if let Some(at) = at {
             out.push(Hit {
@@ -276,7 +284,9 @@ fn hits(p: &Pattern, text: &[u8]) -> Vec<Hit> {
     out
 }
 
-/// [`hits`] for a regex that can match a line break: each line searched alone.
+/// [`hits`] for a regex that can match a line break: each line searched alone, as a range of
+/// `text`, so a CRLF line's `\r` is not a line's end of its own (audit 45 S1) and `\s` can
+/// still match it.
 fn line_by_line(re: &Regex, text: &[u8]) -> Vec<Hit> {
     let mut out = Vec::new();
     let Some(first) = re.find(text) else {
@@ -293,12 +303,12 @@ fn line_by_line(re: &Regex, text: &[u8]) -> Vec<Hit> {
             .iter()
             .position(|&b| b == b'\n')
             .map_or(text.len(), |i| start + i);
-        if let Some(m) = re.find(&text[start..end]) {
+        if let Some(m) = re.search(&Input::new(text).range(start..end)) {
             out.push(Hit {
                 line,
                 start,
                 end,
-                at: start + m.start(),
+                at: m.start(),
             });
         }
         start = end + 1;
@@ -363,7 +373,10 @@ pub struct Found {
     large: usize,
     /// Whether `path` names, or `glob` matches, a file skipped as binary or large.
     named_skipped: bool,
-    /// The folder or file the call was held to, when it names one the view does not hold.
+    /// Why the folder or file the call was held to gave nothing, when it names none the
+    /// search could read: `P is excluded by the profile` when `never_index` matches `P`
+    /// itself (decided from the globs alone, as `read` does), else `no file of this worktree
+    /// under P`.
     missing: Option<String>,
 }
 
@@ -409,11 +422,14 @@ fn pattern(q: &Query) -> Result<Pattern> {
     } else {
         regex::escape(&q.text)
     };
-    let re = RegexBuilder::new(&source)
+    // As `regex::bytes` builds it, with the engine it wraps, which searches a range of a text.
+    let hir = regex_syntax::ParserBuilder::new()
+        .utf8(false)
         .case_insensitive(insensitive)
         .multi_line(true)
         .crlf(true)
         .build()
+        .parse(&source)
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("look-around") || msg.contains("backreference") {
@@ -424,15 +440,19 @@ fn pattern(q: &Query) -> Result<Pattern> {
                 anyhow!("bad regex: {msg}")
             }
         })?;
-    let hir = regex_syntax::ParserBuilder::new()
-        .utf8(false)
-        .case_insensitive(insensitive)
-        .multi_line(true)
-        .crlf(true)
-        .build()
-        .parse(&source);
-    let by_line = hir.as_ref().map_or(true, newline);
-    Ok(Pattern { re, by_line })
+    let re = meta::Builder::new()
+        .configure(meta::Config::new().utf8_empty(false))
+        .build_from_hir(&hir)
+        .map_err(|e| match e.size_limit() {
+            Some(limit) => {
+                anyhow!("bad regex: Compiled regex exceeds size limit of {limit} bytes.")
+            }
+            None => anyhow!("bad regex: {e}"),
+        })?;
+    Ok(Pattern {
+        by_line: newline(&hir),
+        re,
+    })
 }
 
 /// The repo-relative folder or file `raw` names, `None` for the whole worktree: absolute or
@@ -539,7 +559,14 @@ pub fn find(
             }) && !repo.never_indexed(&f.path)
         })
         .collect();
-    let missing = under.clone().filter(|_| inside.is_empty());
+    let missing =
+        under
+            .as_deref()
+            .filter(|_| inside.is_empty())
+            .map(|u| match repo.never_indexed(u) {
+                true => format!("{u} is excluded by the profile"),
+                false => format!("no file of this worktree under {u}"),
+            });
     let scope: Vec<&File> = inside
         .into_iter()
         .filter(|f| {
@@ -787,8 +814,8 @@ impl Found {
         let total = self.total();
         if self.files.is_empty() {
             out = format!("no occurrences of {}", self.label());
-            if let Some(p) = &self.missing {
-                out += &format!("; no file of this worktree under {p}");
+            if let Some(why) = &self.missing {
+                out += &format!("; {why}");
             }
         } else {
             if self.mode == Mode::Count {
@@ -1143,6 +1170,16 @@ mod tests {
         assert_eq!(lines(&re(r"a\nb|c"), "a\nb\nc\n"), [3]);
         assert_eq!(lines(&re(r"\s*"), ""), Vec::<usize>::new());
         assert_eq!(lines(&re(r"\s*"), "a\n\nb"), [1, 2, 3]);
+        // A CRLF line is searched as a range of the file: its `\r` is no line's end of its own,
+        // and `\s` still matches it (audit 45 S1).
+        assert_eq!(lines(&re("^[^a]*$"), "foo\r\nbar\r\n"), [1]);
+        assert_eq!(lines(&re(r"^\s*$"), "foo\r\n\r\nbar\r\n"), [2]);
+        assert_eq!(
+            lines(&re(r"\s+$"), "foo\r\n\r\nbar\r\n"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(lines(&re(r"\s"), "ab\r\ncd"), [1]);
+        assert_eq!(lines(&re(r"\bcd"), "ab\r\ncd"), [2]);
         for (text, by_line) in [
             ("foo", false),
             (r"\w+\d{4}\b", false),
@@ -1184,6 +1221,43 @@ mod tests {
         let (got, _, room) = t.get(&[&a, &b]);
         assert!(got[0].is_some() && got[1].is_none());
         assert_eq!(room, CACHE_MAX / 2 - 1);
+
+        // A full cache and a small new content: the oldest go, down to a sixteenth of the cap
+        // free, never what the call used (audit 45 S2).
+        let t = Texts::default();
+        let files: Vec<File> = (1..=6).map(f).collect();
+        let quarter = Content::Text(Arc::from(vec![b'x'; CACHE_MAX / 4]));
+        let (_, tick, _) = t.get(&[&files[0], &files[1]]);
+        t.keep(
+            vec![
+                (files[0].hash, quarter.clone()),
+                (files[1].hash, quarter.clone()),
+            ],
+            tick,
+        );
+        let (_, tick, _) = t.get(&[&files[2], &files[3]]);
+        t.keep(
+            vec![
+                (files[2].hash, quarter.clone()),
+                (files[3].hash, quarter.clone()),
+            ],
+            tick,
+        );
+        assert_eq!(t.bytes(), CACHE_MAX);
+        let small = Content::Text(Arc::from(vec![b'y'; 10]));
+        let (_, tick, _) = t.get(&[&files[1], &files[4]]);
+        t.keep(vec![(files[4].hash, small)], tick);
+        assert_eq!(t.bytes(), CACHE_MAX / 4 * 3 + 10);
+        let refs: Vec<&File> = files.iter().collect();
+        let (got, tick, room) = t.get(&refs);
+        let kept: Vec<bool> = got.iter().map(Option::is_some).collect();
+        assert_eq!(kept, [false, true, true, true, true, false]);
+        // Every kept content was used by this call: nothing goes, and what does not fit stays out.
+        assert_eq!(room, CACHE_MAX / 4 - 10);
+        t.keep(vec![(files[5].hash, quarter)], tick);
+        assert_eq!(t.bytes(), CACHE_MAX / 4 * 3 + 10);
+        let (got, _, _) = t.get(&refs);
+        assert_eq!(got.iter().filter(|c| c.is_some()).count(), 4);
     }
 
     #[test]

@@ -102,6 +102,7 @@ dependencies = [
  "libc",
  "rayon",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "rusqlite",
  "serde",

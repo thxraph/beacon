@@ -171,11 +171,12 @@ fn path_glob_context_and_regex() {
         occ(&repo, &home, &["needle", "--glob", "*.js"]),
         "no occurrences of \"needle\"\n+ 2 in 1 file the profile excludes (not listed)"
     );
-    // A `never_index` file named by `path` answers as a path that does not exist would.
+    // A `path` `never_index` matches gets `read`'s wording, from the globs alone: the same
+    // whether the file exists or not.
     for path in ["generated/out.ts", "generated/none.ts"] {
         assert_eq!(
             occ(&repo, &home, &["needle", "--path", path]),
-            format!("no occurrences of \"needle\"; no file of this worktree under {path}")
+            format!("no occurrences of \"needle\"; {path} is excluded by the profile")
         );
     }
     let out = occ(&repo, &home, &["needle", "--path", "generated", "--json"]);
