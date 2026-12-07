@@ -18,7 +18,8 @@ fn long_line() -> String {
 
 /// A fresh repo with matches in indexed code, in files the index skips (`.json`, `.txt`, no
 /// extension), a CRLF file, a long line, a binary file, and files the profile excludes from
-/// search (`vendor/`) and from the index (`generated/`); returns the repo and the home.
+/// search (`vendor/`, counted) and from the index (`generated/`, never read); returns the repo
+/// and the home.
 fn setup(name: &str) -> (PathBuf, PathBuf) {
     let (dir, repo) = common::repo("occurrences", name);
     write(
@@ -75,7 +76,9 @@ fn ask(c: &mut Client, repo: &Path, mut params: Value) -> String {
         .to_string()
 }
 
-const NOTES: &str = "+ 3 in 2 files the profile excludes (not listed)\nskipped 1 binary file";
+/// The excluded files' line; the binary file is named only when nothing was found or the call
+/// named it.
+const NOTES: &str = "+ 2 in 1 file the profile excludes (not listed)";
 
 #[test]
 fn lines_files_and_count_cover_the_files_the_index_skips() {
@@ -154,15 +157,37 @@ fn path_glob_context_and_regex() {
         occ(&repo, &home, &["needle", "--path", "nowhere"]),
         "no occurrences of \"needle\"; no file of this worktree under nowhere"
     );
-    // A glob without `/` matches file names; with one, paths. Excluded files still count.
+    // A glob without `/` matches file names; with one, paths. `exclude.search` files still
+    // count; `never_index` files (`generated/out.ts`) are not read.
     assert_eq!(
         occ(
             &repo,
             &home,
             &["needle", "--glob", "*.ts", "--mode", "files"]
         ),
-        "src/cart.ts (2)\nsrc/deep/long.ts (1)\nsrc/win.ts (1)\n\
-         + 1 in 1 file the profile excludes (not listed)"
+        "src/cart.ts (2)\nsrc/deep/long.ts (1)\nsrc/win.ts (1)"
+    );
+    assert_eq!(
+        occ(&repo, &home, &["needle", "--glob", "*.js"]),
+        "no occurrences of \"needle\"\n+ 2 in 1 file the profile excludes (not listed)"
+    );
+    // A `never_index` file named by `path` answers as a path that does not exist would.
+    for path in ["generated/out.ts", "generated/none.ts"] {
+        assert_eq!(
+            occ(&repo, &home, &["needle", "--path", path]),
+            format!("no occurrences of \"needle\"; no file of this worktree under {path}")
+        );
+    }
+    let out = occ(&repo, &home, &["needle", "--path", "generated", "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["total"], json!({"lines": 0, "files": 0}), "{v}");
+    assert_eq!(v["excluded"], json!({"lines": 0, "files": 0}), "{v}");
+    // A skipped file is named when the call names it, here through a glob.
+    assert_eq!(
+        occ(&repo, &home, &["needle", "--glob", "*", "--mode", "files"]),
+        "LICENSE (1)\ndata/conf.json (1)\nnotes.txt (1)\nsrc/cart.ts (2)\n\
+         src/deep/long.ts (1)\nsrc/win.ts (1)\n\
+         + 2 in 1 file the profile excludes (not listed)\nskipped 1 binary file"
     );
     assert_eq!(
         occ(
@@ -191,8 +216,7 @@ fn path_glob_context_and_regex() {
             &home,
             &["needle\\s*=\\s*\\d", "--regex", "--mode", "files"]
         ),
-        "src/cart.ts (1)\nsrc/win.ts (1)\n+ 1 in 1 file the profile excludes (not listed)\n\
-         skipped 1 binary file"
+        "src/cart.ts (1)\nsrc/win.ts (1)"
     );
     let out = beacon(&repo, &home, &["occurrences", "(?<=x)needle", "--regex"]);
     assert_eq!(out.status.code(), Some(1));
@@ -204,7 +228,7 @@ fn path_glob_context_and_regex() {
     // A literal is a literal.
     assert_eq!(
         occ(&repo, &home, &["this.needle", "--mode", "count"]),
-        "1 line in 1 file\nsrc/cart.ts (1)\nskipped 1 binary file"
+        "1 line in 1 file\nsrc/cart.ts (1)"
     );
 }
 
@@ -259,6 +283,30 @@ fn the_budget_cuts_with_a_tail_and_all_lists_every_line() {
         ),
         "{capped}"
     );
+    // So is a budget at or over the cap, as a number or as digits (audit 45 F5).
+    for budget in [json!(500), json!("500")] {
+        let capped = ask(
+            &mut c,
+            &repo,
+            json!({"text": "needle", "path": "big.txt", "budget": budget, "cap": 100}),
+        );
+        assert!(
+            capped.ends_with(
+                "(budget 500 held to 100, the most an answer over MCP gets; narrow with path or glob)"
+            ),
+            "{capped}"
+        );
+    }
+    let capped = ask(
+        &mut c,
+        &repo,
+        json!({"text": "needle", "path": "big.txt", "budget": 100, "cap": 100}),
+    );
+    assert!(
+        capped
+            .ends_with("(budget 100, the most an answer over MCP gets; narrow with path or glob)"),
+        "{capped}"
+    );
     // `files` mode is cut the same way.
     let files = ask(
         &mut c,
@@ -289,7 +337,7 @@ fn json_lists_every_file_and_line() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["total"], json!({"lines": 7, "files": 6}));
     assert_eq!(v["files"][0], json!({"path": "LICENSE", "count": 1}));
-    assert_eq!(v["excluded"], json!({"lines": 3, "files": 2}));
+    assert_eq!(v["excluded"], json!({"lines": 2, "files": 1}));
     assert_eq!(v["skipped"], json!({"binary": 1, "large": 0}));
     // An error is the envelope's.
     let out = beacon(&repo, &home, &["occurrences", "a(", "--regex", "--json"]);

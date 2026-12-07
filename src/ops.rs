@@ -1576,8 +1576,10 @@ impl Ops {
             "occurrences" => {
                 let (snapshot, repo) = self.answer_setup(&checkout, window, true)?;
                 let q: crate::occurrences::Query = serde_json::from_value(params.clone())?;
-                let found = crate::occurrences::find(&snapshot, &checkout, &repo, &self.texts, &q)?;
+                // The snapshot is dropped before the files are read (audit 45 F6).
+                let view = crate::occurrences::view(&snapshot, &checkout)?;
                 drop(snapshot);
+                let found = crate::occurrences::find(&view, &checkout, &repo, &self.texts, &q)?;
                 if json {
                     return Ok(found.json());
                 }

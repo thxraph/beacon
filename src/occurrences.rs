@@ -6,13 +6,15 @@
 
 use crate::git::{Checkout, Hash, Reader, SharedReader};
 use crate::profile::Repo;
-use crate::store::{self, File, Store};
+use crate::store::{self, File, SharedFiles, Store};
 use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
 use regex::bytes::{Regex, RegexBuilder};
+use regex_syntax::hir::{Class, Hir, HirKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The budget when a call gives none, in tokens.
@@ -86,8 +88,9 @@ enum Content {
 
 /// The contents read by earlier calls, by blob hash, at most [`CACHE_MAX`] bytes: a content
 /// never changes under its hash, so nothing is ever stale; a file edited since gets another
-/// hash in the view and is read again. The least recently used go first when it is full. Its
-/// lock is held only to look contents up and to add them, never across a search.
+/// hash in the view and is read again. When new contents do not fit, the least recently used
+/// that the call did not use go first; what still does not fit is not kept. Its lock is held
+/// only to look contents up and to add them, never across a search.
 #[derive(Default)]
 pub struct Texts(Mutex<Kept>);
 
@@ -101,45 +104,58 @@ struct Kept {
 }
 
 impl Texts {
-    /// The kept content of each of `files`, by position, and the call's number.
-    fn get(&self, files: &[&File]) -> (Vec<Option<Content>>, u64) {
+    /// The kept content of each of `files`, by position, the call's number, and the bytes the
+    /// call may add: [`CACHE_MAX`] less what its kept contents take.
+    fn get(&self, files: &[&File]) -> (Vec<Option<Content>>, u64, usize) {
         let mut k = self.0.lock().unwrap_or_else(|e| e.into_inner());
         k.tick += 1;
         let tick = k.tick;
+        let mut used = 0;
         let found = files
             .iter()
             .map(|f| {
-                k.map.get_mut(&f.hash).map(|(c, used)| {
-                    *used = tick;
+                k.map.get_mut(&f.hash).map(|(c, last)| {
+                    *last = tick;
+                    used += len(c);
                     c.clone()
                 })
             })
             .collect();
-        (found, tick)
+        (found, tick, CACHE_MAX.saturating_sub(used))
     }
 
-    /// Keeps `read`, then drops the least recently used contents while over [`CACHE_MAX`],
-    /// down to three quarters of it.
+    /// Keeps `read`, the new contents of the call `tick`, while they fit under [`CACHE_MAX`]:
+    /// first drops the least recently used contents that call did not use, as many as needed;
+    /// a content that still does not fit is not kept.
     fn keep(&self, read: Vec<(Hash, Content)>, tick: u64) {
-        let mut k = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        for (hash, content) in read {
-            let size = len(&content);
-            if let Some((old, _)) = k.map.insert(hash, (content, tick)) {
-                k.bytes -= len(&old);
-            }
-            k.bytes += size;
-        }
-        if k.bytes <= CACHE_MAX {
+        if read.is_empty() {
             return;
         }
-        let mut by_age: Vec<(u64, Hash)> = k.map.iter().map(|(h, (_, t))| (*t, *h)).collect();
-        by_age.sort_unstable();
-        for (_, hash) in by_age {
-            if k.bytes <= CACHE_MAX / 4 * 3 {
-                break;
+        let mut k = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let need: usize = read.iter().map(|(_, c)| len(c)).sum();
+        if k.bytes + need > CACHE_MAX {
+            let mut old: Vec<(u64, Hash)> = k
+                .map
+                .iter()
+                .filter(|(_, (_, t))| *t < tick)
+                .map(|(h, (_, t))| (*t, *h))
+                .collect();
+            old.sort_unstable();
+            for (_, hash) in old {
+                if k.bytes + need <= CACHE_MAX {
+                    break;
+                }
+                if let Some((c, _)) = k.map.remove(&hash) {
+                    k.bytes -= len(&c);
+                }
             }
-            if let Some((c, _)) = k.map.remove(&hash) {
-                k.bytes -= len(&c);
+        }
+        for (hash, content) in read {
+            let old = k.map.get(&hash).map_or(0, |(c, _)| len(c));
+            let bytes = k.bytes - old + len(&content);
+            if bytes <= CACHE_MAX {
+                k.map.insert(hash, (content, tick));
+                k.bytes = bytes;
             }
         }
     }
@@ -184,10 +200,43 @@ struct Hit {
     at: usize,
 }
 
-/// The lines of `text` holding a match of `re`, each once, in order. A match is a line's when
-/// it starts and ends on it; one that runs past the line's end is tried again on that line
-/// alone, so every match is within one line, as for grep.
-fn hits(re: &Regex, text: &[u8]) -> Vec<Hit> {
+/// A query's regex, and whether it can match a line break.
+#[derive(Debug)]
+struct Pattern {
+    re: Regex,
+    by_line: bool,
+}
+
+/// Whether `hir` can match a line break.
+fn newline(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => false,
+        HirKind::Literal(l) => l.0.contains(&b'\n'),
+        HirKind::Class(Class::Unicode(c)) => c
+            .ranges()
+            .iter()
+            .any(|r| r.start() <= '\n' && '\n' <= r.end()),
+        HirKind::Class(Class::Bytes(c)) => c
+            .ranges()
+            .iter()
+            .any(|r| r.start() <= b'\n' && b'\n' <= r.end()),
+        HirKind::Repetition(r) => newline(&r.sub),
+        HirKind::Capture(c) => newline(&c.sub),
+        HirKind::Concat(all) | HirKind::Alternation(all) => all.iter().any(newline),
+    }
+}
+
+/// The lines of `text` holding a match, each once, in order. A match is a line's when it
+/// starts and ends on it, so every match is within one line, as for grep: a regex that can
+/// match a line break is run on each line alone, from the line of its first match in the whole
+/// text (no line before can hold one), since a search of the whole text would scan on past
+/// each line, to the end of the file for `[^;]*;` (audit 45 F1). Any other is run on the whole
+/// text; a match that still runs past its line's end is tried again on that line alone.
+fn hits(p: &Pattern, text: &[u8]) -> Vec<Hit> {
+    if p.by_line {
+        return line_by_line(&p.re, text);
+    }
+    let re = &p.re;
     let mut out = Vec::new();
     let (mut pos, mut line, mut counted) = (0, 1, 0);
     while pos <= text.len() {
@@ -223,6 +272,37 @@ fn hits(re: &Regex, text: &[u8]) -> Vec<Hit> {
             });
         }
         pos = end + 1;
+    }
+    out
+}
+
+/// [`hits`] for a regex that can match a line break: each line searched alone.
+fn line_by_line(re: &Regex, text: &[u8]) -> Vec<Hit> {
+    let mut out = Vec::new();
+    let Some(first) = re.find(text) else {
+        return out;
+    };
+    let mut start = text[..first.start()]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let mut line = 1 + text[..start].iter().filter(|&&b| b == b'\n').count();
+    // No line after a last line break.
+    while start < text.len() {
+        let end = text[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text.len(), |i| start + i);
+        if let Some(m) = re.find(&text[start..end]) {
+            out.push(Hit {
+                line,
+                start,
+                end,
+                at: start + m.start(),
+            });
+        }
+        start = end + 1;
+        line += 1;
     }
     out
 }
@@ -273,13 +353,16 @@ pub struct Found {
     context: usize,
     /// The budget in tokens, `None` for `all` from the command line.
     budget: Option<usize>,
-    /// Whether the budget is `all` held to the MCP cap.
-    all_capped: bool,
+    /// The budget asked (`None` for `all`) when the MCP cap held it: `all`, or one at or over
+    /// the cap.
+    held: Option<Option<usize>>,
     files: Vec<Matches>,
-    /// Matching lines and files in files the profile excludes, not listed.
+    /// Matching lines and files in files `exclude.search` matches, not listed.
     excluded: (usize, usize),
     binary: usize,
     large: usize,
+    /// Whether `path` names, or `glob` matches, a file skipped as binary or large.
+    named_skipped: bool,
     /// The folder or file the call was held to, when it names one the view does not hold.
     missing: Option<String>,
 }
@@ -308,7 +391,7 @@ fn number(v: &Value, what: &str) -> Result<Option<usize>> {
 }
 
 /// The regex a query searches with, or the error to answer with.
-fn pattern(q: &Query) -> Result<Regex> {
+fn pattern(q: &Query) -> Result<Pattern> {
     if q.text.is_empty() {
         bail!("occurrences needs a text");
     }
@@ -326,7 +409,7 @@ fn pattern(q: &Query) -> Result<Regex> {
     } else {
         regex::escape(&q.text)
     };
-    RegexBuilder::new(&source)
+    let re = RegexBuilder::new(&source)
         .case_insensitive(insensitive)
         .multi_line(true)
         .crlf(true)
@@ -340,7 +423,16 @@ fn pattern(q: &Query) -> Result<Regex> {
             } else {
                 anyhow!("bad regex: {msg}")
             }
-        })
+        })?;
+    let hir = regex_syntax::ParserBuilder::new()
+        .utf8(false)
+        .case_insensitive(insensitive)
+        .multi_line(true)
+        .crlf(true)
+        .build()
+        .parse(&source);
+    let by_line = hir.as_ref().map_or(true, newline);
+    Ok(Pattern { re, by_line })
 }
 
 /// The repo-relative folder or file `raw` names, `None` for the whole worktree: absolute or
@@ -364,18 +456,47 @@ fn scope_path(root: &str, raw: &str) -> Result<Option<String>> {
     Ok((!rel.is_empty() && rel != ".").then(|| rel.to_string()))
 }
 
-/// Finds the occurrences `q` asks for in the worktree's view: every file with content, the
-/// ones the index skips too, read from `texts` or the repo; binary files and files over
-/// [`MAX_FILE`] are skipped and counted, and the files the profile excludes (`exclude.search`,
-/// `never_index`) are searched but only counted.
+/// What the search made of one file of the scope.
+enum Seen {
+    /// Read and searched: its matching lines, if any; `None` when it could not be read now.
+    Text(Option<(Arc<[u8]>, Vec<Hit>)>),
+    Binary,
+    Large,
+}
+
+/// A content read by a call, for the cache to keep.
+type New = (Hash, Content);
+
+/// Takes `c`'s bytes from `room` when they fit there, for a new content the cache may keep.
+fn reserve(room: &AtomicUsize, c: &Content) -> bool {
+    let mut r = room.load(Ordering::Relaxed);
+    while let Some(left) = r.checked_sub(len(c)) {
+        match room.compare_exchange_weak(r, left, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => r = now,
+        }
+    }
+    false
+}
+
+/// The worktree's view, which [`find`] searches: taken from the snapshot, which can then be
+/// dropped before the files are read.
+pub fn view(store: &Store, checkout: &Checkout) -> Result<SharedFiles> {
+    store::files_shared(store, crate::locate::worktree(store, checkout)?)
+}
+
+/// Finds the occurrences `q` asks for in `view`, the worktree's view: every file with content,
+/// the ones the index skips too, read from `texts` or the repo; binary files and files over
+/// [`MAX_FILE`] are skipped and counted, the files `exclude.search` matches are searched but
+/// only counted, and the files `never_index` matches are never read.
 pub fn find(
-    store: &Store,
+    view: &[File],
     checkout: &Checkout,
     repo: &Repo,
     texts: &Texts,
     q: &Query,
 ) -> Result<Found> {
-    let re = pattern(q)?;
+    let p = pattern(q)?;
     let mode = match q.mode.as_deref().map(str::trim) {
         None | Some("") | Some("lines") => Mode::Lines,
         Some("files") => Mode::Files,
@@ -386,17 +507,19 @@ pub fn find(
     if context > MAX_CONTEXT {
         bail!("context must be 0 to {MAX_CONTEXT}, not {context}");
     }
-    let (budget, all) = match q.budget.as_ref().unwrap_or(&Value::Null) {
-        Value::String(s) if s.trim().eq_ignore_ascii_case("all") => (None, true),
-        v => (
-            Some(number(v, "budget (tokens, or all)")?.unwrap_or(DEFAULT_BUDGET)),
-            false,
-        ),
+    // The budget asked, the default when none: `None` for `all`.
+    let asked = match q.budget.as_ref().unwrap_or(&Value::Null) {
+        Value::String(s) if s.trim().eq_ignore_ascii_case("all") => None,
+        v => Some(number(v, "budget (tokens, or all)")?.unwrap_or(DEFAULT_BUDGET)),
     };
-    let budget = match (budget, q.cap) {
-        (Some(b), cap) => Some(crate::budget::capped(b, cap)),
-        (None, cap) => cap,
+    let budget = match asked {
+        Some(b) => Some(crate::budget::capped(b, q.cap)),
+        None => q.cap,
     };
+    let held = q
+        .cap
+        .filter(|&c| asked.is_none_or(|a| a >= c))
+        .map(|_| asked);
     let glob = match q.glob.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
         Some(g) => Some((crate::profile::glob(g)?.compile_matcher(), g.contains('/'))),
         None => None,
@@ -406,18 +529,17 @@ pub fn find(
         None => None,
     };
     let mut lap = crate::trace::Lap::start();
-    let id = crate::locate::worktree(store, checkout)?;
-    let view = store::files_shared(store, id)?;
+    // A file `never_index` matches is not read, kept or counted, as if it were not there.
     let inside: Vec<&File> = view
         .iter()
         .filter(|f| {
             under.as_deref().is_none_or(|u| {
                 f.path == u
                     || (f.path.starts_with(u) && f.path.as_bytes().get(u.len()) == Some(&b'/'))
-            })
+            }) && !repo.never_indexed(&f.path)
         })
         .collect();
-    let missing = under.filter(|_| inside.is_empty());
+    let missing = under.clone().filter(|_| inside.is_empty());
     let scope: Vec<&File> = inside
         .into_iter()
         .filter(|f| {
@@ -429,15 +551,7 @@ pub fn find(
         .collect();
     crate::trace::add("files", scope.len());
     lap.lap("scope");
-    let contents = contents(checkout, texts, &scope)?;
-    lap.lap("read");
-    let found: Vec<Option<Vec<Hit>>> = contents
-        .par_iter()
-        .map(|c| match c {
-            Some(Content::Text(t)) => Some(hits(&re, t)),
-            _ => None,
-        })
-        .collect();
+    let seen = search(checkout, texts, &scope, &p)?;
     lap.lap("search");
     let mut out = Found {
         text: q.text.clone(),
@@ -445,25 +559,27 @@ pub fn find(
         mode,
         context,
         budget,
-        all_capped: all && q.cap.is_some(),
+        held,
         files: Vec::new(),
         excluded: (0, 0),
         binary: 0,
         large: 0,
+        named_skipped: false,
         missing,
     };
-    for ((f, c), h) in scope.iter().zip(contents).zip(found) {
-        match c {
-            Some(Content::Binary) => out.binary += 1,
-            Some(Content::Large) => out.large += 1,
-            _ => {}
-        }
-        let (Some(Content::Text(text)), Some(hits)) = (c, h) else {
-            continue;
+    for (f, s) in scope.iter().zip(seen) {
+        let (text, hits) = match s {
+            Seen::Text(Some(found)) => found,
+            Seen::Text(None) => continue,
+            skipped => {
+                match skipped {
+                    Seen::Binary => out.binary += 1,
+                    _ => out.large += 1,
+                }
+                out.named_skipped |= glob.is_some() || under.as_deref() == Some(f.path.as_str());
+                continue;
+            }
         };
-        if hits.is_empty() {
-            continue;
-        }
         if repo.hidden(&f.path) {
             out.excluded.0 += hits.len();
             out.excluded.1 += 1;
@@ -478,35 +594,54 @@ pub fn find(
     Ok(out)
 }
 
-/// The content of each of `scope`, by position, from `texts` or read (blobs in parallel, the
-/// working-tree files of the overlay on this thread, through one git index); `None` for a file
-/// that cannot be read now. An overlay file changed since the last refresh is searched as it
-/// is on disk and not kept.
-fn contents(checkout: &Checkout, texts: &Texts, scope: &[&File]) -> Result<Vec<Option<Content>>> {
-    let (mut kept, tick) = texts.get(scope);
-    let missing: Vec<usize> = (0..scope.len()).filter(|&i| kept[i].is_none()).collect();
-    crate::trace::add("read_files", missing.len());
-    if missing.is_empty() {
-        return Ok(kept);
-    }
-    let shared = SharedReader::open(checkout)?;
-    let blobs: Vec<(usize, Option<Content>)> = missing
+/// What the search made of each of `scope`, by position, in one pass: each file's content from
+/// `texts`, or read (blobs in parallel, the working-tree files of the overlay on this thread,
+/// through one git index), searched at once; only matching files' contents are held, and new
+/// contents go to `texts` while they fit its cap. An overlay file changed since the last
+/// refresh is searched as it is on disk and not kept.
+fn search(checkout: &Checkout, texts: &Texts, scope: &[&File], p: &Pattern) -> Result<Vec<Seen>> {
+    let (kept, tick, room) = texts.get(scope);
+    let missing = kept.iter().filter(|k| k.is_none()).count();
+    crate::trace::add("read_files", missing);
+    let shared = match missing {
+        0 => None,
+        _ => Some(SharedReader::open(checkout)?),
+    };
+    let room = AtomicUsize::new(room);
+    let look = |c: &Content| match c {
+        Content::Text(t) => {
+            let hits = hits(p, t);
+            Seen::Text((!hits.is_empty()).then(|| (t.clone(), hits)))
+        }
+        Content::Binary => Seen::Binary,
+        Content::Large => Seen::Large,
+    };
+    // The overlay files to read on this thread.
+    let overlay: Vec<usize> = (0..scope.len())
+        .filter(|&i| kept[i].is_none() && scope[i].overlay)
+        .collect();
+    let done: Vec<(Seen, Option<New>)> = scope
         .par_iter()
-        .filter(|&&i| !scope[i].overlay)
+        .zip(kept)
         .map_init(
-            || shared.reader(),
-            |reader, &i| (i, read_blob(reader, scope[i])),
+            || shared.as_ref().map(SharedReader::reader),
+            |reader, (f, k)| match (k, reader) {
+                (Some(c), _) => (look(&c), None),
+                (None, Some(reader)) if !f.overlay => match read_blob(reader, f) {
+                    Some(c) => (look(&c), reserve(&room, &c).then_some((f.hash, c))),
+                    None => (Seen::Text(None), None),
+                },
+                _ => (Seen::Text(None), None),
+            },
         )
         .collect();
     let mut keep = Vec::new();
-    for (i, c) in blobs {
-        if let Some(c) = &c {
-            keep.push((scope[i].hash, c.clone()));
-        }
-        kept[i] = c;
+    let mut seen = Vec::with_capacity(scope.len());
+    for (s, new) in done {
+        keep.extend(new);
+        seen.push(s);
     }
-    let overlay: Vec<usize> = missing.into_iter().filter(|&i| scope[i].overlay).collect();
-    if !overlay.is_empty() {
+    if let Some(shared) = shared.as_ref().filter(|_| !overlay.is_empty()) {
         let reader = shared.reader();
         let mut files = reader.worktree_files()?;
         for i in overlay {
@@ -518,15 +653,15 @@ fn contents(checkout: &Checkout, texts: &Texts, scope: &[&File]) -> Result<Vec<O
                 Some(bytes) => classify(bytes),
                 None => Content::Large,
             };
-            if clean.hash == f.hash {
-                keep.push((f.hash, c.clone()));
+            seen[i] = look(&c);
+            if clean.hash == f.hash && reserve(&room, &c) {
+                keep.push((f.hash, c));
             }
-            kept[i] = Some(c);
         }
     }
     texts.keep(keep, tick);
     crate::trace::add("kept_bytes", texts.bytes());
-    Ok(kept)
+    Ok(seen)
 }
 
 /// Line `n` (1-based) of `text`, whose lines start at `starts`, without its line break.
@@ -614,7 +749,8 @@ impl Found {
         }
     }
 
-    /// The lines naming what was not listed: files the profile excludes, files skipped.
+    /// The lines naming what was not listed: files the profile excludes, and files skipped
+    /// when nothing was found or the call named one of them.
     fn notes(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.excluded.1 > 0 {
@@ -623,6 +759,9 @@ impl Found {
                 self.excluded.0,
                 files(self.excluded.1)
             ));
+        }
+        if !self.files.is_empty() && !self.named_skipped {
+            return out;
         }
         let mut skipped = Vec::new();
         if self.binary > 0 {
@@ -661,9 +800,11 @@ impl Found {
                 out.is_empty() || room.is_none_or(|r| out.len() + 1 + add <= r)
             };
             let mut shown = 0;
+            // Files with a matching line not shown; nothing is shown after the first cut.
             let mut left = 0;
+            let mut cut = false;
             for f in &self.files {
-                if left > 0 {
+                if cut {
                     left += 1;
                     continue;
                 }
@@ -679,6 +820,7 @@ impl Found {
                 // The path goes with its first line.
                 let first = lines.first().map_or(0, |(l, _)| l.len() + 1);
                 if !fits(&out, head.len() + first) {
+                    cut = true;
                     left += 1;
                     continue;
                 }
@@ -687,21 +829,31 @@ impl Found {
                     shown += f.hits.len();
                     continue;
                 }
+                let mut hits = 0;
                 for (line, hit) in &lines {
                     if !fits(&out, line.len()) {
-                        left += 1;
+                        cut = true;
                         break;
                     }
                     push(&mut out, line);
-                    shown += usize::from(*hit);
+                    hits += usize::from(*hit);
                 }
+                shown += hits;
+                left += usize::from(hits < f.hits.len());
             }
             if shown < total {
-                let why = match (self.all_capped, self.budget) {
-                    (true, Some(b)) => format!(
-                        " (budget all held to {b}, the most an answer over MCP gets; narrow with path or glob)"
-                    ),
-                    (_, Some(b)) => {
+                let why = match (self.held, self.budget) {
+                    (Some(asked), Some(b)) => {
+                        let asked = match asked {
+                            None => "all held to ".to_string(),
+                            Some(a) if a > b => format!("{a} held to "),
+                            Some(_) => String::new(),
+                        };
+                        format!(
+                            " (budget {asked}{b}, the most an answer over MCP gets; narrow with path or glob)"
+                        )
+                    }
+                    (None, Some(b)) => {
                         format!(" (budget {b}; narrow with path or glob, or raise the budget)")
                     }
                     (_, None) => String::new(),
@@ -769,7 +921,7 @@ fn files(n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn re(text: &str) -> Regex {
+    fn re(text: &str) -> Pattern {
         pattern(&Query {
             text: text.into(),
             regex: Some(true),
@@ -778,7 +930,7 @@ mod tests {
         .unwrap()
     }
 
-    fn lines(re: &Regex, text: &str) -> Vec<usize> {
+    fn lines(re: &Pattern, text: &str) -> Vec<usize> {
         hits(re, text.as_bytes()).iter().map(|h| h.line).collect()
     }
 
@@ -884,10 +1036,10 @@ mod tests {
                 ..Query::default()
             })
         };
-        assert!(lit("a.b", None).unwrap().is_match(b"a.b"));
-        assert!(!lit("a.b", None).unwrap().is_match(b"axb"));
-        assert!(!lit("Foo", None).unwrap().is_match(b"foo"));
-        assert!(lit("Foo", Some("insensitive")).unwrap().is_match(b"foo"));
+        assert!(lit("a.b", None).unwrap().re.is_match(b"a.b"));
+        assert!(!lit("a.b", None).unwrap().re.is_match(b"axb"));
+        assert!(!lit("Foo", None).unwrap().re.is_match(b"foo"));
+        assert!(lit("Foo", Some("insensitive")).unwrap().re.is_match(b"foo"));
         assert!(lit("Foo", Some("loud")).is_err());
         assert!(lit("", None).is_err());
         assert!(lit("a\nb", None).is_err());
@@ -961,16 +1113,114 @@ mod tests {
             lines: 0,
         };
         let (a, b) = (f(1), f(2));
-        let (got, tick) = t.get(&[&a, &b]);
+        let (got, tick, _) = t.get(&[&a, &b]);
         assert!(got.iter().all(Option::is_none));
         let big = || Content::Text(Arc::from(vec![b'x'; CACHE_MAX / 2 + 1]));
         t.keep(vec![(a.hash, big())], tick);
         assert_eq!(t.bytes(), CACHE_MAX / 2 + 1);
-        let (_, tick) = t.get(&[&b]);
+        let (_, tick, _) = t.get(&[&b]);
         t.keep(vec![(b.hash, big())], tick);
         // Over the cap: the older one went.
         assert_eq!(t.bytes(), CACHE_MAX / 2 + 1);
-        let (got, _) = t.get(&[&a, &b]);
+        let (got, _, _) = t.get(&[&a, &b]);
         assert!(got[0].is_none() && got[1].is_some());
+    }
+
+    #[test]
+    fn a_regex_that_can_match_a_line_break_is_searched_line_by_line() {
+        // Audit 45 F1: from each line, a search of the whole text ran to the last `;`.
+        let mut text = "    let value = compute(alpha, beta)\n".repeat(19_999);
+        text.push_str("end;\n");
+        let p = re("[^;]*;");
+        assert!(p.by_line);
+        let started = std::time::Instant::now();
+        let h = hits(&p, text.as_bytes());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(h.iter().map(|h| h.line).collect::<Vec<_>>(), [20_000]);
+        assert_eq!(&text[h[0].start..h[0].end], "end;");
+        assert_eq!(lines(&re("(?s)a.*b"), "a\nb\n"), Vec::<usize>::new());
+        assert_eq!(lines(&re("(?s)a.*b"), "x\na b\n"), [2]);
+        assert_eq!(lines(&re(r"a\nb|c"), "a\nb\nc\n"), [3]);
+        assert_eq!(lines(&re(r"\s*"), ""), Vec::<usize>::new());
+        assert_eq!(lines(&re(r"\s*"), "a\n\nb"), [1, 2, 3]);
+        for (text, by_line) in [
+            ("foo", false),
+            (r"\w+\d{4}\b", false),
+            ("^$", false),
+            ("[^x]", true),
+            (r"\s", true),
+            (r"(?-u:[\x00-\xFF])", true),
+            ("a|\n", true),
+        ] {
+            assert_eq!(re(text).by_line, by_line, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_cache_never_holds_more_than_its_cap() {
+        let t = Texts::default();
+        let f = |i: u8| File {
+            path: format!("f{i}"),
+            hash: [i; 20],
+            overlay: false,
+            blob_id: i as i64,
+            kind: "other".into(),
+            indexed: false,
+            lines: 0,
+        };
+        let (a, b, c) = (f(1), f(2), f(3));
+        let big = Content::Text(Arc::from(vec![b'x'; CACHE_MAX / 2 + 1]));
+        let (_, tick, room) = t.get(&[&a, &b, &c]);
+        assert_eq!(room, CACHE_MAX);
+        let room = AtomicUsize::new(room);
+        assert!(reserve(&room, &big) && !reserve(&room, &big));
+        // Handed more than fits, the cache keeps what fits and no more.
+        t.keep(
+            vec![(a.hash, big.clone()), (b.hash, big.clone()), (c.hash, big)],
+            tick,
+        );
+        assert_eq!(t.bytes(), CACHE_MAX / 2 + 1);
+        // A call using `a` has room for the rest of the cap only.
+        let (got, _, room) = t.get(&[&a, &b]);
+        assert!(got[0].is_some() && got[1].is_none());
+        assert_eq!(room, CACHE_MAX / 2 - 1);
+    }
+
+    #[test]
+    fn the_tail_counts_only_files_with_a_line_not_shown() {
+        let m = |path: &str, text: &str| {
+            let text: Arc<[u8]> = Arc::from(text.as_bytes());
+            Matches {
+                path: path.into(),
+                hits: hits(&re("needle"), &text),
+                text,
+            }
+        };
+        let found = Found {
+            text: "needle".into(),
+            regex: false,
+            mode: Mode::Lines,
+            context: 1,
+            // 20 bytes: `a.txt (1)` and `1: needle`, not `2- ctx`.
+            budget: Some(5),
+            held: None,
+            files: vec![m("a.txt", "needle\nctx\n"), m("b.txt", "needle\n")],
+            excluded: (0, 0),
+            binary: 2,
+            large: 0,
+            named_skipped: false,
+            missing: None,
+        };
+        assert_eq!(
+            found.text(),
+            "a.txt (1)\n1: needle\n… 1 more in 1 file (budget 5; narrow with path or glob, \
+             or raise the budget)"
+        );
+        // The skipped files are named when nothing was found or the call named one.
+        let named = Found {
+            named_skipped: true,
+            ..found
+        };
+        assert!(named.text().ends_with("\nskipped 2 binary files"));
     }
 }

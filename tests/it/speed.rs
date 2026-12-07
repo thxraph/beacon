@@ -706,6 +706,15 @@ fn timing_of_occurrences_on_10000_files() {
             json!({"text": r"[a-z]{4}\d{3}\(", "regex": true, "case": "insensitive",
                 "mode": "count"}),
         ),
+        // `\s` can match a line break: each line is searched alone (audit 45 F1).
+        (
+            "regex that can match a line break",
+            json!({"text": r"updateStatus\s*\(", "regex": true}),
+        ),
+        (
+            "regex that can match a line break, no literal",
+            json!({"text": r"[^;]*;", "regex": true, "mode": "count"}),
+        ),
     ];
     for (name, mut params) in cases {
         params["cwd"] = json!(cwd);
