@@ -98,7 +98,7 @@ pub fn tools() -> Value {
     json!({"tools": [
         {
             "name": "locate",
-            "description": "Find code by name or words: ranked pointers path:lines signature [hash].",
+            "description": "Code by name or words: ranked pointers path:lines signature [hash].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -112,7 +112,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "read",
-            "description": "Source of several locate pointers per call (targets), or of a path and a symbol.",
+            "description": "Source of several locate pointers per call (targets), or of a path and symbol.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -126,7 +126,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "note",
-            "description": "Save a decision, a dead end (kept 14 days) or a handoff for this branch.",
+            "description": "Save a decision, dead end (kept 14 days) or handoff for this branch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -149,7 +149,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "impact",
-            "description": "Users of a file or symbol, and the tests to run.",
+            "description": "Users of a file or symbol, and tests to run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"target": {"type": "string"}, "budget": {"type": "integer"}},

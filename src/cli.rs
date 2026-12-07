@@ -68,7 +68,8 @@ pub enum Command {
         /// The text is a regex (Rust regex syntax: no lookaround or backreferences)
         #[arg(long)]
         regex: bool,
-        /// A folder or file of the worktree, repo-relative or absolute
+        /// A folder or file of the worktree, relative to the repo's root (not to the current
+        /// folder) or absolute
         #[arg(long)]
         path: Option<String>,
         /// A glob over repo-relative paths; one without a `/` (`*.ts`) matches file names
