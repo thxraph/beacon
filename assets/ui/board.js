@@ -218,11 +218,13 @@ window.beaconBoard = function (h) {
   const PR = 3.4, PORT = 7, LANE = 8, LANE_MIN = 6, CHAN = 6, ALIGN = 6, GAP_MAX = 160, UNDER_H = 48, BEND = 8, ARROW = 5, EDGE = 12, CEDGE = 3;
   const f1 = (n) => n.toFixed(1);
   // A path through `pts`, square-cornered with rounded bends: a bend takes at most half of each
-  // stretch beside it (all of the first, the last but its arrowhead). A point within 0.5 of the
-  // one before is dropped, and a change under 0.5 is no change of direction (audit 49 WO-1).
+  // stretch beside it (all of the first, the last but its arrowhead). The points are rounded to
+  // 0.1, as they are printed, and a repeat dropped; a change under 0.5 is no change of direction
+  // (audit 49 WO-1, WO-6a).
   const dir = (d) => (Math.abs(d) < 0.5 ? 0 : Math.sign(d));
+  const tenth = (n) => Math.round(n * 10) / 10;
   function rounded(pts) {
-    const p = pts.filter((q, i) => !i || Math.abs(q.x - pts[i - 1].x) >= 0.5 || Math.abs(q.y - pts[i - 1].y) >= 0.5);
+    const p = pts.map((q) => ({ x: tenth(q.x), y: tenth(q.y) })).filter((q, i, all) => !i || q.x !== all[i - 1].x || q.y !== all[i - 1].y);
     let d = 'M' + f1(p[0].x) + ',' + f1(p[0].y);
     for (let i = 1; i < p.length - 1; i++) {
       const a = p[i - 1], q = p[i], b = p[i + 1];
@@ -266,22 +268,27 @@ window.beaconBoard = function (h) {
   // A gap's lanes, in the order sorted, reordered so that a lane entering the gap at the height
   // another leaves it lies left of it: its stretch in ends before the other's stretch out begins,
   // so the two never share a stretch (audit 49 WO-2). Otherwise the sorted order holds; where the
-  // rule goes round in a circle (two lines swapping two heights, which must cross), the first in
-  // the sorted order goes first. A line between two cards of one column leaves leftward, back to
-  // its column, so it is never the one left of which another must lie.
+  // rule goes round in a circle (two lines swapping two heights, which must cross), a lane on the
+  // circle goes first: from the first lane not placed in the sorted order, the walk to each one's
+  // first predecessor not placed comes back to a lane, and that one is placed, so a rule off the
+  // circle is never broken (audit 49 WO-6c). A line between two cards of one column leaves
+  // leftward, back to its column, so it is never the one left of which another must lie.
   function before(segs) {
-    const n = segs.length, after = range(n).map(() => []), deg = new Array(n).fill(0);
+    const n = segs.length, after = range(n).map(() => []), pred = range(n).map(() => []), deg = new Array(n).fill(0);
     const level = (y) => (y === 1e9 ? null : y);
     for (let i = 0; i < n; i++) {
       for (let j = 0; j < n; j++) {
         const a = level(segs[i].yin), b = level(segs[j].yout);
-        if (i !== j && segs[j].role && a !== null && b !== null && Math.abs(a - b) < 0.5) { after[i].push(j); deg[j]++; }
+        if (i !== j && segs[j].role && a !== null && b !== null && Math.abs(a - b) < 0.5) { after[i].push(j); pred[j].push(i); deg[j]++; }
       }
     }
     const done = new Array(n).fill(false), order = [];
     while (order.length < n) {
       let k = deg.findIndex((d, i) => !done[i] && d === 0);
-      if (k < 0) k = done.indexOf(false);
+      if (k < 0) {
+        const seen = new Set();
+        for (k = done.indexOf(false); !seen.has(k); k = pred[k].find((i) => !done[i])) seen.add(k);
+      }
       done[k] = true;
       order.push(segs[k]);
       for (const j of after[k]) deg[j]--;
@@ -367,20 +374,23 @@ window.beaconBoard = function (h) {
     }
     // A line's channel within ALIGN of its height in the column before (or of its port) takes that
     // height when the channel has room there (inside its bounds, CHAN / 2 from its other lines);
-    // under 0.5 away it always does. The last, under 0.5 from the far port, moves to the port's
-    // height with those aligned to it. A line then changes height only where it takes a lane.
+    // under 0.5 away it does when no other line of the channel is within 1 of that height. The
+    // last, under 0.5 from the far port, moves to the port's height with those aligned to it, on
+    // the same condition for each (audit 49 WO-6b). A line changes height only on a lane.
     const fits = (q, y) => (q.ch.kind === 'between' ? y >= q.ch.top + CEDGE && y <= q.ch.bottom - CEDGE : q.ch.kind === 'below' ? y >= q.ch.edge + GY / 2 :
       y <= q.ch.edge - GY / 2) && q.ch.lines.every((o) => o === q || Math.abs(o.y - y) >= CHAN / 2);
+    const clear = (q, y) => q.ch.lines.every((o) => o === q || Math.abs(o.y - y) >= 1);
     for (const line of lines) {
       if (line.shape !== 'fwd' || !line.cross.length) continue;
       let prev = line.p[0].y;
       for (const q of line.cross) {
         const d = Math.abs(q.y - prev);
-        if (d < 0.5 || (d <= ALIGN && fits(q, prev))) q.y = prev;
+        if ((d < 0.5 && clear(q, prev)) || (d <= ALIGN && fits(q, prev))) q.y = prev;
         prev = q.y;
       }
       const end = line.p[1].y, from = prev;
-      if (from !== end && Math.abs(from - end) < 0.5) for (const q of line.cross) if (q.y === from) q.y = end;
+      const moved = line.cross.filter((q) => q.y === from);
+      if (from !== end && Math.abs(from - end) < 0.5 && moved.every((q) => clear(q, end))) for (const q of moved) q.y = end;
     }
     let lowest = -Infinity, highest = Infinity;
     for (const ch of chans.flat()) {

@@ -2229,9 +2229,10 @@ module.exports = [
     },
   },
   {
-    // Decision 0080, Lines (audit 49): the lines of seeded random levels and of the audit's two
+    // Decision 0080, Lines (audit 49): the lines of chosen seeded random levels and of the audit's
     // reproducers (a height change under half a pixel; a line leaving a gap at the height another
-    // enters it) pass through no card, are straight or bend square, share no horizontal stretch,
+    // enters it; lines moved onto one height in a crowded channel; a circle's lane placed off the
+    // circle) pass through no card, are straight or bend square, share no horizontal stretch,
     // cross no strip label, hold no NaN, and come out the same when the level is drawn again.
     name: 'board random levels',
     async run(p, x, h) {
@@ -2239,7 +2240,21 @@ module.exports = [
       await x.open('#graph?repo=' + R + '&level=board');
       await p.waitFor(boardReady, 60000);
       const levels = [['the audit\'s WO-1 level', fixedBoard(10, 3, 8, 'c6>c9 c0>c2 c0>c3 c4>c5 c0>c5 c0>c7 u0>c2 u0>c1 u0>c3 u1>c5 u1>c2 u2>c7 u2>c6 u2>c9 u2>c0 c7>s0 c1>s0 c0>s1 c9>s2 c9>s3 c2>s4 c0>s4 c1>s5 c2>s5 c8>s5 c4>s5 c8>s6 c0>s6 c1>s7')],
-        ['the audit\'s WO-2 level', fixedBoard(3, 2, 2, 'c2>s1 c2>s0 u1>c2 c0>s1 c0>c1 u0>c1')]].concat([1, 2, 3, 4, 5, 6, 8, 9].map((seed) => ['seed ' + seed, randomBoard(seed)]));
+        ['the audit\'s WO-2 level', fixedBoard(3, 2, 2, 'c2>s1 c2>s0 u1>c2 c0>s1 c0>c1 u0>c1')],
+        ['the second look\'s WO-6b level', fixedBoard(37, 0, 2, 'c1>s1 c1>c5 c2>c19 c2>s0 c3>c29 c3>c25 c3>c4 c4>c7 c4>c9 c4>s0 c4>c3 c5>c10 c6>s0 c6>s1 c7>s1 c7>s0 c8>c28 c8>c4 c8>s0 ' +
+          'c9>s1 c9>c16 c10>c28 c10>c23 c10>c29 c12>s0 c12>c11 c13>s1 c15>c22 c15>c7 c15>s1 c16>c6 c16>s0 c16>c7 c16>c14 c16>c27 c19>c10 c23>s0 c23>c18 c24>c21 c24>c20 c24>s1 ' +
+          'c24>c6 c25>c15 c25>c23 c26>c23 c26>c6 c26>c19 c26>c32 c26>c30 c27>c19 c27>s0 c27>c10 c27>s1 c27>c36 c28>s0 c28>c6 c28>c34 c31>s0 c31>c15 c31>s1 c31>c24 c32>c24 ' +
+          'c32>s1 c33>c4 c34>s0 c35>c4 c36>c6 c36>s1 c36>c14 c36>c21')],
+        ['the second look\'s WO-6b and c level', fixedBoard(57, 0, 3, 'c1>s2 c1>c16 c1>c31 c1>s1 c2>s0 c3>c50 c3>s2 c3>c45 c5>c50 c6>c36 c6>c26 c6>c9 c7>s1 c7>c4 c7>c8 ' +
+          'c9>c49 c9>c13 c9>c1 c9>s2 c10>c21 c11>c26 c11>c41 c11>c21 c11>s0 c12>c23 c12>c31 c14>s0 c16>c8 c16>s1 c17>c53 c17>c6 c17>c40 c17>s2 c19>c5 c19>c53 c19>c35 ' +
+          'c20>c39 c20>c12 c20>c47 c20>c1 c20>c29 c21>c28 c21>s0 c21>c24 c21>c34 c22>s2 c23>c24 c23>c52 c24>c27 c24>c30 c25>c32 c25>s1 c25>c54 c25>c9 c25>c46 c26>c13 ' +
+          'c26>c4 c26>s1 c27>s0 c27>c56 c27>s2 c27>c1 c27>c46 c30>c13 c30>c9 c30>c15 c30>c17 c30>c44 c31>c11 c31>s2 c32>c41 c32>c39 c32>s1 c33>c41 c33>c42 c33>c19 c34>s1 ' +
+          'c34>c12 c34>s0 c34>c8 c34>c30 c34>c55 c35>c4 c35>s0 c35>c8 c35>c11 c37>c31 c38>s2 c38>c18 c38>s1 c39>s0 c39>c45 c40>c47 c40>c4 c40>c42 c40>c30 c42>s1 c42>c54 ' +
+          'c42>c33 c42>c25 c42>c41 c42>c29 c43>s1 c43>c54 c43>c49 c43>c9 c44>c35 c44>c24 c46>c41 c46>c24 c46>s0 c48>c49 c48>s1 c48>s2 c48>s0 c48>c31 c49>c6 c49>s0 c50>c36 ' +
+          'c50>c11 c50>s1 c50>c47 c50>c45 c51>s1 c52>c39 c53>c50 c53>c37 c53>s0 c53>c10 c55>c42 c55>s0 c55>c56 c56>c25 c56>c17')]]
+        // Chosen seeds (the audit's 22, 26 and 136 drew sub-pixel slants): a wide range would also
+        // meet lines swapping two heights in one gap, which must share a stretch.
+        .concat([1, 2, 3, 4, 5, 6, 8, 9, 22, 26, 136].map((seed) => ['seed ' + seed, randomBoard(seed)]));
       let n = 0;
       for (const [name, answer] of levels) {
         await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(answer)})`);
