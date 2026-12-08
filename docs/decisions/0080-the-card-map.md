@@ -81,7 +81,7 @@ The daemon's trace of the `huge` repo's first call: `refresh=221.5 modules=81.0 
 
 - The board answers from what `graph.*` already keeps; a level asked again while nothing changed costs the copy of its answer and the comparison with `HEAD`, which every request reads.
 - A LAN peer sees the board with `defines`, counts, names and paths; every `doc` is stripped (`n1_a_lan_peer_gets_no_source_text` has markers in a manifest summary and symbol docs).
-- The board is not the default view in 0.2.9; making it so is a later choice.
+- The board is not the default view in 0.3.0; making it so is a later choice.
 - Wave 1b adds leading comments and READMEs to `doc` (with a cache by content hash), outside packages as pills and cards, semantic zoom below 60%, the import lists on a line, and the test and notes badges; wave D adds Recent work (`stats.recent`), heat and "agents miss this".
 - Lines between a pill and a far card pass under the cards between them.
 
@@ -171,3 +171,7 @@ An audit of wave 1b found one high, one medium and two low findings; the coordin
 ## Wave D (2026-12-08)
 
 Recent work, heat and "agents miss this" (the spec's section 6 and 9.7 to 9.9) are [decision 0081](0081-recent-work.md): the daemon lays `heat`, `missed` and, with `graph.board`'s new `session` parameter, `edited` on the cards beside the notes, on this machine only (`ui::strip_source` nulls them for the LAN), and the bar gets a `Recent work` button.
+
+## The editor link schemes (2026-12-08)
+
+CLAUDE.md keeps the names of other real tools out of source files. Open in editor cannot work without the editors' own link schemes, so `vscode`, `cursor`, `zed` and `idea` are written in `assets/ui/` as data. The user agreed (2026-12-08, answering "may they stay as working data?": "yes"). Settings labels the choices by scheme (`vscode://`, `cursor://`, …), and no label or comment names a product.

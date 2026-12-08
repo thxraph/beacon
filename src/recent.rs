@@ -251,7 +251,7 @@ pub(crate) fn heat_step(rows: u64) -> u8 {
 
 /// The missed files of the repo `repo` (a common dir) in the newest misses report
 /// (`<home>/reports/misses-<date>.json`), as `stats.misses` finds it; none when there is no
-/// report, it cannot be read, or it has no `missed_files` (a report written before 0.2.9). Kept
+/// report, it cannot be read, or it has no `missed_files` (a report written before 0.3.0). Kept
 /// until the newest report's file, time or size changes.
 pub(crate) fn missed(home: &Path, repo: &str) -> Arc<Vec<Missed>> {
     let Some((file, _)) = crate::stats::reports(&home.join("reports"), "misses-", ".json")

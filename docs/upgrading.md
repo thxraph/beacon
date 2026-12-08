@@ -138,9 +138,9 @@ The state file is unchanged, so `beacon upgrade` copies nothing aside; only Type
 - **`beacon misses`' table 2** (whole reads of large indexed files) also counts a whole `cat` after `cd` or variable assignments, and table 6 counts the reads through variables and `| head` as reads of one file, so their figures from this version on are higher than earlier ones for the same work.
 - The occurrences tool was measured again on every logs folder ([decision 0075](decisions/0075-no-occurrences-tool.md), 2026-12-05); it is to be built in a later version.
 
-## From 0.2.8 to 0.2.9
+## From 0.2.8 to 0.3.0
 
-The next build; not installed yet. Nothing to migrate: the state file and the index format are unchanged, so no index rebuilds and `beacon upgrade` copies nothing aside. The address of the page, its token and bookmarks are unchanged.
+Released 2026-12-08. Nothing to migrate: the state file and the index format are unchanged, so no index rebuilds and `beacon upgrade` copies nothing aside. The address of the page, its token and bookmarks are unchanged.
 
 **What agents get.**
 - **A seventh tool, `occurrences`** ([decision 0079](decisions/0079-occurrences-tool.md)), offered in every repo: every line of the caller's worktree holding a text (`regex: true` for a regex), each file's path once with its count, the line's indentation trimmed and at most 160 characters of it around the match; `mode` `files` or `count` for less, `path` and `glob` to narrow it, `case: "insensitive"`, `context` 1 to 3, `budget` 2,000 tokens by default or `all`. It reads the files the index skips (`.json`, `.txt`, files with no extension…) and counts, without listing, matches in files the profile's `exclude.search` matches; it never reads files `never_index` matches, nor counts them. Binary files and files over 4 MB are skipped, and named on a last line when nothing was found or the call's `path` or `glob` names one. The same answer to the same call again is one line for that agent (`again: true` for the whole answer).
