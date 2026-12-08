@@ -3,11 +3,13 @@
 //! symbol graph, `impact` and the `graph.*` answers; what it extracts per blob is its
 //! extractor's (`index::Extracted`). See decision 0041.
 
+mod outside;
 mod php;
 mod python;
 mod rust;
 mod ts;
 
+pub(crate) use outside::Outside;
 pub(crate) use python::STATEMENT as PYTHON_STATEMENT;
 
 use crate::git::Checkout;

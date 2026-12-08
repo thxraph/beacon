@@ -36,7 +36,7 @@ pub(crate) const STATEMENT: &str = "import ";
 /// The top-level modules of the standard library of Python 3.8 and later, sorted (for a binary
 /// search).
 #[rustfmt::skip]
-const STDLIB: &[&str] = &[
+pub(super) const STDLIB: &[&str] = &[
     "abc", "aifc", "antigravity", "argparse", "array", "ast", "asynchat", "asyncio", "asyncore",
     "atexit", "audioop", "base64", "bdb", "binascii", "binhex", "bisect", "builtins", "bz2",
     "cProfile", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop",

@@ -221,6 +221,28 @@ pub fn list(
     ))
 }
 
+/// The notes the card map counts (decision 0080): the repo's decisions of every branch and
+/// `branch`'s dead ends, newest first, expired ones included (the caller drops them by the time
+/// it asks at).
+pub(crate) fn for_board(state: &State, c: &Checkout, branch: &str) -> Result<Vec<Note>> {
+    query(
+        state,
+        "WHERE repo = ?1 AND (kind = 'decision' OR (kind = 'dead-end' AND branch = ?2))
+         ORDER BY time DESC, id DESC",
+        params![c.common_dir, branch],
+    )
+}
+
+/// The largest note id and the count of notes of every repo: what the card map's kept notes
+/// were read at (decision 0080).
+pub(crate) fn stamp(state: &State) -> Result<(i64, i64)> {
+    Ok(state
+        .conn()
+        .query_row("SELECT COALESCE(MAX(id), 0), COUNT(*) FROM note", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?)
+}
+
 /// `note --list --json` (decision 0050): every live note of the repo `name`, newest first,
 /// only those of `r.branch` and written at or after `r.since` when given, at most 500.
 pub fn list_json(state: &State, c: &Checkout, name: &str, r: &Request, now: i64) -> Result<Value> {

@@ -103,3 +103,55 @@ An audit of wave 1a found no high or medium finding and seven low ones; the coor
 - **P5:** at the file level, ties in the fold go by the symbol's name (the later names fold), not by line.
 - **P1** (the editor schemes `vscode`, `cursor`, `zed`, `idea` named in source files) stays as built while the user decides.
 
+
+## Wave 1b (2026-12-08)
+
+The spec's wave 1b (Dashboard artifact 129, version 2: sections 3 and 4, 2.5's semantic zoom, 9.5 and 9.6), and three faults the 1a screenshots showed (Dashboard artifact 132). What was built, and the choices the spec left open:
+
+### Descriptions from the source (section 3)
+
+- **A file's leading comment** (`src/describe.rs`) comes before its first exported symbol's doc: TypeScript and JavaScript, the first `/* … */` block (`/** … */` among them) or `//` run, after a shebang; Rust, `//!` lines (or a `/*! … */` block), plain `//` and `///` runs passed over; Python, the module docstring, after the shebang and `#` lines; PHP, the first `/** … */` after `<?php`, its `//`, `#` and plain `/* */` blocks passed over; Shell, the `#` lines after the shebang. A block holding `copyright`, `license`, `licence`, `spdx`, `eslint`, `@ts-`, `prettier` or `generated` (any case) is passed over and the next tried, up to the first line of code; a Python docstring that holds one gives none. The first paragraph: up to a blank line, or in a doc comment the first `@tag` line. Other languages have none. The spec said `/** … */` for TypeScript; any block comment is taken, since a plain `/* */` file comment is as common and a licence's is passed over by its words; `licence` was added beside `license`.
+- **A README's first paragraph** (`README.md`, `Readme.md` or `readme.md` right in the folder) is a folder card's `doc`, and a module card's when it has no summary, read in the module's first member that is a folder; headings (ATX and setext), images and badges, HTML lines and fences are passed over. The module and folder levels' own `doc` is the same; a `(files in …)` card has none.
+- **Read and kept:** the first 4 KB of the file in the worktree (`std::fs`, not the object database: a file of the view is read through the working tree's copy), whitespace collapsed, cut at 160 characters (`board::one_line`), kept in memory per content hash and reading (a `.ts` and a `.py` of the same content differ), at most 20,000, cleared when full. A file that cannot be read is not kept, so the next request reads it again. They go in `doc`, which `ui::strip_source` already empties for the LAN; `n1_a_lan_peer_gets_no_source_text` has markers in a leading comment and a README too.
+- **`defines` of a module's, folder's and `N more` card** is `largest: a.ts, b.ts`: the footer counts the files, and the 1a screenshots showed the count twice. A level's own `defines` keeps `N files · largest: …`.
+
+### Outside packages (section 4)
+
+- **Where:** `src/imports/outside.rs` (`Outside`), read by `each_resolved` only when its caller passes a miss callback beside the hit: `Graph::build` does, in its one pass over the import edges; `importers_of_gone` does not. The graph keeps `(file, package)` pairs, sorted and without repeats (`Graph::packages_at`), so a package is counted once per importing file.
+- **Rules,** as the spec gives them, with these settled: Rust reads `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` also under `[target.'…']` (a platform's dependencies are declared there), with `[workspace.dependencies]`, of the nearest `Cargo.toml` at or above the file; a leading `::` is dropped. TypeScript and JavaScript: the nearest `package.json` at or above the file; `node:fs` and the like are never a package. Python: the resolver's standard-library list (Python 3.8 and later, a superset of 3.12's top-level names) and any name starting with `_` (`__future__`, `_thread`: 3.12's `sys.stdlib_module_names` has them), rather than a second, embedded copy of 3.12's list; the repo's top-level names are the first segment of every path of the view and the root's `.py` and `.pyi` files. Manifests are read only when the view has files of their language.
+- **Pills:** kind `package`, `open` null, after the modules (or a file's files) on the Uses side (`rank` 3), the most imported first, at most 12 with the others; at the repo level the 12 most imported, joined to the module (or folder) cards by lines. `Pill.defines` (null on the other pills): `imported by N files`, `in M modules` at a repo level with modules. At the file level a package pill counts 1 and has no line, as an import with no resolved use. The page shows a package's details on a click (it opens no level) with ⧉ for `package <name>`, and a package icon.
+
+### Semantic zoom, lines (2.5)
+
+- **Below 60% scale** (the canvas calls the board back after each pan, zoom and fit: `scaled` in graph.js) the board gets `bfar`: a card shows its icon, a 24 px title (its last 15 characters), its badges and its tag; the small title, the folder line, the description, the chips, the footer, the copy button and the search count hide; pills show a 17 px name; the column headings grow. On `big` (40 modules) fitted at 1600×1000 the repo level is at 0.50, its titles about 12 px on the screen; it reads (the page check `board semantic zoom` checks the scale, which parts show, and that zooming past 60% brings the whole cards back).
+- **The counts of a chosen card's lines** sit beside the card or pill at each line's other end, not at the bend: lines leaving one card share their bend's x, so their labels sat side by side ("3 3"). Each line ends at its own card or pill, so no two labels overlap (a page check measures them).
+- **The imports a line carries** (a list on hover) were not built. The answer carries a count per link, not the file pairs; listing them needs up to 10 pairs per link in every kept answer (at the repo level of `big`, about 200 links), which is not "cheap from what the answer already has". Left for a later wave.
+
+### The test badge (9.5)
+
+- **`Card.tests`:** on a code file `{count, files, run}`: the tests `impact <file>` names, by `impact::file_tests`, which calls the same `tests_of` as `impact` with the same symbol graph rule (looked at only for a language whose files may hold test code), its first 20 paths, and `impact`'s `run:` line for them (null without a test command); on a module's, folder's or `N more` card `{count, of}`: its code files with at least one test, of its code files (test files not counted; null with no code file). A test file, a symbol and the file level's `N more` have null. The page: `✓ N tests` (green), `no tests` (amber), `tests M/N`; a click on the badge chooses the card, and the details list the tests and the `run:` line.
+- **Cost:** worked out once per `Graphs` (so per change counter and profile) for every code file of the view, at the first board level asked, and kept in `board::Kept` beside the levels. On the 20,000-file `huge` it takes 72 to 74 ms (`board_tests` in the trace), within the board's 300 ms cold target, so it stays in the answer rather than a separate call.
+
+### The notes badge (9.6)
+
+- **`Card.notes`:** `{decisions, dead_ends, doc: [{kind, text}]}` or null: the notes `note --list` would show for the branch (decisions of every branch, the branch's dead ends), handoffs never, a dead end past its `expires` dropped at the time of the request. A note belongs to a card when one of its pointers (`path`, `path:lines`, `path#symbol`, cut to the path) names a file under the card (the card's cover, as what changed is counted), or its `module` is a module card's module; a symbol card matches none. `doc` holds the first non-blank line of up to 5, newest first, each at most 160 characters; `ui::strip_source` empties `doc` for the LAN, so the LAN gets the counts only (`n1_a_lan_peer_gets_no_source_text` saves a note with a marker and checks the LAN's counts).
+- **Read:** on every request, as what changed is, after the kept level: `<home>/state.db` opened read-only for the request (decision 0030), `MAX(id)` and `COUNT(*)` of `note` asked, and the notes read again only when either moved (the count too, so a deleted note is seen), kept per Beacon home, repo and branch (at most 64, cleared when full). No `state.db` yet, or one that cannot be read: no badge, and the board still answers. `board_notes` in the trace: 0.1 ms.
+- **The page:** `◆ D · E`, the dead ends' count in red; the tooltip and the details give the lines.
+
+### The command
+
+`beacon graph board`'s text adds to a card's figures `N tests`, `no tests` or `tests M/N`, and `N decisions`, `N dead ends`; package pills are listed with the others.
+
+### Measured (wave 1b)
+
+`tests/page/speed/board.js`, a release build, back to back with a build of wave 1a (`91a923f`) on the same home, 2026-12-08:
+
+| Call | 1a, `big` | 1b, `big` | 1a, `huge` | 1b, `huge` |
+| --- | --- | --- | --- | --- |
+| The repo's board, first call of a fresh daemon | 266 ms | 279 ms | 681 to 797 ms | 741 to 810 ms |
+| The repo's board, first call with the graphs kept | 28 ms | 27 ms | 59 to 64 ms | 141 to 142 ms |
+| A module's board, first call with the graphs kept | 13 ms | 24 ms | 44 to 50 ms | 32 to 49 ms |
+| The repo's board, kept, ten calls (median, max) | 12, 14 ms | 11, 12 ms | 21 to 24, 23 to 28 ms | 21 to 23, 22 to 27 ms |
+| From the answer to the board drawn | 106 to 202 ms | 110 to 170 ms | | |
+
+The trace of the first call of a fresh daemon: `big` `refresh=121.9 modules=13.6 symbol_graph=99.5 board_tests=9.5 board=6.2 board_changed=7.9 board_notes=0.1`, total 275 ms; `huge` `refresh=229.6 modules=73.2 symbol_graph=243.3 board_tests=72.7 board=28.7 board_changed=13.2 board_notes=0.1`, total 741 ms (1a, same run: `board=29.6 board_changed=17.9`). The board's own work on a cold `huge` (tests, level, what changed, notes) is about 115 to 125 ms, under the 300 ms target; warm, unchanged from 1a.

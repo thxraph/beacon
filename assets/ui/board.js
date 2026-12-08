@@ -31,7 +31,7 @@ window.beaconBoard = function (h) {
   let current = null;
 
   const tail = (s, n) => (s.length > n ? '…' + s.slice(s.length - n + 1) : s);
-  const KIND_WORD = { module: 'Module', folder: 'Folder', code: 'File', test: 'Test file', symbol: 'Symbol', more: 'More' };
+  const KIND_WORD = { module: 'Module', folder: 'Folder', code: 'File', test: 'Test file', symbol: 'Symbol', more: 'More', package: 'Package' };
   const CHANGE_WORD = { added: 'New', modified: 'Changed' };
   // The text copied for the agent (9.4): a target `read` or `locate` takes, or plain words.
   function copyText(card) {
@@ -39,8 +39,30 @@ window.beaconBoard = function (h) {
     if (card.kind === 'symbol') return card.path + '#' + card.label;
     if (card.kind === 'folder') return card.path ? card.path : null;
     if (card.kind === 'module') return card.open && card.open.module !== undefined ? 'module ' + card.label : null;
+    if (card.kind === 'package') return 'package ' + card.label;
     return null;
   }
+  // The test badge (9.5): a code file's tests impact names, or a group's files with a test.
+  function testBadge(c) {
+    const t = c.tests;
+    if (!t) return null;
+    if (t.of !== undefined) return { cls: 'bt-group', parts: ['tests ' + num(t.count) + '/' + num(t.of)], title: num(t.count) + ' of its ' + plural(t.of, 'code file') + ' have a test impact names' };
+    if (!t.count) return { cls: 'bt-none', parts: ['no tests'], title: 'impact names no test for it' };
+    return { cls: 'bt-some', parts: ['✓ ' + plural(t.count, 'test')], title: plural(t.count, 'test') + ' impact names for it' };
+  }
+  // The notes badge (9.6): decisions and dead ends (red); their first lines on this machine only.
+  function notesBadge(c) {
+    const n = c.notes;
+    if (!n || (!n.decisions && !n.dead_ends)) return null;
+    const words = [n.decisions ? plural(n.decisions, 'decision') : null, n.dead_ends ? plural(n.dead_ends, 'dead end') : null].filter(Boolean).join(' · ');
+    const lines = (n.doc || []).map((d) => (d.kind === 'dead-end' ? 'dead end: ' : 'decision: ') + d.text);
+    const parts = ['◆ '];
+    if (n.decisions) parts.push(num(n.decisions));
+    if (n.decisions && n.dead_ends) parts.push(' · ');
+    if (n.dead_ends) parts.push(sv('tspan', { class: 'bdead' }, num(n.dead_ends)));
+    return { cls: 'bnotes', parts: parts, text: parts.map((p) => (typeof p === 'string' ? p : p.textContent)).join(''), title: [words].concat(lines).join('\n'), words: words, lines: lines };
+  }
+  const badgeText = (b) => b.text || b.parts.join('');
   // A kind's icon, 14 px, drawn at (x, y).
   const ICONS = {
     module: 'M2 4.5 L7 2 L12 4.5 V9.5 L7 12 L2 9.5 Z M2 4.5 L7 7 L12 4.5 M7 7 V12',
@@ -49,6 +71,7 @@ window.beaconBoard = function (h) {
     test: 'M5 1.5 H9 M6 1.5 V5.5 L2.5 12 H11.5 L8 5.5 V1.5',
     symbol: 'M5 2 Q3 2 3 4 V6 Q3 7 2 7 Q3 7 3 8 V10 Q3 12 5 12 M9 2 Q11 2 11 4 V6 Q11 7 12 7 Q11 7 11 8 V10 Q11 12 9 12',
     more: 'M3 7 H3.5 M7 7 H7.5 M11 7 H11.5',
+    package: 'M1.5 2 H12.5 V4.5 H1.5 Z M2.5 4.5 V12 H11.5 V4.5 M5.5 7 H8.5',
   };
   const icon = (kind, x, y) => sv('path', { class: 'bicon bi-' + kind, d: ICONS[kind] || ICONS.code, transform: 'translate(' + x + ',' + y + ')' });
   // A line's width by its count: three widths.
@@ -159,25 +182,26 @@ window.beaconBoard = function (h) {
   }
 
   // A line from (x1, y1) leaving right to (x2, y2) arriving from the left: square corners with
-  // rounded bends; one that runs right to left goes round under both ends.
+  // rounded bends; one that runs right to left goes round under both ends. `ex`, `ey`: where it
+  // ends; `back`: it arrives from the right (two cards of one column).
   function route(x1, y1, x2, y2, under) {
     const r = 8;
     // Two cards of one column: out of the right side and back into it, round a bend to the right.
     if (Math.abs(x2 - x1 + CW + 2) < 1) {
       const x = x1 + 22, s = y2 > y1 ? 1 : -1, rr = Math.min(r, Math.abs(y2 - y1) / 2);
       return { d: 'M' + x1 + ',' + y1 + ' H' + (x - rr) + ' Q' + x + ',' + y1 + ' ' + x + ',' + (y1 + s * rr) + ' V' + (y2 - s * rr) +
-        ' Q' + x + ',' + y2 + ' ' + (x - rr) + ',' + y2 + ' H' + (x1 + 2), bx: x, by: (y1 + y2) / 2 };
+        ' Q' + x + ',' + y2 + ' ' + (x - rr) + ',' + y2 + ' H' + (x1 + 2), ex: x1 + 2, ey: y2, back: true };
     }
     if (x2 - x1 >= 2 * r + 12) {
-      if (Math.abs(y2 - y1) < 1) return { d: 'M' + x1 + ',' + y1 + ' H' + x2, bx: (x1 + x2) / 2, by: y1 };
+      if (Math.abs(y2 - y1) < 1) return { d: 'M' + x1 + ',' + y1 + ' H' + x2, ex: x2, ey: y1 };
       const mx = Math.round((x1 + x2) / 2), s = y2 > y1 ? 1 : -1, rr = Math.min(r, Math.abs(y2 - y1) / 2);
       return { d: 'M' + x1 + ',' + y1 + ' H' + (mx - rr) + ' Q' + mx + ',' + y1 + ' ' + mx + ',' + (y1 + s * rr) + ' V' + (y2 - s * rr) +
-        ' Q' + mx + ',' + y2 + ' ' + (mx + rr) + ',' + y2 + ' H' + x2, bx: mx, by: (y1 + y2) / 2 };
+        ' Q' + mx + ',' + y2 + ' ' + (mx + rr) + ',' + y2 + ' H' + x2, ex: x2, ey: y2 };
     }
     const d = 18, lane = under;
     return { d: 'M' + x1 + ',' + y1 + ' H' + (x1 + d - r) + ' Q' + (x1 + d) + ',' + y1 + ' ' + (x1 + d) + ',' + (y1 + r) + ' V' + (lane - r) +
       ' Q' + (x1 + d) + ',' + lane + ' ' + (x1 + d - r) + ',' + lane + ' H' + (x2 - d + r) + ' Q' + (x2 - d) + ',' + lane + ' ' + (x2 - d) + ',' + (lane - r) +
-      ' V' + (y2 + (y2 < lane ? r : -r)) + ' Q' + (x2 - d) + ',' + y2 + ' ' + (x2 - d + r) + ',' + y2 + ' H' + x2, bx: (x1 + x2) / 2, by: lane };
+      ' V' + (y2 + (y2 < lane ? r : -r)) + ' Q' + (x2 - d) + ',' + y2 + ' ' + (x2 - d + r) + ',' + y2 + ' H' + x2, ex: x2, ey: y2 };
   }
 
   // ---- one level ----
@@ -237,16 +261,34 @@ window.beaconBoard = function (h) {
       const goIn = card.open ? () => ctx.goBoard(card.open) : card.kind === 'symbol' ? () => ctx.goSymbol(card.target) : null;
       const front = card.front && card.front.length ? el('p', { class: 'bfront-line' }, el('span', { class: 'label', text: 'Front door' }), ' ',
         card.front.map((f) => f.name + ' (' + num(f.uses) + ')').join(', ')) : null;
+      // The tests impact names and its run: line (9.5); the notes, their lines on this machine (9.6).
+      const t = card.tests;
+      const tests = !t ? null : t.of !== undefined ? el('p', { class: 'facts', text: 'Tests: ' + num(t.count) + ' of its ' + plural(t.of, 'code file') + ' have a test' }) :
+        el('div', { class: 'btests' }, el('p', { class: 'facts', text: t.count ? 'Tests impact names (' + num(t.count) + '):' : 'impact names no test for it' }),
+          t.files && t.files.length ? el('ul', { class: 'blist' }, t.files.map((f) => el('li', { class: 'mono', text: f }))) : null,
+          t.files && t.count > t.files.length ? el('p', { class: 'small muted', text: '… ' + num(t.count - t.files.length) + ' more' }) : null,
+          t.run ? el('pre', { class: 'brun', text: t.run }) : null);
+      const nb = notesBadge(card);
+      const notes = nb ? el('div', { class: 'bnotes-list' }, el('p', { class: 'facts', text: 'Notes: ' + nb.words }),
+        nb.lines.length ? el('ul', { class: 'blist' }, nb.lines.map((l) => el('li', { text: l }))) : null) : null;
       detail.replaceChildren(pinCard(KIND_WORD[card.kind] || card.kind, card.label,
         card.path || card.sub ? el('p', { class: 'path', text: card.kind === 'symbol' ? card.path + ':' + card.line : card.path || card.sub }) : null,
         card.doc ? el('p', { class: 'bdoc', text: card.doc }) : null,
         el('p', { class: 'secondary', text: card.defines }),
         el('p', { class: 'facts', text: figures(card) + (tagText(card) ? ' · ' + tagText(card) : '') }),
-        front,
+        front, tests, notes,
         el('div', { class: 'row' }, goIn ? el('button', { type: 'button', class: 'primary', text: card.kind === 'symbol' ? 'Open symbol' : 'Go in', onclick: goIn }) : null,
           copyButton(copyText(card))),
         editorRow(card.kind === 'code' || card.kind === 'test' || card.kind === 'symbol' ? card.path : null, card.line || 1),
         copyBox));
+    }
+    // An outside package's details (section 4): it opens no level.
+    function pillDetails(p) {
+      if (chosen >= 0) { chosen = -1; lit(); }
+      copyBox.replaceChildren();
+      detail.replaceChildren(pinCard('Package', p.label, el('p', { class: 'secondary', text: p.defines || plural(p.count, 'import') }),
+        el('p', { class: 'small muted', text: 'An outside package the repo\'s manifest declares.' }),
+        el('div', { class: 'row' }, copyButton(copyText(p))), copyBox));
     }
 
     const legend = [el('span', { class: 'gmeta', text: 'Lines: imports, importer to imported; three widths by count' }),
@@ -254,7 +296,9 @@ window.beaconBoard = function (h) {
     const help = 'Cards in the middle are what this level holds; pills on the left import into them, pills on the right are imported by them. ' +
       'A line joins two cards an import joins; between cards only those of the card under the pointer or chosen are drawn, unless Lines is on. ' +
       'A click chooses a card, a double click or Enter goes in, Backspace goes up; Escape or a click on the empty board clears the choice. ' +
-      'Drag to pan, the wheel zooms; the arrow keys move between cards, 0 fits, F fills the window, / searches.';
+      'Drag to pan, the wheel zooms; zoomed out below 60%, the cards show their titles larger and leave out their descriptions and figures. ' +
+      'The arrow keys move between cards, 0 fits, F fills the window, / searches. ' +
+      '✓ counts the tests impact names for a file (tests M/N: a folder\'s files with a test); ◆ counts the decisions and dead ends (red) noted about it.';
     const drawn = drawing(c, legend, help);
     columns(ctx.body, drawn, side([detail],
       listSection(c, { title: 'Inside', sorts: [['As drawn', null], h.BY_NAME], none: 'Nothing.',
@@ -263,7 +307,8 @@ window.beaconBoard = function (h) {
       listSection(c, { title: 'Used by', none: 'Nothing here imports into it.', total: v.used_by.length + v.used_by_more, what: 'importers',
         items: v.used_by.map((p) => ({ key: 'b:' + p.id, text: p.label, meta: plural(p.count, 'import') + ' into it', go: p.open ? () => ctx.goBoard(p.open) : null })) }),
       listSection(c, { title: 'Uses', none: 'It imports nothing here.', total: v.uses.length + v.uses_more, what: 'imports',
-        items: v.uses.map((p) => ({ key: 'b:' + p.id, text: p.label, meta: plural(p.count, 'import') + ' from it', go: p.open ? () => ctx.goBoard(p.open) : null })) })));
+        items: v.uses.map((p) => ({ key: 'b:' + p.id, text: p.label, meta: p.kind === 'package' ? 'package · ' + (p.defines || plural(p.count, 'import')) : plural(p.count, 'import') + ' from it',
+          go: p.open ? () => ctx.goBoard(p.open) : p.kind === 'package' ? () => pillDetails(p) : null })) })));
     const bLines = el('button', { type: 'button', text: 'Lines', title: 'Draw every line between cards, not only those of the card under the pointer or chosen' });
     const bTags = el('button', { type: 'button', text: 'Changed', title: 'Show what changed against HEAD on the cards' });
     const apply = () => {
@@ -313,7 +358,7 @@ window.beaconBoard = function (h) {
         const path = sv('path', { class: 'edge bline' + (inner ? ' binner' : ''), d: r.d, 'stroke-width': width(l.count).toFixed(1) });
         const hit = sv('path', { class: 'bhitline', d: r.d }, svTitle(words));
         const g = sv('g', { class: 'blink' + (inner ? ' binner' : ''), 'data-from': l.from, 'data-to': l.to }, path, hit);
-        lineEls.push({ g: g, ends: ends, count: l.count, bx: r.bx, by: r.by });
+        lineEls.push({ g: g, ends: ends, count: l.count, a: a, e: r });
         lines.push(g);
       }
       // The cards.
@@ -325,15 +370,30 @@ window.beaconBoard = function (h) {
           sv('rect', { class: 'bring', x: -3, y: -3, width: CW + 6, height: CH + 6 }),
           icon(card.kind, 10, 10),
           sv('text', { class: 'btitle', x: 30, y: 21 }, tail(card.label, 27)),
+          // Below 60% scale (semantic zoom) only this larger title shows, with the badges and tags.
+          sv('text', { class: 'btitlez', x: 30, y: 48 }, tail(card.label, 15)),
           card.sub ? sv('text', { class: 'bsub', x: 30, y: 36 }, tail(card.sub, 30)) : null,
           sv('text', { class: 'bdesc' + (card.doc ? ' isdoc' : ''), x: 10, y: 55 }, clip(card.doc || card.defines, 37)),
           sv('text', { class: 'bfoot', x: 10, y: CH - 9 }, clip(figures(card), 30)),
           sv('text', { class: 'bmatch', x: 10, y: CH - 9 }, ''));
+        // The test and notes badges, right of the front door; a click chooses the card, whose
+        // details list the tests and the notes.
+        let right = CW - 10;
+        for (const b of [notesBadge(card), testBadge(card)].filter(Boolean)) {
+          const w = badgeText(b).length * 6.2 + 10;
+          right -= w;
+          const bg = sv('g', { class: 'bbadge ' + b.cls, transform: 'translate(' + right.toFixed(1) + ',63)' }, svTitle(b.title),
+            sv('rect', { width: w.toFixed(1), height: 15 }), sv('text', { x: 5, y: 11 }, b.parts));
+          bg.addEventListener('click', (e) => { e.stopPropagation(); choose(i); });
+          bg.addEventListener('dblclick', (e) => e.stopPropagation());
+          g.append(bg);
+          right -= 5;
+        }
         // The front door: up to three chips.
         let cx = 10;
         for (const f of card.front || []) {
           const t = clip(f.name, 16) + ' ' + num(f.uses), w = t.length * 6.2 + 10;
-          if (cx + w > CW - 10) break;
+          if (cx + w > right) break;
           g.append(sv('g', { class: 'bchip', transform: 'translate(' + cx + ',63)' }, svTitle(f.name + ': ' + plural(f.uses, 'use') + ' from outside'),
             sv('rect', { width: w.toFixed(1), height: 15 }), sv('text', { x: 5, y: 11 }, t)));
           cx += w + 5;
@@ -366,11 +426,13 @@ window.beaconBoard = function (h) {
         pillsOf[side].forEach((p, k) => {
           const at = lay[side].pos[k];
           const g = sv('g', { class: 'node bpill k-' + p.kind, transform: 'translate(' + at.x + ',' + at.y.toFixed(1) + ')', 'data-id': p.id },
-            svTitle(p.label + ': ' + plural(p.count, 'import') + (side === 'used_by' ? ' into it' : ' from it')),
+            svTitle(p.label + ': ' + (p.defines || plural(p.count, 'import') + (side === 'used_by' ? ' into it' : ' from it'))),
             sv('rect', { class: 'shape', width: PW, height: PH }), icon(p.kind, 8, 8),
-            sv('text', { class: 'bplabel', x: 28, y: 19 }, tail(p.label, 19)), sv('text', { class: 'bpcount', x: PW - 10, y: 19, 'text-anchor': 'end' }, num(p.count)));
-          const go = p.open ? () => ctx.goBoard(p.open) : () => {};
-          c.interactive(g, (side === 'used_by' ? 'imports into it: ' : 'imported by it: ') + p.label + ', ' + plural(p.count, 'import'), go, go, 'b:' + p.id);
+            sv('text', { class: 'bplabel', x: 28, y: 19 }, tail(p.label, 19)), sv('text', { class: 'bplabelz', x: 28, y: 22 }, tail(p.label, 11)),
+            sv('text', { class: 'bpcount', x: PW - 10, y: 19, 'text-anchor': 'end' }, num(p.count)));
+          // A package opens no level: its pill shows its details, with the text to copy.
+          const go = p.open ? () => ctx.goBoard(p.open) : p.kind === 'package' ? () => pillDetails(p) : () => {};
+          c.interactive(g, (side === 'used_by' ? 'imports into it: ' : 'imported by it: ') + p.label + ', ' + (p.defines || plural(p.count, 'import')), go, go, 'b:' + p.id);
           pillEls[side].push(g);
           pillGs.push(g);
         });
@@ -399,8 +461,11 @@ window.beaconBoard = function (h) {
         for (const line of lineEls) {
           if (!touches(line, chosen)) continue;
           for (const e of line.ends) linked.add(e);
-          const t = num(line.count), w = t.length * 6.5 + 8;
-          labelsLayer.append(sv('g', { transform: 'translate(' + (line.bx - w / 2).toFixed(1) + ',' + (line.by - 8).toFixed(1) + ')' },
+          // The count sits at the line's other end, beside the card or pill it reaches: lines
+          // that share a bend leave it at their own heights, so no two labels overlap.
+          const t = num(line.count), w = t.length * 6.5 + 8, far = line.ends[0] === chosen;
+          const x = far ? (line.e.back ? line.e.ex + 2 : line.e.ex - 4 - w) : line.a.x + 6, y = far ? line.e.ey : line.a.y;
+          labelsLayer.append(sv('g', { transform: 'translate(' + x.toFixed(1) + ',' + (y - 8).toFixed(1) + ')' },
             sv('rect', { width: w.toFixed(1), height: 16 }), sv('text', { x: (w / 2).toFixed(1), y: 12, 'text-anchor': 'middle' }, t)));
         }
       }
@@ -480,6 +545,8 @@ window.beaconBoard = function (h) {
     detail.replaceChildren(levelCard());
     c.paint(draw, true);
     c.followSize();
+    // Semantic zoom (2.5): below 60% scale, descriptions and footers hide and titles grow.
+    c.scaled((k) => c.svg.classList.toggle('bfar', k < 0.6));
   }
 
   return { show: show, current: () => (current && current.owner.isConnected ? current : null), layout: layout };
