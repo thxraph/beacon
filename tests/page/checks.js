@@ -69,22 +69,77 @@ const boardCards = `[...document.querySelectorAll('.gsvg.board .bcard')].map((g)
 const portUnderLabel = `(() => { const box = (n) => n.getBoundingClientRect(), labels = [...document.querySelectorAll('.gsvg.board .bcounts rect')].map(box);
   return [...document.querySelectorAll('.gsvg.board .bport')].filter((n) => n.getClientRects().length > 0).map(box)
     .some((q) => labels.some((l) => q.left < l.right && l.left < q.right && q.top < l.bottom && l.top < q.bottom)); })()`;
-// The board's lines (decision 0080, Lines) sampled every 2 units along their paths, and the
-// points that lie inside a card (its edges, where the ports are, excepted).
-const passThrough = `(() => { const boxes = [...document.querySelectorAll('.gsvg.board .bcard')].map((g) => { const t = /translate\\(([-\\d.]+),([-\\d.]+)\\)/.exec(g.getAttribute('transform'));
+// The geometry of the board's lines (decision 0080, Lines; audit 49): `inside`, lines with a point
+// inside a card (sampled every 2 units, a card's edges, where the ports are, excepted); `slanted`,
+// straight pieces neither horizontal nor vertical; `shared`, two lines' horizontal pieces at one
+// height overlapping by more than 1 unit; `label`, horizontal pieces across the strip's label; `nan`,
+// paths holding NaN or Infinity.
+const boardGeometry = `(() => { const boxes = [...document.querySelectorAll('.gsvg.board .bcard')].map((g) => { const t = /translate\\(([-\\d.]+),([-\\d.]+)\\)/.exec(g.getAttribute('transform'));
     return [+t[1], +t[2], +t[1] + +g.querySelector('.shape').getAttribute('width'), +t[2] + +g.querySelector('.shape').getAttribute('height'), g.dataset.id]; });
-  const paths = [...document.querySelectorAll('.gsvg.board .blink .bline')], inside = [];
-  let samples = 0;
-  for (const q of paths) {
+  const paths = [...document.querySelectorAll('.gsvg.board .blink .bline')], out = { lines: paths.length, samples: 0, inside: [], slanted: [], shared: [], label: [], nan: 0 }, flats = [];
+  const strip = [...document.querySelectorAll('.gsvg.board text.dim')].find((t) => t.textContent.startsWith('no line to another card'));
+  const sb = strip ? strip.getBBox() : null;
+  paths.forEach((q, i) => {
+    const d = q.getAttribute('d'), name = q.parentNode.dataset.from + '>' + q.parentNode.dataset.to;
+    if (/NaN|Infinity/.test(d)) out.nan++;
+    let cur = null;
+    for (const m of d.matchAll(/([MLQ])([^MLQ]*)/g)) {
+      const v = m[2].trim().split(/[ ,]+/).map(Number);
+      if (m[1] === 'L') {
+        const [x, y] = v;
+        if (Math.abs(x - cur[0]) > 0.05 && Math.abs(y - cur[1]) > 0.05) out.slanted.push(name + ' ' + cur.join(',') + ' to ' + x + ',' + y);
+        else if (Math.abs(x - cur[0]) > 0.05) {
+          const f = [i, y, Math.min(x, cur[0]), Math.max(x, cur[0]), name];
+          flats.push(f);
+          if (sb && y >= sb.y && y <= sb.y + sb.height && f[2] < sb.x + sb.width && f[3] > sb.x) out.label.push(name);
+        }
+      }
+      cur = m[1] === 'Q' ? v.slice(2) : v;
+    }
     const len = q.getTotalLength();
-    for (let d = 0; d <= len; d += 2) {
-      const pt = q.getPointAtLength(d);
-      samples++;
+    for (let k = 0; k <= len; k += 2) {
+      const pt = q.getPointAtLength(k);
+      out.samples++;
       const b = boxes.find((r) => pt.x > r[0] + 0.5 && pt.x < r[2] - 0.5 && pt.y > r[1] + 0.5 && pt.y < r[3] - 0.5);
-      if (b) { inside.push(q.parentNode.dataset.from + '>' + q.parentNode.dataset.to + ' in ' + b[4]); break; }
+      if (b) { out.inside.push(name + ' in ' + b[4]); break; }
+    }
+  });
+  for (let a = 0; a < flats.length; a++) {
+    for (let b = a + 1; b < flats.length; b++) {
+      const p = flats[a], q = flats[b];
+      if (p[0] !== q[0] && Math.abs(p[1] - q[1]) < 0.25 && Math.min(p[3], q[3]) - Math.max(p[2], q[2]) > 1) out.shared.push(p[4] + ' and ' + q[4] + ' at ' + p[1]);
     }
   }
-  return { lines: paths.length, samples: samples, inside: inside }; })()`;
+  return out; })()`;
+// A module level of `n` code cards c0…, `u` Used by and `s` Uses module pills, and `links` as
+// `from>to` words (each counted once), as `graph.board` answers it.
+function fixedBoard(n, u, s, links) {
+  const pill = (id) => ({ id: id, kind: 'module', label: 'm' + id, count: 1, open: { module: 'm' + id }, defines: null, tests_only: false });
+  return { worktree: 'C:/w', level: 'module', title: 'core', doc: null, defines: n + ' files', module: 'core', folder: null, direct: false, file: null, with_modules: true,
+    inside: Array.from({ length: n }, (_, i) => ({ id: 'c' + i, kind: 'code', label: 'f' + i + '.ts', sub: 'src/core', doc: null, defines: 'defines X', files: null, symbols: 1,
+      lines: 10, change: null, changed: null, open: { file: 'src/core/f' + i + '.ts' }, path: 'src/core/f' + i + '.ts', line: 1, front: [], tests: null, tests_only: false, notes: null })),
+    used_by: Array.from({ length: u }, (_, i) => pill('u' + i)), uses: Array.from({ length: s }, (_, i) => pill('s' + i)),
+    inside_more: 0, used_by_more: 0, uses_more: 0, folded: [], changed: { added: 0, modified: 0, deleted: 0 },
+    links: links.split(' ').filter(Boolean).map((w) => ({ from: w.split('>')[0], to: w.split('>')[1], count: 1 })) };
+}
+// A random module level from `seed` (mulberry32): 1 to 30 cards, 0 to 8 pills a side, about two
+// links a card (to cards, some back, and to Uses pills), a few from each Used by pill.
+function randomBoard(seed) {
+  let t = seed >>> 0;
+  const rnd = () => { t = (t + 0x6D2B79F5) >>> 0; let r = Math.imul(t ^ (t >>> 15), 1 | t); r ^= r + Math.imul(r ^ (r >>> 7), 61 | r); return ((r ^ (r >>> 14)) >>> 0) / 4294967296; };
+  const n = 1 + Math.floor(rnd() * 30), u = Math.floor(rnd() * 9), s = Math.floor(rnd() * 9), links = new Set();
+  for (let i = 0; i < n; i++) {
+    for (let k = Math.floor(rnd() * 4); k > 0; k--) {
+      const to = s && rnd() < 0.3 ? 's' + Math.floor(rnd() * s) : 'c' + Math.floor(rnd() * n);
+      if (to !== 'c' + i) links.add('c' + i + '>' + to);
+    }
+  }
+  for (let i = 0; i < u; i++) for (let k = 1 + Math.floor(rnd() * 4); k > 0; k--) links.add('u' + i + '>c' + Math.floor(rnd() * n));
+  return fixedBoard(n, u, s, [...links].join(' '));
+}
+// Whether the board's geometry (above) is clean.
+const cleanLines = (g) => g.lines > 0 && !g.inside.length && !g.slanted.length && !g.shared.length && !g.label.length && !g.nan;
+const short = (g) => JSON.stringify({ lines: g.lines, samples: g.samples, inside: g.inside.slice(0, 3), slanted: g.slanted.slice(0, 3), shared: g.shared.slice(0, 3), label: g.label.slice(0, 3), nan: g.nan });
 // A press of the left button `n` times (a double click with 2) at the middle of the card labelled `label`.
 async function clickCard(p, label, n) {
   const c = (await p.eval(boardCards)).find((q) => q.label === label);
@@ -2094,7 +2149,7 @@ module.exports = [
       l = await lines();
       const accent = await p.eval(`getComputedStyle(document.querySelector('.legend .bkey.lk-on')).stroke`);
       const mine = Object.entries(l).filter(([k]) => k.split('>').includes('c0'));
-      const top = await p.eval(`(() => { const last = (sel, n) => [...document.querySelector(sel).parentNode.children].slice(-n);
+      const top = await p.eval(`(() => { const last = (sel, n) => [...document.querySelectorAll(sel)].slice(-n);
         const n = document.querySelectorAll('.gsvg.board .blink.on').length;
         return { n: n, lines: last('.gsvg.board .blink', n).every((g) => g.classList.contains('on')), ports: last('.gsvg.board .bports', n).every((g) => g.classList.contains('on')),
           portStroke: [...new Set([...document.querySelectorAll('.gsvg.board .bports.on .bport')].map((c) => getComputedStyle(c).stroke))] }; })()`);
@@ -2128,8 +2183,8 @@ module.exports = [
         if (await p.eval(`[...document.querySelectorAll('.gbar button')].find((b) => b.textContent === 'Lines').getAttribute('aria-pressed') === 'false'`)) {
           await x.click('.gbar button', 'Lines');
         }
-        const c = await p.eval(passThrough);
-        ok(c.lines > 0 && c.inside.length === 0, level + ': ' + c.lines + ' lines, ' + c.samples + ' points along them, none inside a card: ' + JSON.stringify(c.inside.slice(0, 3)));
+        const g = await p.eval(boardGeometry);
+        ok(cleanLines(g), level + ': no line inside a card, slanted or sharing a stretch: ' + short(g));
       }
       const crowd = await p.eval(`(() => {
         const cols = [...new Set([...document.querySelectorAll('.gsvg.board .bcard')].map((g) => +/translate\\(([-\\d.]+),/.exec(g.getAttribute('transform'))[1]))].sort((a, b) => a - b);
@@ -2165,8 +2220,38 @@ module.exports = [
       await x.click('.gbar button', 'Lines');
       await p.eval(`document.querySelector('.gsvg.board .bcard[data-id="${s.most}"]').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))`);
       await sleep(200);
+      // Ports hide below 60% (the module fits at about 56%): zoom in until they show (audit 49 WO-3).
+      for (let k = 0; k < 6 && await p.eval(`document.querySelector('.gsvg.board').classList.contains('bfar')`); k++) await x.click('.gtools button', '+');
+      await sleep(150);
+      const shownPorts = await p.eval(`[...document.querySelectorAll('.gsvg.board .bport')].filter((n) => n.getClientRects().length > 0).length`);
       const labels = await p.eval(`document.querySelectorAll('.gsvg.board .bcounts g').length`);
-      ok(labels > 3 && !(await p.eval(portUnderLabel)), 'the counts of ' + s.most + ' (' + labels + ') sit over no port');
+      ok(shownPorts > 3 && labels > 3 && !(await p.eval(portUnderLabel)), 'the counts of ' + s.most + ' (' + labels + ') sit over none of the ' + shownPorts + ' ports shown');
+    },
+  },
+  {
+    // Decision 0080, Lines (audit 49): the lines of seeded random levels and of the audit's two
+    // reproducers (a height change under half a pixel; a line leaving a gap at the height another
+    // enters it) pass through no card, are straight or bend square, share no horizontal stretch,
+    // cross no strip label, hold no NaN, and come out the same when the level is drawn again.
+    name: 'board random levels',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      const levels = [['the audit\'s WO-1 level', fixedBoard(10, 3, 8, 'c6>c9 c0>c2 c0>c3 c4>c5 c0>c5 c0>c7 u0>c2 u0>c1 u0>c3 u1>c5 u1>c2 u2>c7 u2>c6 u2>c9 u2>c0 c7>s0 c1>s0 c0>s1 c9>s2 c9>s3 c2>s4 c0>s4 c1>s5 c2>s5 c8>s5 c4>s5 c8>s6 c0>s6 c1>s7')],
+        ['the audit\'s WO-2 level', fixedBoard(3, 2, 2, 'c2>s1 c2>s0 u1>c2 c0>s1 c0>c1 u0>c1')]].concat([1, 2, 3, 4, 5, 6, 8, 9].map((seed) => ['seed ' + seed, randomBoard(seed)]));
+      let n = 0;
+      for (const [name, answer] of levels) {
+        await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(answer)})`);
+        const paths = async () => {
+          await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&again=' + (n++));
+          if (await p.eval(`[...document.querySelectorAll('.gbar button')].find((b) => b.textContent === 'Lines').getAttribute('aria-pressed') === 'false'`)) await x.click('.gbar button', 'Lines');
+          return p.eval(`[...document.querySelectorAll('.gsvg.board .bline')].map((q) => q.parentNode.dataset.from + '>' + q.parentNode.dataset.to + ' ' + q.getAttribute('d')).sort().join(';')`);
+        };
+        const first = await paths(), g = await p.eval(boardGeometry), again = await paths();
+        ok(cleanLines(g) && first === again, name + ' (' + answer.inside.length + ' cards, ' + answer.links.length + ' links): ' + short(g) + (first === again ? '' : ', drawn differently the second time'));
+      }
+      await p.eval(`delete window.__stub['graph.board']`);
     },
   },
   {
