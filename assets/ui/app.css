@@ -35,6 +35,11 @@
   --purple-soft: #221a33;
   --heat-1: #6b5a33;
   --heat-2: #a07a35;
+  /* The board's lines by kind (decision 0080, Lines); the chosen card's take --link. */
+  --line-import: #6f7980;
+  --line-test: #cfa443;
+  --line-package: #3fb6aa;
+  --line-use: var(--purple);
   --info-soft: #132034;
   --edge: #4a545b;
   --sent: #3f86de;
@@ -541,12 +546,29 @@ pre.gsig { white-space: pre-wrap; overflow-wrap: anywhere; }
 .gsvg.board .bpill.linked .shape { stroke: var(--accent); stroke-width: 1.5; }
 .gsvg.board .bplabel { fill: var(--text); font-size: 11px; }
 .gsvg.board .bpcount { fill: var(--muted); font-size: 10.5px; }
-.gsvg.board .bline { fill: none; opacity: 0.55; }
-.gsvg.board .blink.on .bline { opacity: 1; stroke: var(--link); marker-end: url(#g-arrow-on); }
-.gsvg.board:not(.lines-all) .blink.binner:not(.on) { display: none; }
+/* Lines by kind, each its colour in --lc: the line, its arrowhead, its ports and its legend key.
+   The hovered or chosen card's are --link, drawn over the others (board.js). */
+.lk-import { --lc: var(--line-import); }
+.lk-test { --lc: var(--line-test); }
+.lk-package { --lc: var(--line-package); }
+.lk-use { --lc: var(--line-use); }
+.lk-on, .gsvg.board .blink.on, .gsvg.board .bports.on { --lc: var(--link); }
+.gkey .bkey { fill: none; stroke: var(--lc); stroke-width: 2; }
+.gsvg.board .bline { fill: none; stroke: var(--lc); opacity: 0.7; }
+.gsvg.board .lk-import .bline { marker-end: url(#b-arrow-import); }
+.gsvg.board .lk-test .bline { marker-end: url(#b-arrow-test); }
+.gsvg.board .lk-package .bline { marker-end: url(#b-arrow-package); }
+.gsvg.board .lk-use .bline { marker-end: url(#b-arrow-use); }
+.gsvg.board .blink.on .bline { opacity: 1; marker-end: url(#g-arrow-on); }
+.gsvg.board .bmk { fill: var(--lc); }
+/* A port: a hollow dot over the cards where a line meets a card's or pill's side. */
+.gsvg.board .bports { pointer-events: none; }
+.gsvg.board .bport { fill: var(--page); stroke: var(--lc); stroke-width: 1.3; }
+.gsvg.board:not(.lines-all) :is(.blink, .bports).binner:not(.on) { display: none; }
+.gsvg.board.bfar .bports { display: none; }
 .gsvg.board .bhitline { fill: none; stroke: transparent; stroke-width: 10; pointer-events: stroke; }
 .gsvg.board.bsel .node.dim { opacity: 0.3; }
-.gsvg.board.bsel .blink:not(.on) { opacity: 0.25; }
+.gsvg.board.bsel :is(.blink, .bports):not(.on) { opacity: 0.25; }
 .gsvg.board .bcounts rect { fill: var(--page); stroke: var(--link); }
 .gsvg.board .bcounts text { fill: var(--text); font-size: 10px; }
 .gsvg.board .bi-package { stroke: var(--warn); }

@@ -451,6 +451,9 @@ struct Pill {
     /// Same module (or folder) as the level first, then the others, then outside packages.
     rank: u8,
     count: [usize; 2],
+    /// Whether a file it stands for on that side is not a test file (a package counts as one):
+    /// its `tests_only` there is the opposite (decision 0080, Lines).
+    code: [bool; 2],
     /// An outside package's `imported by N files` (`in M modules` at the repo level).
     defines: Option<String>,
 }
@@ -482,10 +485,12 @@ impl Wires {
     }
 
     /// Counts one edge between the card `c` and `pill`: side 0 the pill imports into the card,
-    /// side 1 the card imports from the pill. The pill's index.
-    fn pill(&mut self, side: usize, c: usize, pill: Pill) -> usize {
+    /// side 1 the card imports from the pill; `test`: the file outside is a test file. The
+    /// pill's index.
+    fn pill(&mut self, side: usize, c: usize, pill: Pill, test: bool) -> usize {
         let p = self.add(pill);
         self.pills[p].count[side] += 1;
+        self.pills[p].code[side] |= !test;
         let link = if side == 0 {
             (End::P(0, p), End::C(c))
         } else {
@@ -741,7 +746,7 @@ impl<'a> Cx<'a> {
             for &i in &card.files {
                 let Some(at) = self.at[i] else { continue };
                 for name in self.graph.packages_at(at) {
-                    let p = wires.pill(1, c, package_pill(name));
+                    let p = wires.pill(1, c, package_pill(name), false);
                     package_modules.entry(p).or_default().insert(self.module[i]);
                 }
                 for side in 0..2 {
@@ -755,7 +760,8 @@ impl<'a> Cx<'a> {
                         match slot[j] {
                             NONE if !matches!(scope, Cover::All) => {
                                 let path = self.graph.path(j);
-                                wires.pill(side, c, self.pill_of(path, level_module, level_prefix));
+                                let pill = self.pill_of(path, level_module, level_prefix);
+                                wires.pill(side, c, pill, is_test(path));
                             }
                             NONE => {}
                             d if side == 1 && d as usize != c => wires.cards(c, d as usize),
@@ -1160,7 +1166,8 @@ impl<'a> Cx<'a> {
                         }
                         let other = sg.files()[un.file].path.clone();
                         file_pills[side].insert(other.clone());
-                        wires.pill(side, c, file_pill(other));
+                        let test = is_test(&other);
+                        wires.pill(side, c, file_pill(other), test);
                     }
                 }
             }
@@ -1176,6 +1183,7 @@ impl<'a> Cx<'a> {
                 if !seen.contains(other) {
                     let p = wires.add(file_pill(other.to_string()));
                     wires.pills[p].count[side] += 1;
+                    wires.pills[p].code[side] |= !is_test(other);
                 }
             }
         }
@@ -1191,6 +1199,7 @@ impl<'a> Cx<'a> {
             for name in self.graph.packages_at(at) {
                 let p = wires.add(package_pill(name));
                 wires.pills[p].count[1] += 1;
+                wires.pills[p].code[1] = true;
                 wires.pills[p].defines = Some("imported by 1 file".to_string());
             }
         }
@@ -1264,6 +1273,7 @@ impl<'a> Cx<'a> {
             };
             let q = new.add(group);
             new.pills[q].count[side] += pill.count[side];
+            new.pills[q].code[side] |= pill.code[side];
             moved.insert(p, q);
         }
         let mut kept: HashMap<usize, usize> = HashMap::new();
@@ -1377,6 +1387,15 @@ impl<'a> Cx<'a> {
             .collect()
     }
 
+    /// Whether every file under the card is a test file (a symbol card: its file's), so the page
+    /// draws its lines as a test's (decision 0080, Lines). A card with no file has none.
+    fn tests_only(&self, card: &Card) -> bool {
+        if card.symbol.is_some() {
+            return card.path.as_deref().is_some_and(is_test);
+        }
+        !card.files.is_empty() && card.files.iter().all(|&i| self.code[i].kind == "test")
+    }
+
     /// The answer as kept: the head, the cards, the pills cut to `MAX_PILLS` a side, the links
     /// among what is shown.
     fn finish(
@@ -1405,13 +1424,14 @@ impl<'a> Cx<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let tests_only = self.tests_only(&card);
                 let mut v = json!({
                     "id": format!("c{c}"), "kind": card.kind, "label": card.label, "sub": card.sub,
                     "doc": card.doc, "defines": card.defines, "files": card.nfiles,
                     "symbols": card.symbols, "lines": card.lines, "change": null, "changed": null,
                     "open": card.open, "path": card.path, "line": card.line, "front": front,
-                    "tests": card.tests, "notes": null, "heat": null, "missed": null,
-                    "edited": null,
+                    "tests": card.tests, "tests_only": tests_only, "notes": null, "heat": null,
+                    "missed": null, "edited": null,
                 });
                 if let Some(symbol) = card.symbol {
                     v.as_object_mut().expect("an object").extend(symbol);
@@ -1442,6 +1462,7 @@ impl<'a> Cx<'a> {
                 shown.push(json!({
                     "id": id, "kind": pill.kind, "label": pill.label,
                     "count": pill.count[side], "open": pill.open, "defines": pill.defines,
+                    "tests_only": !pill.code[side],
                 }));
                 ids.insert((side, p), id);
             }
@@ -1609,8 +1630,14 @@ fn pill(key: String, kind: &'static str, label: String, open: Value, rank: u8) -
         open,
         rank,
         count: [0, 0],
+        code: [false, false],
         defines: None,
     }
+}
+
+/// Whether `path` is a test file, as the store's `kind` names it.
+fn is_test(path: &str) -> bool {
+    crate::filekind::classify(path) == crate::filekind::FileKind::Test
 }
 
 /// An outside package's pill (decision 0080, section 4): after the files and modules; it opens
