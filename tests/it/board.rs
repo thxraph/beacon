@@ -799,6 +799,12 @@ fn outside_packages_from_the_manifests() {
             "src/shop/cart.py",
             "import shop.models\nfrom shop.models import Item\nimport numlib.linalg\n",
         ),
+        // A namespace package (no `__init__.py`) in the src layout: the repo's own too.
+        ("src/nspkg/mod.py", "VALUE = 1\n"),
+        (
+            "src/nspkg/use.py",
+            "import nspkg.mod\nfrom nspkg.mod import VALUE\n",
+        ),
         // A manifest the profile never indexes is never read: it declares nothing.
         (
             "hidden/package.json",

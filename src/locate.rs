@@ -105,6 +105,17 @@ fn view_text<'r>(
     worktree: &mut Option<crate::git::WorktreeFiles<'r>>,
     f: &File,
 ) -> Result<Option<String>> {
+    Ok(view_bytes(reader, worktree, f)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// The content the view holds for `f`: a committed file's blob, an overlay file's working-tree
+/// content while it still has the view's hash (else `None`). Counts no missed read: the caller
+/// decides (`file_text_in` does; the card map's descriptions do not, decision 0080).
+pub(crate) fn view_bytes<'r>(
+    reader: &'r Reader,
+    worktree: &mut Option<crate::git::WorktreeFiles<'r>>,
+    f: &File,
+) -> Result<Option<Vec<u8>>> {
     let bytes = if f.overlay {
         let files = match worktree {
             Some(w) => w,
@@ -117,7 +128,7 @@ fn view_text<'r>(
     } else {
         reader.blob(&f.hash)?
     };
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    Ok(Some(bytes))
 }
 
 /// What the profile and the modules make of one query.

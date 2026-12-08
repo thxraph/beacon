@@ -285,8 +285,9 @@ type Miss<'m> = Option<(&'m dyn Fn(&str) -> bool, &'m mut dyn FnMut(u32, &str))>
 /// `files`, by the resolver of the importing file's language (`imports`). `paths` may hold
 /// paths that `files` does not (a deleted file, to find what imported it). With `miss`, calls
 /// `miss(from, package)` for each edge that resolves to none of them and names an outside
-/// package the view's manifests declare (`imports::Outside`, decision 0080); a Python name that
-/// resolves by itself from the importing file is the repo's own, not a package (audit 47).
+/// package the view's manifests declare (`imports::Outside`, decision 0080); a Python name whose
+/// first segment or whole module path resolves from the importing file is the repo's own, not a
+/// package (audit 47).
 fn each_resolved(
     store: &Store,
     checkout: &Checkout,
@@ -326,10 +327,18 @@ fn each_resolved(
                 hit(from, &spec, to, whole);
             } else if let (Some((_, miss)), Some(outside)) = (miss.as_mut(), &outside)
                 && let Some(package) = outside.package(path, &spec)
-                && !(crate::imports::of(path) == Some(Imports::Python)
-                    && resolver
-                        .resolve(from as usize, path, package, paths, &mut buf)
-                        .is_some())
+                && !(crate::imports::of(path) == Some(Imports::Python) && {
+                    // The repo's own when its first segment, or the whole module path (a
+                    // namespace package has no file of its own), resolves from the file.
+                    let whole = spec
+                        .strip_prefix(crate::imports::PYTHON_STATEMENT)
+                        .unwrap_or(&spec);
+                    [package, whole].iter().any(|s| {
+                        resolver
+                            .resolve(from as usize, path, s, paths, &mut buf)
+                            .is_some()
+                    })
+                })
             {
                 miss(from, package);
             }

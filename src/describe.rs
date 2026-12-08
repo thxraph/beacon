@@ -5,7 +5,7 @@
 //! is never opened (the board leaves it out). The board puts them in `doc` fields, which
 //! `ui::strip_source` empties for the LAN.
 
-use crate::git::{Hash, Reader};
+use crate::git::{Hash, Reader, WorktreeFiles};
 use crate::store::File;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -32,13 +32,20 @@ enum Style {
     Readme,
 }
 
+/// What overlay files are read through, opened on first need (`locate::view_bytes`).
+pub(crate) type Worktree<'r> = Option<WorktreeFiles<'r>>;
+
 /// Descriptions by content hash and style; `None` when the content has none.
 type Kept = HashMap<(Hash, Style), Option<String>>;
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Default::default);
 
 /// The leading comment of the file `f`, read through `reader`, if its language has one. The
 /// caller leaves out the files the profile's `never_index` matches: they are never opened.
-pub(crate) fn file_doc(reader: &Reader, f: &File) -> Option<String> {
+pub(crate) fn file_doc<'r>(
+    reader: &'r Reader,
+    worktree: &mut Worktree<'r>,
+    f: &File,
+) -> Option<String> {
     let ext = f.path.rsplit_once('.').map_or("", |(_, e)| e);
     let style = match ext {
         "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Style::C,
@@ -48,13 +55,17 @@ pub(crate) fn file_doc(reader: &Reader, f: &File) -> Option<String> {
         "sh" | "bash" | "zsh" => Style::Shell,
         _ => return None,
     };
-    kept(reader, f, style)
+    kept(reader, worktree, f, style)
 }
 
 /// The first paragraph of the README `f`, read through `reader`; as `file_doc`, never for a file
 /// `never_index` matches.
-pub(crate) fn readme_doc(reader: &Reader, f: &File) -> Option<String> {
-    kept(reader, f, Style::Readme)
+pub(crate) fn readme_doc<'r>(
+    reader: &'r Reader,
+    worktree: &mut Worktree<'r>,
+    f: &File,
+) -> Option<String> {
+    kept(reader, worktree, f, Style::Readme)
 }
 
 /// The README right in the folder `dir` (empty, or ending with `/`) of `view` (in path order).
@@ -69,14 +80,19 @@ pub(crate) fn readme_in<'v>(view: &'v [File], dir: &str) -> Option<&'v File> {
         })
 }
 
-fn kept(reader: &Reader, f: &File, style: Style) -> Option<String> {
+fn kept<'r>(
+    reader: &'r Reader,
+    worktree: &mut Worktree<'r>,
+    f: &File,
+    style: Style,
+) -> Option<String> {
     let key = (f.hash, style);
     if let Some(doc) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return doc.clone();
     }
     // A file that cannot be read now, or whose content is no longer the view's, is not kept: the
     // next request tries again.
-    let head = read_head(reader, f)?;
+    let head = read_head(reader, worktree, f)?;
     let doc = match style {
         Style::Readme => readme(&head),
         style => leading(style, &head),
@@ -93,16 +109,10 @@ fn kept(reader: &Reader, f: &File, style: Style) -> Option<String> {
 /// The first `HEAD` bytes of the content `f.hash` names, as text: a committed file's from the
 /// object database, an overlay file's from the working tree only while it still has that hash
 /// (as `locate::file_text` reads, without counting a miss: a description is no part of the
-/// graphs `ops::graphs` keeps).
-fn read_head(reader: &Reader, f: &File) -> Option<String> {
-    let bytes = if f.overlay {
-        match reader.worktree_file(&f.path).ok()?? {
-            (bytes, hash) if hash == f.hash => bytes,
-            _ => return None,
-        }
-    } else {
-        reader.blob(&f.hash).ok()?
-    };
+/// graphs `ops::graphs` keeps). `worktree` holds what overlay files are read through (the git
+/// index and the filters), opened on first need and kept by the caller for the next file.
+fn read_head<'r>(reader: &'r Reader, worktree: &mut Worktree<'r>, f: &File) -> Option<String> {
+    let bytes = crate::locate::view_bytes(reader, worktree, f).ok()??;
     Some(String::from_utf8_lossy(&bytes[..bytes.len().min(HEAD)]).into_owned())
 }
 
@@ -395,7 +405,7 @@ export {}
             lines: 2,
         };
         // The content the hash names, not what the file holds now.
-        assert_eq!(file_doc(&reader, &f), Some("One.".into()));
+        assert_eq!(file_doc(&reader, &mut None, &f), Some("One.".into()));
         // An overlay file is read from disk only while it has the view's hash.
         let three = [3; 20];
         let stale = File {
@@ -403,14 +413,14 @@ export {}
             overlay: true,
             ..f.clone()
         };
-        assert_eq!(file_doc(&reader, &stale), None);
+        assert_eq!(file_doc(&reader, &mut None, &stale), None);
         assert!(!KEPT.lock().unwrap().contains_key(&(three, Style::C)));
         let now = File {
             hash: two,
             overlay: true,
             ..f.clone()
         };
-        assert_eq!(file_doc(&reader, &now), Some("Two.".into()));
+        assert_eq!(file_doc(&reader, &mut None, &now), Some("Two.".into()));
         // A file that cannot be read is not kept.
         let gone = File {
             path: "gone.ts".into(),
@@ -418,7 +428,7 @@ export {}
             overlay: true,
             ..f
         };
-        assert_eq!(file_doc(&reader, &gone), None);
+        assert_eq!(file_doc(&reader, &mut None, &gone), None);
         assert!(!KEPT.lock().unwrap().contains_key(&([9; 20], Style::C)));
     }
 }

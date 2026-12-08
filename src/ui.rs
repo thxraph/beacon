@@ -1290,6 +1290,10 @@ mod tests {
             card,
             json!({"tests": {"count": 1, "files": ["a.test.ts"], "run": null}})
         );
+        // A list of commands, as `impact --changed --json` gives one, goes the same way.
+        let mut changed = json!({"tests": ["a.test.ts"], "run": ["X=1 cmd a.test.ts"]});
+        strip_source(&mut changed);
+        assert_eq!(changed, json!({"tests": ["a.test.ts"], "run": null}));
     }
 
     /// Audit 46 WO-1: a symbol folded into `N more` carries its name, parent and lines, so its

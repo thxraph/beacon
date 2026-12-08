@@ -1621,7 +1621,8 @@ fn n1_a_lan_peer_gets_no_source_text() {
         assert!(!r.body.contains(MARK), "{method} {params}: {}", r.body);
     }
     // The test badge: the files on the LAN, not the command, which is the profile's text
-    // (decision 0043, 2026-12-08); `graph.changed` is in the loop above.
+    // (decision 0043, 2026-12-08). `graph.changed` gives no `run` (its answer is the changed
+    // files); a command list in any answer is nulled by the same rule (unit test in src/ui.rs).
     let secret = |v: &Value| -> Value {
         v["inside"]
             .as_array()

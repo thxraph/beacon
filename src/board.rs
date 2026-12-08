@@ -158,6 +158,8 @@ pub(crate) fn answer(
     let view = store::files_shared(store, crate::locate::worktree(store, checkout)?)?;
     let key = scope.key();
     let mut lap = crate::trace::Lap::start();
+    // The descriptions' reader, opened on first need while a level is worked out.
+    let reader = std::cell::OnceCell::new();
     let level = match graphs.board.get(&key) {
         Some(level) => level,
         None => {
@@ -169,7 +171,7 @@ pub(crate) fn answer(
                     graphs.board.tests.get_or_init(|| t)
                 }
             };
-            let cx = Cx::new(checkout, repo, &graphs.import, sg, &view, tests);
+            let cx = Cx::new(checkout, repo, &graphs.import, sg, &view, tests, &reader);
             let level = Arc::new(cx.level(scope)?);
             graphs.board.put(key, level.clone());
             lap.lap("board");
@@ -419,8 +421,10 @@ struct Cx<'a> {
     sgf: Vec<Option<usize>>,
     /// The tests of each code file, by import graph path index (`tests_by_path`).
     tests: &'a [Vec<u32>],
-    /// The reader for the descriptions (`Cx::reader`).
-    reader: std::cell::OnceCell<Option<git::Reader>>,
+    /// The reader for the descriptions (`Cx::reader`), held by the caller.
+    reader: &'a std::cell::OnceCell<Option<git::Reader>>,
+    /// What the descriptions read overlay files through, opened once per level on first need.
+    worktree: std::cell::RefCell<describe::Worktree<'a>>,
 }
 
 impl<'a> Cx<'a> {
@@ -431,6 +435,7 @@ impl<'a> Cx<'a> {
         sg: &'a SymbolGraph,
         view: &'a [File],
         tests: &'a [Vec<u32>],
+        reader: &'a std::cell::OnceCell<Option<git::Reader>>,
     ) -> Cx<'a> {
         let code: Vec<&File> = view.iter().filter(|f| is_code(f)).collect();
         Cx {
@@ -447,7 +452,8 @@ impl<'a> Cx<'a> {
             sg,
             view,
             tests,
-            reader: std::cell::OnceCell::new(),
+            reader,
+            worktree: Default::default(),
         }
     }
 
@@ -506,11 +512,12 @@ impl<'a> Cx<'a> {
     fn readme(&self, dir: &str) -> Option<String> {
         let f =
             describe::readme_in(self.view, dir).filter(|f| !self.repo.never_indexed(&f.path))?;
-        describe::readme_doc(self.reader()?, f)
+        let reader = self.reader()?;
+        describe::readme_doc(reader, &mut self.worktree.borrow_mut(), f)
     }
 
     /// A reader of the worktree's contents for the descriptions, opened on first need.
-    fn reader(&self) -> Option<&git::Reader> {
+    fn reader(&self) -> Option<&'a git::Reader> {
         self.reader
             .get_or_init(|| SharedReader::open(self.checkout).ok().map(|r| r.reader()))
             .as_ref()
@@ -1429,7 +1436,8 @@ impl<'a> Cx<'a> {
         let lead = if self.repo.never_indexed(&f.path) {
             None
         } else {
-            self.reader().and_then(|r| describe::file_doc(r, f))
+            self.reader()
+                .and_then(|r| describe::file_doc(r, &mut self.worktree.borrow_mut(), f))
         };
         let Some(fi) = self.sgf[i] else {
             return (lead, "no symbols".to_string());
