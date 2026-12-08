@@ -675,10 +675,11 @@ fn graph(which: GraphCommand, json: bool) -> anyhow::Result<()> {
         GraphCommand::Board {
             module,
             folder,
+            direct,
             file,
         } => (
             "graph.board",
-            json!({"module": module, "folder": folder, "file": file}),
+            json!({"module": module, "folder": folder, "direct": direct, "file": file}),
         ),
     };
     params["cwd"] = json!(cwd.to_string_lossy());

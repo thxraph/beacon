@@ -1276,6 +1276,20 @@ mod tests {
         );
     }
 
+    /// Audit 46 WO-1: a symbol folded into `N more` carries its name, parent and lines, so its
+    /// label is hidden as a card's is.
+    #[test]
+    fn a_folded_symbol_named_by_a_literal_is_hidden_in_its_label() {
+        let mut answer = json!({"folded": [{
+            "label": "Keys.\"SECRET\"", "kind": "symbol", "open": null, "path": "src/a.ts",
+            "name": "\"SECRET\"", "parent": "Keys", "start": 2, "end": 4,
+        }, {"label": "b/", "kind": "folder", "open": {"folder": "b"}, "path": "b/"}]});
+        strip_source(&mut answer);
+        assert!(!answer.to_string().contains("SECRET"), "{answer}");
+        assert_eq!(answer["folded"][0]["label"], json!("Keys.[computed]"));
+        assert_eq!(answer["folded"][1]["label"], json!("b/"));
+    }
+
     /// N8 (sixth audit): a peer refused at the total cap leaves no entry behind.
     #[test]
     fn n8_a_peer_refused_at_the_cap_leaves_no_entry() {

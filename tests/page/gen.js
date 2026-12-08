@@ -7,6 +7,8 @@
 //     imported by about 1,700 files.
 //   odd(out): 32 files in no module, in folders whose names hold a space and `#` (`src/a b/#x/`),
 //     for the board's addresses.
+//   mixed(out): 27 files in no module under `src/` and `lib/`, and a module `m` under
+//     `src/modules/m/`, for the board's search marks.
 // Each is a fresh git repo with one commit. Deterministic: the same arguments give the same repo.
 const fs = require('fs');
 const path = require('path');
@@ -199,4 +201,14 @@ export function f${i}(): number {
   return files.length;
 }
 
-module.exports = { modules, shapes, odd };
+function mixed(out) {
+  const write = writer(out);
+  for (let i = 0; i < 15; i++) write(`src/srcfile${i}.ts`, `export const s${i} = ${i};\n`);
+  for (let i = 0; i < 12; i++) write(`lib/libfile${i}.ts`, `export const l${i} = ${i};\n`);
+  write('src/modules/m/manifest.ts', `export default { kind: 'domain', requires: [] };\n`);
+  write('src/modules/m/special.ts', `export function specialThing(): number {\n  return 1;\n}\n`);
+  commit(out);
+  return 29;
+}
+
+module.exports = { modules, shapes, odd, mixed };

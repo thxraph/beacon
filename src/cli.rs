@@ -433,6 +433,10 @@ pub enum GraphCommand {
         /// no module
         #[arg(long, conflicts_with = "file")]
         folder: Option<String>,
+        /// Only the files right in the folder, not those in its sub-folders (its `(files in …)`
+        /// card)
+        #[arg(long, requires = "folder")]
+        direct: bool,
         /// A file's level: its top-level symbols
         #[arg(long)]
         file: Option<String>,

@@ -17,6 +17,7 @@ const REPOS = {
   huge: (out) => gen.modules(out, 60, 20000),
   shapes: (out) => gen.shapes(out),
   odd: (out) => gen.odd(out),
+  mixed: (out) => gen.mixed(out),
 };
 
 // Command line: <beacon binary> [--assets <dir>] [--sw] [--home <dir>] [names...]. `--assets`

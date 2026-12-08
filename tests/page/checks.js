@@ -1762,14 +1762,17 @@ module.exports = [
       const all = await p.eval(`document.querySelectorAll('.gsvg.board .blink.binner').length`);
       ok(all > 0 && await p.eval(shown) === 0, 'no line between cards at first, of ' + all);
       const cards = await p.eval(boardCards);
-      const c0 = cards[0];
+      // A card with a line to another card: hovered, its lines show, and only those.
+      const from = await p.eval(`document.querySelector('.gsvg.board .blink.binner').dataset.from`);
+      const c0 = cards.find((c) => c.id === from);
       await p.mouse('mouseMoved', c0.x, c0.y);
       await sleep(150);
       const hovered = await p.eval(shown);
+      const its = await p.eval(`[...document.querySelectorAll('.gsvg.board .blink.binner')].filter((g) => g.dataset.from === ${JSON.stringify(from)} || g.dataset.to === ${JSON.stringify(from)}).length`);
       await x.click('.gbar button', 'Lines');
       const withLines = await p.eval(shown);
       await x.click('.gbar button', 'Lines');
-      ok(hovered >= 0 && withLines === all, 'hovered: ' + hovered + ' lines; with Lines: ' + withLines + ' of ' + all);
+      ok(hovered > 0 && hovered === its && withLines === all, 'hovered: ' + hovered + ' lines of its ' + its + '; with Lines: ' + withLines + ' of ' + all);
       await p.mouse('mouseMoved', 5, 5);
       await clickCard(p, c0.label, 1);
       await sleep(200);
@@ -1788,27 +1791,52 @@ module.exports = [
       await p.mouse('mouseReleased', box[0], box[1], { button: 'left', clickCount: 1 });
       await sleep(150);
       ok(await p.eval(`document.querySelectorAll('.gsvg.board .node.dim').length`) === 0, 'a click on the empty board clears it');
-      // 0 fits again after a zoom; F fills the window and leaves it.
-      const t0 = await p.eval(`document.querySelector('.gsvg.board > g').getAttribute('transform')`);
+      // 0 fits again after a zoom, as the Fit button does at the same size; F fills the window
+      // and leaves it.
+      const t = `document.querySelector('.gsvg.board > g').getAttribute('transform')`;
       await x.click('.gtools button', '+');
-      const t1 = await p.eval(`document.querySelector('.gsvg.board > g').getAttribute('transform')`);
+      const t1 = await p.eval(t);
       await p.eval(`document.querySelector('.gsvg.board .bcard').focus()`);
       await p.key('0');
-      const t2 = await p.eval(`document.querySelector('.gsvg.board > g').getAttribute('transform')`);
-      ok(t1 !== t0 && t2 === t0, '0 fits: ' + t0 + ' -> ' + t1 + ' -> ' + t2);
+      const t2 = await p.eval(t);
+      await x.click('.gtools button', 'Fit');
+      const t3 = await p.eval(t);
+      ok(t1 !== t2 && t2 === t3, '0 fits: ' + t1 + ' -> ' + t2 + ' (Fit: ' + t3 + ')');
       await p.key('F');
       await sleep(200);
       const on = await p.eval(`document.documentElement.classList.contains('gfull')`);
       await p.key('F');
       await sleep(200);
       ok(on && !(await p.eval(`document.documentElement.classList.contains('gfull')`)), 'F fills the window and leaves it');
+      // The window changes size: untouched, the board is fitted again (audit 46 P3).
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1300, height: 800, deviceScaleFactor: 1, mobile: false });
+      await sleep(600);
+      const after = await p.eval(t);
+      await x.click('.gtools button', 'Fit');
+      const fitted = await p.eval(t);
+      ok(after === fitted && after !== t3, 'a smaller window refits the board: ' + after + ' (Fit: ' + fitted + ')');
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
     },
   },
   {
     // 9.3: the search box lights the cards: a file card holding a hit gets a ring, a folder card
     // counts the hits under it, and Enter goes into the first card with a hit.
     name: 'board search',
+    repos: ['big', 'mixed'],
     async run(p, x, h) {
+      const R0 = h.repo('mixed');
+      // A folder of the files in no module counts no hit in a module under its path (audit 46).
+      await x.open('#graph?repo=' + R0 + '&level=board&folder=');
+      await p.waitFor(boardReady, 60000);
+      const find = (q) => p.eval(`(() => { const i = document.getElementById('graph-find'); i.focus(); i.value = ${JSON.stringify(q)}; i.dispatchEvent(new Event('input')); })()`);
+      await find('specialThing');
+      await p.waitFor(`!document.querySelector('#graph-results').hidden && !document.querySelector('#graph-results').classList.contains('stale')`, 30000);
+      const src = () => p.eval(`(${boardCards}).find((c) => c.label === 'src/')`);
+      ok((await src()) && (await src()).match === '', 'a hit in a module under src/ marks no (no module) card: ' + JSON.stringify(await src()));
+      await find('srcfile3');
+      await p.waitFor(`[...document.querySelectorAll('.gsvg.board .bmatch')].some((m) => m.textContent)`, 30000);
+      ok(/^\d+ match(es)? inside$/.test((await src()).match), 'a hit in a file of src/ marks it: ' + (await src()).match);
+      await find('');
       const R = h.repo('big');
       await x.open('#graph?repo=' + R + '&level=board&module=core');
       await p.waitFor(boardReady, 60000);

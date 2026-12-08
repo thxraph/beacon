@@ -20,7 +20,7 @@ function boardEditorLink(editor, worktree, path, line) {
 }
 
 window.beaconBoard = function (h) {
-  const { el, sv, svTitle, num, plural, clip, range, mean, canvas, listSection, side, pinCard, note, columns, drawing, wide, panel, sentence, meta,
+  const { el, sv, svTitle, num, plural, clip, range, mean, canvas, listSection, side, pinCard, columns, drawing, wide, panel, sentence,
     barButtons, readOnly, editor } = h;
 
   // Fixed sizes: a card, a pill, the gaps between layers, cards, pills and the three bands.
@@ -312,7 +312,7 @@ window.beaconBoard = function (h) {
         const words = name(ends[0]) + ' imports ' + name(ends[1]) + ': ' + plural(l.count, 'import');
         const path = sv('path', { class: 'edge bline' + (inner ? ' binner' : ''), d: r.d, 'stroke-width': width(l.count).toFixed(1) });
         const hit = sv('path', { class: 'bhitline', d: r.d }, svTitle(words));
-        const g = sv('g', { class: 'blink' + (inner ? ' binner' : '') }, path, hit);
+        const g = sv('g', { class: 'blink' + (inner ? ' binner' : ''), 'data-from': l.from, 'data-to': l.to }, path, hit);
         lineEls.push({ g: g, ends: ends, count: l.count, bx: r.bx, by: r.by });
         lines.push(g);
       }
@@ -439,7 +439,8 @@ window.beaconBoard = function (h) {
         else if (card.kind === 'folder') {
           const prefix = card.path === null ? null : card.path, direct = card.open && card.open.direct;
           const mod = card.open ? card.open.module : undefined;
-          n = paths.filter((p) => (prefix === null ? p.module === null : p.path.startsWith(prefix) && (mod === undefined ? true : p.module === mod) &&
+          // A folder of the files in no module holds no module's file, whatever its path.
+          n = paths.filter((p) => (prefix === null ? p.module === null : p.path.startsWith(prefix) && (mod === undefined ? !v.with_modules || p.module === null : p.module === mod) &&
             !(direct && p.path.slice(prefix.length).includes('/')))).length;
         }
         const ring = n > 0 && (card.kind === 'code' || card.kind === 'test' || card.kind === 'symbol');
@@ -478,6 +479,7 @@ window.beaconBoard = function (h) {
     });
     detail.replaceChildren(levelCard());
     c.paint(draw, true);
+    c.followSize();
   }
 
   return { show: show, current: () => (current && current.owner.isConnected ? current : null), layout: layout };

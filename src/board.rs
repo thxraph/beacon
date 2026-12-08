@@ -316,8 +316,13 @@ impl<'a> Cx<'a> {
 
     /// The repo, a module or a folder: its cards, pills and links.
     fn group_level(&self, scope: Cover) -> Result<Level> {
-        let members: Vec<usize> = (0..self.code.len())
-            .filter(|&i| scope.holds(&self.code[i].path, self.module[i]))
+        let members: Vec<usize> = self
+            .code
+            .iter()
+            .zip(&self.module)
+            .enumerate()
+            .filter(|(_, (f, m))| scope.holds(&f.path, **m))
+            .map(|(i, _)| i)
             .collect();
         let (title, doc, kind) = match &scope {
             Cover::All => (self.repo_name(), None, "repo"),
@@ -345,7 +350,7 @@ impl<'a> Cx<'a> {
                     bail!("no code or test file under {prefix}{place}");
                 }
                 let title = match (prefix.as_str(), direct) {
-                    ("", _) if module.is_none() && !self.repo.modules.is_empty() => {
+                    ("", false) if module.is_none() && !self.repo.modules.is_empty() => {
                         "(no module)".to_string()
                     }
                     ("", false) => self.repo_name(),
@@ -456,8 +461,8 @@ impl<'a> Cx<'a> {
     fn module_cards(&self) -> Vec<Card> {
         let mut by_module: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut loose = Vec::new();
-        for i in 0..self.code.len() {
-            match self.module[i] {
+        for (i, m) in self.module.iter().enumerate() {
+            match m {
                 Some(m) => by_module.entry(m).or_default().push(i),
                 None => loose.push(i),
             }
@@ -600,12 +605,15 @@ impl<'a> Cx<'a> {
         cards: &mut Vec<Card>,
         crossing: impl Fn(usize, &Card) -> usize,
     ) -> (Vec<Value>, Vec<usize>) {
-        // Most connected first, ties by path; the tail is folded.
+        // Most connected first, ties by path (a symbol's: by name); the tail is folded.
         let mut order: Vec<(std::cmp::Reverse<usize>, String, usize)> = cards
             .iter()
             .enumerate()
             .map(|(c, card)| {
-                let name = card.path.clone().unwrap_or_else(|| card.label.clone());
+                let name = match &card.path {
+                    Some(p) if card.symbol.is_none() => p.clone(),
+                    _ => card.label.clone(),
+                };
                 (std::cmp::Reverse(crossing(c, card)), name, c)
             })
             .collect();
@@ -625,15 +633,30 @@ impl<'a> Cx<'a> {
                 kept.push(card);
             }
         }
+        // A folded symbol carries its name, parent and lines as its card does, so that
+        // `ui::strip_source` hides a name written as a literal in its label too.
         let list: Vec<Value> = folded
             .iter()
             .take(MAX_FOLDED)
-            .map(|c| json!({"label": c.label, "kind": c.kind, "open": c.open, "path": c.path}))
+            .map(|c| {
+                let mut v =
+                    json!({"label": c.label, "kind": c.kind, "open": c.open, "path": c.path});
+                if let Some(symbol) = &c.symbol {
+                    for key in ["name", "parent", "start", "end"] {
+                        v[key] = symbol[key].clone();
+                    }
+                }
+                v
+            })
             .collect();
         let files: Vec<usize> = folded.iter().flat_map(|c| c.files.clone()).collect();
-        let symbols = folded.iter().map(|c| c.symbols.unwrap_or(0)).sum();
-        let lines = folded.iter().map(|c| c.lines).sum();
         let at_file_level = folded.iter().any(|c| c.symbol.is_some());
+        // At the file level the folded symbols and their members; else the files' symbols.
+        let symbols = folded
+            .iter()
+            .map(|c| c.symbols.unwrap_or(0) + usize::from(c.symbol.is_some()))
+            .sum();
+        let lines = folded.iter().map(|c| c.lines).sum();
         kept.push(Card {
             kind: "more",
             label: format!("{} more", folded.len()),
@@ -729,28 +752,39 @@ impl<'a> Cx<'a> {
                 tops.entry(s.name.as_str()).or_insert(k);
             }
         }
-        for (k, s) in symbols.iter().enumerate() {
-            // A member (a method, a Rust `impl` item) is its holder's when the file has it.
-            let holder = s.parent.as_deref().and_then(|p| tops.get(p)).copied();
-            if let Some(t) = holder.filter(|&t| t != k && card_of[t] != usize::MAX) {
+        // A member (a method, a Rust `impl` item) is its holder's when the file has it, wherever
+        // it stands in the file: the holders' cards first, then the members.
+        let holder = |k: usize| {
+            symbols[k]
+                .parent
+                .as_deref()
+                .and_then(|p| tops.get(p))
+                .copied()
+                .filter(|&t| t != k)
+        };
+        let holders: Vec<Option<usize>> = (0..symbols.len()).map(holder).collect();
+        for (k, h) in holders.iter().enumerate() {
+            if h.is_none() {
+                card_of[k] = cards.len();
+                cards.push(self.symbol_card(file.expect("symbols come from it"), k));
+            }
+        }
+        for (k, h) in holders.iter().enumerate() {
+            if let Some(t) = *h {
                 card_of[k] = card_of[t];
                 let card = &mut cards[card_of[t]];
                 card.symbols = Some(card.symbols.unwrap_or(0) + 1);
-                continue;
             }
-            card_of[k] = cards.len();
-            cards.push(self.symbol_card(file.expect("symbols come from it"), k));
         }
-        let crossing = |c: usize, _: &Card| -> usize {
-            let Some(fi) = fi else { return 0 };
-            (0..symbols.len())
-                .filter(|&k| card_of[k] == c)
-                .map(|k| {
-                    let n = sg.symbol_node(fi, k);
-                    sg.uses(n).len() + sg.used_by(n).len()
-                })
-                .sum()
-        };
+        // Each card's uses and users, in one pass over the symbols.
+        let mut crossings = vec![0usize; cards.len()];
+        if let Some(fi) = fi {
+            for (k, &c) in card_of.iter().enumerate() {
+                let n = sg.symbol_node(fi, k);
+                crossings[c] += sg.uses(n).len() + sg.used_by(n).len();
+            }
+        }
+        let crossing = |c: usize, _: &Card| crossings[c];
         let folded = if cards.len() > MAX_CARDS {
             let (folded, moved) = self.fold(&mut cards, crossing);
             for c in card_of.iter_mut() {
@@ -867,10 +901,12 @@ impl<'a> Cx<'a> {
                 continue;
             }
             let path = pill.open["file"].as_str().unwrap_or_default();
-            let q = new.add(module_pill(
-                self.repo.module_of(path).map(|m| m.name.as_str()),
-                0,
-            ));
+            let group = if self.repo.modules.is_empty() {
+                self.top_folder_pill(path)
+            } else {
+                module_pill(self.repo.module_of(path).map(|m| m.name.as_str()), 0)
+            };
+            let q = new.add(group);
             new.pills[q].count[side] += pill.count[side];
             moved.insert(p, q);
         }
@@ -894,6 +930,31 @@ impl<'a> Cx<'a> {
             *new.links.entry((map(a), map(b))).or_default() += n;
         }
         new
+    }
+
+    /// In a repo without modules, the pill of the folder `path` is in at the repo's level: the
+    /// folder right below the deepest folder holding every code and test file, or the files right
+    /// in that one.
+    fn top_folder_pill(&self, path: &str) -> Pill {
+        let prefix = common_dir(self.code.iter().map(|f| f.path.as_str()));
+        let rest = path.strip_prefix(prefix.as_str()).unwrap_or(path);
+        match rest.find('/') {
+            Some(at) => {
+                let folder = format!("{prefix}{}", &rest[..=at]);
+                let open = json!({"folder": folder.trim_end_matches('/')});
+                pill(format!("f\0{folder}"), "folder", folder, open, 0)
+            }
+            None => {
+                let open = json!({"folder": prefix.trim_end_matches('/'), "direct": true});
+                pill(
+                    format!("f\0{prefix}\0d"),
+                    "folder",
+                    files_in(&prefix),
+                    open,
+                    0,
+                )
+            }
+        }
     }
 
     /// Up to `FRONT` symbols per card with the most uses from outside it: a file card's
@@ -1005,7 +1066,7 @@ impl<'a> Cx<'a> {
         let mut ids: HashMap<(usize, usize), String> = HashMap::new();
         let mut sides: [Vec<Value>; 2] = Default::default();
         let mut more = [0usize; 2];
-        for side in 0..2 {
+        for (side, (shown, rest)) in sides.iter_mut().zip(more.iter_mut()).enumerate() {
             let mut order: Vec<usize> = (0..wires.pills.len())
                 .filter(|&p| wires.pills[p].count[side] > 0)
                 .collect();
@@ -1016,11 +1077,11 @@ impl<'a> Cx<'a> {
                     .then(y.count[side].cmp(&x.count[side]))
                     .then(x.label.cmp(&y.label))
             });
-            more[side] = order.len().saturating_sub(MAX_PILLS);
+            *rest = order.len().saturating_sub(MAX_PILLS);
             for (n, &p) in order.iter().take(MAX_PILLS).enumerate() {
                 let id = format!("{}{n}", if side == 0 { "u" } else { "s" });
                 let pill = &wires.pills[p];
-                sides[side].push(json!({
+                shown.push(json!({
                     "id": id, "kind": pill.kind, "label": pill.label,
                     "count": pill.count[side], "open": pill.open,
                 }));
@@ -1067,9 +1128,9 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// The repo's name, as the page's repo picker gives it.
     fn repo_name(&self) -> String {
-        let root = self.checkout.root.trim_end_matches(['/', '\\']);
-        root[root.rfind(['/', '\\']).map_or(0, |at| at + 1)..].to_string()
+        crate::repo::name_from(self.repo.profile.as_ref(), self.checkout)
     }
 
     fn symbol_count(&self, i: usize) -> usize {

@@ -85,6 +85,7 @@ window.beaconGraph = function (h) {
     const apply = () => layer.setAttribute('transform', 'translate(' + tx.toFixed(1) + ',' + ty.toFixed(1) + ') scale(' + k.toFixed(4) + ')');
     const size = () => [svg.clientWidth || 800, svg.clientHeight || 500];
     function zoomAt(f, cx, cy) {
+      touched = true;
       const nk = Math.min(4, Math.max(0.05, k * f));
       tx = cx - (cx - tx) * nk / k;
       ty = cy - (cy - ty) * nk / k;
@@ -95,12 +96,15 @@ window.beaconGraph = function (h) {
     // else the whole drawing, centred, its larger side `fill` of the canvas.
     // The Fit button repeats the opening fit of the level. Both keep clear of what the full
     // window lays over the top of the drawing (`overTop`).
-    let fill = 0.9, topMode = false, most = 1.5;
+    // `touched`: the user panned or zoomed since the last fit, so a change of the canvas's size
+    // (`followSize`) leaves the view alone.
+    let fill = 0.9, topMode = false, most = 1.5, touched = false;
     function fit(top, share, largest) {
       const [W, H0] = size(), off = Math.min(overTop(svg), H0 / 2), H = H0 - off;
       if (share) fill = share;
       if (largest) most = largest;
       topMode = top;
+      touched = false;
       if (top) {
         k = Math.min(1, (W - 32) / bounds.w);
         tx = (W - bounds.w * k) / 2 - bounds.x * k;
@@ -131,6 +135,7 @@ window.beaconGraph = function (h) {
       if (!moved) {
         if (Math.hypot(dx, dy) < 4) return;
         moved = true;
+        touched = true;
         svg.setPointerCapture(drag.id);
         svg.classList.add('panning');
       }
@@ -165,7 +170,7 @@ window.beaconGraph = function (h) {
       const d = STEP[e.key], i = items.indexOf(e.target);
       if (!d || i < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
       e.preventDefault();
-      if (e.shiftKey) { tx -= d[0] * 80; ty -= d[1] * 80; apply(); return; }
+      if (e.shiftKey) { touched = true; tx -= d[0] * 80; ty -= d[1] * 80; apply(); return; }
       const [x, y] = centre(items[i]);
       let best = null, score = Infinity;
       for (const n of items) {
@@ -185,7 +190,7 @@ window.beaconGraph = function (h) {
       const s = svg.getBoundingClientRect(), r = e.target.getBoundingClientRect(), M = 24;
       const dx = r.left < s.left + M ? s.left + M - r.left : r.right > s.right - M ? Math.max(s.left + M - r.left, s.right - M - r.right) : 0;
       const dy = r.top < s.top + M ? s.top + M - r.top : r.bottom > s.bottom - M ? Math.max(s.top + M - r.top, s.bottom - M - r.bottom) : 0;
-      if (dx || dy) { tx += dx; ty += dy; apply(); }
+      if (dx || dy) { touched = true; tx += dx; ty += dy; apply(); }
     });
     // A drawn node: one stop of the drawing, Enter opens, a click or Space chooses; a double
     // click opens where choosing and opening differ. The second click of a double click is
@@ -236,6 +241,23 @@ window.beaconGraph = function (h) {
       setBounds(x0, y0, x1, y1) { bounds = { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) }; },
       fit: fit,
       refit: () => fit(topMode),
+      // Fits again, as the opening fit did, whenever the canvas changes size, until the user pans
+      // or zooms (decision 0080, audit 46 P3): for drawings that are not laid out again then.
+      followSize() {
+        let last = null, frame = 0;
+        const watch = new ResizeObserver(() => {
+          if (frame) return;
+          frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (!svg.isConnected) { watch.disconnect(); return; }
+            const now = size();
+            if (!svg.clientWidth || (last && Math.abs(now[0] - last[0]) < 1 && Math.abs(now[1] - last[1]) < 1)) return;
+            last = now;
+            if (!touched) fit(topMode);
+          });
+        });
+        watch.observe(svg);
+      },
       size: size,
       // Draws with `draw` now, and again whenever the canvas changes size, for drawings laid
       // out in the canvas's own shape; with `once`, only the first time, for drawings that do
@@ -1075,9 +1097,6 @@ window.beaconGraph = function (h) {
   let fellBack = null;
   if (G3) G3.restored(() => { if (fellBack && fellBack()) { fellBack = null; redraw(); } });
   const SLOW = '3D draws slowly in this browser, so the scene stays still until you move it (Turn starts it again). The 2D button shows the flat drawing.';
-  // `o.flip`: the switch draws the tab again instead (the map, which has no 2D drawing);
-  // `o.note`: a sentence on the 2D drawing; `o.shown(view)`: called each time the drawing is
-  // shown again, with the new 3D view or null, so the level can restyle it.
   // `?` shows the note on how to read the drawing; Escape on it or in it, or a press in the
   // drawing, hides it.
   function helpButton(box) {
@@ -1113,6 +1132,9 @@ window.beaconGraph = function (h) {
     section.querySelector('.gtoolbar').append(el('div', { class: 'gbar' }, el('div', { class: 'seg', role: 'group', 'aria-label': 'Board' }, own),
       el('div', { class: 'gslot' }, box.querySelector('.gtools')), bLists, bFull, bHelp));
   }
+  // `o.flip`: the switch draws the tab again instead (the map, which has no 2D drawing);
+  // `o.note`: a sentence on the 2D drawing; `o.shown(view)`: called each time the drawing is
+  // shown again, with the new 3D view or null, so the level can restyle it.
   function mount(c, build, o) {
     const box = c.node, section = box.closest('.gdraw'), legend = section.querySelector('.legend'), help = box.querySelector('.ghelp');
     for (const k of legend.children) k.classList.add('only2d');
@@ -1605,6 +1627,7 @@ window.beaconGraph = function (h) {
       listSection(c, { title: 'Imports', items: fileItems(v.imports), total: v.imports_total, none: 'It imports no indexed file.', what: 'files' })));
     mount(c, () => file3d(v, ctx));
     c.paint(draw, true);
+    c.followSize();
   }
 
   // ---- level 4: one symbol ----
@@ -1708,12 +1731,13 @@ window.beaconGraph = function (h) {
       listSection(c, { title: 'Uses', items: grouped(v.uses), total: v.uses_total, grouped: true, none: 'It uses nothing Beacon resolves.', what: 'symbols or files' })));
     mount(c, () => symbol3d(v, ctx));
     c.paint(draw, true);
+    c.followSize();
   }
 
   // ---- the board: board.js draws a level of graph.board ----
   let board = null;
   const boardView = () => board || (board = window.beaconBoard({ el, sv, svTitle, num, plural, clip, range, mean, canvas, listSection, side, pinCard, note,
-    columns, drawing, wide, panel, sentence, meta, barButtons, readOnly, editor: editorChoice, BY_NAME }));
+    columns, drawing, wide, panel, sentence, barButtons, readOnly, editor: editorChoice, BY_NAME }));
   // The board drawn now, if any: what the search box tells it.
   const boardNow = () => (board ? board.current() : null);
   function showBoard(ctx, v) {

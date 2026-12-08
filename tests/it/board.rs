@@ -446,9 +446,15 @@ fn at_most_twelve_pills_a_side() {
     assert_eq!(used_by[3], "lib/u03/ · 1");
     // Links reach only the pills shown.
     assert_eq!(v["links"].as_array().unwrap().len(), 12);
-    // At the file level, past 12 importing files the pills are their modules (here: none).
+    // At the file level, past 12 importing files the pills are their modules; in a repo
+    // without modules, the folders its repo level shows (audit 46 P2).
     let v = ask(&ops, &repo, json!({"file": "lib/core/base.ts"}));
-    assert_eq!(pills(&v, "used_by"), ["(no module) · 18"]);
+    let used_by = pills(&v, "used_by");
+    assert_eq!(used_by.len(), 12);
+    assert_eq!(used_by[0], "lib/u00/ · 2");
+    assert_eq!(v["used_by_more"], json!(3));
+    assert_eq!(v["used_by"][0]["kind"], json!("folder"));
+    assert_eq!(v["used_by"][0]["open"], json!({"folder": "lib/u00"}));
 }
 
 #[test]
@@ -592,4 +598,108 @@ links (3):
         &["graph", "board", "--module", "core", "--file", "a.ts"],
     );
     assert!(!out.status.success());
+}
+
+#[test]
+fn a_file_with_more_than_sixty_symbols_folds_them_by_name() {
+    // 70 functions whose names run the other way from their lines, and a class with two
+    // methods; no uses, so the fold goes by name: the last names fold.
+    let mut text = String::new();
+    for i in (0..70).rev() {
+        text.push_str(&format!(
+            "export function s{i:02}(): number {{\n  return {i};\n}}\n"
+        ));
+    }
+    text.push_str("export class zz {\n  a(): number {\n    return 1;\n  }\n  b(): number {\n    return 2;\n  }\n}\n");
+    let (repo, home) = setup("symfold", &owned(&[("src/many.ts", &text)]), None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({"file": "src/many.ts"}));
+    assert_eq!(v["inside"].as_array().unwrap().len(), 60);
+    assert_eq!(v["inside_more"], json!(12));
+    let folded: Vec<&str> = v["folded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["label"].as_str().unwrap())
+        .collect();
+    let mut want: Vec<String> = (59..70).map(|i| format!("s{i}")).collect();
+    want.push("zz".to_string());
+    let mut got: Vec<String> = folded.iter().map(|s| s.to_string()).collect();
+    got.sort();
+    assert_eq!(got, want);
+    // A folded symbol carries its name, parent and lines (audit 46 WO-1).
+    let zz = v["folded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["label"] == json!("zz"))
+        .unwrap();
+    assert_eq!(zz["name"], json!("zz"));
+    assert_eq!(zz["parent"], json!(null));
+    assert!(zz["start"].is_u64() && zz["end"].is_u64(), "{zz}");
+    // The `N more` card counts the folded symbols and their members (WO-2).
+    let more = v["inside"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(more["label"], json!("12 more"));
+    assert_eq!(more["symbols"], json!(14));
+}
+
+#[test]
+fn the_files_at_the_root_of_no_module_and_the_repos_name() {
+    let mut files = modules_project();
+    for i in 0..24 {
+        files.push((
+            format!("loose/l{i:02}.ts"),
+            format!("export const l{i} = {i};\n"),
+        ));
+    }
+    files.push(("a.ts".into(), "export const a = 1;\n".into()));
+    files.push(("b.ts".into(), "export const b = 1;\n".into()));
+    let profile = format!("[repo]\nname = \"shopfront\"\n\n{MANIFEST_PROFILE}");
+    let (repo, home) = setup("rootfiles", &files, Some(&profile));
+    let ops = Ops::open(&home).unwrap();
+    // The repo level is titled with the repo's name, as the page's picker gives it (WO-4).
+    assert_eq!(ask(&ops, &repo, json!({}))["title"], json!("shopfront"));
+    let v = ask(&ops, &repo, json!({"folder": ""}));
+    assert_eq!(v["title"], json!("(no module)"));
+    assert_eq!(
+        card(&v, "(files at the root)")["open"],
+        json!({"folder": "", "direct": true})
+    );
+    // That card's level is titled as the card is (WO-3).
+    let v = ask(&ops, &repo, json!({"folder": "", "direct": true}));
+    assert_eq!(v["title"], json!("(files at the root)"));
+    assert_eq!(labels(&v), ["a.ts", "b.ts"]);
+}
+
+#[test]
+fn an_impl_before_its_struct_joins_the_structs_card() {
+    let files = owned(&[(
+        "src/lib.rs",
+        "impl Foo {\n    pub fn new() -> Foo {\n        Foo\n    }\n    pub fn size(&self) -> usize {\n        1\n    }\n}\n\npub struct Foo;\n\npub fn other() {}\n",
+    )]);
+    let (repo, home) = setup("implfirst", &files, None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({"file": "src/lib.rs"}));
+    assert_eq!(labels(&v), ["Foo", "other"]);
+    assert_eq!(card(&v, "Foo")["symbols"], json!(2));
+}
+
+#[test]
+fn the_command_takes_direct() {
+    let (repo, home) = setup("direct", &rust_shaped(), None);
+    let _guard = Guard(home.clone());
+    let json: Value = serde_json::from_str(&stdout(&beacon(
+        &repo,
+        &home,
+        &["graph", "board", "--folder", "src", "--direct", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(json["title"], json!("(files in src)"));
+    assert_eq!(json["inside"].as_array().unwrap().len(), 20);
+    // `--direct` needs a folder.
+    assert!(
+        !beacon(&repo, &home, &["graph", "board", "--direct"])
+            .status
+            .success()
+    );
 }
