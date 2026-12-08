@@ -69,6 +69,22 @@ const boardCards = `[...document.querySelectorAll('.gsvg.board .bcard')].map((g)
 const portUnderLabel = `(() => { const box = (n) => n.getBoundingClientRect(), labels = [...document.querySelectorAll('.gsvg.board .bcounts rect')].map(box);
   return [...document.querySelectorAll('.gsvg.board .bport')].filter((n) => n.getClientRects().length > 0).map(box)
     .some((q) => labels.some((l) => q.left < l.right && l.left < q.right && q.top < l.bottom && l.top < q.bottom)); })()`;
+// The board's lines (decision 0080, Lines) sampled every 2 units along their paths, and the
+// points that lie inside a card (its edges, where the ports are, excepted).
+const passThrough = `(() => { const boxes = [...document.querySelectorAll('.gsvg.board .bcard')].map((g) => { const t = /translate\\(([-\\d.]+),([-\\d.]+)\\)/.exec(g.getAttribute('transform'));
+    return [+t[1], +t[2], +t[1] + +g.querySelector('.shape').getAttribute('width'), +t[2] + +g.querySelector('.shape').getAttribute('height'), g.dataset.id]; });
+  const paths = [...document.querySelectorAll('.gsvg.board .blink .bline')], inside = [];
+  let samples = 0;
+  for (const q of paths) {
+    const len = q.getTotalLength();
+    for (let d = 0; d <= len; d += 2) {
+      const pt = q.getPointAtLength(d);
+      samples++;
+      const b = boxes.find((r) => pt.x > r[0] + 0.5 && pt.x < r[2] - 0.5 && pt.y > r[1] + 0.5 && pt.y < r[3] - 0.5);
+      if (b) { inside.push(q.parentNode.dataset.from + '>' + q.parentNode.dataset.to + ' in ' + b[4]); break; }
+    }
+  }
+  return { lines: paths.length, samples: samples, inside: inside }; })()`;
 // A press of the left button `n` times (a double click with 2) at the middle of the card labelled `label`.
 async function clickCard(p, label, n) {
   const c = (await p.eval(boardCards)).find((q) => q.label === label);
@@ -2098,24 +2114,36 @@ module.exports = [
     },
   },
   {
-    // Decision 0080, Lines, on a module of `big` with every line drawn: each line's vertical
-    // stretches have an x no other line's have (a lane of its own in each gap it crosses), the
-    // ports of a card's side are apart and on it, and the counts of the card with the most lines,
-    // chosen, sit over no port.
+    // Decision 0080, Lines, on `big` with every line drawn: no line passes through a card (the
+    // repo, a module, a file); on the module, each line's vertical stretches have an x no other
+    // line's have (a lane of its own in each gap it crosses), the lanes of its most crowded gap
+    // are at least 6 px apart, the ports of a card's side are apart and on it, and the counts of
+    // the card with the most lines, chosen, sit over no port.
     name: 'board ports and lanes',
     async run(p, x, h) {
       const R = h.repo('big');
-      await x.open('#graph?repo=' + R + '&level=board&module=core');
-      await p.waitFor(boardReady, 60000);
-      await x.click('.gbar button', 'Lines');
+      for (const [level, rest] of [['the repo', ''], ['a file', '&file=' + encodeURIComponent('src/modules/core/model/model21.ts')], ['the core module', '&module=core']]) {
+        await x.open('#graph?repo=' + R + '&level=board' + rest);
+        await p.waitFor(boardReady, 60000);
+        if (await p.eval(`[...document.querySelectorAll('.gbar button')].find((b) => b.textContent === 'Lines').getAttribute('aria-pressed') === 'false'`)) {
+          await x.click('.gbar button', 'Lines');
+        }
+        const c = await p.eval(passThrough);
+        ok(c.lines > 0 && c.inside.length === 0, level + ': ' + c.lines + ' lines, ' + c.samples + ' points along them, none inside a card: ' + JSON.stringify(c.inside.slice(0, 3)));
+      }
+      const crowd = await p.eval(`(() => {
+        const cols = [...new Set([...document.querySelectorAll('.gsvg.board .bcard')].map((g) => +/translate\\(([-\\d.]+),/.exec(g.getAttribute('transform'))[1]))].sort((a, b) => a - b);
+        const gap = (v) => cols.filter((c) => c < v).length, by = {};
+        document.querySelectorAll('.gsvg.board .blink .bline').forEach((q) => new Set([...q.getAttribute('d').matchAll(/Q([-\\d.]+),/g)].map((m) => +m[1])).forEach((v) => (by[gap(v)] = by[gap(v)] || new Set()).add(v)));
+        const [g, xs] = Object.entries(by).map(([k, v]) => [k, [...v].sort((a, b) => a - b)]).sort((a, b) => b[1].length - a[1].length)[0];
+        return { gap: +g, lanes: xs.length, closest: Math.min(...xs.slice(1).map((v, i) => v - xs[i])) };
+      })()`);
+      ok(crowd.lanes >= 10 && crowd.closest >= 6 - 0.15, 'the most crowded gap\'s lanes at least 6 px apart: ' + JSON.stringify(crowd));
       const s = await p.eval(`(() => {
         // Each line's corners' x (its vertical stretches): a bend's control point is its corner.
         const lanes = [...document.querySelectorAll('.gsvg.board .blink .bline')].map((q) => [...new Set([...q.getAttribute('d').matchAll(/Q([-\\d.]+),/g)].map((m) => m[1]))]);
         const seen = new Map();
         lanes.forEach((xs, i) => xs.forEach((v) => seen.set(v, (seen.get(v) || new Set()).add(i))));
-        // Per card side, its ports' heights.
-        const sides = {};
-        document.querySelectorAll('.gsvg.board .bport').forEach((c) => { const k = c.getAttribute('cx'); (sides[k] = sides[k] || []).push(+c.getAttribute('cy')); });
         const n = {};
         document.querySelectorAll('.gsvg.board .blink').forEach((g) => { for (const e of [g.dataset.from, g.dataset.to]) if (e.startsWith('c')) n[e] = (n[e] || 0) + 1; });
         return { lines: lanes.length, lanes: lanes.flat().length, shared: [...seen.values()].filter((v) => v.size > 1).length,

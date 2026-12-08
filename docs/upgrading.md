@@ -32,16 +32,6 @@ Without `beacon upgrade` (a build that has none), the manual steps in [install.m
 3. Only if the upgrade copied `state.db` (it said "copied state.db to ..."): delete `~/.beacon/state.db`, `state.db-wal` and `state.db-shm`, and copy `state.db` from that `state-<version>-backup-<date>` folder in their place.
 4. `beacon doctor` (and `beacon --version` to see which build runs). The index of a format the old build does not read rebuilds itself on the next call.
 
-## From 0.3.0 to 0.3.1 (not installed yet)
-
-Not installed yet. Nothing to migrate: the state file and the index format are unchanged, so no index rebuilds and `beacon upgrade` copies nothing aside; the hooks, the MCP entry and the CLAUDE.md section are unchanged.
-
-**What you see.**
-- **The board's lines can be followed** ([decision 0080](decisions/0080-the-card-map.md#lines-2026-12-08)). Each line ends at its own small hollow dot on the side of its card or pill, the dots of one side spread around its middle in the order their lines head, instead of every line leaving from the middle of the side; and each line turns on its own track in the gap between two columns, instead of all of them turning at the same x halfway. A line going round under the board (a cycle) runs at its own depth.
-- **Lines are coloured by kind**, and the bar's legend says what each colour means: grey an import, amber a line from a test file or a group of tests only, teal a line to an outside package, purple a use at the file level; the lines of the card under the pointer or chosen are blue and drawn over the others, with their dots. Line widths still count the imports.
-- A chosen card's line counts sit clear of the dots; two counts at one card (a pair of cards of one column importing each other) sit side by side.
-- `beacon graph board --json`: each card and pill gains `tests_only`.
-
 ## From 0.1.0 (any build before 2026-11-21) to 0.2.0
 
 **The state file moves to version 8, one way.** The first `beacon` process of the new build to open `~/.beacon/state.db` (usually a hook) adds two columns: the session that wrote each note, and whether Claude Code gave a call's session id. It takes a moment, runs once, and keeps every row; older ledger rows get the second column from the id's shape. After that, a 0.1.0 build refuses to open the file ("newer than this build knows"), so its notes, ledger and hook log stop working; its hooks stay silent and never fail a session. To go back, restore the copy from step 1.
@@ -167,6 +157,16 @@ Released 2026-12-08. Nothing to migrate: the state file and the index format are
 - **The board shows what sessions did** ([decision 0081](decisions/0081-recent-work.md)), on this machine only: a heat bar on each card's left edge (the reads and edits the hooks logged under it in 14 days), a red `⚑ agents miss this` on files agents kept reaching after a `locate` answer that did not rank them first (from the newest misses report; a report written before this build marks nothing until the next day's), and a `Recent work` button listing the sessions of the last 7 days that edited the repo, with their handoff notes; choosing one tags its files `Edited`. The daily misses report's JSON gains `missed_files` in each repo's entry. Nothing to migrate: the rows were already logged.
 - **`beacon graph board [--module M] [--folder P [--direct]] [--file F] [--json]`** prints a level of the board; the `--json` answers of `beacon graph file` and `beacon graph symbol` gain `worktree`.
 - Nothing to re-install: the hooks' matcher already covers every `mcp__beacon__` tool, so `occurrences` calls are paired with their caller's worktree and agent like the others, and the MCP server entry is unchanged. Run `beacon init` only for the CLAUDE.md section above.
+
+## From 0.3.0 to 0.3.1 (not installed yet)
+
+Not installed yet. Nothing to migrate: the state file and the index format are unchanged, so no index rebuilds and `beacon upgrade` copies nothing aside; the hooks, the MCP entry and the CLAUDE.md section are unchanged.
+
+**What you see.**
+- **The board's lines can be followed** ([decision 0080](decisions/0080-the-card-map.md#lines-2026-12-08)). Each line ends at its own small hollow dot on the side of its card or pill, the dots of one side spread around its middle in the order their lines head, instead of every line leaving from the middle of the side; and each line turns on its own track in the gap between two columns, instead of all of them turning at the same x halfway. No line runs under a card any more: one that crosses a column of cards passes between two of them, or above or below the column. The gaps between the columns widen to fit their tracks 8 px apart (at least 6 px past 160 px), so a busy level is wider and fits smaller: the repo level of a 40-module repo at about 0.37 instead of 0.50 in a 1600×1000 window, its zoomed-out titles larger (30 px) to stay readable. A line going round under the board (a cycle) runs at its own depth.
+- **Lines are coloured by kind**, and the bar's legend says what each colour means: grey an import, amber a line from a test file or a group of tests only, teal a line to an outside package, purple a use at the file level; the lines of the card under the pointer or chosen are blue and drawn over the others, with their dots. Line widths still count the imports.
+- A chosen card's line counts sit clear of the dots; two counts at one card (a pair of cards of one column importing each other) sit side by side.
+- `beacon graph board --json`: each card and pill gains `tests_only`.
 
 ## Between builds before 0.2.0
 

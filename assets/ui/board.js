@@ -208,11 +208,13 @@ window.beaconBoard = function (h) {
     return { cards: pos, used_by: left, uses: right, x0: x0, xr: xr, innerW: Math.max(CW, innerW), strip: lone.length && L ? stripY - 12 : null, lone: lone.length, bottom: bottom, order: order };
   }
 
-  // ---- the lines: ports, lanes and kinds (decision 0080, Lines) ----
-  // A port's radius; the room between ports and between lanes; the most the lanes under the
-  // board take, so they shrink the fitted board little; a bend's radius; the room an arrowhead
-  // takes; a gap's margin on each side of its lanes.
-  const PR = 3.4, PORT = 7, LANE = 8, UNDER_H = 48, BEND = 8, ARROW = 5, EDGE = 12;
+  // ---- the lines: ports, lanes, channels and kinds (decision 0080, Lines) ----
+  // A port's radius; the room between ports, between lanes in a gap (LANE, at least LANE_MIN)
+  // and between lanes in a channel; the width past which a gap's lanes close up to LANE_MIN
+  // before it grows again; the most the lanes under the board take, so they shrink the fitted
+  // board little; a bend's radius; the room an arrowhead takes; a gap's margin on each side of
+  // its lanes; a channel's between two cards.
+  const PR = 3.4, PORT = 7, LANE = 8, LANE_MIN = 6, CHAN = 6, GAP_MAX = 160, UNDER_H = 48, BEND = 8, ARROW = 5, EDGE = 12, CEDGE = 3;
   const f1 = (n) => n.toFixed(1);
   // A path through `pts`, square-cornered with rounded bends: a bend takes at most half of each
   // stretch beside it (all of the first, the last but its arrowhead).
@@ -230,31 +232,44 @@ window.beaconBoard = function (h) {
     return d + ' L' + f1(z.x) + ',' + f1(z.y);
   }
   // Each line of the answer that is drawn, from the answer and the layout alone (the same answer
-  // gives the same lines): its ends, its kind, its two ports and its path.
+  // gives the same lines): its ends, its kind, its two ports and its path. It also widens the
+  // gaps between the columns to fit their lanes, moving the cards and pills of `lay` right.
   //  - A line leaves the right side of its importer and arrives on the left side of what it
-  //    imports (on the right side, between two cards of one column).
+  //    imports (on the right side, between two cards of one column). No line runs under a card.
   //  - Ports: the lines on one side of a card or pill end at their own points, PORT apart around
   //    the side's middle (closer when they do not fit within its margin), top to bottom by where
   //    the other end is: lines to a card of the same column above, the nearest first; then by
   //    the other end's middle; then the lines going round under the board, by the other end's
   //    middle; then lines to a card of the same column below, the farthest first. Lines to the
   //    same column nest that way, and the rest leave in the order they head.
-  //  - Lanes: a line's vertical stretch runs on its own track in the gap it crosses: the band
-  //    beside its pill, else the gap right of its importer; one going round under the board also
-  //    the gap left of what it imports. Tracks are LANE apart (closer when they do not fit),
-  //    centred in the gap; left to right: lines to a card of the same column, the shortest
-  //    first; lines going up, the one entering highest first; lines going down, the one
-  //    entering lowest first (so lines that do not have to cross do not). Lines going round
-  //    under the board each run LANE lower (closer past UNDER_H), the widest lowest.
+  //  - Channels: a line that crosses a column of cards (a pill to a far card, a card to one two
+  //    columns away) crosses it in a free channel: between two of its cards, above the first or
+  //    below the last, the one nearest the height of the line's far port. Between two cards a
+  //    channel's lines are CHAN apart, centred (closer when they do not fit), the one whose ends
+  //    are highest on top; above or below the column each line runs at its far port's height
+  //    when that is free, else as near as it can, CHAN from the next.
+  //  - Lanes: each change of height runs on its own track in a gap: the gap right of the
+  //    importer, the gaps between the columns a line crosses, the one left of what it imports
+  //    (a pill's band beside its pill); one going round under the board uses the gap right of its
+  //    importer and the one left of what it imports. Tracks are LANE apart, centred; a gap grows
+  //    to fit them with an EDGE margin each side, up to GAP_MAX, past which they close up to
+  //    LANE_MIN and the gap grows again as they need. Left
+  //    to right: lines to a card of the same column, the shortest first; lines going up, the one
+  //    entering highest first; lines going down, the one entering lowest first (so lines that do
+  //    not have to cross do not). Lines going round under the board each run LANE lower (closer
+  //    past UNDER_H), the narrowest nearest.
   //  - Kinds: to an outside package; from a test file, or a card or pill of tests only; a use of
   //    the symbol graph (the file level); else an import.
   function wires(v, lay) {
     const at = new Map(v.inside.map((c, i) => [c.id, i]));
-    const xRight = lay.x0 + lay.innerW, UNDER = 1e9;
-    const cardBox = (i) => ({ key: 'c' + i, x: lay.cards[i].x, y: lay.cards[i].y, w: CW, h: CH, item: v.inside[i], end: i });
+    const UNDER = 1e9, colOf = lay.cards.map((p) => Math.round((p.x - lay.x0) / (CW + GX)));
+    const ncols = Math.max(1, ...colOf.map((c) => c + 1));
+    // A box's column: -1 for a Used by pill, `ncols` for a Uses pill.
+    const cardBox = (i) => ({ key: 'c' + i, col: colOf[i], y: lay.cards[i].y, w: CW, h: CH, item: v.inside[i], end: i, x: () => lay.cards[i].x });
     const pillBox = (side, id) => {
       const k = v[side].findIndex((p) => p.id === id);
-      return k < 0 ? null : { key: side + ':' + id, x: lay[side].pos[k].x, y: lay[side].pos[k].y, w: PW, h: PH, item: v[side][k], end: side + ':' + id };
+      return k < 0 ? null : { key: side + ':' + id, col: side === 'used_by' ? -1 : ncols, y: lay[side].pos[k].y, w: PW, h: PH, item: v[side][k], end: side + ':' + id,
+        x: () => lay[side].pos[k].x };
     };
     const lines = [];
     for (const l of v.links) {
@@ -262,13 +277,13 @@ window.beaconBoard = function (h) {
       const s = fc !== undefined ? cardBox(fc) : pillBox('used_by', l.from), t = tc !== undefined ? cardBox(tc) : pillBox('uses', l.to);
       if (!s || !t || (fc === undefined && tc === undefined)) continue;
       const inner = fc !== undefined && tc !== undefined;
-      const shape = !inner || t.x > s.x ? 'fwd' : t.x === s.x ? 'same' : 'back';
+      const shape = t.col > s.col ? 'fwd' : t.col === s.col ? 'same' : 'back';
       const kind = t.item.kind === 'package' ? 'package' : s.item.kind === 'test' || s.item.tests_only ? 'test' : v.level === 'file' ? 'use' : 'import';
-      const line = { l: l, n: lines.length, s: s, t: t, inner: inner, shape: shape, kind: kind, ends: [s.end, t.end], count: l.count };
+      const line = { l: l, n: lines.length, s: s, t: t, inner: inner, shape: shape, kind: kind, ends: [s.end, t.end], count: l.count, segs: [] };
       line.p = [{ line: line, box: s, right: true, other: t }, { line: line, box: t, right: shape === 'same', other: s }];
       lines.push(line);
     }
-    // The ports, side by side.
+    // The ports' heights, side by side.
     const mid = (b) => b.y + b.h / 2;
     const group = (e) => (e.line.shape === 'same' ? (mid(e.other) < mid(e.box) ? 0 : 3) : e.line.shape === 'back' ? 2 : 1);
     const sides = new Map();
@@ -281,56 +296,110 @@ window.beaconBoard = function (h) {
     }
     for (const list of sides.values()) {
       list.sort((a, b) => group(a) - group(b) || (group(a) % 3 ? mid(a.other) - mid(b.other) : mid(b.other) - mid(a.other)) ||
-        a.other.x - b.other.x || a.line.n - b.line.n);
+        a.other.col - b.other.col || a.line.n - b.line.n);
       const n = list.length, box = list[0].box, m = Math.min(10, box.h / 6);
       const sp = n > 1 ? Math.min(PORT, (box.h - 2 * m) / (n - 1)) : 0, r = n > 1 ? Math.max(1.5, Math.min(PR, sp / 2)) : PR;
-      list.forEach((e, k) => { e.x = e.right ? box.x + box.w : box.x; e.y = mid(box) + (k - (n - 1) / 2) * sp; e.r = r; });
+      list.forEach((e, k) => { e.y = mid(box) + (k - (n - 1) / 2) * sp; e.r = r; });
     }
-    // The lanes, gap by gap: `role` 0 the same column, 1 going up, 2 going down.
-    const gaps = new Map();
-    const gapRight = (x) => ({ x: x, w: x === xRight ? BAND : GX });
-    const gapLeft = (x) => (x === lay.x0 ? { x: PW, w: BAND } : { x: x - GX, w: GX });
-    const track = (line, gap, role, yin, yout) => {
-      const seg = { n: line.n, role: role, yin: yin, yout: yout, gap: gap };
-      if (!gaps.has(gap.x)) gaps.set(gap.x, []);
-      gaps.get(gap.x).push(seg);
+    // The channels of each column, top to bottom: above its first card, between two, below its last.
+    const chans = range(ncols).map((c) => {
+      const ys = lay.cards.map((p, i) => (colOf[i] === c ? p.y : null)).filter((y) => y !== null).sort((a, b) => a - b);
+      return [{ kind: 'above', edge: ys[0], lines: [] }].concat(range(Math.max(0, ys.length - 1)).map((k) => ({ kind: 'between', top: ys[k] + CH, bottom: ys[k + 1], lines: [] })),
+        [{ kind: 'below', edge: ys[ys.length - 1] + CH, lines: [] }]);
+    });
+    const away = (ch, y) => (ch.kind === 'above' ? Math.max(0, y - ch.edge + GY / 2) : ch.kind === 'below' ? Math.max(0, ch.edge + GY / 2 - y) :
+      y < ch.top ? ch.top - y : y > ch.bottom ? y - ch.bottom : 0);
+    for (const line of lines) {
+      if (line.shape !== 'fwd') continue;
+      const want = line.p[1].y;
+      line.cross = range(line.t.col - line.s.col - 1).map((k) => {
+        const list = chans[line.s.col + 1 + k];
+        const ch = list.reduce((best, q) => (away(q, want) < away(best, want) ? q : best));
+        const pass = { line: line, want: want, key: line.p[0].y + line.p[1].y, y: want };
+        ch.lines.push(pass);
+        return pass;
+      });
+    }
+    let lowest = -Infinity, highest = Infinity;
+    for (const ch of chans.flat()) {
+      const ps = ch.lines;
+      if (!ps.length) continue;
+      if (ch.kind === 'between') {
+        ps.sort((a, b) => a.key - b.key || a.line.n - b.line.n);
+        const n = ps.length, sp = n > 1 ? Math.min(CHAN, (ch.bottom - ch.top - 2 * CEDGE) / (n - 1)) : 0;
+        ps.forEach((q, k) => { q.y = (ch.top + ch.bottom) / 2 + (k - (n - 1) / 2) * sp; });
+      } else if (ch.kind === 'below') {
+        ps.sort((a, b) => a.want - b.want || a.line.n - b.line.n);
+        ps.forEach((q, k) => { q.y = Math.max(q.want, ch.edge + GY / 2, k ? ps[k - 1].y + CHAN : -Infinity); lowest = Math.max(lowest, q.y); });
+      } else {
+        ps.sort((a, b) => b.want - a.want || a.line.n - b.line.n);
+        ps.forEach((q, k) => { q.y = Math.min(q.want, ch.edge - GY / 2, k ? ps[k - 1].y - CHAN : Infinity); highest = Math.min(highest, q.y); });
+      }
+    }
+    // The lanes, gap by gap (gap g is right of column g, -1 the Used by band): `role` 0 the same
+    // column, 1 going up, 2 going down.
+    const gaps = range(ncols + 1).map(() => []);
+    const track = (line, g, role, yin, yout) => {
+      const seg = { n: line.n, role: role, yin: yin, yout: yout, g: g };
+      gaps[g + 1].push(seg);
       line.segs.push(seg);
     };
     for (const line of lines) {
       const [a, b] = line.p;
-      line.segs = [];
-      if (line.shape === 'same') track(line, gapRight(line.s.x + CW), 0, a.y, b.y);
+      if (line.shape === 'same') track(line, line.s.col, 0, a.y, b.y);
       else if (line.shape === 'back') {
-        track(line, gapRight(line.s.x + CW), 2, a.y, UNDER);
-        track(line, gapLeft(line.t.x), 1, UNDER, b.y);
-      } else if (Math.abs(a.y - b.y) >= 0.5) {
-        const gap = line.inner ? gapRight(line.s.x + CW) : line.t.key.startsWith('uses:') ? { x: xRight, w: BAND } : { x: PW, w: BAND };
-        track(line, gap, b.y < a.y ? 1 : 2, a.y, b.y);
+        track(line, line.s.col, 2, a.y, UNDER);
+        track(line, line.t.col - 1, 1, UNDER, b.y);
+      } else {
+        const ys = [a.y].concat(line.cross.map((q) => q.y), [b.y]);
+        for (let k = 0; k + 1 < ys.length; k++) {
+          if (Math.abs(ys[k] - ys[k + 1]) >= 0.5) track(line, line.s.col + k, ys[k + 1] < ys[k] ? 1 : 2, ys[k], ys[k + 1]);
+        }
       }
     }
-    for (const segs of gaps.values()) {
+    // Each gap as wide as its lanes need (a band at least BAND, a gap between columns GX), then
+    // the columns and the Uses pills placed after them.
+    const room = (n, sp) => Math.max(0, n - 1) * sp + 2 * EDGE;
+    const widths = gaps.map((segs, i) => Math.max(i === 0 || i === ncols ? BAND : GX, room(segs.length, LANE) <= GAP_MAX ? room(segs.length, LANE) :
+      Math.max(GAP_MAX, room(segs.length, LANE_MIN))));
+    const left = [];
+    let x = PW;
+    const colX = [];
+    for (let g = -1; g < ncols; g++) {
+      left[g + 1] = x;
+      x += widths[g + 1];
+      if (g + 1 < ncols) { colX[g + 1] = x; x += CW; }
+    }
+    lay.cards.forEach((p, i) => { p.x = colX[colOf[i]]; });
+    lay.x0 = colX[0];
+    lay.innerW = colX[ncols - 1] + CW - colX[0];
+    lay.xr = x;
+    lay.uses.pos.forEach((p) => { p.x = x; });
+    gaps.forEach((segs, i) => {
       segs.sort((a, b) => a.role - b.role || (a.role === 0 ? Math.abs(a.yout - a.yin) - Math.abs(b.yout - b.yin) :
         a.role === 1 ? a.yin - b.yin || a.yout - b.yout : b.yin - a.yin || b.yout - a.yout) || a.n - b.n);
-      const n = segs.length, gap = segs[0].gap, sp = n > 1 ? Math.min(LANE, (gap.w - 2 * EDGE) / (n - 1)) : 0;
-      segs.forEach((s, k) => { s.x = gap.x + gap.w / 2 + (k - (n - 1) / 2) * sp; });
-    }
-    // Under the board: the narrowest nearest; of two as wide, the one whose ends are lower.
+      const n = segs.length, w = widths[i], sp = n > 1 ? Math.min(LANE, (w - 2 * EDGE) / (n - 1)) : 0;
+      segs.forEach((s, k) => { s.x = left[i] + w / 2 + (k - (n - 1) / 2) * sp; });
+    });
+    // Under the board, below every card and channel: the narrowest nearest; of two as wide, the
+    // one whose ends are lower.
     const backs = lines.filter((line) => line.shape === 'back');
-    const span = (line) => line.segs[0].gap.x - line.segs[1].gap.x;
+    const span = (line) => line.segs[0].g - line.segs[1].g;
     backs.sort((a, b) => span(a) - span(b) || (b.p[0].y + b.p[1].y) - (a.p[0].y + a.p[1].y) || a.n - b.n);
-    const deep = backs.length > 1 ? Math.min(LANE, UNDER_H / (backs.length - 1)) : 0;
-    backs.forEach((line, k) => { line.under = lay.bottom + 14 + k * deep; });
+    const deep = backs.length > 1 ? Math.min(LANE, UNDER_H / (backs.length - 1)) : 0, base = Math.max(lay.bottom, lowest) + 14;
+    backs.forEach((line, k) => { line.under = base + k * deep; });
     // The paths: from the importer's port to the arrowhead's tip at the other port's edge.
     for (const line of lines) {
+      for (const e of line.p) e.x = e.box.x() + (e.right ? e.box.w : 0);
       const [a, b] = line.p, tip = { x: b.x + (b.right ? 1 : -1) * (b.r + 0.6), y: b.y };
       const pts = [{ x: a.x, y: a.y }];
       for (const s of line.segs) {
-        pts.push({ x: s.x, y: s.yin === UNDER ? line.under : a.y }, { x: s.x, y: s.yout === UNDER ? line.under : b.y });
+        pts.push({ x: s.x, y: s.yin === UNDER ? line.under : s.yin }, { x: s.x, y: s.yout === UNDER ? line.under : s.yout });
       }
       pts.push(tip);
       line.d = rounded(pts);
     }
-    return { lines: lines, under: lay.bottom + 14 + Math.max(0, backs.length - 1) * deep };
+    return { lines: lines, under: base + Math.max(0, backs.length - 1) * deep, top: Math.min(0, highest - 8) };
   }
 
   // ---- one level ----
@@ -347,7 +416,8 @@ window.beaconBoard = function (h) {
         v.level === 'repo' ? 'This repo has no code or test files Beacon indexes yet.' : 'Nothing here: no code or test files.'))));
       return;
     }
-    const lay = layout(v);
+    // The lines widen the gaps their lanes need, so they are worked out before anything is drawn.
+    const lay = layout(v), wired = wires(v, lay);
     const c = canvas('Board of ' + v.title + ': ' + plural(cards.length, 'card') + ', what imports into them on the left and what they import on the right; the lists beside it have the same content');
     c.node.classList.remove('is3d');
     c.svg.classList.add('board');
@@ -531,7 +601,7 @@ window.beaconBoard = function (h) {
       if (!cards.length) parts.push(sv('text', { class: 'dim', x: lay.x0, y: HEAD + 14 }, v.level === 'file' ? 'no symbols Beacon indexes' : 'no code or test files'));
       if (lay.strip !== null) parts.push(sv('text', { class: 'dim', x: lay.x0, y: lay.strip }, 'no line to another card (' + lay.lone + ')'));
       // The lines under the cards, their ports above them (decision 0080, Lines).
-      const wired = wires(v, lay), ports = [];
+      const ports = [];
       for (const line of wired.lines) {
         const words = line.s.item.label + (use ? ' uses ' : ' imports ') + line.t.item.label + ': ' + plural(line.count, use ? 'use' : 'import');
         const cls = ' lk-' + line.kind + (line.inner ? ' binner' : '');
@@ -555,7 +625,7 @@ window.beaconBoard = function (h) {
           icon(card.kind, 10, 10),
           sv('text', { class: 'btitle', x: 30, y: 21 }, tail(card.label, 27)),
           // Below 60% scale (semantic zoom) only this larger title shows, with the badges and tags.
-          sv('text', { class: 'btitlez', x: 30, y: 48 }, tail(card.label, 15)),
+          sv('text', { class: 'btitlez', x: 30, y: 52 }, tail(card.label, 12)),
           card.sub ? sv('text', { class: 'bsub', x: 30, y: 36 }, tail(card.sub, 30)) : null,
           sv('text', { class: 'bdesc' + (card.doc ? ' isdoc' : ''), x: 10, y: 55 }, clip(card.doc || card.defines, 37)),
           sv('text', { class: 'bfoot', x: 10, y: CH - 9 }, clip(figures(card), 30)),
@@ -631,7 +701,7 @@ window.beaconBoard = function (h) {
           const g = sv('g', { class: 'node bpill k-' + p.kind, transform: 'translate(' + at.x + ',' + at.y.toFixed(1) + ')', 'data-id': p.id },
             svTitle(p.label + ': ' + (p.defines || plural(p.count, 'import') + (side === 'used_by' ? ' into it' : ' from it'))),
             sv('rect', { class: 'shape', width: PW, height: PH }), icon(p.kind, 8, 8),
-            sv('text', { class: 'bplabel', x: 28, y: 19 }, tail(p.label, 19)), sv('text', { class: 'bplabelz', x: 28, y: 22 }, tail(p.label, 11)),
+            sv('text', { class: 'bplabel', x: 28, y: 19 }, tail(p.label, 19)), sv('text', { class: 'bplabelz', x: 28, y: 23 }, tail(p.label, 10)),
             sv('text', { class: 'bpcount', x: PW - 10, y: 19, 'text-anchor': 'end' }, num(p.count)));
           // A package opens no level: its pill shows its details, with the text to copy.
           const go = p.open ? () => ctx.goBoard(p.open) : p.kind === 'package' ? () => pillDetails(p) : () => {};
@@ -646,7 +716,7 @@ window.beaconBoard = function (h) {
       linesLayer = sv('g', {}, lines);
       portsLayer = sv('g', { 'aria-hidden': 'true' }, ports);
       c.layer.append(sv('g', {}, parts), linesLayer, sv('g', {}, cardsG, pillGs), portsLayer, labelsLayer);
-      c.setBounds(-16, -8, lay.xr + PW + 16, wired.under + 20);
+      c.setBounds(-16, wired.top - 8, lay.xr + PW + 16, wired.under + 20);
       c.fit(false, 0.95, 1);
       lit();
       if (hits) mark(hits);
