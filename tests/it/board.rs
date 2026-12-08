@@ -1296,6 +1296,14 @@ fn recent_work_heat_and_missed_files() {
     assert_eq!(card(&v, "admin")["heat"], json!(null));
     assert_eq!(card(&v, "(no module)")["edited"], json!(null));
     assert_eq!(card(&v, "(no module)")["heat"], json!(null));
+    // The marker the page layer sets for another computer: no activity at all, session or not
+    // (audit 48 second look WO-6).
+    let v = ask(&ops, &repo, json!({"session": "s1", "activity": false}));
+    for name in ["shop", "core"] {
+        for field in ["heat", "edited", "missed"] {
+            assert_eq!(card(&v, name)[field], json!(null), "{name} {field}");
+        }
+    }
 
     // Kept until a new row comes.
     touch(
