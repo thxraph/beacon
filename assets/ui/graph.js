@@ -81,8 +81,11 @@ window.beaconGraph = function (h) {
     const svg = sv('svg', { class: 'gsvg', role: 'group', 'aria-label': label, tabindex: -1 },
       sv('defs', {}, marker('g-arrow', ''), marker('g-arrow-accent', 'mk-accent'), marker('g-arrow-muted', 'mk-muted'),
         marker('g-arrow-on', 'mk-on')), layer);
-    let k = 1, tx = 0, ty = 0, bounds = { x: 0, y: 0, w: 1, h: 1 };
-    const apply = () => layer.setAttribute('transform', 'translate(' + tx.toFixed(1) + ',' + ty.toFixed(1) + ') scale(' + k.toFixed(4) + ')');
+    let k = 1, tx = 0, ty = 0, bounds = { x: 0, y: 0, w: 1, h: 1 }, onScale = null;
+    const apply = () => {
+      layer.setAttribute('transform', 'translate(' + tx.toFixed(1) + ',' + ty.toFixed(1) + ') scale(' + k.toFixed(4) + ')');
+      if (onScale) onScale(k);
+    };
     const size = () => [svg.clientWidth || 800, svg.clientHeight || 500];
     function zoomAt(f, cx, cy) {
       touched = true;
@@ -241,6 +244,8 @@ window.beaconGraph = function (h) {
       setBounds(x0, y0, x1, y1) { bounds = { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) }; },
       fit: fit,
       refit: () => fit(topMode),
+      // Calls `f` with the scale now and after each pan, zoom or fit (the board's semantic zoom).
+      scaled(f) { onScale = f; f(k); },
       // Fits again, as the opening fit did, whenever the canvas changes size, until the user pans
       // or zooms (decision 0080, audit 46 P3): for drawings that are not laid out again then.
       followSize() {

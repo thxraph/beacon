@@ -9,6 +9,7 @@ pub mod cli;
 pub mod client;
 pub mod daemon;
 pub mod daily;
+pub mod describe;
 pub mod desktop;
 pub mod docs;
 pub mod doctor;

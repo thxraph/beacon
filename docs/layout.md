@@ -105,13 +105,14 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ## Imports, symbol graph and impact
 
-- `src/imports/mod.rs`: the languages with imports and uses (`Imports`) and the per-language resolver the import graph calls (decision 0041); `imports/ts.rs` (workspace packages, tsconfig aliases, then `impact::resolve`) and `imports/rust.rs` (module paths through the file layout, crate roots and the Cargo workspace), `imports/python.rs` (module paths through the package roots: `__init__.py` chains, `src/`, the roots build configs declare, namespace packages) and `imports/php.rs` (Composer PSR-4 and PSR-0 maps, the names the PHP files declare, include paths).
+- `src/imports/mod.rs`: the languages with imports and uses (`Imports`) and the per-language resolver the import graph calls (decision 0041); `imports/ts.rs` (workspace packages, tsconfig aliases, then `impact::resolve`) and `imports/rust.rs` (module paths through the file layout, crate roots and the Cargo workspace), `imports/python.rs` (module paths through the package roots: `__init__.py` chains, `src/`, the roots build configs declare, namespace packages), `imports/php.rs` (Composer PSR-4 and PSR-0 maps, the names the PHP files declare, include paths) and `imports/outside.rs` (which unresolved specifiers name an outside package the `Cargo.toml` and `package.json` files declare, or Python's not in the standard library; decision 0080).
 - `src/tsconfig.rs`: the `paths` and `baseUrl` of the view's `tsconfig.json` and `jsconfig.json` files (with `extends`), and the specifiers they resolve for the import graph.
 - `src/symgraph.rs`: the symbol graph of a worktree's view, resolved through bindings and re-exports, and the cache that keeps the graphs of four worktrees.
 - `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), the importers and tests of a file, and the users and tests of a symbol.
 - `src/impact/changed.rs`: `impact --changed`: the symbols the working tree changed, added or removed against `HEAD`, their users, and the tests to run.
 - `src/graph.rs`: the `graph.*` daemon methods behind `beacon graph` and the page's graph, and their text.
-- `src/board.rs`: `graph.board`, one level of the card map: grouping, folding, pills, links, descriptions, front doors, the levels kept per view and what changed against `HEAD`, and its text (decision 0080).
+- `src/board.rs`: `graph.board`, one level of the card map: grouping, folding, pills (outside packages among them), links, descriptions, front doors, test badges, the levels kept per view, and what changed against `HEAD` and the notes laid over them, and its text (decision 0080).
+- `src/describe.rs`: the card map's descriptions from the source: a file's leading comment per language and a README's first paragraph, from the first 4 KB of the content the view holds, never from a `never_index` file, kept per content hash (decision 0080).
 
 ### Tests
 

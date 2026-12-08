@@ -89,7 +89,9 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             "graph.module" => cx.module(str_param(params, "module")?),
             "graph.file" => cx.file(str_param(params, "path")?),
             "graph.symbol" => cx.symbol(str_param(params, "target")?),
-            "graph.board" => crate::board::answer(store, &checkout, repo, graphs, sg, params),
+            "graph.board" => {
+                crate::board::answer(store, &checkout, repo, graphs, sg, ops.home(), params)
+            }
             "graph.find" => cx.find(
                 params["query"].as_str().unwrap_or_default(),
                 params["limit"]

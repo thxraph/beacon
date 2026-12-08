@@ -1463,8 +1463,9 @@ fn n2_a_port_taken_on_ipv6_moves_the_page() {
 /// a doc comment carry a marker; every read-only method a LAN peer may call, asked about that
 /// file and its symbols, answers without it, signatures as `kind name` and pointer lines as
 /// `path:start-end  name  [hash7]`. This machine still gets the signatures. The board's
-/// descriptions (decision 0080): a module's summary from its manifest and a symbol's doc carry
-/// the marker too, and no level of `graph.board` gives it to the LAN.
+/// descriptions (decision 0080): a module's summary from its manifest, a symbol's doc, a file's
+/// leading comment, a README and a note's text carry the marker too, and no level of
+/// `graph.board` gives it to the LAN, which gets the notes' counts only.
 #[test]
 fn n1_a_lan_peer_gets_no_source_text() {
     const MARK: &str = "SECRET_MARKER_VALUE";
@@ -1504,9 +1505,29 @@ fn n1_a_lan_peer_gets_no_source_text() {
         ),
     );
     write(
+        &repo,
+        "src/plain/lead.ts",
+        &format!("// {MARK} lead.\nexport const lead = 1;\n"),
+    );
+    write(
+        &repo,
+        "src/plain/README.md",
+        &format!("# Plain\n\n{MARK} readme.\n"),
+    );
+    write(
         &home,
         "profiles/vault.toml",
-        "[modules]\nadapter = \"manifest\"\nroots = [\"src/mods/*\"]\n",
+        &format!(
+            "[modules]\nadapter = \"manifest\"\nroots = [\"src/mods/*\"]\n\n\
+             [tests]\ncommand = \"{MARK}=1 npx vitest run {{files}}\"\n"
+        ),
+    );
+    // A test of `use.ts`, so `secret.ts`'s card has a test badge with a `run:` line holding the
+    // profile's command.
+    write(
+        &repo,
+        "src/use.test.ts",
+        "import { both } from \"./use\";\ntest(\"t\", () => both);\n",
     );
     init(&repo);
     git(&repo, &["add", "."]);
@@ -1543,15 +1564,35 @@ fn n1_a_lan_peer_gets_no_source_text() {
             "graph.board",
             json!({"repo": common, "file": "src/mods/vault/open.ts"}),
         ),
+        (
+            "graph.board",
+            json!({"repo": common, "folder": "src/plain"}),
+        ),
     ];
+    // A note pointing at a file in no module: its text is on the repo level's card.
+    let noted = Command::new(exe())
+        .args([
+            "note",
+            "decision",
+            &format!("{MARK} note."),
+            "--pointer",
+            "src/secret.ts",
+        ])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_UPDATE_URL", "off")
+        .output()
+        .unwrap();
+    assert!(noted.status.success(), "{noted:?}");
     for method in beacon::ui::READ_ONLY_METHODS {
         calls.push((method, read_only_params(method, &common)));
     }
     // This machine sees the value in the signatures: the marker is there to be found.
     let local = page.api("graph.find", json!({"repo": common, "query": "key"}));
     assert!(local.to_string().contains(MARK), "{local}");
-    // And in the board's descriptions: a module's summary, a file's and a symbol's doc.
-    for (_, params) in calls.iter().filter(|(m, _)| *m == "graph.board").take(5) {
+    // And in the board's descriptions: a module's summary, a file's and a symbol's doc, a
+    // leading comment and a README, a note's text.
+    for (_, params) in calls.iter().filter(|(m, _)| *m == "graph.board").take(6) {
         let local = page.api("graph.board", params.clone());
         assert!(local.to_string().contains(MARK), "{params}: {local}");
     }
@@ -1579,6 +1620,40 @@ fn n1_a_lan_peer_gets_no_source_text() {
         assert_eq!(r.status, 200, "{method} {params}: {}", r.body);
         assert!(!r.body.contains(MARK), "{method} {params}: {}", r.body);
     }
+    // The test badge: the files on the LAN, not the command, which is the profile's text
+    // (decision 0043, 2026-12-08). `graph.changed` gives no `run` (its answer is the changed
+    // files); a command list in any answer is nulled by the same rule (unit test in src/ui.rs).
+    let secret = |v: &Value| -> Value {
+        v["inside"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == json!("src/secret.ts"))
+            .unwrap_or_else(|| panic!("{v}"))["tests"]
+            .clone()
+    };
+    let here = secret(&page.api("graph.board", json!({"repo": common, "folder": ""})));
+    assert!(
+        here["run"].as_str().is_some_and(|r| r.contains(MARK)),
+        "{here}"
+    );
+    let there =
+        secret(&lan("graph.board", &json!({"repo": common, "folder": ""})).json()["result"]);
+    assert_eq!(there["run"], json!(null), "{there}");
+    assert_eq!(there["files"], json!(["src/use.test.ts"]));
+    // The LAN gets the notes' counts.
+    let board = lan("graph.board", &json!({"repo": common})).json()["result"].clone();
+    let loose = board["inside"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["label"] == json!("(no module)"))
+        .unwrap_or_else(|| panic!("{board}"))
+        .clone();
+    assert_eq!(
+        loose["notes"],
+        json!({"decisions": 1, "dead_ends": 0, "doc": null})
+    );
     let found = lan("graph.find", &calls[0].1).json()["result"].clone();
     let key = found["symbols"]
         .as_array()

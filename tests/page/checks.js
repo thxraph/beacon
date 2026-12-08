@@ -1955,6 +1955,80 @@ module.exports = [
       } finally { fs.writeFileSync(f, orig); h.beacon('repo', 'sync', h.dir('big')); }
     },
   },
+  {
+    // 2.5 (wave 1b): the repo of 40 modules fitted is below 60% scale: titles grow and the
+    // descriptions and footers hide; zoomed in past 60% they come back.
+    name: 'board semantic zoom',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      const st = () => p.eval(`(() => { const s = document.querySelector('.gsvg.board'), g = s.querySelector(':scope > g'), k = +/scale\\(([\\d.]+)\\)/.exec(g.getAttribute('transform'))[1];
+        const shown = (sel) => getComputedStyle(s.querySelector(sel)).display !== 'none'; const z = s.querySelector('.bcard .btitlez');
+        return { k: k, far: s.classList.contains('bfar'), big: shown('.bcard .btitlez'), desc: shown('.bcard .bdesc'), foot: shown('.bcard .bfoot'), title: shown('.bcard .btitle'),
+          size: parseFloat(getComputedStyle(z).fontSize) * k }; })()`);
+      let s = await st();
+      ok(s.k < 0.6 && s.far && s.big && !s.desc && !s.foot && !s.title, 'fitted, 40 modules: titles only: ' + JSON.stringify(s));
+      ok(s.size >= 10, 'the grown title is at least 10 px on the screen: ' + s.size.toFixed(1));
+      for (let n = 0; n < 6 && (await st()).k < 0.6; n++) await x.click('.gtools button', '+');
+      s = await st();
+      ok(s.k >= 0.6 && !s.far && !s.big && s.desc && s.foot && s.title, 'zoomed in: the whole cards: ' + JSON.stringify(s));
+    },
+  },
+  {
+    // 9.5, 9.6 and section 4 (wave 1b), from a fixed answer: the test and notes badges, their
+    // details, a package pill and its copy text; the line counts of a choice do not overlap.
+    name: 'board badges',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__copied = []; Object.defineProperty(navigator, 'clipboard', { value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve(); } } });` });
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      const card = (id, label, more) => Object.assign({ id: id, kind: 'code', label: label, sub: 'src/core', doc: null, defines: 'defines X', files: null, symbols: 1, lines: 10,
+        change: null, changed: null, open: { file: 'src/core/' + label }, path: 'src/core/' + label, line: 1, front: [], tests: null, notes: null }, more);
+      const answer = { worktree: 'C:/w', level: 'module', title: 'core', doc: null, defines: '3 files', module: 'core', folder: null, direct: false, file: null, with_modules: true,
+        inside: [
+          card('c0', 'a.ts', { tests: { count: 2, files: ['src/core/a.test.ts', 'src/core/b.test.ts'], run: 'run: npx vitest run src/core/a.test.ts src/core/b.test.ts' },
+            notes: { decisions: 2, dead_ends: 1, doc: [{ kind: 'decision', text: 'Keep it small.' }, { kind: 'dead-end', text: 'Caching failed.' }] } }),
+          card('c1', 'b.ts', { tests: { count: 0, files: [], run: null } }),
+          card('c2', 'sub/', { kind: 'folder', sub: 'src/core/sub/', path: 'src/core/sub/', files: 3, open: { module: 'core', folder: 'src/core/sub' }, tests: { count: 1, of: 3 },
+            notes: { decisions: 0, dead_ends: 1, doc: null } }),
+          card('c3', 'a.test.ts', { kind: 'test' }),
+        ],
+        used_by: [{ id: 'u0', kind: 'module', label: 'shop', count: 1, open: { module: 'shop' }, defines: null }],
+        uses: [{ id: 's0', kind: 'package', label: 'utilkit', count: 2, open: null, defines: 'imported by 2 files' }, { id: 's1', kind: 'module', label: 'util', count: 1, open: { module: 'util' }, defines: null }],
+        inside_more: 0, used_by_more: 0, uses_more: 0, folded: [], changed: { added: 0, modified: 0, deleted: 0 },
+        links: [{ from: 'u0', to: 'c0', count: 1 }, { from: 'c0', to: 's0', count: 1 }, { from: 'c0', to: 's1', count: 3 }, { from: 'c1', to: 's0', count: 1 }, { from: 'c0', to: 'c1', count: 2 }] };
+      await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(answer)})`);
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core');
+      const badges = await p.eval(`Object.fromEntries([...document.querySelectorAll('.gsvg.board .bcard')].map((g) => [g.querySelector('.btitle').textContent,
+        [...g.querySelectorAll('.bbadge')].map((b) => [...b.classList].filter((c) => c !== 'bbadge').join('') + ':' + b.querySelector('text').textContent + (b.querySelector('.bdead') ? ':red' : ''))]))`);
+      ok(JSON.stringify(badges) === JSON.stringify({ 'a.ts': ['bnotes:◆ 2 · 1:red', 'bt-some:✓ 2 tests'], 'b.ts': ['bt-none:no tests'], 'sub/': ['bnotes:◆ 1:red', 'bt-group:tests 1/3'], 'a.test.ts': [] }),
+        'the badges: ' + JSON.stringify(badges));
+      const title = await p.eval(`[...document.querySelectorAll('.gsvg.board .bbadge.bnotes title')].map((t) => t.textContent)`);
+      ok(title[0] === '2 decisions · 1 dead end\ndecision: Keep it small.\ndead end: Caching failed.' && title[1] === '1 dead end', 'the notes\' lines on hover, counts alone without them: ' + JSON.stringify(title));
+      // A click on the test badge chooses the card: its details list the tests and the run: line.
+      await p.eval(`[...document.querySelectorAll('.gsvg.board .bcard')][0].querySelector('.bt-some').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+      await sleep(150);
+      const d = await p.eval(`({ pin: document.querySelector('.gpin h2').textContent, tests: [...document.querySelectorAll('.gpin .btests li')].map((l) => l.textContent),
+        run: (document.querySelector('.gpin pre.brun') || {}).textContent, notes: [...document.querySelectorAll('.gpin .bnotes-list li')].map((l) => l.textContent) })`);
+      ok(d.pin === 'a.ts' && d.tests.length === 2 && d.run === answer.inside[0].tests.run && d.notes.length === 2, 'the badge\'s details: ' + JSON.stringify(d));
+      // The chosen card's line counts: one per line, none overlapping.
+      const boxes = await p.eval(`[...document.querySelectorAll('.gsvg.board .bcounts g')].map((g) => { const r = g.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })`);
+      const overlap = boxes.some((a, i) => boxes.some((b, j) => j > i && a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]));
+      ok(boxes.length === 4 && !overlap, 'the line counts of a choice: ' + boxes.length + ', overlapping: ' + overlap);
+      // A package pill: its details and the text to copy.
+      await p.eval(`[...document.querySelectorAll('.gsvg.board .bpill')].find((g) => g.dataset.id === 's0').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))`);
+      await sleep(150);
+      const pk = await p.eval(`({ pin: document.querySelector('.gpin h2').textContent, kind: document.querySelector('.gpin').textContent.includes('imported by 2 files'),
+        icon: !!document.querySelector('.gsvg.board .bpill.k-package .bi-package') })`);
+      await p.eval(`[...document.querySelectorAll('.gpin button')].find((b) => b.textContent.startsWith('⧉')).click()`);
+      await sleep(150);
+      const copied = await p.eval('window.__copied[0]');
+      ok(pk.pin === 'utilkit' && pk.kind && pk.icon && copied === 'package utilkit', 'a package: ' + JSON.stringify(pk) + ', copied ' + copied);
+      await p.eval(`delete window.__stub['graph.board']`);
+    },
+  },
 ];
 
 // The tool calls of a Claude Code session: `beacon serve --mcp` in the repo `dir` with the session

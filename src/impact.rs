@@ -58,6 +58,11 @@ pub struct Graph {
     /// Beside each, the path index it resolves to, with `WHOLE` set when the specifier names
     /// that file as a whole (`imports::Resolver::resolve`).
     spec_targets: Vec<u32>,
+    /// The outside packages the view's files import (`imports::Outside`), by name.
+    packages: Vec<String>,
+    /// (path index, index in `packages`) for each file importing a package, sorted, without
+    /// repeats (decision 0080).
+    outside: Vec<(u32, u32)>,
 }
 
 /// In `Graph::spec_targets`: the specifier names the file as a whole.
@@ -75,6 +80,16 @@ fn spec_hash(spec: &str) -> u64 {
 impl Graph {
     /// Builds the graph from the stored import edges of the worktree's view.
     pub fn build(store: &Store, checkout: &Checkout) -> Result<Graph> {
+        Graph::build_with(store, checkout, &|_| false)
+    }
+
+    /// `build`, never opening a file `never` matches (the profile's `never_index`) for the
+    /// outside packages' manifests (decision 0080, audit 47).
+    pub fn build_with(
+        store: &Store,
+        checkout: &Checkout,
+        never: &dyn Fn(&str) -> bool,
+    ) -> Result<Graph> {
         let id = worktree(store, checkout)?;
         let mut files = store::files(store, id)?;
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -86,6 +101,8 @@ impl Graph {
             .collect();
         let mut importers: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
         let mut specs: Vec<Vec<(u64, u32)>> = vec![Vec::new(); files.len()];
+        let mut names: HashMap<String, u32> = HashMap::new();
+        let mut outside: Vec<(u32, u32)> = Vec::new();
         each_resolved(
             store,
             checkout,
@@ -100,7 +117,18 @@ impl Graph {
                     importers[at as usize].push(from);
                 }
             },
+            Some((never, &mut |from, package| {
+                let n = names.len() as u32;
+                let p = *names.entry(package.to_string()).or_insert(n);
+                outside.push((from, p));
+            })),
         )?;
+        outside.sort_unstable();
+        outside.dedup();
+        let mut packages = vec![String::new(); names.len()];
+        for (name, p) in names {
+            packages[p as usize] = name;
+        }
         let mut spec_at = Vec::with_capacity(files.len() + 1);
         let (mut spec_hashes, mut spec_targets) = (Vec::new(), Vec::new());
         for mut list in specs {
@@ -130,7 +158,18 @@ impl Graph {
             spec_at,
             spec_hashes,
             spec_targets,
+            packages,
+            outside,
         })
+    }
+
+    /// The outside packages the file at path index `i` imports (decision 0080).
+    pub fn packages_at(&self, i: usize) -> impl Iterator<Item = &str> + '_ {
+        let first = self.outside.partition_point(|&(f, _)| (f as usize) < i);
+        self.outside[first..]
+            .iter()
+            .take_while(move |&&(f, _)| f as usize == i)
+            .map(|&(_, p)| self.packages[p as usize].as_str())
     }
 
     /// The index of `path` among the view's paths.
@@ -237,10 +276,18 @@ impl Graph {
     }
 }
 
+/// What `each_resolved` does with the edges that resolve to no file: the files never to open
+/// (the profile's `never_index`), and the callback for those that name an outside package.
+type Miss<'m> = Option<(&'m dyn Fn(&str) -> bool, &'m mut dyn FnMut(u32, &str))>;
+
 /// Calls `hit(from, specifier, to, whole)` for each import edge of the view's `files` (in path
 /// order) that resolves to a path of `paths`, `from` being the importing file's index in
 /// `files`, by the resolver of the importing file's language (`imports`). `paths` may hold
-/// paths that `files` does not (a deleted file, to find what imported it).
+/// paths that `files` does not (a deleted file, to find what imported it). With `miss`, calls
+/// `miss(from, package)` for each edge that resolves to none of them and names an outside
+/// package the view's manifests declare (`imports::Outside`, decision 0080); a Python name whose
+/// first segment or whole module path resolves from the importing file is the repo's own, not a
+/// package (audit 47).
 fn each_resolved(
     store: &Store,
     checkout: &Checkout,
@@ -248,6 +295,7 @@ fn each_resolved(
     files: &[File],
     paths: &HashSet<&str>,
     mut hit: impl FnMut(u32, &str, &str, bool),
+    mut miss: Miss,
 ) -> Result<()> {
     let mut by_blob: Vec<(i64, u32)> = files
         .iter()
@@ -257,6 +305,12 @@ fn each_resolved(
     by_blob.sort_unstable();
     let context = crate::imports::Context::read(store, checkout, files, paths)?;
     let resolver = context.resolver(files);
+    let outside = match &miss {
+        Some((never, _)) => Some(crate::imports::Outside::read(
+            checkout, files, paths, never,
+        )?),
+        None => None,
+    };
     let mut stmt = store.conn.prepare(
         "SELECT blob_id, target FROM import_edge WHERE blob_id IN
              (SELECT b.id FROM view v JOIN blob b ON b.hash = v.hash WHERE v.worktree_id = ?1)",
@@ -271,6 +325,22 @@ fn each_resolved(
             if let Some((to, whole)) = resolver.resolve(from as usize, path, &spec, paths, &mut buf)
             {
                 hit(from, &spec, to, whole);
+            } else if let (Some((_, miss)), Some(outside)) = (miss.as_mut(), &outside)
+                && let Some(package) = outside.package(path, &spec)
+                && !(crate::imports::of(path) == Some(Imports::Python) && {
+                    // The repo's own when its first segment, or the whole module path (a
+                    // namespace package has no file of its own), resolves from the file.
+                    let whole = spec
+                        .strip_prefix(crate::imports::PYTHON_STATEMENT)
+                        .unwrap_or(&spec);
+                    [package, whole].iter().any(|s| {
+                        resolver
+                            .resolve(from as usize, path, s, paths, &mut buf)
+                            .is_some()
+                    })
+                })
+            {
+                miss(from, package);
             }
         }
     }
@@ -293,13 +363,14 @@ fn importers_of_gone<'f>(
     let mut paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     paths.extend(gone.iter().copied());
     let id = worktree(store, checkout)?;
-    each_resolved(store, checkout, id, files, &paths, |from, _, to, _| {
+    let importer = |from: u32, _: &str, to: &str, _: bool| {
         if gone.contains(&to) {
             out.entry(to.to_string())
                 .or_default()
                 .push(files[from as usize].path.as_str());
         }
-    })?;
+    };
+    each_resolved(store, checkout, id, files, &paths, importer, None)?;
     for list in out.values_mut() {
         list.sort_unstable();
         list.dedup();
@@ -1669,6 +1740,49 @@ fn beside_by_name<'f>(path: &str, files: &'f [File]) -> Vec<&'f str> {
         .filter(|f| !f.path[start.len()..].contains('/') && f.kind == "test" && f.path != path)
         .map(|f| f.path.as_str())
         .collect()
+}
+
+/// The tests `impact <path>` names for the file `path` of the view (`files`, in path order), in
+/// its order; the symbol graph is looked at as `impact` does, only for a language whose files
+/// may hold test code (the board's test badge, decision 0080).
+pub(crate) fn file_tests(
+    files: &[File],
+    graph: &Graph,
+    sg: &SymbolGraph,
+    path: &str,
+) -> Vec<String> {
+    let sg = test_code_language(path).then_some(sg);
+    let is_test = |p: &str| is_test_in(files, p) || test_file_in(sg, p);
+    let inline_of = |p: &str| inline_in(sg, p);
+    let direct = graph.importers(path);
+    let why = ("", "", "", "");
+    tests_of(
+        path,
+        inline_of(path),
+        &direct,
+        files,
+        graph,
+        (&is_test, &inline_of, sg),
+        why,
+    )
+    .into_iter()
+    .map(|(p, _)| p)
+    .collect()
+}
+
+/// `impact <path>`'s `run:` line for `tests`, the tests `file_tests` gives for the file `path`.
+pub(crate) fn file_run_line(
+    checkout: &Checkout,
+    repo: &Repo,
+    files: &[File],
+    graph: &Graph,
+    sg: &SymbolGraph,
+    path: &str,
+    tests: &[&str],
+) -> Option<String> {
+    let sg = test_code_language(path).then_some(sg);
+    let filter_of = |p: &str| module_filter(p, files, graph, sg);
+    run_line(checkout, repo, tests, files, &filter_of)
 }
 
 /// The tests of the file `path`, given `direct`, the files that import or use it: the file

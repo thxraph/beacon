@@ -6,17 +6,20 @@
 //! `HEAD` is kept per level in `ops::Graphs`, and what changed is worked out on every request
 //! and laid over it. See docs/architecture.md#the-graph-methods and docs/ui.md#board.
 
+use crate::describe;
 use crate::git::{self, Checkout, SharedReader};
 use crate::graph::{is_code, symbol_target};
 use crate::impact::{Graph, label};
+use crate::note::{Kind, Note};
 use crate::ops::Graphs;
 use crate::profile::Repo;
 use crate::store::{self, File, Store};
 use crate::symgraph::SymbolGraph;
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// Most files a level shows as one card each before it groups them by folder.
 const GROUP_AT: usize = 24;
@@ -34,14 +37,25 @@ const FRONT: usize = 3;
 const MAX_FOLDED: usize = 1_000;
 /// No card or pill there.
 const NONE: u32 = u32::MAX;
+/// Most test files a file card lists.
+const MAX_TESTS: usize = 20;
+/// Note lines a card carries.
+const NOTE_LINES: usize = 5;
+/// Repos and branches whose notes are kept; past that the kept ones are dropped.
+const KEEP_NOTES: usize = 64;
 
-/// The levels answered for one worktree view, by level, without what changed against `HEAD`.
+/// The levels answered for one worktree view, by level, without what changed against `HEAD`;
+/// and the tests `impact` names for each code file of the view, worked out once for all of them.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<HashMap<String, Arc<Level>>>);
+pub(crate) struct Kept {
+    levels: Mutex<HashMap<String, Arc<Level>>>,
+    /// By import graph path index, the path indexes of the file's tests (decision 0080, 9.5).
+    tests: OnceLock<Vec<Vec<u32>>>,
+}
 
 impl Kept {
     fn get(&self, key: &str) -> Option<Arc<Level>> {
-        self.0
+        self.levels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
@@ -49,7 +63,7 @@ impl Kept {
     }
 
     fn put(&self, key: String, level: Arc<Level>) {
-        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = self.levels.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() >= KEEP {
             kept.clear();
         }
@@ -59,9 +73,14 @@ impl Kept {
     /// How many levels are kept.
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.levels.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
+
+/// The notes read for the board, per Beacon home, repo and branch, with the stamp
+/// (`note::stamp`) they were read at.
+type KeptNotes = HashMap<(PathBuf, String, String), ((i64, i64), Arc<Vec<Note>>)>;
+static NOTES: LazyLock<Mutex<KeptNotes>> = LazyLock::new(Default::default);
 
 /// One level's answer as kept, and what each of its cards covers, to count what changed.
 pub(crate) struct Level {
@@ -124,32 +143,146 @@ impl Cover {
 }
 
 /// `graph.board {module?, folder?, direct?, file?}`: the level the parameters name (none: the
-/// repo), kept per level, with what changed against `HEAD` laid over it.
+/// repo), kept per level, with what changed against `HEAD` and the notes of `<home>/state.db`
+/// laid over it.
 pub(crate) fn answer(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
     graphs: &Graphs,
     sg: &SymbolGraph,
+    home: &Path,
     params: &Value,
 ) -> Result<Value> {
     let scope = scope(repo, params)?;
     let view = store::files_shared(store, crate::locate::worktree(store, checkout)?)?;
     let key = scope.key();
     let mut lap = crate::trace::Lap::start();
+    // The descriptions' reader, opened on first need while a level is worked out.
+    let reader = std::cell::OnceCell::new();
     let level = match graphs.board.get(&key) {
         Some(level) => level,
         None => {
-            let cx = Cx::new(checkout, repo, &graphs.import, sg, &view);
+            let tests = match graphs.board.tests.get() {
+                Some(t) => t,
+                None => {
+                    let t = tests_by_path(&view, &graphs.import, sg);
+                    lap.lap("board_tests");
+                    graphs.board.tests.get_or_init(|| t)
+                }
+            };
+            let cx = Cx::new(checkout, repo, &graphs.import, sg, &view, tests, &reader);
             let level = Arc::new(cx.level(scope)?);
             graphs.board.put(key, level.clone());
             lap.lap("board");
             level
         }
     };
-    let answer = with_changes(checkout, repo, &view, &level);
+    let mut answer = with_changes(checkout, repo, &view, &level)?;
     lap.lap("board_changed");
-    answer
+    // A note that cannot be read leaves the badges off, not the board.
+    if let Ok(notes) = kept_notes(home, checkout) {
+        lay_notes(&mut answer, &level, repo, &notes, crate::note::now());
+    }
+    lap.lap("board_notes");
+    Ok(answer)
+}
+
+/// The tests `impact` names for each code file of the view (in path order), by import graph path
+/// index: one pass over the view, kept with the worktree's graphs (decision 0080, 9.5).
+fn tests_by_path(view: &[File], graph: &Graph, sg: &SymbolGraph) -> Vec<Vec<u32>> {
+    let mut out = vec![Vec::new(); graph.path_count()];
+    for f in view.iter().filter(|f| f.kind == "code") {
+        let Some(at) = graph.path_index(&f.path) else {
+            continue;
+        };
+        out[at] = crate::impact::file_tests(view, graph, sg, &f.path)
+            .iter()
+            .filter_map(|t| graph.path_index(t))
+            .map(|t| t as u32)
+            .collect();
+    }
+    out
+}
+
+/// The repo's notes for the checkout's branch (`note::for_board`), read again only when the
+/// largest note id or the count of notes moved.
+fn kept_notes(home: &Path, checkout: &Checkout) -> Result<Arc<Vec<Note>>> {
+    let Some(state) = crate::state::State::open_read_only(&home.join("state.db"))? else {
+        return Ok(Arc::default());
+    };
+    let stamp = crate::note::stamp(&state)?;
+    let key = (
+        home.to_path_buf(),
+        checkout.common_dir.clone(),
+        git::branch(checkout)?,
+    );
+    if let Some((at, notes)) = NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && *at == stamp
+    {
+        return Ok(notes.clone());
+    }
+    let notes = Arc::new(crate::note::for_board(&state, checkout, &key.2)?);
+    let mut kept = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= KEEP_NOTES {
+        kept.clear();
+    }
+    kept.insert(key, (stamp, notes.clone()));
+    Ok(notes)
+}
+
+/// Each card's notes (decision 0080, 9.6): the decisions and the live dead ends one of whose
+/// pointers names a path under the card, or whose module is the card's module; their counts, and
+/// the first line of each (at most `NOTE_LINES`, newest first) in `doc`, which
+/// `ui::strip_source` empties for the LAN. Null on a card with none.
+fn lay_notes(v: &mut Value, level: &Level, repo: &Repo, notes: &[Note], now: i64) {
+    let live: Vec<_> = notes
+        .iter()
+        .filter(|n| n.expires.is_none_or(|e| e > now))
+        .map(|n| {
+            let paths: Vec<(String, Option<&str>)> = n
+                .pointers
+                .iter()
+                .map(|p| {
+                    // `path`, `path:lines` or `path#symbol`.
+                    let path = crate::impact::target_path(p.split('#').next().unwrap_or(p));
+                    let module = repo.module_of(&path).map(|m| m.name.as_str());
+                    (path, module)
+                })
+                .collect();
+            (n, paths)
+        })
+        .collect();
+    let Some(cards) = v["inside"].as_array_mut() else {
+        return;
+    };
+    for (card, cover) in cards.iter_mut().zip(&level.covers) {
+        let mine: Vec<&Note> = live
+            .iter()
+            .filter(|(n, paths)| {
+                paths.iter().any(|(p, m)| cover.holds(p, *m))
+                    || matches!((cover, &n.module), (Cover::Module(c), Some(m)) if c == m)
+            })
+            .map(|(n, _)| *n)
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let count = |k: Kind| mine.iter().filter(|n| n.kind == k).count();
+        let lines: Vec<Value> = mine
+            .iter()
+            .take(NOTE_LINES)
+            .map(|n| {
+                let first = n.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                json!({"kind": n.kind.name(), "text": one_line(first)})
+            })
+            .collect();
+        card["notes"] = json!({
+            "decisions": count(Kind::Decision),
+            "dead_ends": count(Kind::DeadEnd),
+            "doc": lines,
+        });
+    }
 }
 
 /// The level the parameters name.
@@ -208,6 +341,9 @@ struct Card {
     lines: usize,
     /// A symbol card's own fields (name, parent, start, end, target), as graph nodes carry them.
     symbol: Option<Map<String, Value>>,
+    /// Its test badge (decision 0080, 9.5): a code file's `{count, files, run}`, a group's
+    /// `{count, of}`; null for the others.
+    tests: Value,
 }
 
 /// A pill while a level is worked out: what it stands for and its count on each side.
@@ -217,9 +353,11 @@ struct Pill {
     kind: &'static str,
     label: String,
     open: Value,
-    /// Same module (or folder) as the level first, then the others.
+    /// Same module (or folder) as the level first, then the others, then outside packages.
     rank: u8,
     count: [usize; 2],
+    /// An outside package's `imported by N files` (`in M modules` at the repo level).
+    defines: Option<String>,
 }
 
 /// Pills by key, and the links of the level: (from, to) to count, a card `C(i)` or a pill
@@ -249,8 +387,8 @@ impl Wires {
     }
 
     /// Counts one edge between the card `c` and `pill`: side 0 the pill imports into the card,
-    /// side 1 the card imports from the pill.
-    fn pill(&mut self, side: usize, c: usize, pill: Pill) {
+    /// side 1 the card imports from the pill. The pill's index.
+    fn pill(&mut self, side: usize, c: usize, pill: Pill) -> usize {
         let p = self.add(pill);
         self.pills[p].count[side] += 1;
         let link = if side == 0 {
@@ -259,6 +397,7 @@ impl Wires {
             (End::C(c), End::P(1, p))
         };
         *self.links.entry(link).or_default() += 1;
+        p
     }
 
     fn cards(&mut self, a: usize, b: usize) {
@@ -280,6 +419,12 @@ struct Cx<'a> {
     at: Vec<Option<usize>>,
     /// Each one's index in the symbol graph.
     sgf: Vec<Option<usize>>,
+    /// The tests of each code file, by import graph path index (`tests_by_path`).
+    tests: &'a [Vec<u32>],
+    /// The reader for the descriptions (`Cx::reader`), held by the caller.
+    reader: &'a std::cell::OnceCell<Option<git::Reader>>,
+    /// What the descriptions read overlay files through, opened once per level on first need.
+    worktree: std::cell::RefCell<describe::Worktree<'a>>,
 }
 
 impl<'a> Cx<'a> {
@@ -289,6 +434,8 @@ impl<'a> Cx<'a> {
         graph: &'a Graph,
         sg: &'a SymbolGraph,
         view: &'a [File],
+        tests: &'a [Vec<u32>],
+        reader: &'a std::cell::OnceCell<Option<git::Reader>>,
     ) -> Cx<'a> {
         let code: Vec<&File> = view.iter().filter(|f| is_code(f)).collect();
         Cx {
@@ -304,7 +451,85 @@ impl<'a> Cx<'a> {
             graph,
             sg,
             view,
+            tests,
+            reader,
+            worktree: Default::default(),
         }
+    }
+
+    /// The tests of the code file `i` (indexes into `Cx::code`), as import graph path indexes.
+    fn tests_of(&self, i: usize) -> &[u32] {
+        self.at[i]
+            .and_then(|at| self.tests.get(at))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// A code file card's test badge: how many tests `impact` names, the first `MAX_TESTS` and
+    /// its `run:` line; null for a test file.
+    fn file_tests(&self, i: usize) -> Value {
+        let f = self.code[i];
+        if f.kind != "code" {
+            return Value::Null;
+        }
+        let tests: Vec<&str> = self
+            .tests_of(i)
+            .iter()
+            .map(|&t| self.graph.path(t as usize))
+            .collect();
+        let shown: Vec<&str> = tests.iter().take(MAX_TESTS).copied().collect();
+        let run = crate::impact::file_run_line(
+            self.checkout,
+            self.repo,
+            self.view,
+            self.graph,
+            self.sg,
+            &f.path,
+            &tests,
+        );
+        json!({"count": tests.len(), "files": shown, "run": run})
+    }
+
+    /// A group card's test badge: its code files with at least one test, of its code files; null
+    /// without code files.
+    fn group_tests(&self, files: &[usize]) -> Value {
+        let code: Vec<usize> = files
+            .iter()
+            .copied()
+            .filter(|&i| self.code[i].kind == "code")
+            .collect();
+        if code.is_empty() {
+            return Value::Null;
+        }
+        let tested = code
+            .iter()
+            .filter(|&&i| !self.tests_of(i).is_empty())
+            .count();
+        json!({"count": tested, "of": code.len()})
+    }
+
+    /// The first paragraph of the README right in the folder `dir` (empty, or ending with `/`).
+    /// None when the profile's `never_index` matches it: such a file is never opened.
+    fn readme(&self, dir: &str) -> Option<String> {
+        let f =
+            describe::readme_in(self.view, dir).filter(|f| !self.repo.never_indexed(&f.path))?;
+        let reader = self.reader()?;
+        describe::readme_doc(reader, &mut self.worktree.borrow_mut(), f)
+    }
+
+    /// A reader of the worktree's contents for the descriptions, opened on first need.
+    fn reader(&self) -> Option<&'a git::Reader> {
+        self.reader
+            .get_or_init(|| SharedReader::open(self.checkout).ok().map(|r| r.reader()))
+            .as_ref()
+    }
+
+    /// A module's description: its summary, else its folder's README (the first member that is a
+    /// folder).
+    fn module_doc(&self, m: &crate::modules::Module) -> Option<String> {
+        m.summary.as_deref().and_then(one_line).or_else(|| {
+            let dir = m.members.iter().find(|p| p.ends_with('/'))?;
+            self.readme(dir)
+        })
     }
 
     fn level(&self, scope: Cover) -> Result<Level> {
@@ -327,14 +552,13 @@ impl<'a> Cx<'a> {
         let (title, doc, kind) = match &scope {
             Cover::All => (self.repo_name(), None, "repo"),
             Cover::Module(m) => {
-                let summary = self
+                let doc = self
                     .repo
                     .modules
                     .iter()
                     .find(|x| &x.name == m)
-                    .and_then(|x| x.summary.as_deref())
-                    .and_then(one_line);
-                (m.clone(), summary, "module")
+                    .and_then(|x| self.module_doc(x));
+                (m.clone(), doc, "module")
             }
             Cover::Folder {
                 module,
@@ -357,7 +581,10 @@ impl<'a> Cx<'a> {
                     (p, true) => files_in(p),
                     (p, false) => p.to_string(),
                 };
-                (title, None, "folder")
+                let doc = (!prefix.is_empty() && !direct)
+                    .then(|| self.readme(prefix))
+                    .flatten();
+                (title, doc, "folder")
             }
             _ => unreachable!("the file level is answered apart"),
         };
@@ -413,9 +640,15 @@ impl<'a> Cx<'a> {
             Cover::Folder { module, prefix, .. } => (module.as_deref(), Some(prefix.as_str())),
             _ => (None, None),
         };
+        // Per package pill, the modules of the files importing it, for the repo level's text.
+        let mut package_modules: HashMap<usize, HashSet<Option<&str>>> = HashMap::new();
         for (c, card) in cards.iter().enumerate() {
             for &i in &card.files {
                 let Some(at) = self.at[i] else { continue };
+                for name in self.graph.packages_at(at) {
+                    let p = wires.pill(1, c, package_pill(name));
+                    package_modules.entry(p).or_default().insert(self.module[i]);
+                }
                 for side in 0..2 {
                     let near = if side == 0 {
                         self.graph.importers_at(at)
@@ -436,6 +669,15 @@ impl<'a> Cx<'a> {
                     }
                 }
             }
+        }
+        for (p, modules) in package_modules {
+            let pill = &mut wires.pills[p];
+            let files = plural(pill.count[1], "file");
+            pill.defines = Some(if with_modules {
+                format!("imported by {files} in {}", plural(modules.len(), "module"))
+            } else {
+                format!("imported by {files}")
+            });
         }
         let fronts = self.fronts(&cards);
         let defines = match &scope {
@@ -477,7 +719,7 @@ impl<'a> Cx<'a> {
                 card.label = m.name.clone();
                 card.sub = m.kind.clone();
                 card.open = json!({"module": m.name});
-                card.doc = m.summary.as_deref().and_then(one_line);
+                card.doc = self.module_doc(m);
                 card
             })
             .collect();
@@ -533,6 +775,9 @@ impl<'a> Cx<'a> {
             }
             card.open = Value::Object(open);
             card.sub = (!prefix.is_empty()).then(|| prefix.clone());
+            if !direct {
+                card.doc = self.readme(&prefix);
+            }
             card.path = Some(prefix);
             card
         };
@@ -565,10 +810,11 @@ impl<'a> Cx<'a> {
             line: None,
             open: Value::Null,
             doc: None,
-            defines: self.files_text(&files),
+            defines: self.largest_text(&files),
             nfiles: Some(files.len()),
             symbols: Some(files.iter().map(|&i| self.symbol_count(i)).sum()),
             lines: files.iter().map(|&i| self.code[i].lines).sum(),
+            tests: self.group_tests(&files),
             files,
             cover,
             symbol: None,
@@ -594,6 +840,7 @@ impl<'a> Cx<'a> {
             symbols: Some(self.symbol_count(i)),
             lines: f.lines,
             symbol: None,
+            tests: self.file_tests(i),
         }
     }
 
@@ -668,11 +915,16 @@ impl<'a> Cx<'a> {
             defines: if at_file_level {
                 plural(folded.len(), "symbol")
             } else {
-                self.files_text(&files)
+                self.largest_text(&files)
             },
             nfiles: (!at_file_level).then_some(files.len()),
             symbols: Some(symbols),
             lines,
+            tests: if at_file_level {
+                Value::Null
+            } else {
+                self.group_tests(&files)
+            },
             files,
             cover: Cover::Many(folded.into_iter().map(|c| c.cover).collect()),
             symbol: None,
@@ -839,6 +1091,14 @@ impl<'a> Cx<'a> {
                 wires = self.by_module(wires, side);
             }
         }
+        // Then the outside packages it imports, after the files.
+        if let Some(at) = self.at[i] {
+            for name in self.graph.packages_at(at) {
+                let p = wires.add(package_pill(name));
+                wires.pills[p].count[1] += 1;
+                wires.pills[p].defines = Some("imported by 1 file".to_string());
+            }
+        }
         let module = self.repo.module_of(&path).map(|m| m.name.clone());
         let (doc, defines) = self.file_text(i);
         let mut echo = echo(&Cover::File(path.clone()));
@@ -888,6 +1148,7 @@ impl<'a> Cx<'a> {
             symbols: None,
             lines: s.end + 1 - s.start.min(s.end),
             symbol: Some(symbol),
+            tests: Value::Null,
         }
     }
 
@@ -1054,6 +1315,7 @@ impl<'a> Cx<'a> {
                     "doc": card.doc, "defines": card.defines, "files": card.nfiles,
                     "symbols": card.symbols, "lines": card.lines, "change": null, "changed": null,
                     "open": card.open, "path": card.path, "line": card.line, "front": front,
+                    "tests": card.tests, "notes": null,
                 });
                 if let Some(symbol) = card.symbol {
                     v.as_object_mut().expect("an object").extend(symbol);
@@ -1083,7 +1345,7 @@ impl<'a> Cx<'a> {
                 let pill = &wires.pills[p];
                 shown.push(json!({
                     "id": id, "kind": pill.kind, "label": pill.label,
-                    "count": pill.count[side], "open": pill.open,
+                    "count": pill.count[side], "open": pill.open, "defines": pill.defines,
                 }));
                 ids.insert((side, p), id);
             }
@@ -1137,33 +1399,55 @@ impl<'a> Cx<'a> {
         self.sgf[i].map_or(0, |fi| self.sg.files()[fi].symbols().count())
     }
 
-    /// `N files · largest: a.ts, b.ts`.
+    /// `N files · largest: a.ts, b.ts`, a level's.
     fn files_text(&self, files: &[usize]) -> String {
-        let mut by_size: Vec<&File> = files.iter().map(|&i| self.code[i]).collect();
-        by_size.sort_by(|a, b| b.lines.cmp(&a.lines).then(a.path.cmp(&b.path)));
-        let names: Vec<&str> = by_size
-            .iter()
-            .take(2)
-            .map(|f| &f.path[f.path.rfind('/').map_or(0, |at| at + 1)..])
-            .collect();
         match files.len() {
             0 => "no code or test files".to_string(),
-            1 => format!("1 file: {}", names[0]),
-            n => format!("{n} files · largest: {}", names.join(", ")),
+            1 => format!("1 file: {}", self.largest(files).join(", ")),
+            n => format!("{n} files · largest: {}", self.largest(files).join(", ")),
         }
     }
 
-    /// A file's description: the stored doc of its first exported symbol that has one; and
-    /// `defines A, B, C` from its three largest top-level symbols.
+    /// `largest: a.ts, b.ts`, a module's or folder's card, whose footer counts its files.
+    fn largest_text(&self, files: &[usize]) -> String {
+        match files.len() {
+            0 => "no code or test files".to_string(),
+            _ => format!("largest: {}", self.largest(files).join(", ")),
+        }
+    }
+
+    /// The names of the two largest of `files`, by lines, ties by path.
+    fn largest(&self, files: &[usize]) -> Vec<&str> {
+        let mut by_size: Vec<&File> = files.iter().map(|&i| self.code[i]).collect();
+        by_size.sort_by(|a, b| b.lines.cmp(&a.lines).then(a.path.cmp(&b.path)));
+        by_size
+            .iter()
+            .take(2)
+            .map(|f| &f.path[f.path.rfind('/').map_or(0, |at| at + 1)..])
+            .collect()
+    }
+
+    /// A file's description: its leading comment (`describe::file_doc`), else the stored doc of
+    /// its first exported symbol that has one; and `defines A, B, C` from its three largest
+    /// top-level symbols.
     fn file_text(&self, i: usize) -> (Option<String>, String) {
+        let f = self.code[i];
+        // A file the profile's `never_index` matches is never opened (audit 47).
+        let lead = if self.repo.never_indexed(&f.path) {
+            None
+        } else {
+            self.reader()
+                .and_then(|r| describe::file_doc(r, &mut self.worktree.borrow_mut(), f))
+        };
         let Some(fi) = self.sgf[i] else {
-            return (None, "no symbols".to_string());
+            return (lead, "no symbols".to_string());
         };
         let g = &self.sg.files()[fi];
-        let doc = g
-            .symbols()
-            .filter(|s| s.exported)
-            .find_map(|s| s.doc.as_deref().and_then(one_line));
+        let doc = lead.or_else(|| {
+            g.symbols()
+                .filter(|s| s.exported)
+                .find_map(|s| s.doc.as_deref().and_then(one_line))
+        });
         let mut tops: Vec<(usize, &store::StoredSymbol)> = g
             .symbols()
             .filter(|s| s.parent.is_none() && !crate::graph::computed_name(&s.name))
@@ -1229,7 +1513,20 @@ fn pill(key: String, kind: &'static str, label: String, open: Value, rank: u8) -
         open,
         rank,
         count: [0, 0],
+        defines: None,
     }
+}
+
+/// An outside package's pill (decision 0080, section 4): after the files and modules; it opens
+/// no level.
+fn package_pill(name: &str) -> Pill {
+    pill(
+        format!("k\0{name}"),
+        "package",
+        name.to_string(),
+        Value::Null,
+        3,
+    )
 }
 
 /// A module's pill (none: the files in no module, after the modules).
@@ -1294,7 +1591,7 @@ fn common_dir<'p>(mut paths: impl Iterator<Item = &'p str>) -> String {
 }
 
 /// A description on one line: whitespace collapsed, at most `TEXT` characters.
-fn one_line(text: &str) -> Option<String> {
+pub(crate) fn one_line(text: &str) -> Option<String> {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return None;
@@ -1496,6 +1793,19 @@ pub fn render(v: &Value) -> String {
             (Some(change), _) => facts.push(change.to_string()),
             (_, Some(k)) if k > 0 => facts.push(format!("{k} changed")),
             _ => {}
+        }
+        let tests = &c["tests"];
+        match (tests["count"].as_u64(), tests["of"].as_u64()) {
+            (Some(k), Some(of)) => facts.push(format!("tests {k}/{of}")),
+            (Some(0), None) => facts.push("no tests".to_string()),
+            (Some(k), None) => facts.push(plural(k as usize, "test")),
+            _ => {}
+        }
+        let notes = &c["notes"];
+        for (key, word) in [("decisions", "decision"), ("dead_ends", "dead end")] {
+            if let Some(k) = notes[key].as_u64().filter(|&k| k > 0) {
+                facts.push(plural(k as usize, word));
+            }
         }
         out.push(format!("  {}  ({})", s(c, "label"), facts.join(", ")));
         out.push(format!(

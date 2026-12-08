@@ -163,10 +163,8 @@ fn each_level_of_a_repo_with_modules() {
     assert_eq!(core["open"], json!({"module": "core"}));
     assert_eq!(core["doc"], json!("Prices and totals."));
     assert_eq!(core["files"], json!(3));
-    assert_eq!(
-        core["defines"],
-        json!("3 files · largest: price.ts, manifest.ts")
-    );
+    // A module's card counts its files in its footer: `defines` names the largest only.
+    assert_eq!(core["defines"], json!("largest: price.ts, manifest.ts"));
     assert_eq!(card(&v, "(no module)")["open"], json!({"folder": ""}));
     assert_eq!(
         links(&v),
@@ -571,10 +569,10 @@ fn the_command_prints_text_and_json() {
 inside (3):
   cart.test.ts  (test, 0 symbols, 2 lines)
     no symbols
-  cart.ts  (code, 4 symbols, 14 lines)
+  cart.ts  (code, 4 symbols, 14 lines, 1 test)
     A cart.
     front door: cartTotal (2)
-  manifest.ts  (code, 0 symbols, 1 line)
+  manifest.ts  (code, 0 symbols, 1 line, no tests)
     no symbols
 used by: (no module) · 1
 uses: core · 1
@@ -702,4 +700,325 @@ fn the_command_takes_direct() {
             .status
             .success()
     );
+}
+
+#[test]
+fn descriptions_from_leading_comments_and_readmes() {
+    // A module without a summary: its folder's README.
+    let mut files = modules_project();
+    files.push((
+        "src/admin/README.md".into(),
+        "# Admin\n\n[![badge](b.svg)](x)\n\nReports   for\nadmins.\n\nMore.\n".into(),
+    ));
+    let (repo, home) = setup("readmes", &files, Some(MANIFEST_PROFILE));
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(card(&v, "admin")["doc"], json!("Reports for admins."));
+    // A summary comes first.
+    assert_eq!(card(&v, "core")["doc"], json!("Prices and totals."));
+    assert_eq!(
+        ask(&ops, &repo, json!({"module": "admin"}))["doc"],
+        json!("Reports for admins.")
+    );
+    // A file's leading comment comes before its first exported symbol's doc.
+    let v = ask(&ops, &repo, json!({"module": "core"}));
+    assert_eq!(card(&v, "price.ts")["doc"], json!("The price of n items."));
+
+    // A repo without modules: a folder's README, and leading comments per language, a licence
+    // block passed over.
+    let mut files = rust_shaped();
+    files.push(("src/README.md".into(), "The sources.\n".into()));
+    files[0].1 = "// Copyright 2026 Shop. MIT License.\n//! Part zero:\n//! the first.\n\npub fn part0() {}\n".into();
+    files.push((
+        "tools/run.py".into(),
+        "#!/usr/bin/env python\n\"\"\"Runs the tools.\n\nUsage: run.\"\"\"\nimport os\n".into(),
+    ));
+    files.push((
+        "tools/build.sh".into(),
+        "#!/bin/sh\n# Builds the shop.\nset -e\n".into(),
+    ));
+    let (repo, home) = setup("leading", &files, None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(card(&v, "src/")["doc"], json!("The sources."));
+    assert_eq!(card(&v, "tests/")["doc"], json!(null));
+    assert_eq!(
+        ask(&ops, &repo, json!({"folder": "src"}))["doc"],
+        json!("The sources.")
+    );
+    let v = ask(&ops, &repo, json!({"folder": "src", "direct": true}));
+    assert_eq!(card(&v, "part00.rs")["doc"], json!("Part zero: the first."));
+    assert_eq!(card(&v, "part01.rs")["doc"], json!(null));
+    let v = ask(&ops, &repo, json!({"folder": "tools"}));
+    assert_eq!(card(&v, "run.py")["doc"], json!("Runs the tools."));
+    assert_eq!(card(&v, "build.sh")["doc"], json!("Builds the shop."));
+    // The file level's own description too.
+    assert_eq!(
+        ask(&ops, &repo, json!({"file": "src/part00.rs"}))["doc"],
+        json!("Part zero: the first.")
+    );
+}
+
+#[test]
+fn outside_packages_from_the_manifests() {
+    let files = owned(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"shop\"\n\n[dependencies]\nfast-json = \"1\"\n\n[dev-dependencies]\nscratchdir = \"0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod store;\nuse fast_json::Value;\nuse std::fs;\nuse store::files;\n\npub fn max() -> u32 {\n    let _ = fs::read(\"x\");\n    u32::MAX\n}\n",
+        ),
+        ("src/store.rs", "pub fn files() {}\n"),
+        (
+            "tests/t.rs",
+            "use shop::max;\nuse scratchdir::ScratchDir;\n\n#[test]\nfn t() {\n    max();\n}\n",
+        ),
+        (
+            "web/package.json",
+            "{\"name\": \"web\", \"dependencies\": {\"viewlib\": \"1\"}, \"devDependencies\": {\"@scope/kit\": \"1\"}}",
+        ),
+        (
+            "web/src/a.ts",
+            "import View from 'viewlib';\nimport { b } from './b';\nimport { x } from '@/x';\nexport const a = View + b + x;\n",
+        ),
+        (
+            "web/src/b.ts",
+            "import { render } from 'viewlib-dom/client';\nimport { kit } from '@scope/kit/button';\nimport View from 'viewlib';\nexport const b = render + kit + View;\n",
+        ),
+        (
+            "app/main.py",
+            "import os\nimport confparse\nfrom app import core\nfrom .core import x\nimport numlib.linalg\n",
+        ),
+        ("app/core.py", "x = 1\n"),
+        // A package of the repo in the src layout: resolved, not outside (audit 47 F2).
+        ("src/shop/__init__.py", ""),
+        ("src/shop/models.py", "class Item:\n    pass\n"),
+        (
+            "src/shop/cart.py",
+            "import shop.models\nfrom shop.models import Item\nimport numlib.linalg\n",
+        ),
+        // A namespace package (no `__init__.py`) in the src layout: the repo's own too.
+        ("src/nspkg/mod.py", "VALUE = 1\n"),
+        (
+            "src/nspkg/use.py",
+            "import nspkg.mod\nfrom nspkg.mod import VALUE\n",
+        ),
+        // A manifest the profile never indexes is never read: it declares nothing.
+        (
+            "hidden/package.json",
+            "{\"name\": \"hidden\", \"dependencies\": {\"secretlib\": \"1\"}}",
+        ),
+        (
+            "hidden/a.ts",
+            "import s from 'secretlib';\nexport const a = s;\n",
+        ),
+    ]);
+    let profile = "[exclude]\nnever_index = [\"hidden/package.json\"]\n";
+    let (repo, home) = setup("packages", &files, Some(profile));
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    // Declared and imported only: not the standard library, primitives, the crate's own
+    // modules, an alias, a package the manifest does not list, a repo folder.
+    let mut uses = pills(&v, "uses");
+    uses.sort();
+    assert_eq!(
+        uses,
+        [
+            "@scope/kit · 1",
+            "confparse · 1",
+            "fast_json · 1",
+            "numlib · 2",
+            "scratchdir · 1",
+            "viewlib · 2"
+        ]
+    );
+    let viewlib = v["uses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["label"] == json!("viewlib"))
+        .unwrap();
+    assert_eq!(viewlib["kind"], json!("package"));
+    assert_eq!(viewlib["open"], json!(null));
+    assert_eq!(viewlib["defines"], json!("imported by 2 files"));
+    // The most imported first, ties by name.
+    assert_eq!(pills(&v, "uses")[..2], ["numlib · 2", "viewlib · 2"]);
+    // A file level: the files it imports, then its packages.
+    let v = ask(&ops, &repo, json!({"file": "web/src/a.ts"}));
+    assert_eq!(pills(&v, "uses"), ["web/src/b.ts · 1", "viewlib · 1"]);
+
+    // With modules, the repo level says in how many modules; a module's packages come after
+    // the modules it imports.
+    let mut files = modules_project();
+    files.push((
+        "package.json".into(),
+        "{\"name\": \"shop\", \"dependencies\": {\"utilkit\": \"4\"}}".into(),
+    ));
+    files[1].1 = format!("import _ from 'utilkit';\n{}", files[1].1);
+    files[4].1 = format!("import _ from 'utilkit';\n{}", files[4].1);
+    let (repo, home) = setup("packmods", &files, Some(MANIFEST_PROFILE));
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(pills(&v, "uses"), ["utilkit · 2"]);
+    assert_eq!(
+        v["uses"][0]["defines"],
+        json!("imported by 2 files in 2 modules")
+    );
+    assert!(
+        links(&v).contains(&"shop -> utilkit: 1".to_string()),
+        "{:?}",
+        links(&v)
+    );
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    assert_eq!(pills(&v, "uses"), ["core · 1", "utilkit · 1"]);
+    assert!(beacon::graph::render("graph.board", &v).contains("uses: core · 1, utilkit · 1"));
+}
+
+#[test]
+fn test_badges_count_the_tests_impact_names() {
+    let (repo, home) = setup("tests", &modules_project(), Some(MANIFEST_PROFILE));
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    // shop: cart.ts has a test, manifest.ts none; the test file is not counted.
+    assert_eq!(card(&v, "shop")["tests"], json!({"count": 1, "of": 2}));
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    let cart = card(&v, "cart.ts");
+    assert_eq!(cart["tests"]["count"], json!(1));
+    assert_eq!(cart["tests"]["files"], json!(["src/shop/cart.test.ts"]));
+    // No test command in the profile: no `run:` line.
+    assert_eq!(cart["tests"]["run"], json!(null));
+    assert_eq!(card(&v, "manifest.ts")["tests"]["count"], json!(0));
+    assert_eq!(card(&v, "cart.test.ts")["tests"], json!(null));
+    let v = ask(&ops, &repo, json!({"file": "src/shop/cart.ts"}));
+    assert_eq!(card(&v, "Cart")["tests"], json!(null));
+
+    // With a test command, the `run:` line impact gives.
+    let profile = format!("{MANIFEST_PROFILE}\n[tests]\ncommand = \"npx vitest run {{files}}\"\n");
+    let (repo, home) = setup("testrun", &modules_project(), Some(&profile));
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    let run = card(&v, "cart.ts")["tests"]["run"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(run.contains("src/shop/cart.test.ts"), "{run}");
+}
+
+#[test]
+fn notes_badges_by_pointer_and_module() {
+    use beacon::note::{Kind, save};
+    let (repo, home) = setup("notes", &modules_project(), Some(MANIFEST_PROFILE));
+    let ops = Ops::open(&home).unwrap();
+    // No state file yet: no badge, and the board answers.
+    let v = ask(&ops, &repo, json!({}));
+    assert!(
+        v["inside"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["notes"].is_null())
+    );
+
+    let state = beacon::state::State::open(&home.join("state.db")).unwrap();
+    let c = beacon::git::discover(&repo).unwrap();
+    let now = beacon::note::now();
+    let note = |kind, text: &str, module: Option<&str>, pointers: &[&str], at: i64| {
+        let pointers: Vec<String> = pointers.iter().map(|p| p.to_string()).collect();
+        save(&state, &c, kind, text, module, &pointers, 1000, at, None).unwrap();
+    };
+    note(
+        Kind::Decision,
+        "Carts stay small.\nBecause.",
+        None,
+        &["src/shop/cart.ts:4-11"],
+        now - 20,
+    );
+    note(
+        Kind::Decision,
+        "Totals in cents.",
+        None,
+        &["src/shop/cart.ts#Cart"],
+        now - 10,
+    );
+    note(
+        Kind::DeadEnd,
+        "Caching prices failed.",
+        Some("core"),
+        &[],
+        now - 5,
+    );
+    // An expired dead end and a handoff are not counted.
+    note(
+        Kind::DeadEnd,
+        "Old idea.",
+        None,
+        &["src/shop/cart.ts"],
+        now - 15 * 86_400,
+    );
+    note(
+        Kind::Handoff,
+        "Next: carts.",
+        None,
+        &["src/shop/cart.ts"],
+        now,
+    );
+
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(
+        card(&v, "shop")["notes"],
+        json!({"decisions": 2, "dead_ends": 0, "doc": [
+            {"kind": "decision", "text": "Totals in cents."},
+            {"kind": "decision", "text": "Carts stay small."},
+        ]})
+    );
+    assert_eq!(card(&v, "core")["notes"]["dead_ends"], json!(1));
+    assert_eq!(card(&v, "admin")["notes"], json!(null));
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    assert_eq!(card(&v, "cart.ts")["notes"]["decisions"], json!(2));
+    assert_eq!(card(&v, "manifest.ts")["notes"], json!(null));
+    assert!(
+        beacon::graph::render("graph.board", &v)
+            .contains("(code, 4 symbols, 14 lines, 1 test, 2 decisions)")
+    );
+    // A new note is seen on the next request.
+    note(Kind::Decision, "Admins read only.", Some("admin"), &[], now);
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(card(&v, "admin")["notes"]["decisions"], json!(1));
+}
+
+#[test]
+fn never_indexed_files_are_never_described() {
+    // Audit 47 F1: a file and a README the profile never indexes give no description, at
+    // any level.
+    let files = owned(&[
+        (
+            "src/secret.ts",
+            "// SECRET_LEAD_TEXT lives here.\nexport const s = 1;\n",
+        ),
+        ("src/README.md", "SECRET_README_TEXT para.\n"),
+        ("src/open.ts", "// Visible here.\nexport const o = 1;\n"),
+        ("lib/x.ts", "export const x = 1;\n"),
+    ]);
+    let profile = "[exclude]\nnever_index = [\"src/secret.ts\", \"src/README.md\"]\n";
+    let (repo, home) = setup("neverdoc", &files, Some(profile));
+    let ops = Ops::open(&home).unwrap();
+    let mut answers = vec![
+        ask(&ops, &repo, json!({})),
+        ask(&ops, &repo, json!({"folder": "src"})),
+        ask(&ops, &repo, json!({"folder": "src", "direct": true})),
+    ];
+    // The file's own level, when the board answers it.
+    let params = json!({"file": "src/secret.ts", "cwd": repo.to_string_lossy()});
+    if let Ok(v) = ops.handle("graph.board", params) {
+        answers.push(v);
+    }
+    for v in &answers {
+        let text = v.to_string();
+        assert!(!text.contains("SECRET_"), "{text}");
+    }
+    // The other files still are described.
+    let v = ask(&ops, &repo, json!({"folder": "src"}));
+    assert_eq!(card(&v, "open.ts")["doc"], json!("Visible here."));
 }

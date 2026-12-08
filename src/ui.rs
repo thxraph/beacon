@@ -1120,6 +1120,10 @@ fn profile_error_text(repo: &str) -> String {
 /// object with a `profile_error` (a repo of `repo.list`, a sentence of `stats.overview`'s
 /// `attention`) gets `the profile of <name> has an error` there and in its `text`, without the
 /// parser's message, which quotes the offending line of the profile (W1).
+///
+/// Decision 0043, 2026-12-08 (audit 47): a `run` (the test command a test badge of `graph.board`
+/// gives, built from the profile's `[tests] command`, which can hold an environment value)
+/// becomes null; the test files' paths stay.
 pub fn strip_source(v: &mut Value) {
     match v {
         Value::Array(items) => items.iter_mut().for_each(strip_source),
@@ -1178,7 +1182,7 @@ pub fn strip_source(v: &mut Value) {
                             _ => Value::Null,
                         };
                     }
-                    "doc" if !field.is_null() => *field = Value::Null,
+                    "doc" | "run" if !field.is_null() => *field = Value::Null,
                     "pointer" if !field.is_null() => {
                         let line = field.as_str().unwrap_or_default();
                         *field = json!(bare_pointer(line, label.as_deref()));
@@ -1274,6 +1278,22 @@ mod tests {
                 "defines": "method",
             })
         );
+    }
+
+    /// Decision 0043, 2026-12-08 (audit 47): a test command is profile text; the paths stay.
+    #[test]
+    fn a_test_badges_run_line_is_dropped_and_its_files_kept() {
+        let mut card =
+            json!({"tests": {"count": 1, "files": ["a.test.ts"], "run": "run: TOKEN=x t"}});
+        strip_source(&mut card);
+        assert_eq!(
+            card,
+            json!({"tests": {"count": 1, "files": ["a.test.ts"], "run": null}})
+        );
+        // A list of commands, as `impact --changed --json` gives one, goes the same way.
+        let mut changed = json!({"tests": ["a.test.ts"], "run": ["X=1 cmd a.test.ts"]});
+        strip_source(&mut changed);
+        assert_eq!(changed, json!({"tests": ["a.test.ts"], "run": null}));
     }
 
     /// Audit 46 WO-1: a symbol folded into `N more` carries its name, parent and lines, so its
