@@ -158,9 +158,9 @@ Released 2026-12-08. Nothing to migrate: the state file and the index format are
 - **`beacon graph board [--module M] [--folder P [--direct]] [--file F] [--json]`** prints a level of the board; the `--json` answers of `beacon graph file` and `beacon graph symbol` gain `worktree`.
 - Nothing to re-install: the hooks' matcher already covers every `mcp__beacon__` tool, so `occurrences` calls are paired with their caller's worktree and agent like the others, and the MCP server entry is unchanged. Run `beacon init` only for the CLAUDE.md section above.
 
-## From 0.3.0 to 0.3.1 (not installed yet)
+## From 0.3.0 to 0.3.1
 
-Not installed yet. Nothing to migrate: the state file and the index format are unchanged, so no index rebuilds and `beacon upgrade` copies nothing aside; the hooks, the MCP entry and the CLAUDE.md section are unchanged.
+Released 2026-12-08. Nothing to migrate: the state file and the index format are unchanged, so no index rebuilds and `beacon upgrade` copies nothing aside; the hooks, the MCP entry and the CLAUDE.md section are unchanged.
 
 **What you see.**
 - **The board's lines can be followed** ([decision 0080](decisions/0080-the-card-map.md#lines-2026-12-08)). Each line ends at its own small hollow dot on the side of its card or pill, the dots of one side spread around its middle in the order their lines head, instead of every line leaving from the middle of the side; and each line turns on its own track in the gap between two columns, instead of all of them turning at the same x halfway. No line runs under a card any more: one that crosses a column of cards passes between two of them, or above or below the column. The gaps between the columns widen to fit the tracks of the lines shown by default, 8 px apart (at least 6 px past 160 px): the lines between a pill and a card, and every line while `Lines` is on, which lays the level out again and moves the cards. A hovered or chosen card's lines fit into the gaps as they are, so nothing moves on a hover or a choice. A busy level is a little wider and fits a little smaller: the repo level of a 40-module repo at about 0.48 instead of 0.50 in a 1600×1000 window. A line going round under the board (a cycle) runs at its own depth.

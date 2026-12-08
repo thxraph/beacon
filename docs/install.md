@@ -72,7 +72,7 @@ In a clone of this repository:
 git clone https://github.com/thxraph/beacon.git beacon
 cd beacon
 cargo install --locked --path .
-beacon --version      # beacon 0.3.0 (<commit>)
+beacon --version      # beacon 0.3.1 (<commit>)
 cargo clean           # once beacon --version works: the build's target/ is no longer needed
 ```
 
