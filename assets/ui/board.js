@@ -214,8 +214,9 @@ window.beaconBoard = function (h) {
   // before it grows again; the most the lanes under the board take, so they shrink the fitted
   // board little; a bend's radius; the room an arrowhead takes; a gap's margin on each side of
   // its lanes; a channel's between two cards. ALIGN: how far a line's channel moves to the height
-  // it had in the column before, so a small jog takes no lane.
-  const PR = 3.4, PORT = 7, LANE = 8, LANE_MIN = 6, CHAN = 6, ALIGN = 6, GAP_MAX = 160, UNDER_H = 48, BEND = 8, ARROW = 5, EDGE = 12, CEDGE = 3;
+  // it had in the column before, so a small jog takes no lane. TIGHT, TIGHT_EDGE: how close the
+  // lanes of a gap go, and its margin then, when a hovered or chosen card adds lines to it.
+  const PR = 3.4, PORT = 7, LANE = 8, LANE_MIN = 6, TIGHT = 3, TIGHT_EDGE = 4, CHAN = 6, ALIGN = 6, GAP_MAX = 160, UNDER_H = 48, BEND = 8, ARROW = 5, EDGE = 12, CEDGE = 3;
   const f1 = (n) => n.toFixed(1);
   // A path through `pts`, square-cornered with rounded bends: a bend takes at most half of each
   // stretch beside it (all of the first, the last but its arrowhead). The points are rounded to
@@ -295,7 +296,7 @@ window.beaconBoard = function (h) {
     }
     segs.splice(0, n, ...order);
   }
-  function wires(v, lay) {
+  function wires(v, lay, all) {
     const at = new Map(v.inside.map((c, i) => [c.id, i]));
     const UNDER = 1e9, colOf = lay.cards.map((p) => Math.round((p.x - lay.x0) / (CW + GX)));
     const ncols = Math.max(1, ...colOf.map((c) => c + 1));
@@ -403,7 +404,7 @@ window.beaconBoard = function (h) {
     // column, 1 going up, 2 going down.
     const gaps = range(ncols + 1).map(() => []);
     const track = (line, g, role, yin, yout) => {
-      const seg = { n: line.n, role: role, yin: yin, yout: yout, g: g };
+      const seg = { n: line.n, line: line, role: role, yin: yin, yout: yout, g: g };
       gaps[g + 1].push(seg);
       line.segs.push(seg);
     };
@@ -420,11 +421,16 @@ window.beaconBoard = function (h) {
         }
       }
     }
-    // Each gap as wide as its lanes need (a band at least BAND, a gap between columns GX), then
-    // the columns and the Uses pills placed after them.
+    // Each gap as wide as the lanes of the lines shown by default need (the user's choice,
+    // 2026-12-08: the lines between a pill and a card; every line with `all`, the bar's Lines), a
+    // band at least BAND, a gap between columns GX; then the columns and the Uses pills placed
+    // after them. A hovered or chosen card's other lines get lanes inside these widths (`lane`).
+    const shownFirst = (line) => all || !line.inner;
     const room = (n, sp) => Math.max(0, n - 1) * sp + 2 * EDGE;
-    const widths = gaps.map((segs, i) => Math.max(i === 0 || i === ncols ? BAND : GX, room(segs.length, LANE) <= GAP_MAX ? room(segs.length, LANE) :
-      Math.max(GAP_MAX, room(segs.length, LANE_MIN))));
+    const widths = gaps.map((segs, i) => {
+      const n = segs.filter((s) => shownFirst(s.line)).length;
+      return Math.max(i === 0 || i === ncols ? BAND : GX, room(n, LANE) <= GAP_MAX ? room(n, LANE) : Math.max(GAP_MAX, room(n, LANE_MIN)));
+    });
     const left = [];
     let x = PW;
     const colX = [];
@@ -442,8 +448,6 @@ window.beaconBoard = function (h) {
       segs.sort((a, b) => a.role - b.role || (a.role === 0 ? Math.abs(a.yout - a.yin) - Math.abs(b.yout - b.yin) :
         a.role === 1 ? a.yin - b.yin || a.yout - b.yout : b.yin - a.yin || b.yout - a.yout) || a.n - b.n);
       before(segs);
-      const n = segs.length, w = widths[i], sp = n > 1 ? Math.min(LANE, (w - 2 * EDGE) / (n - 1)) : 0;
-      segs.forEach((s, k) => { s.x = left[i] + w / 2 + (k - (n - 1) / 2) * sp; });
     });
     // Under the board, below every card and channel: the narrowest nearest; of two as wide, the
     // one whose ends are lower.
@@ -452,18 +456,33 @@ window.beaconBoard = function (h) {
     backs.sort((a, b) => span(a) - span(b) || (b.p[0].y + b.p[1].y) - (a.p[0].y + a.p[1].y) || a.n - b.n);
     const deep = backs.length > 1 ? Math.min(LANE, UNDER_H / (backs.length - 1)) : 0, base = Math.max(lay.bottom, lowest) + 14;
     backs.forEach((line, k) => { line.under = base + k * deep; });
-    // The paths: from the importer's port to the arrowhead's tip at the other port's edge.
-    for (const line of lines) {
-      for (const e of line.p) e.x = e.box.x() + (e.right ? e.box.w : 0);
-      const [a, b] = line.p, tip = { x: b.x + (b.right ? 1 : -1) * (b.r + 0.6), y: b.y };
-      const pts = [{ x: a.x, y: a.y }];
-      for (const s of line.segs) {
-        pts.push({ x: s.x, y: s.yin === UNDER ? line.under : s.yin }, { x: s.x, y: s.yout === UNDER ? line.under : s.yout });
+    for (const line of lines) for (const e of line.p) e.x = e.box.x() + (e.right ? e.box.w : 0);
+    // The lanes of the lines in `shown` (their indexes), in each gap's order within its width, and
+    // their paths, from the importer's port to the arrowhead's tip at the other port's edge. A gap
+    // holding more than its width was made for closes its lanes up, to TIGHT apart and then, past
+    // that, closer still within a TIGHT_EDGE margin. The order of a gap's lanes is the same for any
+    // set, so its rules hold whichever lines are drawn.
+    function lane(shown) {
+      gaps.forEach((segs, i) => {
+        const on = segs.filter((s) => shown.has(s.n)), n = on.length, w = widths[i];
+        let sp = n > 1 ? Math.min(LANE, (w - 2 * EDGE) / (n - 1)) : 0;
+        if (sp && sp < TIGHT) sp = Math.min(TIGHT, (w - 2 * TIGHT_EDGE) / (n - 1));
+        on.forEach((s, k) => { s.x = left[i] + w / 2 + (k - (n - 1) / 2) * sp; });
+      });
+      for (const line of lines) {
+        if (!shown.has(line.n)) continue;
+        const [a, b] = line.p, tip = { x: b.x + (b.right ? 1 : -1) * (b.r + 0.6), y: b.y };
+        const pts = [{ x: a.x, y: a.y }];
+        for (const s of line.segs) {
+          pts.push({ x: s.x, y: s.yin === UNDER ? line.under : s.yin }, { x: s.x, y: s.yout === UNDER ? line.under : s.yout });
+        }
+        pts.push(tip);
+        line.d = rounded(pts);
       }
-      pts.push(tip);
-      line.d = rounded(pts);
     }
-    return { lines: lines, under: base + Math.max(0, backs.length - 1) * deep, top: Math.min(0, highest - 8) };
+    const first = new Set(lines.filter(shownFirst).map((line) => line.n));
+    lane(first);
+    return { lines: lines, first: first, lane: lane, under: base + Math.max(0, backs.length - 1) * deep, top: Math.min(0, highest - 8) };
   }
 
   // ---- one level ----
@@ -481,7 +500,7 @@ window.beaconBoard = function (h) {
       return;
     }
     // The lines widen the gaps their lanes need, so they are worked out before anything is drawn.
-    const lay = layout(v), wired = wires(v, lay);
+    let lay = layout(v), wired = wires(v, lay, allLines);
     const c = canvas('Board of ' + v.title + ': ' + plural(cards.length, 'card') + ', what imports into them on the left and what they import on the right; the lists beside it have the same content');
     c.node.classList.remove('is3d');
     c.svg.classList.add('board');
@@ -635,7 +654,16 @@ window.beaconBoard = function (h) {
       c.svg.classList.toggle('no-tags', !tags);
       c.svg.querySelectorAll('.bedit-g').forEach(editAt);
     };
-    bLines.addEventListener('click', () => { allLines = !allLines; apply(); });
+    // Lines lays the level out again: the gaps fit every line, or only those shown first.
+    bLines.addEventListener('click', () => {
+      allLines = !allLines;
+      apply();
+      lay = layout(v);
+      wired = wires(v, lay, allLines);
+      laned = null;
+      place();
+      lit();
+    });
     bTags.addEventListener('click', () => { tags = !tags; apply(); });
     const bRecent = local ? el('button', { type: 'button', text: 'Recent work', 'aria-pressed': String(recentOpen), title: 'The sessions of the last 7 days that edited files here' }) : null;
     if (bRecent) {
@@ -652,29 +680,30 @@ window.beaconBoard = function (h) {
     if (local) recentPanel();
 
     // ---- drawing ----
-    let cardEls = [], pillEls = { used_by: [], uses: [] }, lineEls = [], layers = null, shown = new Set(), labelsLayer = null, chosen = -1, hovered = -1, hits = null;
+    let cardEls = [], pillEls = { used_by: [], uses: [] }, lineEls = [], layers = null, shown = new Set(), laned = null, labelsLayer = null, chosen = -1, hovered = -1, hits = null;
     // Each line: its ends (card indexes, or pill ids) and its element.
     function draw() {
       const parts = [], lines = [], cardsG = [];
       cardEls = []; pillEls = { used_by: [], uses: [] }; lineEls = [];
       // The three headings.
-      parts.push(sv('text', { class: 'bhead', x: 0, y: 14 }, 'USED BY'), sv('text', { class: 'bhead', x: lay.x0, y: 14 }, clip('INSIDE ' + v.title.toUpperCase(), 60)),
-        sv('text', { class: 'bhead', x: lay.xr, y: 14 }, 'USES'));
+      parts.push(sv('text', { class: 'bhead', x: 0, y: 14 }, 'USED BY'), sv('text', { class: 'bhead', x: lay.x0, y: 14, 'data-at': 'x0' }, clip('INSIDE ' + v.title.toUpperCase(), 60)),
+        sv('text', { class: 'bhead', x: lay.xr, y: 14, 'data-at': 'xr' }, 'USES'));
       if (!v.used_by.length) parts.push(sv('text', { class: 'dim', x: 0, y: HEAD + 14 }, v.level === 'repo' ? '—' : 'nothing imports into it'));
-      if (!v.uses.length) parts.push(sv('text', { class: 'dim', x: lay.xr, y: HEAD + 14 }, v.level === 'repo' ? '—' : 'it imports nothing here'));
-      if (!cards.length) parts.push(sv('text', { class: 'dim', x: lay.x0, y: HEAD + 14 }, v.level === 'file' ? 'no symbols Beacon indexes' : 'no code or test files'));
-      if (lay.strip !== null) parts.push(sv('text', { class: 'dim', x: lay.x0, y: lay.strip }, 'no line to another card (' + lay.lone + ')'));
+      if (!v.uses.length) parts.push(sv('text', { class: 'dim', x: lay.xr, y: HEAD + 14, 'data-at': 'xr' }, v.level === 'repo' ? '—' : 'it imports nothing here'));
+      if (!cards.length) parts.push(sv('text', { class: 'dim', x: lay.x0, y: HEAD + 14, 'data-at': 'x0' }, v.level === 'file' ? 'no symbols Beacon indexes' : 'no code or test files'));
+      if (lay.strip !== null) parts.push(sv('text', { class: 'dim', x: lay.x0, y: lay.strip, 'data-at': 'x0' }, 'no line to another card (' + lay.lone + ')'));
       // The lines under the cards, their ports above them (decision 0080, Lines).
       const ports = [];
       for (const line of wired.lines) {
         const words = line.s.item.label + (use ? ' uses ' : ' imports ') + line.t.item.label + ': ' + plural(line.count, use ? 'use' : 'import');
         const cls = ' lk-' + line.kind + (line.inner ? ' binner' : '');
-        const path = sv('path', { class: 'edge bline', d: line.d, 'stroke-width': width(line.count).toFixed(1) });
-        const hit = sv('path', { class: 'bhitline', d: line.d }, svTitle(words));
+        // A line not shown first gets its path when a card it touches is hovered or chosen (`lit`).
+        const path = sv('path', { class: 'edge bline', d: line.d || '', 'stroke-width': width(line.count).toFixed(1) });
+        const hit = sv('path', { class: 'bhitline', d: line.d || '' }, svTitle(words));
         const g = sv('g', { class: 'blink' + cls, 'data-from': line.l.from, 'data-to': line.l.to }, path, hit);
         const dots = sv('g', { class: 'bports' + cls, 'data-from': line.l.from, 'data-to': line.l.to },
           line.p.map((e) => sv('circle', { class: 'bport', cx: f1(e.x), cy: f1(e.y), r: f1(e.r) })));
-        lineEls.push({ g: g, dots: dots, ends: line.ends, count: line.count, p: line.p });
+        lineEls.push({ g: g, dots: dots, path: path, hit: hit, ends: line.ends, count: line.count, p: line.p });
         lines.push(g);
         ports.push(dots);
       }
@@ -689,7 +718,7 @@ window.beaconBoard = function (h) {
           icon(card.kind, 10, 10),
           sv('text', { class: 'btitle', x: 30, y: 21 }, tail(card.label, 27)),
           // Below 60% scale (semantic zoom) only this larger title shows, with the badges and tags.
-          sv('text', { class: 'btitlez', x: 30, y: 52 }, tail(card.label, 12)),
+          sv('text', { class: 'btitlez', x: 30, y: 48 }, tail(card.label, 15)),
           card.sub ? sv('text', { class: 'bsub', x: 30, y: 36 }, tail(card.sub, 30)) : null,
           sv('text', { class: 'bdesc' + (card.doc ? ' isdoc' : ''), x: 10, y: 55 }, clip(card.doc || card.defines, 37)),
           sv('text', { class: 'bfoot', x: 10, y: CH - 9 }, clip(figures(card), 30)),
@@ -765,7 +794,7 @@ window.beaconBoard = function (h) {
           const g = sv('g', { class: 'node bpill k-' + p.kind, transform: 'translate(' + at.x + ',' + at.y.toFixed(1) + ')', 'data-id': p.id },
             svTitle(p.label + ': ' + (p.defines || plural(p.count, 'import') + (side === 'used_by' ? ' into it' : ' from it'))),
             sv('rect', { class: 'shape', width: PW, height: PH }), icon(p.kind, 8, 8),
-            sv('text', { class: 'bplabel', x: 28, y: 19 }, tail(p.label, 19)), sv('text', { class: 'bplabelz', x: 28, y: 23 }, tail(p.label, 10)),
+            sv('text', { class: 'bplabel', x: 28, y: 19 }, tail(p.label, 19)), sv('text', { class: 'bplabelz', x: 28, y: 22 }, tail(p.label, 11)),
             sv('text', { class: 'bpcount', x: PW - 10, y: 19, 'text-anchor': 'end' }, num(p.count)));
           // A package opens no level: its pill shows its details, with the text to copy.
           const go = p.open ? () => ctx.goBoard(p.open) : p.kind === 'package' ? () => pillDetails(p) : () => {};
@@ -774,7 +803,7 @@ window.beaconBoard = function (h) {
           pillGs.push(g);
         });
         const more = side === 'used_by' ? v.used_by_more : v.uses_more;
-        if (more) parts.push(sv('text', { class: 'dim', x: side === 'used_by' ? 0 : lay.xr, y: lay[side].bottom + 20 }, '+' + num(more) + ' more'));
+        if (more) parts.push(sv('text', { class: 'dim', x: side === 'used_by' ? 0 : lay.xr, y: lay[side].bottom + 20, 'data-at': side === 'used_by' ? null : 'xr' }, '+' + num(more) + ' more'));
       }
       labelsLayer = sv('g', { class: 'bcounts', 'aria-hidden': 'true' });
       // The lines and the ports each in two groups: in the answer's order, and the lit ones over them.
@@ -782,10 +811,24 @@ window.beaconBoard = function (h) {
       shown = new Set();
       c.layer.append(sv('g', {}, parts), sv('g', {}, layers.lines, layers.linesOn), sv('g', {}, cardsG, pillGs),
         sv('g', { 'aria-hidden': 'true' }, layers.ports, layers.portsOn), labelsLayer);
-      c.setBounds(-16, wired.top - 8, lay.xr + PW + 16, wired.under + 20);
-      c.fit(false, 0.95, 1);
+      laned = null;
+      place();
       lit();
       if (hits) mark(hits);
+    }
+
+    // Places what the gaps' widths move (decision 0080, Lines): the cards, the Uses pills, the
+    // texts at the inside and Uses columns, the ports; then the bounds and the fit.
+    function place() {
+      cardEls.forEach((g, i) => g.setAttribute('transform', 'translate(' + lay.cards[i].x + ',' + lay.cards[i].y + ')'));
+      pillEls.uses.forEach((g, k) => g.setAttribute('transform', 'translate(' + lay.uses.pos[k].x + ',' + lay.uses.pos[k].y.toFixed(1) + ')'));
+      c.svg.querySelectorAll('[data-at]').forEach((t) => t.setAttribute('x', lay[t.dataset.at]));
+      lineEls.forEach((line, k) => {
+        line.p = wired.lines[k].p;
+        line.dots.querySelectorAll('.bport').forEach((q, j) => q.setAttribute('cx', f1(line.p[j].x)));
+      });
+      c.setBounds(-16, wired.top - 8, lay.xr + PW + 16, wired.under + 20);
+      c.fit(false, 0.95, 1);
     }
 
     // What is lit: the lines of the hovered or chosen card (all with Lines); with a choice, the
@@ -797,6 +840,19 @@ window.beaconBoard = function (h) {
       // order; only the lines whose state changes move (audit 49 WO-5).
       const now = new Set();
       if (focus >= 0) lineEls.forEach((line, k) => { if (touches(line, focus)) now.add(k); });
+      // The lines drawn: those shown first and the hovered or chosen card's, whose lanes go in the
+      // gaps as they are, so no card moves (the user's choice, 2026-12-08).
+      const want = new Set(wired.first);
+      now.forEach((k) => want.add(k));
+      const key = [...want].sort((a, b) => a - b).join(',');
+      if (key !== laned && lineEls.length) {
+        laned = key;
+        wired.lane(want);
+        for (const k of want) {
+          const d = wired.lines[k].d;
+          if (lineEls[k].path.getAttribute('d') !== d) { lineEls[k].path.setAttribute('d', d); lineEls[k].hit.setAttribute('d', d); }
+        }
+      }
       if (layers) {
         for (const k of [...shown].filter((q) => !now.has(q)).sort((a, b) => b - a)) {
           let j = k + 1;

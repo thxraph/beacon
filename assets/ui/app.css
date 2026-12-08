@@ -582,8 +582,8 @@ pre.gsig { white-space: pre-wrap; overflow-wrap: anywhere; }
 .gsvg.board .bbadge .bdead { fill: var(--bad); }
 /* Semantic zoom: below 60% scale the cards keep a larger title, their badges and tags. */
 .gsvg.board .btitlez, .gsvg.board .bplabelz { display: none; }
-.gsvg.board.bfar .btitlez { display: inline; fill: var(--text); font-size: 30px; font-weight: 600; }
-.gsvg.board.bfar .bplabelz { display: inline; fill: var(--text); font-size: 21px; }
+.gsvg.board.bfar .btitlez { display: inline; fill: var(--text); font-size: 24px; font-weight: 600; }
+.gsvg.board.bfar .bplabelz { display: inline; fill: var(--text); font-size: 17px; }
 .gsvg.board.bfar :is(.btitle, .bsub, .bdesc, .bfoot, .bmatch, .bchip, .bcopy, .bplabel, .bpcount) { display: none; }
 .gsvg.board.bfar .bhead { font-size: 20px; }
 pre.brun { white-space: pre-wrap; overflow-wrap: anywhere; font: 11.5px var(--mono); color: var(--secondary); margin: 4px 0 0; }

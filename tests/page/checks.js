@@ -69,14 +69,14 @@ const boardCards = `[...document.querySelectorAll('.gsvg.board .bcard')].map((g)
 const portUnderLabel = `(() => { const box = (n) => n.getBoundingClientRect(), labels = [...document.querySelectorAll('.gsvg.board .bcounts rect')].map(box);
   return [...document.querySelectorAll('.gsvg.board .bport')].filter((n) => n.getClientRects().length > 0).map(box)
     .some((q) => labels.some((l) => q.left < l.right && l.left < q.right && q.top < l.bottom && l.top < q.bottom)); })()`;
-// The geometry of the board's lines (decision 0080, Lines; audit 49): `inside`, lines with a point
+// The geometry of the board's lines drawn (decision 0080, Lines; audit 49): `inside`, lines with a point
 // inside a card (sampled every 2 units, a card's edges, where the ports are, excepted); `slanted`,
 // straight pieces neither horizontal nor vertical; `shared`, two lines' horizontal pieces at one
 // height overlapping by more than 1 unit; `label`, horizontal pieces across the strip's label; `nan`,
 // paths holding NaN or Infinity.
 const boardGeometry = `(() => { const boxes = [...document.querySelectorAll('.gsvg.board .bcard')].map((g) => { const t = /translate\\(([-\\d.]+),([-\\d.]+)\\)/.exec(g.getAttribute('transform'));
     return [+t[1], +t[2], +t[1] + +g.querySelector('.shape').getAttribute('width'), +t[2] + +g.querySelector('.shape').getAttribute('height'), g.dataset.id]; });
-  const paths = [...document.querySelectorAll('.gsvg.board .blink .bline')], out = { lines: paths.length, samples: 0, inside: [], slanted: [], shared: [], label: [], nan: 0 }, flats = [];
+  const paths = [...document.querySelectorAll('.gsvg.board .blink .bline')].filter((q) => getComputedStyle(q.parentNode).display !== 'none'), out = { lines: paths.length, samples: 0, inside: [], slanted: [], shared: [], label: [], nan: 0 }, flats = [];
   const strip = [...document.querySelectorAll('.gsvg.board text.dim')].find((t) => t.textContent.startsWith('no line to another card'));
   const sb = strip ? strip.getBBox() : null;
   paths.forEach((q, i) => {
@@ -2267,6 +2267,42 @@ module.exports = [
         ok(cleanLines(g) && first === again, name + ' (' + answer.inside.length + ' cards, ' + answer.links.length + ' links): ' + short(g) + (first === again ? '' : ', drawn differently the second time'));
       }
       await p.eval(`delete window.__stub['graph.board']`);
+    },
+  },
+  {
+    // Decision 0080, Lines (the user's choice, 2026-12-08: the gaps fit the lines shown by
+    // default): the core module of `big` opens with whole cards (60% or more); hovering and
+    // choosing its card with the most lines moves no card or pill, and the lines then drawn, laned
+    // in the gaps as they are, pass through no card, stay square and share no stretch; Lines lays
+    // the level out for every line, and off again gives the first places back.
+    name: 'board gaps for the lines shown',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=board&module=core');
+      await p.waitFor(boardReady, 60000);
+      const places = `[...document.querySelectorAll('.gsvg.board .node')].map((g) => g.dataset.id + ' ' + g.getAttribute('transform')).join(';')`;
+      const k = await p.eval(`+/scale\\(([\\d.]+)\\)/.exec(document.querySelector('.gsvg.board > g').getAttribute('transform'))[1]`);
+      ok(k >= 0.6 && !(await p.eval(`document.querySelector('.gsvg.board').classList.contains('bfar')`)), 'the core module opens with whole cards: scale ' + k);
+      const first = await p.eval(places), lines0 = (await p.eval(boardGeometry)).lines;
+      const most = await p.eval(`(() => { const n = {}; document.querySelectorAll('.gsvg.board .blink').forEach((g) => { for (const e of [g.dataset.from, g.dataset.to]) if (e.startsWith('c')) n[e] = (n[e] || 0) + 1; });
+        return Object.entries(n).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))[0][0]; })()`);
+      const card = (await p.eval(boardCards)).find((c) => c.id === most);
+      await p.mouse('mouseMoved', card.x, card.y);
+      await sleep(150);
+      const hovered = await p.eval(places), gh = await p.eval(boardGeometry);
+      await clickCard(p, card.label, 1);
+      await p.mouse('mouseMoved', 5, 5);
+      await sleep(150);
+      const chosen = await p.eval(places), gc = await p.eval(boardGeometry);
+      ok(hovered === first && chosen === first, 'hovering and choosing ' + card.label + ' move no card or pill');
+      ok(cleanLines(gh) && cleanLines(gc) && gc.lines > lines0, 'its lines, ' + lines0 + ' drawn first: hovered ' + short(gh) + '; chosen ' + short(gc));
+      await p.key('Escape');
+      await x.click('.gbar button', 'Lines');
+      await sleep(150);
+      const all = await p.eval(places);
+      await x.click('.gbar button', 'Lines');
+      await sleep(150);
+      ok(all !== first && await p.eval(places) === first, 'Lines lays the level out for every line, and off again gives the first places back');
     },
   },
   {
