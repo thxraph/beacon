@@ -29,7 +29,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `examples/daemon_client.rs`: a short-lived client that `tests/it/daemon.rs` runs; with `--wait`, it waits on stdin before and after, so a test can put it in a job.
 - `tests/it/daemon.rs`: daemon lifecycle, protocol and client tests.
 - `tests/it/ops.rs`: the daemon's methods through the daemon and the CLI, the caches following every change, and the 3,000-file timing (ignored).
-- `tests/it/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold, a change of one language's format number, and `occurrences`' times and answer sizes against grep's on 12,000 files.
+- `tests/it/speed.rs`: ignored timing tests that print the daemon's trace on generated repos, among them a repo's calls while another indexes from cold, a change of one language's format number, `occurrences`' times and answer sizes against grep's on 12,000 files, and `stats.recent` and `stats.heat` on 90 days of synthetic hook rows (decision 0081).
 
 ## Index store, state file and sync
 
@@ -111,14 +111,15 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), the importers and tests of a file, and the users and tests of a symbol.
 - `src/impact/changed.rs`: `impact --changed`: the symbols the working tree changed, added or removed against `HEAD`, their users, and the tests to run.
 - `src/graph.rs`: the `graph.*` daemon methods behind `beacon graph` and the page's graph, and their text.
-- `src/board.rs`: `graph.board`, one level of the card map: grouping, folding, pills (outside packages among them), links, descriptions, front doors, test badges, the levels kept per view, and what changed against `HEAD` and the notes laid over them, and its text (decision 0080).
+- `src/board.rs`: `graph.board`, one level of the card map: grouping, folding, pills (outside packages among them), links, descriptions, front doors, test badges, the levels kept per view, and what changed against `HEAD`, the notes and what sessions did (heat, missed files, a session's edits; decision 0081) laid over them, and its text (decision 0080).
+- `src/recent.rs`: what sessions did, for the card map: `stats.recent` (the sessions that edited a repo lately, with their handoff notes) and `stats.heat` (read and edit rows per path) from the hooks' `touch` rows, kept until the largest `touch.id` moves; the heat's steps; the newest misses report's `missed_files` per repo (decision 0081).
 - `src/describe.rs`: the card map's descriptions from the source: a file's leading comment per language and a README's first paragraph, from the first 4 KB of the content the view holds, never from a `never_index` file, kept per content hash (decision 0080).
 
 ### Tests
 
 - `tests/it/impact.rs`: specifier resolution, tsconfig path aliases, impact for files and symbols, the budget cut, `impact --changed`, the CLI, and a small TypeScript repo's answers pinned whole.
 - `tests/it/graph.rs`: resolution, the graph following edits and worktrees, the cache, each `graph.*` method, the CLI, and the build, `graph.map` and `impact --changed` timings (ignored).
-- `tests/it/board.rs`: `graph.board`: each level, a repo without modules, the single-folder collapse, the 60-card and 12-pill limits, descriptions, the front door, what changed after `reset --soft`, errors and empty states, the CLI's text and JSON.
+- `tests/it/board.rs`: `graph.board`: each level, a repo without modules, the single-folder collapse, the 60-card and 12-pill limits, descriptions, the front door, what changed after `reset --soft`, errors and empty states, the CLI's text and JSON; `stats.recent` and `stats.heat` on synthetic `touch` rows (a handoff joined, a subagent, a worktree edit, the window, kept until a new row) and the heat, a session's edits and the missed files on the cards, an old misses report without `missed_files` (decision 0081).
 - `tests/it/rust_imports.rs`: Rust imports and uses on synthetic Cargo workspaces: resolution, the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, a pack, TypeScript beside Rust (a name both define, the `run:` line), and the fifth audit's cases.
 - `tests/it/python_imports.rs`: Python imports and uses: the golden extraction, locals, globs, resolution (flat, `src/` and declared layouts, relative imports, namespace packages, the standard library), the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, the `run:` line, and Python beside TypeScript and Rust.
 - `tests/it/php_imports.rs`: PHP imports and uses on synthetic Composer repos: extraction, resolution (PSR-4, PSR-0, declared names, includes, a monorepo, vendor), the symbol graph, `impact` of a file, a class, a method and `--changed`, the `graph.*` methods, the `run:` line, PHP beside TypeScript, and the build timing (ignored).
@@ -227,7 +228,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 ### Tests
 
 - `tests/it/baseline.rs`: `beacon baseline` on synthetic session logs.
-- `tests/it/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, table 6's classes, `--repo`, `--days`, the report and JSON, the daemon's daily report, report clean-up and hook row deletion; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, replays writing nothing, and one miss for each reason a replay gives.
+- `tests/it/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, table 6's classes, `--repo`, `--days`, the report and JSON, the daemon's daily report, report clean-up and hook row deletion; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, replays writing nothing, and one miss for each reason a replay gives; `missed_files` (decision 0081).
 - `tests/it/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/it/bench.rs` runs.
 

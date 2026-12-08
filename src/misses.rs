@@ -404,6 +404,10 @@ struct Figures {
     /// Per plain name a search looked for: every such search and the bytes its whole result
     /// returned (a command after it or a pipe included), for `calls`.
     name_calls: HashMap<String, Count>,
+    /// Per file touched next after a batch of `locate` answers none of which ranked it first
+    /// (decision 0081), in `norm` form: how often, and the best place an answer gave it (none:
+    /// never named).
+    missed: HashMap<String, (u64, Option<usize>)>,
 }
 
 fn add_count(a: &mut Count, b: &Count) {
@@ -439,6 +443,19 @@ impl Figures {
         for (k, v) in &o.name_calls {
             add_count(self.name_calls.entry(k.clone()).or_default(), v);
         }
+        for (k, (n, rank)) in &o.missed {
+            let m = self.missed.entry(k.clone()).or_default();
+            m.0 += n;
+            m.1 = best_rank(m.1, *rank);
+        }
+    }
+}
+
+/// The better of two places in an answer: the smaller; none only when neither is a place.
+fn best_rank(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
     }
 }
 
@@ -1254,6 +1271,31 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             .take(FOLLOW_WINDOW)
             .find_map(|(t, cwd)| touched_file(t, cwd, &repos[first.repo], &all));
         let repeated = batch.iter().any(|p| p.repeated);
+        // Decision 0081: the file touched next that no answer of the batch ranked first, as the
+        // ranking score counts a batch (`ranking::run`), for the report's `missed_files`.
+        let ranks: Vec<Option<usize>> = batch
+            .iter()
+            .filter(|p| !p.failed)
+            .filter_map(|p| p.answer.as_deref())
+            .map(|lines| {
+                let files = ranked_files(lines);
+                next.as_ref()
+                    .and_then(|n| files.iter().position(|f| f == n).map(|i| i + 1))
+            })
+            .collect();
+        if let Some(file) = &next
+            && !ranks.is_empty()
+        {
+            let rank = ranks.into_iter().fold(None, best_rank);
+            if rank != Some(1) {
+                let m = run.repos[first.repo]
+                    .missed
+                    .entry(file.clone())
+                    .or_default();
+                m.0 += 1;
+                m.1 = best_rank(m.1, rank);
+            }
+        }
         for p in batch {
             follow(&mut run, p, next.clone(), repeated);
         }
@@ -1428,6 +1470,7 @@ pub fn run(home: &Path, opts: &Options) -> Result<(PathBuf, String)> {
             o.insert("name".into(), json!(r.name));
             o.insert("repo".into(), json!(r.common_dir));
             o.insert("indexed".into(), json!(r.indexed));
+            o.insert("missed_files".into(), missed_files(f, r));
             v
         }).collect::<Vec<_>>(),
         "total": figures_json(&total),
@@ -1617,6 +1660,27 @@ fn note_actions(home: &Path, repos: &[Tracked], since: i64) -> Vec<(String, u64)
         Ok(counts.into_iter().collect())
     };
     read().unwrap_or_default()
+}
+
+/// Most files a repo's `missed_files` lists (decision 0081).
+const MAX_MISSED: usize = 200;
+
+/// A repo's `missed_files`: the files touched next after `locate` answers that did not rank them
+/// first, the most missed first (then by path), at most `MAX_MISSED`, each with its count and best
+/// rank (null: no answer named it); a code or test file by its path as stored.
+fn missed_files(f: &Figures, repo: &Tracked) -> Value {
+    let mut list: Vec<(&String, &(u64, Option<usize>))> = f.missed.iter().collect();
+    list.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+    list.truncate(MAX_MISSED);
+    list.into_iter()
+        .map(|(path, (count, rank))| {
+            json!({
+                "path": repo.files.get(path).unwrap_or(path),
+                "count": count,
+                "best_rank": rank,
+            })
+        })
+        .collect()
 }
 
 fn count_json(c: &Count) -> Value {
@@ -2388,5 +2452,51 @@ mod tests {
         assert_eq!(touched("util::parse_it").as_deref(), Some("src/util.rs"));
         assert_eq!(touched("log::info").as_deref(), Some("scripts/log.sh"));
         assert_eq!(touched("other::parse_it"), None);
+    }
+
+    /// Decision 0081: `missed_files` lists at most 200 files, the most missed first, then by
+    /// path; a code or test file by its stored path, any other in `norm` form.
+    #[test]
+    fn missed_files_are_capped_by_count() {
+        let mut f = Figures::default();
+        for i in 0..250u64 {
+            f.missed.insert(
+                format!("src/f{i:03}.ts"),
+                (i % 7 + 1, Some(i as usize % 3 + 2)),
+            );
+        }
+        f.missed.insert("src/cart.ts".into(), (50, None));
+        let repo = Tracked {
+            name: "r".into(),
+            common_dir: "d:/r/.git".into(),
+            roots: vec!["d:/r".into()],
+            synced: Vec::new(),
+            indexed: true,
+            files: [("src/cart.ts".to_string(), "src/Cart.ts".to_string())]
+                .into_iter()
+                .collect(),
+            known: HashSet::new(),
+        };
+        let v = missed_files(&f, &repo);
+        let list = v.as_array().unwrap();
+        assert_eq!(list.len(), MAX_MISSED);
+        assert_eq!(
+            list[0],
+            json!({"path": "src/Cart.ts", "count": 50, "best_rank": null})
+        );
+        let counts: Vec<u64> = list.iter().map(|m| m["count"].as_u64().unwrap()).collect();
+        assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
+        assert_eq!(
+            list[1],
+            json!({"path": "src/f006.ts", "count": 7, "best_rank": 2})
+        );
+        // Merged runs add their counts and keep the best place.
+        let mut a = Figures::default();
+        a.missed.insert("x.ts".into(), (1, None));
+        let mut b = Figures::default();
+        b.missed.insert("x.ts".into(), (2, Some(3)));
+        a.add(&b);
+        a.add(&b);
+        assert_eq!(a.missed["x.ts"], (5, Some(3)));
     }
 }

@@ -87,7 +87,8 @@ pub const READ_ONLY_METHODS: &[&str] = &[
 
 /// The API methods only this machine may call: they change something, browse folders
 /// (`fs.list`), or both read and change (`repo.exclude`, `repo.unlisted`, `repo.read_gate`;
-/// `repo.list` gives the unlisted policy and the read gate's switch to the LAN). Not used to decide
+/// `repo.list` gives the unlisted policy and the read gate's switch to the LAN), or read what
+/// sessions did (`stats.recent`, `stats.heat`: a handoff's text, decision 0081). Not used to decide
 /// anything (anything outside `READ_ONLY_METHODS` is closed to the LAN); a test checks that
 /// every API method is in exactly one of the two lists.
 pub const LOCAL_ONLY_METHODS: &[&str] = &[
@@ -101,6 +102,8 @@ pub const LOCAL_ONLY_METHODS: &[&str] = &[
     "repo.exclude",
     "repo.unlisted",
     "repo.read_gate",
+    "stats.recent",
+    "stats.heat",
 ];
 
 /// Every method `/api/` answers.
@@ -1124,6 +1127,9 @@ fn profile_error_text(repo: &str) -> String {
 /// Decision 0043, 2026-12-08 (audit 47): a `run` (the test command a test badge of `graph.board`
 /// gives, built from the profile's `[tests] command`, which can hold an environment value)
 /// becomes null; the test files' paths stay.
+///
+/// Decision 0081: what sessions did, which `graph.board` lays on its cards (`heat`, `missed`,
+/// `edited`), is this machine's only and becomes null.
 pub fn strip_source(v: &mut Value) {
     match v {
         Value::Array(items) => items.iter_mut().for_each(strip_source),
@@ -1182,7 +1188,9 @@ pub fn strip_source(v: &mut Value) {
                             _ => Value::Null,
                         };
                     }
-                    "doc" | "run" if !field.is_null() => *field = Value::Null,
+                    "doc" | "run" | "heat" | "missed" | "edited" if !field.is_null() => {
+                        *field = Value::Null
+                    }
                     "pointer" if !field.is_null() => {
                         let line = field.as_str().unwrap_or_default();
                         *field = json!(bare_pointer(line, label.as_deref()));
@@ -1294,6 +1302,19 @@ mod tests {
         let mut changed = json!({"tests": ["a.test.ts"], "run": ["X=1 cmd a.test.ts"]});
         strip_source(&mut changed);
         assert_eq!(changed, json!({"tests": ["a.test.ts"], "run": null}));
+    }
+
+    /// Decision 0081: a board card's heat, missed files and a session's edits stay on this
+    /// machine.
+    #[test]
+    fn what_sessions_did_is_dropped_for_the_lan() {
+        let mut v = json!({"inside": [{"label": "a.ts", "heat": {"reads": 3, "edits": 1, "step": 3},
+            "missed": {"files": 1, "count": 2, "best_rank": null}, "edited": 1}]});
+        strip_source(&mut v);
+        assert_eq!(
+            v,
+            json!({"inside": [{"label": "a.ts", "heat": null, "missed": null, "edited": null}]})
+        );
     }
 
     /// Audit 46 WO-1: a symbol folded into `N more` carries its name, parent and lines, so its

@@ -868,7 +868,8 @@ window.beaconGraph = function (h) {
     module: (repo, t) => api('graph.module', { repo: repo, module: t }),
     file: (repo, t) => api('graph.file', { repo: repo, path: t }),
     symbol: (repo, t) => api('graph.symbol', { repo: repo, target: t }),
-    board: (repo, t, params) => api('graph.board', Object.assign({ repo: repo }, boardOpen(params))),
+    // With the session chosen in Recent work, if any (decision 0081).
+    board: (repo, t, params) => api('graph.board', Object.assign({ repo: repo }, boardOpen(params), board && board.session(repo) ? { session: board.session(repo) } : {})),
   };
   // Draws the tab again for the same address.
   const redraw = () => window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -1742,7 +1743,7 @@ window.beaconGraph = function (h) {
   // ---- the board: board.js draws a level of graph.board ----
   let board = null;
   const boardView = () => board || (board = window.beaconBoard({ el, sv, svTitle, num, plural, clip, range, mean, canvas, listSection, side, pinCard, note,
-    columns, drawing, wide, panel, sentence, barButtons, readOnly, editor: editorChoice, BY_NAME }));
+    columns, drawing, wide, panel, sentence, barButtons, readOnly, editor: editorChoice, BY_NAME, api }));
   // The board drawn now, if any: what the search box tells it.
   const boardNow = () => (board ? board.current() : null);
   function showBoard(ctx, v) {
@@ -1769,6 +1770,7 @@ window.beaconGraph = function (h) {
       goSymbol(t) { move(address(ctx.repo, 'symbol', t), from || 'lists'); },
       up() { if (shown.length > 1) move(shown[shown.length - 2].href, 'drawing'); },
       find() { const i = top.finder.querySelector('input'); if (i) i.focus(); },
+      redraw: redraw,
     }), v);
   }
 

@@ -40,6 +40,7 @@ pub mod pointer;
 pub mod profile;
 pub mod ranking;
 pub mod read;
+pub mod recent;
 pub mod registry;
 pub mod repo;
 pub mod report;

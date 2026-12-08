@@ -43,6 +43,8 @@ const MAX_TESTS: usize = 20;
 const NOTE_LINES: usize = 5;
 /// Repos and branches whose notes are kept; past that the kept ones are dropped.
 const KEEP_NOTES: usize = 64;
+/// Times a file was missed (the misses report's `count`) before a card marks it (decision 0081).
+const MISSED_AT: u64 = 2;
 
 /// The levels answered for one worktree view, by level, without what changed against `HEAD`;
 /// and the tests `impact` names for each code file of the view, worked out once for all of them.
@@ -142,9 +144,9 @@ impl Cover {
     }
 }
 
-/// `graph.board {module?, folder?, direct?, file?}`: the level the parameters name (none: the
-/// repo), kept per level, with what changed against `HEAD` and the notes of `<home>/state.db`
-/// laid over it.
+/// `graph.board {module?, folder?, direct?, file?, session?}`: the level the parameters name
+/// (none: the repo), kept per level, with what changed against `HEAD`, the notes of
+/// `<home>/state.db` and what sessions did (`lay_activity`; `session` narrows it) laid over it.
 pub(crate) fn answer(
     store: &Store,
     checkout: &Checkout,
@@ -185,7 +187,86 @@ pub(crate) fn answer(
         lay_notes(&mut answer, &level, repo, &notes, crate::note::now());
     }
     lap.lap("board_notes");
+    lay_activity(
+        &mut answer,
+        &level,
+        repo,
+        checkout,
+        home,
+        params["session"].as_str(),
+    );
+    lap.lap("board_activity");
     Ok(answer)
+}
+
+/// What sessions did, laid on each card (decision 0081): `heat` `{reads, edits, step}`, the
+/// read and edit rows of the hooks' log under the card in the last `HEAT_DAYS` days (only
+/// `session`'s when given); `missed` `{files, count, best_rank}`, the files under it that the
+/// newest misses report counts at least `MISSED_AT` times, their counts summed and the best
+/// rank (null: never ranked); with `session`, `edited`, how many files under it the session
+/// edited. Null where there is none; a symbol card covers no file. A touch log or report that
+/// cannot be read leaves them off, not the board. `ui::strip_source` nulls all three for the LAN.
+fn lay_activity(
+    v: &mut Value,
+    level: &Level,
+    repo: &Repo,
+    checkout: &Checkout,
+    home: &Path,
+    session: Option<&str>,
+) {
+    let now = crate::note::now();
+    let days = crate::recent::HEAT_DAYS;
+    let heat = crate::state::State::open_read_only(&home.join("state.db"))
+        .ok()
+        .flatten()
+        .and_then(|s| crate::recent::heat(&s, home, &checkout.common_dir, days, session, now).ok())
+        .unwrap_or_default();
+    let missed = crate::recent::missed(home, &checkout.common_dir);
+    if heat.is_empty() && missed.is_empty() {
+        return;
+    }
+    let module = |p: &str| repo.module_of(p).map(|m| m.name.as_str());
+    let heat: Vec<(&str, Option<&str>, [u64; 2])> = heat
+        .iter()
+        .map(|(p, h)| (p.as_str(), module(p), *h))
+        .collect();
+    let missed: Vec<(&crate::recent::Missed, Option<&str>)> = missed
+        .iter()
+        .filter(|m| m.count >= MISSED_AT)
+        .map(|m| (m, module(&m.path)))
+        .collect();
+    let Some(cards) = v["inside"].as_array_mut() else {
+        return;
+    };
+    for (card, cover) in cards.iter_mut().zip(&level.covers) {
+        let (mut sum, mut edited) = ([0u64; 2], 0usize);
+        for (path, m, h) in &heat {
+            if cover.holds(path, *m) {
+                sum[0] += h[0];
+                sum[1] += h[1];
+                edited += usize::from(h[1] > 0);
+            }
+        }
+        if sum[0] + sum[1] > 0 {
+            let step = crate::recent::heat_step(sum[0] + sum[1]);
+            card["heat"] = json!({"reads": sum[0], "edits": sum[1], "step": step});
+        }
+        if session.is_some() && edited > 0 {
+            card["edited"] = json!(edited);
+        }
+        let under: Vec<&crate::recent::Missed> = missed
+            .iter()
+            .filter(|(m, module)| cover.holds(&m.path, *module))
+            .map(|(m, _)| *m)
+            .collect();
+        if !under.is_empty() {
+            card["missed"] = json!({
+                "files": under.len(),
+                "count": under.iter().map(|m| m.count).sum::<u64>(),
+                "best_rank": under.iter().filter_map(|m| m.best_rank).min(),
+            });
+        }
+    }
 }
 
 /// The tests `impact` names for each code file of the view (in path order), by import graph path
@@ -1315,7 +1396,8 @@ impl<'a> Cx<'a> {
                     "doc": card.doc, "defines": card.defines, "files": card.nfiles,
                     "symbols": card.symbols, "lines": card.lines, "change": null, "changed": null,
                     "open": card.open, "path": card.path, "line": card.line, "front": front,
-                    "tests": card.tests, "notes": null,
+                    "tests": card.tests, "notes": null, "heat": null, "missed": null,
+                    "edited": null,
                 });
                 if let Some(symbol) = card.symbol {
                     v.as_object_mut().expect("an object").extend(symbol);

@@ -1,8 +1,10 @@
 //! The daemon methods behind `beacon stats` and the page's statistics views: what Beacon holds
 //! (`stats.overview`), how it was used (`stats.activity`), what `read` kept out of context
 //! (`stats.savings`), the newest baseline (`stats.baseline`), the newest benchmark results
-//! (`stats.bench`) and the misses reports (`stats.misses`). Each answers JSON from
-//! data Beacon already records; `render` turns it into the command's text. See docs/ui.md.
+//! (`stats.bench`) and the misses reports (`stats.misses`); for the card map, the sessions that
+//! edited a repo lately and its files' heat (`stats.recent`, `stats.heat`, decision 0081). Each
+//! answers JSON from data Beacon already records; `render` turns it into the command's text. See
+//! docs/ui.md.
 
 use crate::hook::Served;
 use crate::ops::Ops;
@@ -25,6 +27,8 @@ pub const METHODS: &[&str] = &[
     "stats.baseline",
     "stats.bench",
     "stats.misses",
+    "stats.recent",
+    "stats.heat",
 ];
 
 /// Whether `method` is one of this module's.
@@ -40,6 +44,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
         "stats.baseline" => baseline(ops.home()),
         "stats.bench" => bench(ops.home()),
         "stats.misses" => misses(ops.home()),
+        "stats.recent" | "stats.heat" => recent(ops, method, params),
         _ => bail!("unknown method {method}"),
     }
 }
@@ -1157,7 +1162,7 @@ fn savings(ops: &Ops, params: &Value) -> Result<Value> {
 
 /// The files in `dir` named `<prefix><YYYY-MM-DD><ext>` with their dates, newest first; any
 /// other name (a copy, a backup) is left out.
-fn reports(dir: &Path, prefix: &str, ext: &str) -> Vec<(PathBuf, String)> {
+pub(crate) fn reports(dir: &Path, prefix: &str, ext: &str) -> Vec<(PathBuf, String)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1242,6 +1247,40 @@ fn misses(home: &Path) -> Result<Value> {
             json!({"file": file.to_string_lossy(), "date": date, "error": e, "reports": names})
         }
     })
+}
+
+/// `stats.recent {repo, days}` (default 7 days) and `stats.heat {repo, days, session?}` (default
+/// 14 days), read from the hooks' touch log on the side (decision 0081); local only, since a
+/// handoff's text can say anything. With no state file yet: no session and no row.
+fn recent(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
+    let Some(arg) = params["repo"].as_str().filter(|r| !r.is_empty()) else {
+        bail!("{method} needs a repo");
+    };
+    // The common dir as the hooks and the board have it: discovered from the main checkout, as
+    // the graph methods find their worktree (no scan of the rows for the stored spellings).
+    let main = crate::repo::main_checkout(ops, params["cwd"].as_str(), arg)?;
+    let repo = crate::git::discover_fast(Path::new(&main.root))?.common_dir;
+    let state = State::open_read_only(&ops.home().join("state.db"))?;
+    let now = crate::note::now();
+    let recent = method == "stats.recent";
+    let days = params["days"].as_u64().unwrap_or(if recent {
+        crate::recent::RECENT_DAYS
+    } else {
+        crate::recent::HEAT_DAYS
+    });
+    let Some(state) = state else {
+        return Ok(if recent {
+            json!({"days": days, "since": now - days as i64 * 86_400, "sessions": []})
+        } else {
+            json!({})
+        });
+    };
+    if recent {
+        return Ok((*crate::recent::recent(&state, ops.home(), &repo, days, now)?).clone());
+    }
+    let session = params["session"].as_str();
+    let heat = crate::recent::heat(&state, ops.home(), &repo, days, session, now)?;
+    Ok(json!(*heat))
 }
 
 /// Why a misses report cannot be drawn: the first field the page and `render` read that is
