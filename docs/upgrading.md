@@ -32,6 +32,16 @@ Without `beacon upgrade` (a build that has none), the manual steps in [install.m
 3. Only if the upgrade copied `state.db` (it said "copied state.db to ..."): delete `~/.beacon/state.db`, `state.db-wal` and `state.db-shm`, and copy `state.db` from that `state-<version>-backup-<date>` folder in their place.
 4. `beacon doctor` (and `beacon --version` to see which build runs). The index of a format the old build does not read rebuilds itself on the next call.
 
+## From 0.3.0 to 0.3.1 (not installed yet)
+
+Not installed yet. Nothing to migrate: the state file and the index format are unchanged, so no index rebuilds and `beacon upgrade` copies nothing aside; the hooks, the MCP entry and the CLAUDE.md section are unchanged.
+
+**What you see.**
+- **The board's lines can be followed** ([decision 0080](decisions/0080-the-card-map.md#lines-2026-12-08)). Each line ends at its own small hollow dot on the side of its card or pill, the dots of one side spread around its middle in the order their lines head, instead of every line leaving from the middle of the side; and each line turns on its own track in the gap between two columns, instead of all of them turning at the same x halfway. A line going round under the board (a cycle) runs at its own depth.
+- **Lines are coloured by kind**, and the bar's legend says what each colour means: grey an import, amber a line from a test file or a group of tests only, teal a line to an outside package, purple a use at the file level; the lines of the card under the pointer or chosen are blue and drawn over the others, with their dots. Line widths still count the imports.
+- A chosen card's line counts sit clear of the dots; two counts at one card (a pair of cards of one column importing each other) sit side by side.
+- `beacon graph board --json`: each card and pill gains `tests_only`.
+
 ## From 0.1.0 (any build before 2026-11-21) to 0.2.0
 
 **The state file moves to version 8, one way.** The first `beacon` process of the new build to open `~/.beacon/state.db` (usually a hook) adds two columns: the session that wrote each note, and whether Claude Code gave a call's session id. It takes a moment, runs once, and keeps every row; older ledger rows get the second column from the id's shape. After that, a 0.1.0 build refuses to open the file ("newer than this build knows"), so its notes, ledger and hook log stop working; its hooks stay silent and never fail a session. To go back, restore the copy from step 1.

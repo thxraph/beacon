@@ -65,6 +65,10 @@ const boardCards = `[...document.querySelectorAll('.gsvg.board .bcard')].map((g)
   return { id: g.dataset.id, label: g.querySelector('.btitle').textContent, kind: [...g.classList].find((c) => c.startsWith('k-')).slice(2),
     x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), dim: g.classList.contains('dim'), hit: g.classList.contains('hit'),
     match: g.querySelector('.bmatch').textContent, tag: g.querySelector('.btag-g') ? g.querySelector('.btag-g').textContent : null, t: g.getAttribute('transform') }; })`;
+// Whether a shown port of the board (decision 0080, Lines) lies under a choice's count label, on the screen.
+const portUnderLabel = `(() => { const box = (n) => n.getBoundingClientRect(), labels = [...document.querySelectorAll('.gsvg.board .bcounts rect')].map(box);
+  return [...document.querySelectorAll('.gsvg.board .bport')].filter((n) => n.getClientRects().length > 0).map(box)
+    .some((q) => labels.some((l) => q.left < l.right && l.left < q.right && q.top < l.bottom && l.top < q.bottom)); })()`;
 // A press of the left button `n` times (a double click with 2) at the middle of the card labelled `label`.
 async function clickCard(p, label, n) {
   const c = (await p.eval(boardCards)).find((q) => q.label === label);
@@ -2027,6 +2031,114 @@ module.exports = [
       const copied = await p.eval('window.__copied[0]');
       ok(pk.pin === 'utilkit' && pk.kind && pk.icon && copied === 'package utilkit', 'a package: ' + JSON.stringify(pk) + ', copied ' + copied);
       await p.eval(`delete window.__stub['graph.board']`);
+    },
+  },
+  {
+    // Decision 0080, Lines, from a fixed answer: each line's colour by its kind (a test file's, a
+    // tests-only folder's or pill's line amber, a package's teal, a plain import grey, a use
+    // purple at the file level); two lines leaving one side of a card leave from their own ports
+    // on that side; the chosen card's lines and ports take the accent and are drawn over the
+    // others; no port is under a count label.
+    name: 'board line kinds',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const card = (id, label, more) => Object.assign({ id: id, kind: 'code', label: label, sub: 'src/core', doc: null, defines: 'defines X', files: null, symbols: 1, lines: 10,
+        change: null, changed: null, open: { file: 'src/core/' + label }, path: 'src/core/' + label, line: 1, front: [], tests: null, tests_only: false, notes: null }, more);
+      const pill = (id, kind, label, more) => Object.assign({ id: id, kind: kind, label: label, count: 1, open: kind === 'package' ? null : { module: label }, defines: null, tests_only: false }, more);
+      const answer = { worktree: 'C:/w', level: 'module', title: 'core', doc: null, defines: '4 files', module: 'core', folder: null, direct: false, file: null, with_modules: true,
+        inside: [card('c0', 'a.ts'), card('c1', 'b.ts'), card('c2', 'a.test.ts', { kind: 'test', tests_only: true }),
+          card('c3', '__tests__/', { kind: 'folder', path: 'src/core/__tests__/', files: 3, open: { module: 'core', folder: 'src/core/__tests__' }, tests_only: true })],
+        used_by: [pill('u0', 'module', 'shop'), pill('u1', 'folder', 'e2e/', { tests_only: true })],
+        uses: [pill('s0', 'package', 'utilkit'), pill('s1', 'module', 'util')],
+        inside_more: 0, used_by_more: 0, uses_more: 0, folded: [], changed: { added: 0, modified: 0, deleted: 0 },
+        links: [{ from: 'c2', to: 'c0', count: 1 }, { from: 'c3', to: 'c1', count: 4 }, { from: 'c0', to: 'c1', count: 2 }, { from: 'c0', to: 's0', count: 1 },
+          { from: 'c1', to: 's1', count: 12 }, { from: 'u0', to: 'c0', count: 1 }, { from: 'u1', to: 'c1', count: 1 }] };
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(answer)})`);
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core');
+      await x.click('.gbar button', 'Lines');
+      const lines = () => p.eval(`Object.fromEntries([...document.querySelectorAll('.gsvg.board .blink')].map((g) => [g.dataset.from + '>' + g.dataset.to,
+        { kind: [...g.classList].find((c) => c.startsWith('lk-')), stroke: getComputedStyle(g.querySelector('.bline')).stroke, on: g.classList.contains('on') }]))`);
+      let l = await lines();
+      const kinds = Object.fromEntries(Object.entries(l).map(([k, q]) => [k, q.kind]));
+      ok(JSON.stringify(kinds) === JSON.stringify({ 'c2>c0': 'lk-test', 'c3>c1': 'lk-test', 'c0>c1': 'lk-import', 'c0>s0': 'lk-package', 'c1>s1': 'lk-import', 'u0>c0': 'lk-import', 'u1>c1': 'lk-test' }),
+        'each line\'s kind: ' + JSON.stringify(kinds));
+      const strokes = [l['c0>c1'].stroke, l['c2>c0'].stroke, l['c0>s0'].stroke];
+      ok(new Set(strokes).size === 3 && l['c3>c1'].stroke === l['c2>c0'].stroke && l['c1>s1'].stroke === l['c0>c1'].stroke, 'three colours: ' + strokes.join(' · '));
+      // a.ts leaves to b.ts and to utilkit from its right side: two ports, both on that side.
+      const side = await p.eval(`(() => { const g = document.querySelector('.gsvg.board .bcard[data-id="c0"]'), t = /translate\\(([-\\d.]+),([-\\d.]+)\\)/.exec(g.getAttribute('transform'));
+        const r = g.querySelector('.shape'), port = (from, to) => { const c = document.querySelector('.gsvg.board .bports[data-from="' + from + '"][data-to="' + to + '"] .bport'); return [+c.getAttribute('cx'), +c.getAttribute('cy')]; };
+        return { x: +t[1] + +r.getAttribute('width'), top: +t[2], bottom: +t[2] + +r.getAttribute('height'), ports: [port('c0', 'c1'), port('c0', 's0')] }; })()`);
+      ok(side.ports[0][1] !== side.ports[1][1] && side.ports.every(([px, py]) => px === side.x && py > side.top && py < side.bottom), 'two ports on a.ts\'s right side: ' + JSON.stringify(side));
+      // Chosen: its lines and their ports in the accent, over the others.
+      await x.click('.gbar button', 'Lines');
+      await clickCard(p, 'a.ts', 1);
+      await sleep(200);
+      l = await lines();
+      const accent = await p.eval(`getComputedStyle(document.querySelector('.legend .bkey.lk-on')).stroke`);
+      const mine = Object.entries(l).filter(([k]) => k.split('>').includes('c0'));
+      const top = await p.eval(`(() => { const last = (sel, n) => [...document.querySelector(sel).parentNode.children].slice(-n);
+        const n = document.querySelectorAll('.gsvg.board .blink.on').length;
+        return { n: n, lines: last('.gsvg.board .blink', n).every((g) => g.classList.contains('on')), ports: last('.gsvg.board .bports', n).every((g) => g.classList.contains('on')),
+          portStroke: [...new Set([...document.querySelectorAll('.gsvg.board .bports.on .bport')].map((c) => getComputedStyle(c).stroke))] }; })()`);
+      ok(mine.length === 4 && mine.every(([, q]) => q.on && q.stroke === accent) && Object.entries(l).every(([k, q]) => mine.some(([m]) => m === k) || (!q.on && q.stroke !== accent)),
+        'the chosen card\'s lines in the accent ' + accent + ': ' + JSON.stringify(l));
+      ok(top.n === 4 && top.lines && top.ports && top.portStroke.length === 1 && top.portStroke[0] === accent, 'drawn over the others, with their ports: ' + JSON.stringify(top));
+      ok(!(await p.eval(portUnderLabel)), 'no port under a count label');
+      // The file level: a use is purple, its own colour, and the legend says so.
+      const file = Object.assign({}, answer, { level: 'file', title: 'src/core/a.ts', module: 'core', file: 'src/core/a.ts', used_by: [], uses: [],
+        inside: [card('c0', 'A', { kind: 'symbol' }), card('c1', 'B', { kind: 'symbol' })], links: [{ from: 'c0', to: 'c1', count: 1 }] });
+      await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(file)})`);
+      await toBoard(p, '#graph?repo=' + R + '&level=board&file=src%2Fcore%2Fa.ts');
+      l = await lines();
+      const legend = await p.eval(`document.querySelector('.legend').textContent`);
+      ok(l['c0>c1'].kind === 'lk-use' && !strokes.includes(l['c0>c1'].stroke) && /a use/.test(legend), 'a use: ' + JSON.stringify(l['c0>c1']) + '; ' + legend);
+      await p.eval(`delete window.__stub['graph.board']`);
+    },
+  },
+  {
+    // Decision 0080, Lines, on a module of `big` with every line drawn: each line's vertical
+    // stretches have an x no other line's have (a lane of its own in each gap it crosses), the
+    // ports of a card's side are apart and on it, and the counts of the card with the most lines,
+    // chosen, sit over no port.
+    name: 'board ports and lanes',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=board&module=core');
+      await p.waitFor(boardReady, 60000);
+      await x.click('.gbar button', 'Lines');
+      const s = await p.eval(`(() => {
+        // Each line's corners' x (its vertical stretches): a bend's control point is its corner.
+        const lanes = [...document.querySelectorAll('.gsvg.board .blink .bline')].map((q) => [...new Set([...q.getAttribute('d').matchAll(/Q([-\\d.]+),/g)].map((m) => m[1]))]);
+        const seen = new Map();
+        lanes.forEach((xs, i) => xs.forEach((v) => seen.set(v, (seen.get(v) || new Set()).add(i))));
+        // Per card side, its ports' heights.
+        const sides = {};
+        document.querySelectorAll('.gsvg.board .bport').forEach((c) => { const k = c.getAttribute('cx'); (sides[k] = sides[k] || []).push(+c.getAttribute('cy')); });
+        const n = {};
+        document.querySelectorAll('.gsvg.board .blink').forEach((g) => { for (const e of [g.dataset.from, g.dataset.to]) if (e.startsWith('c')) n[e] = (n[e] || 0) + 1; });
+        return { lines: lanes.length, lanes: lanes.flat().length, shared: [...seen.values()].filter((v) => v.size > 1).length,
+          most: Object.entries(n).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))[0][0] };
+      })()`);
+      ok(s.lines > 20 && s.lanes > 20 && s.shared === 0, 'every vertical stretch on a lane of its own: ' + JSON.stringify(s));
+      // Every port within its card's or pill's side, and no two lines' ports at one point.
+      const ports = await p.eval(`(() => { const out = { outside: 0, same: 0, n: 0 }, at = new Set();
+        document.querySelectorAll('.gsvg.board .bports').forEach((g) => g.querySelectorAll('.bport').forEach((c, i) => {
+          const id = i ? g.dataset.to : g.dataset.from, node = document.querySelector('.gsvg.board .node[data-id="' + id + '"]'), t = /translate\\(([-\\d.]+),([-\\d.]+)\\)/.exec(node.getAttribute('transform'));
+          const r = node.querySelector('.shape'), y = +c.getAttribute('cy'), x0 = +t[1], w = +r.getAttribute('width'), k = c.getAttribute('cx') + ',' + c.getAttribute('cy');
+          out.n++;
+          if (y <= +t[2] || y >= +t[2] + +r.getAttribute('height') || (Math.abs(+c.getAttribute('cx') - x0) > 0.1 && Math.abs(+c.getAttribute('cx') - x0 - w) > 0.1)) out.outside++;
+          if (at.has(k)) out.same++;
+          at.add(k);
+        }));
+        return out; })()`);
+      ok(ports.n > 40 && !ports.outside && !ports.same, 'each port on its side, none shared: ' + JSON.stringify(ports));
+      await x.click('.gbar button', 'Lines');
+      await p.eval(`document.querySelector('.gsvg.board .bcard[data-id="${s.most}"]').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))`);
+      await sleep(200);
+      const labels = await p.eval(`document.querySelectorAll('.gsvg.board .bcounts g').length`);
+      ok(labels > 3 && !(await p.eval(portUnderLabel)), 'the counts of ' + s.most + ' (' + labels + ') sit over no port');
     },
   },
   {

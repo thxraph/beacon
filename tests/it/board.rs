@@ -906,6 +906,65 @@ fn test_badges_count_the_tests_impact_names() {
     assert!(run.contains("src/shop/cart.test.ts"), "{run}");
 }
 
+/// A pill's `tests_only` by its label on a side.
+fn pill_tests_only(v: &Value, side: &str, label: &str) -> Value {
+    v[side]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["label"] == json!(label))
+        .unwrap_or_else(|| panic!("no pill {label} in {}", v[side]))["tests_only"]
+        .clone()
+}
+
+#[test]
+fn tests_only_cards_and_pills_for_the_lines_colour() {
+    // Decision 0080, Lines: 25 tests import src/a.ts, as lib/c.ts and src/b.ts do.
+    let mut files = owned(&[
+        (
+            "src/a.ts",
+            "export function a(): number {\n  return 1;\n}\n",
+        ),
+        (
+            "src/b.ts",
+            "import { a } from './a';\nexport const b = a();\n",
+        ),
+        (
+            "lib/c.ts",
+            "import { a } from '../src/a';\nexport const c = a();\n",
+        ),
+    ]);
+    for i in 0..25 {
+        files.push((
+            format!("tests/t{i:02}.test.ts"),
+            format!(
+                "import {{ a }} from '../src/a';\nexport function check{i}(): number {{\n  return a();\n}}\n"
+            ),
+        ));
+    }
+    let (repo, home) = setup("testsonly", &files, None);
+    let ops = Ops::open(&home).unwrap();
+    // The repo: a folder of tests only, a folder of code, a file of code.
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(card(&v, "tests/")["tests_only"], json!(true));
+    assert_eq!(card(&v, "src/")["tests_only"], json!(false));
+    assert_eq!(card(&v, "c.ts")["tests_only"], json!(false));
+    // src: the tests' folder pill imports into it, as lib/'s does.
+    let v = ask(&ops, &repo, json!({"folder": "src"}));
+    assert_eq!(card(&v, "a.ts")["tests_only"], json!(false));
+    assert_eq!(pill_tests_only(&v, "used_by", "tests/"), json!(true));
+    assert_eq!(pill_tests_only(&v, "used_by", "lib/"), json!(false));
+    // a.ts: 27 users, grouped by folder past 12; the tests' group stays tests only.
+    let v = ask(&ops, &repo, json!({"file": "src/a.ts"}));
+    assert_eq!(card(&v, "a")["tests_only"], json!(false));
+    assert_eq!(pill_tests_only(&v, "used_by", "tests/"), json!(true));
+    assert_eq!(pill_tests_only(&v, "used_by", "src/"), json!(false));
+    // A test file's symbols are a test's.
+    let v = ask(&ops, &repo, json!({"file": "tests/t00.test.ts"}));
+    assert_eq!(card(&v, "check0")["tests_only"], json!(true));
+    assert_eq!(pill_tests_only(&v, "uses", "src/a.ts"), json!(false));
+}
+
 #[test]
 fn notes_badges_by_pointer_and_module() {
     use beacon::note::{Kind, save};
