@@ -1023,6 +1023,53 @@ fn a_read_of_another_file_or_a_longer_path_does_not_follow_an_answer() {
     );
 }
 
+/// Decision 0081: each repo's `missed_files`: the files touched next after a `locate` answer
+/// that ranked them below first or not at all, the most missed first, with the best place an
+/// answer gave them; a file ranked first is no miss, and the total has no list.
+#[test]
+fn missed_files_are_those_touched_next_below_first() {
+    let (dir, home) = folder("missed");
+    let shop = repo(
+        &dir,
+        &home,
+        "shop",
+        &[
+            ("src/cart.ts", "export function cartTotal() {}\n"),
+            ("src/Other.ts", "export function otherThing() {}\n"),
+            ("src/third.ts", "export function thirdThing() {}\n"),
+        ],
+        false,
+    );
+    let logs = dir.join("logs");
+    let answer = "src/cart.ts:1-1  function cartTotal()  [abc1234]\n\
+                  src/Other.ts:1-1  function otherThing()  [abc1234]";
+    let locate = json!({"query": "cart total"});
+    let read = |p: &str| json!({"file_path": format!("{shop}/{p}")});
+    for (i, next) in [
+        "src/Other.ts",
+        "src/Other.ts",
+        "src/third.ts",
+        "src/cart.ts",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Log::new(&shop, 1)
+            .call("mcp__beacon__locate", locate.clone(), answer)
+            .call("Read", read(next), "x")
+            .write(&logs.join(format!("s{i}.jsonl")));
+    }
+    let (_, v) = report(&home, &["--logs", &logs.to_string_lossy()]);
+    assert_eq!(
+        repo_figures(&v, "shop")["missed_files"],
+        json!([
+            {"path": "src/Other.ts", "count": 2, "best_rank": 2},
+            {"path": "src/third.ts", "count": 1, "best_rank": null},
+        ])
+    );
+    assert!(v["total"].get("missed_files").is_none(), "{}", v["total"]);
+}
+
 #[test]
 fn a_name_defined_in_more_than_five_places_is_not_a_miss() {
     let (dir, home) = folder("common");

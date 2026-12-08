@@ -1022,3 +1022,359 @@ fn never_indexed_files_are_never_described() {
     let v = ask(&ops, &repo, json!({"folder": "src"}));
     assert_eq!(card(&v, "open.ts")["doc"], json!("Visible here."));
 }
+
+/// A `touch` row as the hooks write one (decision 0081's tests).
+#[allow(clippy::too_many_arguments)]
+fn touch(
+    db: &rusqlite::Connection,
+    time: i64,
+    session: &str,
+    repo: &str,
+    worktree: &str,
+    action: &str,
+    path: Option<&str>,
+    agent: Option<&str>,
+) {
+    let tool = match action {
+        "edit" => "Edit",
+        "read" => "Read",
+        _ => "Bash",
+    };
+    db.execute(
+        "INSERT INTO touch(time, session, repo, worktree, tool, action, path, agent)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        rusqlite::params![time, session, repo, worktree, tool, action, path, agent],
+    )
+    .unwrap();
+}
+
+/// Decision 0081: `stats.recent` lists the sessions that edited the repo in the window, newest
+/// first, with their files, their subagents apart, a linked worktree and the handoff they wrote;
+/// `stats.heat` counts read and edit rows per path, every worktree's by the same path; the board
+/// lays the heat, a chosen session's edits and the missed files of the newest misses report on
+/// its cards, and both are kept until a new row comes.
+#[test]
+fn recent_work_heat_and_missed_files() {
+    use beacon::note::{Kind, save};
+    let (repo, home) = setup("recent", &modules_project(), Some(MANIFEST_PROFILE));
+    let ops = Ops::open(&home).unwrap();
+    let c = beacon::git::discover(&repo).unwrap();
+    let common = c.common_dir.clone();
+    let recent = |days: Option<u64>| {
+        let mut p = json!({"repo": common});
+        if let Some(d) = days {
+            p["days"] = json!(d);
+        }
+        ops.handle("stats.recent", p).unwrap()
+    };
+    // No state file yet: no session, no heat, and the board answers.
+    assert_eq!(recent(None)["sessions"], json!([]));
+    assert_eq!(
+        ops.handle("stats.heat", json!({"repo": common})).unwrap(),
+        json!({})
+    );
+    let v = ask(&ops, &repo, json!({}));
+    assert!(
+        v["inside"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["heat"].is_null())
+    );
+
+    let state = beacon::state::State::open(&home.join("state.db")).unwrap();
+    let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    let now = beacon::note::now();
+    let (main, linked) = (c.root.as_str(), format!("{}-wt", c.root));
+    // s1: the main agent edits the cart and reads it three times, a subagent edits the price.
+    touch(
+        &db,
+        now - 300,
+        "s1",
+        &common,
+        main,
+        "edit",
+        Some("src/shop/cart.ts"),
+        None,
+    );
+    for _ in 0..3 {
+        touch(
+            &db,
+            now - 290,
+            "s1",
+            &common,
+            main,
+            "read",
+            Some("src/shop/cart.ts"),
+            None,
+        );
+    }
+    touch(
+        &db,
+        now - 280,
+        "s1",
+        &common,
+        main,
+        "edit",
+        Some("src/core/price.ts"),
+        Some("a1"),
+    );
+    touch(&db, now - 270, "s1", &common, main, "shell", None, None);
+    // s2, the newest: an edit in a linked worktree, counted by the same repo-relative path.
+    touch(
+        &db,
+        now - 100,
+        "s2",
+        &common,
+        &linked,
+        "edit",
+        Some("src/admin/report.ts"),
+        None,
+    );
+    // s3: ten days ago, outside Recent work's 7 days but inside the heat's 14.
+    touch(
+        &db,
+        now - 10 * 86_400,
+        "s3",
+        &common,
+        main,
+        "edit",
+        Some("src/shop/cart.ts"),
+        None,
+    );
+    // Another repo's row counts nowhere.
+    touch(
+        &db,
+        now - 50,
+        "s4",
+        "D:/other/.git",
+        "D:/other",
+        "edit",
+        Some("src/shop/cart.ts"),
+        None,
+    );
+    // Audit 48 WO-1: rows of files no card counts (a README, a doc, a file of a linked worktree
+    // read by its path under the main checkout) light no card, `(no module)` included.
+    for _ in 0..12 {
+        touch(
+            &db,
+            now - 285,
+            "s1",
+            &common,
+            main,
+            "read",
+            Some("README.md"),
+            None,
+        );
+    }
+    touch(
+        &db,
+        now - 285,
+        "s1",
+        &common,
+        main,
+        "edit",
+        Some("docs/a.md"),
+        None,
+    );
+    let nested = ".claude/worktrees/wt/src/shop/cart.ts";
+    touch(
+        &db,
+        now - 285,
+        "s1",
+        &common,
+        main,
+        "read",
+        Some(nested),
+        None,
+    );
+    let long = format!("Next: carts. {}", "word ".repeat(60));
+    save(
+        &state,
+        &c,
+        Kind::Handoff,
+        "Old handoff.",
+        None,
+        &[],
+        1000,
+        now - 400,
+        Some("s1"),
+    )
+    .unwrap();
+    save(
+        &state,
+        &c,
+        Kind::Handoff,
+        &long,
+        None,
+        &[],
+        1000,
+        now - 200,
+        Some("s1"),
+    )
+    .unwrap();
+    save(
+        &state,
+        &c,
+        Kind::Handoff,
+        "Not a session's.",
+        None,
+        &[],
+        1000,
+        now - 150,
+        None,
+    )
+    .unwrap();
+
+    let r = recent(None);
+    let sessions = r["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{r}");
+    assert_eq!(sessions[0]["session"], json!("s2"));
+    assert_eq!(sessions[0]["worktree"], json!(linked));
+    assert_eq!(sessions[0]["files"], json!(["src/admin/report.ts"]));
+    assert_eq!(sessions[0]["note"], json!(null));
+    let s1 = &sessions[1];
+    assert_eq!(s1["session"], json!("s1"));
+    assert_eq!(s1["worktree"], json!(null));
+    assert_eq!(
+        (s1["first"].as_i64(), s1["last"].as_i64()),
+        (Some(now - 300), Some(now - 280))
+    );
+    assert_eq!(
+        s1["files"],
+        json!(["docs/a.md", "src/core/price.ts", "src/shop/cart.ts"])
+    );
+    assert_eq!(s1["edits"], json!(3));
+    assert_eq!(
+        s1["agents"],
+        json!([{"agent": "a1", "edits": 1, "files": ["src/core/price.ts"]}])
+    );
+    let note = s1["note"].as_str().unwrap();
+    assert!(
+        note.starts_with("Next: carts. word") && note.ends_with('…'),
+        "{note}"
+    );
+    assert_eq!(note.chars().count(), 160);
+    assert_eq!(recent(Some(30))["sessions"].as_array().unwrap().len(), 3);
+
+    let heat = ops.handle("stats.heat", json!({"repo": common})).unwrap();
+    assert_eq!(
+        heat,
+        json!({"src/shop/cart.ts": [3, 2], "src/core/price.ts": [0, 1], "src/admin/report.ts": [0, 1],
+            "README.md": [12, 0], "docs/a.md": [0, 1], nested: [1, 0]})
+    );
+    let s2 = ops
+        .handle("stats.heat", json!({"repo": common, "session": "s2"}))
+        .unwrap();
+    assert_eq!(s2, json!({"src/admin/report.ts": [0, 1]}));
+
+    // The board: the heat per card, modules summing their files, with its step.
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(
+        card(&v, "shop")["heat"],
+        json!({"reads": 3, "edits": 2, "step": 3})
+    );
+    assert_eq!(
+        card(&v, "core")["heat"],
+        json!({"reads": 0, "edits": 1, "step": 1})
+    );
+    assert_eq!(card(&v, "admin")["heat"]["edits"], json!(1));
+    assert_eq!(card(&v, "shop")["edited"], json!(null));
+    assert_eq!(card(&v, "(no module)")["heat"], json!(null));
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    assert_eq!(card(&v, "cart.ts")["heat"]["reads"], json!(3));
+    assert_eq!(card(&v, "cart.test.ts")["heat"], json!(null));
+    // A session chosen: its rows only, and its edited files lit up to their modules.
+    let v = ask(&ops, &repo, json!({"session": "s1"}));
+    assert_eq!(
+        card(&v, "shop")["heat"],
+        json!({"reads": 3, "edits": 1, "step": 3})
+    );
+    assert_eq!(card(&v, "shop")["edited"], json!(1));
+    assert_eq!(card(&v, "core")["edited"], json!(1));
+    assert_eq!(card(&v, "admin")["edited"], json!(null));
+    assert_eq!(card(&v, "admin")["heat"], json!(null));
+    assert_eq!(card(&v, "(no module)")["edited"], json!(null));
+    assert_eq!(card(&v, "(no module)")["heat"], json!(null));
+    // The marker the page layer sets for another computer: no activity at all, session or not
+    // (audit 48 second look WO-6).
+    let v = ask(&ops, &repo, json!({"session": "s1", "activity": false}));
+    for name in ["shop", "core"] {
+        for field in ["heat", "edited", "missed"] {
+            assert_eq!(card(&v, name)[field], json!(null), "{name} {field}");
+        }
+    }
+
+    // Kept until a new row comes.
+    touch(
+        &db,
+        now - 5,
+        "s5",
+        &common,
+        main,
+        "read",
+        Some("src/admin/report.ts"),
+        None,
+    );
+    let heat = ops.handle("stats.heat", json!({"repo": common})).unwrap();
+    assert_eq!(heat["src/admin/report.ts"], json!([1, 1]));
+    assert_eq!(recent(None)["sessions"].as_array().unwrap().len(), 2);
+    touch(
+        &db,
+        now - 4,
+        "s5",
+        &common,
+        main,
+        "edit",
+        Some("src/loose.ts"),
+        None,
+    );
+    assert_eq!(recent(None)["sessions"][0]["session"], json!("s5"));
+
+    // The misses report: one written before `missed_files` shows nothing and fails nothing.
+    let report = |files: Option<Value>| {
+        let mut entry = json!({"name": "repo", "repo": common});
+        if let Some(f) = files {
+            entry["missed_files"] = f;
+        }
+        json!({"since": "2026-12-01T00:00:00Z", "now": "2026-12-08T00:00:00Z", "summary": [],
+            "repos": [entry], "top_names": [], "top_files": [], "note_actions": [], "total": {}})
+        .to_string()
+    };
+    write(&home, "reports/misses-2026-12-01.json", &report(None));
+    let v = ask(&ops, &repo, json!({}));
+    assert!(
+        v["inside"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["missed"].is_null())
+    );
+    let m = ops.handle("stats.misses", json!({})).unwrap();
+    assert!(m["report"].is_object() && m["error"].is_null(), "{m}");
+    // The newest report's files missed at least twice mark their cards.
+    write(
+        &home,
+        "reports/misses-2026-12-02.json",
+        &report(Some(json!([
+            {"path": "src/shop/cart.ts", "count": 3, "best_rank": 2},
+            {"path": "src/core/index.ts", "count": 2, "best_rank": null},
+            {"path": "src/core/price.ts", "count": 1, "best_rank": 4},
+            {"path": "docs/a.md", "count": 3, "best_rank": null},
+        ]))),
+    );
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(
+        card(&v, "shop")["missed"],
+        json!({"files": 1, "count": 3, "best_rank": 2})
+    );
+    assert_eq!(
+        card(&v, "core")["missed"],
+        json!({"files": 1, "count": 2, "best_rank": null})
+    );
+    assert_eq!(card(&v, "admin")["missed"], json!(null));
+    assert_eq!(card(&v, "(no module)")["missed"], json!(null));
+    let v = ask(&ops, &repo, json!({"module": "core"}));
+    assert_eq!(card(&v, "price.ts")["missed"], json!(null));
+    assert_eq!(card(&v, "index.ts")["missed"]["files"], json!(1));
+}

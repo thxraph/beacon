@@ -87,7 +87,8 @@ pub const READ_ONLY_METHODS: &[&str] = &[
 
 /// The API methods only this machine may call: they change something, browse folders
 /// (`fs.list`), or both read and change (`repo.exclude`, `repo.unlisted`, `repo.read_gate`;
-/// `repo.list` gives the unlisted policy and the read gate's switch to the LAN). Not used to decide
+/// `repo.list` gives the unlisted policy and the read gate's switch to the LAN), or read what
+/// sessions did (`stats.recent`, `stats.heat`: a handoff's text, decision 0081). Not used to decide
 /// anything (anything outside `READ_ONLY_METHODS` is closed to the LAN); a test checks that
 /// every API method is in exactly one of the two lists.
 pub const LOCAL_ONLY_METHODS: &[&str] = &[
@@ -101,6 +102,8 @@ pub const LOCAL_ONLY_METHODS: &[&str] = &[
     "repo.exclude",
     "repo.unlisted",
     "repo.read_gate",
+    "stats.recent",
+    "stats.heat",
 ];
 
 /// Every method `/api/` answers.
@@ -1029,18 +1032,7 @@ impl Listener {
             }
         };
         let mut params = params;
-        // Paths from the page are absolute; nothing is relative to the daemon's folder.
-        if let Some(m) = params.as_object_mut() {
-            m.remove("cwd");
-            // Another computer's search does not look inside names written as literals (W2),
-            // and its statistics name no repo Beacon no longer knows (audit 15 U2).
-            m.remove("plain_names");
-            m.remove("listed_only");
-            if read_only {
-                m.insert("plain_names".to_string(), json!(true));
-                m.insert("listed_only".to_string(), json!(true));
-            }
-        }
+        page_params(&mut params, read_only);
         let repo = params["repo"]
             .as_str()
             .filter(|r| !r.is_empty())
@@ -1065,6 +1057,26 @@ impl Listener {
         match result {
             Ok(result) => (200, json!({"ok": true, "result": result})),
             Err(e) => (200, json!({"ok": false, "error": format!("{e:#}")})),
+        }
+    }
+}
+
+/// The parameters of a page's API call as the daemon gets them. Paths from the page are
+/// absolute; nothing is relative to the daemon's folder. Another computer's search does not look
+/// inside names written as literals (W2), and its statistics name no repo Beacon no longer knows
+/// (audit 15 U2). What sessions did is this machine's (decision 0081, audit 48 WO-3): for another
+/// computer the board neither reads it nor takes a session; only this function sets `activity`.
+fn page_params(params: &mut Value, read_only: bool) {
+    if let Some(m) = params.as_object_mut() {
+        m.remove("cwd");
+        m.remove("plain_names");
+        m.remove("listed_only");
+        m.remove("activity");
+        if read_only {
+            m.insert("plain_names".to_string(), json!(true));
+            m.insert("listed_only".to_string(), json!(true));
+            m.remove("session");
+            m.insert("activity".to_string(), json!(false));
         }
     }
 }
@@ -1124,6 +1136,10 @@ fn profile_error_text(repo: &str) -> String {
 /// Decision 0043, 2026-12-08 (audit 47): a `run` (the test command a test badge of `graph.board`
 /// gives, built from the profile's `[tests] command`, which can hold an environment value)
 /// becomes null; the test files' paths stay.
+///
+/// Decision 0081: what sessions did, which `graph.board` lays on its cards (`heat`, `missed`,
+/// `edited`), is this machine's only and becomes null; the misses report's `missed_files` is
+/// left out (audit 48).
 pub fn strip_source(v: &mut Value) {
     match v {
         Value::Array(items) => items.iter_mut().for_each(strip_source),
@@ -1174,6 +1190,8 @@ pub fn strip_source(v: &mut Value) {
                 (n, _) => n,
             };
             let kind = text("kind");
+            // The misses report's files agents missed are this machine's (decision 0081).
+            m.remove("missed_files");
             for (key, field) in m.iter_mut() {
                 match key.as_str() {
                     "signature" if !field.is_null() => {
@@ -1182,7 +1200,9 @@ pub fn strip_source(v: &mut Value) {
                             _ => Value::Null,
                         };
                     }
-                    "doc" | "run" if !field.is_null() => *field = Value::Null,
+                    "doc" | "run" | "heat" | "missed" | "edited" if !field.is_null() => {
+                        *field = Value::Null
+                    }
                     "pointer" if !field.is_null() => {
                         let line = field.as_str().unwrap_or_default();
                         *field = json!(bare_pointer(line, label.as_deref()));
@@ -1294,6 +1314,37 @@ mod tests {
         let mut changed = json!({"tests": ["a.test.ts"], "run": ["X=1 cmd a.test.ts"]});
         strip_source(&mut changed);
         assert_eq!(changed, json!({"tests": ["a.test.ts"], "run": null}));
+    }
+
+    /// Audit 48 WO-3: another computer's board call carries no session and tells the board to
+    /// leave what sessions did out; this machine's cannot set the marker.
+    #[test]
+    fn a_lan_board_call_reads_no_activity() {
+        let mut lan = json!({"repo": "r", "session": "s1", "activity": true, "cwd": "/x"});
+        page_params(&mut lan, true);
+        assert_eq!(
+            lan,
+            json!({"repo": "r", "plain_names": true, "listed_only": true, "activity": false})
+        );
+        let mut local = json!({"repo": "r", "session": "s1", "activity": false});
+        page_params(&mut local, false);
+        assert_eq!(local, json!({"repo": "r", "session": "s1"}));
+    }
+
+    /// Decision 0081: a board card's heat, missed files and a session's edits stay on this
+    /// machine.
+    #[test]
+    fn what_sessions_did_is_dropped_for_the_lan() {
+        let mut v = json!({"inside": [{"label": "a.ts", "heat": {"reads": 3, "edits": 1, "step": 3},
+            "missed": {"files": 1, "count": 2, "best_rank": null}, "edited": 1}]});
+        strip_source(&mut v);
+        assert_eq!(
+            v,
+            json!({"inside": [{"label": "a.ts", "heat": null, "missed": null, "edited": null}]})
+        );
+        let mut report = json!({"repos": [{"name": "r", "missed_files": [{"path": "a.ts"}]}]});
+        strip_source(&mut report);
+        assert_eq!(report, json!({"repos": [{"name": "r"}]}));
     }
 
     /// Audit 46 WO-1: a symbol folded into `N more` carries its name, parent and lines, so its

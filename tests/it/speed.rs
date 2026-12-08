@@ -783,3 +783,83 @@ fn timing_of_occurrences_on_10000_files() {
         );
     }
 }
+
+/// Decision 0081: `stats.recent` and `stats.heat` on 90 days of synthetic hook rows (the hooks'
+/// log keeps 90 days, decision 0064): 3,000 rows a day, one in six an edit, 40 sessions a day,
+/// 2,000 paths, half the rows another repo's. Prints the first call (read) and a repeat (kept)
+/// of each, and a board level with the heat laid on it, as the client in this process sees them.
+#[test]
+#[ignore]
+fn recent_work_on_90_days_of_rows() {
+    let (repo, home) = setup("recent");
+    for i in 0..50 {
+        write(
+            &repo,
+            &format!("src/m{}/f{i}.ts", i % 5),
+            "export const x = 1;\n",
+        );
+    }
+    commit(&repo);
+    let ops = beacon::ops::Ops::open(&home).unwrap();
+    let c = beacon::git::discover(&repo).unwrap();
+    let cwd = repo.to_string_lossy().to_string();
+    ops.handle("graph.board", json!({"cwd": cwd})).unwrap();
+    drop(beacon::state::State::open(&home.join("state.db")).unwrap());
+    let mut db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+    let now = beacon::note::now();
+    let started = Instant::now();
+    let tx = db.transaction().unwrap();
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO touch(time, session, repo, worktree, tool, action, path, agent)
+                 VALUES (?1, ?2, ?3, ?4, 'Edit', ?5, ?6, ?7)",
+            )
+            .unwrap();
+        let per_day = 3_000;
+        for day in 0..90i64 {
+            for k in 0..per_day {
+                let n = day * per_day + k;
+                let time = now - day * 86_400 - (k * 86_400 / per_day);
+                let session = format!("s{day}-{}", k % 40);
+                let (repo_dir, root) = if n % 2 == 0 {
+                    (c.common_dir.as_str(), c.root.as_str())
+                } else {
+                    ("D:/other/.git", "D:/other")
+                };
+                let action = if n % 6 == 0 { "edit" } else { "read" };
+                let path = format!("src/m{}/f{}.ts", n % 5, n % 2_000);
+                let agent = (k % 7 == 0).then(|| format!("a{}", k % 3));
+                insert
+                    .execute(rusqlite::params![
+                        time, session, repo_dir, root, action, path, agent
+                    ])
+                    .unwrap();
+            }
+        }
+    }
+    tx.commit().unwrap();
+    println!("270,000 rows written in {:?}", started.elapsed());
+    let time = |method: &str, params: serde_json::Value| {
+        let t = Instant::now();
+        let v = ops.handle(method, params).unwrap();
+        (t.elapsed().as_secs_f64() * 1000.0, v)
+    };
+    let common = c.common_dir.clone();
+    for round in 0..2 {
+        let (ms, v) = time("stats.recent", json!({"repo": common}));
+        println!(
+            "stats.recent {}: {ms:.1} ms, {} sessions",
+            ["read", "kept"][round],
+            v["sessions"].as_array().unwrap().len()
+        );
+        let (ms, v) = time("stats.heat", json!({"repo": common}));
+        println!(
+            "stats.heat {}: {ms:.1} ms, {} paths",
+            ["read", "kept"][round],
+            v.as_object().unwrap().len()
+        );
+        let (ms, _) = time("graph.board", json!({"cwd": cwd}));
+        println!("graph.board with the heat: {ms:.1} ms");
+    }
+}

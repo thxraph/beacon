@@ -2029,6 +2029,147 @@ module.exports = [
       await p.eval(`delete window.__stub['graph.board']`);
     },
   },
+  {
+    // Decision 0081, from the hooks' rows of two sessions (made here, ids new each run, so a kept
+    // home's older rows change nothing asserted) and a misses report: the heat bar, Recent work
+    // with its sessions, a subagent folded under its session and a handoff joined, a chosen
+    // session's Edited tags up to the module, agents miss this, and an older report without
+    // `missed_files` showing nothing.
+    name: 'board recent work',
+    async run(p, x, h) {
+      const R = h.repo('big'), dir = h.dir('big'), run = String(Date.now());
+      const [s1, s2] = ['pc-recent-a-' + run, 'pc-recent-b-' + run];
+      const files = require('child_process').execFileSync('git', ['ls-files', 'src/modules/core/model', 'src/modules/shared'], { cwd: dir }).toString().trim().split(EOL)
+        .filter((f) => !/__tests__|\.test\./.test(f));
+      const [f0, f1] = files.filter((f) => f.startsWith('src/modules/core/model/')), u0 = files.find((f) => f.startsWith('src/modules/shared/'));
+      const env = Object.assign({}, process.env, { BEACON_HOME: h.home, BEACON_UPDATE_URL: 'off' });
+      const hook = (session, tool, file, agent) => require('child_process').execFileSync(h.exe, ['hook', 'post-tool'], { env, input: JSON.stringify({
+        session_id: session, tool_name: tool, cwd: dir, agent_id: agent, tool_response: tool === 'Read' ? { file: { content: 'x' } } : {},
+        tool_input: tool === 'Edit' ? { file_path: path.join(dir, file), old_string: 'a', new_string: 'b' } : { file_path: path.join(dir, file) } }) });
+      hook(s1, 'Edit', f0);
+      for (let i = 0; i < 3; i++) hook(s1, 'Read', f0);
+      hook(s1, 'Edit', f1, 'pc-agent');
+      await mcp(h, dir, s1, [['note', { kind: 'handoff', text: 'Next: the model files, then the hooks. ' + run }]]);
+      await sleep(1100);
+      hook(s2, 'Edit', u0);
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      const heat = (label) => p.eval(`(() => { const g = [...document.querySelectorAll('.gsvg.board .bcard')].find((q) => q.querySelector('.btitle').textContent === ${JSON.stringify(label)});
+        const b = g && g.querySelector('.bheat'); return b ? { step: +[...b.classList].find((c) => /^h\\d$/.test(c)).slice(1), on: b.querySelectorAll('rect.on').length, title: b.querySelector('title').textContent } : null; })()`);
+      let core = await heat('core');
+      ok(core && core.step >= 3 && core.on === core.step && /^\d+ reads, \d+ edits in 14 days \(built-in reads and edits; Beacon's read is not counted\)$/.test(core.title), 'the heat bar of core: ' + JSON.stringify(core));
+      // Recent work: the newest session first, the subagent folded, the handoff joined.
+      await x.click('.gbar button', 'Recent work');
+      await p.waitFor(`document.querySelectorAll('.brecent .bsession').length >= 2`, 30000);
+      const sessions = await p.eval(`[...document.querySelectorAll('.brecent .bsession')].map((d) => ({ id: d.querySelector('button').title.slice(8), text: d.querySelector('button').textContent,
+        note: (d.querySelector('.bsnote') || {}).textContent || null, agents: [...d.querySelectorAll('.bsagent summary')].map((q) => q.textContent),
+        files: [...d.querySelectorAll(':scope > details > ul li')].map((l) => l.textContent) }))`);
+      const a = sessions.find((q) => q.id === s1), b = sessions.find((q) => q.id === s2);
+      ok(a && b && sessions.indexOf(b) < sessions.indexOf(a), 'the newest session first: ' + sessions.map((q) => q.id).join(','));
+      ok(a && /· 2 files · 1 subagent$/.test(a.text.replace(a.note || '', '')) && a.note === 'Next: the model files, then the hooks. ' + run && a.agents[0] === 'Subagent pc-agent · 1 file' &&
+        a.files.join(',') === [f0, f1].sort().join(','), 'a session: when, its files, its subagent and handoff: ' + JSON.stringify(a));
+      // Choosing it: its files' cards and their module tagged Edited, the heat narrowed to it.
+      await p.eval(`document.querySelectorAll('.gsvg.board').forEach((s) => s.classList.add('old'))`);
+      await p.eval(`[...document.querySelectorAll('.brecent .bsession button')].find((q) => q.title === 'Session ${s1}').click()`);
+      await p.waitFor(`!!document.querySelector('.gsvg.board:not(.old) .bhead') && document.querySelectorAll('.brecent .bsession').length >= 2`, 60000);
+      await sleep(200);
+      const edited = await p.eval(`Object.fromEntries([...document.querySelectorAll('.gsvg.board .bcard')].filter((g) => g.querySelector('.bedit-g')).map((g) => [g.querySelector('.btitle').textContent, g.querySelector('.bedit-g text').textContent]))`);
+      core = await heat('core');
+      ok(JSON.stringify(edited) === JSON.stringify({ core: '2 edited' }) && core && core.title === '3 reads, 2 edits by the chosen session in 14 days (built-in reads and edits; Beacon\'s read is not counted)' && !(await heat('shared')),
+        'a chosen session: Edited on core only, the heat its own: ' + JSON.stringify(edited) + ' ' + JSON.stringify(core));
+      ok(await p.eval(`[...document.querySelectorAll('.brecent .bsession button')].find((q) => q.title === 'Session ${s1}').getAttribute('aria-pressed')`) === 'true', 'the session shows chosen');
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&folder=src%2Fmodules%2Fcore%2Fmodel');
+      const tags = await p.eval(`[...document.querySelectorAll('.gsvg.board .bcard')].filter((g) => g.querySelector('.bedit-g')).map((g) => g.querySelector('.btitle').textContent + ':' + g.querySelector('.bedit-g text').textContent).sort()`);
+      ok(tags.join(',') === [f0, f1].map((f) => f.split('/').pop() + ':Edited').sort().join(','), 'the session holds in a folder: its files Edited: ' + tags.join(','));
+      // Closing the panel lets the session go.
+      await p.eval(`document.querySelectorAll('.gsvg.board').forEach((s) => s.classList.add('old'))`);
+      await x.click('.gbar button', 'Recent work');
+      await p.waitFor(`!!document.querySelector('.gsvg.board:not(.old) .bhead')`, 60000);
+      await sleep(200);
+      ok(await p.eval(`document.querySelectorAll('.gsvg.board .bedit-g').length`) === 0 && await p.eval(`document.querySelector('.brecent').hidden`), 'closed: no Edited tag, no panel');
+
+      // Agents miss this, from the newest misses report.
+      const reports = path.join(h.home, 'reports');
+      fs.mkdirSync(reports, { recursive: true });
+      const report = (missed) => JSON.stringify({ since: '2026-12-01T00:00:00Z', now: '2026-12-08T00:00:00Z', summary: [], top_names: [], top_files: [], note_actions: [], total: {},
+        repos: [Object.assign({ name: 'big', repo: dir.split(path.sep).join('/') + '/.git' }, missed ? { missed_files: missed } : {})] });
+      const newer = path.join(reports, 'misses-2026-12-01.json'), older = path.join(reports, 'misses-2026-12-02.json');
+      try {
+        fs.writeFileSync(newer, report([{ path: f0, count: 3, best_rank: 2 }, { path: f1, count: 1, best_rank: null }]));
+        await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&folder=src%2Fmodules%2Fcore%2Fmodel&miss=1');
+        const marks = () => p.eval(`Object.fromEntries([...document.querySelectorAll('.gsvg.board .bcard')].filter((g) => g.querySelector('.bmiss')).map((g) => [g.querySelector('.btitle').textContent,
+          g.querySelector('.bmiss text').textContent + ' | ' + g.querySelector('.bmiss title').textContent]))`);
+        const m = await marks(), name = f0.split('/').pop();
+        ok(Object.keys(m).join(',') === name && m[name] === '⚑ agents miss this | Agents miss this: touched next 3 times after a locate answer that did not rank it first; best rank 2',
+          'a file missed twice or more is marked, with its count and best rank: ' + JSON.stringify(m));
+        await toBoard(p, '#graph?repo=' + R + '&level=board&module=core');
+        const folder = Object.entries(await marks());
+        ok(folder.length === 1 && folder[0][0] === 'model/' && folder[0][1].startsWith('⚑ 1 file missed | '), 'its folder: ' + JSON.stringify(folder));
+        // A newer report written before `missed_files`: no mark, and nothing fails.
+        fs.writeFileSync(older, report(null));
+        await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&again=1');
+        ok(Object.keys(await marks()).length === 0, 'an older kind of report marks nothing');
+      } finally { fs.rmSync(newer, { force: true }); fs.rmSync(older, { force: true }); }
+    },
+  },
+  {
+    // Audit 48 WO-5, from a fixed answer: the tags sit under the badge row, and the Edited tag
+    // takes the change tag's place while Changed hides the tags.
+    name: 'board tags under badges',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const card = { id: 'c0', kind: 'code', label: 'a.ts', sub: 'src/core', doc: null, defines: 'defines X', files: null, symbols: 1, lines: 10,
+        change: 'modified', changed: null, open: { file: 'src/core/a.ts' }, path: 'src/core/a.ts', line: 1, front: [], tests: { count: 1, files: ['src/core/a.test.ts'], run: null },
+        notes: null, heat: { reads: 2, edits: 1, step: 2 }, missed: { files: 1, count: 2, best_rank: null }, edited: 1 };
+      const answer = { worktree: 'C:/w', level: 'module', title: 'core', doc: null, defines: '1 file', module: 'core', folder: null, direct: false, file: null, with_modules: true,
+        inside: [card], used_by: [], uses: [], inside_more: 0, used_by_more: 0, uses_more: 0, folded: [], changed: { added: 0, modified: 1, deleted: 0 }, links: [] };
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(answer)})`);
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core');
+      const boxes = () => p.eval(`(() => { const r = (sel) => { const n = document.querySelector('.gsvg.board .bcard ' + sel + ' rect'); if (!n || !n.getClientRects().length) return null; const b = n.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; };
+        return { badges: [...document.querySelectorAll('.gsvg.board .bcard .bbadge rect')].map((n) => n.getBoundingClientRect().bottom), tag: r('.btag-g'), edit: r('.bedit-g') }; })()`);
+      let b = await boxes();
+      const top = Math.min(b.tag[1], b.edit[1]);
+      ok(b.badges.length === 2 && b.badges.every((y) => y <= top + 0.5), 'every badge ends above the tags: ' + JSON.stringify(b));
+      ok(b.edit[2] < b.tag[0], 'Edited left of the change tag: ' + JSON.stringify(b));
+      const tagRight = b.tag[2];
+      await x.click('.gbar button', 'Changed');
+      b = await boxes();
+      ok(b.tag === null && Math.abs(b.edit[2] - tagRight) < 0.5, 'Changed off: Edited where the change tag was: ' + JSON.stringify(b));
+      await x.click('.gbar button', 'Changed');
+      b = await boxes();
+      ok(b.tag && b.edit[2] < b.tag[0], 'Changed on: back beside it');
+      await p.eval(`delete window.__stub['graph.board']`);
+    },
+  },
+  {
+    // Decision 0081 read-only: from a fixed answer with heat, missed files and edits, a LAN page
+    // draws none of them, has no Recent work button and never asks for it.
+    name: 'board read-only activity',
+    async run(p, x, h) {
+      await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__stub.daemon = () => ({ version: '-', pid: 0, uptime_seconds: 0, home: '-', read_only: true, machine: 'this machine' })` });
+      const R = h.repo('big');
+      const card = (id, label, more) => Object.assign({ id: id, kind: 'code', label: label, sub: 'src/core', doc: null, defines: 'defines X', files: null, symbols: 1, lines: 10,
+        change: null, changed: null, open: { file: 'src/core/' + label }, path: 'src/core/' + label, line: 1, front: [], tests: null, notes: null,
+        heat: { reads: 12, edits: 3, step: 4 }, missed: { files: 1, count: 3, best_rank: 2 }, edited: 1 }, more);
+      const answer = { worktree: 'C:/w', level: 'module', title: 'core', doc: null, defines: '2 files', module: 'core', folder: null, direct: false, file: null, with_modules: true,
+        inside: [card('c0', 'a.ts'), card('c1', 'sub/', { kind: 'folder', path: 'src/core/sub/', files: 3, open: { module: 'core', folder: 'src/core/sub' } })],
+        used_by: [], uses: [], inside_more: 0, used_by_more: 0, uses_more: 0, folded: [], changed: { added: 0, modified: 0, deleted: 0 }, links: [] };
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(answer)})`);
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core');
+      const s = await p.eval(`({ heat: document.querySelectorAll('.gsvg.board .bheat').length, miss: document.querySelectorAll('.gsvg.board .bmiss').length,
+        edited: document.querySelectorAll('.gsvg.board .bedit-g').length, button: [...document.querySelectorAll('.gbar button')].some((b) => b.textContent === 'Recent work'),
+        panel: !!document.querySelector('.brecent'), asked: window.__calls.includes('stats.recent') })`);
+      ok(!s.heat && !s.miss && !s.edited && !s.button && !s.panel && !s.asked, 'read-only: no heat, no miss mark, no Edited, no Recent work: ' + JSON.stringify(s));
+      await clickCard(p, 'a.ts', 1);
+      await sleep(150);
+      ok(await p.eval(`!document.querySelector('.gpin .bheat-line, .gpin .bmiss-line, .gpin .bedit-line')`), 'and none in the details');
+      await p.eval(`delete window.__stub['graph.board']`);
+    },
+  },
 ];
 
 // The tool calls of a Claude Code session: `beacon serve --mcp` in the repo `dir` with the session

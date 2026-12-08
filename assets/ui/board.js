@@ -21,14 +21,23 @@ function boardEditorLink(editor, worktree, path, line) {
 
 window.beaconBoard = function (h) {
   const { el, sv, svTitle, num, plural, clip, range, mean, canvas, listSection, side, pinCard, columns, drawing, wide, panel, sentence,
-    barButtons, readOnly, editor } = h;
+    barButtons, readOnly, editor, api } = h;
 
   // Fixed sizes: a card, a pill, the gaps between layers, cards, pills and the three bands.
   const CW = 260, CH = 96, GX = 64, GY = 18, PW = 200, PH = 30, PG = 8, BAND = 96, HEAD = 34;
+  // The tags' row: under the badge row (63 to 78), above the card's bottom edge (audit 48 WO-5).
+  const TAG_Y = CH - 18;
   // Shown or hidden for every level, in memory: the change tags, and every line between cards.
   let tags = true, allLines = false;
+  // An Edited tag sits left of the change tag, or in its place while Changed hides the tags.
+  const editAt = (e) => e.setAttribute('transform', 'translate(' + (tags ? e.dataset.x : e.dataset.x0) + ',' + TAG_Y + ')');
   // The level drawn now: its search hook and Enter in the search box (graph.js asks it).
   let current = null;
+  // Recent work (decision 0081), this machine only: whether its panel is open, and the session
+  // chosen in it ({repo, id}), whose rows narrow the heat and whose edits light the cards
+  // (graph.js asks graph.board with it).
+  let recentOpen = false, chosenSession = null;
+  const sessionOf = (repo) => (!readOnly() && chosenSession && chosenSession.repo === repo ? chosenSession.id : null);
 
   const tail = (s, n) => (s.length > n ? '…' + s.slice(s.length - n + 1) : s);
   const KIND_WORD = { module: 'Module', folder: 'Folder', code: 'File', test: 'Test file', symbol: 'Symbol', more: 'More', package: 'Package' };
@@ -63,6 +72,24 @@ window.beaconBoard = function (h) {
     return { cls: 'bnotes', parts: parts, text: parts.map((p) => (typeof p === 'string' ? p : p.textContent)).join(''), title: [words].concat(lines).join('\n'), words: words, lines: lines };
   }
   const badgeText = (b) => b.text || b.parts.join('');
+  const isFile = (c) => c.kind === 'code' || c.kind === 'test';
+  // What sessions did (decision 0081), this machine only: the heat's words, agents miss this,
+  // and a chosen session's edits.
+  // Beacon's own read logs no file and a read the read gate denied never ran (audit 48), so the
+  // heat counts the built-in tools' reads and edits.
+  const heatWords = (t) => plural(t.reads, 'read') + ', ' + plural(t.edits, 'edit') + (sessionOf(currentRepo) ? ' by the chosen session' : '') +
+    ' in 14 days (built-in reads and edits; Beacon\'s read is not counted)';
+  function missWords(c) {
+    const m = c.missed, rank = m.best_rank === null ? 'no answer named ' + (m.files === 1 ? 'it' : 'them') : 'best rank ' + num(m.best_rank);
+    return (isFile(c) ? 'Agents miss this: touched next ' : plural(m.files, 'file') + ' agents miss: touched next ') + plural(m.count, 'time') +
+      ' after a locate answer that did not rank ' + (m.files === 1 ? 'it' : 'them') + ' first; ' + rank;
+  }
+  function missBadge(c) {
+    if (!c.missed || readOnly()) return null;
+    return { cls: 'bmiss', parts: [isFile(c) ? '⚑ agents miss this' : '⚑ ' + plural(c.missed.files, 'file') + ' missed'], short: '⚑ missed', title: missWords(c) };
+  }
+  const editWords = (c) => (isFile(c) ? 'Edited by the chosen session' : plural(c.edited, 'file') + ' edited by the chosen session');
+  let currentRepo = null;
   // A kind's icon, 14 px, drawn at (x, y).
   const ICONS = {
     module: 'M2 4.5 L7 2 L12 4.5 V9.5 L7 12 L2 9.5 Z M2 4.5 L7 7 L12 4.5 M7 7 V12',
@@ -211,6 +238,8 @@ window.beaconBoard = function (h) {
     const pillsOf = { used_by: v.used_by, uses: v.uses };
     const what = { repo: 'Repo', module: 'Module', folder: 'Folder', file: 'File' }[v.level] || 'Level';
     current = null;
+    currentRepo = ctx.repo;
+    const local = !readOnly();
     if (!cards.length && !v.used_by.length && !v.uses.length) {
       ctx.body.replaceChildren(wide(panel(v.title, null, sentence(v.level === 'file' ? 'This file has no symbols Beacon indexes.' :
         v.level === 'repo' ? 'This repo has no code or test files Beacon indexes yet.' : 'Nothing here: no code or test files.'))));
@@ -271,12 +300,16 @@ window.beaconBoard = function (h) {
       const nb = notesBadge(card);
       const notes = nb ? el('div', { class: 'bnotes-list' }, el('p', { class: 'facts', text: 'Notes: ' + nb.words }),
         nb.lines.length ? el('ul', { class: 'blist' }, nb.lines.map((l) => el('li', { text: l }))) : null) : null;
+      // What sessions did (decision 0081), on this machine.
+      const did = local ? [card.heat ? el('p', { class: 'facts bheat-line', text: 'Heat: ' + heatWords(card.heat) }) : null,
+        card.missed ? el('p', { class: 'facts bmiss-line', text: missWords(card) + '.' }) : null,
+        card.edited ? el('p', { class: 'facts bedit-line', text: editWords(card) + '.' }) : null] : [];
       detail.replaceChildren(pinCard(KIND_WORD[card.kind] || card.kind, card.label,
         card.path || card.sub ? el('p', { class: 'path', text: card.kind === 'symbol' ? card.path + ':' + card.line : card.path || card.sub }) : null,
         card.doc ? el('p', { class: 'bdoc', text: card.doc }) : null,
         el('p', { class: 'secondary', text: card.defines }),
         el('p', { class: 'facts', text: figures(card) + (tagText(card) ? ' · ' + tagText(card) : '') }),
-        front, tests, notes,
+        front, tests, notes, did,
         el('div', { class: 'row' }, goIn ? el('button', { type: 'button', class: 'primary', text: card.kind === 'symbol' ? 'Open symbol' : 'Go in', onclick: goIn }) : null,
           copyButton(copyText(card))),
         editorRow(card.kind === 'code' || card.kind === 'test' || card.kind === 'symbol' ? card.path : null, card.line || 1),
@@ -292,15 +325,49 @@ window.beaconBoard = function (h) {
     }
 
     const legend = [el('span', { class: 'gmeta', text: 'Lines: imports, importer to imported; three widths by count' }),
-      el('span', { class: 'btag-key' }, el('span', { class: 'btag', text: 'Changed' }), ' against HEAD')];
+      el('span', { class: 'btag-key' }, el('span', { class: 'btag', text: 'Changed' }), ' against HEAD'),
+      local ? el('span', { class: 'gmeta', text: 'Left bar: built-in reads and edits in 14 days' }) : null,
+      local && sessionOf(ctx.repo) ? el('span', { class: 'btag-key' }, el('span', { class: 'btag bedit', text: 'Edited' }), ' by the chosen session') : null];
     const help = 'Cards in the middle are what this level holds; pills on the left import into them, pills on the right are imported by them. ' +
       'A line joins two cards an import joins; between cards only those of the card under the pointer or chosen are drawn, unless Lines is on. ' +
       'A click chooses a card, a double click or Enter goes in, Backspace goes up; Escape or a click on the empty board clears the choice. ' +
       'Drag to pan, the wheel zooms; zoomed out below 60%, the cards show their titles larger and leave out their descriptions and figures. ' +
       'The arrow keys move between cards, 0 fits, F fills the window, / searches. ' +
-      '✓ counts the tests impact names for a file (tests M/N: a folder\'s files with a test); ◆ counts the decisions and dead ends (red) noted about it.';
+      '✓ counts the tests impact names for a file (tests M/N: a folder\'s files with a test); ◆ counts the decisions and dead ends (red) noted about it.' +
+      (local ? ' The bar on a card\'s left edge rises with the built-in reads and edits sessions made under it in 14 days (1, 3, 10, 30, more; Beacon\'s read is not counted); ⚑ marks files agents ' +
+        'touched next after a locate answer that did not rank them first, at least twice in the newest misses report. Recent work lists the sessions of the ' +
+        'last 7 days that edited files here; choosing one tags its files Edited and narrows the bars to its reads and edits.' : '');
     const drawn = drawing(c, legend, help);
-    columns(ctx.body, drawn, side([detail],
+    // Recent work (decision 0081): the sessions of the last 7 days that edited files here.
+    const recentBox = el('section', { class: 'panel brecent', 'aria-label': 'Recent work' });
+    function pickSession(id) {
+      chosenSession = sessionOf(ctx.repo) === id ? null : { repo: ctx.repo, id: id };
+      ctx.redraw();
+    }
+    function recentPanel() {
+      recentBox.hidden = !recentOpen;
+      if (!recentOpen) { recentBox.replaceChildren(); return; }
+      const head = el('div', { class: 'panel-head' }, el('h2', { text: 'Recent work' }), el('span', { class: 'gcount', text: 'last 7 days' }));
+      const body = (...parts) => el('div', { class: 'panel-body' }, ...parts);
+      recentBox.replaceChildren(head, body(el('p', { class: 'small muted', text: 'Loading…' })));
+      const when = (t) => new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      const files = (list) => el('ul', { class: 'blist' }, list.map((f) => el('li', { class: 'mono', text: f })));
+      api('stats.recent', { repo: ctx.repo }).then((r) => {
+        if (!recentBox.isConnected) return;
+        const chosen = sessionOf(ctx.repo);
+        recentBox.replaceChildren(head, body(!r.sessions.length ? el('p', { class: 'small muted', text: 'No session edited files in this repo in the last 7 days.' })
+          : el('p', { class: 'small muted', text: 'Choose a session to tag the files it edited; choose it again to clear.' }),
+        r.sessions.map((x) => el('div', { class: 'bsession' },
+          el('button', { type: 'button', class: 'bsession-btn', 'aria-pressed': String(x.session === chosen), title: 'Session ' + x.session, onclick: () => pickSession(x.session) },
+            el('span', { class: 'bswhen', text: when(x.last) }), el('span', { class: 'muted', text: ' · ' + plural(x.files.length, 'file') +
+              (x.agents.length ? ' · ' + plural(x.agents.length, 'subagent') : '') }),
+            x.worktree ? el('span', { class: 'bswt path', text: 'in ' + x.worktree }) : null,
+            x.note ? el('span', { class: 'bsnote', text: x.note }) : null),
+          el('details', { class: 'bsfiles' }, el('summary', { text: 'Files' }), files(x.files),
+            x.agents.map((a) => el('details', { class: 'bsagent' }, el('summary', { text: 'Subagent ' + a.agent + ' · ' + plural(a.files.length, 'file') }), files(a.files))))))));
+      }, (e) => { if (recentBox.isConnected) recentBox.replaceChildren(head, body(el('p', { class: 'small muted', text: 'Recent work could not be read: ' + e.message }))); });
+    }
+    columns(ctx.body, drawn, side([detail], local ? recentBox : null,
       listSection(c, { title: 'Inside', sorts: [['As drawn', null], h.BY_NAME], none: 'Nothing.',
         items: lay.order.concat(range(cards.length).filter((i) => !lay.order.includes(i))).map((i) => ({ key: 'b:' + cards[i].id, text: cards[i].label,
           meta: (KIND_WORD[cards[i].kind] || cards[i].kind) + ' · ' + figures(cards[i]) + (tagText(cards[i]) ? ' · ' + tagText(cards[i]) : ''), go: () => choose(i) })) }),
@@ -316,11 +383,23 @@ window.beaconBoard = function (h) {
       bTags.setAttribute('aria-pressed', String(tags));
       c.svg.classList.toggle('lines-all', allLines);
       c.svg.classList.toggle('no-tags', !tags);
+      c.svg.querySelectorAll('.bedit-g').forEach(editAt);
     };
     bLines.addEventListener('click', () => { allLines = !allLines; apply(); });
     bTags.addEventListener('click', () => { tags = !tags; apply(); });
-    barButtons(c, drawn, [bTags, bLines]);
+    const bRecent = local ? el('button', { type: 'button', text: 'Recent work', 'aria-pressed': String(recentOpen), title: 'The sessions of the last 7 days that edited files here' }) : null;
+    if (bRecent) {
+      bRecent.addEventListener('click', () => {
+        recentOpen = !recentOpen;
+        bRecent.setAttribute('aria-pressed', String(recentOpen));
+        // Closing the panel lets go of the session chosen in it.
+        if (!recentOpen && sessionOf(ctx.repo)) { chosenSession = null; ctx.redraw(); return; }
+        recentPanel();
+      });
+    }
+    barButtons(c, drawn, [bTags, bLines, bRecent].filter(Boolean));
     apply();
+    if (local) recentPanel();
 
     // ---- drawing ----
     let cardEls = [], pillEls = { used_by: [], uses: [] }, lineEls = [], labelsLayer = null, chosen = -1, hovered = -1, hits = null;
@@ -365,7 +444,8 @@ window.beaconBoard = function (h) {
       cards.forEach((card, i) => {
         const p = lay.cards[i];
         const g = sv('g', { class: 'node bcard k-' + card.kind, transform: 'translate(' + p.x + ',' + p.y + ')', 'data-id': card.id },
-          svTitle(card.label + (card.path ? '\n' + card.path : '') + '\n' + (card.doc || card.defines) + '\n' + figures(card)),
+          svTitle(card.label + (card.path ? '\n' + card.path : '') + '\n' + (card.doc || card.defines) + '\n' + figures(card) +
+            (local && card.heat ? '\n' + heatWords(card.heat) : '') + (local && card.missed ? '\n' + missWords(card) : '')),
           sv('rect', { class: 'shape', width: CW, height: CH }),
           sv('rect', { class: 'bring', x: -3, y: -3, width: CW + 6, height: CH + 6 }),
           icon(card.kind, 10, 10),
@@ -379,7 +459,8 @@ window.beaconBoard = function (h) {
         // The test and notes badges, right of the front door; a click chooses the card, whose
         // details list the tests and the notes.
         let right = CW - 10;
-        for (const b of [notesBadge(card), testBadge(card)].filter(Boolean)) {
+        for (const b of [notesBadge(card), testBadge(card), missBadge(card)].filter(Boolean)) {
+          if (b.short && right - (badgeText(b).length * 6.2 + 10) < 10) b.parts = [b.short];
           const w = badgeText(b).length * 6.2 + 10;
           right -= w;
           const bg = sv('g', { class: 'bbadge ' + b.cls, transform: 'translate(' + right.toFixed(1) + ',63)' }, svTitle(b.title),
@@ -399,10 +480,28 @@ window.beaconBoard = function (h) {
           cx += w + 5;
         }
         const tag = tagText(card);
+        let tagX = CW - 10;
         if (tag) {
           const w = tag.length * 6 + 10;
-          g.append(sv('g', { class: 'btag-g', transform: 'translate(' + (CW - 10 - w).toFixed(1) + ',' + (CH - 21) + ')' }, sv('rect', { width: w.toFixed(1), height: 15 }),
+          tagX -= w + 5;
+          g.append(sv('g', { class: 'btag-g', transform: 'translate(' + (CW - 10 - w).toFixed(1) + ',' + TAG_Y + ')' }, sv('rect', { width: w.toFixed(1), height: 15 }),
             sv('text', { x: 5, y: 11 }, tag)));
+        }
+        // A chosen session's edits (decision 0081): a purple tag beside the change tag, in its
+        // place when Changed hides the change tags (`editAt`).
+        if (local && card.edited) {
+          const t = isFile(card) ? 'Edited' : num(card.edited) + ' edited', w = t.length * 6 + 10;
+          const e = sv('g', { class: 'bedit-g', 'data-x': (tagX - w).toFixed(1), 'data-x0': (CW - 10 - w).toFixed(1) }, svTitle(editWords(card)),
+            sv('rect', { width: w.toFixed(1), height: 15 }), sv('text', { x: 5, y: 11 }, t));
+          editAt(e);
+          g.append(e);
+        }
+        // The heat (decision 0081): five steps on the left edge, lit from the bottom up to the
+        // card's step, in that step's colour.
+        if (local && card.heat && card.heat.step) {
+          const sh = (CH - 16) / 5;
+          g.append(sv('g', { class: 'bheat h' + card.heat.step }, svTitle(heatWords(card.heat)),
+            range(5).map((k) => sv('rect', { class: k < card.heat.step ? 'on' : null, x: 1.5, y: (CH - 8 - (k + 1) * sh + 1).toFixed(1), width: 4, height: (sh - 2).toFixed(1) }))));
         }
         const text = copyText(card);
         if (text) {
@@ -549,7 +648,7 @@ window.beaconBoard = function (h) {
     c.scaled((k) => c.svg.classList.toggle('bfar', k < 0.6));
   }
 
-  return { show: show, current: () => (current && current.owner.isConnected ? current : null), layout: layout };
+  return { show: show, current: () => (current && current.owner.isConnected ? current : null), layout: layout, session: sessionOf };
 };
 window.beaconBoard.editorLink = boardEditorLink;
 window.beaconBoard.EDITORS = BOARD_EDITORS;
