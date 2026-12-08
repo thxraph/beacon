@@ -214,9 +214,12 @@ window.beaconBoard = function (h) {
   // before it grows again; the most the lanes under the board take, so they shrink the fitted
   // board little; a bend's radius; the room an arrowhead takes; a gap's margin on each side of
   // its lanes; a channel's between two cards. ALIGN: how far a line's channel moves to the height
-  // it had in the column before, so a small jog takes no lane. TIGHT, TIGHT_EDGE: how close the
-  // lanes of a gap go, and its margin then, when a hovered or chosen card adds lines to it.
-  const PR = 3.4, PORT = 7, LANE = 8, LANE_MIN = 6, TIGHT = 3, TIGHT_EDGE = 4, CHAN = 6, ALIGN = 6, GAP_MAX = 160, UNDER_H = 48, BEND = 8, ARROW = 5, EDGE = 12, CEDGE = 3;
+  // it had in the column before, so a small jog takes no lane. TIGHT: how close the lanes of a gap
+  // go, within the EDGE margins, when a hovered or chosen card adds lines to it.
+  const PR = 3.4, PORT = 7, LANE = 8, LANE_MIN = 6, TIGHT = 3, CHAN = 6, ALIGN = 6, GAP_MAX = 160, UNDER_H = 48, BEND = 8, ARROW = 5, EDGE = 12, CEDGE = 3;
+  // Past TIGHT, a gap's margin: it leaves the arrowhead its room, since a line's tip stops PR + 0.6
+  // short of a card and its last straight piece is at least ARROW long (audit 50 WO-1).
+  const TIGHT_EDGE = PR + 0.6 + ARROW;
   const f1 = (n) => n.toFixed(1);
   // A path through `pts`, square-cornered with rounded bends: a bend takes at most half of each
   // stretch beside it (all of the first, the last but its arrowhead). The points are rounded to
@@ -239,7 +242,8 @@ window.beaconBoard = function (h) {
   }
   // Each line of the answer that is drawn, from the answer and the layout alone (the same answer
   // gives the same lines): its ends, its kind, its two ports and its path. It also widens the
-  // gaps between the columns to fit their lanes, moving the cards and pills of `lay` right.
+  // gaps between the columns to fit the lanes of the lines shown by default, moving the cards and
+  // pills of `lay` right; `lane` places the lanes of any set of lines inside those widths.
   //  - A line leaves the right side of its importer and arrives on the left side of what it
   //    imports (on the right side, between two cards of one column). No line runs under a card.
   //  - Ports: the lines on one side of a card or pill end at their own points, PORT apart around
@@ -258,9 +262,11 @@ window.beaconBoard = function (h) {
   //    importer, the gaps between the columns a line crosses, the one left of what it imports
   //    (a pill's band beside its pill); one going round under the board uses the gap right of its
   //    importer and the one left of what it imports. Tracks are LANE apart, centred; a gap grows
-  //    to fit them with an EDGE margin each side, up to GAP_MAX, past which they close up to
-  //    LANE_MIN and the gap grows again as they need. Left
-  //    to right: lines to a card of the same column, the shortest first; lines going up, the one
+  //    to fit those of the lines shown by default (between a pill and a card; every line with
+  //    `all`) with an EDGE margin each side, up to GAP_MAX, past which they close up to LANE_MIN
+  //    and the gap grows again as they need. A hovered or chosen card's other lines get tracks in
+  //    the gaps as they are, closer together when they must (`lane`). Left to right: lines to a
+  //    card of the same column, the shortest first; lines going up, the one
   //    entering highest first; lines going down, the one entering lowest first (so lines that do
   //    not have to cross do not). Lines going round under the board each run LANE lower (closer
   //    past UNDER_H), the narrowest nearest.

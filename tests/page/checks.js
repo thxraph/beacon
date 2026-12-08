@@ -73,20 +73,22 @@ const portUnderLabel = `(() => { const box = (n) => n.getBoundingClientRect(), l
 // inside a card (sampled every 2 units, a card's edges, where the ports are, excepted); `slanted`,
 // straight pieces neither horizontal nor vertical; `shared`, two lines' horizontal pieces at one
 // height overlapping by more than 1 unit; `label`, horizontal pieces across the strip's label; `nan`,
-// paths holding NaN or Infinity.
+// paths holding NaN or Infinity; `ends`, paths whose last straight piece, under the arrowhead, is not
+// horizontal or is shorter than the arrowhead's 5 units (audit 50 WO-1).
 const boardGeometry = `(() => { const boxes = [...document.querySelectorAll('.gsvg.board .bcard')].map((g) => { const t = /translate\\(([-\\d.]+),([-\\d.]+)\\)/.exec(g.getAttribute('transform'));
     return [+t[1], +t[2], +t[1] + +g.querySelector('.shape').getAttribute('width'), +t[2] + +g.querySelector('.shape').getAttribute('height'), g.dataset.id]; });
-  const paths = [...document.querySelectorAll('.gsvg.board .blink .bline')].filter((q) => getComputedStyle(q.parentNode).display !== 'none'), out = { lines: paths.length, samples: 0, inside: [], slanted: [], shared: [], label: [], nan: 0 }, flats = [];
+  const paths = [...document.querySelectorAll('.gsvg.board .blink .bline')].filter((q) => getComputedStyle(q.parentNode).display !== 'none'), out = { lines: paths.length, samples: 0, inside: [], slanted: [], shared: [], label: [], nan: 0, ends: [] }, flats = [];
   const strip = [...document.querySelectorAll('.gsvg.board text.dim')].find((t) => t.textContent.startsWith('no line to another card'));
   const sb = strip ? strip.getBBox() : null;
   paths.forEach((q, i) => {
     const d = q.getAttribute('d'), name = q.parentNode.dataset.from + '>' + q.parentNode.dataset.to;
     if (/NaN|Infinity/.test(d)) out.nan++;
-    let cur = null;
+    let cur = null, last = null;
     for (const m of d.matchAll(/([MLQ])([^MLQ]*)/g)) {
       const v = m[2].trim().split(/[ ,]+/).map(Number);
       if (m[1] === 'L') {
         const [x, y] = v;
+        last = [x - cur[0], y - cur[1]];
         if (Math.abs(x - cur[0]) > 0.05 && Math.abs(y - cur[1]) > 0.05) out.slanted.push(name + ' ' + cur.join(',') + ' to ' + x + ',' + y);
         else if (Math.abs(x - cur[0]) > 0.05) {
           const f = [i, y, Math.min(x, cur[0]), Math.max(x, cur[0]), name];
@@ -96,6 +98,7 @@ const boardGeometry = `(() => { const boxes = [...document.querySelectorAll('.gs
       }
       cur = m[1] === 'Q' ? v.slice(2) : v;
     }
+    if (!last || Math.abs(last[1]) > 0.05 || Math.abs(last[0]) < 5 - 0.15) out.ends.push(name + (last ? ' ' + last.map((n) => n.toFixed(1)).join(',') : ''));
     const len = q.getTotalLength();
     for (let k = 0; k <= len; k += 2) {
       const pt = q.getPointAtLength(k);
@@ -138,8 +141,8 @@ function randomBoard(seed) {
   return fixedBoard(n, u, s, [...links].join(' '));
 }
 // Whether the board's geometry (above) is clean.
-const cleanLines = (g) => g.lines > 0 && !g.inside.length && !g.slanted.length && !g.shared.length && !g.label.length && !g.nan;
-const short = (g) => JSON.stringify({ lines: g.lines, samples: g.samples, inside: g.inside.slice(0, 3), slanted: g.slanted.slice(0, 3), shared: g.shared.slice(0, 3), label: g.label.slice(0, 3), nan: g.nan });
+const cleanLines = (g) => g.lines > 0 && !g.inside.length && !g.slanted.length && !g.shared.length && !g.label.length && !g.nan && !g.ends.length;
+const short = (g) => JSON.stringify({ lines: g.lines, samples: g.samples, inside: g.inside.slice(0, 3), slanted: g.slanted.slice(0, 3), shared: g.shared.slice(0, 3), label: g.label.slice(0, 3), nan: g.nan, ends: g.ends.slice(0, 3) });
 // A press of the left button `n` times (a double click with 2) at the middle of the card labelled `label`.
 async function clickCard(p, label, n) {
   const c = (await p.eval(boardCards)).find((q) => q.label === label);
@@ -2303,6 +2306,21 @@ module.exports = [
       await x.click('.gbar button', 'Lines');
       await sleep(150);
       ok(all !== first && await p.eval(places) === first, 'Lines lays the level out for every line, and off again gives the first places back');
+      // A hub (audit 50 WO-1): one file importing 20 of the next column; hovered and chosen, its
+      // 20 lanes close up past 3 px in a 64 px gap, each line still ending on its arrowhead's room.
+      const hub = fixedBoard(21, 0, 0, Array.from({ length: 20 }, (_, k) => 'c0>c' + (k + 1)).join(' '));
+      await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(hub)})`);
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&hub=1');
+      const c0 = (await p.eval(boardCards)).find((c) => c.id === 'c0');
+      await p.mouse('mouseMoved', c0.x, c0.y);
+      await sleep(150);
+      const hh = await p.eval(boardGeometry);
+      await clickCard(p, c0.label, 1);
+      await p.mouse('mouseMoved', 5, 5);
+      await sleep(150);
+      const hc = await p.eval(boardGeometry);
+      ok(cleanLines(hh) && cleanLines(hc) && hc.lines === 20, 'a hub of 20 lines, hovered ' + short(hh) + '; chosen ' + short(hc));
+      await p.eval(`delete window.__stub['graph.board']`);
     },
   },
   {
