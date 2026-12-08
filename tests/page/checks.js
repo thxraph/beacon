@@ -50,6 +50,31 @@ const watchHeader = `(() => { let on = true; window.__shown = 0; window.__sample
 // Waits until the lists have slid in (their animation runs late when the page draws slowly).
 const slid = `Promise.all([...document.querySelectorAll('aside.gside')].flatMap((n) => n.getAnimations()).map((a) => a.finished)).then(() => true)`;
 
+
+// The board (decision 0080). `ready`: a board is drawn (its headings are there) for the hash now.
+const boardReady = `!!document.querySelector('.gsvg.board .bhead') && !document.querySelector('.gtop + .loading:not(:empty)')`;
+// Goes to `hash` and waits for a new board.
+async function toBoard(p, hash) {
+  await p.eval(`document.querySelectorAll('.gsvg.board').forEach((s) => s.classList.add('old'))`);
+  await p.eval('location.hash = ' + JSON.stringify(hash));
+  await p.waitFor(`!!document.querySelector('.gsvg.board:not(.old) .bhead')`, 60000);
+  await sleep(200);
+}
+// The cards as {id, label, kind, x, y} (place on the screen), in the answer's order.
+const boardCards = `[...document.querySelectorAll('.gsvg.board .bcard')].map((g) => { const r = g.getBoundingClientRect();
+  return { id: g.dataset.id, label: g.querySelector('.btitle').textContent, kind: [...g.classList].find((c) => c.startsWith('k-')).slice(2),
+    x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), dim: g.classList.contains('dim'), hit: g.classList.contains('hit'),
+    match: g.querySelector('.bmatch').textContent, tag: g.querySelector('.btag-g') ? g.querySelector('.btag-g').textContent : null, t: g.getAttribute('transform') }; })`;
+// A press of the left button `n` times (a double click with 2) at the middle of the card labelled `label`.
+async function clickCard(p, label, n) {
+  const c = (await p.eval(boardCards)).find((q) => q.label === label);
+  if (!c) throw new Error('no card ' + label);
+  for (let k = 1; k <= (n || 1); k++) {
+    await p.mouse('mousePressed', c.x, c.y, { button: 'left', clickCount: k });
+    await p.mouse('mouseReleased', c.x, c.y, { button: 'left', clickCount: k });
+  }
+}
+
 module.exports = [
   {
     // W1: with reduced motion, choosing a node keeps the camera's distance and the scene drawn.
@@ -1641,6 +1666,293 @@ module.exports = [
       h.beacon('repo', 'remove', 'keepout', '--profile');
       git(h.dir('small'), 'worktree', 'prune');
       fs.rmSync(path.join(h.root, 'att'), { recursive: true, force: true });
+    },
+  },
+  {
+    // Decision 0080: each level of the board draws (the repo's modules, a module, a folder, a
+    // file), the same answer gives the same drawing, and the Board · 3D map · Graph switch.
+    name: 'board levels',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      let cards = await p.eval(boardCards);
+      ok(cards.length === 40 && cards.every((c) => c.kind === 'module'), 'the repo: 40 module cards: ' + cards.length);
+      const views = await p.eval(`[...document.querySelectorAll('.gviews button')].map((b) => b.textContent + ':' + b.getAttribute('aria-pressed')).join(',')`);
+      ok(views === 'Board:true,3D map:false,Graph:false', 'the switch: ' + views);
+      const first = cards.map((c) => c.t).join(';');
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core');
+      cards = await p.eval(boardCards);
+      const pills = await p.eval(`[...document.querySelectorAll('.gsvg.board .bpill')].length`);
+      ok(cards.length >= 5 && cards.some((c) => c.kind === 'folder') && pills > 0, 'a module: ' + cards.length + ' cards, ' + pills + ' pills');
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&folder=src%2Fmodules%2Fcore%2Fmodel');
+      cards = await p.eval(boardCards);
+      ok(cards.length >= 2 && cards.every((c) => c.kind === 'code'), 'a folder: ' + cards.length + ' file cards');
+      const file = 'src/modules/core/model/' + cards[0].label;
+      await toBoard(p, '#graph?repo=' + R + '&level=board&file=' + encodeURIComponent(file));
+      cards = await p.eval(boardCards);
+      ok(cards.length >= 2 && cards.every((c) => c.kind === 'symbol'), 'a file: ' + cards.length + ' symbol cards');
+      const crumbs = await p.eval(`document.querySelector('.gcrumbs').textContent`);
+      ok(crumbs === 'board›core›' + file.split('/').pop(), 'the trail: ' + crumbs);
+      // The same answer, the same drawing.
+      await toBoard(p, '#graph?repo=' + R + '&level=board&again=1');
+      const again = (await p.eval(boardCards)).map((c) => c.t).join(';');
+      ok(first === again, 'the repo drawn twice: the same places');
+      await x.click('.gviews button', '3D map');
+      await x.settle();
+      ok(!/level=/.test(await x.hash()), 'the switch to the 3D map: ' + (await x.hash()).slice(-40));
+      await x.click('.gviews button', 'Board');
+      await p.waitFor(boardReady, 60000);
+      ok(/level=board$/.test(await x.hash()), 'and back to the board: …' + (await x.hash()).slice(-30));
+    },
+  },
+  {
+    // Decision 0080, 2.6: going in by a double click and Enter, up by Backspace and the trail,
+    // back and forward, and an address with a space and `#` in a folder's name round-trips.
+    name: 'board moves',
+    repos: ['odd'],
+    async run(p, x, h) {
+      const R = h.repo('odd');
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      let labels = (await p.eval(boardCards)).map((c) => c.label);
+      ok(labels.join(',') === 'a b/,(files in src)', 'the repo of folders: ' + labels.join(','));
+      const fresh = async (act, re) => {
+        await p.eval(`document.querySelectorAll('.gsvg.board').forEach((s) => s.classList.add('old'))`);
+        await act();
+        await p.waitFor(`${re}.test(location.hash) && !!document.querySelector('.gsvg.board:not(.old) .bhead')`, 60000);
+        await sleep(200);
+      };
+      await fresh(() => clickCard(p, 'a b/', 2), '/folder=src%2Fa%20b$/');
+      labels = (await p.eval(boardCards)).map((c) => c.label);
+      ok(labels.join(',') === '#x/,y/', 'a double click goes into a b/: ' + labels.join(','));
+      // Enter on a focused card goes in.
+      await p.eval(`[...document.querySelectorAll('.gsvg.board .bcard')].find((g) => g.querySelector('.btitle').textContent === '#x/').focus()`);
+      await fresh(() => p.key('Enter'), '/folder=src%2Fa%20b%2F%23x$/');
+      const hash = await p.eval('location.hash');
+      labels = (await p.eval(boardCards)).map((c) => c.label);
+      ok(labels.length === 20 && labels.includes('hash0.ts'), 'Enter goes into #x/: ' + labels.length + ' files; ' + hash.slice(-40));
+      // The address alone gives the same level.
+      await p.go(h.url + hash);
+      await p.waitFor(boardReady, 60000);
+      const title = await p.eval(`document.querySelector('.gpin h2').textContent`);
+      ok(title === 'src/a b/#x/' && (await p.eval(boardCards)).length === 20, 'the address round-trips: ' + title);
+      // Backspace goes up, then the trail, then back and forward.
+      await p.eval(`document.querySelector('.gsvg.board .bcard').focus()`);
+      await fresh(() => p.key('Backspace'), '/folder=src%2Fa%20b$/');
+      ok((await p.eval(boardCards)).map((c) => c.label).join(',') === '#x/,y/', 'Backspace goes up to a b/');
+      await fresh(() => p.eval(`[...document.querySelectorAll('.gcrumbs a')].find((a) => a.textContent === 'board').click()`), '/level=board$/');
+      ok((await p.eval(boardCards)).length === 2, 'the trail goes up to the repo');
+      await fresh(() => p.eval('history.back()'), '/folder=src%2Fa%20b$/');
+      ok((await p.eval(boardCards)).map((c) => c.label).join(',') === '#x/,y/', 'back returns to a b/');
+      await fresh(() => p.eval('history.forward()'), '/level=board$/');
+      ok((await p.eval(boardCards)).length === 2, 'forward returns to the repo');
+    },
+  },
+  {
+    // 2.4 and 9.2: between cards only the hovered or chosen card's lines show, or all with
+    // Lines; a choice dims the cards with no line to it, labels its lines with their counts and
+    // borders its pills; Escape and a click on the empty board clear it. 0 fits, F the window.
+    name: 'board lines and focus',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=board&module=core');
+      await p.waitFor(boardReady, 60000);
+      const shown = `[...document.querySelectorAll('.gsvg.board .blink.binner')].filter((g) => getComputedStyle(g).display !== 'none').length`;
+      const all = await p.eval(`document.querySelectorAll('.gsvg.board .blink.binner').length`);
+      ok(all > 0 && await p.eval(shown) === 0, 'no line between cards at first, of ' + all);
+      const cards = await p.eval(boardCards);
+      // A card with a line to another card: hovered, its lines show, and only those.
+      const from = await p.eval(`document.querySelector('.gsvg.board .blink.binner').dataset.from`);
+      const c0 = cards.find((c) => c.id === from);
+      await p.mouse('mouseMoved', c0.x, c0.y);
+      await sleep(150);
+      const hovered = await p.eval(shown);
+      const its = await p.eval(`[...document.querySelectorAll('.gsvg.board .blink.binner')].filter((g) => g.dataset.from === ${JSON.stringify(from)} || g.dataset.to === ${JSON.stringify(from)}).length`);
+      await x.click('.gbar button', 'Lines');
+      const withLines = await p.eval(shown);
+      await x.click('.gbar button', 'Lines');
+      ok(hovered > 0 && hovered === its && withLines === all, 'hovered: ' + hovered + ' lines of its ' + its + '; with Lines: ' + withLines + ' of ' + all);
+      await p.mouse('mouseMoved', 5, 5);
+      await clickCard(p, c0.label, 1);
+      await sleep(200);
+      const s = await p.eval(`(() => { const cards = ${boardCards}; return { dim: cards.filter((c) => c.dim).length, cards: cards.length,
+        counts: document.querySelectorAll('.gsvg.board .bcounts g').length, on: document.querySelectorAll('.gsvg.board .blink.on').length,
+        pills: document.querySelectorAll('.gsvg.board .bpill.linked').length, opacity: (() => { const d = document.querySelector('.gsvg.board .bcard.dim'); return d ? getComputedStyle(d).opacity : null; })(),
+        pin: document.querySelector('.gpin h2').textContent }; })()`);
+      ok(s.counts === s.on && s.on > 0 && s.pin === c0.label && (s.dim === 0 || s.opacity === '0.3'), 'a choice: ' + JSON.stringify(s));
+      await p.key('Escape');
+      await sleep(150);
+      ok(await p.eval(`document.querySelectorAll('.gsvg.board .node.dim, .gsvg.board .bcounts g').length`) === 0, 'Escape clears it');
+      await clickCard(p, c0.label, 1);
+      await sleep(150);
+      const box = await p.eval(`(() => { const r = document.querySelector('.gsvg.board').getBoundingClientRect(); return [r.left + 8, r.bottom - 8]; })()`);
+      await p.mouse('mousePressed', box[0], box[1], { button: 'left', clickCount: 1 });
+      await p.mouse('mouseReleased', box[0], box[1], { button: 'left', clickCount: 1 });
+      await sleep(150);
+      ok(await p.eval(`document.querySelectorAll('.gsvg.board .node.dim').length`) === 0, 'a click on the empty board clears it');
+      // 0 fits again after a zoom, as the Fit button does at the same size; F fills the window
+      // and leaves it.
+      const t = `document.querySelector('.gsvg.board > g').getAttribute('transform')`;
+      await x.click('.gtools button', '+');
+      const t1 = await p.eval(t);
+      await p.eval(`document.querySelector('.gsvg.board .bcard').focus()`);
+      await p.key('0');
+      const t2 = await p.eval(t);
+      await x.click('.gtools button', 'Fit');
+      const t3 = await p.eval(t);
+      ok(t1 !== t2 && t2 === t3, '0 fits: ' + t1 + ' -> ' + t2 + ' (Fit: ' + t3 + ')');
+      await p.key('F');
+      await sleep(200);
+      const on = await p.eval(`document.documentElement.classList.contains('gfull')`);
+      await p.key('F');
+      await sleep(200);
+      ok(on && !(await p.eval(`document.documentElement.classList.contains('gfull')`)), 'F fills the window and leaves it');
+      // The window changes size: untouched, the board is fitted again (audit 46 P3).
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1300, height: 800, deviceScaleFactor: 1, mobile: false });
+      await sleep(600);
+      const after = await p.eval(t);
+      await x.click('.gtools button', 'Fit');
+      const fitted = await p.eval(t);
+      ok(after === fitted && after !== t3, 'a smaller window refits the board: ' + after + ' (Fit: ' + fitted + ')');
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+    },
+  },
+  {
+    // 9.3: the search box lights the cards: a file card holding a hit gets a ring, a folder card
+    // counts the hits under it, and Enter goes into the first card with a hit.
+    name: 'board search',
+    repos: ['big', 'mixed'],
+    async run(p, x, h) {
+      const R0 = h.repo('mixed');
+      // A folder of the files in no module counts no hit in a module under its path (audit 46).
+      await x.open('#graph?repo=' + R0 + '&level=board&folder=');
+      await p.waitFor(boardReady, 60000);
+      const find = (q) => p.eval(`(() => { const i = document.getElementById('graph-find'); i.focus(); i.value = ${JSON.stringify(q)}; i.dispatchEvent(new Event('input')); })()`);
+      await find('specialThing');
+      await p.waitFor(`!document.querySelector('#graph-results').hidden && !document.querySelector('#graph-results').classList.contains('stale')`, 30000);
+      const src = () => p.eval(`(${boardCards}).find((c) => c.label === 'src/')`);
+      ok((await src()) && (await src()).match === '', 'a hit in a module under src/ marks no (no module) card: ' + JSON.stringify(await src()));
+      await find('srcfile3');
+      await p.waitFor(`[...document.querySelectorAll('.gsvg.board .bmatch')].some((m) => m.textContent)`, 30000);
+      ok(/^\d+ match(es)? inside$/.test((await src()).match), 'a hit in a file of src/ marks it: ' + (await src()).match);
+      await find('');
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=board&module=core');
+      await p.waitFor(boardReady, 60000);
+      await p.eval(`(() => { const i = document.getElementById('graph-find'); i.focus(); i.value = 'core_model1'; i.dispatchEvent(new Event('input')); })()`);
+      await p.waitFor(`[...document.querySelectorAll('.gsvg.board .bmatch')].some((m) => m.textContent)`, 30000);
+      const cards = await p.eval(boardCards);
+      const model = cards.find((c) => c.label === 'model/');
+      ok(model && /^\d+ match(es)? inside$/.test(model.match), 'the model/ folder counts its hits: ' + (model && model.match));
+      await p.eval(`document.querySelectorAll('.gsvg.board').forEach((s) => s.classList.add('old'))`);
+      await p.eval(`document.getElementById('graph-find').focus()`);
+      await p.key('Enter');
+      await p.waitFor(`/folder=/.test(location.hash) && !!document.querySelector('.gsvg.board:not(.old) .bhead')`, 60000);
+      const went = await p.eval('decodeURIComponent(location.hash)');
+      ok(cards.filter((c) => c.match).some((c) => went.endsWith('folder=src/modules/core/' + c.label.replace(/\/$/, ''))), 'Enter goes into a card with hits: …' + went.slice(-40));
+      await p.eval(`(() => { const i = document.getElementById('graph-find'); i.value = 'core_model1'; i.dispatchEvent(new Event('input')); })()`);
+      await p.waitFor(`document.querySelectorAll('.gsvg.board .bcard.hit').length > 0`, 30000);
+      const hit = (await p.eval(boardCards)).filter((c) => c.hit).map((c) => c.label);
+      ok(hit.length > 0 && hit.every((l) => /^model1/.test(l)), 'file cards with a hit get a ring: ' + hit.join(','));
+    },
+  },
+  {
+    // 9.4 and 2.7: copy for the agent gives each kind's text; Open in editor follows the
+    // setting and encodes the path; neither link nor clipboard on a page without both.
+    name: 'board copy and editor',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__copied = []; Object.defineProperty(navigator, 'clipboard', { value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve(); } } });` });
+      const copied = async (label) => {
+        await p.eval(`window.__copied = []; [...document.querySelectorAll('.gsvg.board .bcard')].find((g) => g.querySelector('.btitle').textContent === ${JSON.stringify(label)}).querySelector('.bcopy').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+        await sleep(100);
+        return p.eval('window.__copied[0]');
+      };
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      ok(await copied('core') === 'module core', 'a module: module core');
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core');
+      ok(await copied('model/') === 'src/modules/core/model/', 'a folder: its path and /');
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&folder=src%2Fmodules%2Fcore%2Fmodel');
+      const file = (await p.eval(boardCards))[0].label;
+      ok(await copied(file) === 'src/modules/core/model/' + file, 'a file: its path');
+      // The details of a file card: the editor's link by the setting.
+      await clickCard(p, file, 1);
+      await sleep(150);
+      const link = () => p.eval(`(() => { const a = document.querySelector('.gpin a.beditor'); return a ? a.getAttribute('href') : null; })()`);
+      const href = await link();
+      ok(/^vscode:\/\/file\/.+\/src\/modules\/core\/model\/[^/]+\.ts:1$/.test(href || ''), 'Open in editor: ' + href);
+      await toBoard(p, '#graph?repo=' + R + '&level=board&file=' + encodeURIComponent('src/modules/core/model/' + file));
+      const sym = (await p.eval(boardCards)).find((c) => c.kind === 'symbol');
+      ok(await copied(sym.label) === 'src/modules/core/model/' + file + '#' + sym.label, 'a symbol: path#Name');
+      await p.eval(`localStorage.setItem('beacon.editor', 'zed')`);
+      await clickCard(p, sym.label, 1);
+      await sleep(150);
+      ok(/^zed:\/\/file\/.+\.ts:\d+$/.test(await link() || ''), 'zed, at the symbol\'s line: ' + await link());
+      await p.eval(`localStorage.setItem('beacon.editor', 'none')`);
+      await clickCard(p, sym.label, 1);
+      await sleep(150);
+      ok(await link() === null, 'none: no link');
+      await p.eval(`localStorage.removeItem('beacon.editor')`);
+      // The Graph tab's own file level has the link too.
+      await p.eval(`location.hash = '#graph?repo=${R}&level=file&target=' + encodeURIComponent('src/modules/core/model/${file}')`);
+      await p.waitFor(`!!document.querySelector('.gpin a.beditor')`, 60000);
+      ok(true, 'the file level: Open in editor');
+      const enc = await p.eval(`[beaconBoard.editorLink('vscode', 'D:/a b', '#x.ts', 1), beaconBoard.editorLink('cursor', '/home/u/r/', 'src/a.ts', 7),
+        beaconBoard.editorLink('idea', 'D:\\\\w', 'a b.ts', 2), beaconBoard.editorLink('https', '/x', 'a.ts', 1), beaconBoard.editorLink('none', '/x', 'a.ts', 1)]`);
+      ok(JSON.stringify(enc) === JSON.stringify(['vscode://file/D:/a%20b/%23x.ts:1', 'cursor://file/home/u/r/src/a.ts:7', 'idea://open?file=D%3A%2Fw%2Fa%20b.ts&line=2', null, null]),
+        'the encodings: ' + JSON.stringify(enc));
+      // Settings: the choice, kept.
+      await p.eval(`location.hash = '#settings'`);
+      await p.waitFor(`!!document.getElementById('editor')`, 30000);
+      await p.eval(`(() => { const s = document.getElementById('editor'); s.value = 'cursor'; s.dispatchEvent(new Event('change')); })()`);
+      ok(await p.eval(`localStorage.getItem('beacon.editor')`) === 'cursor', 'Settings keeps the editor');
+      await p.eval(`localStorage.removeItem('beacon.editor')`);
+    },
+  },
+  {
+    // 9.4 and 2.7 read-only: no editor link, and the text to copy in a selected field when the
+    // page is no secure context (plain http from the LAN).
+    name: 'board read-only',
+    async run(p, x, h) {
+      await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__stub.daemon = () => ({ version: '-', pid: 0, uptime_seconds: 0, home: '-', read_only: true, machine: 'this machine' });
+        Object.defineProperty(window, 'isSecureContext', { value: false });` });
+      const R = h.repo('big');
+      await x.open('#graph?repo=' + R + '&level=board&module=core&folder=src%2Fmodules%2Fcore%2Fmodel');
+      await p.waitFor(boardReady, 60000);
+      const file = (await p.eval(boardCards))[0].label;
+      await clickCard(p, file, 1);
+      await sleep(150);
+      ok(await p.eval(`!document.querySelector('a.beditor')`), 'read-only: no Open in editor');
+      await p.eval(`[...document.querySelectorAll('.gpin button')].find((b) => b.textContent.startsWith('⧉')).click()`);
+      await sleep(150);
+      const f = await p.eval(`(() => { const i = document.querySelector('input.bcopyfield'); return i ? { value: i.value, selected: i.selectionStart === 0 && i.selectionEnd === i.value.length, focused: document.activeElement === i } : null; })()`);
+      ok(f && f.value === 'src/modules/core/model/' + file && f.selected && f.focused, 'no secure context: a selected field: ' + JSON.stringify(f));
+    },
+  },
+  {
+    // 2.3: the change tags come with the answer; Changed hides and shows them.
+    name: 'board changed tags',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const f = path.join(h.dir('big'), 'src/modules/core/hooks/hooks1.ts'), orig = fs.readFileSync(f);
+      fs.appendFileSync(f, '\nexport const touched = 1;\n');
+      try {
+        // The board refreshes as the tools do (not within their 2 s window): synced now.
+        h.beacon('repo', 'sync', h.dir('big'));
+        await x.open('#graph?repo=' + R + '&level=board');
+        await p.waitFor(boardReady, 60000);
+        const core = (await p.eval(boardCards)).find((c) => c.label === 'core');
+        ok(core.tag === '1 changed', 'the module card: ' + core.tag);
+        await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&folder=src%2Fmodules%2Fcore%2Fhooks');
+        const card = (await p.eval(boardCards)).find((c) => c.label === 'hooks1.ts');
+        ok(card && card.tag === 'Changed', 'the file card: ' + (card && card.tag));
+        await x.click('.gbar button', 'Changed');
+        ok(await p.eval(`getComputedStyle(document.querySelector('.gsvg.board .btag-g')).display`) === 'none', 'Changed off hides the tags');
+        await x.click('.gbar button', 'Changed');
+        ok(await p.eval(`getComputedStyle(document.querySelector('.gsvg.board .btag-g')).display`) !== 'none', 'and on shows them');
+      } finally { fs.writeFileSync(f, orig); h.beacon('repo', 'sync', h.dir('big')); }
     },
   },
 ];

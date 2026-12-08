@@ -143,6 +143,11 @@ impl Graph {
         self.paths.len()
     }
 
+    /// The path at path index `i`.
+    pub fn path(&self, i: usize) -> &str {
+        &self.paths[i]
+    }
+
     /// The path indexes of the files that import the file at path index `i`, sorted.
     pub fn importers_at(&self, i: usize) -> &[u32] {
         &self.importers[i]

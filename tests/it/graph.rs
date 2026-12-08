@@ -1065,7 +1065,7 @@ unassigned: 1 code or test file in no module"
     assert_eq!(
         f,
         json!({
-            "path": "src/core/price.ts", "module": "core", "kind": "code", "lines": 3,
+            "worktree": root, "path": "src/core/price.ts", "module": "core", "kind": "code", "lines": 3,
             "hash": hash, "symbols_total": 1,
             "symbols": [{
                 "name": "price", "parent": null, "kind": "function", "start": 1, "end": 3,

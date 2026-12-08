@@ -672,6 +672,15 @@ fn graph(which: GraphCommand, json: bool) -> anyhow::Result<()> {
         }
         GraphCommand::Map => ("graph.map", json!({})),
         GraphCommand::Changed => ("graph.changed", json!({})),
+        GraphCommand::Board {
+            module,
+            folder,
+            direct,
+            file,
+        } => (
+            "graph.board",
+            json!({"module": module, "folder": folder, "direct": direct, "file": file}),
+        ),
     };
     params["cwd"] = json!(cwd.to_string_lossy());
     let mut client = beacon::client::Client::connect(&beacon::home::dir()?)?;

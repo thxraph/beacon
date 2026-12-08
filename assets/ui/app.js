@@ -1427,6 +1427,14 @@
       const port = location.port;
       const lan = daemonInfo && daemonInfo.lan;
       const [page, state] = pageAndState();
+      // Open in editor on the Graph tab (decision 0080): one of the fixed link schemes, shown by
+      // name, kept in this browser's localStorage; this machine only.
+      const schemes = window.beaconBoard.EDITORS;
+      let chosenEditor = 'vscode';
+      try { const e = localStorage.getItem('beacon.editor'); if (schemes.includes(e)) chosenEditor = e; } catch (e) { /* the default */ }
+      const editorPick = el('select', { id: 'editor', 'aria-label': 'Editor for Open in editor' },
+        schemes.map((v) => el('option', { value: v, text: v === 'none' ? 'none' : v + '://', selected: v === chosenEditor })));
+      editorPick.addEventListener('change', () => { try { localStorage.setItem('beacon.editor', editorPick.value); } catch (e) { /* kept for this page only */ } });
       app.append(
         group('Agents',
           setting('Read gate', [el('p', { class: 'state-text', text: g.read_gate === 'on' ? 'On for every repo whose profile does not set its own.' : 'Off for every repo whose profile does not set its own: a whole read of a large file gets its outline as a note beside it.' }),
@@ -1440,14 +1448,15 @@
               ? 'Other computers on the network can open it read-only with the same link: ' + lan.replace(/\?.*$/, '') + ' and its token.'
               : 'This machine has no address on a private network, so the page is served on this machine only.' }),
             lan ? el('p', { text: 'On Windows, the firewall drops them until a rule allows port ' + port + ' on the network profile in use; docs/ui.md has the command. Anyone who can see the link can open the read-only page.' }) : null],
-          lan ? copyButton(lan, 'Copy LAN link', 'btn') : null)),
+          lan ? copyButton(lan, 'Copy LAN link', 'btn') : null),
+          setting('Open in editor', [el('p', { text: 'The editor that the Open in editor links of the Graph tab open a file or a symbol in. Kept in this browser.' })], editorPick)),
         state);
       restoreFocus();
     });
   }
 
   // ---- graph: assets/ui/graph.js, given the helpers it shares ----
-  const viewGraph = window.beaconGraph({ app, api, el, sv, svTitle, legendKey, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY });
+  const viewGraph = window.beaconGraph({ app, api, el, sv, svTitle, legendKey, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY, readOnly: () => readOnly });
 
   // ---- routing ----
   const TABS = ['activity', 'repos', 'graph', 'savings', 'settings'];

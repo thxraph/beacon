@@ -22,6 +22,7 @@ const JS: &str = include_str!("../assets/ui/app.js");
 const GRAPH_JS: &str = include_str!("../assets/ui/graph.js");
 const FAVICON: &str = include_str!("../assets/ui/favicon.svg");
 const GRAPH3D_JS: &str = include_str!("../assets/ui/graph3d.js");
+const BOARD_JS: &str = include_str!("../assets/ui/board.js");
 
 /// The page's fonts, served at `/fonts/<name>` (decision 0054): IBM Plex Sans and Plex Mono,
 /// Latin, weights 400, 500 and 600, as woff2; their licence (the SIL OFL) lies beside them in
@@ -81,6 +82,7 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "graph.find",
     "graph.map",
     "graph.changed",
+    "graph.board",
 ];
 
 /// The API methods only this machine may call: they change something, browse folders
@@ -916,6 +918,7 @@ impl Listener {
             "/graph.js" if is_get => (200, "text/javascript; charset=utf-8", GRAPH_JS.into()),
             "/favicon.svg" if is_get => (200, "image/svg+xml", FAVICON.into()),
             "/graph3d.js" if is_get => (200, "text/javascript; charset=utf-8", GRAPH3D_JS.into()),
+            "/board.js" if is_get => (200, "text/javascript; charset=utf-8", BOARD_JS.into()),
             _ if is_get && path.starts_with("/fonts/") => {
                 match FONTS
                     .iter()
@@ -1144,6 +1147,15 @@ pub fn strip_source(v: &mut Value) {
                     t.truncate(at + lines.len());
                 }
             }
+            // A card of the board (decision 0080) names its symbol in `label` too.
+            if hidden && m.get("label").is_some_and(Value::is_string) {
+                let text = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+                let label = match (text("name"), text("parent")) {
+                    (Some(n), Some(p)) => format!("{p}.{n}"),
+                    (n, _) => n.unwrap_or_default(),
+                };
+                m.insert("label".to_string(), json!(label));
+            }
             if m.get("profile_error").is_some_and(Value::is_string) {
                 let name = m.get("name").and_then(Value::as_str).unwrap_or("this repo");
                 let said = profile_error_text(name);
@@ -1242,6 +1254,40 @@ mod tests {
     /// The key of a peer at `ip` (no scope).
     fn key(ip: impl Into<IpAddr>) -> PeerKey {
         PeerKey::of(SocketAddr::new(ip.into(), 0))
+    }
+
+    /// Decision 0080: a board's symbol card named by a literal gets `[computed]` in its label
+    /// too, its doc dropped and its target cut to its lines, for another computer.
+    #[test]
+    fn a_board_card_named_by_a_literal_is_hidden_in_its_label() {
+        let mut card = json!({
+            "kind": "symbol", "label": "Keys.\"SECRET\"", "name": "\"SECRET\"", "parent": "Keys",
+            "start": 2, "end": 4, "target": "src/a.ts:2-4#Keys.\"SECRET\"", "doc": "SECRET doc",
+            "defines": "method",
+        });
+        strip_source(&mut card);
+        assert_eq!(
+            card,
+            json!({
+                "kind": "symbol", "label": "Keys.[computed]", "name": "[computed]",
+                "parent": "Keys", "start": 2, "end": 4, "target": "src/a.ts:2-4", "doc": null,
+                "defines": "method",
+            })
+        );
+    }
+
+    /// Audit 46 WO-1: a symbol folded into `N more` carries its name, parent and lines, so its
+    /// label is hidden as a card's is.
+    #[test]
+    fn a_folded_symbol_named_by_a_literal_is_hidden_in_its_label() {
+        let mut answer = json!({"folded": [{
+            "label": "Keys.\"SECRET\"", "kind": "symbol", "open": null, "path": "src/a.ts",
+            "name": "\"SECRET\"", "parent": "Keys", "start": 2, "end": 4,
+        }, {"label": "b/", "kind": "folder", "open": {"folder": "b"}, "path": "b/"}]});
+        strip_source(&mut answer);
+        assert!(!answer.to_string().contains("SECRET"), "{answer}");
+        assert_eq!(answer["folded"][0]["label"], json!("Keys.[computed]"));
+        assert_eq!(answer["folded"][1]["label"], json!("b/"));
     }
 
     /// N8 (sixth audit): a peer refused at the total cap leaves no entry behind.

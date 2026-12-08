@@ -4,8 +4,9 @@
 // and gets the view. Every value goes into the page as text. See docs/ui.md.
 window.beaconGraph = function (h) {
   const { app, api, el, sv, svTitle, legendKey, num, errorBox, panel, attempt, sentence, current, PALETTE, GREY } = h;
+  const readOnly = h.readOnly || (() => false);
   const KEY = 'beacon-graph-repo';
-  const LEVELS = ['map', 'modules', 'module', 'file', 'symbol'];
+  const LEVELS = ['map', 'modules', 'module', 'file', 'symbol', 'board'];
   let remembered = null;
   try { remembered = sessionStorage.getItem(KEY); } catch (e) { /* kept in the variable only */ }
 
@@ -19,6 +20,35 @@ window.beaconGraph = function (h) {
     if (target) p.set('target', target);
     for (const [k, v] of Object.entries(extra || {})) if (v) p.set(k, v);
     return '#graph?' + p.toString();
+  }
+  // The board's address (decision 0080): `#graph?repo=<repo>&level=board`, then `module` (and
+  // in it `folder`, with `direct=1` for the files right in it) or `file`, each value through
+  // encodeURIComponent. `open` is a card's or pill's `open` from graph.board; an empty `folder`
+  // is the files in no module from the root.
+  function boardAddress(repo, open) {
+    const part = (k, v) => '&' + k + '=' + encodeURIComponent(v);
+    let a = '#graph?repo=' + encodeURIComponent(repo) + '&level=board';
+    const o = open || {};
+    if (o.module) a += part('module', o.module);
+    if (typeof o.folder === 'string') a += part('folder', o.folder);
+    if (o.direct) a += '&direct=1';
+    if (o.file) a += part('file', o.file);
+    return a;
+  }
+  // The board's level the address names, as graph.board's parameters.
+  const boardOpen = (params) => ({ module: params.get('module') || undefined, folder: params.has('folder') ? params.get('folder') : undefined,
+    direct: params.get('direct') === '1' || undefined, file: params.get('file') || undefined });
+  // The editor that Open in editor uses (Settings; decision 0080), kept in localStorage.
+  function editorChoice() {
+    let e = null;
+    try { e = localStorage.getItem('beacon.editor'); } catch (x) { /* the default */ }
+    return window.beaconBoard && window.beaconBoard.EDITORS.includes(e) ? e : 'vscode';
+  }
+  // Open in editor for a file or a symbol's line: on this machine only.
+  function editorRow(worktree, path, line) {
+    if (readOnly() || !worktree || !window.beaconBoard) return null;
+    const href = window.beaconBoard.editorLink(editorChoice(), worktree, path, line);
+    return href ? el('div', { class: 'row' }, el('a', { class: 'btn beditor', href: href, text: 'Open in editor', title: href })) : null;
   }
 
   // ---- small helpers ----
@@ -55,6 +85,7 @@ window.beaconGraph = function (h) {
     const apply = () => layer.setAttribute('transform', 'translate(' + tx.toFixed(1) + ',' + ty.toFixed(1) + ') scale(' + k.toFixed(4) + ')');
     const size = () => [svg.clientWidth || 800, svg.clientHeight || 500];
     function zoomAt(f, cx, cy) {
+      touched = true;
       const nk = Math.min(4, Math.max(0.05, k * f));
       tx = cx - (cx - tx) * nk / k;
       ty = cy - (cy - ty) * nk / k;
@@ -65,17 +96,21 @@ window.beaconGraph = function (h) {
     // else the whole drawing, centred, its larger side `fill` of the canvas.
     // The Fit button repeats the opening fit of the level. Both keep clear of what the full
     // window lays over the top of the drawing (`overTop`).
-    let fill = 0.9, topMode = false;
-    function fit(top, share) {
+    // `touched`: the user panned or zoomed since the last fit, so a change of the canvas's size
+    // (`followSize`) leaves the view alone.
+    let fill = 0.9, topMode = false, most = 1.5, touched = false;
+    function fit(top, share, largest) {
       const [W, H0] = size(), off = Math.min(overTop(svg), H0 / 2), H = H0 - off;
       if (share) fill = share;
+      if (largest) most = largest;
       topMode = top;
+      touched = false;
       if (top) {
         k = Math.min(1, (W - 32) / bounds.w);
         tx = (W - bounds.w * k) / 2 - bounds.x * k;
         ty = off + 16 - bounds.y * k;
       } else {
-        k = Math.min(1.5, fill * W / bounds.w, fill * H / bounds.h);
+        k = Math.min(most, fill * W / bounds.w, fill * H / bounds.h);
         tx = (W - bounds.w * k) / 2 - bounds.x * k;
         ty = off + (H - bounds.h * k) / 2 - bounds.y * k;
       }
@@ -100,6 +135,7 @@ window.beaconGraph = function (h) {
       if (!moved) {
         if (Math.hypot(dx, dy) < 4) return;
         moved = true;
+        touched = true;
         svg.setPointerCapture(drag.id);
         svg.classList.add('panning');
       }
@@ -134,7 +170,7 @@ window.beaconGraph = function (h) {
       const d = STEP[e.key], i = items.indexOf(e.target);
       if (!d || i < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
       e.preventDefault();
-      if (e.shiftKey) { tx -= d[0] * 80; ty -= d[1] * 80; apply(); return; }
+      if (e.shiftKey) { touched = true; tx -= d[0] * 80; ty -= d[1] * 80; apply(); return; }
       const [x, y] = centre(items[i]);
       let best = null, score = Infinity;
       for (const n of items) {
@@ -154,7 +190,7 @@ window.beaconGraph = function (h) {
       const s = svg.getBoundingClientRect(), r = e.target.getBoundingClientRect(), M = 24;
       const dx = r.left < s.left + M ? s.left + M - r.left : r.right > s.right - M ? Math.max(s.left + M - r.left, s.right - M - r.right) : 0;
       const dy = r.top < s.top + M ? s.top + M - r.top : r.bottom > s.bottom - M ? Math.max(s.top + M - r.top, s.bottom - M - r.bottom) : 0;
-      if (dx || dy) { tx += dx; ty += dy; apply(); }
+      if (dx || dy) { touched = true; tx += dx; ty += dy; apply(); }
     });
     // A drawn node: one stop of the drawing, Enter opens, a click or Space chooses; a double
     // click opens where choosing and opening differ. The second click of a double click is
@@ -205,6 +241,23 @@ window.beaconGraph = function (h) {
       setBounds(x0, y0, x1, y1) { bounds = { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) }; },
       fit: fit,
       refit: () => fit(topMode),
+      // Fits again, as the opening fit did, whenever the canvas changes size, until the user pans
+      // or zooms (decision 0080, audit 46 P3): for drawings that are not laid out again then.
+      followSize() {
+        let last = null, frame = 0;
+        const watch = new ResizeObserver(() => {
+          if (frame) return;
+          frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (!svg.isConnected) { watch.disconnect(); return; }
+            const now = size();
+            if (!svg.clientWidth || (last && Math.abs(now[0] - last[0]) < 1 && Math.abs(now[1] - last[1]) < 1)) return;
+            last = now;
+            if (!touched) fit(topMode);
+          });
+        });
+        watch.observe(svg);
+      },
       size: size,
       // Draws with `draw` now, and again whenever the canvas changes size, for drawings laid
       // out in the canvas's own shape; with `once`, only the first time, for drawings that do
@@ -810,6 +863,7 @@ window.beaconGraph = function (h) {
     module: (repo, t) => api('graph.module', { repo: repo, module: t }),
     file: (repo, t) => api('graph.file', { repo: repo, path: t }),
     symbol: (repo, t) => api('graph.symbol', { repo: repo, target: t }),
+    board: (repo, t, params) => api('graph.board', Object.assign({ repo: repo }, boardOpen(params))),
   };
   // Draws the tab again for the same address.
   const redraw = () => window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -857,7 +911,11 @@ window.beaconGraph = function (h) {
       const picker = el('select', { id: 'graph-repo', 'aria-label': 'Repo' });
       picker.addEventListener('change', () => move(address(picker.value), 'picker'));
       top = { picker: picker, finder: el('div', { class: 'gsearch' }), crumbs: el('nav', { class: 'gcrumbs', 'aria-label': 'Where you are' }), repo: null };
-      top.node = el('div', { class: 'gtop' }, top.picker, top.finder, top.crumbs);
+      // Board · 3D map · Graph (decision 0080): the board, the map, the module graph.
+      const view = (text, title, to) => el('button', { type: 'button', text: text, title: title, onclick: () => { if (top.repo) move(to(top.repo), 'lists'); } });
+      top.views = [view('Board', 'The card map: modules, folders, files and symbols as cards', (r) => boardAddress(r)),
+        view('3D map', 'Every module a shell of its files, in 3D', (r) => address(r)), view('Graph', 'The module graph, then a module\'s files, a file, a symbol', (r) => address(r, 'modules'))];
+      top.node = el('div', { class: 'gtop' }, top.picker, top.finder, el('div', { class: 'seg gviews', role: 'group', 'aria-label': 'View' }, top.views), top.crumbs);
     }
     const { picker, finder, crumbs } = top;
     const box = errorBox();
@@ -871,14 +929,16 @@ window.beaconGraph = function (h) {
     // The map needs 3D: with the 2D drawing it shows the module graph and says so.
     let level = params.get('level') || 'map';
     const target = params.get('target') || '';
-    if (!LEVELS.includes(level) || (level !== 'modules' && level !== 'map' && !target)) level = 'map';
+    if (!LEVELS.includes(level) || (level !== 'modules' && level !== 'map' && level !== 'board' && !target)) level = 'map';
     const wasMap = level === 'map', flat = wasMap && !want3d();
     if (flat) level = 'modules';
     mapFind = null;
+    const pressed = level === 'board' ? 0 : wasMap ? 1 : 2;
+    top.views.forEach((b, i) => b.setAttribute('aria-pressed', String(i === pressed)));
     await attempt(box, async () => {
       // The level's answer is asked together with the repo list when the address names the repo.
       const given = params.get('repo');
-      const [list, early] = await Promise.all([api('repo.list'), given ? settled(ASK[level](given, target)) : null]);
+      const [list, early] = await Promise.all([api('repo.list'), given ? settled(ASK[level](given, target, params)) : null]);
       if (!mine()) return;
       const active = list.repos.filter((r) => r.state === 'active');
       const known = given ? list.repos.find((r) => norm(r.repo) === norm(given)) : null;
@@ -892,14 +952,15 @@ window.beaconGraph = function (h) {
         return;
       }
       picker.disabled = false;
-      if (repo !== given) history.replaceState(null, '', address(repo, flat ? 'map' : level, target, { impact: params.get('impact'), changed: params.get('changed') }));
+      if (repo !== given) history.replaceState(null, '', level === 'board' ? boardAddress(repo, boardOpen(params))
+        : address(repo, flat ? 'map' : level, target, { impact: params.get('impact'), changed: params.get('changed') }));
       remembered = repo;
       try { sessionStorage.setItem(KEY, repo); } catch (e) { /* storage blocked */ }
       const shown = active.slice();
       if (!active.some((r) => r.repo === repo)) shown.push(known || { repo: repo, name: repo });
       picker.replaceChildren(...shown.map((r) => el('option', { value: r.repo, text: r.name, selected: r.repo === repo })));
       if (top.repo !== repo) { finder.replaceChildren(...searchBox(repo)); top.repo = repo; }
-      const answer = early || await settled(ASK[level](repo, target));
+      const answer = early || await settled(ASK[level](repo, target, params));
       if (!mine()) return;
       // Whether the map can be drawn is decided again now: the context may have come or gone.
       if (wasMap && flat === want3d()) { redraw(); return; }
@@ -920,6 +981,7 @@ window.beaconGraph = function (h) {
       else if (level === 'modules') showModules(ctx, answer.v, flat ? '' : target, flat);
       else if (level === 'module') showModule(ctx, answer.v, target, params);
       else if (level === 'file') showFile(ctx, answer.v);
+      else if (level === 'board') showBoard(ctx, answer.v);
       else showSymbol(ctx, answer.v, target);
     });
     // A move with nothing to draw (an error, no repo, no modules) ends the full window, so it is
@@ -947,7 +1009,8 @@ window.beaconGraph = function (h) {
     async function find() {
       const q = input.value.trim();
       const mine = ++asked;
-      if (!q) { results.replaceChildren(); hide(); return; }
+      const bd = boardNow();
+      if (!q) { results.replaceChildren(); hide(); if (bd) bd.results(null); return; }
       let r;
       try {
         r = await api('graph.find', { repo: repo, query: q, limit: 10 });
@@ -960,6 +1023,9 @@ window.beaconGraph = function (h) {
       }
       if (mine !== asked) return;
       results.classList.remove('stale');
+      // On the board the hits light the cards that hold them (9.3).
+      const onBoard = boardNow();
+      if (onBoard) onBoard.results(r);
       // On the map a file is found in place: the camera flies to it.
       const choose = (lvl, t) => () => { hide(); if (mapFind && mapFind(lvl, t)) { input.focus(); return; } move(address(repo, lvl, t), 'search'); };
       const groups = [];
@@ -984,6 +1050,9 @@ window.beaconGraph = function (h) {
     input.addEventListener('input', () => { clearTimeout(timer); results.classList.add('stale'); timer = setTimeout(find, 200); });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') hide();
+      // On the board Enter goes into the first card with a hit, in layout order.
+      const bd = boardNow();
+      if (e.key === 'Enter' && bd && input.value.trim() && !results.classList.contains('stale') && bd.enter()) { e.preventDefault(); hide(); return; }
       const b = results.hidden || results.classList.contains('stale') ? null : results.querySelector('button');
       if (e.key === 'ArrowDown' && b) { e.preventDefault(); b.focus(); }
       if (e.key === 'Enter' && b) { e.preventDefault(); b.click(); }
@@ -1028,27 +1097,21 @@ window.beaconGraph = function (h) {
   let fellBack = null;
   if (G3) G3.restored(() => { if (fellBack && fellBack()) { fellBack = null; redraw(); } });
   const SLOW = '3D draws slowly in this browser, so the scene stays still until you move it (Turn starts it again). The 2D button shows the flat drawing.';
-  // `o.flip`: the switch draws the tab again instead (the map, which has no 2D drawing);
-  // `o.note`: a sentence on the 2D drawing; `o.shown(view)`: called each time the drawing is
-  // shown again, with the new 3D view or null, so the level can restyle it.
-  function mount(c, build, o) {
-    const box = c.node, section = box.closest('.gdraw'), legend = section.querySelector('.legend'), help = box.querySelector('.ghelp');
-    for (const k of legend.children) k.classList.add('only2d');
-    const tools2d = box.querySelector('.gtools');
-    // `?` shows the note on how to read the drawing; Escape on it or in it, or a press in the
-    // drawing, hides it.
+  // `?` shows the note on how to read the drawing; Escape on it or in it, or a press in the
+  // drawing, hides it.
+  function helpButton(box) {
+    const help = box.querySelector('.ghelp');
     const bHelp = el('button', { type: 'button', class: 'ghelp-btn', text: '?', title: 'How to read this drawing', 'aria-label': 'How to read this drawing',
       'aria-expanded': 'false', 'aria-controls': help.id });
     const showHelp = (on) => { help.hidden = !on; bHelp.setAttribute('aria-expanded', String(on)); };
     bHelp.addEventListener('click', () => showHelp(help.hidden));
     for (const n of [bHelp, help]) n.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !help.hidden) { e.stopPropagation(); showHelp(false); bHelp.focus(); } });
     box.addEventListener('pointerdown', (e) => { if (!help.contains(e.target)) showHelp(false); });
-    const note = el('p', { class: 'g3d-note small', role: 'status' });
-    const b2 = el('button', { type: 'button', text: '2D', title: 'The flat drawing' });
-    const b3 = el('button', { type: 'button', text: '3D', title: 'The drawing in 3D' });
-    const slot = el('div', { class: 'gslot' }, tools2d);
-    // The full window (see `setFull`): Full and the key F in the drawing toggle it; Lists, shown
-    // only there, shows the lists over the right edge.
+    return bHelp;
+  }
+  // The full window (see `setFull`): Full and the key F in the drawing toggle it; Lists, shown
+  // only there, shows the lists over the right edge.
+  function fullButtons(box) {
     const bLists = el('button', { type: 'button', class: 'gfull-only', text: 'Lists', title: 'Show the lists over the right edge of the window' });
     const bFull = el('button', { type: 'button', text: 'Full', title: 'Fill the browser window with the drawing (F)' });
     const pressed = () => { bFull.setAttribute('aria-pressed', String(full)); bLists.setAttribute('aria-pressed', String(lists)); };
@@ -1060,6 +1123,28 @@ window.beaconGraph = function (h) {
       if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.altKey && !e.metaKey && e.target.closest('canvas.g3d, .gsvg')) { e.preventDefault(); if (!e.repeat) toggle(); }
     });
     pressed();
+    return [bLists, bFull];
+  }
+  // The board's bar (decision 0080): its own buttons, the zoom, Lists, Full and `?`; no 2D, 3D
+  // or Impact.
+  function barButtons(c, section, own) {
+    const box = c.node, bHelp = helpButton(box), [bLists, bFull] = fullButtons(box);
+    section.querySelector('.gtoolbar').append(el('div', { class: 'gbar' }, el('div', { class: 'seg', role: 'group', 'aria-label': 'Board' }, own),
+      el('div', { class: 'gslot' }, box.querySelector('.gtools')), bLists, bFull, bHelp));
+  }
+  // `o.flip`: the switch draws the tab again instead (the map, which has no 2D drawing);
+  // `o.note`: a sentence on the 2D drawing; `o.shown(view)`: called each time the drawing is
+  // shown again, with the new 3D view or null, so the level can restyle it.
+  function mount(c, build, o) {
+    const box = c.node, section = box.closest('.gdraw'), legend = section.querySelector('.legend'), help = box.querySelector('.ghelp');
+    for (const k of legend.children) k.classList.add('only2d');
+    const tools2d = box.querySelector('.gtools');
+    const bHelp = helpButton(box);
+    const note = el('p', { class: 'g3d-note small', role: 'status' });
+    const b2 = el('button', { type: 'button', text: '2D', title: 'The flat drawing' });
+    const b3 = el('button', { type: 'button', text: '3D', title: 'The drawing in 3D' });
+    const slot = el('div', { class: 'gslot' }, tools2d);
+    const [bLists, bFull] = fullButtons(box);
     box.append(note);
     section.querySelector('.gtoolbar').append(el('div', { class: 'gbar' },
       el('div', { class: 'seg gmode', role: 'group', 'aria-label': 'Drawing' }, b2, b3), slot, bLists, bFull, bHelp));
@@ -1532,7 +1617,8 @@ window.beaconGraph = function (h) {
         'Left: the files that import it. Right: the files it imports. A click or Enter opens a symbol, or recentres on a file.'),
       side(pinCard('File', base(v.path),
         el('p', { class: 'path', text: v.path }),
-        el('p', { class: 'secondary', text: (v.module ? 'module ' + v.module : 'in no module') + ' · ' + v.kind + ' · ' + plural(v.lines, 'line') })),
+        el('p', { class: 'secondary', text: (v.module ? 'module ' + v.module : 'in no module') + ' · ' + v.kind + ' · ' + plural(v.lines, 'line') }),
+        editorRow(v.worktree, v.path, 1)),
       listSection(c, { title: 'Symbols', total: v.symbols_total, none: 'No symbols.', what: 'symbols',
         sorts: [['In file order', null], BY_NAME, ['Most used', (a, b) => b.used - a.used || a.text.localeCompare(b.text)]],
         items: v.symbols.map((s) => ({ key: 's:' + s.target, text: symName(s), used: s.used_by, go: () => ctx.go('symbol', s.target),
@@ -1541,6 +1627,7 @@ window.beaconGraph = function (h) {
       listSection(c, { title: 'Imports', items: fileItems(v.imports), total: v.imports_total, none: 'It imports no indexed file.', what: 'files' })));
     mount(c, () => file3d(v, ctx));
     c.paint(draw, true);
+    c.followSize();
   }
 
   // ---- level 4: one symbol ----
@@ -1639,11 +1726,45 @@ window.beaconGraph = function (h) {
         v.stale ? el('p', { class: 'notice', text: 'The pointer in the address was made from an older content of the file; this is what its lines hold now.' }) : null,
         s.signature ? el('pre', { class: 'text gsig', text: s.signature }) : null,
         el('div', { class: 'field' }, el('span', { class: 'label', text: 'Pointer' }),
-          el('div', { class: 'row gpointer' }, el('code', { class: 'path', text: s.pointer }), copy)), box),
+          el('div', { class: 'row gpointer' }, el('code', { class: 'path', text: s.pointer }), copy)), editorRow(v.worktree, s.path, s.start || 1), box),
       listSection(c, { title: 'Used by', items: grouped(v.used_by), total: v.used_by_total, grouped: true, none: 'Nothing Beacon resolves uses it.', what: 'users' }),
       listSection(c, { title: 'Uses', items: grouped(v.uses), total: v.uses_total, grouped: true, none: 'It uses nothing Beacon resolves.', what: 'symbols or files' })));
     mount(c, () => symbol3d(v, ctx));
     c.paint(draw, true);
+    c.followSize();
+  }
+
+  // ---- the board: board.js draws a level of graph.board ----
+  let board = null;
+  const boardView = () => board || (board = window.beaconBoard({ el, sv, svTitle, num, plural, clip, range, mean, canvas, listSection, side, pinCard, note,
+    columns, drawing, wide, panel, sentence, barButtons, readOnly, editor: editorChoice, BY_NAME }));
+  // The board drawn now, if any: what the search box tells it.
+  const boardNow = () => (board ? board.current() : null);
+  function showBoard(ctx, v) {
+    // The trail: board, then the module (or the files in no module), the folders, the file.
+    const open = (o) => ({ text: o.text, href: boardAddress(ctx.repo, o.open) });
+    const trail = [open({ text: 'board', open: {} })];
+    if (v.module) trail.push(open({ text: v.module, open: { module: v.module } }));
+    else if (v.with_modules && v.level !== 'repo') trail.push(open({ text: '(no module)', open: { folder: '' } }));
+    if (v.level === 'folder' && v.folder) {
+      if (v.module) trail.push(open({ text: v.folder + '/', open: { module: v.module, folder: v.folder } }));
+      else {
+        const segs = v.folder.split('/');
+        segs.forEach((seg, i) => trail.push(open({ text: seg + '/', open: { folder: segs.slice(0, i + 1).join('/') } })));
+      }
+    }
+    if (v.level === 'folder' && v.direct) trail.push(open({ text: v.title, open: { module: v.module || undefined, folder: v.folder || '', direct: true } }));
+    if (v.level === 'file') trail.push(open({ text: base(v.file), open: { file: v.file } }));
+    // Two entries for the same place (the root folder) are one.
+    const shown = trail.filter((t, i) => !i || t.href !== trail[i - 1].href);
+    top.crumbs.replaceChildren(...shown.flatMap((p, i) => [i ? el('span', { class: 'sep', 'aria-hidden': 'true', text: '›' }) : '',
+      el('a', { href: p.href, text: p.text, 'aria-current': i === shown.length - 1 ? 'page' : null })]));
+    boardView().show(Object.assign({}, ctx, {
+      goBoard(o, how) { move(boardAddress(ctx.repo, o), how || from || 'lists'); },
+      goSymbol(t) { move(address(ctx.repo, 'symbol', t), from || 'lists'); },
+      up() { if (shown.length > 1) move(shown[shown.length - 2].href, 'drawing'); },
+      find() { const i = top.finder.querySelector('input'); if (i) i.focus(); },
+    }), v);
   }
 
   // ---- the map: every module a shell of its files (3D only) ----

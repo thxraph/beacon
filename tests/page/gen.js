@@ -5,6 +5,10 @@
 //   shapes(out): a module `agents` of 600 files whose barrel about 400 files import, 20 modules
 //     importing it and 12 it imports, files in no module, and src/lib/db.ts with 41 symbols
 //     imported by about 1,700 files.
+//   odd(out): 32 files in no module, in folders whose names hold a space and `#` (`src/a b/#x/`),
+//     for the board's addresses.
+//   mixed(out): 27 files in no module under `src/` and `lib/`, and a module `m` under
+//     `src/modules/m/`, for the board's search marks.
 // Each is a fresh git repo with one commit. Deterministic: the same arguments give the same repo.
 const fs = require('fs');
 const path = require('path');
@@ -177,4 +181,34 @@ function shapes(out) {
   return files.size;
 }
 
-module.exports = { modules, shapes };
+function odd(out) {
+  const write = writer(out);
+  const files = [];
+  for (let i = 0; i < 20; i++) files.push(`src/a b/#x/hash${i}.ts`);
+  for (let i = 0; i < 10; i++) files.push(`src/a b/y/why${i}.ts`);
+  files.push('src/main.ts', 'src/util.ts');
+  files.forEach((p, i) => {
+    const from = i ? `import { f${i - 1} } from '${rel(p, files[i - 1])}';
+` : '';
+    write(p, from + `
+/** Step ${i}. */
+export function f${i}(): number {
+  return ${i ? 'f' + (i - 1) + '() + ' : ''}1;
+}
+`);
+  });
+  commit(out);
+  return files.length;
+}
+
+function mixed(out) {
+  const write = writer(out);
+  for (let i = 0; i < 15; i++) write(`src/srcfile${i}.ts`, `export const s${i} = ${i};\n`);
+  for (let i = 0; i < 12; i++) write(`lib/libfile${i}.ts`, `export const l${i} = ${i};\n`);
+  write('src/modules/m/manifest.ts', `export default { kind: 'domain', requires: [] };\n`);
+  write('src/modules/m/special.ts', `export function specialThing(): number {\n  return 1;\n}\n`);
+  commit(out);
+  return 29;
+}
+
+module.exports = { modules, shapes, odd, mixed };

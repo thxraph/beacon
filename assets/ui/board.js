@@ -1,0 +1,488 @@
+'use strict';
+// The Graph tab's board (decision 0080): one level of `graph.board` as cards in three columns,
+// Used by · Inside · Uses, drawn as inline SVG in the 2D drawing's canvas, beside the same
+// content as lists. graph.js calls beaconBoard once with its helpers and draws a level with
+// `show`. The layout is hand-written and deterministic: the same answer gives the same drawing.
+// Every value goes into the page as text. See docs/ui.md#board.
+
+// An editor's link to a line of a file (decision 0080): `<scheme>://file/<path>:<line>`, the
+// worktree joined with the repo-relative path, `/` only, each segment percent-encoded (a
+// Windows drive's `D:` kept), no doubled `/` after a Linux root; `idea://open?file=…&line=…`.
+// Only the fixed schemes, so a link is never a web or `file:` link; null for `none` or another.
+const BOARD_EDITORS = ['vscode', 'cursor', 'zed', 'idea', 'none'];
+function boardEditorLink(editor, worktree, path, line) {
+  if (!BOARD_EDITORS.includes(editor) || editor === 'none') return null;
+  const full = String(worktree).replace(/\\/g, '/').replace(/\/+$/, '') + '/' + String(path).replace(/\\/g, '/').replace(/^\/+/, '');
+  const n = Math.max(1, Math.floor(Number(line)) || 1);
+  if (editor === 'idea') return 'idea://open?file=' + encodeURIComponent(full) + '&line=' + n;
+  const encoded = full.split('/').map((s, i) => (i === 0 && /^[A-Za-z]:$/.test(s) ? s : encodeURIComponent(s))).join('/');
+  return editor + '://file' + (encoded.startsWith('/') ? '' : '/') + encoded + ':' + n;
+}
+
+window.beaconBoard = function (h) {
+  const { el, sv, svTitle, num, plural, clip, range, mean, canvas, listSection, side, pinCard, columns, drawing, wide, panel, sentence,
+    barButtons, readOnly, editor } = h;
+
+  // Fixed sizes: a card, a pill, the gaps between layers, cards, pills and the three bands.
+  const CW = 260, CH = 96, GX = 64, GY = 18, PW = 200, PH = 30, PG = 8, BAND = 96, HEAD = 34;
+  // Shown or hidden for every level, in memory: the change tags, and every line between cards.
+  let tags = true, allLines = false;
+  // The level drawn now: its search hook and Enter in the search box (graph.js asks it).
+  let current = null;
+
+  const tail = (s, n) => (s.length > n ? '…' + s.slice(s.length - n + 1) : s);
+  const KIND_WORD = { module: 'Module', folder: 'Folder', code: 'File', test: 'Test file', symbol: 'Symbol', more: 'More' };
+  const CHANGE_WORD = { added: 'New', modified: 'Changed' };
+  // The text copied for the agent (9.4): a target `read` or `locate` takes, or plain words.
+  function copyText(card) {
+    if (card.kind === 'code' || card.kind === 'test') return card.path;
+    if (card.kind === 'symbol') return card.path + '#' + card.label;
+    if (card.kind === 'folder') return card.path ? card.path : null;
+    if (card.kind === 'module') return card.open && card.open.module !== undefined ? 'module ' + card.label : null;
+    return null;
+  }
+  // A kind's icon, 14 px, drawn at (x, y).
+  const ICONS = {
+    module: 'M2 4.5 L7 2 L12 4.5 V9.5 L7 12 L2 9.5 Z M2 4.5 L7 7 L12 4.5 M7 7 V12',
+    folder: 'M1.5 3 H5.5 L7 4.5 H12.5 V11.5 H1.5 Z',
+    code: 'M3 1.5 H8.5 L11 4 V12.5 H3 Z M5 7 H9 M5 9.5 H9',
+    test: 'M5 1.5 H9 M6 1.5 V5.5 L2.5 12 H11.5 L8 5.5 V1.5',
+    symbol: 'M5 2 Q3 2 3 4 V6 Q3 7 2 7 Q3 7 3 8 V10 Q3 12 5 12 M9 2 Q11 2 11 4 V6 Q11 7 12 7 Q11 7 11 8 V10 Q11 12 9 12',
+    more: 'M3 7 H3.5 M7 7 H7.5 M11 7 H11.5',
+  };
+  const icon = (kind, x, y) => sv('path', { class: 'bicon bi-' + kind, d: ICONS[kind] || ICONS.code, transform: 'translate(' + x + ',' + y + ')' });
+  // A line's width by its count: three widths.
+  const width = (n) => (n >= 10 ? 3.4 : n >= 3 ? 2.2 : 1.2);
+  // The footer's figures of a card.
+  const figures = (c) => [c.files !== null ? plural(c.files, 'file') : null, c.symbols !== null && c.kind !== 'symbol' ? plural(c.symbols, 'symbol') : null,
+    c.kind === 'symbol' && c.symbols ? plural(c.symbols, 'member') : null, plural(c.lines, 'line')].filter(Boolean).join(' · ');
+  const tagText = (c) => (c.change ? CHANGE_WORD[c.change] || c.change : c.changed ? num(c.changed) + ' changed' : null);
+
+  // ---- the layout: pure, from the answer alone ----
+  // Inside: the cards with a line between two of them layered by longest path, importer left
+  // (cycles broken by depth-first back edges, visiting in the answer's order, which is by path);
+  // in each layer ordered by the mean place of their neighbours, two sweeps down and up; the
+  // others in a grid strip under the layers. Pills stacked in their column in the order of the
+  // cards they join. Returns each card's and pill's top-left corner and the bounds.
+  function layout(v) {
+    const cards = v.inside, n = cards.length, at = new Map(cards.map((c, i) => [c.id, i]));
+    const pairs = v.links.filter((l) => at.has(l.from) && at.has(l.to) && l.from !== l.to).map((l) => [at.get(l.from), at.get(l.to)]);
+    const out = range(n).map(() => []);
+    for (const [a, b] of pairs) out[a].push(b);
+    for (const list of out) list.sort((x, y) => x - y);
+    const linked = range(n).filter((i) => out[i].length || pairs.some(([, b]) => b === i));
+    const state = new Uint8Array(n), back = new Set();
+    const dfs = (u) => {
+      state[u] = 1;
+      for (const w of out[u]) { if (state[w] === 1) back.add(u + ' ' + w); else if (!state[w]) dfs(w); }
+      state[u] = 2;
+    };
+    for (const i of linked) if (!state[i]) dfs(i);
+    const fwd = pairs.filter(([a, b]) => !back.has(a + ' ' + b));
+    // Longest path: in a topological order (Kahn's, smallest index first).
+    const indeg = new Array(n).fill(0), succ = range(n).map(() => []), pred = range(n).map(() => []);
+    for (const [a, b] of fwd) { succ[a].push(b); pred[b].push(a); indeg[b]++; }
+    const layer = new Array(n).fill(0), ready = linked.filter((i) => !indeg[i]);
+    while (ready.length) {
+      ready.sort((x, y) => x - y);
+      const u = ready.shift();
+      for (const w of succ[u]) { layer[w] = Math.max(layer[w], layer[u] + 1); if (!--indeg[w]) ready.push(w); }
+    }
+    let L = linked.length ? Math.max(...linked.map((i) => layer[i])) + 1 : 0;
+    // A chain deeper than the cards' room has its consecutive layers folded into columns of
+    // about equal size, so the board keeps about the canvas's shape; the order left to right
+    // stays the importers' first.
+    const C = Math.max(2, Math.round(Math.sqrt(linked.length * 0.45)));
+    if (L > C) {
+      const counts = range(L).map((l) => linked.filter((i) => layer[i] === l).length), col = [];
+      let before = 0;
+      for (let l = 0; l < L; l++) { col[l] = Math.min(C - 1, Math.floor((before + counts[l] / 2) * C / linked.length)); before += counts[l]; }
+      const used = [...new Set(col)];
+      for (const i of linked) layer[i] = used.indexOf(col[layer[i]]);
+      L = used.length;
+    }
+    const layers = range(L).map(() => []);
+    for (const i of linked) layers[layer[i]].push(i);
+    const rank = new Array(n).fill(0);
+    const ranks = (ls) => ls.forEach((v2, k) => { rank[v2] = k; });
+    layers.forEach(ranks);
+    const near = range(n).map(() => []);
+    for (const [a, b] of fwd) { near[a].push(b); near[b].push(a); }
+    for (let pass = 0; pass < 4; pass++) {
+      const down = pass % 2 === 0;
+      for (const l of down ? range(L) : range(L).reverse()) {
+        const ls = layers[l];
+        const bc = new Map(ls.map((v2) => {
+          const side = near[v2].filter((u) => (down ? layer[u] < l : layer[u] > l));
+          return [v2, side.length ? mean(side.map((u) => rank[u])) : rank[v2]];
+        }));
+        ls.sort((a, b) => bc.get(a) - bc.get(b) || rank[a] - rank[b] || a - b);
+        ranks(ls);
+      }
+    }
+    const pos = new Array(n);
+    const tallest = Math.max(0, ...layers.map((ls) => ls.length));
+    const x0 = PW + BAND;
+    layers.forEach((ls, l) => {
+      const top = (tallest - ls.length) * (CH + GY) / 2;
+      ls.forEach((i, k) => { pos[i] = { x: x0 + l * (CW + GX), y: HEAD + top + k * (CH + GY) }; });
+    });
+    const lone = range(n).filter((i) => !linked.includes(i));
+    const cols = Math.max(1, L, Math.min(6, Math.ceil(Math.sqrt(lone.length))));
+    const stripY = HEAD + (L ? tallest * (CH + GY) + 26 : 0);
+    lone.forEach((i, k) => { pos[i] = { x: x0 + (k % cols) * (CW + GX), y: stripY + Math.floor(k / cols) * (CH + GY) }; });
+    const innerW = Math.max(L, lone.length ? Math.min(cols, lone.length) : 0) * (CW + GX) - GX;
+    const xr = x0 + Math.max(CW, innerW) + BAND;
+    // The pills: each by the mean height of the cards it joins, without overlapping.
+    const cy = (i) => pos[i].y + CH / 2;
+    const pills = (list, side) => {
+      const bary = list.map((p) => {
+        const ys = v.links.filter((l) => (side === 0 ? l.from === p.id : l.to === p.id)).map((l) => at.get(side === 0 ? l.to : l.from)).filter((i) => i !== undefined).map(cy);
+        return ys.length ? mean(ys) : Infinity;
+      });
+      const order = range(list.length).sort((a, b) => bary[a] - bary[b] || a - b);
+      const out2 = new Array(list.length);
+      let bottom = HEAD - PG;
+      for (const k of order) {
+        const want = isFinite(bary[k]) ? bary[k] - PH / 2 : bottom + PG;
+        const y = Math.max(want, bottom + PG);
+        out2[k] = { x: side === 0 ? 0 : xr, y: y };
+        bottom = y + PH;
+      }
+      return { pos: out2, bottom: bottom, order: order };
+    };
+    const left = pills(v.used_by, 0), right = pills(v.uses, 1);
+    const bottom = Math.max(HEAD + CH, ...pos.map((p) => p.y + CH), left.bottom + (v.used_by_more ? 30 : 0), right.bottom + (v.uses_more ? 30 : 0));
+    // The order Enter in the search box goes through: layer by layer, then the strip.
+    const order = layers.flat().concat(lone);
+    return { cards: pos, used_by: left, uses: right, x0: x0, xr: xr, innerW: Math.max(CW, innerW), strip: lone.length && L ? stripY - 12 : null, lone: lone.length, bottom: bottom, order: order };
+  }
+
+  // A line from (x1, y1) leaving right to (x2, y2) arriving from the left: square corners with
+  // rounded bends; one that runs right to left goes round under both ends.
+  function route(x1, y1, x2, y2, under) {
+    const r = 8;
+    // Two cards of one column: out of the right side and back into it, round a bend to the right.
+    if (Math.abs(x2 - x1 + CW + 2) < 1) {
+      const x = x1 + 22, s = y2 > y1 ? 1 : -1, rr = Math.min(r, Math.abs(y2 - y1) / 2);
+      return { d: 'M' + x1 + ',' + y1 + ' H' + (x - rr) + ' Q' + x + ',' + y1 + ' ' + x + ',' + (y1 + s * rr) + ' V' + (y2 - s * rr) +
+        ' Q' + x + ',' + y2 + ' ' + (x - rr) + ',' + y2 + ' H' + (x1 + 2), bx: x, by: (y1 + y2) / 2 };
+    }
+    if (x2 - x1 >= 2 * r + 12) {
+      if (Math.abs(y2 - y1) < 1) return { d: 'M' + x1 + ',' + y1 + ' H' + x2, bx: (x1 + x2) / 2, by: y1 };
+      const mx = Math.round((x1 + x2) / 2), s = y2 > y1 ? 1 : -1, rr = Math.min(r, Math.abs(y2 - y1) / 2);
+      return { d: 'M' + x1 + ',' + y1 + ' H' + (mx - rr) + ' Q' + mx + ',' + y1 + ' ' + mx + ',' + (y1 + s * rr) + ' V' + (y2 - s * rr) +
+        ' Q' + mx + ',' + y2 + ' ' + (mx + rr) + ',' + y2 + ' H' + x2, bx: mx, by: (y1 + y2) / 2 };
+    }
+    const d = 18, lane = under;
+    return { d: 'M' + x1 + ',' + y1 + ' H' + (x1 + d - r) + ' Q' + (x1 + d) + ',' + y1 + ' ' + (x1 + d) + ',' + (y1 + r) + ' V' + (lane - r) +
+      ' Q' + (x1 + d) + ',' + lane + ' ' + (x1 + d - r) + ',' + lane + ' H' + (x2 - d + r) + ' Q' + (x2 - d) + ',' + lane + ' ' + (x2 - d) + ',' + (lane - r) +
+      ' V' + (y2 + (y2 < lane ? r : -r)) + ' Q' + (x2 - d) + ',' + y2 + ' ' + (x2 - d + r) + ',' + y2 + ' H' + x2, bx: (x1 + x2) / 2, by: lane };
+  }
+
+  // ---- one level ----
+  // `ctx`: {repo, body, goBoard(open, how), goSymbol(target), up(), find()}; `v` the answer.
+  function show(ctx, v) {
+    const cards = v.inside, byId = new Map(cards.map((c, i) => [c.id, i]));
+    const pillsOf = { used_by: v.used_by, uses: v.uses };
+    const what = { repo: 'Repo', module: 'Module', folder: 'Folder', file: 'File' }[v.level] || 'Level';
+    current = null;
+    if (!cards.length && !v.used_by.length && !v.uses.length) {
+      ctx.body.replaceChildren(wide(panel(v.title, null, sentence(v.level === 'file' ? 'This file has no symbols Beacon indexes.' :
+        v.level === 'repo' ? 'This repo has no code or test files Beacon indexes yet.' : 'Nothing here: no code or test files.'))));
+      return;
+    }
+    const lay = layout(v);
+    const c = canvas('Board of ' + v.title + ': ' + plural(cards.length, 'card') + ', what imports into them on the left and what they import on the right; the lists beside it have the same content');
+    c.node.classList.remove('is3d');
+    c.svg.classList.add('board');
+    const detail = el('div', {}), copyBox = el('div', { class: 'bcopybox' });
+    const changedSum = () => {
+      const ch = v.changed, n = ch.added + ch.modified + ch.deleted;
+      return n ? el('p', { class: 'bchanged', text: 'Changed against HEAD: ' + [ch.modified ? num(ch.modified) + ' modified' : null, ch.added ? num(ch.added) + ' added' : null,
+        ch.deleted ? num(ch.deleted) + ' deleted' : null].filter(Boolean).join(', ') }) : null;
+    };
+    const levelCard = () => pinCard(what, v.title, v.doc ? el('p', { class: 'bdoc', text: v.doc }) : null, el('p', { class: 'secondary', text: v.defines }), changedSum(),
+      editorRow(v.level === 'file' ? v.file : null, 1));
+    // An editor's link for a file or symbol (2.7): this machine only, by the Settings choice.
+    function editorRow(path, line) {
+      if (!path || readOnly()) return null;
+      const href = boardEditorLink(editor(), v.worktree, path, line);
+      return href ? el('div', { class: 'row' }, el('a', { class: 'btn beditor', href: href, text: 'Open in editor', title: href })) : null;
+    }
+    // Copy for the agent (9.4): the clipboard in a secure context (127.0.0.1), else a selected field.
+    function copy(text, box) {
+      const field = () => {
+        const f = el('input', { type: 'text', class: 'bcopyfield', value: text, readonly: true, 'aria-label': 'Text to copy for the agent', spellcheck: 'false' });
+        box.replaceChildren(el('p', { class: 'small muted', text: 'Copy this by hand:' }), f);
+        f.focus();
+        f.select();
+      };
+      if (window.isSecureContext && navigator.clipboard) {
+        navigator.clipboard.writeText(text).then(() => box.replaceChildren(el('p', { class: 'small muted', text: 'Copied: ' + text })), field);
+      } else field();
+    }
+    const copyButton = (text) => (text ? el('button', { type: 'button', class: 'bcopy-btn', text: '⧉ Copy for the agent', title: 'Copy ' + text,
+      onclick: () => copy(text, copyBox) }) : null);
+    // The chosen card's details at the top of the column.
+    function details(i) {
+      const card = cards[i];
+      copyBox.replaceChildren();
+      if (card.kind === 'more') {
+        detail.replaceChildren(pinCard('More', card.label, el('p', { class: 'secondary', text: card.defines })),
+          listSection(c, { title: 'Folded', none: 'Nothing.', items: v.folded.map((f) => ({ text: f.label, meta: KIND_WORD[f.kind] || f.kind,
+            go: f.open ? () => ctx.goBoard(f.open) : null })) }));
+        return;
+      }
+      const goIn = card.open ? () => ctx.goBoard(card.open) : card.kind === 'symbol' ? () => ctx.goSymbol(card.target) : null;
+      const front = card.front && card.front.length ? el('p', { class: 'bfront-line' }, el('span', { class: 'label', text: 'Front door' }), ' ',
+        card.front.map((f) => f.name + ' (' + num(f.uses) + ')').join(', ')) : null;
+      detail.replaceChildren(pinCard(KIND_WORD[card.kind] || card.kind, card.label,
+        card.path || card.sub ? el('p', { class: 'path', text: card.kind === 'symbol' ? card.path + ':' + card.line : card.path || card.sub }) : null,
+        card.doc ? el('p', { class: 'bdoc', text: card.doc }) : null,
+        el('p', { class: 'secondary', text: card.defines }),
+        el('p', { class: 'facts', text: figures(card) + (tagText(card) ? ' · ' + tagText(card) : '') }),
+        front,
+        el('div', { class: 'row' }, goIn ? el('button', { type: 'button', class: 'primary', text: card.kind === 'symbol' ? 'Open symbol' : 'Go in', onclick: goIn }) : null,
+          copyButton(copyText(card))),
+        editorRow(card.kind === 'code' || card.kind === 'test' || card.kind === 'symbol' ? card.path : null, card.line || 1),
+        copyBox));
+    }
+
+    const legend = [el('span', { class: 'gmeta', text: 'Lines: imports, importer to imported; three widths by count' }),
+      el('span', { class: 'btag-key' }, el('span', { class: 'btag', text: 'Changed' }), ' against HEAD')];
+    const help = 'Cards in the middle are what this level holds; pills on the left import into them, pills on the right are imported by them. ' +
+      'A line joins two cards an import joins; between cards only those of the card under the pointer or chosen are drawn, unless Lines is on. ' +
+      'A click chooses a card, a double click or Enter goes in, Backspace goes up; Escape or a click on the empty board clears the choice. ' +
+      'Drag to pan, the wheel zooms; the arrow keys move between cards, 0 fits, F fills the window, / searches.';
+    const drawn = drawing(c, legend, help);
+    columns(ctx.body, drawn, side([detail],
+      listSection(c, { title: 'Inside', sorts: [['As drawn', null], h.BY_NAME], none: 'Nothing.',
+        items: lay.order.concat(range(cards.length).filter((i) => !lay.order.includes(i))).map((i) => ({ key: 'b:' + cards[i].id, text: cards[i].label,
+          meta: (KIND_WORD[cards[i].kind] || cards[i].kind) + ' · ' + figures(cards[i]) + (tagText(cards[i]) ? ' · ' + tagText(cards[i]) : ''), go: () => choose(i) })) }),
+      listSection(c, { title: 'Used by', none: 'Nothing here imports into it.', total: v.used_by.length + v.used_by_more, what: 'importers',
+        items: v.used_by.map((p) => ({ key: 'b:' + p.id, text: p.label, meta: plural(p.count, 'import') + ' into it', go: p.open ? () => ctx.goBoard(p.open) : null })) }),
+      listSection(c, { title: 'Uses', none: 'It imports nothing here.', total: v.uses.length + v.uses_more, what: 'imports',
+        items: v.uses.map((p) => ({ key: 'b:' + p.id, text: p.label, meta: plural(p.count, 'import') + ' from it', go: p.open ? () => ctx.goBoard(p.open) : null })) })));
+    const bLines = el('button', { type: 'button', text: 'Lines', title: 'Draw every line between cards, not only those of the card under the pointer or chosen' });
+    const bTags = el('button', { type: 'button', text: 'Changed', title: 'Show what changed against HEAD on the cards' });
+    const apply = () => {
+      bLines.setAttribute('aria-pressed', String(allLines));
+      bTags.setAttribute('aria-pressed', String(tags));
+      c.svg.classList.toggle('lines-all', allLines);
+      c.svg.classList.toggle('no-tags', !tags);
+    };
+    bLines.addEventListener('click', () => { allLines = !allLines; apply(); });
+    bTags.addEventListener('click', () => { tags = !tags; apply(); });
+    barButtons(c, drawn, [bTags, bLines]);
+    apply();
+
+    // ---- drawing ----
+    let cardEls = [], pillEls = { used_by: [], uses: [] }, lineEls = [], labelsLayer = null, chosen = -1, hovered = -1, hits = null;
+    // Each line: its ends (card indexes, or pill ids) and its element.
+    function draw() {
+      const parts = [], lines = [], cardsG = [];
+      cardEls = []; pillEls = { used_by: [], uses: [] }; lineEls = [];
+      const pillAt = (side, id) => { const list = pillsOf[side], k = list.findIndex((p) => p.id === id); return k < 0 ? null : lay[side].pos[k]; };
+      // The three headings.
+      parts.push(sv('text', { class: 'bhead', x: 0, y: 14 }, 'USED BY'), sv('text', { class: 'bhead', x: lay.x0, y: 14 }, clip('INSIDE ' + v.title.toUpperCase(), 60)),
+        sv('text', { class: 'bhead', x: lay.xr, y: 14 }, 'USES'));
+      if (!v.used_by.length) parts.push(sv('text', { class: 'dim', x: 0, y: HEAD + 14 }, v.level === 'repo' ? '—' : 'nothing imports into it'));
+      if (!v.uses.length) parts.push(sv('text', { class: 'dim', x: lay.xr, y: HEAD + 14 }, v.level === 'repo' ? '—' : 'it imports nothing here'));
+      if (!cards.length) parts.push(sv('text', { class: 'dim', x: lay.x0, y: HEAD + 14 }, v.level === 'file' ? 'no symbols Beacon indexes' : 'no code or test files'));
+      if (lay.strip !== null) parts.push(sv('text', { class: 'dim', x: lay.x0, y: lay.strip }, 'no line to another card (' + lay.lone + ')'));
+      const under = lay.bottom + 14;
+      for (const l of v.links) {
+        let a, b, inner = false, ends = [];
+        const fc = byId.get(l.from), tc = byId.get(l.to);
+        if (fc !== undefined && tc !== undefined) {
+          inner = true; ends = [fc, tc];
+          a = { x: lay.cards[fc].x + CW, y: lay.cards[fc].y + CH / 2 }; b = { x: lay.cards[tc].x, y: lay.cards[tc].y + CH / 2 };
+        } else if (fc !== undefined) {
+          const p = pillAt('uses', l.to); if (!p) continue;
+          ends = [fc, 'uses:' + l.to];
+          a = { x: lay.cards[fc].x + CW, y: lay.cards[fc].y + CH / 2 }; b = { x: p.x, y: p.y + PH / 2 };
+        } else {
+          const p = pillAt('used_by', l.from); if (!p || tc === undefined) continue;
+          ends = ['used_by:' + l.from, tc];
+          a = { x: p.x + PW, y: p.y + PH / 2 }; b = { x: lay.cards[tc].x, y: lay.cards[tc].y + CH / 2 };
+        }
+        const r = route(a.x, a.y, b.x - 2, b.y, under);
+        const name = (e) => (typeof e === 'number' ? cards[e].label : (e.startsWith('uses:') ? v.uses : v.used_by).find((p) => 'uses:' + p.id === e || 'used_by:' + p.id === e).label);
+        const words = name(ends[0]) + ' imports ' + name(ends[1]) + ': ' + plural(l.count, 'import');
+        const path = sv('path', { class: 'edge bline' + (inner ? ' binner' : ''), d: r.d, 'stroke-width': width(l.count).toFixed(1) });
+        const hit = sv('path', { class: 'bhitline', d: r.d }, svTitle(words));
+        const g = sv('g', { class: 'blink' + (inner ? ' binner' : ''), 'data-from': l.from, 'data-to': l.to }, path, hit);
+        lineEls.push({ g: g, ends: ends, count: l.count, bx: r.bx, by: r.by });
+        lines.push(g);
+      }
+      // The cards.
+      cards.forEach((card, i) => {
+        const p = lay.cards[i];
+        const g = sv('g', { class: 'node bcard k-' + card.kind, transform: 'translate(' + p.x + ',' + p.y + ')', 'data-id': card.id },
+          svTitle(card.label + (card.path ? '\n' + card.path : '') + '\n' + (card.doc || card.defines) + '\n' + figures(card)),
+          sv('rect', { class: 'shape', width: CW, height: CH }),
+          sv('rect', { class: 'bring', x: -3, y: -3, width: CW + 6, height: CH + 6 }),
+          icon(card.kind, 10, 10),
+          sv('text', { class: 'btitle', x: 30, y: 21 }, tail(card.label, 27)),
+          card.sub ? sv('text', { class: 'bsub', x: 30, y: 36 }, tail(card.sub, 30)) : null,
+          sv('text', { class: 'bdesc' + (card.doc ? ' isdoc' : ''), x: 10, y: 55 }, clip(card.doc || card.defines, 37)),
+          sv('text', { class: 'bfoot', x: 10, y: CH - 9 }, clip(figures(card), 30)),
+          sv('text', { class: 'bmatch', x: 10, y: CH - 9 }, ''));
+        // The front door: up to three chips.
+        let cx = 10;
+        for (const f of card.front || []) {
+          const t = clip(f.name, 16) + ' ' + num(f.uses), w = t.length * 6.2 + 10;
+          if (cx + w > CW - 10) break;
+          g.append(sv('g', { class: 'bchip', transform: 'translate(' + cx + ',63)' }, svTitle(f.name + ': ' + plural(f.uses, 'use') + ' from outside'),
+            sv('rect', { width: w.toFixed(1), height: 15 }), sv('text', { x: 5, y: 11 }, t)));
+          cx += w + 5;
+        }
+        const tag = tagText(card);
+        if (tag) {
+          const w = tag.length * 6 + 10;
+          g.append(sv('g', { class: 'btag-g', transform: 'translate(' + (CW - 10 - w).toFixed(1) + ',' + (CH - 21) + ')' }, sv('rect', { width: w.toFixed(1), height: 15 }),
+            sv('text', { x: 5, y: 11 }, tag)));
+        }
+        const text = copyText(card);
+        if (text) {
+          const b = sv('g', { class: 'bcopy', transform: 'translate(' + (CW - 26) + ',6)', 'aria-hidden': 'true' }, svTitle('Copy for the agent: ' + text),
+            sv('rect', { width: 20, height: 20 }), sv('text', { x: 10, y: 14, 'text-anchor': 'middle' }, '⧉'));
+          b.addEventListener('click', (e) => { e.stopPropagation(); choose(i); copy(text, copyBox); });
+          b.addEventListener('dblclick', (e) => e.stopPropagation());
+          g.append(b);
+        }
+        const goIn = card.open ? () => ctx.goBoard(card.open) : card.kind === 'symbol' ? () => ctx.goSymbol(card.target) : () => choose(i);
+        c.interactive(g, (KIND_WORD[card.kind] || card.kind) + ' ' + card.label + ', ' + (card.doc || card.defines) + ', ' + figures(card) + (tag ? ', ' + tag : ''),
+          () => choose(i), goIn, 'b:' + card.id);
+        g.addEventListener('mouseenter', () => { hovered = i; lit(); });
+        g.addEventListener('mouseleave', () => { if (hovered === i) { hovered = -1; lit(); } });
+        cardEls.push(g);
+        cardsG.push(g);
+      });
+      // The pills.
+      const pillGs = [];
+      for (const side of ['used_by', 'uses']) {
+        pillsOf[side].forEach((p, k) => {
+          const at = lay[side].pos[k];
+          const g = sv('g', { class: 'node bpill k-' + p.kind, transform: 'translate(' + at.x + ',' + at.y.toFixed(1) + ')', 'data-id': p.id },
+            svTitle(p.label + ': ' + plural(p.count, 'import') + (side === 'used_by' ? ' into it' : ' from it')),
+            sv('rect', { class: 'shape', width: PW, height: PH }), icon(p.kind, 8, 8),
+            sv('text', { class: 'bplabel', x: 28, y: 19 }, tail(p.label, 19)), sv('text', { class: 'bpcount', x: PW - 10, y: 19, 'text-anchor': 'end' }, num(p.count)));
+          const go = p.open ? () => ctx.goBoard(p.open) : () => {};
+          c.interactive(g, (side === 'used_by' ? 'imports into it: ' : 'imported by it: ') + p.label + ', ' + plural(p.count, 'import'), go, go, 'b:' + p.id);
+          pillEls[side].push(g);
+          pillGs.push(g);
+        });
+        const more = side === 'used_by' ? v.used_by_more : v.uses_more;
+        if (more) parts.push(sv('text', { class: 'dim', x: side === 'used_by' ? 0 : lay.xr, y: lay[side].bottom + 20 }, '+' + num(more) + ' more'));
+      }
+      labelsLayer = sv('g', { class: 'bcounts', 'aria-hidden': 'true' });
+      c.layer.append(sv('g', {}, parts), sv('g', {}, lines), sv('g', {}, cardsG, pillGs), labelsLayer);
+      c.setBounds(-16, -8, lay.xr + PW + 16, under + 20);
+      c.fit(false, 0.95, 1);
+      lit();
+      if (hits) mark(hits);
+    }
+
+    // What is lit: the lines of the hovered or chosen card (all with Lines); with a choice, the
+    // cards and pills without a line to it dimmed, its pills bordered, its lines' counts shown.
+    function lit() {
+      const focus = chosen >= 0 ? chosen : hovered;
+      const touches = (line, i) => line.ends.includes(i);
+      for (const line of lineEls) line.g.classList.toggle('on', focus >= 0 && touches(line, focus));
+      c.svg.classList.toggle('bsel', chosen >= 0);
+      if (labelsLayer) labelsLayer.replaceChildren();
+      const linked = new Set();
+      if (chosen >= 0) {
+        linked.add(chosen);
+        for (const line of lineEls) {
+          if (!touches(line, chosen)) continue;
+          for (const e of line.ends) linked.add(e);
+          const t = num(line.count), w = t.length * 6.5 + 8;
+          labelsLayer.append(sv('g', { transform: 'translate(' + (line.bx - w / 2).toFixed(1) + ',' + (line.by - 8).toFixed(1) + ')' },
+            sv('rect', { width: w.toFixed(1), height: 16 }), sv('text', { x: (w / 2).toFixed(1), y: 12, 'text-anchor': 'middle' }, t)));
+        }
+      }
+      cardEls.forEach((g, i) => { g.classList.toggle('dim', chosen >= 0 && !linked.has(i)); g.classList.toggle('chosen', i === chosen); });
+      for (const side of ['used_by', 'uses']) {
+        pillEls[side].forEach((g, k) => {
+          const on = linked.has(side + ':' + pillsOf[side][k].id);
+          g.classList.toggle('dim', chosen >= 0 && !on);
+          g.classList.toggle('linked', chosen >= 0 && on);
+        });
+      }
+    }
+    function choose(i) {
+      chosen = i;
+      lit();
+      details(i);
+    }
+    function clear() {
+      if (chosen < 0) return;
+      chosen = -1;
+      lit();
+      copyBox.replaceChildren();
+      detail.replaceChildren(levelCard());
+    }
+    // Search lights the board (9.3): the answer's file paths matched to the cards.
+    function mark(r) {
+      hits = r;
+      const paths = r ? r.files.map((f) => ({ path: f.path, module: f.module })).concat(r.symbols.map((s) => ({ path: s.path, module: s.module }))) : [];
+      cards.forEach((card, i) => {
+        const g = cardEls[i];
+        if (!g) return;
+        let n = 0;
+        if (card.kind === 'code' || card.kind === 'test') n = paths.some((p) => p.path === card.path) ? 1 : 0;
+        else if (card.kind === 'symbol') n = r ? r.symbols.filter((s) => s.path === card.path && s.start >= card.start && s.start <= card.end).length : 0;
+        else if (card.kind === 'module' && card.open && card.open.module !== undefined) n = paths.filter((p) => p.module === card.label).length;
+        else if (card.kind === 'folder') {
+          const prefix = card.path === null ? null : card.path, direct = card.open && card.open.direct;
+          const mod = card.open ? card.open.module : undefined;
+          // A folder of the files in no module holds no module's file, whatever its path.
+          n = paths.filter((p) => (prefix === null ? p.module === null : p.path.startsWith(prefix) && (mod === undefined ? !v.with_modules || p.module === null : p.module === mod) &&
+            !(direct && p.path.slice(prefix.length).includes('/')))).length;
+        }
+        const ring = n > 0 && (card.kind === 'code' || card.kind === 'test' || card.kind === 'symbol');
+        g.classList.toggle('hit', ring);
+        const m = g.querySelector('.bmatch');
+        m.textContent = n > 0 && !ring ? num(n) + (n === 1 ? ' match' : ' matches') + ' inside' : '';
+        g.classList.toggle('matches', n > 0 && !ring);
+      });
+    }
+    current = {
+      results(r) { mark(r); },
+      // Enter in the search box: into the first card with a hit, in layout order.
+      enter() {
+        if (!hits) return false;
+        const i = lay.order.concat(range(cards.length)).find((k) => cardEls[k] && (cardEls[k].classList.contains('hit') || cardEls[k].classList.contains('matches')));
+        if (i === undefined) return false;
+        const card = cards[i];
+        if (card.open) ctx.goBoard(card.open, 'search');
+        else if (card.kind === 'symbol') ctx.goSymbol(card.target);
+        else return false;
+        return true;
+      },
+      owner: c.node,
+    };
+    c.svg.addEventListener('click', (e) => { if (!e.target.closest('.bcard, .bpill')) clear(); });
+    c.svg.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'Escape') { if (chosen >= 0) { e.preventDefault(); clear(); } }
+      else if (e.key === 'Backspace') { e.preventDefault(); ctx.up(); }
+      else if (e.key === '0') { e.preventDefault(); c.fit(false, 0.95, 1); }
+    });
+    ctx.body.addEventListener('keydown', (e) => {
+      if (e.key !== '/' || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('input, select, textarea')) return;
+      e.preventDefault();
+      ctx.find();
+    });
+    detail.replaceChildren(levelCard());
+    c.paint(draw, true);
+    c.followSize();
+  }
+
+  return { show: show, current: () => (current && current.owner.isConnected ? current : null), layout: layout };
+};
+window.beaconBoard.editorLink = boardEditorLink;
+window.beaconBoard.EDITORS = BOARD_EDITORS;

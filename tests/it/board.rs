@@ -1,0 +1,705 @@
+//! The card map's `graph.board` (decision 0080): each level, the grouping and its limits, the
+//! descriptions, the front door, what changed against `HEAD`, the errors and empty states, and
+//! the command's text and JSON. Everything runs on throwaway git repos with synthetic code.
+
+use crate::common;
+
+use beacon::ops::Ops;
+use common::{Guard, git, stdout, write};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A fresh folder holding `repo/` (with `files` committed) and `home/`, with `profile` as the
+/// repo's home profile when given.
+fn setup(name: &str, files: &[(String, String)], profile: Option<&str>) -> (PathBuf, PathBuf) {
+    let (dir, repo) = common::repo("board", name);
+    for (path, content) in files {
+        write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    if let Some(p) = profile {
+        write(&home, "profiles/repo.toml", p);
+    }
+    (repo, home)
+}
+
+fn owned(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .map(|(p, c)| (p.to_string(), c.to_string()))
+        .collect()
+}
+
+const MANIFEST_PROFILE: &str = "[modules]\nadapter = \"manifest\"\nroots = [\"src/*\"]\n";
+
+/// Three modules by the manifest adapter (`shop` and `admin` import `core`), a test, and a file
+/// in no module that imports `shop`.
+fn modules_project() -> Vec<(String, String)> {
+    owned(&[
+        (
+            "src/core/manifest.ts",
+            "/** Prices   and\n   totals. */\nexport default { kind: 'domain' };\n",
+        ),
+        (
+            "src/core/price.ts",
+            "/** The price of n items. */\nexport function price(n: number): number {\n  return n;\n}\n\
+             export function unused(): number {\n  return 0;\n}\n",
+        ),
+        ("src/core/index.ts", "export * from './price';\n"),
+        (
+            "src/shop/manifest.ts",
+            "export default { kind: 'feature', requires: ['core'] };\n",
+        ),
+        (
+            "src/shop/cart.ts",
+            "import { price } from '../core';\n\n/** A cart. */\nexport class Cart {\n  total(): number {\n    return price(2);\n  }\n  \
+             empty(): boolean {\n    return true;\n  }\n}\nexport function cartTotal(): number {\n  return new Cart().total();\n}\n",
+        ),
+        (
+            "src/shop/cart.test.ts",
+            "import { cartTotal } from './cart';\ntest('t', () => cartTotal());\n",
+        ),
+        (
+            "src/admin/manifest.ts",
+            "export default { kind: 'feature' };\n",
+        ),
+        (
+            "src/admin/report.ts",
+            "import { price } from '../core/price';\n\nexport const report = () => price(1);\n",
+        ),
+        (
+            "src/loose.ts",
+            "import { cartTotal } from './shop/cart';\nexport const loose = cartTotal();\n",
+        ),
+        ("README.md", "# Shop\n"),
+    ])
+}
+
+fn ask(ops: &Ops, root: &Path, mut params: Value) -> Value {
+    params["cwd"] = json!(root.to_string_lossy());
+    ops.handle("graph.board", params).unwrap()
+}
+
+fn ask_err(ops: &Ops, root: &Path, mut params: Value) -> String {
+    params["cwd"] = json!(root.to_string_lossy());
+    format!("{:#}", ops.handle("graph.board", params).unwrap_err())
+}
+
+/// The cards' labels, in the answer's order.
+fn labels(v: &Value) -> Vec<String> {
+    v["inside"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A card by its label.
+fn card<'v>(v: &'v Value, label: &str) -> &'v Value {
+    v["inside"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["label"] == json!(label))
+        .unwrap_or_else(|| panic!("no card {label} in {}", v["inside"]))
+}
+
+/// The links as `from label -> to label: count`, sorted.
+fn links(v: &Value) -> Vec<String> {
+    let mut names = std::collections::HashMap::new();
+    for key in ["inside", "used_by", "uses"] {
+        for x in v[key].as_array().unwrap() {
+            names.insert(
+                x["id"].as_str().unwrap().to_string(),
+                x["label"].as_str().unwrap().to_string(),
+            );
+        }
+    }
+    let mut out: Vec<String> = v["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            format!(
+                "{} -> {}: {}",
+                names[l["from"].as_str().unwrap()],
+                names[l["to"].as_str().unwrap()],
+                l["count"]
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Pills of a side as `label · count`.
+fn pills(v: &Value, side: &str) -> Vec<String> {
+    v[side]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| format!("{} · {}", p["label"].as_str().unwrap(), p["count"]))
+        .collect()
+}
+
+#[test]
+fn each_level_of_a_repo_with_modules() {
+    let (repo, home) = setup("levels", &modules_project(), Some(MANIFEST_PROFILE));
+    let ops = Ops::open(&home).unwrap();
+
+    // The repo: one card per module, then the files in no module.
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(v["level"], json!("repo"));
+    assert_eq!(v["defines"], json!("3 modules · 9 code and test files"));
+    assert_eq!(labels(&v), ["admin", "core", "shop", "(no module)"]);
+    let core = card(&v, "core");
+    assert_eq!(core["kind"], json!("module"));
+    assert_eq!(core["sub"], json!("domain"));
+    assert_eq!(core["open"], json!({"module": "core"}));
+    assert_eq!(core["doc"], json!("Prices and totals."));
+    assert_eq!(core["files"], json!(3));
+    assert_eq!(
+        core["defines"],
+        json!("3 files · largest: price.ts, manifest.ts")
+    );
+    assert_eq!(card(&v, "(no module)")["open"], json!({"folder": ""}));
+    assert_eq!(
+        links(&v),
+        [
+            "(no module) -> shop: 1",
+            "admin -> core: 1",
+            "shop -> core: 1"
+        ]
+    );
+    assert!(v["used_by"].as_array().unwrap().is_empty() && v["uses"] == json!([]));
+    // The front door: what is used from outside the card, most first; none unused.
+    assert_eq!(
+        card(&v, "core")["front"],
+        json!([{"name": "price", "uses": 2}])
+    );
+    assert_eq!(
+        card(&v, "shop")["front"],
+        json!([{"name": "cartTotal", "uses": 1}])
+    );
+
+    // A module: its files, what imports into it and what it imports.
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    assert_eq!(v["level"], json!("module"));
+    assert_eq!(v["title"], json!("shop"));
+    assert_eq!(v["module"], json!("shop"));
+    assert_eq!(labels(&v), ["cart.test.ts", "cart.ts", "manifest.ts"]);
+    let cart = card(&v, "cart.ts");
+    assert_eq!(cart["kind"], json!("code"));
+    assert_eq!(cart["sub"], json!("src/shop"));
+    assert_eq!(cart["open"], json!({"file": "src/shop/cart.ts"}));
+    assert_eq!(cart["path"], json!("src/shop/cart.ts"));
+    assert_eq!(cart["line"], json!(1));
+    // A file's doc: its first exported symbol's that has one; `defines` its largest symbols.
+    assert_eq!(cart["doc"], json!("A cart."));
+    assert_eq!(cart["defines"], json!("defines Cart, cartTotal"));
+    assert_eq!(card(&v, "cart.test.ts")["kind"], json!("test"));
+    assert_eq!(pills(&v, "used_by"), ["(no module) · 1"]);
+    assert_eq!(pills(&v, "uses"), ["core · 1"]);
+    assert_eq!(
+        links(&v),
+        [
+            "(no module) -> cart.ts: 1",
+            "cart.test.ts -> cart.ts: 1",
+            "cart.ts -> core: 1"
+        ]
+    );
+    assert_eq!(v["used_by"][0]["open"], json!({"folder": ""}));
+    assert_eq!(v["uses"][0]["open"], json!({"module": "core"}));
+    // The front door of a file counts uses from other files only: `total` is used by its own
+    // file's `cartTotal`.
+    assert_eq!(cart["front"], json!([{"name": "cartTotal", "uses": 2}]));
+
+    // The files in no module, as a folder level from the root.
+    let v = ask(&ops, &repo, json!({"folder": ""}));
+    assert_eq!(v["level"], json!("folder"));
+    assert_eq!(v["title"], json!("(no module)"));
+    assert_eq!(labels(&v), ["loose.ts"]);
+    assert_eq!(pills(&v, "uses"), ["shop · 1"]);
+
+    // A file: its top-level symbols, a class card holding its methods.
+    let v = ask(&ops, &repo, json!({"file": "src/shop/cart.ts"}));
+    assert_eq!(v["level"], json!("file"));
+    assert_eq!(v["title"], json!("src/shop/cart.ts"));
+    assert_eq!(v["module"], json!("shop"));
+    assert_eq!(v["doc"], json!("A cart."));
+    assert_eq!(labels(&v), ["Cart", "cartTotal"]);
+    let class = card(&v, "Cart");
+    assert_eq!(class["kind"], json!("symbol"));
+    assert_eq!(class["symbols"], json!(2));
+    assert_eq!(class["doc"], json!("A cart."));
+    assert_eq!(class["defines"], json!("class Cart"));
+    assert_eq!(class["line"], json!(4));
+    assert_eq!(class["target"], json!("src/shop/cart.ts:4-11#Cart"));
+    assert_eq!(class["open"], json!(null));
+    assert_eq!(
+        links(&v)
+            .iter()
+            .filter(|l| l.starts_with("cartTotal -> Cart"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        pills(&v, "used_by"),
+        ["src/loose.ts · 1", "src/shop/cart.test.ts · 1"]
+    );
+    // The barrel it imports, and the file defining what it uses through it.
+    assert_eq!(
+        pills(&v, "uses"),
+        ["src/core/index.ts · 1", "src/core/price.ts · 1"]
+    );
+    assert_eq!(v["used_by"][1]["kind"], json!("test"));
+}
+
+#[test]
+fn errors_and_empty_states() {
+    let (repo, home) = setup("errors", &modules_project(), Some(MANIFEST_PROFILE));
+    let ops = Ops::open(&home).unwrap();
+    assert_eq!(
+        ask_err(&ops, &repo, json!({"module": "nope"})),
+        "no module named nope; modules: admin, core, shop"
+    );
+    assert_eq!(
+        ask_err(&ops, &repo, json!({"module": "core", "folder": "src/shop"})),
+        "no code or test file under src/shop/ in module core"
+    );
+    assert_eq!(
+        ask_err(&ops, &repo, json!({"file": "src/none.ts"})),
+        format!(
+            "no file src/none.ts in {}",
+            beacon::git::discover(&repo).unwrap().root
+        )
+    );
+    assert_eq!(
+        ask_err(&ops, &repo, json!({"file": "README.md"})),
+        "README.md is a docs file; the board shows code and test files"
+    );
+
+    // An empty repo: nothing inside.
+    let (empty, home) = setup("empty", &owned(&[("README.md", "# Empty\n")]), None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &empty, json!({}));
+    assert_eq!(v["inside"], json!([]));
+    assert_eq!(v["defines"], json!("0 code and test files, by folder"));
+    assert_eq!(
+        beacon::graph::render("graph.board", &v),
+        "repo repo: 0 code and test files, by folder\nnothing inside: no code or test files"
+    );
+    assert_eq!(
+        ask_err(&ops, &empty, json!({"module": "core"})),
+        "this repo has no modules (no profile with a module adapter)"
+    );
+}
+
+/// A repo shaped like a Rust project with no module adapter: many files right in `src/`,
+/// three folders under it, and tests.
+fn rust_shaped() -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    for i in 0..20 {
+        files.push((
+            format!("src/part{i:02}.rs"),
+            format!("pub fn part{i}() {{}}\n"),
+        ));
+    }
+    for dir in ["index", "imports", "store"] {
+        for i in 0..3 {
+            files.push((
+                format!("src/{dir}/m{i}.rs"),
+                format!("pub fn {dir}{i}() {{}}\n"),
+            ));
+        }
+    }
+    for i in 0..6 {
+        files.push((format!("tests/it/t{i}.rs"), format!("fn t{i}() {{}}\n")));
+    }
+    files
+}
+
+#[test]
+fn a_repo_without_modules_groups_its_folders() {
+    let (repo, home) = setup("folders", &rust_shaped(), None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(v["defines"], json!("35 code and test files, by folder"));
+    // `src/` and `tests/`: the root's only folders; one card each.
+    assert_eq!(labels(&v), ["src/", "tests/"]);
+    let src = card(&v, "src/");
+    assert_eq!(src["open"], json!({"folder": "src"}));
+    assert_eq!(src["path"], json!("src/"));
+    assert_eq!(src["files"], json!(29));
+    // Inside src: its folders, and the files right in it as one card.
+    let v = ask(&ops, &repo, json!({"folder": "src"}));
+    assert_eq!(v["title"], json!("src/"));
+    assert_eq!(
+        labels(&v),
+        ["imports/", "index/", "store/", "(files in src)"]
+    );
+    let direct = card(&v, "(files in src)");
+    assert_eq!(direct["open"], json!({"folder": "src", "direct": true}));
+    assert_eq!(direct["files"], json!(20));
+    // That card's level: only the files right in src.
+    let v = ask(&ops, &repo, json!({"folder": "src", "direct": true}));
+    assert_eq!(v["title"], json!("(files in src)"));
+    assert_eq!(v["inside"].as_array().unwrap().len(), 20);
+    assert!(labels(&v).iter().all(|l| l.starts_with("part")));
+    // The tests folder: 6 files, one card each, all under one deeper folder.
+    let v = ask(&ops, &repo, json!({"folder": "tests"}));
+    assert_eq!(labels(&v).len(), 6);
+    assert_eq!(card(&v, "t0.rs")["sub"], json!("tests/it"));
+}
+
+#[test]
+fn single_child_folders_collapse_and_more_than_sixty_cards_fold() {
+    // 30 files under one chain of single folders: the cards are its 3 deepest folders.
+    let mut files = Vec::new();
+    for dir in ["x", "y", "z"] {
+        for i in 0..10 {
+            files.push((
+                format!("deep/chain/of/{dir}/f{i}.ts"),
+                format!("export const {dir}{i} = {i};\n"),
+            ));
+        }
+    }
+    let (repo, home) = setup("collapse", &files, None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(labels(&v), ["x/", "y/", "z/"]);
+    assert_eq!(card(&v, "x/")["sub"], json!("deep/chain/of/x/"));
+
+    // 70 folders of two files each; the files of `hub/` import one file of each of the first
+    // ten folders, so those ten and the hub are the most connected and stay.
+    let mut files = Vec::new();
+    for i in 0..70 {
+        for j in 0..2 {
+            files.push((
+                format!("src/d{i:02}/f{j}.ts"),
+                format!("export const d{i}f{j} = 1;\n"),
+            ));
+        }
+    }
+    let imports: String = (0..10)
+        .map(|i| format!("import {{ d{i}f0 }} from '../d{i:02}/f0';\n"))
+        .collect();
+    files.push(("src/hub/a.ts".into(), imports.clone()));
+    files.push(("src/hub/b.ts".into(), imports));
+    let (repo, home) = setup("fold", &files, None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({"folder": "src"}));
+    let inside = v["inside"].as_array().unwrap();
+    assert_eq!(inside.len(), 60);
+    assert_eq!(v["inside_more"], json!(12));
+    let more = inside.last().unwrap();
+    assert_eq!(more["kind"], json!("more"));
+    assert_eq!(more["label"], json!("12 more"));
+    assert_eq!(more["files"], json!(24));
+    let names = labels(&v);
+    for i in 0..10 {
+        assert!(names.contains(&format!("d{i:02}/")), "{names:?}");
+    }
+    assert!(names.contains(&"hub/".to_string()), "{names:?}");
+    // The least connected are folded, ties by path: the last folders by name.
+    let folded: Vec<&str> = v["folded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(folded.len(), 12);
+    assert_eq!(folded[0], "d58/");
+    assert_eq!(folded[11], "d69/");
+    assert_eq!(v["folded"][0]["open"], json!({"folder": "src/d58"}));
+}
+
+#[test]
+fn at_most_twelve_pills_a_side() {
+    // A file imported by 15 files of 15 folders: its folder's level has 15 sibling folders as
+    // pills, 12 shown, the most importing first.
+    let mut files = vec![(
+        "lib/core/base.ts".to_string(),
+        "export const base = 1;\n".to_string(),
+    )];
+    for i in 0..15 {
+        let n = if i < 3 { 2 } else { 1 };
+        for j in 0..n {
+            files.push((
+                format!("lib/u{i:02}/f{j}.ts"),
+                "import { base } from '../core/base';\nexport const x = base;\n".to_string(),
+            ));
+        }
+    }
+    let (repo, home) = setup("pills", &files, None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({"folder": "lib/core"}));
+    let used_by = pills(&v, "used_by");
+    assert_eq!(used_by.len(), 12);
+    assert_eq!(v["used_by_more"], json!(3));
+    assert_eq!(used_by[0], "lib/u00/ · 2");
+    assert_eq!(used_by[3], "lib/u03/ · 1");
+    // Links reach only the pills shown.
+    assert_eq!(v["links"].as_array().unwrap().len(), 12);
+    // At the file level, past 12 importing files the pills are their modules; in a repo
+    // without modules, the folders its repo level shows (audit 46 P2).
+    let v = ask(&ops, &repo, json!({"file": "lib/core/base.ts"}));
+    let used_by = pills(&v, "used_by");
+    assert_eq!(used_by.len(), 12);
+    assert_eq!(used_by[0], "lib/u00/ · 2");
+    assert_eq!(v["used_by_more"], json!(3));
+    assert_eq!(v["used_by"][0]["kind"], json!("folder"));
+    assert_eq!(v["used_by"][0]["open"], json!({"folder": "lib/u00"}));
+}
+
+#[test]
+fn what_changed_is_worked_out_on_every_request() {
+    let (repo, home) = setup("changes", &modules_project(), Some(MANIFEST_PROFILE));
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(
+        v["changed"],
+        json!({"added": 0, "modified": 0, "deleted": 0})
+    );
+    assert!(
+        v["inside"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["changed"].is_null())
+    );
+
+    // A commit, then `reset --soft`: the view is the same, HEAD is not.
+    write(
+        &repo,
+        "src/shop/cart.ts",
+        "import { price } from '../core';\n\n/** A cart. */\nexport class Cart {\n  total(): number {\n    return price(3);\n  }\n  \
+         empty(): boolean {\n    return true;\n  }\n}\nexport function cartTotal(): number {\n  return new Cart().total();\n}\n\
+         export function added(): number {\n  return 1;\n}\n",
+    );
+    write(&repo, "src/shop/extra.ts", "export const extra = 1;\n");
+    std::fs::remove_file(repo.join("src/admin/report.ts")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "two"]);
+    ops.handle("index", json!({"cwd": repo.to_string_lossy()}))
+        .unwrap();
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    assert_eq!(
+        v["changed"],
+        json!({"added": 0, "modified": 0, "deleted": 0})
+    );
+    git(&repo, &["reset", "-q", "--soft", "HEAD~1"]);
+    let v = ask(&ops, &repo, json!({}));
+    assert_eq!(
+        v["changed"],
+        json!({"added": 1, "modified": 1, "deleted": 1})
+    );
+    assert_eq!(card(&v, "shop")["changed"], json!(2));
+    // A deleted file counts in its module's card.
+    assert_eq!(card(&v, "admin")["changed"], json!(1));
+    assert_eq!(card(&v, "core")["changed"], json!(0));
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    assert_eq!(
+        v["changed"],
+        json!({"added": 1, "modified": 1, "deleted": 0})
+    );
+    assert_eq!(card(&v, "cart.ts")["change"], json!("modified"));
+    assert_eq!(card(&v, "extra.ts")["change"], json!("added"));
+    assert_eq!(card(&v, "manifest.ts")["change"], json!(null));
+    // The file level: which symbols changed or were added.
+    let v = ask(&ops, &repo, json!({"file": "src/shop/cart.ts"}));
+    assert_eq!(card(&v, "Cart")["change"], json!("modified"));
+    assert_eq!(card(&v, "cartTotal")["change"], json!(null));
+    assert_eq!(card(&v, "added")["change"], json!("added"));
+    // Back at the commit: nothing changed, from the same kept answers.
+    git(&repo, &["reset", "-q", "--soft", "HEAD@{1}"]);
+    let v = ask(&ops, &repo, json!({"module": "shop"}));
+    assert_eq!(card(&v, "cart.ts")["change"], json!(null));
+    assert_eq!(
+        v["changed"],
+        json!({"added": 0, "modified": 0, "deleted": 0})
+    );
+}
+
+#[test]
+fn a_symbol_written_as_a_literal_is_no_front_door_and_no_definition() {
+    let files = owned(&[
+        (
+            "src/keys.ts",
+            "export class Keys {\n  [\"secret\"]() {\n    return 1;\n  }\n}\nexport const plain = 1;\n",
+        ),
+        (
+            "src/use.ts",
+            "import { Keys, plain } from './keys';\nexport const k = new Keys()[\"secret\"]() + plain;\n",
+        ),
+    ]);
+    let (repo, home) = setup("literal", &files, None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({}));
+    let keys = card(&v, "keys.ts");
+    assert!(!keys.to_string().contains("secret"), "{keys}");
+}
+
+fn beacon(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .args(args)
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .env("BEACON_REFRESH_MS", "0")
+        .env("BEACON_UPDATE_URL", "off")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn the_command_prints_text_and_json() {
+    let (repo, home) = setup("cli", &modules_project(), Some(MANIFEST_PROFILE));
+    let _guard = Guard(home.clone());
+    let text = stdout(&beacon(
+        &repo,
+        &home,
+        &["graph", "board", "--module", "shop"],
+    ));
+    assert_eq!(
+        text,
+        "module shop: 3 files · largest: cart.ts, cart.test.ts
+inside (3):
+  cart.test.ts  (test, 0 symbols, 2 lines)
+    no symbols
+  cart.ts  (code, 4 symbols, 14 lines)
+    A cart.
+    front door: cartTotal (2)
+  manifest.ts  (code, 0 symbols, 1 line)
+    no symbols
+used by: (no module) · 1
+uses: core · 1
+links (3):
+  cart.test.ts -> cart.ts  1
+  cart.ts -> core  1
+  (no module) -> cart.ts  1
+"
+    );
+    let json: Value = serde_json::from_str(&stdout(&beacon(
+        &repo,
+        &home,
+        &["graph", "board", "--file", "src/shop/cart.ts", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(json["level"], json!("file"));
+    assert_eq!(labels(&json), ["Cart", "cartTotal"]);
+    let out = beacon(
+        &repo,
+        &home,
+        &["graph", "board", "--module", "core", "--file", "a.ts"],
+    );
+    assert!(!out.status.success());
+}
+
+#[test]
+fn a_file_with_more_than_sixty_symbols_folds_them_by_name() {
+    // 70 functions whose names run the other way from their lines, and a class with two
+    // methods; no uses, so the fold goes by name: the last names fold.
+    let mut text = String::new();
+    for i in (0..70).rev() {
+        text.push_str(&format!(
+            "export function s{i:02}(): number {{\n  return {i};\n}}\n"
+        ));
+    }
+    text.push_str("export class zz {\n  a(): number {\n    return 1;\n  }\n  b(): number {\n    return 2;\n  }\n}\n");
+    let (repo, home) = setup("symfold", &owned(&[("src/many.ts", &text)]), None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({"file": "src/many.ts"}));
+    assert_eq!(v["inside"].as_array().unwrap().len(), 60);
+    assert_eq!(v["inside_more"], json!(12));
+    let folded: Vec<&str> = v["folded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["label"].as_str().unwrap())
+        .collect();
+    let mut want: Vec<String> = (59..70).map(|i| format!("s{i}")).collect();
+    want.push("zz".to_string());
+    let mut got: Vec<String> = folded.iter().map(|s| s.to_string()).collect();
+    got.sort();
+    assert_eq!(got, want);
+    // A folded symbol carries its name, parent and lines (audit 46 WO-1).
+    let zz = v["folded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["label"] == json!("zz"))
+        .unwrap();
+    assert_eq!(zz["name"], json!("zz"));
+    assert_eq!(zz["parent"], json!(null));
+    assert!(zz["start"].is_u64() && zz["end"].is_u64(), "{zz}");
+    // The `N more` card counts the folded symbols and their members (WO-2).
+    let more = v["inside"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(more["label"], json!("12 more"));
+    assert_eq!(more["symbols"], json!(14));
+}
+
+#[test]
+fn the_files_at_the_root_of_no_module_and_the_repos_name() {
+    let mut files = modules_project();
+    for i in 0..24 {
+        files.push((
+            format!("loose/l{i:02}.ts"),
+            format!("export const l{i} = {i};\n"),
+        ));
+    }
+    files.push(("a.ts".into(), "export const a = 1;\n".into()));
+    files.push(("b.ts".into(), "export const b = 1;\n".into()));
+    let profile = format!("[repo]\nname = \"shopfront\"\n\n{MANIFEST_PROFILE}");
+    let (repo, home) = setup("rootfiles", &files, Some(&profile));
+    let ops = Ops::open(&home).unwrap();
+    // The repo level is titled with the repo's name, as the page's picker gives it (WO-4).
+    assert_eq!(ask(&ops, &repo, json!({}))["title"], json!("shopfront"));
+    let v = ask(&ops, &repo, json!({"folder": ""}));
+    assert_eq!(v["title"], json!("(no module)"));
+    assert_eq!(
+        card(&v, "(files at the root)")["open"],
+        json!({"folder": "", "direct": true})
+    );
+    // That card's level is titled as the card is (WO-3).
+    let v = ask(&ops, &repo, json!({"folder": "", "direct": true}));
+    assert_eq!(v["title"], json!("(files at the root)"));
+    assert_eq!(labels(&v), ["a.ts", "b.ts"]);
+}
+
+#[test]
+fn an_impl_before_its_struct_joins_the_structs_card() {
+    let files = owned(&[(
+        "src/lib.rs",
+        "impl Foo {\n    pub fn new() -> Foo {\n        Foo\n    }\n    pub fn size(&self) -> usize {\n        1\n    }\n}\n\npub struct Foo;\n\npub fn other() {}\n",
+    )]);
+    let (repo, home) = setup("implfirst", &files, None);
+    let ops = Ops::open(&home).unwrap();
+    let v = ask(&ops, &repo, json!({"file": "src/lib.rs"}));
+    assert_eq!(labels(&v), ["Foo", "other"]);
+    assert_eq!(card(&v, "Foo")["symbols"], json!(2));
+}
+
+#[test]
+fn the_command_takes_direct() {
+    let (repo, home) = setup("direct", &rust_shaped(), None);
+    let _guard = Guard(home.clone());
+    let json: Value = serde_json::from_str(&stdout(&beacon(
+        &repo,
+        &home,
+        &["graph", "board", "--folder", "src", "--direct", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(json["title"], json!("(files in src)"));
+    assert_eq!(json["inside"].as_array().unwrap().len(), 20);
+    // `--direct` needs a folder.
+    assert!(
+        !beacon(&repo, &home, &["graph", "board", "--direct"])
+            .status
+            .success()
+    );
+}

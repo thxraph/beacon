@@ -423,6 +423,24 @@ pub enum GraphCommand {
     Map,
     /// The files the working tree changed against HEAD: modified, added or deleted
     Changed,
+    /// One level of the card map: the repo's modules, a module's or folder's files, or a file's
+    /// symbols, with what imports into them and what they import
+    Board {
+        /// A module's level
+        #[arg(long, conflicts_with = "file")]
+        module: Option<String>,
+        /// A folder's level (repo-relative), inside the module given, else among the files in
+        /// no module
+        #[arg(long, conflicts_with = "file")]
+        folder: Option<String>,
+        /// Only the files right in the folder, not those in its sub-folders (its `(files in …)`
+        /// card)
+        #[arg(long, requires = "folder")]
+        direct: bool,
+        /// A file's level: its top-level symbols
+        #[arg(long)]
+        file: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
