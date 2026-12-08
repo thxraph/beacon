@@ -680,8 +680,9 @@ impl Ops {
     /// only while the worktree is still at the snapshot's key and counter (decision 0062), and
     /// only when no read of a view file of the worktree missed while it was built (a config
     /// file rewritten since the refresh, or unreadable): it is returned either way (audit 20
-    /// N1).
-    fn graphs(&self, snapshot: &Snapshot, checkout: &Checkout) -> Result<Arc<Graphs>> {
+    /// N1). The profile's `never_index` files are never opened for the import graph's outside
+    /// packages (decision 0080, audit 47).
+    fn graphs(&self, snapshot: &Snapshot, checkout: &Checkout, repo: &Repo) -> Result<Arc<Graphs>> {
         let root = &checkout.root;
         loop {
             let mut held = self.lock_inner()?;
@@ -697,7 +698,9 @@ impl Ops {
             drop(held);
             let missed = crate::locate::missed_reads(root);
             let graphs = Arc::new(Graphs {
-                import: crate::impact::Graph::build(snapshot, checkout)?,
+                import: crate::impact::Graph::build_with(snapshot, checkout, &|p| {
+                    repo.never_indexed(p)
+                })?,
                 symbols: OnceLock::new(),
                 modules: OnceLock::new(),
                 board: Default::default(),
@@ -1206,7 +1209,7 @@ impl Ops {
         f: impl FnOnce(&Store, &Repo, &Graphs, &crate::symgraph::SymbolGraph) -> Result<T>,
     ) -> Result<T> {
         let (snapshot, repo) = self.answer_setup(checkout, Fresh::every(self.window), true)?;
-        let graphs = self.graphs(&snapshot, checkout)?;
+        let graphs = self.graphs(&snapshot, checkout, &repo)?;
         let symbols = graphs.symbols(&snapshot, checkout)?;
         f(&snapshot, &repo, &graphs, &symbols)
     }
@@ -1670,7 +1673,7 @@ impl Ops {
                 // the content the view holds (rewritten since the refresh, or unreadable) moves
                 // this count.
                 let missed = crate::locate::missed_reads(&checkout.root);
-                let graphs = self.graphs(&snapshot, &checkout)?;
+                let graphs = self.graphs(&snapshot, &checkout, &repo)?;
                 let store: &Store = &snapshot;
                 let mut symbols = || graphs.symbols(store, &checkout);
                 let answer = if json {
@@ -2882,10 +2885,10 @@ mod tests {
         let checkout = git::discover(&a).unwrap();
         ops.index(&checkout).unwrap();
         let importers = || -> Vec<String> {
-            let (snapshot, _) = ops
+            let (snapshot, repo) = ops
                 .answer_setup(&checkout, Fresh::default(), false)
                 .unwrap();
-            let graphs = ops.graphs(&snapshot, &checkout).unwrap();
+            let graphs = ops.graphs(&snapshot, &checkout, &repo).unwrap();
             graphs
                 .import
                 .importers("src/b.ts")

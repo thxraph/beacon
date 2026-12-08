@@ -28,8 +28,14 @@ pub(crate) struct Outside {
 impl Outside {
     /// Reads the view's `Cargo.toml` files when it has Rust files, its `package.json` files when
     /// it has TypeScript or JavaScript files, and the top-level names of `paths` when it has
-    /// Python files.
-    pub(crate) fn read(checkout: &Checkout, files: &[File], paths: &HashSet<&str>) -> Result<Self> {
+    /// Python files. A manifest `never` matches (the profile's `never_index`) is never opened, so
+    /// it declares nothing.
+    pub(crate) fn read(
+        checkout: &Checkout,
+        files: &[File],
+        paths: &HashSet<&str>,
+        never: &dyn Fn(&str) -> bool,
+    ) -> Result<Self> {
         let mut out = Outside::default();
         let has = |lang: Imports| files.iter().any(|f| super::of(&f.path) == Some(lang));
         let (rust, ts) = (has(Imports::Rust), has(Imports::TypeScript));
@@ -37,7 +43,8 @@ impl Outside {
             .iter()
             .filter(|f| {
                 let name = f.path.rsplit('/').next().unwrap_or(&f.path);
-                (rust && name == "Cargo.toml") || (ts && name == "package.json")
+                ((rust && name == "Cargo.toml") || (ts && name == "package.json"))
+                    && !never(&f.path)
             })
             .collect();
         if !manifests.is_empty() {

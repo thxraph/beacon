@@ -419,6 +419,8 @@ struct Cx<'a> {
     sgf: Vec<Option<usize>>,
     /// The tests of each code file, by import graph path index (`tests_by_path`).
     tests: &'a [Vec<u32>],
+    /// The reader for the descriptions (`Cx::reader`).
+    reader: std::cell::OnceCell<Option<git::Reader>>,
 }
 
 impl<'a> Cx<'a> {
@@ -445,6 +447,7 @@ impl<'a> Cx<'a> {
             sg,
             view,
             tests,
+            reader: std::cell::OnceCell::new(),
         }
     }
 
@@ -499,9 +502,18 @@ impl<'a> Cx<'a> {
     }
 
     /// The first paragraph of the README right in the folder `dir` (empty, or ending with `/`).
+    /// None when the profile's `never_index` matches it: such a file is never opened.
     fn readme(&self, dir: &str) -> Option<String> {
-        describe::readme_in(self.view, dir)
-            .and_then(|f| describe::readme_doc(&self.checkout.root, f))
+        let f =
+            describe::readme_in(self.view, dir).filter(|f| !self.repo.never_indexed(&f.path))?;
+        describe::readme_doc(self.reader()?, f)
+    }
+
+    /// A reader of the worktree's contents for the descriptions, opened on first need.
+    fn reader(&self) -> Option<&git::Reader> {
+        self.reader
+            .get_or_init(|| SharedReader::open(self.checkout).ok().map(|r| r.reader()))
+            .as_ref()
     }
 
     /// A module's description: its summary, else its folder's README (the first member that is a
@@ -1412,7 +1424,13 @@ impl<'a> Cx<'a> {
     /// its first exported symbol that has one; and `defines A, B, C` from its three largest
     /// top-level symbols.
     fn file_text(&self, i: usize) -> (Option<String>, String) {
-        let lead = describe::file_doc(&self.checkout.root, self.code[i]);
+        let f = self.code[i];
+        // A file the profile's `never_index` matches is never opened (audit 47).
+        let lead = if self.repo.never_indexed(&f.path) {
+            None
+        } else {
+            self.reader().and_then(|r| describe::file_doc(r, f))
+        };
         let Some(fi) = self.sgf[i] else {
             return (lead, "no symbols".to_string());
         };

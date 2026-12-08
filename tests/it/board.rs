@@ -792,8 +792,25 @@ fn outside_packages_from_the_manifests() {
             "import os\nimport confparse\nfrom app import core\nfrom .core import x\nimport numlib.linalg\n",
         ),
         ("app/core.py", "x = 1\n"),
+        // A package of the repo in the src layout: resolved, not outside (audit 47 F2).
+        ("src/shop/__init__.py", ""),
+        ("src/shop/models.py", "class Item:\n    pass\n"),
+        (
+            "src/shop/cart.py",
+            "import shop.models\nfrom shop.models import Item\nimport numlib.linalg\n",
+        ),
+        // A manifest the profile never indexes is never read: it declares nothing.
+        (
+            "hidden/package.json",
+            "{\"name\": \"hidden\", \"dependencies\": {\"secretlib\": \"1\"}}",
+        ),
+        (
+            "hidden/a.ts",
+            "import s from 'secretlib';\nexport const a = s;\n",
+        ),
     ]);
-    let (repo, home) = setup("packages", &files, None);
+    let profile = "[exclude]\nnever_index = [\"hidden/package.json\"]\n";
+    let (repo, home) = setup("packages", &files, Some(profile));
     let ops = Ops::open(&home).unwrap();
     let v = ask(&ops, &repo, json!({}));
     // Declared and imported only: not the standard library, primitives, the crate's own
@@ -806,7 +823,7 @@ fn outside_packages_from_the_manifests() {
             "@scope/kit · 1",
             "confparse · 1",
             "fast_json · 1",
-            "numlib · 1",
+            "numlib · 2",
             "scratchdir · 1",
             "viewlib · 2"
         ]
@@ -820,8 +837,8 @@ fn outside_packages_from_the_manifests() {
     assert_eq!(viewlib["kind"], json!("package"));
     assert_eq!(viewlib["open"], json!(null));
     assert_eq!(viewlib["defines"], json!("imported by 2 files"));
-    // The most imported first.
-    assert_eq!(v["uses"][0]["label"], json!("viewlib"));
+    // The most imported first, ties by name.
+    assert_eq!(pills(&v, "uses")[..2], ["numlib · 2", "viewlib · 2"]);
     // A file level: the files it imports, then its packages.
     let v = ask(&ops, &repo, json!({"file": "web/src/a.ts"}));
     assert_eq!(pills(&v, "uses"), ["web/src/b.ts · 1", "viewlib · 1"]);
@@ -963,4 +980,39 @@ fn notes_badges_by_pointer_and_module() {
     note(Kind::Decision, "Admins read only.", Some("admin"), &[], now);
     let v = ask(&ops, &repo, json!({}));
     assert_eq!(card(&v, "admin")["notes"]["decisions"], json!(1));
+}
+
+#[test]
+fn never_indexed_files_are_never_described() {
+    // Audit 47 F1: a file and a README the profile never indexes give no description, at
+    // any level.
+    let files = owned(&[
+        (
+            "src/secret.ts",
+            "// SECRET_LEAD_TEXT lives here.\nexport const s = 1;\n",
+        ),
+        ("src/README.md", "SECRET_README_TEXT para.\n"),
+        ("src/open.ts", "// Visible here.\nexport const o = 1;\n"),
+        ("lib/x.ts", "export const x = 1;\n"),
+    ]);
+    let profile = "[exclude]\nnever_index = [\"src/secret.ts\", \"src/README.md\"]\n";
+    let (repo, home) = setup("neverdoc", &files, Some(profile));
+    let ops = Ops::open(&home).unwrap();
+    let mut answers = vec![
+        ask(&ops, &repo, json!({})),
+        ask(&ops, &repo, json!({"folder": "src"})),
+        ask(&ops, &repo, json!({"folder": "src", "direct": true})),
+    ];
+    // The file's own level, when the board answers it.
+    let params = json!({"file": "src/secret.ts", "cwd": repo.to_string_lossy()});
+    if let Ok(v) = ops.handle("graph.board", params) {
+        answers.push(v);
+    }
+    for v in &answers {
+        let text = v.to_string();
+        assert!(!text.contains("SECRET_"), "{text}");
+    }
+    // The other files still are described.
+    let v = ask(&ops, &repo, json!({"folder": "src"}));
+    assert_eq!(card(&v, "open.ts")["doc"], json!("Visible here."));
 }

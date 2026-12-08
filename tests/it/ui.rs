@@ -1517,7 +1517,17 @@ fn n1_a_lan_peer_gets_no_source_text() {
     write(
         &home,
         "profiles/vault.toml",
-        "[modules]\nadapter = \"manifest\"\nroots = [\"src/mods/*\"]\n",
+        &format!(
+            "[modules]\nadapter = \"manifest\"\nroots = [\"src/mods/*\"]\n\n\
+             [tests]\ncommand = \"{MARK}=1 npx vitest run {{files}}\"\n"
+        ),
+    );
+    // A test of `use.ts`, so `secret.ts`'s card has a test badge with a `run:` line holding the
+    // profile's command.
+    write(
+        &repo,
+        "src/use.test.ts",
+        "import { both } from \"./use\";\ntest(\"t\", () => both);\n",
     );
     init(&repo);
     git(&repo, &["add", "."]);
@@ -1610,6 +1620,26 @@ fn n1_a_lan_peer_gets_no_source_text() {
         assert_eq!(r.status, 200, "{method} {params}: {}", r.body);
         assert!(!r.body.contains(MARK), "{method} {params}: {}", r.body);
     }
+    // The test badge: the files on the LAN, not the command, which is the profile's text
+    // (decision 0043, 2026-12-08); `graph.changed` is in the loop above.
+    let secret = |v: &Value| -> Value {
+        v["inside"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == json!("src/secret.ts"))
+            .unwrap_or_else(|| panic!("{v}"))["tests"]
+            .clone()
+    };
+    let here = secret(&page.api("graph.board", json!({"repo": common, "folder": ""})));
+    assert!(
+        here["run"].as_str().is_some_and(|r| r.contains(MARK)),
+        "{here}"
+    );
+    let there =
+        secret(&lan("graph.board", &json!({"repo": common, "folder": ""})).json()["result"]);
+    assert_eq!(there["run"], json!(null), "{there}");
+    assert_eq!(there["files"], json!(["src/use.test.ts"]));
     // The LAN gets the notes' counts.
     let board = lan("graph.board", &json!({"repo": common})).json()["result"].clone();
     let loose = board["inside"]

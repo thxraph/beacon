@@ -1,17 +1,17 @@
 //! The card map's descriptions from the source (decision 0080, wave 1b): a file's leading comment
-//! and a README's first paragraph, read from the worktree (the first 4 KB only), whitespace
-//! collapsed and cut at 160 characters, kept in memory per content hash. The board puts them in
-//! `doc` fields, which `ui::strip_source` empties for the LAN.
+//! and a README's first paragraph, from the first 4 KB of the content the view holds (the object
+//! database, or the working tree while it still has that content), whitespace collapsed and cut
+//! at 160 characters, kept in memory per content hash. A file the profile's `never_index` matches
+//! is never opened (the board leaves it out). The board puts them in `doc` fields, which
+//! `ui::strip_source` empties for the LAN.
 
-use crate::git::Hash;
+use crate::git::{Hash, Reader};
 use crate::store::File;
 use std::collections::HashMap;
-use std::io::Read;
-use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 /// Bytes read from the start of a file.
-const HEAD: u64 = 4096;
+const HEAD: usize = 4096;
 /// Descriptions kept; when full, the kept ones are dropped.
 const KEEP: usize = 20_000;
 
@@ -36,8 +36,9 @@ enum Style {
 type Kept = HashMap<(Hash, Style), Option<String>>;
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Default::default);
 
-/// The leading comment of the file `f` of the worktree at `root`, if its language has one.
-pub(crate) fn file_doc(root: &str, f: &File) -> Option<String> {
+/// The leading comment of the file `f`, read through `reader`, if its language has one. The
+/// caller leaves out the files the profile's `never_index` matches: they are never opened.
+pub(crate) fn file_doc(reader: &Reader, f: &File) -> Option<String> {
     let ext = f.path.rsplit_once('.').map_or("", |(_, e)| e);
     let style = match ext {
         "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Style::C,
@@ -47,12 +48,13 @@ pub(crate) fn file_doc(root: &str, f: &File) -> Option<String> {
         "sh" | "bash" | "zsh" => Style::Shell,
         _ => return None,
     };
-    kept(root, f, style)
+    kept(reader, f, style)
 }
 
-/// The first paragraph of the README `f` of the worktree at `root`.
-pub(crate) fn readme_doc(root: &str, f: &File) -> Option<String> {
-    kept(root, f, Style::Readme)
+/// The first paragraph of the README `f`, read through `reader`; as `file_doc`, never for a file
+/// `never_index` matches.
+pub(crate) fn readme_doc(reader: &Reader, f: &File) -> Option<String> {
+    kept(reader, f, Style::Readme)
 }
 
 /// The README right in the folder `dir` (empty, or ending with `/`) of `view` (in path order).
@@ -67,13 +69,14 @@ pub(crate) fn readme_in<'v>(view: &'v [File], dir: &str) -> Option<&'v File> {
         })
 }
 
-fn kept(root: &str, f: &File, style: Style) -> Option<String> {
+fn kept(reader: &Reader, f: &File, style: Style) -> Option<String> {
     let key = (f.hash, style);
     if let Some(doc) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return doc.clone();
     }
-    // A file that cannot be read now is not kept: the next request tries again.
-    let head = read_head(&Path::new(root).join(&f.path))?;
+    // A file that cannot be read now, or whose content is no longer the view's, is not kept: the
+    // next request tries again.
+    let head = read_head(reader, f)?;
     let doc = match style {
         Style::Readme => readme(&head),
         style => leading(style, &head),
@@ -87,15 +90,20 @@ fn kept(root: &str, f: &File, style: Style) -> Option<String> {
     doc
 }
 
-/// The first `HEAD` bytes of the file, as text.
-fn read_head(path: &Path) -> Option<String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(HEAD)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+/// The first `HEAD` bytes of the content `f.hash` names, as text: a committed file's from the
+/// object database, an overlay file's from the working tree only while it still has that hash
+/// (as `locate::file_text` reads, without counting a miss: a description is no part of the
+/// graphs `ops::graphs` keeps).
+fn read_head(reader: &Reader, f: &File) -> Option<String> {
+    let bytes = if f.overlay {
+        match reader.worktree_file(&f.path).ok()?? {
+            (bytes, hash) if hash == f.hash => bytes,
+            _ => return None,
+        }
+    } else {
+        reader.blob(&f.hash).ok()?
+    };
+    Some(String::from_utf8_lossy(&bytes[..bytes.len().min(HEAD)]).into_owned())
 }
 
 /// Whether a comment block is a licence or a tool's, which is passed over.
@@ -156,13 +164,15 @@ fn leading(style: Style, text: &str) -> Option<String> {
                 _ => true,
             };
             let mut body = Vec::new();
-            let mut cur = line.trim_start_matches("/*").trim_start_matches(['*', '!']);
+            // The end is looked for before the stars are trimmed, so `/**/` ends on its line.
+            let clean = |s: &str| s.trim().trim_start_matches(['*', '!']).trim().to_string();
+            let mut cur = &line[2..];
             loop {
                 if let Some(end) = cur.find("*/") {
-                    body.push(cur[..end].trim().trim_start_matches('*').trim());
+                    body.push(clean(&cur[..end]));
                     break;
                 }
-                body.push(cur.trim_start_matches('*').trim());
+                body.push(clean(cur));
                 match lines.next() {
                     Some(next) => cur = next,
                     None => break,
@@ -276,6 +286,9 @@ mod tests {
             Some("Runs it. Twice.".into())
         );
         assert_eq!(c("/** Cart.\n * @param x it\n */"), Some("Cart.".into()));
+        // An empty block ends on its line (audit 47 F4).
+        assert_eq!(c("/**/\nexport const e = 1;"), None);
+        assert_eq!(c("/***/\n// After.\nexport {}"), Some("After.".into()));
         // The licence and the tools' blocks are passed over, up to the first code line.
         assert_eq!(
             c("/* Copyright 2020 Shop */\n/* @ts-nocheck */\n// The cart.\nexport {}"),
@@ -335,33 +348,77 @@ mod tests {
         let dir = crate::test_folder::fresh(
             std::env::temp_dir().join(format!("beacon-describe-{}-kept", std::process::id())),
         );
-        std::fs::write(dir.join("a.ts"), "// One.\nexport {}\n").unwrap();
-        let root = dir.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let hex = String::from_utf8(out.stdout).unwrap();
+            let hex = hex.trim();
+            let mut hash = [0u8; 20];
+            for (k, b) in hash.iter_mut().enumerate() {
+                *b = u8::from_str_radix(hex.get(2 * k..2 * k + 2).unwrap_or("00"), 16).unwrap_or(0);
+            }
+            hash
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        std::fs::write(
+            dir.join("a.ts"),
+            "// One.
+export {}
+",
+        )
+        .unwrap();
+        git(&["add", "a.ts"]);
+        let one = git(&["hash-object", "a.ts"]);
+        // The file changed on disk since the view was read (audit 47 F3).
+        std::fs::write(
+            dir.join("a.ts"),
+            "// Two.
+export {}
+",
+        )
+        .unwrap();
+        let two = git(&["hash-object", "a.ts"]);
+        let c = crate::git::discover(&dir).unwrap();
+        let reader = crate::git::SharedReader::open(&c).unwrap().reader();
         let f = File {
             path: "a.ts".into(),
-            hash: [7; 20],
+            hash: one,
             overlay: false,
             blob_id: 1,
             kind: "code".into(),
             indexed: true,
             lines: 2,
         };
-        assert_eq!(file_doc(&root, &f), Some("One.".into()));
-        // The same content hash: the kept description, whatever the file holds now.
-        std::fs::write(dir.join("a.ts"), "// Two.\nexport {}\n").unwrap();
-        assert_eq!(file_doc(&root, &f), Some("One.".into()));
-        let g = File {
-            hash: [8; 20],
+        // The content the hash names, not what the file holds now.
+        assert_eq!(file_doc(&reader, &f), Some("One.".into()));
+        // An overlay file is read from disk only while it has the view's hash.
+        let three = [3; 20];
+        let stale = File {
+            hash: three,
+            overlay: true,
             ..f.clone()
         };
-        assert_eq!(file_doc(&root, &g), Some("Two.".into()));
+        assert_eq!(file_doc(&reader, &stale), None);
+        assert!(!KEPT.lock().unwrap().contains_key(&(three, Style::C)));
+        let now = File {
+            hash: two,
+            overlay: true,
+            ..f.clone()
+        };
+        assert_eq!(file_doc(&reader, &now), Some("Two.".into()));
         // A file that cannot be read is not kept.
         let gone = File {
             path: "gone.ts".into(),
             hash: [9; 20],
+            overlay: true,
             ..f
         };
-        assert_eq!(file_doc(&root, &gone), None);
+        assert_eq!(file_doc(&reader, &gone), None);
         assert!(!KEPT.lock().unwrap().contains_key(&([9; 20], Style::C)));
     }
 }

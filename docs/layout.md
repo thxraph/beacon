@@ -112,7 +112,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/impact/changed.rs`: `impact --changed`: the symbols the working tree changed, added or removed against `HEAD`, their users, and the tests to run.
 - `src/graph.rs`: the `graph.*` daemon methods behind `beacon graph` and the page's graph, and their text.
 - `src/board.rs`: `graph.board`, one level of the card map: grouping, folding, pills (outside packages among them), links, descriptions, front doors, test badges, the levels kept per view, and what changed against `HEAD` and the notes laid over them, and its text (decision 0080).
-- `src/describe.rs`: the card map's descriptions from the source: a file's leading comment per language and a README's first paragraph, from the first 4 KB of the worktree's file, kept per content hash (decision 0080).
+- `src/describe.rs`: the card map's descriptions from the source: a file's leading comment per language and a README's first paragraph, from the first 4 KB of the content the view holds, never from a `never_index` file, kept per content hash (decision 0080).
 
 ### Tests
 

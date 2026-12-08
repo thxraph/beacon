@@ -80,6 +80,16 @@ fn spec_hash(spec: &str) -> u64 {
 impl Graph {
     /// Builds the graph from the stored import edges of the worktree's view.
     pub fn build(store: &Store, checkout: &Checkout) -> Result<Graph> {
+        Graph::build_with(store, checkout, &|_| false)
+    }
+
+    /// `build`, never opening a file `never` matches (the profile's `never_index`) for the
+    /// outside packages' manifests (decision 0080, audit 47).
+    pub fn build_with(
+        store: &Store,
+        checkout: &Checkout,
+        never: &dyn Fn(&str) -> bool,
+    ) -> Result<Graph> {
         let id = worktree(store, checkout)?;
         let mut files = store::files(store, id)?;
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -107,11 +117,11 @@ impl Graph {
                     importers[at as usize].push(from);
                 }
             },
-            Some(&mut |from, package| {
+            Some((never, &mut |from, package| {
                 let n = names.len() as u32;
                 let p = *names.entry(package.to_string()).or_insert(n);
                 outside.push((from, p));
-            }),
+            })),
         )?;
         outside.sort_unstable();
         outside.dedup();
@@ -266,15 +276,17 @@ impl Graph {
     }
 }
 
-/// `each_resolved`'s callback for the edges that name an outside package.
-type Miss<'m> = Option<&'m mut dyn FnMut(u32, &str)>;
+/// What `each_resolved` does with the edges that resolve to no file: the files never to open
+/// (the profile's `never_index`), and the callback for those that name an outside package.
+type Miss<'m> = Option<(&'m dyn Fn(&str) -> bool, &'m mut dyn FnMut(u32, &str))>;
 
 /// Calls `hit(from, specifier, to, whole)` for each import edge of the view's `files` (in path
 /// order) that resolves to a path of `paths`, `from` being the importing file's index in
 /// `files`, by the resolver of the importing file's language (`imports`). `paths` may hold
 /// paths that `files` does not (a deleted file, to find what imported it). With `miss`, calls
 /// `miss(from, package)` for each edge that resolves to none of them and names an outside
-/// package the view's manifests declare (`imports::Outside`, decision 0080).
+/// package the view's manifests declare (`imports::Outside`, decision 0080); a Python name that
+/// resolves by itself from the importing file is the repo's own, not a package (audit 47).
 fn each_resolved(
     store: &Store,
     checkout: &Checkout,
@@ -292,8 +304,10 @@ fn each_resolved(
     by_blob.sort_unstable();
     let context = crate::imports::Context::read(store, checkout, files, paths)?;
     let resolver = context.resolver(files);
-    let outside = match miss {
-        Some(_) => Some(crate::imports::Outside::read(checkout, files, paths)?),
+    let outside = match &miss {
+        Some((never, _)) => Some(crate::imports::Outside::read(
+            checkout, files, paths, never,
+        )?),
         None => None,
     };
     let mut stmt = store.conn.prepare(
@@ -310,8 +324,12 @@ fn each_resolved(
             if let Some((to, whole)) = resolver.resolve(from as usize, path, &spec, paths, &mut buf)
             {
                 hit(from, &spec, to, whole);
-            } else if let (Some(miss), Some(outside)) = (miss.as_mut(), &outside)
+            } else if let (Some((_, miss)), Some(outside)) = (miss.as_mut(), &outside)
                 && let Some(package) = outside.package(path, &spec)
+                && !(crate::imports::of(path) == Some(Imports::Python)
+                    && resolver
+                        .resolve(from as usize, path, package, paths, &mut buf)
+                        .is_some())
             {
                 miss(from, package);
             }
