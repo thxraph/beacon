@@ -1,9 +1,10 @@
 //! The daemon methods behind `beacon graph` and the page's graph: the module graph
 //! (`graph.modules`), one module's files (`graph.module`), one file (`graph.file`), one symbol's
 //! uses and users (`graph.symbol`), a search (`graph.find`), the whole view's files and imports
-//! (`graph.map`), and the files the working tree changed (`graph.changed`). Each answers JSON
-//! from the worktree's import graph and symbol graph (`graph.changed` from its view and `HEAD`);
-//! `render` turns it into the command's text. See docs/architecture.md#the-graph-methods.
+//! (`graph.map`), the files the working tree changed (`graph.changed`), and the card map's
+//! levels (`graph.board`, in `board.rs`). Each answers JSON from the worktree's import graph and
+//! symbol graph (`graph.changed` from its view and `HEAD`); `render` turns it into the command's
+//! text. See docs/architecture.md#the-graph-methods.
 
 use crate::git::{self, Checkout};
 use crate::impact::Graph;
@@ -28,6 +29,7 @@ pub const METHODS: &[&str] = &[
     "graph.find",
     "graph.map",
     "graph.changed",
+    "graph.board",
 ];
 
 /// Most files `graph.module` lists.
@@ -87,6 +89,7 @@ pub fn handle(ops: &Ops, method: &str, params: &Value) -> Result<Value> {
             "graph.module" => cx.module(str_param(params, "module")?),
             "graph.file" => cx.file(str_param(params, "path")?),
             "graph.symbol" => cx.symbol(str_param(params, "target")?),
+            "graph.board" => crate::board::answer(store, &checkout, repo, graphs, sg, params),
             "graph.find" => cx.find(
                 params["query"].as_str().unwrap_or_default(),
                 params["limit"]
@@ -252,21 +255,10 @@ impl Cx<'_> {
     fn target(&self, id: u32) -> String {
         let n = self.sg.node(id);
         let f = &self.sg.files()[n.file];
-        let Some(k) = n.symbol else {
-            return f.path.clone();
-        };
-        let s = f.symbol(k);
-        let l = label(s);
-        let mut target = format!("{}:{}-{}#{l}", f.path, s.start, s.end);
-        let before = f
-            .symbols()
-            .take(k)
-            .filter(|x| x.start == s.start && x.end == s.end && label(x) == l)
-            .count();
-        if before > 0 {
-            target.push_str(&format!("#{}", before + 1));
+        match n.symbol {
+            Some(k) => symbol_target(f, k),
+            None => f.path.clone(),
         }
-        target
     }
 
     /// The symbol node a target from `target` names, if `raw` is one.
@@ -470,6 +462,7 @@ impl Cx<'_> {
                 .collect()
         };
         Ok(json!({
+            "worktree": self.checkout.root,
             "path": path,
             "module": module_name(self.repo, &path),
             "kind": f.kind,
@@ -546,6 +539,7 @@ impl Cx<'_> {
             None => (&[][..], &[][..]),
         };
         Ok(json!({
+            "worktree": self.checkout.root,
             "matches": found.iter().take(MAX_MATCHES).map(|&id| self.node(id)).collect::<Vec<_>>(),
             "matches_total": found.len(),
             "symbol": chosen.map(|id| self.node(id)),
@@ -686,6 +680,23 @@ fn changed(store: &Store, checkout: &Checkout) -> Result<Value> {
     Ok(json!({"worktree": checkout.root, "files": list}))
 }
 
+/// The target of the file's `k`-th symbol: `path:start-end#label`, then `#n` when it is the n-th
+/// symbol of the file with those lines and that label (n > 1).
+pub(crate) fn symbol_target(f: &crate::symgraph::GraphFile, k: usize) -> String {
+    let s = f.symbol(k);
+    let l = label(s);
+    let mut target = format!("{}:{}-{}#{l}", f.path, s.start, s.end);
+    let before = f
+        .symbols()
+        .take(k)
+        .filter(|x| x.start == s.start && x.end == s.end && label(x) == l)
+        .count();
+    if before > 0 {
+        target.push_str(&format!("#{}", before + 1));
+    }
+    target
+}
+
 /// Whether `text` holds `part`, ignoring ASCII case (what `name LIKE '%part%'` matches).
 fn contains_ignoring_case(text: &[u8], part: &[u8]) -> bool {
     text.len() >= part.len()
@@ -702,7 +713,7 @@ pub fn computed_name(name: &str) -> bool {
 }
 
 /// Whether the file is code or a test, the kinds the graphs hold.
-fn is_code(f: &store::File) -> bool {
+pub(crate) fn is_code(f: &store::File) -> bool {
     f.kind == "code" || f.kind == "test"
 }
 
@@ -959,6 +970,7 @@ pub fn render(method: &str, v: &Value) -> String {
                 }
             }
         }
+        "graph.board" => return crate::board::render(v),
         "graph.changed" => {
             let files = arr(&v["files"]);
             if files.is_empty() {

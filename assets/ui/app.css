@@ -501,6 +501,60 @@ pre.gsig { white-space: pre-wrap; overflow-wrap: anywhere; }
 .gsvg .mbox text.name { fill: var(--text); font-family: var(--sans); font-size: 13px; font-weight: 500; }
 .gsvg .mbox text.dim { font-size: 11px; }
 
+/* The board (board.js, decision 0080): cards in the middle, pills either side, square-cornered
+   lines under them. Between cards only the hovered or chosen card's lines show, unless Lines is
+   on; a choice dims what has no line to it. */
+.gviews button { height: 26px; padding: 0 10px; font-size: 11.5px; border-radius: 0; }
+.gsvg.board .bhead { fill: var(--muted); font-size: 9.5px; letter-spacing: 0.14em; }
+.gsvg.board .bcard .shape { fill: var(--card); stroke: var(--border-2); stroke-width: 1; }
+.gsvg.board .bcard:hover .shape { fill: var(--raised); }
+.gsvg.board .bcard.chosen .shape { stroke: var(--text); stroke-width: 1.5; }
+.gsvg.board .node:focus-visible .shape, .gsvg.board .node.lit .shape { stroke: var(--link); stroke-width: 2; }
+.gsvg.board .bring { fill: none; stroke: none; }
+.gsvg.board .bcard.hit .bring { stroke: var(--accent); stroke-width: 2; }
+.gsvg.board .btitle { fill: var(--text); font-size: 12.5px; font-weight: 600; }
+.gsvg.board .bsub { fill: var(--muted); font-size: 10.5px; }
+.gsvg.board .bdesc { fill: var(--secondary); font-size: 11px; }
+.gsvg.board .bdesc.isdoc { font-family: var(--sans); font-size: 11.5px; }
+.gsvg.board .bfoot { fill: var(--muted); font-size: 10px; }
+.gsvg.board .bcard.matches .bfoot { display: none; }
+.gsvg.board .bmatch { fill: var(--accent); font-size: 10px; }
+.gsvg.board .bchip rect { fill: var(--raised); stroke: var(--border-2); }
+.gsvg.board .bchip text { fill: var(--secondary); font-size: 10px; }
+.gsvg.board .btag-g rect { fill: var(--good-soft); stroke: rgba(47, 190, 143, 0.6); }
+.gsvg.board .btag-g text { fill: var(--good); font-size: 10px; }
+.gsvg.board.no-tags .btag-g { display: none; }
+.gsvg.board .bcopy { cursor: copy; }
+.gsvg.board .bcopy rect { fill: transparent; stroke: none; }
+.gsvg.board .bcopy text { fill: var(--muted); font-size: 12px; }
+.gsvg.board .bcopy:hover rect { fill: var(--row); }
+.gsvg.board .bcopy:hover text { fill: var(--text); }
+.gsvg.board .bicon { fill: none; stroke: var(--secondary); stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
+.gsvg.board .bi-module { stroke: var(--accent); }
+.gsvg.board .bi-code, .gsvg.board .bi-symbol { stroke: var(--link); }
+.gsvg.board .bi-test { stroke: var(--good); }
+.gsvg.board .bpill .shape { fill: var(--raised); stroke: var(--border); stroke-width: 1; }
+.gsvg.board .bpill.linked .shape { stroke: var(--accent); stroke-width: 1.5; }
+.gsvg.board .bplabel { fill: var(--text); font-size: 11px; }
+.gsvg.board .bpcount { fill: var(--muted); font-size: 10.5px; }
+.gsvg.board .bline { fill: none; opacity: 0.55; }
+.gsvg.board .blink.on .bline { opacity: 1; stroke: var(--link); marker-end: url(#g-arrow-on); }
+.gsvg.board:not(.lines-all) .blink.binner:not(.on) { display: none; }
+.gsvg.board .bhitline { fill: none; stroke: transparent; stroke-width: 10; pointer-events: stroke; }
+.gsvg.board.bsel .node.dim { opacity: 0.3; }
+.gsvg.board.bsel .blink:not(.on) { opacity: 0.25; }
+.gsvg.board .bcounts rect { fill: var(--page); stroke: var(--link); }
+.gsvg.board .bcounts text { fill: var(--text); font-size: 10px; }
+p.bdoc { color: var(--text); }
+p.bchanged { color: var(--good); }
+.btag-key .btag { display: inline-block; padding: 0 5px; margin-right: 4px; border: 1px solid rgba(47, 190, 143, 0.6); background: var(--good-soft); color: var(--good); font: 10px var(--mono); }
+.bcopybox:empty { display: none; }
+input.bcopyfield { width: 100%; height: 26px; padding: 0 8px; border: 1px solid var(--accent); background: var(--page); color: var(--text); font: 12px var(--mono); border-radius: 0; }
+a.beditor { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 1px solid var(--border); background: var(--raised); color: var(--text);
+  font-size: 11.5px; font-weight: 500; text-decoration: none; }
+a.beditor:hover { border-color: var(--border-2); background: var(--row); }
+.bfront-line .label { margin-right: 4px; }
+
 /* The 3D drawing (graph3d.js): a WebGL canvas, a text canvas over it, the buttons in a bar. */
 .gcanvas.is3d .gsvg { display: none; }
 .gdraw.is3d .only2d, .gdraw:not(.is3d) .only3d { display: none; }

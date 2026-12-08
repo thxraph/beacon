@@ -16,6 +16,7 @@ const REPOS = {
   small: (out) => gen.modules(out, 6, 50),
   huge: (out) => gen.modules(out, 60, 20000),
   shapes: (out) => gen.shapes(out),
+  odd: (out) => gen.odd(out),
 };
 
 // Command line: <beacon binary> [--assets <dir>] [--sw] [--home <dir>] [names...]. `--assets`
@@ -181,7 +182,7 @@ async function launch(a, o) {
     // The scripts, the stylesheet and the fonts. The page itself still comes from the binary:
     // served from here, its calls to the daemon on the LAN address failed in Edge (2026-11-24).
     const TYPES = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2' };
-    await send('Fetch.enable', { patterns: ['graph3d.js', 'graph.js', 'app.css', 'app.js', 'fonts/*'].map((f) => ({ urlPattern: '*/' + f })) });
+    await send('Fetch.enable', { patterns: ['graph3d.js', 'board.js', 'graph.js', 'app.css', 'app.js', 'fonts/*'].map((f) => ({ urlPattern: '*/' + f })) });
     handlers.push(async (msg) => {
       if (msg.method !== 'Fetch.requestPaused') return;
       const file = path.join(a.assets, new URL(msg.params.request.url).pathname.slice(1));

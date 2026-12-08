@@ -6,6 +6,7 @@ mod common;
 mod agents;
 mod baseline;
 mod bench;
+mod board;
 mod caller;
 mod cli;
 mod daemon;

@@ -1004,6 +1004,7 @@ fn read_only_params(method: &str, common: &str) -> Value {
         "graph.file" => json!({"repo": common, "path": "src/cart.ts"}),
         "graph.symbol" => json!({"repo": common, "target": "cartTotal"}),
         "graph.find" => json!({"repo": common, "query": "cart"}),
+        "graph.board" => json!({"repo": common, "file": "src/cart.ts"}),
         _ => panic!("give {method} its parameters in read_only_params"),
     }
 }
@@ -1461,7 +1462,9 @@ fn n2_a_port_taken_on_ipv6_moves_the_page() {
 /// N1 (sixth audit): a LAN peer gets no source text. A constant's value, a default argument and
 /// a doc comment carry a marker; every read-only method a LAN peer may call, asked about that
 /// file and its symbols, answers without it, signatures as `kind name` and pointer lines as
-/// `path:start-end  name  [hash7]`. This machine still gets the signatures.
+/// `path:start-end  name  [hash7]`. This machine still gets the signatures. The board's
+/// descriptions (decision 0080): a module's summary from its manifest and a symbol's doc carry
+/// the marker too, and no level of `graph.board` gives it to the LAN.
 #[test]
 fn n1_a_lan_peer_gets_no_source_text() {
     const MARK: &str = "SECRET_MARKER_VALUE";
@@ -1487,6 +1490,24 @@ fn n1_a_lan_peer_gets_no_source_text() {
         "src/lib.rs",
         &format!("/// {MARK}\npub const KEY: &str = \"{MARK}\";\n"),
     );
+    write(
+        &repo,
+        "src/mods/vault/manifest.ts",
+        &format!("/** {MARK} summary. */\nexport default {{ kind: 'domain' }};\n"),
+    );
+    write(
+        &repo,
+        "src/mods/vault/open.ts",
+        &format!(
+            "import {{ keyed }} from '../../secret';\n/** {MARK} opens. */\n\
+             export function open() {{\n  return keyed();\n}}\n"
+        ),
+    );
+    write(
+        &home,
+        "profiles/vault.toml",
+        "[modules]\nadapter = \"manifest\"\nroots = [\"src/mods/*\"]\n",
+    );
     init(&repo);
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "one"]);
@@ -1511,6 +1532,17 @@ fn n1_a_lan_peer_gets_no_source_text() {
             json!({"repo": common, "target": "Keys.keyOf"}),
         ),
         ("graph.symbol", json!({"repo": common, "target": "KEY"})),
+        ("graph.board", json!({"repo": common})),
+        ("graph.board", json!({"repo": common, "module": "vault"})),
+        ("graph.board", json!({"repo": common, "folder": ""})),
+        (
+            "graph.board",
+            json!({"repo": common, "file": "src/secret.ts"}),
+        ),
+        (
+            "graph.board",
+            json!({"repo": common, "file": "src/mods/vault/open.ts"}),
+        ),
     ];
     for method in beacon::ui::READ_ONLY_METHODS {
         calls.push((method, read_only_params(method, &common)));
@@ -1518,6 +1550,11 @@ fn n1_a_lan_peer_gets_no_source_text() {
     // This machine sees the value in the signatures: the marker is there to be found.
     let local = page.api("graph.find", json!({"repo": common, "query": "key"}));
     assert!(local.to_string().contains(MARK), "{local}");
+    // And in the board's descriptions: a module's summary, a file's and a symbol's doc.
+    for (_, params) in calls.iter().filter(|(m, _)| *m == "graph.board").take(5) {
+        let local = page.api("graph.board", params.clone());
+        assert!(local.to_string().contains(MARK), "{params}: {local}");
+    }
 
     let Some(ip) = lan_or_skip("the LAN requests") else {
         return;

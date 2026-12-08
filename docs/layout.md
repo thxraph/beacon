@@ -111,11 +111,13 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/impact.rs`: `impact`: the import graph from stored import edges (kept per worktree in the daemon), the importers and tests of a file, and the users and tests of a symbol.
 - `src/impact/changed.rs`: `impact --changed`: the symbols the working tree changed, added or removed against `HEAD`, their users, and the tests to run.
 - `src/graph.rs`: the `graph.*` daemon methods behind `beacon graph` and the page's graph, and their text.
+- `src/board.rs`: `graph.board`, one level of the card map: grouping, folding, pills, links, descriptions, front doors, the levels kept per view and what changed against `HEAD`, and its text (decision 0080).
 
 ### Tests
 
 - `tests/it/impact.rs`: specifier resolution, tsconfig path aliases, impact for files and symbols, the budget cut, `impact --changed`, the CLI, and a small TypeScript repo's answers pinned whole.
 - `tests/it/graph.rs`: resolution, the graph following edits and worktrees, the cache, each `graph.*` method, the CLI, and the build, `graph.map` and `impact --changed` timings (ignored).
+- `tests/it/board.rs`: `graph.board`: each level, a repo without modules, the single-folder collapse, the 60-card and 12-pill limits, descriptions, the front door, what changed after `reset --soft`, errors and empty states, the CLI's text and JSON.
 - `tests/it/rust_imports.rs`: Rust imports and uses on synthetic Cargo workspaces: resolution, the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, a pack, TypeScript beside Rust (a name both define, the `run:` line), and the fifth audit's cases.
 - `tests/it/python_imports.rs`: Python imports and uses: the golden extraction, locals, globs, resolution (flat, `src/` and declared layouts, relative imports, namespace packages, the standard library), the symbol graph, `impact` of a file, a symbol and `--changed`, the `graph.*` methods, the `run:` line, and Python beside TypeScript and Rust.
 - `tests/it/php_imports.rs`: PHP imports and uses on synthetic Composer repos: extraction, resolution (PSR-4, PSR-0, declared names, includes, a monorepo, vendor), the symbol graph, `impact` of a file, a class, a method and `--changed`, the `graph.*` methods, the `run:` line, PHP beside TypeScript, and the build timing (ignored).
@@ -201,6 +203,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `assets/ui/`: the page: `index.html` (the top bar, the read-only line, the newer-release line and the view's header in `<header>`), `app.css` (Taskapp's look and the fonts' `@font-face`, then the Graph tab's rules), `app.js` (the shell, the views Activity, Repos, Savings and Settings, their figures and charts, routing), `favicon.svg`, embedded in the binary (decisions 0052, 0054).
 - `assets/ui/fonts/`: the page's fonts, IBM Plex Sans and IBM Plex Mono, Latin, weights 400, 500 and 600 (`ibm-plex-<sans|mono>-latin-<weight>-normal.woff2`, from the `@fontsource` packages 5.3.0), embedded with `include_bytes!` and served at `/fonts/<file>`; `LICENSE-ibm-plex-sans.txt` and `LICENSE-ibm-plex-mono.txt`, the SIL Open Font License 1.1 they come under (decision 0054).
 - `assets/ui/graph.js`: the page's Graph tab: the `graph.*` answers drawn as SVG (layered module graph, a module's files in groups packed to the canvas, three-column file and symbol views) beside a column of lists (the chosen thing pinned at its top, lists that filter, sort and fold, a width set with a handle; on a wide window the tab is the window's height), each level's 3D scene with the `2D | 3D` switch, the repo map (3D only) and its impact and changed overlays.
+- `assets/ui/board.js`: the Graph tab's board (decision 0080): one level of `graph.board` as cards in three columns, its hand-written layered layout, the lines, focus on select, search marks, copy for the agent and the editor links.
 - `assets/ui/graph3d.js`: the Graph tab's 3D renderer in hand-written WebGL2: draws a scene it is handed (spheres, curved edges with pulses, shells, rings, labels), restyles it, orbit, zoom, picking of nodes, shells and names, the keyboard; knows nothing of the levels.
 
 ### Tests
@@ -208,7 +211,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/it/repo.rs`: paused and ignored repos through the daemon, hooks and MCP; each `beacon repo` subcommand; caches after forget and remove.
 - `tests/it/stats.rs`: the `stats.*` methods against synthetic `state.db` rows (`stats.savings`: totals, days, repos, tools, the read gate, `cli` left out, the period), an index, baseline reports and bench results; `beacon stats`.
 - `tests/it/ui.rs`: the page and API over raw HTTP: access rules, headers, the fonts, one full flow, `beacon ui --no-open`, the address kept across daemon restarts, a LAN peer read-only, every method in one of the two lists, the listener's limits, the port shared with nothing, `doctor`'s LAN line, the `daemon` answer's newer release.
-- `tests/page/`: the page checks in headless Edge (Node 22, not `cargo test`): `run.js` (the runner), `checks.js`, `lib.js` (scratch home, driver), `gen.js` (synthetic repos), `speed/` (figures only).
+- `tests/page/`: the page checks in headless Edge (Node 22, not `cargo test`): `run.js` (the runner), `checks.js`, `lib.js` (scratch home, driver), `gen.js` (synthetic repos), `speed/` (figures only; `speed/board.js`: the board's answer times, cold and kept, and its drawing).
 - `tests/page/shots.js`: screenshots of the Graph tab's four 2D levels on the generated `big` repo, to compare a change pixel for pixel (`--sw`); asserts nothing.
 
 ## Measurement: baseline, bench, misses, ranking

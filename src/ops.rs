@@ -410,13 +410,15 @@ struct Cached {
 }
 
 /// What is kept for one worktree under one `Cached` key: its import graph, its symbol graph
-/// once asked for, and the module graph's answer once asked for (it depends on the modules,
-/// which the key covers).
+/// once asked for, the module graph's answer once asked for (it depends on the modules, which
+/// the key covers), and the card map's answers per level asked for (decision 0080).
 pub(crate) struct Graphs {
     pub(crate) import: crate::impact::Graph,
     symbols: OnceLock<Arc<crate::symgraph::SymbolGraph>>,
     /// `graph.modules`'s answer.
     pub(crate) modules: OnceLock<Value>,
+    /// `graph.board`'s answers by level, without what changed against `HEAD`.
+    pub(crate) board: crate::board::Kept,
 }
 
 impl Graphs {
@@ -698,6 +700,7 @@ impl Ops {
                 import: crate::impact::Graph::build(snapshot, checkout)?,
                 symbols: OnceLock::new(),
                 modules: OnceLock::new(),
+                board: Default::default(),
             });
             if crate::locate::missed_reads(root) == missed {
                 self.keep(snapshot, root, |inner| {

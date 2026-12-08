@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod baseline;
 pub mod bench;
+pub mod board;
 pub mod budget;
 pub mod caller;
 pub mod claude_md;
