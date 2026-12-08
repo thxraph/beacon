@@ -183,6 +183,17 @@ fn read_recent(state: &State, repo: &str, days: u64, now: i64) -> Result<Value> 
     Ok(json!({"days": days, "since": since, "sessions": sessions}))
 }
 
+/// The heat's rows of the window, through `touch(action, time)`.
+const HEAT_SQL: &str = "SELECT path, action = 'edit', COUNT(*) FROM touch
+     WHERE action IN ('read', 'edit') AND time >= ?1 AND repo = ?2 AND path IS NOT NULL
+     GROUP BY 1, 2";
+/// One session's heat, through `touch(session)` (audit 48 WO-2): the unary `+` keeps the
+/// planner off `touch_action`, which would read every row of the window to keep one session's.
+const SESSION_HEAT_SQL: &str = "SELECT path, action = 'edit', COUNT(*) FROM touch
+     WHERE session = ?3 AND +action IN ('read', 'edit') AND +time >= ?1 AND repo = ?2
+       AND path IS NOT NULL
+     GROUP BY 1, 2";
+
 /// `stats.heat`: per repo-relative path, the read and edit rows of the repo `repo` in the last
 /// `days` days, every worktree's rows by the same path; only the rows of `session` when given.
 /// Shell rows name no file and are not counted. Kept until the largest `touch.id` moves.
@@ -206,22 +217,19 @@ pub(crate) fn heat(
         if !state.has_table("touch")? {
             return Ok(heat);
         }
-        let mut stmt = state.conn().prepare(
-            "SELECT path, action = 'edit', COUNT(*) FROM touch
-             WHERE action IN ('read', 'edit') AND time >= ?1 AND repo = ?2 AND path IS NOT NULL
-               AND (?3 IS NULL OR session = ?3)
-             GROUP BY 1, 2",
-        )?;
+        let read = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Vec<(String, bool, i64)>> {
+            let mut stmt = state.conn().prepare(sql)?;
+            let rows = stmt
+                .query_map(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        };
         let since = now - days as i64 * 86_400;
-        let rows = stmt.query_map(params![since, repo, session], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, bool>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (path, edit, n) = row?;
+        let rows = match session {
+            None => read(HEAT_SQL, params![since, repo])?,
+            Some(s) => read(SESSION_HEAT_SQL, params![since, repo, s])?,
+        };
+        for (path, edit, n) in rows {
             heat.entry(path).or_default()[usize::from(edit)] += n as u64;
         }
         Ok(heat)
@@ -308,6 +316,32 @@ fn read_missed(file: &Path) -> Vec<(String, Arc<Vec<Missed>>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 48 WO-2: the window's heat reads `touch_action`, one session's `touch_session`.
+    #[test]
+    fn heat_reads_through_its_index() {
+        let dir = crate::test_folder::fresh(
+            std::env::temp_dir().join(format!("beacon-recent-plan-{}", std::process::id())),
+        );
+        let state = State::open(&dir.join("state.db")).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = state
+                .conn()
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let p = [&0 as &dyn rusqlite::ToSql, &"/r/.git", &"s1"];
+            stmt.query_map(&p[..stmt.parameter_count()], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("; ")
+        };
+        let window = plan(HEAT_SQL);
+        assert!(window.contains("touch_action"), "{window}");
+        let session = plan(SESSION_HEAT_SQL);
+        assert!(session.contains("touch_session"), "{session}");
+        drop(state);
+    }
 
     #[test]
     fn heat_steps_are_fixed() {

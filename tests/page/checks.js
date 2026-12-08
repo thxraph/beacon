@@ -2057,7 +2057,7 @@ module.exports = [
       const heat = (label) => p.eval(`(() => { const g = [...document.querySelectorAll('.gsvg.board .bcard')].find((q) => q.querySelector('.btitle').textContent === ${JSON.stringify(label)});
         const b = g && g.querySelector('.bheat'); return b ? { step: +[...b.classList].find((c) => /^h\\d$/.test(c)).slice(1), on: b.querySelectorAll('rect.on').length, title: b.querySelector('title').textContent } : null; })()`);
       let core = await heat('core');
-      ok(core && core.step >= 3 && core.on === core.step && /^\d+ reads, \d+ edits in 14 days$/.test(core.title), 'the heat bar of core: ' + JSON.stringify(core));
+      ok(core && core.step >= 3 && core.on === core.step && /^\d+ reads, \d+ edits in 14 days \(built-in reads and edits; Beacon's read is not counted\)$/.test(core.title), 'the heat bar of core: ' + JSON.stringify(core));
       // Recent work: the newest session first, the subagent folded, the handoff joined.
       await x.click('.gbar button', 'Recent work');
       await p.waitFor(`document.querySelectorAll('.brecent .bsession').length >= 2`, 30000);
@@ -2075,7 +2075,7 @@ module.exports = [
       await sleep(200);
       const edited = await p.eval(`Object.fromEntries([...document.querySelectorAll('.gsvg.board .bcard')].filter((g) => g.querySelector('.bedit-g')).map((g) => [g.querySelector('.btitle').textContent, g.querySelector('.bedit-g text').textContent]))`);
       core = await heat('core');
-      ok(JSON.stringify(edited) === JSON.stringify({ core: '2 edited' }) && core && core.title === '3 reads, 2 edits by the chosen session in 14 days' && !(await heat('shared')),
+      ok(JSON.stringify(edited) === JSON.stringify({ core: '2 edited' }) && core && core.title === '3 reads, 2 edits by the chosen session in 14 days (built-in reads and edits; Beacon\'s read is not counted)' && !(await heat('shared')),
         'a chosen session: Edited on core only, the heat its own: ' + JSON.stringify(edited) + ' ' + JSON.stringify(core));
       ok(await p.eval(`[...document.querySelectorAll('.brecent .bsession button')].find((q) => q.title === 'Session ${s1}').getAttribute('aria-pressed')`) === 'true', 'the session shows chosen');
       await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&folder=src%2Fmodules%2Fcore%2Fmodel');
@@ -2110,6 +2110,37 @@ module.exports = [
         await toBoard(p, '#graph?repo=' + R + '&level=board&module=core&again=1');
         ok(Object.keys(await marks()).length === 0, 'an older kind of report marks nothing');
       } finally { fs.rmSync(newer, { force: true }); fs.rmSync(older, { force: true }); }
+    },
+  },
+  {
+    // Audit 48 WO-5, from a fixed answer: the tags sit under the badge row, and the Edited tag
+    // takes the change tag's place while Changed hides the tags.
+    name: 'board tags under badges',
+    async run(p, x, h) {
+      const R = h.repo('big');
+      const card = { id: 'c0', kind: 'code', label: 'a.ts', sub: 'src/core', doc: null, defines: 'defines X', files: null, symbols: 1, lines: 10,
+        change: 'modified', changed: null, open: { file: 'src/core/a.ts' }, path: 'src/core/a.ts', line: 1, front: [], tests: { count: 1, files: ['src/core/a.test.ts'], run: null },
+        notes: null, heat: { reads: 2, edits: 1, step: 2 }, missed: { files: 1, count: 2, best_rank: null }, edited: 1 };
+      const answer = { worktree: 'C:/w', level: 'module', title: 'core', doc: null, defines: '1 file', module: 'core', folder: null, direct: false, file: null, with_modules: true,
+        inside: [card], used_by: [], uses: [], inside_more: 0, used_by_more: 0, uses_more: 0, folded: [], changed: { added: 0, modified: 1, deleted: 0 }, links: [] };
+      await x.open('#graph?repo=' + R + '&level=board');
+      await p.waitFor(boardReady, 60000);
+      await p.eval(`window.__stub['graph.board'] = () => (${JSON.stringify(answer)})`);
+      await toBoard(p, '#graph?repo=' + R + '&level=board&module=core');
+      const boxes = () => p.eval(`(() => { const r = (sel) => { const n = document.querySelector('.gsvg.board .bcard ' + sel + ' rect'); if (!n || !n.getClientRects().length) return null; const b = n.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; };
+        return { badges: [...document.querySelectorAll('.gsvg.board .bcard .bbadge rect')].map((n) => n.getBoundingClientRect().bottom), tag: r('.btag-g'), edit: r('.bedit-g') }; })()`);
+      let b = await boxes();
+      const top = Math.min(b.tag[1], b.edit[1]);
+      ok(b.badges.length === 2 && b.badges.every((y) => y <= top + 0.5), 'every badge ends above the tags: ' + JSON.stringify(b));
+      ok(b.edit[2] < b.tag[0], 'Edited left of the change tag: ' + JSON.stringify(b));
+      const tagRight = b.tag[2];
+      await x.click('.gbar button', 'Changed');
+      b = await boxes();
+      ok(b.tag === null && Math.abs(b.edit[2] - tagRight) < 0.5, 'Changed off: Edited where the change tag was: ' + JSON.stringify(b));
+      await x.click('.gbar button', 'Changed');
+      b = await boxes();
+      ok(b.tag && b.edit[2] < b.tag[0], 'Changed on: back beside it');
+      await p.eval(`delete window.__stub['graph.board']`);
     },
   },
   {

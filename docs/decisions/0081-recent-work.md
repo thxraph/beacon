@@ -19,9 +19,9 @@ The spec has the page sum a module's or folder's files from `{path: [reads, edit
 
 ### Where it is worked out
 
-- **The daemon lays it on the board's cards**, beside the notes, after the kept level is copied (`board::lay_activity`): `Card.heat` `{reads, edits, step}`, `Card.missed` `{files, count, best_rank}`, and with a chosen session `Card.edited` (how many files under the card it edited); null where there is none. A symbol card covers no file and gets none. The page draws what it is given. This differs from the spec, which had the page match paths to cards; the cover is the daemon's, so the counts match what changed and the notes exactly, and no list of files travels to the page.
-- **`graph.board` takes `session`**: the heat is then that session's rows only, and `edited` is set. It changes nothing kept: the level's key does not include it.
-- **Local only.** `ui::strip_source` nulls `heat`, `missed` and `edited` wherever they are for a LAN peer (unit test `what_sessions_did_is_dropped_for_the_lan`), and the page draws none of them, nor the `Recent work` button, when it is read-only. `stats.recent` and `stats.heat` are on `LOCAL_ONLY_METHODS`: a handoff's text can say anything, and what sessions did is this machine's. `stats.misses` stays on the LAN's list as before; the report's paths (`top_files`, now `missed_files`) are paths, not source text (decision 0043).
+- **The daemon lays it on the board's cards**, beside the notes, after the kept level is copied (`board::lay_activity`): `Card.heat` `{reads, edits, step}`, `Card.missed` `{files, count, best_rank}`, and with a chosen session `Card.edited` (how many files under the card it edited); null where there is none. A symbol card covers no file and gets none. Only the view's code and test files count, as for what changed (`graph::is_code`): a README, a doc, a lock file or a path under a nested worktree lights no card, `(no module)` included. The page draws what it is given. This differs from the spec, which had the page match paths to cards; the cover is the daemon's, so the counts are made as what changed is, and no list of files travels to the page.
+- **`graph.board` takes `session`**: the heat is then that session's rows only, and `edited` is set. It changes nothing kept: the level's key does not include it. For a LAN peer the page's API layer (`ui::page_params`) drops `session` and sets `activity: false`, with which the board reads nothing of this; only that layer sets the marker.
+- **Local only.** `ui::strip_source` nulls `heat`, `missed` and `edited` wherever they are for a LAN peer (unit test `what_sessions_did_is_dropped_for_the_lan`), and the page draws none of them, nor the `Recent work` button, when it is read-only. `stats.recent` and `stats.heat` are on `LOCAL_ONLY_METHODS`: a handoff's text can say anything, and what sessions did is this machine's. `stats.misses` stays on the LAN's list, but `strip_source` leaves the report's `missed_files` out of a LAN reply: what agents missed is this machine's, as the board's `missed` is.
 
 ### `stats.recent {repo, days}`
 
@@ -32,7 +32,7 @@ The spec has the page sum a module's or folder's files from `{path: [reads, edit
 
 ### `stats.heat {repo, days, session?}`
 
-- `days` 14 by default. `read` and `edit` rows with a path (a shell command names none, and the read gate's and the daemon's own actions are other actions), every worktree's rows by the same repo-relative path, `session`'s alone when given.
+- `days` 14 by default. `read` and `edit` rows with a path (a shell command names none, and the read gate's and the daemon's own actions are other actions). These are the built-in tools' reads and edits and the shell's reads: Beacon's own `read` logs no `touch` row (the post-tool hook does not record `mcp__` tools, and the ledger keeps no path), and a whole read the read gate denied never ran, so a module agents read only through Beacon shows no reads. The page says `built-in reads and edits`; logging `read`'s targets is a later idea., every worktree's rows by the same repo-relative path, `session`'s alone when given.
 - The answer is the spec's `{path: [reads, edits]}`, paths with at least one row only. The board lays the same figures on its cards; the page itself does not call it.
 - **Steps** (`recent::heat_step`, on reads plus edits): none at 0, then 1, up to 3, up to 10, up to 30, more. The spec's "1, 3, 10, 30 and more" read as the upper bounds of the first four steps, so there are five and a step means the same on every board.
 
@@ -69,5 +69,17 @@ The spec's target for `stats.recent`, under 50 ms on 90 days of rows, holds when
 
 - The board answers what sessions did from data Beacon already logged; nothing new is written, and a state file or report that cannot be read leaves the marks off, not the board.
 - Choosing a session redraws the level (one more `graph.board`, the level kept), so the layout does not move.
-- A touch row's path is as the agent typed it, relative to its worktree; a path that differs in case from the stored one does not match a card.
-- The badge row and the tag row of a card share 3 pixels where both are drawn (as with the change tag since wave 1a), and a long footer runs under a tag; left as wave 1a and 1b drew them.
+- The hook stores a touch row's path canonicalised (`git::identity`, the on-disk case), relative to the worktree it found, so only a case-only rename the disk did not follow mismatches a card. A built-in Read of another worktree's file by its absolute path, made from the main checkout, is stored under the main worktree as `.claude/worktrees/<wt>/...` and counts on no card.
+- A long footer runs under a tag, as wave 1a drew it.
+
+## Audit 48 (2026-12-08)
+
+An audit of wave D found one medium and four low items; the coordinator decided its two open questions. What changed:
+
+- **WO-1 (medium):** `lay_activity` matched every touch and missed path with the cards' covers, so `(no module)` (and a repo without modules' root `(files at the root)` card) collected README, docs, `CLAUDE.md`, lock files, `.git/**` and `.claude/worktrees/**` activity. It now keeps only the view's code and test paths, as `with_changes` does. `recent_work_heat_and_missed_files` adds a README read twelve times, a doc edited, a nested worktree's path read and a doc missed three times: `(no module)` stays without heat, `edited` and `missed`, and `shop`'s heat does not change. `stats.heat` and `stats.recent` still answer every path (Recent work lists every file a session edited).
+- **WO-2:** one session's heat is read through `touch(session)` (`recent::SESSION_HEAT_SQL`, its `action` and `time` terms written `+action`, `+time` so the planner leaves `touch_action`, which read every row of the window: 23 ms against 0.2 ms on 270,000 rows in the audit's probe); unit test `heat_reads_through_its_index` (`EXPLAIN QUERY PLAN` of both statements). The incremental counting the audit offered was not taken.
+- **WO-3:** for a LAN peer, `ui::page_params` drops `session` and sets `activity: false`; `board::answer` then skips `lay_activity` (no state file opened, no heat read, nothing added to the kept heat). `strip_source`'s nulling stays as the second guard. Unit test `a_lan_board_call_reads_no_activity`; a local caller's `activity` is removed.
+- **WO-4:** `misses::rank` and `misses::best` are the one copy the follow check and the ranking score use; behaviour unchanged.
+- **WO-5:** the tags are drawn at `CH - 18`, under the badge row (63 to 78) rather than overlapping it by 3 pixels; while `Changed` hides the change tags, the `Edited` tag moves into the change tag's place. Page check `board tags under badges`.
+- **Open question 1, decided:** the heat does not see Beacon's own `read` nor reads the read gate denied; the tooltip, the legend and the help say `built-in reads and edits` and that Beacon's read is not counted (above).
+- **Open question 2, decided:** `missed_files` is local only, as the board's `missed` is: `ui::strip_source` drops a `missed_files` key from LAN replies, so the LAN's `stats.misses` no longer carries it (`n1_a_lan_peer_gets_no_source_text` writes a report with a marker in a missed path).

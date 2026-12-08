@@ -446,16 +446,8 @@ impl Figures {
         for (k, (n, rank)) in &o.missed {
             let m = self.missed.entry(k.clone()).or_default();
             m.0 += n;
-            m.1 = best_rank(m.1, *rank);
+            m.1 = best([m.1, *rank].into_iter());
         }
-    }
-}
-
-/// The better of two places in an answer: the smaller; none only when neither is a place.
-fn best_rank(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
     }
 }
 
@@ -775,6 +767,16 @@ pub(crate) fn pointer_lines(text: &str) -> Vec<(String, Vec<String>)> {
         out.push((p.path.to_lowercase(), names));
     }
     out
+}
+
+/// The 1-based place of `file` among an answer's files.
+pub(crate) fn rank(files: &[String], file: &str) -> Option<usize> {
+    files.iter().position(|f| f == file).map(|i| i + 1)
+}
+
+/// The best of a batch's ranks: the smallest, `None` when no answer holds the file.
+pub(crate) fn best(ranks: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    ranks.flatten().min()
 }
 
 /// The files an answer's pointer lines name, in order, each once.
@@ -1272,28 +1274,24 @@ fn parse(path: &Path, subagent: bool, repos: &[Tracked], since: &str) -> Result<
             .find_map(|(t, cwd)| touched_file(t, cwd, &repos[first.repo], &all));
         let repeated = batch.iter().any(|p| p.repeated);
         // Decision 0081: the file touched next that no answer of the batch ranked first, as the
-        // ranking score counts a batch (`ranking::run`), for the report's `missed_files`.
-        let ranks: Vec<Option<usize>> = batch
+        // ranking score counts a batch (`ranking::run`, the same `rank` and `best`), for the
+        // report's `missed_files`.
+        let answered: Vec<&[(String, Vec<String>)]> = batch
             .iter()
             .filter(|p| !p.failed)
             .filter_map(|p| p.answer.as_deref())
-            .map(|lines| {
-                let files = ranked_files(lines);
-                next.as_ref()
-                    .and_then(|n| files.iter().position(|f| f == n).map(|i| i + 1))
-            })
             .collect();
         if let Some(file) = &next
-            && !ranks.is_empty()
+            && !answered.is_empty()
         {
-            let rank = ranks.into_iter().fold(None, best_rank);
-            if rank != Some(1) {
+            let logged = best(answered.iter().map(|l| rank(&ranked_files(l), file)));
+            if logged != Some(1) {
                 let m = run.repos[first.repo]
                     .missed
                     .entry(file.clone())
                     .or_default();
                 m.0 += 1;
-                m.1 = best_rank(m.1, rank);
+                m.1 = best([m.1, logged].into_iter());
             }
         }
         for p in batch {

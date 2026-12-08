@@ -147,6 +147,8 @@ impl Cover {
 /// `graph.board {module?, folder?, direct?, file?, session?}`: the level the parameters name
 /// (none: the repo), kept per level, with what changed against `HEAD`, the notes of
 /// `<home>/state.db` and what sessions did (`lay_activity`; `session` narrows it) laid over it.
+/// `activity: false`, which `ui` sets for a LAN peer (audit 48 WO-3), leaves what sessions did
+/// out without reading it.
 pub(crate) fn answer(
     store: &Store,
     checkout: &Checkout,
@@ -187,15 +189,18 @@ pub(crate) fn answer(
         lay_notes(&mut answer, &level, repo, &notes, crate::note::now());
     }
     lap.lap("board_notes");
-    lay_activity(
-        &mut answer,
-        &level,
-        repo,
-        checkout,
-        home,
-        params["session"].as_str(),
-    );
-    lap.lap("board_activity");
+    if params["activity"] != json!(false) {
+        lay_activity(
+            &mut answer,
+            &level,
+            repo,
+            checkout,
+            &view,
+            home,
+            params["session"].as_str(),
+        );
+        lap.lap("board_activity");
+    }
     Ok(answer)
 }
 
@@ -204,13 +209,16 @@ pub(crate) fn answer(
 /// `session`'s when given); `missed` `{files, count, best_rank}`, the files under it that the
 /// newest misses report counts at least `MISSED_AT` times, their counts summed and the best
 /// rank (null: never ranked); with `session`, `edited`, how many files under it the session
-/// edited. Null where there is none; a symbol card covers no file. A touch log or report that
-/// cannot be read leaves them off, not the board. `ui::strip_source` nulls all three for the LAN.
+/// edited. Only the view's code and test files count, as for what changed (audit 48 WO-1): a
+/// README, a doc or a path under a nested worktree lights no card. Null where there is none; a
+/// symbol card covers no file. A touch log or report that cannot be read leaves them off, not
+/// the board. `ui::strip_source` nulls all three for the LAN.
 fn lay_activity(
     v: &mut Value,
     level: &Level,
     repo: &Repo,
     checkout: &Checkout,
+    view: &[File],
     home: &Path,
     session: Option<&str>,
 ) {
@@ -225,14 +233,20 @@ fn lay_activity(
     if heat.is_empty() && missed.is_empty() {
         return;
     }
+    let code: HashSet<&str> = view
+        .iter()
+        .filter(|f| is_code(f))
+        .map(|f| f.path.as_str())
+        .collect();
     let module = |p: &str| repo.module_of(p).map(|m| m.name.as_str());
     let heat: Vec<(&str, Option<&str>, [u64; 2])> = heat
         .iter()
+        .filter(|(p, _)| code.contains(p.as_str()))
         .map(|(p, h)| (p.as_str(), module(p), *h))
         .collect();
     let missed: Vec<(&crate::recent::Missed, Option<&str>)> = missed
         .iter()
-        .filter(|m| m.count >= MISSED_AT)
+        .filter(|m| m.count >= MISSED_AT && code.contains(m.path.as_str()))
         .map(|m| (m, module(&m.path)))
         .collect();
     let Some(cards) = v["inside"].as_array_mut() else {

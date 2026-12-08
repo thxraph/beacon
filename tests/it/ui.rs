@@ -1587,6 +1587,25 @@ fn n1_a_lan_peer_gets_no_source_text() {
     for method in beacon::ui::READ_ONLY_METHODS {
         calls.push((method, read_only_params(method, &common)));
     }
+    // The misses report's missed files are this machine's (decision 0081, audit 48): the LAN's
+    // `stats.misses` has no `missed_files`.
+    write(
+        &home,
+        "reports/misses-2026-12-01.json",
+        &json!({"since": "2026-12-01T00:00:00Z", "now": "2026-12-08T00:00:00Z", "summary": [],
+            "top_names": [], "top_files": [], "note_actions": [], "total": {},
+            "repos": [{"name": "vault", "repo": common,
+                "missed_files": [{"path": format!("src/{MARK}.ts"), "count": 3, "best_rank": 2}]}]})
+        .to_string(),
+    );
+    let local = page.api("stats.misses", json!({}));
+    assert!(
+        local["report"]["repos"][0]["missed_files"]
+            .to_string()
+            .contains(MARK),
+        "{local}"
+    );
+    calls.push(("graph.board", json!({"repo": common, "session": "s1"})));
     // This machine sees the value in the signatures: the marker is there to be found.
     let local = page.api("graph.find", json!({"repo": common, "query": "key"}));
     assert!(local.to_string().contains(MARK), "{local}");

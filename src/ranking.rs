@@ -6,7 +6,7 @@
 
 use crate::git::{Checkout, Reader, SharedReader};
 use crate::locate::{self, Kind, Placed, Query, Scope, holds, locate};
-use crate::misses::{self, Located, Options, Tracked};
+use crate::misses::{self, Located, Options, Tracked, best, rank};
 use crate::profile::Repo;
 use crate::report::{n, pct, rows, s, table, u};
 use crate::store::{self, File, Store};
@@ -332,16 +332,6 @@ impl Figures {
             "reasons": self.reasons.json(),
         })
     }
-}
-
-/// The 1-based place of `file` among an answer's files.
-fn rank(files: &[String], file: &str) -> Option<usize> {
-    files.iter().position(|f| f == file).map(|i| i + 1)
-}
-
-/// The best of a batch's ranks: the smallest, `None` when no answer holds the file.
-fn best(ranks: impl Iterator<Item = Option<usize>>) -> Option<usize> {
-    ranks.flatten().min()
 }
 
 /// The synced worktree a call ran in: the one whose root is the longest root of the repo

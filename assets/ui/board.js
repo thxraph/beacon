@@ -25,8 +25,12 @@ window.beaconBoard = function (h) {
 
   // Fixed sizes: a card, a pill, the gaps between layers, cards, pills and the three bands.
   const CW = 260, CH = 96, GX = 64, GY = 18, PW = 200, PH = 30, PG = 8, BAND = 96, HEAD = 34;
+  // The tags' row: under the badge row (63 to 78), above the card's bottom edge (audit 48 WO-5).
+  const TAG_Y = CH - 18;
   // Shown or hidden for every level, in memory: the change tags, and every line between cards.
   let tags = true, allLines = false;
+  // An Edited tag sits left of the change tag, or in its place while Changed hides the tags.
+  const editAt = (e) => e.setAttribute('transform', 'translate(' + (tags ? e.dataset.x : e.dataset.x0) + ',' + TAG_Y + ')');
   // The level drawn now: its search hook and Enter in the search box (graph.js asks it).
   let current = null;
   // Recent work (decision 0081), this machine only: whether its panel is open, and the session
@@ -71,7 +75,10 @@ window.beaconBoard = function (h) {
   const isFile = (c) => c.kind === 'code' || c.kind === 'test';
   // What sessions did (decision 0081), this machine only: the heat's words, agents miss this,
   // and a chosen session's edits.
-  const heatWords = (t) => plural(t.reads, 'read') + ', ' + plural(t.edits, 'edit') + (sessionOf(currentRepo) ? ' by the chosen session' : '') + ' in 14 days';
+  // Beacon's own read logs no file and a read the read gate denied never ran (audit 48), so the
+  // heat counts the built-in tools' reads and edits.
+  const heatWords = (t) => plural(t.reads, 'read') + ', ' + plural(t.edits, 'edit') + (sessionOf(currentRepo) ? ' by the chosen session' : '') +
+    ' in 14 days (built-in reads and edits; Beacon\'s read is not counted)';
   function missWords(c) {
     const m = c.missed, rank = m.best_rank === null ? 'no answer named ' + (m.files === 1 ? 'it' : 'them') : 'best rank ' + num(m.best_rank);
     return (isFile(c) ? 'Agents miss this: touched next ' : plural(m.files, 'file') + ' agents miss: touched next ') + plural(m.count, 'time') +
@@ -319,7 +326,7 @@ window.beaconBoard = function (h) {
 
     const legend = [el('span', { class: 'gmeta', text: 'Lines: imports, importer to imported; three widths by count' }),
       el('span', { class: 'btag-key' }, el('span', { class: 'btag', text: 'Changed' }), ' against HEAD'),
-      local ? el('span', { class: 'gmeta', text: 'Left bar: reads and edits in 14 days' }) : null,
+      local ? el('span', { class: 'gmeta', text: 'Left bar: built-in reads and edits in 14 days' }) : null,
       local && sessionOf(ctx.repo) ? el('span', { class: 'btag-key' }, el('span', { class: 'btag bedit', text: 'Edited' }), ' by the chosen session') : null];
     const help = 'Cards in the middle are what this level holds; pills on the left import into them, pills on the right are imported by them. ' +
       'A line joins two cards an import joins; between cards only those of the card under the pointer or chosen are drawn, unless Lines is on. ' +
@@ -327,7 +334,7 @@ window.beaconBoard = function (h) {
       'Drag to pan, the wheel zooms; zoomed out below 60%, the cards show their titles larger and leave out their descriptions and figures. ' +
       'The arrow keys move between cards, 0 fits, F fills the window, / searches. ' +
       '✓ counts the tests impact names for a file (tests M/N: a folder\'s files with a test); ◆ counts the decisions and dead ends (red) noted about it.' +
-      (local ? ' The bar on a card\'s left edge rises with the reads and edits sessions made under it in 14 days (1, 3, 10, 30, more); ⚑ marks files agents ' +
+      (local ? ' The bar on a card\'s left edge rises with the built-in reads and edits sessions made under it in 14 days (1, 3, 10, 30, more; Beacon\'s read is not counted); ⚑ marks files agents ' +
         'touched next after a locate answer that did not rank them first, at least twice in the newest misses report. Recent work lists the sessions of the ' +
         'last 7 days that edited files here; choosing one tags its files Edited and narrows the bars to its reads and edits.' : '');
     const drawn = drawing(c, legend, help);
@@ -376,6 +383,7 @@ window.beaconBoard = function (h) {
       bTags.setAttribute('aria-pressed', String(tags));
       c.svg.classList.toggle('lines-all', allLines);
       c.svg.classList.toggle('no-tags', !tags);
+      c.svg.querySelectorAll('.bedit-g').forEach(editAt);
     };
     bLines.addEventListener('click', () => { allLines = !allLines; apply(); });
     bTags.addEventListener('click', () => { tags = !tags; apply(); });
@@ -476,14 +484,17 @@ window.beaconBoard = function (h) {
         if (tag) {
           const w = tag.length * 6 + 10;
           tagX -= w + 5;
-          g.append(sv('g', { class: 'btag-g', transform: 'translate(' + (CW - 10 - w).toFixed(1) + ',' + (CH - 21) + ')' }, sv('rect', { width: w.toFixed(1), height: 15 }),
+          g.append(sv('g', { class: 'btag-g', transform: 'translate(' + (CW - 10 - w).toFixed(1) + ',' + TAG_Y + ')' }, sv('rect', { width: w.toFixed(1), height: 15 }),
             sv('text', { x: 5, y: 11 }, tag)));
         }
-        // A chosen session's edits (decision 0081): a purple tag beside the change tag.
+        // A chosen session's edits (decision 0081): a purple tag beside the change tag, in its
+        // place when Changed hides the change tags (`editAt`).
         if (local && card.edited) {
           const t = isFile(card) ? 'Edited' : num(card.edited) + ' edited', w = t.length * 6 + 10;
-          g.append(sv('g', { class: 'bedit-g', transform: 'translate(' + (tagX - w).toFixed(1) + ',' + (CH - 21) + ')' }, svTitle(editWords(card)),
-            sv('rect', { width: w.toFixed(1), height: 15 }), sv('text', { x: 5, y: 11 }, t)));
+          const e = sv('g', { class: 'bedit-g', 'data-x': (tagX - w).toFixed(1), 'data-x0': (CW - 10 - w).toFixed(1) }, svTitle(editWords(card)),
+            sv('rect', { width: w.toFixed(1), height: 15 }), sv('text', { x: 5, y: 11 }, t));
+          editAt(e);
+          g.append(e);
         }
         // The heat (decision 0081): five steps on the left edge, lit from the bottom up to the
         // card's step, in that step's colour.

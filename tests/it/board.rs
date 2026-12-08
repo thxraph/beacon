@@ -1153,6 +1153,41 @@ fn recent_work_heat_and_missed_files() {
         Some("src/shop/cart.ts"),
         None,
     );
+    // Audit 48 WO-1: rows of files no card counts (a README, a doc, a file of a linked worktree
+    // read by its path under the main checkout) light no card, `(no module)` included.
+    for _ in 0..12 {
+        touch(
+            &db,
+            now - 285,
+            "s1",
+            &common,
+            main,
+            "read",
+            Some("README.md"),
+            None,
+        );
+    }
+    touch(
+        &db,
+        now - 285,
+        "s1",
+        &common,
+        main,
+        "edit",
+        Some("docs/a.md"),
+        None,
+    );
+    let nested = ".claude/worktrees/wt/src/shop/cart.ts";
+    touch(
+        &db,
+        now - 285,
+        "s1",
+        &common,
+        main,
+        "read",
+        Some(nested),
+        None,
+    );
     let long = format!("Next: carts. {}", "word ".repeat(60));
     save(
         &state,
@@ -1207,9 +1242,9 @@ fn recent_work_heat_and_missed_files() {
     );
     assert_eq!(
         s1["files"],
-        json!(["src/core/price.ts", "src/shop/cart.ts"])
+        json!(["docs/a.md", "src/core/price.ts", "src/shop/cart.ts"])
     );
-    assert_eq!(s1["edits"], json!(2));
+    assert_eq!(s1["edits"], json!(3));
     assert_eq!(
         s1["agents"],
         json!([{"agent": "a1", "edits": 1, "files": ["src/core/price.ts"]}])
@@ -1225,7 +1260,8 @@ fn recent_work_heat_and_missed_files() {
     let heat = ops.handle("stats.heat", json!({"repo": common})).unwrap();
     assert_eq!(
         heat,
-        json!({"src/shop/cart.ts": [3, 2], "src/core/price.ts": [0, 1], "src/admin/report.ts": [0, 1]})
+        json!({"src/shop/cart.ts": [3, 2], "src/core/price.ts": [0, 1], "src/admin/report.ts": [0, 1],
+            "README.md": [12, 0], "docs/a.md": [0, 1], nested: [1, 0]})
     );
     let s2 = ops
         .handle("stats.heat", json!({"repo": common, "session": "s2"}))
@@ -1244,6 +1280,7 @@ fn recent_work_heat_and_missed_files() {
     );
     assert_eq!(card(&v, "admin")["heat"]["edits"], json!(1));
     assert_eq!(card(&v, "shop")["edited"], json!(null));
+    assert_eq!(card(&v, "(no module)")["heat"], json!(null));
     let v = ask(&ops, &repo, json!({"module": "shop"}));
     assert_eq!(card(&v, "cart.ts")["heat"]["reads"], json!(3));
     assert_eq!(card(&v, "cart.test.ts")["heat"], json!(null));
@@ -1257,6 +1294,8 @@ fn recent_work_heat_and_missed_files() {
     assert_eq!(card(&v, "core")["edited"], json!(1));
     assert_eq!(card(&v, "admin")["edited"], json!(null));
     assert_eq!(card(&v, "admin")["heat"], json!(null));
+    assert_eq!(card(&v, "(no module)")["edited"], json!(null));
+    assert_eq!(card(&v, "(no module)")["heat"], json!(null));
 
     // Kept until a new row comes.
     touch(
@@ -1313,6 +1352,7 @@ fn recent_work_heat_and_missed_files() {
             {"path": "src/shop/cart.ts", "count": 3, "best_rank": 2},
             {"path": "src/core/index.ts", "count": 2, "best_rank": null},
             {"path": "src/core/price.ts", "count": 1, "best_rank": 4},
+            {"path": "docs/a.md", "count": 3, "best_rank": null},
         ]))),
     );
     let v = ask(&ops, &repo, json!({}));
@@ -1325,6 +1365,7 @@ fn recent_work_heat_and_missed_files() {
         json!({"files": 1, "count": 2, "best_rank": null})
     );
     assert_eq!(card(&v, "admin")["missed"], json!(null));
+    assert_eq!(card(&v, "(no module)")["missed"], json!(null));
     let v = ask(&ops, &repo, json!({"module": "core"}));
     assert_eq!(card(&v, "price.ts")["missed"], json!(null));
     assert_eq!(card(&v, "index.ts")["missed"]["files"], json!(1));
