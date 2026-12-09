@@ -2747,3 +2747,67 @@ fn a_short_qualified_name_finds_its_definition() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Decision 0083: a query naming an identifier defined under exactly that name in two or more
+/// files gets one line naming those files, in answer order, before the pointers; a name defined
+/// in one file, another case, a longer name and a query of several words get none.
+#[test]
+fn a_name_defined_in_several_files_gets_one_line_naming_them() {
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "src/a/store.ts".into(),
+            "export function save() {}\n".into(),
+        ),
+        (
+            "src/b/store.ts".into(),
+            "export function save() {}\n".into(),
+        ),
+        (
+            "src/cart.ts".into(),
+            "export class Cart {\n  save() {}\n}\n".into(),
+        ),
+        ("src/d.ts".into(), "export function saveAll() {}\n".into()),
+        ("src/e.ts".into(), "export function Save() {}\n".into()),
+    ];
+    for i in 0..7 {
+        files.push((
+            format!("src/load{i}.ts"),
+            "export function load() {}\n".into(),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let (dir, repo) = setup("lookalikes", &files);
+    let mut store = open_store(&dir);
+    let c = refresh(&mut store, &repo);
+
+    let out = find(&store, &c, "save");
+    let line = first_line(&out);
+    assert!(
+        line.starts_with("`save` is defined in 3 files: ") && line.ends_with(" (pick by path)"),
+        "{out}"
+    );
+    for path in ["src/a/store.ts", "src/b/store.ts", "src/cart.ts"] {
+        assert!(line.contains(path), "{path}: {out}");
+    }
+    assert!(
+        !line.contains("src/d.ts") && !line.contains("src/e.ts"),
+        "{out}"
+    );
+    // Past five files, the rest are counted.
+    let out = find(&store, &c, "load");
+    let line = first_line(&out);
+    assert!(
+        line.starts_with("`load` is defined in 7 files: ")
+            && line.ends_with(", … 2 more (pick by path)"),
+        "{out}"
+    );
+    assert_eq!(line.matches("src/load").count(), 5, "{out}");
+    // One file defines these: no line.
+    for q in ["saveAll", "Cart.save", "save store"] {
+        let out = find(&store, &c, q);
+        assert!(!out.contains("is defined in"), "{q}: {out}");
+    }
+}

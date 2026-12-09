@@ -363,6 +363,9 @@ struct Worktree {
     born: u64,
     /// When its last refresh ended and how many times this daemon refreshed it.
     refreshed: Option<(Instant, u64)>,
+    /// The touch log's last row id when its last refresh began: a write the hooks record in
+    /// it after that ends its refresh window (decision 0083).
+    writes_seen: i64,
     /// When its last walk for untracked files began, as an instant and in Unix seconds (the
     /// time of the hooks' rows).
     walked: Option<(Instant, i64)>,
@@ -770,7 +773,7 @@ impl Ops {
             }
             // A walk recorded since the call began counts only once its refresh ended: until
             // then that refresh may still be indexing what the walk found (audit 22 L2).
-            if !how.own && !(how.walk && running) && !held.stale(root, how, called) {
+            if !how.own && !(how.walk && running) && !held.stale(home, root, how, called) {
                 break (loaded, stamp, reloaded, String::new());
             }
             if running {
@@ -884,6 +887,8 @@ impl Ops {
         }
         let start = Instant::now();
         let secs = crate::note::now();
+        // A write recorded from here on ends the window of this refresh (decision 0083).
+        let mark = held.touch_mark(&self.home);
         let mut plan = store::plan_sync(&held.store, checkout, walk.is_some())?;
         drop(held);
         #[cfg(test)]
@@ -958,6 +963,7 @@ impl Ops {
         crate::trace::add("indexed", i.indexed + i.skipped + i.left_pending);
         let w = held.worktree(root);
         w.refreshed = Some((Instant::now(), w.refreshed.map_or(0, |r| r.1) + 1));
+        w.writes_seen = mark;
         lap.lap("refresh");
         let left_out: String = s
             .left_out
@@ -1693,6 +1699,7 @@ impl Ops {
                         &repo,
                         &graphs.import,
                         &mut symbols,
+                        &self.texts,
                         &t,
                     )?)
                 };
@@ -1841,15 +1848,20 @@ impl Inner {
     }
 
     /// Whether the worktree `root` needs a refresh before a call made at `called` answers, as
-    /// `how` asks: its last refresh ended `how.window` ago or longer (or it has none); for the
+    /// `how` asks: its last refresh ended `how.window` ago or longer (or it has none), or the
+    /// hooks recorded a write in it since that refresh began (decision 0083); for the
     /// background thread, its last walk is `walk_every` old or more; for `how.walk`, no walk
     /// began at or after `called`.
-    fn stale(&self, root: &str, how: Fresh, called: Instant) -> bool {
-        let w = self.worktrees.get(root);
-        let old = how.window.is_some_and(|window| {
-            w.and_then(|w| w.refreshed)
-                .is_none_or(|(at, _)| at.elapsed() >= window)
+    fn stale(&mut self, home: &Path, root: &str, how: Fresh, called: Instant) -> bool {
+        let last = self
+            .worktrees
+            .get(root)
+            .and_then(|w| w.refreshed.map(|(at, _)| (at, w.writes_seen)));
+        let old = how.window.is_some_and(|window| match last {
+            None => true,
+            Some((at, seen)) => at.elapsed() >= window || self.written_after(home, root, seen),
         });
+        let w = self.worktrees.get(root);
         // A walk due by age that a request left for the background thread; with `walk_every`
         // zero none is left.
         let aged = how.queued.is_some()
@@ -1945,25 +1957,60 @@ impl Inner {
     /// opened or asked counts as a write, and a failed query drops the connection so the next
     /// call opens it again.
     fn written(&mut self, home: &Path, root: &str, since: i64) -> bool {
-        if self.touches.is_none() {
-            match State::open_read_only(&home.join("state.db")) {
-                Ok(state) => self.touches = state,
-                Err(_) => return true,
-            }
-        }
-        let Some(state) = &self.touches else {
-            return false;
-        };
-        let asked = state.conn().query_row(
+        self.ask_touches(
+            home,
             "SELECT EXISTS(SELECT 1 FROM touch WHERE time >= ?1 AND worktree = ?2
              AND (action = 'edit' OR tool IN ('Bash', 'PowerShell')))",
             rusqlite::params![since, root],
-            |r| r.get(0),
-        );
-        asked.unwrap_or_else(|_| {
-            self.touches = None;
-            true
-        })
+            (false, true),
+        )
+    }
+
+    /// Whether the hooks recorded, in a touch log row after the row id `seen`, a write in the
+    /// worktree `root` as [`Inner::written`] counts one (decision 0083). Row ids only grow, so
+    /// a write is seen once, whatever second it was made in.
+    fn written_after(&mut self, home: &Path, root: &str, seen: i64) -> bool {
+        self.ask_touches(
+            home,
+            "SELECT EXISTS(SELECT 1 FROM touch WHERE id > ?1 AND worktree = ?2
+             AND (action = 'edit' OR tool IN ('Bash', 'PowerShell')))",
+            rusqlite::params![seen, root],
+            (false, true),
+        )
+    }
+
+    /// The touch log's last row id, 0 when there is none or it cannot be asked.
+    fn touch_mark(&mut self, home: &Path) -> i64 {
+        self.ask_touches(home, "SELECT COALESCE(MAX(id), 0) FROM touch", [], (0, 0))
+    }
+
+    /// One value from the hooks' touch log, through the daemon's read-only connection to
+    /// `state.db`, opened when first needed: `none.0` when there is no file, `none.1` when it
+    /// cannot be opened or asked; a failed query drops the connection so the next call opens
+    /// it again.
+    fn ask_touches<T: rusqlite::types::FromSql>(
+        &mut self,
+        home: &Path,
+        sql: &str,
+        params: impl rusqlite::Params,
+        none: (T, T),
+    ) -> T {
+        if self.touches.is_none() {
+            match State::open_read_only(&home.join("state.db")) {
+                Ok(state) => self.touches = state,
+                Err(_) => return none.1,
+            }
+        }
+        let Some(state) = &self.touches else {
+            return none.0;
+        };
+        state
+            .conn()
+            .query_row(sql, params, |r| r.get(0))
+            .unwrap_or_else(|_| {
+                self.touches = None;
+                none.1
+            })
     }
 
     /// Whether a walk for untracked files of the worktree `root` started at or after `t`.

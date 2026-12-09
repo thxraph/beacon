@@ -621,6 +621,46 @@ pub fn find(
     Ok(out)
 }
 
+/// The files of `view` holding `name` as a whole word (case included; a word boundary only
+/// where `name` starts or ends with a word character), each with the numbers of its lines
+/// holding it, in path order: what `impact` looks for when nothing resolved uses a symbol
+/// (decision 0083). The files `never_index` or `exclude.search` match are not read; binary and
+/// large files are skipped; contents come from `texts`, and new ones go to it, as for [`find`].
+pub fn word_lines<'v>(
+    view: &'v [File],
+    checkout: &Checkout,
+    repo: &Repo,
+    texts: &Texts,
+    name: &str,
+) -> Result<Vec<(&'v File, Vec<usize>)>> {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let edge = |at: bool| if at { r"(?-u:\b)" } else { "" };
+    let text = format!(
+        "{}{}{}",
+        edge(word(name.chars().next())),
+        regex::escape(name),
+        edge(word(name.chars().last()))
+    );
+    let p = pattern(&Query {
+        text,
+        regex: Some(true),
+        ..Query::default()
+    })?;
+    let scope: Vec<&File> = view
+        .iter()
+        .filter(|f| !repo.never_indexed(&f.path) && !repo.hidden(&f.path))
+        .collect();
+    let seen = search(checkout, texts, &scope, &p)?;
+    Ok(scope
+        .into_iter()
+        .zip(seen)
+        .filter_map(|(f, s)| match s {
+            Seen::Text(Some((_, hits))) => Some((f, hits.iter().map(|h| h.line).collect())),
+            _ => None,
+        })
+        .collect())
+}
+
 /// What the search made of each of `scope`, by position, in one pass: each file's content from
 /// `texts`, or read (blobs in parallel, the working-tree files of the overlay on this thread,
 /// through one git index), searched at once; only matching files' contents are held, and new

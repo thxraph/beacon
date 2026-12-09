@@ -708,7 +708,7 @@ tests to run (2):
   src/money.test.ts  same name
   src/cart.test.ts  imports a user
 src/dates.ts:1-3  function format(d: Date): string  [{dates}]
-nothing uses it and no test covers it"
+nothing uses it and no test covers it; no file mentions the name outside its definitions"
         )
     );
     assert_eq!(
@@ -1227,10 +1227,106 @@ no test uses it",
         format!(
             "{}
 src/cart.ts:5-5  Cart.close(): void  [{}]
-nothing uses it and no test covers it",
+no resolved uses and no test covers it; the name appears outside its definition in 2 files (by text, not resolved): src/session.ts (1), src/till.ts (2)",
             first("close"),
             hash("src/cart.ts")
         )
+    );
+}
+
+/// The fixture of decision 0083: `checkout` is defined in `src/cart.ts` and nothing imports
+/// it, but files name it by text; `pay` is imported and called.
+fn by_text_project() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            ".beacon.toml",
+            "[exclude]\nsearch = [\"vendor/**\"]\nnever_index = [\"generated/**\"]\n",
+        ),
+        (
+            "src/cart.ts",
+            "export function checkout(): number {\n  return 1;\n}\n// checkout is called by name from the routes\nexport function pay(): number {\n  return 2;\n}\n",
+        ),
+        (
+            "src/shop.ts",
+            "import { pay } from './cart';\nexport function run(call: (n: string) => void) {\n  call('checkout');\n  call('checkout');\n  return pay();\n}\n",
+        ),
+        ("src/routes.json", "{\"handler\": \"checkout\"}\n"),
+        ("docs/flow.md", "# Flow\n\nThen checkout runs.\n"),
+        (
+            "src/other.ts",
+            "export const checkoutAll = 1;\nexport const precheckout = 2;\n",
+        ),
+        ("vendor/lib.ts", "export const v = 'checkout';\n"),
+        ("generated/out.ts", "export const g = 'checkout';\n"),
+        (
+            "src/lonely.ts",
+            "export function lonely(): number {\n  return 3;\n}\n",
+        ),
+    ]
+}
+
+/// Decision 0083: when nothing resolved uses a symbol, `impact` looks for its name as a whole
+/// word in the view's text, outside its definition, leaving out the files the profile excludes
+/// from search or from the index, and lists the files with a count each, code and tests first.
+/// A symbol with resolved users gets no such line; one no file names says so.
+#[test]
+fn a_symbol_nothing_resolves_is_looked_for_by_text() {
+    let (_dir, repo, home) = setup("by_text", &by_text_project());
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let out = ask(&store, &c, &r, &graph, "checkout");
+    assert!(
+        out.ends_with("\nno resolved uses and no test covers it; the name appears outside its definition in 4 files (by text, not resolved): src/cart.ts (1), src/shop.ts (2), docs/flow.md (1), src/routes.json (1)"),
+        "{out}"
+    );
+    // Resolved users: the answer is the one it always was, with no text search.
+    let out = ask(&store, &c, &r, &graph, "pay");
+    assert!(
+        out.contains("1 use in 1 file:\n  src/shop.ts:2-6  run"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("by text") && !out.contains("mentions"),
+        "{out}"
+    );
+    // No other line names it.
+    let out = ask(&store, &c, &r, &graph, "lonely");
+    assert!(
+        out.ends_with(
+            "\nnothing uses it and no test covers it; no file mentions the name outside its definition"
+        ),
+        "{out}"
+    );
+}
+
+/// Decision 0083: a common name lists at most 10 files and says how many more there are.
+#[test]
+fn a_common_name_by_text_is_cut() {
+    let mut files: Vec<(String, String)> = vec![(
+        "src/ids.ts".to_string(),
+        "export function id(): number {\n  return 0;\n}\n".to_string(),
+    )];
+    for i in 0..12 {
+        files.push((
+            format!("src/m{i:02}.ts"),
+            format!("export const m{i} = {{ id: {i} }};\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let (_dir, repo, home) = setup("by_text_cut", &files);
+    let mut store = open(&home);
+    let (c, r, graph) = refresh(&mut store, &home, &repo);
+    let out = ask(&store, &c, &r, &graph, "id");
+    let listed: Vec<String> = (0..10).map(|i| format!("src/m{i:02}.ts (1)")).collect();
+    assert!(
+        out.ends_with(&format!(
+            "\nno resolved uses and no test covers it; the name appears outside its definition in 12 files (by text, not resolved): {}, … 2 more",
+            listed.join(", ")
+        )),
+        "{out}"
     );
 }
 
@@ -2253,4 +2349,28 @@ fn a_private_member_is_found_by_its_name() {
         assert!(out.contains("src/p.ts:2-4  P.#secret()"), "{q}: {out}");
         assert!(out.contains("  src/p.ts:5-7  P.run"), "{q}: {out}");
     }
+}
+
+/// Decision 0083, through the daemon: the text it searches is the view's as it is now (its
+/// contents are kept by hash, so an edit is read again), and the answer for a symbol nothing
+/// resolves no longer names a file that stopped naming it.
+#[test]
+fn impact_by_text_through_the_daemon_follows_an_edit() {
+    let (_dir, repo, home) = setup("by_text_cli", &by_text_project());
+    let _guard = Guard(home.clone());
+    let out = stdout(&beacon(&repo, &home, &["impact", "checkout"]));
+    assert!(
+        out.contains("in 4 files (by text, not resolved): src/cart.ts (1), src/shop.ts (2), "),
+        "{out}"
+    );
+    write(
+        &repo,
+        "src/shop.ts",
+        "import { pay } from './cart';\nexport function run() {\n  return pay();\n}\n",
+    );
+    let out = stdout(&beacon(&repo, &home, &["impact", "checkout"]));
+    assert!(
+        out.contains("in 3 files (by text, not resolved): src/cart.ts (1), docs/flow.md (1), src/routes.json (1)\n"),
+        "{out}"
+    );
 }

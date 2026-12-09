@@ -26,6 +26,8 @@ pub const CHANGED: &str = "--changed";
 const MAX_TESTS: usize = 20;
 /// Most defining files shown for a symbol.
 const MAX_DEFINERS: usize = 5;
+/// Most files named by text for a symbol nothing resolved uses (decision 0083).
+const MAX_MENTIONS: usize = 10;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Target {
@@ -533,6 +535,7 @@ pub fn impact(
         repo,
         graph,
         &mut || Ok(Arc::new(SymbolGraph::build(store, checkout, graph)?)),
+        &crate::occurrences::Texts::default(),
         t,
     )
 }
@@ -573,13 +576,16 @@ pub fn named(sg: &SymbolGraph, raw: &str) -> (Vec<u32>, bool) {
     (found.into_iter().map(|f| f.4).collect(), resolved)
 }
 
-/// `impact`, with the symbol graph from `symbols`, asked for only when the target is a symbol.
+/// `impact`, with the symbol graph from `symbols`, asked for only when the target is a symbol,
+/// and the file contents `contents` keeps (the daemon's, shared with `occurrences`), read only
+/// when nothing resolved uses a symbol (decision 0083).
 pub fn impact_with(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
     graph: &Graph,
     symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
+    contents: &crate::occurrences::Texts,
     t: &Target,
 ) -> Result<String> {
     let budget = crate::budget::capped(t.budget.unwrap_or(repo.budget()), t.cap);
@@ -619,7 +625,8 @@ pub fn impact_with(
         // One section per defining file, for its first symbol of the name.
         let mut seen = HashSet::new();
         let definers: Vec<u32> = found
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| seen.insert(sg.node(id).file))
             .collect();
         if definers.is_empty() {
@@ -701,6 +708,53 @@ pub fn impact_with(
                 id,
                 &mut texts,
             )?);
+        }
+        // Nothing resolved uses a symbol shown: the name by text, so a "nothing uses it" is
+        // never silent (decision 0083). Answers with users are left as they were.
+        if sections
+            .iter()
+            .any(|s| s.verb == "uses" && s.users.is_empty())
+        {
+            let defined: Vec<(&str, usize, usize)> = found
+                .iter()
+                .filter_map(|&id| {
+                    let n = sg.node(id);
+                    let f = &sg.files()[n.file];
+                    let s = f.symbols().nth(n.symbol?)?;
+                    Some((f.path.as_str(), s.start, s.end))
+                })
+                .collect();
+            let outside = match defined.len() {
+                1 => "outside its definition",
+                _ => "outside its definitions",
+            };
+            // A file using another definition of the name is listed under that one.
+            let users: HashSet<&str> = sections
+                .iter()
+                .flat_map(|s| s.users.iter().map(|(p, _)| p.as_str()))
+                .collect();
+            let line = by_text(
+                &files,
+                checkout,
+                repo,
+                contents,
+                name,
+                (&defined, &users),
+                budget,
+            )?;
+            for s in sections
+                .iter_mut()
+                .filter(|s| s.verb == "uses" && s.users.is_empty())
+            {
+                s.count = match &line {
+                    Some((n, list)) => format!(
+                        "{}; the name appears {outside} in {n} file{} (by text, not resolved):{list}",
+                        s.count.replacen("nothing uses it", "no resolved uses", 1),
+                        if *n == 1 { "" } else { "s" }
+                    ),
+                    None => format!("{}; no file mentions the name {outside}", s.count),
+                };
+            }
         }
     }
 
@@ -1934,6 +1988,61 @@ fn section(
         verb: "imports",
         tests: out,
     }
+}
+
+/// The files holding `name` as a whole word outside the lines of its definitions `defined`
+/// (path, start, end) and other than the files `users` (the resolved users of another
+/// definition of it), for a symbol nothing resolved uses (decision 0083): how many, and the
+/// list as ` path (lines), …`, code and test files first, each group by path, at most
+/// [`MAX_MENTIONS`] and about a quarter of `budget`, then `… N more`. `None` when no file holds
+/// it there.
+fn by_text(
+    files: &[File],
+    checkout: &Checkout,
+    repo: &Repo,
+    contents: &crate::occurrences::Texts,
+    name: &str,
+    (defined, users): (&[(&str, usize, usize)], &HashSet<&str>),
+    budget: usize,
+) -> Result<Option<(usize, String)>> {
+    let lines = crate::occurrences::word_lines(files, checkout, repo, contents, name)?;
+    // (not code or tests, path, lines outside the definitions)
+    let mut found: Vec<(bool, &str, usize)> = lines
+        .into_iter()
+        .filter(|(f, _)| !users.contains(f.path.as_str()))
+        .filter_map(|(f, lines)| {
+            let inside = |l: usize| {
+                defined
+                    .iter()
+                    .any(|&(p, a, b)| p == f.path && (a..=b).contains(&l))
+            };
+            let n = lines.into_iter().filter(|&l| !inside(l)).count();
+            (n > 0).then_some((f.kind != "code" && f.kind != "test", f.path.as_str(), n))
+        })
+        .collect();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    found.sort_unstable();
+    // Bytes: a token is about four.
+    let room = budget;
+    let mut list = String::new();
+    let mut shown = 0;
+    for &(_, path, n) in found.iter().take(MAX_MENTIONS) {
+        let item = format!(" {path} ({n})");
+        if shown > 0 && list.len() + 1 + item.len() > room {
+            break;
+        }
+        if shown > 0 {
+            list.push(',');
+        }
+        list.push_str(&item);
+        shown += 1;
+    }
+    if shown < found.len() {
+        list.push_str(&format!(", … {} more", found.len() - shown));
+    }
+    Ok(Some((found.len(), list)))
 }
 
 /// File texts read to check a method's users: the reader opened on first need, each file of

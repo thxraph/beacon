@@ -694,6 +694,7 @@ fn ranked(
             files,
             note,
             mut head,
+            exact,
             ..
         },
         hits,
@@ -712,9 +713,45 @@ fn ranked(
     if !title.is_empty() {
         head = noted(&head, title.to_string());
     }
+    if let Some(line) = lookalikes(&hits, &files, whole, exact.as_ref()) {
+        head = noted(&head, line);
+    }
     let text = cut(&head, lines, budget);
     lap.lap("format");
     Ok(Answer { text, found: true })
+}
+
+/// Most files the look-alikes line names.
+const MAX_LOOKALIKES: usize = 5;
+
+/// For a query naming one identifier (`whole`, or the name of the qualified name `exact`),
+/// defined under exactly that name in two or more files of the answer's scope: one line naming
+/// them in answer order, so the agent picks the definition by its path (decision 0083). `None`
+/// otherwise. The stage-1 hits are the definitions: a stage-1 hit is a symbol hit, whose own
+/// text starts with its name.
+fn lookalikes(hits: &[Hit], files: &[File], whole: &str, exact: Option<&Exact>) -> Option<String> {
+    let name = match exact {
+        Some((_, n)) => n.as_str(),
+        None => one_word(whole),
+    };
+    let mut seen = HashSet::new();
+    let paths: Vec<&str> = hits
+        .iter()
+        .filter(|h| h.stage1 && h.own.split(' ').next() == Some(name))
+        .map(|h| files[h.file].path.as_str())
+        .filter(|p| seen.insert(*p))
+        .collect();
+    if paths.len() < 2 {
+        return None;
+    }
+    let label = if exact.is_some() { whole } else { name };
+    let mut line = format!("`{label}` is defined in {} files: ", paths.len());
+    line.push_str(&paths[..paths.len().min(MAX_LOOKALIKES)].join(", "));
+    if paths.len() > MAX_LOOKALIKES {
+        line.push_str(&format!(", … {} more", paths.len() - MAX_LOOKALIKES));
+    }
+    line.push_str(" (pick by path)");
+    Some(line)
 }
 
 /// One file of a code or tests answer at its first hit, before the budget cut: the parts that
