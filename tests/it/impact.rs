@@ -1300,11 +1300,52 @@ fn a_symbol_nothing_resolves_is_looked_for_by_text() {
         let out = ask(&store, &c, &r, &graph, name);
         assert!(
             out.ends_with(
-                "\nnothing uses it and no test covers it; no searched file mentions the name outside its definition (3 files not searched: excluded by the profile, binary, over 4 MB or unreadable)"
+                "\nnothing uses it and no test covers it; no searched file mentions the name outside its definition (3 files not searched: excluded by the profile, over 4 MB or unreadable)"
             ),
             "{name}: {out}"
         );
     }
+}
+
+/// Audit 52, second look (WO-2): binary files are skipped but not counted as not searched; a
+/// file `exclude.search` matches is.
+#[test]
+fn binary_files_are_not_counted_as_not_searched() {
+    let solo = "export function solo(): number {\n  return 1;\n}\n";
+    let binaries = [
+        ("assets/a.png", "PNG\0solo\0"),
+        ("assets/b.png", "PNG\0\0solo"),
+        ("assets/c.woff", "\0\0\0solo"),
+    ];
+    let ask_solo = |name: &str, extra: &[(&str, &str)]| {
+        let mut files = vec![("src/solo.ts", solo)];
+        files.extend(binaries);
+        files.extend(extra);
+        let (_dir, repo, home) = setup(name, &files);
+        let mut store = open(&home);
+        let (c, r, graph) = refresh(&mut store, &home, &repo);
+        ask(&store, &c, &r, &graph, "solo")
+    };
+    let out = ask_solo(
+        "by_text_binary_excluded",
+        &[
+            (".beacon.toml", "[exclude]\nsearch = [\"vendor/**\"]\n"),
+            ("vendor/v.ts", "export const v = solo();\n"),
+        ],
+    );
+    assert!(
+        out.ends_with(
+            "\nnothing uses it and no test covers it; no searched file mentions the name outside its definition (1 file not searched: excluded by the profile, over 4 MB or unreadable)"
+        ),
+        "{out}"
+    );
+    let out = ask_solo("by_text_binary_only", &[]);
+    assert!(
+        out.ends_with(
+            "\nnothing uses it and no test covers it; no file mentions the name outside its definition"
+        ),
+        "{out}"
+    );
 }
 
 /// Audit 52 M1: a name that starts or ends with a letter outside ASCII is found by text.

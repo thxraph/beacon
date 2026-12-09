@@ -631,7 +631,8 @@ pub type WordLines<'v> = (&'v File, Vec<usize>);
 /// `é` also matches inside a longer word), each with the numbers of its lines holding it, in
 /// path order, and how many files were not searched: what `impact` looks for when nothing
 /// resolved uses a symbol (decision 0083). The files `never_index` or `exclude.search` match are
-/// not read; binary, large and unreadable files are skipped; all of these count as not searched.
+/// not read; binary, large and unreadable files are skipped; all of these but the binary ones
+/// count as not searched.
 /// Contents come from `texts`, and new ones go to it, as for [`find`].
 pub fn word_lines<'v>(
     view: &'v [File],
@@ -663,8 +664,9 @@ pub fn word_lines<'v>(
     for (f, s) in scope.into_iter().zip(seen) {
         match s {
             Seen::Text(Some((_, hits))) => found.push((f, hits.iter().map(|h| h.line).collect())),
-            Seen::Text(None) => {}
-            Seen::Binary | Seen::Large | Seen::Unread => skipped += 1,
+            // A binary file holds no use an agent could act on (audit 52, WO-2).
+            Seen::Text(None) | Seen::Binary => {}
+            Seen::Large | Seen::Unread => skipped += 1,
         }
     }
     Ok((found, skipped))

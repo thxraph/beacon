@@ -1970,15 +1970,17 @@ impl Inner {
     }
 
     /// Whether the hooks recorded, in a touch log row after the row id `seen`, a write in the
-    /// worktree `root` as [`Inner::written`] counts one, but for the rows of the daemon's own
-    /// notes and briefs to the pre-tool hook, written before the command runs (decision 0083,
-    /// audit 52). Row ids only grow, so a write is seen once, whatever second it was made in.
+    /// worktree `root`: an edit, or a shell call the post-tool hook recorded (its actions
+    /// `read`, `search`, `shell` and `test`), not a row the daemon writes before a command runs
+    /// (its notes, briefs and read gate answers to the pre-tool hook; decision 0083, audit 52).
+    /// Row ids only grow, so a write is seen once, whatever second it was made in.
     fn written_after(&mut self, home: &Path, root: &str, seen: i64) -> bool {
         self.ask_touches(
             home,
             "SELECT EXISTS(SELECT 1 FROM touch WHERE id > ?1 AND worktree = ?2
              AND (action = 'edit'
-                  OR (tool IN ('Bash', 'PowerShell') AND action NOT IN ('hint', 'brief'))))",
+                  OR (tool IN ('Bash', 'PowerShell')
+                      AND action IN ('read', 'search', 'shell', 'test'))))",
             rusqlite::params![seen, root],
             (false, true),
         )

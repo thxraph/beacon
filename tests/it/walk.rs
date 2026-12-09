@@ -687,7 +687,29 @@ fn a_recorded_write_ends_the_refresh_window() {
     // Seen once: the call after it answers inside the window again.
     windowed(&repo, &home, "alpha");
     assert_eq!(refreshes(&home), before + 1);
-    // A shell call counted as a write ends it too.
+    // A row the daemon writes before a command runs (the read gate's, tool Bash) is no write.
+    write(
+        &repo,
+        "src/a.ts",
+        &format!(
+            "{ALPHA}export function addedByEdit() {{}}\nexport function addedUnderGate() {{}}\n"
+        ),
+    );
+    {
+        let state = rusqlite::Connection::open(home.join("state.db")).unwrap();
+        let added = state
+            .execute(
+                "INSERT INTO touch (time, session, repo, worktree, tool, action, path)
+                 SELECT time, session, repo, worktree, 'Bash', 'gate-whole', 'src/a.ts'
+                 FROM touch WHERE action = 'edit' AND worktree = ?1 ORDER BY id DESC LIMIT 1",
+                [beacon::git::discover(&repo).unwrap().root],
+            )
+            .unwrap();
+        assert_eq!(added, 1);
+    }
+    assert!(!windowed(&repo, &home, "addedUnderGate").contains("src/a.ts"));
+    assert_eq!(refreshes(&home), before + 1, "{}", log(&home));
+    // A shell call the post-tool hook records ends it.
     write(
         &repo,
         "src/a.ts",

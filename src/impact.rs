@@ -751,7 +751,7 @@ pub fn impact_with(
                 s.count = match (named_in.len(), skipped, at) {
                     (0, 0, _) => format!("{}; no file mentions the name {outside}", s.count),
                     (0, k, _) => format!(
-                        "{}; no searched file mentions the name {outside} ({k} file{} not searched: excluded by the profile, binary, over 4 MB or unreadable)",
+                        "{}; no searched file mentions the name {outside} ({k} file{} not searched: excluded by the profile, over 4 MB or unreadable)",
                         s.count,
                         s_of(k)
                     ),
