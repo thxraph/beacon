@@ -36,9 +36,9 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
         }
     }
     let first = uses.bindings.len();
-    let none = HashSet::new();
-    let mut dynamic = all_dynamic(&declarators, &destructured, &none, src, &mut uses.bindings);
-    let (mut found, shadowed) = references(
+    let mut skip = HashSet::new();
+    let mut dynamic = all_dynamic(&declarators, &destructured, &skip, src, &mut uses.bindings);
+    let (mut found, mut shadowed) = references(
         tree.root_node(),
         &statements,
         src,
@@ -48,25 +48,22 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
     );
     // A pattern destructured from a name a local declaration hides where it is written (a
     // parameter named as the namespace) is a plain local pattern: the extraction is done again
-    // without it, which only such a file pays (audit 51, 1e).
-    if !shadowed.is_empty() {
+    // without it, which only such a file pays (audit 51, 1e). Dropping one can expose another
+    // (one destructured from a name the dropped one declared), so it is done again while a pass
+    // reports patterns newly shadowed; each drops at least one of the file's patterns (audit
+    // 51, 2-1).
+    while !shadowed.is_empty() && skip.len() < destructured.len() {
+        skip.extend(shadowed);
         uses.bindings.truncate(first);
-        dynamic = all_dynamic(
-            &declarators,
-            &destructured,
-            &shadowed,
-            src,
-            &mut uses.bindings,
-        );
-        found = references(
+        dynamic = all_dynamic(&declarators, &destructured, &skip, src, &mut uses.bindings);
+        (found, shadowed) = references(
             tree.root_node(),
             &statements,
             src,
             &out,
             &uses.bindings,
             &dynamic,
-        )
-        .0;
+        );
     }
     uses.uses = found;
     // The first binding of each local name that applies to the whole file.
