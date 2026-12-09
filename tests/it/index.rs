@@ -1880,6 +1880,117 @@ export async function f() {
     assert_eq!(u.uses, [used(Some(0), "a", None)]);
 }
 
+/// Decision 0082: a name declared in a scope hides an import of that name in that scope only,
+/// not in the rest of the symbol it is in; a `var` in its whole function.
+#[test]
+fn a_local_hides_an_import_only_in_its_own_scope() {
+    let src = "import { query } from './db';
+export function routes() {
+  const first = () => query();
+  const filters = (query: unknown) => query;
+  function inner() {
+    let query = 1;
+    return query;
+  }
+  return [first, filters, inner];
+}
+export function loop() {
+  for (const query of [1]) {
+    query;
+  }
+  return query();
+}
+export function only() {
+  return (query: number) => query;
+}
+export function hoisted(on: boolean) {
+  if (on) {
+    var query = 1;
+  }
+  return query;
+}
+export function block() {
+  {
+    const query = 1;
+    query;
+  }
+  return query();
+}
+";
+    let u = Extractor::default().extract("r.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.uses,
+        [
+            used(Some(0), "query", None),
+            used(Some(1), "query", None),
+            used(Some(4), "query", None)
+        ]
+    );
+}
+
+/// Decision 0082: an object pattern destructured from a namespace binding (`import * as ns`, a
+/// whole dynamic import) binds each name as a named import, where the pattern is; from a name
+/// that is no namespace binding, nothing.
+#[test]
+fn a_pattern_destructured_from_a_namespace_binds_its_names() {
+    let src = "import * as cartApi from './cart';
+import { plain } from './plain';
+const { total, add: put } = cartApi;
+export async function f() {
+  const shop = await import('./shop');
+  const { open } = shop;
+  const { size } = notNamespace;
+  const { other } = plain;
+  return [total(), put(), open(), size, other];
+}
+";
+    let u = Extractor::default().extract("n.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind("cartApi", "*", "./cart"),
+            bind("plain", "plain", "./plain"),
+            bind_in(0, "shop", "*", "./shop"),
+            bind("total", "total", "./cart"),
+            bind("put", "add", "./cart"),
+            bind_in(0, "open", "open", "./shop"),
+        ]
+    );
+    assert_eq!(
+        u.uses,
+        [
+            used(None, "cartApi", None),
+            used(Some(0), "open", None),
+            used(Some(0), "plain", None),
+            used(Some(0), "put", None),
+            used(Some(0), "shop", None),
+            used(Some(0), "total", None),
+        ]
+    );
+}
+
+/// Decision 0082: a name a destructuring binds and nothing uses is a use of its own, by the
+/// symbol it is in (else the file); an unused `import` statement's name is not.
+#[test]
+fn an_unused_destructured_name_is_a_use_of_its_own() {
+    let src = "import { kept } from './static';
+const { loaded, used } = await import('./lazy');
+export async function f() {
+  const { inner } = await import('./inner');
+  return used();
+}
+";
+    let u = Extractor::default().extract("u.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.uses,
+        [
+            used(None, "loaded", None),
+            used(Some(0), "inner", None),
+            used(Some(0), "used", None),
+        ]
+    );
+}
+
 #[test]
 fn an_import_not_awaited_gives_no_binding() {
     let src = "const p = import('./lazy');

@@ -688,7 +688,7 @@ fn symbols_project() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: a method's uses through an instance in a file that does not name its class, aliases not in a tsconfig or jsconfig, external packages";
 
 #[test]
 fn a_symbol_defined_in_two_files() {
@@ -714,7 +714,7 @@ nothing uses it and no test covers it"
     assert_eq!(
         ask(&store, &c, &r, &graph, "Wallet.total"),
         format!(
-            "approximate: users of its class that mention total, and its uses through this, super and the class's name, its subclasses' included; {RESOLVED}
+            "approximate: users of its class that mention total, and its uses through this, super and the class's name, its subclasses' included, and as a member of any other value (x.m) in the files that use its class; {RESOLVED}
 src/money.ts:11-13  Wallet.total(): number  [{money}]
 1 use in 1 file:
   src/pay.ts:2-2  t
@@ -1053,7 +1053,7 @@ fn methods_used_through_this_and_super() {
     let base = &git(&root, &["hash-object", "src/base.ts"])[..7];
     let approximate = |name: &str| {
         format!(
-            "approximate: users of its class that mention {name}, and its uses through this, super and the class's name, its subclasses' included; {RESOLVED}"
+            "approximate: users of its class that mention {name}, and its uses through this, super and the class's name, its subclasses' included, and as a member of any other value (x.m) in the files that use its class; {RESOLVED}"
         )
     };
     // Through `this` in an arrow function; not from the nested function's `this`.
@@ -1127,6 +1127,159 @@ tests to run (1):
     assert!(nested.contains("\nnothing uses it"), "{nested}");
 }
 
+/// Decision 0082: a TypeScript method read as a member of a value (`deps.cart.total()`,
+/// `this.cart.total()`) in a file that uses its class, an `import type` and the class's own
+/// file included, is used by the symbol holding that line. A same-named method of a class the
+/// file does not use, `this.total()` of another class, a spread and a comment are not uses.
+#[test]
+fn methods_used_through_an_instance_in_files_using_the_class() {
+    let files = [
+        (
+            "src/cart.ts",
+            "export class Cart {
+  total(): number {
+    return 1;
+  }
+  close(): void {}
+}
+
+export function audit(c: Cart) {
+  return c.total();
+}
+",
+        ),
+        (
+            "src/session.ts",
+            "import type { Cart } from './cart';
+
+interface Deps {
+  cart: Cart;
+}
+
+export function pay(deps: Deps) {
+  // deps.cart.close() is not called here
+  return deps.cart?.total();
+}
+",
+        ),
+        (
+            "src/shop.ts",
+            "import type { Cart } from './cart';
+
+export class Shop {
+  constructor(private readonly cart: Cart) {}
+  sum() {
+    return this.cart
+      .total();
+  }
+  total() {
+    return 2;
+  }
+  again(x: { total: number }) {
+    return [this.total(), { ...total }, x];
+  }
+}
+
+const total = {};
+",
+        ),
+        (
+            "src/till.ts",
+            "export class Till {
+  total() {
+    return 3;
+  }
+  close() {}
+}
+
+export function count(t: Till) {
+  t.close();
+  return t.total();
+}
+",
+        ),
+    ];
+    let (_dir, root, home) = setup("instance_uses", &files);
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    let hash = |p: &str| git(&root, &["hash-object", p])[..7].to_string();
+    let first = |name: &str| {
+        format!(
+            "approximate: users of its class that mention {name}, and its uses through this, super and the class's name, its subclasses' included, and as a member of any other value (x.m) in the files that use its class; {RESOLVED}"
+        )
+    };
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "Cart.total"),
+        format!(
+            "{}
+src/cart.ts:2-4  Cart.total(): number  [{}]
+3 uses in 3 files:
+  src/cart.ts:8-10  audit
+  src/session.ts:7-10  pay
+  src/shop.ts:5-8  Shop.sum
+no test uses it",
+            first("total"),
+            hash("src/cart.ts")
+        )
+    );
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "Cart.close"),
+        format!(
+            "{}
+src/cart.ts:5-5  Cart.close(): void  [{}]
+nothing uses it and no test covers it",
+            first("close"),
+            hash("src/cart.ts")
+        )
+    );
+}
+
+/// Decision 0082: the names a destructuring binds from a namespace binding, and those a
+/// destructured dynamic import binds and nothing uses, make their files users of the symbol.
+#[test]
+fn names_destructured_from_a_module_are_uses() {
+    let files = [
+        (
+            "src/db.ts",
+            "export async function withTx() {
+  return 1;
+}
+",
+        ),
+        (
+            "src/boot.test.ts",
+            "const db = await import('./db');
+const { withTx } = db;
+await withTx();
+",
+        ),
+        (
+            "src/probe.ts",
+            "export async function probe() {
+  const { withTx } = await import('./db');
+  return 0;
+}
+",
+        ),
+    ];
+    let (_dir, root, home) = setup("destructured_uses", &files);
+    let mut store = open(&home);
+    let (c, repo, graph) = refresh(&mut store, &home, &root);
+    let db = &git(&root, &["hash-object", "src/db.ts"])[..7];
+    assert_eq!(
+        ask(&store, &c, &repo, &graph, "withTx"),
+        format!(
+            "{RESOLVED}
+src/db.ts:1-3  async function withTx()  [{db}]
+2 uses in 2 files, 1 of them tests:
+  src/probe.ts:1-4  probe
+  src/boot.test.ts
+tests to run (1):
+  src/boot.test.ts  uses it"
+        )
+    );
+}
+
 /// Twelfth audit T4: a class using the method's class stays among the approximate users when a
 /// member that is not listed on its own mentions the method (an inherited `this.start` read, not
 /// called, which no edge reaches), or when its own lines do. Since decision 0078 the inherited
@@ -1197,7 +1350,7 @@ fn the_first_line_names_typescript_beside_another_language() {
     let first = answer.lines().next().unwrap();
     assert!(
         first.starts_with(
-            "approximate: users of its class that mention total, and in Python its uses through self, cls, super() and the class's name, its subclasses' included, and in TypeScript its uses through this, super and the class's name, its subclasses' included; from resolved imports"
+            "approximate: users of its class that mention total, and in Python its uses through self, cls, super() and the class's name, its subclasses' included, and in TypeScript its uses through this, super and the class's name, its subclasses' included, and as a member of any other value (x.m) in the files that use its class; from resolved imports"
         ),
         "{answer}"
     );
@@ -1870,7 +2023,7 @@ fn typescript_answers_are_pinned_r7() {
             .unwrap()
             .to_string()
     };
-    const SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages";
+    const SEEN: &str = "from resolved imports and re-exports; not seen: a method's uses through an instance in a file that does not name its class, aliases not in a tsconfig or jsconfig, external packages";
     assert_eq!(
         ask("web/src/money.ts"),
         "web/src/money.ts
@@ -1898,7 +2051,7 @@ run: vitest run web/src/money.test.ts web/src/cart.spec.ts"
     assert_eq!(
         ask("Cart.total"),
         format!(
-            "approximate: users of its class that mention total, and its uses through this, super and the class's name, its subclasses' included; {SEEN}
+            "approximate: users of its class that mention total, and its uses through this, super and the class's name, its subclasses' included, and as a member of any other value (x.m) in the files that use its class; {SEEN}
 web/src/cart.ts:3-5  Cart.total(): string  [e8b2be1]
 1 use in 1 file, 1 of them tests:
   web/src/cart.spec.ts

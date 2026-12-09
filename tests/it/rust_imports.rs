@@ -861,7 +861,7 @@ fn typescript_and_rust_together_name_run_line_and_change_r2_r5_r7() {
     let ops = Ops::open(&home).unwrap();
     let rs = &git(&repo, &["hash-object", "crates/core/src/budget.rs"])[..7];
     let ts = &git(&repo, &["hash-object", "web/src/tokens.ts"])[..7];
-    const TS_SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages";
+    const TS_SEEN: &str = "from resolved imports and re-exports; not seen: a method's uses through an instance in a file that does not name its class, aliases not in a tsconfig or jsconfig, external packages";
     assert_eq!(
         impact_of(&ops, &repo, "tokens"),
         format!(
@@ -1394,7 +1394,7 @@ fn the_first_line_names_rust_type_uses_beside_typescript() {
     let first = answer.lines().next().unwrap();
     assert!(
         first.starts_with(
-            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, its subclasses' included, and in Rust its uses as Cart::total and through self and Self, also through the types and traits inheriting it; "
+            "approximate: users of its class that mention total, and in TypeScript its uses through this, super and the class's name, its subclasses' included, and as a member of any other value (x.m) in the files that use its class, and in Rust its uses as Cart::total and through self and Self, also through the types and traits inheriting it; "
         ),
         "{answer}"
     );

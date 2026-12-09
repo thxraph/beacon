@@ -928,7 +928,7 @@ fn php_and_typescript_in_one_repo_each_resolve_their_own() {
         );
     }
     let ops = Ops::open(&home).unwrap();
-    const TS_SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages";
+    const TS_SEEN: &str = "from resolved imports and re-exports; not seen: a method's uses through an instance in a file that does not name its class, aliases not in a tsconfig or jsconfig, external packages";
     let ts = &git(&repo, &["hash-object", "web/src/format.ts"])[..7];
     let php = &git(&repo, &["hash-object", "src/Support/helpers.php"])[..7];
     assert_eq!(
