@@ -156,6 +156,7 @@ pub fn run(opts: &Options) -> Result<()> {
                 "- run {installed_exe} ui --no-open (the daemon and its page, at its address)"
             );
         }
+        add_hooks(opts, &target, &before, true);
         println!("- run {installed_exe} {}", doctor.join(" "));
     }
     let after = match dry {
@@ -175,6 +176,7 @@ pub fn run(opts: &Options) -> Result<()> {
         },
     };
     if !dry {
+        add_hooks(opts, &target, &before, false);
         if ui {
             println!("starting the daemon and its page:");
             if !run_shown(&target, &["ui", "--no-open"]) {
@@ -209,6 +211,57 @@ pub fn run(opts: &Options) -> Result<()> {
         println!("installed now: {after}");
     }
     Ok(())
+}
+
+/// The first version with the stop hook (decision 0084): `upgrade` from an older one adds its
+/// entries.
+pub const STOP_HOOKS_SINCE: (u64, u64, u64) = (0, 3, 3);
+
+/// The version `--version` printed (`beacon 0.3.2 (abc1234)`), as numbers.
+pub fn version_numbers(printed: &str) -> Option<(u64, u64, u64)> {
+    printed.split_whitespace().find_map(|w| {
+        let mut n = w.split('.').map(|p| p.parse::<u64>().ok());
+        match (n.next()??, n.next()??, n.next()??, n.next()) {
+            (a, b, c, None) => Some((a, b, c)),
+            _ => None,
+        }
+    })
+}
+
+/// When the program replaced (`before`, what its `--version` printed) is older than the stop
+/// hook, adds the stop hook's entries to Claude Code's settings, running `exe`, if they hold any
+/// of Beacon's hooks (`settings::add_stop_hooks`); never another hook (one the user removed
+/// stays removed), never a change to one that is there, nothing for settings without Beacon's
+/// hooks, and nothing when the old version is unknown (`beacon init` adds them). Only after the
+/// installed program ran. A failure is a note: the program is installed.
+fn add_hooks(opts: &Options, exe: &Path, before: &Option<Option<String>>, dry: bool) {
+    let older = before
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .and_then(version_numbers)
+        .is_some_and(|v| v < STOP_HOOKS_SINCE);
+    if !older {
+        return;
+    }
+    let added = settings::paths(opts.claude_dir.as_deref()).and_then(|paths| {
+        let mut doc = Doc::load(&paths.settings)?;
+        let lines = settings::add_stop_hooks(&mut doc, &exe.to_string_lossy())?;
+        if !dry && !lines.is_empty() {
+            doc.save()?;
+        }
+        Ok((paths.settings, lines))
+    });
+    match added {
+        Ok((file, lines)) => {
+            for l in lines {
+                match dry {
+                    true => println!("- {l} in {}", file.display()),
+                    false => println!("{} in {}", l.replacen("add ", "added ", 1), file.display()),
+                }
+            }
+        }
+        Err(e) => println!("note: Beacon's new hooks were not added ({e:#}); run beacon init"),
+    }
 }
 
 /// The program file to replace and why it was chosen: `--to`, checked; else the program
@@ -660,6 +713,14 @@ fn reindex_in_background(home: &Path, roots: &[String], why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_numbers_from_the_printed_version() {
+        assert_eq!(version_numbers("beacon 0.3.2 (abc1234)"), Some((0, 3, 2)));
+        assert_eq!(version_numbers("beacon 1.10.0"), Some((1, 10, 0)));
+        assert_eq!(version_numbers("beacon 0.3 (x)"), None);
+        assert!(version_numbers("beacon 0.3.2 (x)").unwrap() < STOP_HOOKS_SINCE);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir =

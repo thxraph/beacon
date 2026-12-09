@@ -85,6 +85,8 @@ pub struct Ops {
     pub(crate) texts: crate::occurrences::Texts,
     /// The notes the pre-tool hook sent each session.
     pub(crate) hints: crate::hint::Hints,
+    /// The agents of each session the stop hook's note was given to (decision 0084).
+    pub(crate) stops: crate::stop::Stops,
     /// What each agent of each session read of large indexed files, for the read gate.
     pub(crate) gates: crate::gate::Gates,
     /// The calls of Beacon's tools the pre-tool hook announced, with the caller's worktree.
@@ -481,6 +483,7 @@ impl Ops {
             served: Default::default(),
             texts: Default::default(),
             hints: Default::default(),
+            stops: Default::default(),
             gates: Default::default(),
             callers: Default::default(),
             list: Mutex::new(None),
@@ -1105,6 +1108,9 @@ impl Ops {
         if crate::hint::is_method(method) {
             return crate::hint::handle(self, method, &params);
         }
+        if method == crate::stop::METHOD {
+            return crate::stop::handle(self, &params);
+        }
         if !matches!(
             method,
             "locate" | "read" | "note" | "schema" | "impact" | "pack" | "occurrences"
@@ -1363,7 +1369,7 @@ impl Ops {
     /// Answers one request; `checkout` is set once the caller's worktree is found, for `read`
     /// `full_bytes` to the bytes of the whole files its targets resolved to, and `root_line`
     /// to the line naming the worktree when it was not found from the caller's folder (M4).
-    fn answer(
+    pub(crate) fn answer(
         &self,
         method: &str,
         mut params: Value,

@@ -109,3 +109,7 @@ Agreed with Dashboard: the contract's `failures` ("what Beacon's trimming picks 
 ## 2026-11-30: `failures` in `ledger --json`
 
 Decision [0064](0064-failure-kinds-and-daily-report.md) adds `failures` to each session of `ledger --json`, after `by_tool`: an object of failure kind to calls, `{}` when none failed. Contract v1 stays: no field was renamed or removed, and `tests/json.rs` pins the keys in order.
+
+## 2026-12-09: `tests` per symbol in `impact --changed --json`
+
+Decision [0084](0084-a-note-before-the-agent-stops.md) (audit 53 M2) adds `tests` to each entry of `symbols`, after `users_truncated`: the symbol's own tests as its section names them (the same three rules as the answer's `tests`), at most 200; empty for a removed symbol. The answer's `tests` stays the whole change's. Contract v1 stays: no field was renamed or removed, and `tests/it/json.rs` pins it.

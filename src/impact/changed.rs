@@ -291,6 +291,9 @@ pub(crate) fn changed_json(
                 "uses": uses,
                 "users": users,
                 "users_truncated": section.users.len() > MAX_USERS,
+                // This symbol's own tests, as its section gives them (decision 0084, audit 53
+                // M2); the answer's `tests` are those of the whole change.
+                "tests": section.tests.iter().take(MAX_JSON_TESTS).map(|t| &t.0).collect::<Vec<_>>(),
             }));
         }
     }
@@ -306,6 +309,7 @@ pub(crate) fn changed_json(
             "uses": null,
             "users": [],
             "users_truncated": false,
+            "tests": [],
         }));
     }
     symbol_list.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));

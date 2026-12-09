@@ -297,8 +297,9 @@ pub enum Command {
     },
     /// Runs a Claude Code hook with its JSON on stdin; never fails the session
     Hook {
-        #[arg(value_enum)]
-        event: HookEvent,
+        /// session-start, post-tool, pre-tool or stop; any other event does nothing and exits 0,
+        /// so a hook a newer build installed never fails a stop or a call (decision 0084)
+        event: String,
     },
     /// Lists, adds, removes, pauses and resumes the repos Beacon tracks, and edits what it
     /// leaves out of them
@@ -521,4 +522,8 @@ pub enum HookEvent {
     PostTool,
     /// Adds a note beside a search or a whole read, or a brief to a subagent's prompt
     PreTool,
+    /// Before an agent stops, names once the users and tests of what it changed it has not
+    /// dealt with (`post-tool` does the same for a stop input; this name is kept for entries
+    /// that already run it)
+    Stop,
 }

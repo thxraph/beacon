@@ -1,5 +1,5 @@
 //! Beacon's entries in Claude Code's user settings: the `beacon` MCP server in `.claude.json` and
-//! the three hooks in `settings.json`. Finds the files, plans and applies an install or an
+//! the hooks in `settings.json`. Finds the files, plans and applies an install or an
 //! uninstall that keeps everything else, and recognises Beacon's entries for `doctor`.
 //! See docs/architecture.md#init-and-doctor.
 
@@ -18,10 +18,20 @@ pub const TOOL_MATCHER: &str = "Read|Grep|Glob|Edit|Write|Bash|PowerShell";
 pub const PRE_MATCHER: &str = "^(Bash|PowerShell|Grep|Read|Agent|Task|mcp__beacon__.*)$";
 /// Seconds Claude Code waits for the pre-tool hook; the hook itself gives up after 150 ms.
 pub const PRE_TIMEOUT: u64 = 5;
+/// Seconds Claude Code waits for the stop hook; the hook itself gives up after 3 s (decision
+/// 0084).
+pub const STOP_TIMEOUT: u64 = 5;
+/// The tool a subagent hands its report back with; the stop hook's `PreToolUse` group matches
+/// it alone (letters only: an exact match).
+pub const HANDBACK: &str = "SubagentHandback";
 
 pub const SESSION_ARGS: [&str; 2] = ["hook", "session-start"];
 pub const POST_ARGS: [&str; 2] = ["hook", "post-tool"];
 pub const PRE_ARGS: [&str; 2] = ["hook", "pre-tool"];
+/// What the stop hook's entries ran before audit 53; `init` rewrites them and uninstall removes
+/// them. The stop hook now runs with `POST_ARGS`, which every older build accepts and, for a
+/// stop input, ignores (decision 0084), so going back to one never fails a stop.
+pub const OLD_STOP_ARGS: [&str; 2] = ["hook", "stop"];
 pub const MCP_ARGS: [&str; 2] = ["serve", "--mcp"];
 
 /// The Claude Code configuration folder and the two files Beacon edits.
@@ -86,12 +96,63 @@ pub fn pre_group(exe: &str) -> Value {
     ]})
 }
 
-/// Beacon's hook events with their arguments.
-pub const HOOKS: [(&str, [&str; 2]); 3] = [
+/// The `Stop` or `SubagentStop` matcher group for `exe`, with a short timeout: no matcher, so
+/// it runs for every stop and every agent type (decision 0084).
+pub fn stop_group(exe: &str) -> Value {
+    json!({"hooks": [
+        {"type": "command", "command": exe, "args": POST_ARGS, "timeout": STOP_TIMEOUT}
+    ]})
+}
+
+/// The stop hook's `PreToolUse` group for `exe`: a subagent's `SubagentHandback`, checked before
+/// its report goes (decision 0084, audit 53 H1).
+pub fn handback_group(exe: &str) -> Value {
+    json!({"matcher": HANDBACK, "hooks": [
+        {"type": "command", "command": exe, "args": POST_ARGS, "timeout": STOP_TIMEOUT}
+    ]})
+}
+
+/// Beacon's hook events with their arguments: one entry each, told apart by both.
+pub const HOOKS: [(&str, [&str; 2]); 6] = [
     ("SessionStart", SESSION_ARGS),
     ("PostToolUse", POST_ARGS),
     ("PreToolUse", PRE_ARGS),
+    ("Stop", POST_ARGS),
+    ("SubagentStop", POST_ARGS),
+    ("PreToolUse", POST_ARGS),
 ];
+
+/// The entries of decision 0084 (the stop hook): what `beacon upgrade` adds to an install made
+/// before them.
+const STOP_HOOKS: [usize; 3] = [3, 4, 5];
+
+/// Beacon's hook events with their arguments and the matcher group `init` writes for `exe`, in
+/// the order of `HOOKS`.
+fn groups(exe: &str) -> [(&'static str, [&'static str; 2], Value); 6] {
+    [
+        ("SessionStart", SESSION_ARGS, session_group(exe)),
+        ("PostToolUse", POST_ARGS, post_group(exe)),
+        ("PreToolUse", PRE_ARGS, pre_group(exe)),
+        ("Stop", POST_ARGS, stop_group(exe)),
+        ("SubagentStop", POST_ARGS, stop_group(exe)),
+        ("PreToolUse", POST_ARGS, handback_group(exe)),
+    ]
+}
+
+/// The arguments an older entry of `event` ran Beacon with, which `init` replaces and uninstall
+/// removes.
+fn old_args(event: &str) -> Option<[&'static str; 2]> {
+    matches!(event, "Stop" | "SubagentStop").then_some(OLD_STOP_ARGS)
+}
+
+/// Every Beacon handler of `event` with `args`, and with its older arguments.
+fn found_hooks<'a>(doc: &'a Doc, event: &str, args: &[&str]) -> Vec<(&'a Value, &'a Value)> {
+    let mut found = beacon_hooks(doc, event, args);
+    if let Some(old) = old_args(event) {
+        found.extend(beacon_hooks(doc, event, &old));
+    }
+    found
+}
 
 /// One settings file as read: its JSON object and how it was laid out.
 pub struct Doc {
@@ -344,16 +405,12 @@ pub fn install_mcp(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
     Ok(vec![line])
 }
 
-/// Adds or updates the three hooks; returns what changed, empty when nothing did.
+/// Adds or updates Beacon's hooks; returns what changed, empty when nothing did.
 pub fn install_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
     check_hooks(doc)?;
     let mut lines = Vec::new();
-    for (event, args, want) in [
-        ("SessionStart", SESSION_ARGS, session_group(exe)),
-        ("PostToolUse", POST_ARGS, post_group(exe)),
-        ("PreToolUse", PRE_ARGS, pre_group(exe)),
-    ] {
-        let found = beacon_hooks(doc, event, &args);
+    for (event, args, want) in groups(exe) {
+        let found = found_hooks(doc, event, &args);
         if let [(group, _)] = found.as_slice()
             && **group == want
         {
@@ -385,7 +442,13 @@ pub fn install_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
             .as_array_mut()
             .expect("checked");
         let at = remove_handlers(groups, &args);
-        let pos = at.unwrap_or(groups.len()).min(groups.len());
+        let older = old_args(event).and_then(|old| remove_handlers(groups, &old));
+        let pos = at
+            .min(older)
+            .or(at)
+            .or(older)
+            .unwrap_or(groups.len())
+            .min(groups.len());
         let line = match old.as_slice() {
             [] => format!("add hooks.{event}: {want}"),
             _ if old.join(", ") == describe(&want["hooks"][0]) && !fields.is_empty() => {
@@ -433,6 +496,35 @@ fn changed_fields(group: &Value, handler: &Value, want: &Value) -> Vec<String> {
     out
 }
 
+/// For `beacon upgrade` from a build before the stop hook: when any of Beacon's hooks is
+/// installed, adds the stop hook's entries (decision 0084) that are not there, as `init` writes
+/// them for `exe`, beside any group of the user's; never adds another of Beacon's hooks (one
+/// the user removed stays removed) and never changes one that is there. Returns what changed.
+pub fn add_stop_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
+    check_hooks(doc)?;
+    if HOOKS
+        .iter()
+        .all(|(event, args)| found_hooks(doc, event, args).is_empty())
+    {
+        return Ok(Vec::new());
+    }
+    let mut lines = Vec::new();
+    let all = groups(exe);
+    for (event, args, want) in STOP_HOOKS.map(|i| all[i].clone()) {
+        if !found_hooks(doc, event, &args).is_empty() {
+            continue;
+        }
+        lines.push(format!("add hooks.{event}: {want}"));
+        object(&mut doc.value, "hooks")?
+            .entry(event.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("checked")
+            .push(want);
+    }
+    Ok(lines)
+}
+
 /// Removes Beacon's MCP server; returns what changed.
 pub fn uninstall_mcp(doc: &mut Doc) -> Result<Vec<String>> {
     let backup = doc.backup();
@@ -455,7 +547,7 @@ pub fn uninstall_mcp(doc: &mut Doc) -> Result<Vec<String>> {
     Ok(vec!["remove mcpServers.beacon".to_string()])
 }
 
-/// Removes Beacon's three hooks; returns what changed.
+/// Removes Beacon's hooks; returns what changed.
 pub fn uninstall_hooks(doc: &mut Doc) -> Result<Vec<String>> {
     check_hooks(doc)?;
     let backup = doc.backup();
@@ -463,7 +555,8 @@ pub fn uninstall_hooks(doc: &mut Doc) -> Result<Vec<String>> {
     let Some(hooks) = doc.value.get_mut("hooks").and_then(Value::as_object_mut) else {
         return Ok(lines);
     };
-    for (event, args) in HOOKS {
+    let old = ["Stop", "SubagentStop"].map(|e| (e, OLD_STOP_ARGS));
+    for (event, args) in HOOKS.into_iter().chain(old) {
         let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
             continue;
         };

@@ -204,6 +204,123 @@ fn upgrade_installs_this_build_where_the_settings_point_and_keeps_the_page() {
     assert!(names.is_empty(), "{names:?}");
 }
 
+/// The `old_beacon` example, a stand-in for an installed Beacon older than the stop hook; cargo
+/// builds it and reports where the executable is.
+fn old_beacon() -> &'static Path {
+    static OLD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    OLD.get_or_init(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = Command::new(cargo)
+            .args(["build", "--example", "old_beacon", "--message-format=json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "old_beacon")
+            .and_then(|m| m["executable"].as_str().map(PathBuf::from))
+            .unwrap_or_else(|| panic!("cargo build --example old_beacon: {out:?}"))
+    })
+}
+
+/// Decision 0084: an install from a build before the stop hook (the `old_beacon` stand-in, which
+/// reports 0.3.2) gets its three entries from `upgrade`, running the installed program, beside
+/// the user's own `Stop` group; the hooks there are left as they are, one the user removed is
+/// not added back (audit 53 M4), and settings without Beacon's hooks get none. Upgrading from
+/// this build itself adds nothing once it is at the stop hook's version (audit 53 S1).
+#[test]
+fn upgrade_adds_the_stop_hooks_to_an_install_with_hooks() {
+    use beacon::settings::{handback_group, post_group, pre_group, session_group, stop_group};
+    let s = Scratch::new("stop-hooks");
+    let installed = s.installed();
+    let old = || {
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::copy(old_beacon(), &installed).unwrap();
+    };
+    old();
+    let _guard = Guard(s.home.clone());
+    let exe = installed.to_string_lossy().into_owned();
+    let mine = serde_json::json!({"hooks": [{"type": "command", "command": "notify-done"}]});
+    // No PreToolUse: the user removed it.
+    let older = serde_json::json!({"model": "opus", "hooks": {
+        "SessionStart": [session_group(&exe)],
+        "PostToolUse": [post_group(&exe)],
+        "Stop": [mine],
+    }});
+    let file = s.claude().join("settings.json");
+    common::write(&s.claude(), "settings.json", &older.to_string());
+
+    let out = s.upgrade(&["--dry-run"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout.contains("installed: beacon 0.3.2 (test)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("- add hooks.Stop: "), "{stdout}");
+    assert!(stdout.contains("- add hooks.SubagentStop: "), "{stdout}");
+    assert!(stdout.contains("- add hooks.PreToolUse: "), "{stdout}");
+    assert_eq!(read(&file), older);
+
+    let out = s.upgrade(&[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.contains("added hooks.Stop: "), "{stdout}");
+    assert!(stdout.contains("added hooks.SubagentStop: "), "{stdout}");
+    let mut want = older.clone();
+    want["hooks"]["Stop"] = serde_json::json!([mine, stop_group(&exe)]);
+    want["hooks"]["SubagentStop"] = serde_json::json!([stop_group(&exe)]);
+    // Only the stop hook's own PreToolUse entry, not the pre-tool hook the user removed.
+    want["hooks"]["PreToolUse"] = serde_json::json!([handback_group(&exe)]);
+    assert_eq!(read(&file), want);
+    assert!(
+        !read(&file)
+            .to_string()
+            .contains(&pre_group(&exe).to_string())
+    );
+    assert!(file.with_extension("json.beacon-backup").is_file());
+
+    // From this build itself: nothing once it is at the stop hook's version, even with an
+    // entry removed; before that (no version raised yet on a branch) the same as from 0.3.2.
+    let this = beacon::upgrade::version_numbers(beacon::cli::VERSION).unwrap();
+    let older_than_hooks = this < beacon::upgrade::STOP_HOOKS_SINCE;
+    let mut removed = want.clone();
+    removed["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("SubagentStop");
+    common::write(&s.claude(), "settings.json", &removed.to_string());
+    let out = s.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        text(&out.stdout).contains("added hooks.SubagentStop"),
+        older_than_hooks,
+        "{out:?}"
+    );
+    assert_eq!(
+        read(&file),
+        if older_than_hooks {
+            want.clone()
+        } else {
+            removed
+        }
+    );
+
+    // Settings without Beacon's hooks get none, from an older build too.
+    old();
+    let none = serde_json::json!({"model": "opus"});
+    common::write(&s.claude(), "settings.json", &none.to_string());
+    let out = s.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!text(&out.stdout).contains("hooks.Stop"), "{out:?}");
+    assert_eq!(read(&file), none);
+}
+
+fn read(file: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
 /// A dry run changes nothing; the real run copies `state.db` aside first when this build moves
 /// it to a new version, and re-indexes the listed repos when the index format changed.
 #[test]
@@ -567,7 +684,7 @@ fn a_development_build_refuses_the_users_own_home() {
          \"tool_input\": {{\"file_path\": \"a.ts\"}}}}",
         s.dir.to_string_lossy()
     );
-    for event in ["session-start", "post-tool", "pre-tool"] {
+    for event in ["session-start", "post-tool", "pre-tool", "stop"] {
         let mut c = s.cmd(&dev, &["hook", event]);
         c.stdin(Stdio::piped());
         let mut child = common::spawn_copy(&mut c);
