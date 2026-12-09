@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 /// Default for `BEACON_REFRESH_MS`.
 const REFRESH_MS: u64 = 2000;
+/// Longest wait for a busy `state.db` when the daemon reads the hooks' touch log, which it
+/// does holding the store's lock; a read that gives up counts as a write (decision 0083).
+const TOUCH_BUSY: Duration = Duration::from_millis(50);
 
 /// Default for `BEACON_WALK_MS`: a refresh walks for untracked files when the last walk is this
 /// old, even with no write the hooks recorded (decision 0047).
@@ -1967,13 +1970,15 @@ impl Inner {
     }
 
     /// Whether the hooks recorded, in a touch log row after the row id `seen`, a write in the
-    /// worktree `root` as [`Inner::written`] counts one (decision 0083). Row ids only grow, so
-    /// a write is seen once, whatever second it was made in.
+    /// worktree `root` as [`Inner::written`] counts one, but for the rows of the daemon's own
+    /// notes and briefs to the pre-tool hook, written before the command runs (decision 0083,
+    /// audit 52). Row ids only grow, so a write is seen once, whatever second it was made in.
     fn written_after(&mut self, home: &Path, root: &str, seen: i64) -> bool {
         self.ask_touches(
             home,
             "SELECT EXISTS(SELECT 1 FROM touch WHERE id > ?1 AND worktree = ?2
-             AND (action = 'edit' OR tool IN ('Bash', 'PowerShell')))",
+             AND (action = 'edit'
+                  OR (tool IN ('Bash', 'PowerShell') AND action NOT IN ('hint', 'brief'))))",
             rusqlite::params![seen, root],
             (false, true),
         )
@@ -1987,7 +1992,8 @@ impl Inner {
     /// One value from the hooks' touch log, through the daemon's read-only connection to
     /// `state.db`, opened when first needed: `none.0` when there is no file, `none.1` when it
     /// cannot be opened or asked; a failed query drops the connection so the next call opens
-    /// it again.
+    /// it again. A busy file is waited for [`TOUCH_BUSY`] at most, since the store's lock is
+    /// held meanwhile (audit 52).
     fn ask_touches<T: rusqlite::types::FromSql>(
         &mut self,
         home: &Path,
@@ -1996,7 +2002,13 @@ impl Inner {
         none: (T, T),
     ) -> T {
         if self.touches.is_none() {
-            match State::open_read_only(&home.join("state.db")) {
+            let opened = State::open_read_only(&home.join("state.db")).and_then(|state| {
+                if let Some(state) = &state {
+                    state.conn().busy_timeout(TOUCH_BUSY)?;
+                }
+                Ok(state)
+            });
+            match opened {
                 Ok(state) => self.touches = state,
                 Err(_) => return none.1,
             }
@@ -3322,6 +3334,31 @@ mod tests {
         );
         assert!(read.contains("changed since the last refresh"), "{read}");
         assert!(stat().is_none());
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0083, audit 52: the touch log is read under the store's lock, so a busy
+    /// `state.db` is waited for briefly, not for the 5 seconds of other read-only connections,
+    /// and the read that gives up counts as a write.
+    #[test]
+    fn a_busy_touch_log_is_waited_for_briefly_and_counts_as_a_write() {
+        let (dir, _) = repo_with("busy-touch", &[("src/a.ts", "export const a = 1;\n")]);
+        let home = dir.join("home");
+        let ops = Ops::open(&home).unwrap();
+        drop(State::open(&home.join("state.db")).unwrap());
+        // Another connection holding the file exclusively: readers get `SQLITE_BUSY`.
+        let hold = rusqlite::Connection::open(home.join("state.db")).unwrap();
+        hold.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM touch;")
+            .unwrap();
+        let started = Instant::now();
+        let written = ops
+            .with_inner(|i| Ok(i.written_after(&home, "root", 0)))
+            .unwrap();
+        let took = started.elapsed();
+        assert!(written);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        drop(hold);
         drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
     }

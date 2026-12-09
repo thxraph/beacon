@@ -651,6 +651,30 @@ fn a_recorded_write_ends_the_refresh_window() {
     );
     assert!(!windowed(&repo, &home, "addedByEdit").contains("src/a.ts"));
     assert_eq!(refreshes(&home), before);
+    // The daemon's own note to the pre-tool hook (a `hint` row of tool Bash, written before the
+    // command runs) is no write: the background refresh it queues finds the window holding.
+    let background = || log(&home).matches("Z trace refresh ").count();
+    let queued = background();
+    let grep = json!({
+        "session_id": "walk-session",
+        "cwd": s(&repo),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "grep -rn alpha src"},
+        "tool_use_id": "toolu_window",
+    });
+    let out = hook(&home, "pre-tool", &grep.to_string(), common::HOOK_WAIT);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Beacon knows alpha"),
+        "{out:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while background() == queued {
+        assert!(Instant::now() < deadline, "{}", log(&home));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!windowed(&repo, &home, "addedByEdit").contains("src/a.ts"));
+    assert_eq!(refreshes(&home), before, "{}", log(&home));
     // A write recorded in this worktree: the next call refreshes first.
     post(
         &home,

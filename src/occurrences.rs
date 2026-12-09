@@ -478,10 +478,12 @@ fn scope_path(root: &str, raw: &str) -> Result<Option<String>> {
 
 /// What the search made of one file of the scope.
 enum Seen {
-    /// Read and searched: its matching lines, if any; `None` when it could not be read now.
+    /// Read and searched: its matching lines, `None` when none matches.
     Text(Option<(Arc<[u8]>, Vec<Hit>)>),
     Binary,
     Large,
+    /// It could not be read now.
+    Unread,
 }
 
 /// A content read by a call, for the cache to keep.
@@ -597,7 +599,7 @@ pub fn find(
     for (f, s) in scope.iter().zip(seen) {
         let (text, hits) = match s {
             Seen::Text(Some(found)) => found,
-            Seen::Text(None) => continue,
+            Seen::Text(None) | Seen::Unread => continue,
             skipped => {
                 match skipped {
                     Seen::Binary => out.binary += 1,
@@ -621,19 +623,24 @@ pub fn find(
     Ok(out)
 }
 
-/// The files of `view` holding `name` as a whole word (case included; a word boundary only
-/// where `name` starts or ends with a word character), each with the numbers of its lines
-/// holding it, in path order: what `impact` looks for when nothing resolved uses a symbol
-/// (decision 0083). The files `never_index` or `exclude.search` match are not read; binary and
-/// large files are skipped; contents come from `texts`, and new ones go to it, as for [`find`].
+/// A file holding a word, and the numbers of its lines holding it ([`word_lines`]).
+pub type WordLines<'v> = (&'v File, Vec<usize>);
+
+/// The files of `view` holding `name` as a whole word (case included; an ASCII word boundary
+/// only where `name` starts or ends with an ASCII letter, digit or `_`, so a name ending in
+/// `é` also matches inside a longer word), each with the numbers of its lines holding it, in
+/// path order, and how many files were not searched: what `impact` looks for when nothing
+/// resolved uses a symbol (decision 0083). The files `never_index` or `exclude.search` match are
+/// not read; binary, large and unreadable files are skipped; all of these count as not searched.
+/// Contents come from `texts`, and new ones go to it, as for [`find`].
 pub fn word_lines<'v>(
     view: &'v [File],
     checkout: &Checkout,
     repo: &Repo,
     texts: &Texts,
     name: &str,
-) -> Result<Vec<(&'v File, Vec<usize>)>> {
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+) -> Result<(Vec<WordLines<'v>>, usize)> {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     let edge = |at: bool| if at { r"(?-u:\b)" } else { "" };
     let text = format!(
         "{}{}{}",
@@ -651,14 +658,16 @@ pub fn word_lines<'v>(
         .filter(|f| !repo.never_indexed(&f.path) && !repo.hidden(&f.path))
         .collect();
     let seen = search(checkout, texts, &scope, &p)?;
-    Ok(scope
-        .into_iter()
-        .zip(seen)
-        .filter_map(|(f, s)| match s {
-            Seen::Text(Some((_, hits))) => Some((f, hits.iter().map(|h| h.line).collect())),
-            _ => None,
-        })
-        .collect())
+    let mut skipped = view.len() - scope.len();
+    let mut found = Vec::new();
+    for (f, s) in scope.into_iter().zip(seen) {
+        match s {
+            Seen::Text(Some((_, hits))) => found.push((f, hits.iter().map(|h| h.line).collect())),
+            Seen::Text(None) => {}
+            Seen::Binary | Seen::Large | Seen::Unread => skipped += 1,
+        }
+    }
+    Ok((found, skipped))
 }
 
 /// What the search made of each of `scope`, by position, in one pass: each file's content from
@@ -696,9 +705,10 @@ fn search(checkout: &Checkout, texts: &Texts, scope: &[&File], p: &Pattern) -> R
                 (Some(c), _) => (look(&c), None),
                 (None, Some(reader)) if !f.overlay => match read_blob(reader, f) {
                     Some(c) => (look(&c), reserve(&room, &c).then_some((f.hash, c))),
-                    None => (Seen::Text(None), None),
+                    None => (Seen::Unread, None),
                 },
-                _ => (Seen::Text(None), None),
+                // An overlay file, read below on this thread.
+                _ => (Seen::Unread, None),
             },
         )
         .collect();
