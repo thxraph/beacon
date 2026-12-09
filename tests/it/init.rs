@@ -9,7 +9,9 @@ use beacon::git::{Checkout, discover};
 use beacon::init::profile_step;
 use beacon::note::{self, Kind};
 use beacon::profile;
-use beacon::settings::{mcp_entry, post_group, pre_group, session_group, stop_group};
+use beacon::settings::{
+    handback_group, mcp_entry, post_group, pre_group, session_group, stop_group,
+};
 use beacon::state::State;
 use common::{Guard, git, write};
 use serde_json::{Value, json};
@@ -445,7 +447,7 @@ fn install_update_and_uninstall() {
         json!({"hooks": {
             "SessionStart": [session_group(&exe)],
             "PostToolUse": [post_group(&exe)],
-            "PreToolUse": [pre_group(&exe)],
+            "PreToolUse": [pre_group(&exe), handback_group(&exe)],
             "Stop": [stop_group(&exe)],
             "SubagentStop": [stop_group(&exe)],
         }})
@@ -491,7 +493,10 @@ fn install_update_and_uninstall() {
     );
     assert_eq!(set["hooks"]["SubagentStop"], json!([stop_group(&exe)]));
     assert_eq!(set["hooks"]["PostToolUse"], json!([post_group(&exe)]));
-    assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
+    assert_eq!(
+        set["hooks"]["PreToolUse"],
+        json!([pre_group(&exe), handback_group(&exe)])
+    );
     // The indentation of each file is kept.
     let raw = std::fs::read_to_string(claude.join("settings.json")).unwrap();
     assert!(
@@ -590,7 +595,10 @@ fn an_install_with_the_two_older_hooks_gets_the_pre_tool_hook() {
     assert!(!said.contains("hooks.SessionStart"), "{said}");
     assert!(!said.contains("hooks.PostToolUse"), "{said}");
     let set = read_json(&claude.join("settings.json"));
-    assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
+    assert_eq!(
+        set["hooks"]["PreToolUse"],
+        json!([pre_group(&exe), handback_group(&exe)])
+    );
     assert_eq!(
         pre_group(&exe),
         json!({"matcher": "^(Bash|PowerShell|Grep|Read|Agent|Task|mcp__beacon__.*)$", "hooks": [
@@ -614,7 +622,13 @@ fn the_stop_hooks_are_installed_checked_and_removed() {
     assert_eq!(
         stop_group(&exe),
         json!({"hooks": [
-            {"type": "command", "command": exe, "args": ["hook", "stop"], "timeout": 5}
+            {"type": "command", "command": exe, "args": ["hook", "post-tool"], "timeout": 5}
+        ]})
+    );
+    assert_eq!(
+        handback_group(&exe),
+        json!({"matcher": "SubagentHandback", "hooks": [
+            {"type": "command", "command": exe, "args": ["hook", "post-tool"], "timeout": 5}
         ]})
     );
     let file = claude.join("settings.json");
@@ -628,16 +642,34 @@ fn the_stop_hooks_are_installed_checked_and_removed() {
         let hooks = v["hooks"].as_object_mut().unwrap();
         hooks.remove("Stop");
         hooks.remove("SubagentStop");
+        hooks["PreToolUse"].as_array_mut().unwrap().truncate(1);
     });
     problem("PROBLEM  no Stop hook");
     problem("PROBLEM  no SubagentStop hook");
+    problem("PROBLEM  no SubagentHandback hook");
     let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
     assert!(said.contains("add hooks.Stop"), "{said}");
     assert!(said.contains("add hooks.SubagentStop"), "{said}");
-    assert!(!said.contains("hooks.PreToolUse"), "{said}");
+    assert!(said.contains("add hooks.PreToolUse"), "{said}");
+    assert!(!said.contains("update hooks.PreToolUse"), "{said}");
     let set = read_json(&file);
     assert_eq!(set["hooks"]["Stop"], json!([stop_group(&exe)]));
     assert_eq!(set["hooks"]["SubagentStop"], json!([stop_group(&exe)]));
+    assert_eq!(
+        set["hooks"]["PreToolUse"],
+        json!([pre_group(&exe), handback_group(&exe)])
+    );
+    // The older form, `hook stop`, which builds before it reject: rewritten, not doubled.
+    edit(&file, |v| {
+        v["hooks"]["SubagentStop"][0]["hooks"][0]["args"] = json!(["hook", "stop"]);
+    });
+    problem("the SubagentStop hook runs `beacon hook stop`, which builds before it reject");
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(said.contains("update hooks.SubagentStop"), "{said}");
+    assert_eq!(
+        read_json(&file)["hooks"]["SubagentStop"],
+        json!([stop_group(&exe)])
+    );
     // Not as `init` writes it: a matcher, or installed twice.
     edit(&file, |v| {
         v["hooks"]["SubagentStop"][0]["matcher"] = json!("builder")
@@ -662,9 +694,9 @@ fn the_stop_hooks_are_installed_checked_and_removed() {
         &claude,
         &["init", "--uninstall", "--yes"],
     ));
-    assert!(said.contains("remove hooks.Stop: hook stop"), "{said}");
+    assert!(said.contains("remove hooks.Stop: hook post-tool"), "{said}");
     assert!(
-        said.contains("remove hooks.SubagentStop: hook stop"),
+        said.contains("remove hooks.SubagentStop: hook post-tool"),
         "{said}"
     );
     assert_eq!(read_json(&file), json!({}));
@@ -790,6 +822,7 @@ fn doctor_checks() {
         "ok  PreToolUse hook (short timeout)",
         "ok  Stop hook (short timeout)",
         "ok  SubagentStop hook (short timeout)",
+        "ok  SubagentHandback hook (short timeout)",
         "runs this build",
         "0 contents not yet indexed",
     ] {
@@ -991,6 +1024,19 @@ fn the_installed_hooks_run() {
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert!(out.stdout.is_empty(), "{out:?}");
     }
+    let handback = &settings["hooks"]["PreToolUse"][1]["hooks"][0];
+    let input = json!({
+        "session_id": "sess-1",
+        "cwd": repo.to_string_lossy(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "SubagentHandback",
+        "tool_input": {"message": "done"},
+        "tool_use_id": "toolu_2",
+        "agent_id": "a1",
+    });
+    let out = run_handler(handback, &home, &input.to_string());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1220,7 +1266,7 @@ fn odd_pre_tool_entries_are_left_alone() {
     let set = read_json(&claude.join("settings.json"));
     assert_eq!(
         set["hooks"]["PreToolUse"],
-        json!([{"matcher": "Bash"}, pre_group(&exe)])
+        json!([{"matcher": "Bash"}, pre_group(&exe), handback_group(&exe)])
     );
     ok(beacon(
         &repo,
@@ -1333,7 +1379,10 @@ fn init_updates_the_matcher_from_before_beacons_own_tools() {
     assert!(!said.contains("hooks.SessionStart"), "{said}");
     assert!(!said.contains("hooks.PostToolUse"), "{said}");
     let set = read_json(&settings);
-    assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
+    assert_eq!(
+        set["hooks"]["PreToolUse"],
+        json!([pre_group(&exe), handback_group(&exe)])
+    );
     assert_eq!(
         set["hooks"]["PreToolUse"][0]["matcher"],
         json!(beacon::settings::PRE_MATCHER)

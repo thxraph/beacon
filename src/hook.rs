@@ -491,26 +491,59 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     Some(out.to_string())
 }
 
-/// For a `Stop` or `SubagentStop` hook input (decision 0084): the JSON that keeps the agent from
-/// stopping once, with a note naming the users and tests of what it changed that it has not
-/// dealt with; `None` when there is nothing to say, the note was given to this agent already,
-/// Claude Code is already continuing because of a stop hook (`stop_hook_active`), or anything
-/// fails. Asks the home's daemon only if one is running, and gives up after `STOP_WAIT`.
+/// `beacon hook post-tool`: the stop hook for a `Stop` or `SubagentStop` input, or a `PreToolUse`
+/// of `SubagentHandback` (its entries run `hook post-tool`, which builds before it accept and,
+/// for such an input, ignore: decision 0084, audit 53 H2); else `post_tool`, which prints
+/// nothing.
+pub fn post_tool_or_stop(home: &Path, input: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    let handback =
+        v["hook_event_name"] == "PreToolUse" && v["tool_name"] == crate::settings::HANDBACK;
+    if handback || matches!(v["hook_event_name"].as_str(), Some("Stop" | "SubagentStop")) {
+        return stop(home, input);
+    }
+    post_tool(home, input);
+    None
+}
+
+/// For a `Stop` or `SubagentStop` hook input, or a subagent's `PreToolUse` of `SubagentHandback`
+/// (decision 0084): the JSON that keeps the agent from stopping, or holds back its report, once,
+/// with a note naming the users and tests of what it changed that it has not dealt with; `None`
+/// when there is nothing to say, the note was given to this agent already, its handback was
+/// checked already (a `SubagentStop` after it), Claude Code is already continuing because of a
+/// stop hook (`stop_hook_active`), or anything fails. Asks the home's daemon only if one is
+/// running, and gives up after `STOP_WAIT`.
 pub fn stop(home: &Path, input: &str) -> Option<String> {
     let started = Instant::now();
     let v: Value = serde_json::from_str(input).ok()?;
     if v["stop_hook_active"] == true {
         return None;
     }
+    let handback = v["hook_event_name"] == "PreToolUse";
+    if handback && v["tool_name"] != crate::settings::HANDBACK {
+        return None;
+    }
+    let event = match handback {
+        true => crate::settings::HANDBACK,
+        false => v["hook_event_name"].as_str().unwrap_or("Stop"),
+    };
     let params = json!({
         "session": v["session_id"].as_str()?,
         "agent": v["agent_id"],
-        "event": v["hook_event_name"].as_str().unwrap_or("Stop"),
+        "event": event,
     });
     let wait = wait(STOP_WAIT);
     let answer = ask_daemon(home, crate::stop::METHOD, params, |_| false, started, wait)?;
     let reason = answer.as_str()?;
-    Some(json!({"decision": "block", "reason": reason}).to_string())
+    let out = match handback {
+        true => json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }}),
+        false => json!({"decision": "block", "reason": reason}),
+    };
+    Some(out.to_string())
 }
 
 /// How long the hook waits for the daemon: `default`, or for tests that assert the daemon's

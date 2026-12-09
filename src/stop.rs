@@ -27,28 +27,53 @@ const BASE_DEPTH: usize = 200;
 /// A session not seen for this long is dropped the next time a note is given.
 const IDLE: Duration = Duration::from_secs(24 * 3600);
 
-/// The agents of each session the note was given to: never twice to one.
+/// Per session, the agents the note was given to (never twice to one) and the subagents whose
+/// `SubagentHandback` was checked (their `SubagentStop` comes after the report: nothing then).
 #[derive(Default)]
 pub struct Stops {
-    sessions: Mutex<HashMap<String, (Instant, HashSet<String>)>>,
+    sessions: Mutex<HashMap<String, Agents>>,
+}
+
+struct Agents {
+    seen: Instant,
+    given: HashSet<String>,
+    handed: HashSet<String>,
 }
 
 impl Stops {
-    fn given(&self, session: &str, agent: &str) -> bool {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.get(session).is_some_and(|s| s.1.contains(agent))
+    /// Runs `f` on the session's agents, made now when there are none. Drops sessions idle for
+    /// 24 hours.
+    fn with<T>(&self, session: &str, f: impl FnOnce(&mut Agents) -> T) -> T {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, s| now.saturating_duration_since(s.seen) < IDLE);
+        let s = sessions
+            .entry(session.to_string())
+            .or_insert_with(|| Agents {
+                seen: now,
+                given: HashSet::new(),
+                handed: HashSet::new(),
+            });
+        s.seen = now;
+        f(s)
+    }
+
+    /// Whether the note was given to `agent`, or its handback was checked and `event` is the
+    /// `SubagentStop` after it.
+    fn done(&self, session: &str, agent: &str, event: &str) -> bool {
+        self.with(session, |s| {
+            s.given.contains(agent) || (event == "SubagentStop" && s.handed.contains(agent))
+        })
+    }
+
+    fn hand_back(&self, session: &str, agent: &str) {
+        self.with(session, |s| s.handed.insert(agent.to_string()));
     }
 
     /// Counts the note to `agent` of `session` unless it was given already; returns whether it
-    /// was counted. Drops sessions idle for 24 hours.
-    fn take(&self, session: &str, agent: &str, now: Instant) -> bool {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.retain(|_, s| now.saturating_duration_since(s.0) < IDLE);
-        let s = sessions
-            .entry(session.to_string())
-            .or_insert_with(|| (now, HashSet::new()));
-        s.0 = now;
-        s.1.insert(agent.to_string())
+    /// was counted.
+    fn take(&self, session: &str, agent: &str) -> bool {
+        self.with(session, |s| s.given.insert(agent.to_string()))
     }
 }
 
@@ -67,9 +92,11 @@ struct Work {
     ran_any: bool,
 }
 
-/// `stop {session, agent, event, wait_ms}`: the note for the agent, or null. Null when it was
-/// given already, the agent edited nothing Beacon recorded, the repo is not served, nothing it
-/// changed has users or tests left, or the hook's wait is over.
+/// `stop {session, agent, event, wait_ms}`: the note for the agent, or null. `event` is `Stop`,
+/// `SubagentStop` or `SubagentHandback` (a subagent's handback, checked before its report goes:
+/// its `SubagentStop` after it gets null). Null when the note was given already, the agent
+/// edited nothing Beacon recorded, the repo is not served, nothing it changed has users or tests
+/// left, or the hook's wait is over.
 pub fn handle(ops: &Ops, params: &Value) -> Result<Value> {
     let arrived = Instant::now();
     let wait = params["wait_ms"].as_u64().map(Duration::from_millis);
@@ -79,7 +106,12 @@ pub fn handle(ops: &Ops, params: &Value) -> Result<Value> {
     };
     let agent = params["agent"].as_str();
     let key = agent.unwrap_or_default();
-    if ops.stops.given(session, key) {
+    let event = params["event"].as_str().unwrap_or("Stop");
+    let handback = event == crate::settings::HANDBACK;
+    if handback {
+        ops.stops.hand_back(session, key);
+    }
+    if ops.stops.done(session, key, event) {
         return Ok(Value::Null);
     }
     let Some(work) = ops.with_state(|s| work(s, session, agent))? else {
@@ -100,13 +132,12 @@ pub fn handle(ops: &Ops, params: &Value) -> Result<Value> {
     }
     // A repo not served answers an error object, with no symbols.
     let answer = ops.answer("impact", ask, &mut None, &mut None, &mut None)?;
-    let Some(text) = note(&answer, &work) else {
+    let Some(text) = note(&answer, &work, handback) else {
         return Ok(Value::Null);
     };
-    if late() || !ops.stops.take(session, key, Instant::now()) {
+    if late() || !ops.stops.take(session, key) {
         return Ok(Value::Null);
     }
-    let event = params["event"].as_str().unwrap_or("Stop");
     let _ = ops.with_state(|state| {
         crate::hook::record(
             state,
@@ -202,7 +233,7 @@ fn covers(ran: &str, test: &str) -> bool {
 /// changed in files it edited, their users in files nobody in the session edited, and the tests
 /// of the change no command since its last edit named. `None` when there are no such users and
 /// either no tests or a command ran since the last edit (it may have run them).
-fn note(answer: &Value, work: &Work) -> Option<String> {
+fn note(answer: &Value, work: &Work, handback: bool) -> Option<String> {
     let symbols: Vec<&Value> = answer["symbols"]
         .as_array()?
         .iter()
@@ -285,9 +316,13 @@ fn note(answer: &Value, work: &Work) -> Option<String> {
         false => "Beacon saw no command since your last edit",
     };
     let todo = match (users.is_empty(), tests.is_empty()) {
-        (false, false) => "Check those files and run the tests if you have not, then finish.",
-        (false, true) => "Check those files, then finish.",
-        _ => "Run them, then finish.",
+        (false, false) => "Check those files and run the tests if you have not",
+        (false, true) => "Check those files",
+        _ => "Run them",
+    };
+    let then = match handback {
+        true => "then hand your report back again",
+        false => "then finish",
     };
     let text = |files: usize, shown_tests: usize| {
         let mut s = format!("Beacon, before you finish: {changed}.");
@@ -309,7 +344,7 @@ fn note(answer: &Value, work: &Work) -> Option<String> {
                 list(&tests, shown_tests)
             );
         }
-        s + &format!(" {todo} Beacon says this once.")
+        s + &format!(" {todo}, {then}. Beacon says this once.")
     };
     for (files, shown_tests) in [(FILES_SHOWN, TESTS_SHOWN), (5, 3), (3, 2), (2, 1), (1, 1)] {
         let t = text(files, shown_tests);
@@ -389,7 +424,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            note(&a, &w).unwrap(),
+            note(&a, &w, false).unwrap(),
             "Beacon, before you finish: you changed `Cart.total` (src/cart.ts, signature \
              changed). 2 files using it were not edited in this session: src/checkout.ts, \
              src/report.ts. Tests that cover the change: tests/cart.test.ts (Beacon saw no \
@@ -407,7 +442,7 @@ mod tests {
             &[],
             true,
         );
-        assert_eq!(note(&a, &w), None);
+        assert_eq!(note(&a, &w, false), None);
         // No command since the last edit: the tests are named.
         let w = work(
             &["src/cart.ts", "src/checkout.ts"],
@@ -415,7 +450,11 @@ mod tests {
             &[],
             false,
         );
-        assert!(note(&a, &w).unwrap().contains("Run them, then finish."));
+        assert!(
+            note(&a, &w, false)
+                .unwrap()
+                .contains("Run them, then finish.")
+        );
         // A command named the test file, or its folder: it ran.
         let w = work(
             &["src/cart.ts", "src/checkout.ts"],
@@ -423,22 +462,22 @@ mod tests {
             &["tests"],
             false,
         );
-        assert_eq!(note(&a, &w), None);
+        assert_eq!(note(&a, &w, false), None);
         // Nothing the agent edited changed.
         let w = work(&["src/else.ts"], &["src/else.ts"], &[], false);
-        assert_eq!(note(&a, &w), None);
+        assert_eq!(note(&a, &w, false), None);
     }
 
     #[test]
     fn a_test_using_the_symbol_is_named_with_the_tests_and_the_note_fits() {
         let a = answer(&["tests/cart.test.ts"], &["tests/cart.test.ts"]);
         let w = work(&["src/cart.ts"], &["src/cart.ts"], &[], true);
-        assert_eq!(note(&a, &w), None);
+        assert_eq!(note(&a, &w, false), None);
         let many: Vec<String> = (0..40)
             .map(|i| format!("src/some/rather/long/folder/name/user{i}.ts"))
             .collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        let text = note(&answer(&many, &many[..10]), &w).unwrap();
+        let text = note(&answer(&many, &many[..10]), &w, false).unwrap();
         assert!(text.len() <= NOTE_MAX, "{}", text.len());
         assert!(text.contains(" more"), "{text}");
         assert!(text.ends_with("Beacon says this once."), "{text}");

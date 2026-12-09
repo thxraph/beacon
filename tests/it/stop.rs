@@ -1,6 +1,7 @@
-//! `beacon hook stop` (decision 0084) fed synthetic `Stop` and `SubagentStop` inputs in the
-//! shapes of the Claude Code hooks reference, after edits recorded through `beacon hook
-//! post-tool`, with a temp Beacon home, a temp git repo and its daemon.
+//! The stop hook (decision 0084) fed synthetic `Stop`, `SubagentStop` and `PreToolUse` of
+//! `SubagentHandback` inputs in the shapes of the Claude Code hooks reference through `beacon
+//! hook post-tool`, as its entries run it, after edits recorded through the same command, with a
+//! temp Beacon home, a temp git repo and its daemon.
 
 use crate::common;
 
@@ -136,13 +137,36 @@ fn stop_input(session: &str, agent: Option<&str>, cwd: &Path, active: bool) -> S
     v.to_string()
 }
 
-/// Runs `beacon hook stop`, waiting long for the daemon; the printed JSON, or `None`.
+/// A subagent's `PreToolUse` input for `SubagentHandback`.
+fn handback_input(session: &str, agent: &str, cwd: &Path) -> String {
+    json!({
+        "session_id": session,
+        "transcript_path": "/home/u/.claude/projects/p/sess.jsonl",
+        "cwd": s(cwd),
+        "permission_mode": "auto",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "SubagentHandback",
+        "tool_input": {"message": "Done: the tax is in."},
+        "tool_use_id": "toolu_01HANDBACK",
+        "agent_id": agent,
+        "agent_type": "builder",
+    })
+    .to_string()
+}
+
+/// Runs the stop hook as its entries do (`beacon hook post-tool`), waiting long for the daemon;
+/// the printed JSON, or `None`.
 fn stop(home: &Path, repo: &Path, session: &str, agent: Option<&str>) -> Option<Value> {
     stop_with(home, &stop_input(session, agent, repo, false))
 }
 
 fn stop_with(home: &Path, input: &str) -> Option<Value> {
-    let out = common::hook(home, "stop", input, common::HOOK_WAIT);
+    stop_as(home, "post-tool", input)
+}
+
+/// Runs `beacon hook <event>` with `input`; the printed JSON, or `None`.
+fn stop_as(home: &Path, event: &str, input: &str) -> Option<Value> {
+    let out = common::hook(home, event, input, common::HOOK_WAIT);
     let text = String::from_utf8(out.stdout).unwrap();
     if text.is_empty() {
         return None;
@@ -290,4 +314,57 @@ fn a_paused_repo_or_no_daemon_gets_nothing() {
     assert!(Client::connect_existing(&other).unwrap().is_none());
     // Bad input: nothing.
     assert_eq!(stop_with(&other, "not json"), None);
+}
+
+/// Audit 53 H1: a subagent with `SubagentHandback` is held back before its report goes, once; its
+/// `SubagentStop` after a checked handback gets nothing, even when the handback had nothing to
+/// say then.
+#[test]
+fn a_handback_is_held_back_once_and_its_subagent_stop_is_left_alone() {
+    let (_dir, repo, home) = setup("handback");
+    let _guard = common::Guard(home.clone());
+    edit(&home, &repo, "s1", Some("a1"), "src/cart.ts", CART_TAXED);
+    let printed = stop_with(&home, &handback_input("s1", "a1", &repo)).expect("a deny");
+    let reason = REASON.replace("then finish.", "then hand your report back again.");
+    assert_eq!(
+        printed,
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }})
+    );
+    assert_eq!(stop_with(&home, &handback_input("s1", "a1", &repo)), None);
+    assert_eq!(stop(&home, &repo, "s1", Some("a1")), None);
+    let rows = stop_rows(&home);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "SubagentHandback");
+    // Handed back before any edit was recorded: nothing then, and nothing at its SubagentStop,
+    // where a subagent without a handback gets the note.
+    assert_eq!(stop_with(&home, &handback_input("s1", "a2", &repo)), None);
+    edit(&home, &repo, "s1", Some("a2"), "src/cart.ts", CART_TAXED);
+    edit(&home, &repo, "s1", Some("a3"), "src/cart.ts", CART_TAXED);
+    assert_eq!(stop(&home, &repo, "s1", Some("a2")), None);
+    assert!(stop(&home, &repo, "s1", Some("a3")).is_some());
+    // Another tool's PreToolUse is no stop.
+    let mut other: Value = serde_json::from_str(&handback_input("s1", "a4", &repo)).unwrap();
+    other["tool_name"] = json!("Bash");
+    edit(&home, &repo, "s1", Some("a4"), "src/cart.ts", CART_TAXED);
+    assert_eq!(stop_as(&home, "stop", &other.to_string()), None);
+}
+
+/// Audit 53 H2: the entries written before it, `hook stop`, still work; an event this build does
+/// not know exits 0 and prints nothing, as a newer build's hook must find an older build.
+#[test]
+fn the_older_stop_command_works_and_an_unknown_event_does_nothing() {
+    let (_dir, repo, home) = setup("events");
+    let _guard = common::Guard(home.clone());
+    edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
+    let input = stop_input("s1", None, &repo, false);
+    let printed = stop_as(&home, "stop", &input).expect("a note");
+    assert_eq!(printed, json!({"decision": "block", "reason": REASON}));
+    for event in ["nonsense", "stop-later"] {
+        let out = common::hook(&home, event, &input, None);
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
 }

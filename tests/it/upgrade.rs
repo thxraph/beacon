@@ -204,21 +204,24 @@ fn upgrade_installs_this_build_where_the_settings_point_and_keeps_the_page() {
     assert!(names.is_empty(), "{names:?}");
 }
 
-/// Decision 0084: an install made before the stop hooks gets them from `upgrade`, running the
-/// installed program; the hooks there are left as they are, and settings without Beacon's hooks
-/// get none.
+/// Decision 0084: an install from a build before the stop hook gets its three entries from
+/// `upgrade`, running the installed program, beside the user's own `Stop` group; the hooks there
+/// are left as they are, one the user removed is not added back (audit 53 M4), and settings
+/// without Beacon's hooks get none.
 #[test]
 fn upgrade_adds_the_stop_hooks_to_an_install_with_hooks() {
-    use beacon::settings::{post_group, pre_group, session_group, stop_group};
+    use beacon::settings::{handback_group, post_group, pre_group, session_group, stop_group};
     let s = Scratch::new("stop-hooks");
     let installed = s.installed();
     copy_exe(&installed, 3600);
     let _guard = Guard(s.home.clone());
     let exe = installed.to_string_lossy().into_owned();
+    let mine = serde_json::json!({"hooks": [{"type": "command", "command": "notify-done"}]});
+    // No PreToolUse: the user removed it.
     let older = serde_json::json!({"model": "opus", "hooks": {
         "SessionStart": [session_group(&exe)],
         "PostToolUse": [post_group(&exe)],
-        "PreToolUse": [pre_group("/elsewhere/beacon")],
+        "Stop": [mine],
     }});
     let file = s.claude().join("settings.json");
     common::write(&s.claude(), "settings.json", &older.to_string());
@@ -228,6 +231,7 @@ fn upgrade_adds_the_stop_hooks_to_an_install_with_hooks() {
     assert!(out.status.success(), "{out:?}");
     assert!(stdout.contains("- add hooks.Stop: "), "{stdout}");
     assert!(stdout.contains("- add hooks.SubagentStop: "), "{stdout}");
+    assert!(stdout.contains("- add hooks.PreToolUse: "), "{stdout}");
     assert_eq!(read(&file), older);
 
     let out = s.upgrade(&[]);
@@ -236,9 +240,16 @@ fn upgrade_adds_the_stop_hooks_to_an_install_with_hooks() {
     assert!(stdout.contains("added hooks.Stop: "), "{stdout}");
     assert!(stdout.contains("added hooks.SubagentStop: "), "{stdout}");
     let mut want = older.clone();
-    want["hooks"]["Stop"] = serde_json::json!([stop_group(&exe)]);
+    want["hooks"]["Stop"] = serde_json::json!([mine, stop_group(&exe)]);
     want["hooks"]["SubagentStop"] = serde_json::json!([stop_group(&exe)]);
+    // Only the stop hook's own PreToolUse entry, not the pre-tool hook the user removed.
+    want["hooks"]["PreToolUse"] = serde_json::json!([handback_group(&exe)]);
     assert_eq!(read(&file), want);
+    assert!(
+        !read(&file)
+            .to_string()
+            .contains(&pre_group(&exe).to_string())
+    );
     assert!(file.with_extension("json.beacon-backup").is_file());
     // Once there, nothing more is added.
     let out = s.upgrade(&[]);

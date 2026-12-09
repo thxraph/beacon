@@ -7,7 +7,7 @@
 use crate::agents;
 use crate::claude_md::{self, State};
 use crate::daemon::ExeStamp;
-use crate::settings::{self, Doc, POST_ARGS, PRE_ARGS, SESSION_ARGS, STOP_ARGS};
+use crate::settings::{self, Doc, OLD_STOP_ARGS, POST_ARGS, PRE_ARGS, SESSION_ARGS};
 use crate::update;
 use anyhow::Result;
 use std::net::IpAddr;
@@ -839,19 +839,30 @@ fn check_hooks(r: &mut Report, file: &Path) {
         ),
         [_] => r.ok("PreToolUse hook (short timeout)"),
     }
-    // Decision 0084: as `init` writes them, else it rewrites them.
-    for event in ["Stop", "SubagentStop"] {
-        match settings::beacon_hooks(&doc, event, &STOP_ARGS).as_slice() {
-            [] => r.problem(format!("no {event} hook in {}", file.display()), fix),
-            [_, _, ..] => r.problem(
-                format!("the {event} hook is installed more than once"),
-                "run beacon init to keep one",
-            ),
-            [(group, h)] if **group != settings::stop_group(&exe_of(h)) => r.problem(
-                format!("the {event} hook's group is not the one beacon init writes"),
+    // Decision 0084: the stop hook's three entries as `init` writes them, else it rewrites them.
+    type Group = fn(&str) -> serde_json::Value;
+    let stop: [(&str, &str, Group); 3] = [
+        ("Stop", "Stop", settings::stop_group),
+        ("SubagentStop", "SubagentStop", settings::stop_group),
+        ("PreToolUse", "SubagentHandback", settings::handback_group),
+    ];
+    for (event, name, group_of) in stop {
+        let older = !settings::beacon_hooks(&doc, event, &OLD_STOP_ARGS).is_empty();
+        match settings::beacon_hooks(&doc, event, &POST_ARGS).as_slice() {
+            [] if older => r.problem(
+                format!("the {name} hook runs `beacon hook stop`, which builds before it reject"),
                 "run beacon init to rewrite it",
             ),
-            [_] => r.ok(format!("{event} hook (short timeout)")),
+            [] => r.problem(format!("no {name} hook in {}", file.display()), fix),
+            [_, _, ..] => r.problem(
+                format!("the {name} hook is installed more than once"),
+                "run beacon init to keep one",
+            ),
+            [(group, h)] if **group != group_of(&exe_of(h)) => r.problem(
+                format!("the {name} hook's group is not the one beacon init writes"),
+                "run beacon init to rewrite it",
+            ),
+            [_] => r.ok(format!("{name} hook (short timeout)")),
         }
     }
     for (event, args) in settings::HOOKS {

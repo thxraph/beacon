@@ -337,7 +337,12 @@ fn main() {
         Command::Serve { .. } => {
             exit_on_error("serve", beacon::home::dir().and_then(beacon::mcp::serve))
         }
-        Command::Hook { event } => hook(event),
+        // An event this build does not know (a newer build's hook) does nothing (decision 0084).
+        Command::Hook { event } => {
+            if let Ok(event) = <HookEvent as clap::ValueEnum>::from_str(&event, false) {
+                hook(event);
+            }
+        }
         Command::Repo { command } => exit_on_error("repo", repo(command)),
         Command::Stats {
             which,
@@ -538,7 +543,13 @@ fn hook(event: HookEvent) {
                 let _ = writeln!(std::io::stdout(), "{out}");
             }
         }
-        HookEvent::PostTool => beacon::hook::post_tool(&home, &input),
+        // The stop hook's entries run `hook post-tool` too, which builds before it ignore for a
+        // stop input (decision 0084).
+        HookEvent::PostTool => {
+            if let Some(out) = beacon::hook::post_tool_or_stop(&home, &input) {
+                let _ = writeln!(std::io::stdout(), "{out}");
+            }
+        }
         HookEvent::PreTool => {
             if let Some(out) = beacon::hook::pre_tool(&home, &input) {
                 let _ = writeln!(std::io::stdout(), "{out}");
