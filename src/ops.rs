@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 /// Default for `BEACON_REFRESH_MS`.
 const REFRESH_MS: u64 = 2000;
+/// Longest wait for a busy `state.db` when the daemon reads the hooks' touch log, which it
+/// does holding the store's lock; a read that gives up counts as a write (decision 0083).
+const TOUCH_BUSY: Duration = Duration::from_millis(50);
 
 /// Default for `BEACON_WALK_MS`: a refresh walks for untracked files when the last walk is this
 /// old, even with no write the hooks recorded (decision 0047).
@@ -363,6 +366,9 @@ struct Worktree {
     born: u64,
     /// When its last refresh ended and how many times this daemon refreshed it.
     refreshed: Option<(Instant, u64)>,
+    /// The touch log's last row id when its last refresh began: a write the hooks record in
+    /// it after that ends its refresh window (decision 0083).
+    writes_seen: i64,
     /// When its last walk for untracked files began, as an instant and in Unix seconds (the
     /// time of the hooks' rows).
     walked: Option<(Instant, i64)>,
@@ -770,7 +776,7 @@ impl Ops {
             }
             // A walk recorded since the call began counts only once its refresh ended: until
             // then that refresh may still be indexing what the walk found (audit 22 L2).
-            if !how.own && !(how.walk && running) && !held.stale(root, how, called) {
+            if !how.own && !(how.walk && running) && !held.stale(home, root, how, called) {
                 break (loaded, stamp, reloaded, String::new());
             }
             if running {
@@ -884,6 +890,8 @@ impl Ops {
         }
         let start = Instant::now();
         let secs = crate::note::now();
+        // A write recorded from here on ends the window of this refresh (decision 0083).
+        let mark = held.touch_mark(&self.home);
         let mut plan = store::plan_sync(&held.store, checkout, walk.is_some())?;
         drop(held);
         #[cfg(test)]
@@ -958,6 +966,7 @@ impl Ops {
         crate::trace::add("indexed", i.indexed + i.skipped + i.left_pending);
         let w = held.worktree(root);
         w.refreshed = Some((Instant::now(), w.refreshed.map_or(0, |r| r.1) + 1));
+        w.writes_seen = mark;
         lap.lap("refresh");
         let left_out: String = s
             .left_out
@@ -1693,6 +1702,7 @@ impl Ops {
                         &repo,
                         &graphs.import,
                         &mut symbols,
+                        &self.texts,
                         &t,
                     )?)
                 };
@@ -1841,15 +1851,20 @@ impl Inner {
     }
 
     /// Whether the worktree `root` needs a refresh before a call made at `called` answers, as
-    /// `how` asks: its last refresh ended `how.window` ago or longer (or it has none); for the
+    /// `how` asks: its last refresh ended `how.window` ago or longer (or it has none), or the
+    /// hooks recorded a write in it since that refresh began (decision 0083); for the
     /// background thread, its last walk is `walk_every` old or more; for `how.walk`, no walk
     /// began at or after `called`.
-    fn stale(&self, root: &str, how: Fresh, called: Instant) -> bool {
-        let w = self.worktrees.get(root);
-        let old = how.window.is_some_and(|window| {
-            w.and_then(|w| w.refreshed)
-                .is_none_or(|(at, _)| at.elapsed() >= window)
+    fn stale(&mut self, home: &Path, root: &str, how: Fresh, called: Instant) -> bool {
+        let last = self
+            .worktrees
+            .get(root)
+            .and_then(|w| w.refreshed.map(|(at, _)| (at, w.writes_seen)));
+        let old = how.window.is_some_and(|window| match last {
+            None => true,
+            Some((at, seen)) => at.elapsed() >= window || self.written_after(home, root, seen),
         });
+        let w = self.worktrees.get(root);
         // A walk due by age that a request left for the background thread; with `walk_every`
         // zero none is left.
         let aged = how.queued.is_some()
@@ -1945,25 +1960,71 @@ impl Inner {
     /// opened or asked counts as a write, and a failed query drops the connection so the next
     /// call opens it again.
     fn written(&mut self, home: &Path, root: &str, since: i64) -> bool {
-        if self.touches.is_none() {
-            match State::open_read_only(&home.join("state.db")) {
-                Ok(state) => self.touches = state,
-                Err(_) => return true,
-            }
-        }
-        let Some(state) = &self.touches else {
-            return false;
-        };
-        let asked = state.conn().query_row(
+        self.ask_touches(
+            home,
             "SELECT EXISTS(SELECT 1 FROM touch WHERE time >= ?1 AND worktree = ?2
              AND (action = 'edit' OR tool IN ('Bash', 'PowerShell')))",
             rusqlite::params![since, root],
-            |r| r.get(0),
-        );
-        asked.unwrap_or_else(|_| {
-            self.touches = None;
-            true
-        })
+            (false, true),
+        )
+    }
+
+    /// Whether the hooks recorded, in a touch log row after the row id `seen`, a write in the
+    /// worktree `root`: an edit, or a shell call the post-tool hook recorded (its actions
+    /// `read`, `search`, `shell` and `test`), not a row the daemon writes before a command runs
+    /// (its notes, briefs and read gate answers to the pre-tool hook; decision 0083, audit 52).
+    /// Row ids only grow, so a write is seen once, whatever second it was made in.
+    fn written_after(&mut self, home: &Path, root: &str, seen: i64) -> bool {
+        self.ask_touches(
+            home,
+            "SELECT EXISTS(SELECT 1 FROM touch WHERE id > ?1 AND worktree = ?2
+             AND (action = 'edit'
+                  OR (tool IN ('Bash', 'PowerShell')
+                      AND action IN ('read', 'search', 'shell', 'test'))))",
+            rusqlite::params![seen, root],
+            (false, true),
+        )
+    }
+
+    /// The touch log's last row id, 0 when there is none or it cannot be asked.
+    fn touch_mark(&mut self, home: &Path) -> i64 {
+        self.ask_touches(home, "SELECT COALESCE(MAX(id), 0) FROM touch", [], (0, 0))
+    }
+
+    /// One value from the hooks' touch log, through the daemon's read-only connection to
+    /// `state.db`, opened when first needed: `none.0` when there is no file, `none.1` when it
+    /// cannot be opened or asked; a failed query drops the connection so the next call opens
+    /// it again. A busy file is waited for [`TOUCH_BUSY`] at most, since the store's lock is
+    /// held meanwhile (audit 52).
+    fn ask_touches<T: rusqlite::types::FromSql>(
+        &mut self,
+        home: &Path,
+        sql: &str,
+        params: impl rusqlite::Params,
+        none: (T, T),
+    ) -> T {
+        if self.touches.is_none() {
+            let opened = State::open_read_only(&home.join("state.db")).and_then(|state| {
+                if let Some(state) = &state {
+                    state.conn().busy_timeout(TOUCH_BUSY)?;
+                }
+                Ok(state)
+            });
+            match opened {
+                Ok(state) => self.touches = state,
+                Err(_) => return none.1,
+            }
+        }
+        let Some(state) = &self.touches else {
+            return none.0;
+        };
+        state
+            .conn()
+            .query_row(sql, params, |r| r.get(0))
+            .unwrap_or_else(|_| {
+                self.touches = None;
+                none.1
+            })
     }
 
     /// Whether a walk for untracked files of the worktree `root` started at or after `t`.
@@ -3275,6 +3336,31 @@ mod tests {
         );
         assert!(read.contains("changed since the last refresh"), "{read}");
         assert!(stat().is_none());
+        drop(ops);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0083, audit 52: the touch log is read under the store's lock, so a busy
+    /// `state.db` is waited for briefly, not for the 5 seconds of other read-only connections,
+    /// and the read that gives up counts as a write.
+    #[test]
+    fn a_busy_touch_log_is_waited_for_briefly_and_counts_as_a_write() {
+        let (dir, _) = repo_with("busy-touch", &[("src/a.ts", "export const a = 1;\n")]);
+        let home = dir.join("home");
+        let ops = Ops::open(&home).unwrap();
+        drop(State::open(&home.join("state.db")).unwrap());
+        // Another connection holding the file exclusively: readers get `SQLITE_BUSY`.
+        let hold = rusqlite::Connection::open(home.join("state.db")).unwrap();
+        hold.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM touch;")
+            .unwrap();
+        let started = Instant::now();
+        let written = ops
+            .with_inner(|i| Ok(i.written_after(&home, "root", 0)))
+            .unwrap();
+        let took = started.elapsed();
+        assert!(written);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        drop(hold);
         drop(ops);
         let _ = std::fs::remove_dir_all(&dir);
     }

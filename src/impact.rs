@@ -26,6 +26,8 @@ pub const CHANGED: &str = "--changed";
 const MAX_TESTS: usize = 20;
 /// Most defining files shown for a symbol.
 const MAX_DEFINERS: usize = 5;
+/// Most files named by text for a symbol nothing resolved uses (decision 0083).
+const MAX_MENTIONS: usize = 10;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Target {
@@ -533,6 +535,7 @@ pub fn impact(
         repo,
         graph,
         &mut || Ok(Arc::new(SymbolGraph::build(store, checkout, graph)?)),
+        &crate::occurrences::Texts::default(),
         t,
     )
 }
@@ -573,13 +576,16 @@ pub fn named(sg: &SymbolGraph, raw: &str) -> (Vec<u32>, bool) {
     (found.into_iter().map(|f| f.4).collect(), resolved)
 }
 
-/// `impact`, with the symbol graph from `symbols`, asked for only when the target is a symbol.
+/// `impact`, with the symbol graph from `symbols`, asked for only when the target is a symbol,
+/// and the file contents `contents` keeps (the daemon's, shared with `occurrences`), read only
+/// when nothing resolved uses a symbol (decision 0083).
 pub fn impact_with(
     store: &Store,
     checkout: &Checkout,
     repo: &Repo,
     graph: &Graph,
     symbols: &mut dyn FnMut() -> Result<Arc<SymbolGraph>>,
+    contents: &crate::occurrences::Texts,
     t: &Target,
 ) -> Result<String> {
     let budget = crate::budget::capped(t.budget.unwrap_or(repo.budget()), t.cap);
@@ -602,6 +608,10 @@ pub fn impact_with(
 
     let mut first = String::new();
     let mut sections = Vec::new();
+    // The files naming a symbol nothing resolved uses, by text, and the section they go in;
+    // the bytes the by-text clauses add to the count lines (decision 0083).
+    let mut mentions: Option<(usize, Vec<(&str, usize)>)> = None;
+    let mut extra = 0;
     if target.is_some() {
         let direct = graph.importers(&path);
         sections.push(section(
@@ -619,7 +629,8 @@ pub fn impact_with(
         // One section per defining file, for its first symbol of the name.
         let mut seen = HashSet::new();
         let definers: Vec<u32> = found
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| seen.insert(sg.node(id).file))
             .collect();
         if definers.is_empty() {
@@ -702,12 +713,76 @@ pub fn impact_with(
                 &mut texts,
             )?);
         }
+        // Nothing resolved uses a symbol shown: the name by text, so a "nothing uses it" is
+        // never silent (decision 0083). Answers with users are left as they were.
+        if sections
+            .iter()
+            .any(|s| s.verb == "uses" && s.users.is_empty())
+        {
+            let defined: Vec<(&str, usize, usize)> = found
+                .iter()
+                .filter_map(|&id| {
+                    let n = sg.node(id);
+                    let f = &sg.files()[n.file];
+                    let s = f.symbols().nth(n.symbol?)?;
+                    Some((f.path.as_str(), s.start, s.end))
+                })
+                .collect();
+            let outside = match defined.len() {
+                1 => "outside its definition",
+                _ => "outside its definitions",
+            };
+            // A file using another definition of the name is listed under that one.
+            let users: HashSet<&str> = sections
+                .iter()
+                .flat_map(|s| s.users.iter().map(|(p, _)| p.as_str()))
+                .collect();
+            let (named_in, skipped) =
+                by_text(&files, checkout, repo, contents, name, (&defined, &users))?;
+            let s_of = |n: usize| if n == 1 { "" } else { "s" };
+            // The list goes once, on the first section without users, the others pointing up.
+            let mut at = None;
+            for (i, s) in sections.iter_mut().enumerate() {
+                if s.verb != "uses" || !s.users.is_empty() {
+                    continue;
+                }
+                let before = s.count.len();
+                let none = s.count.replacen("nothing uses it", "no resolved uses", 1);
+                s.count = match (named_in.len(), skipped, at) {
+                    (0, 0, _) => format!("{}; no file mentions the name {outside}", s.count),
+                    (0, k, _) => format!(
+                        "{}; no searched file mentions the name {outside} ({k} file{} not searched: excluded by the profile, over 4 MB or unreadable)",
+                        s.count,
+                        s_of(k)
+                    ),
+                    (_, _, Some(_)) => format!("{none}; by text: see above"),
+                    (n, k, None) => {
+                        at = Some(i);
+                        let not = match k {
+                            0 => String::new(),
+                            k => format!("; {k} file{} not searched", s_of(k)),
+                        };
+                        format!(
+                            "{none}; the name appears {outside} in {n} file{} (by text, not resolved{not}):",
+                            s_of(n)
+                        )
+                    }
+                };
+                extra += s.count.len().saturating_sub(before);
+            }
+            mentions = at.map(|i| (i, named_in));
+        }
     }
 
     // Fixed lines are always kept; importer and user lists share what the budget leaves.
     let mut run_tests: Vec<&str> = Vec::new();
     let mut parts: Vec<(String, Vec<String>)> = Vec::new();
-    for s in &sections {
+    // The part whose count line gets the by-text list.
+    let mut list_part = None;
+    for (i, s) in sections.iter().enumerate() {
+        if mentions.as_ref().is_some_and(|m| m.0 == i) {
+            list_part = Some(parts.len());
+        }
         for (p, _) in &s.tests {
             if !run_tests.contains(&p.as_str()) {
                 run_tests.push(p);
@@ -750,14 +825,23 @@ pub fn impact_with(
         .filter(|s| !s.is_empty())
         .map(|s| s.len() + 1)
         .sum();
-    let mut room = (budget * 4).saturating_sub(fixed_bytes);
+    // The users' lists get the room they would get without the by-text clauses; the by-text
+    // list gets what they leave, at most a quarter of the budget (decision 0083).
+    let mut room = (budget * 4).saturating_sub(fixed_bytes - extra);
     let mut out: Vec<String> = Vec::new();
     if !first.is_empty() {
         out.push(first);
     }
-    for (fixed, list) in parts {
+    let mut list_out = None;
+    for (k, (fixed, list)) in parts.into_iter().enumerate() {
+        if list_part == Some(k) {
+            list_out = Some(out.len());
+        }
         out.push(fixed);
         push_cut(&mut out, &list, &mut room);
+    }
+    if let (Some(o), Some((_, named_in))) = (list_out, &mentions) {
+        out[o].push_str(&text_list(named_in, budget.min(room)));
     }
     if !last.is_empty() {
         out.push(last);
@@ -1934,6 +2018,63 @@ fn section(
         verb: "imports",
         tests: out,
     }
+}
+
+/// The files holding `name` as a whole word outside the lines of its definitions `defined`
+/// (path, start, end) and other than the files `users` (the resolved users of another
+/// definition of it), for a symbol nothing resolved uses (decision 0083): each with its
+/// matching lines, code and test files first, each group by path; and how many files were not
+/// searched (`occurrences::word_lines`).
+fn by_text<'f>(
+    files: &'f [File],
+    checkout: &Checkout,
+    repo: &Repo,
+    contents: &crate::occurrences::Texts,
+    name: &str,
+    (defined, users): (&[(&str, usize, usize)], &HashSet<&str>),
+) -> Result<(Vec<(&'f str, usize)>, usize)> {
+    let (lines, skipped) = crate::occurrences::word_lines(files, checkout, repo, contents, name)?;
+    // (not code or tests, path, lines outside the definitions)
+    let mut found: Vec<(bool, &str, usize)> = lines
+        .into_iter()
+        .filter(|(f, _)| !users.contains(f.path.as_str()))
+        .filter_map(|(f, lines)| {
+            let inside = |l: usize| {
+                defined
+                    .iter()
+                    .any(|&(p, a, b)| p == f.path && (a..=b).contains(&l))
+            };
+            let n = lines.into_iter().filter(|&l| !inside(l)).count();
+            (n > 0).then_some((f.kind != "code" && f.kind != "test", f.path.as_str(), n))
+        })
+        .collect();
+    found.sort_unstable();
+    Ok((found.into_iter().map(|(_, p, n)| (p, n)).collect(), skipped))
+}
+
+/// The by-text list (decision 0083) as ` path (lines), …`: at most [`MAX_MENTIONS`] files and
+/// `room` bytes of them, then `, … N more` (` … N more` when none fits).
+fn text_list(named_in: &[(&str, usize)], room: usize) -> String {
+    let mut list = String::new();
+    let mut shown = 0;
+    for &(path, n) in named_in.iter().take(MAX_MENTIONS) {
+        let item = format!(" {path} ({n})");
+        let sep = usize::from(shown > 0);
+        if list.len() + sep + item.len() > room {
+            break;
+        }
+        if shown > 0 {
+            list.push(',');
+        }
+        list.push_str(&item);
+        shown += 1;
+    }
+    match named_in.len() - shown {
+        0 => {}
+        more if shown == 0 => list.push_str(&format!(" … {more} more")),
+        more => list.push_str(&format!(", … {more} more")),
+    }
+    list
 }
 
 /// File texts read to check a method's users: the reader opened on first need, each file of

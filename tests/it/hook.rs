@@ -962,10 +962,15 @@ fn pre_tool_notes_a_search_for_a_name_beacon_knows() {
     let grep = json!({"pattern": "formatRow", "path": s(&repo), "output_mode": "content"});
     let printed = pre(&home, &pre_input("s0", None, &repo, "Grep", grep));
     assert_eq!(note_of(printed).as_deref(), Some(want.as_str()));
-    // The pointers are the ones `locate` ranks first.
+    // The pointers are the ones `locate` ranks first, after its line naming the two files
+    // that define the name (decision 0083).
     let located = beacon_in(&repo, &home, &["locate", "formatRow"]);
     let lines: Vec<&str> = want.lines().skip(1).take(2).collect();
-    assert_eq!(located.lines().take(2).collect::<Vec<_>>(), lines);
+    assert!(
+        located.starts_with("`formatRow` is defined in 2 files: "),
+        "{located}"
+    );
+    assert_eq!(located.lines().skip(1).take(2).collect::<Vec<_>>(), lines);
     for (i, command) in [
         "grep -rn formatRow packages | head -5",
         "rg -w \"formatRow\" packages",

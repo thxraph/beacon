@@ -598,3 +598,127 @@ fn a_file_taken_out_of_the_git_index_shows_without_waiting() {
     drop(guard);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs the binary in `dir` with a refresh window and a walk age longer than any test, so a
+/// call refreshes only for the first time or after a recorded write (decision 0083).
+fn windowed(dir: &Path, home: &Path, query: &str) -> String {
+    let out = Command::new(exe())
+        .args(["locate", query])
+        .current_dir(dir)
+        .env("BEACON_HOME", home)
+        .env("BEACON_REFRESH_MS", NEVER)
+        .env("BEACON_WALK_MS", NEVER)
+        .env("BEACON_TRACE", "1")
+        .output()
+        .unwrap();
+    stdout(&out)
+}
+
+/// How many refreshes the daemon traced so far (each says why it walked or not).
+fn refreshes(home: &Path) -> usize {
+    log(home).matches(" walk=").count()
+}
+
+/// Decision 0083: a write the post-tool hook records in a worktree ends that worktree's
+/// refresh window, so the next call answers from the edited files; without one, or with one in
+/// another worktree, the window holds; a write is seen once.
+#[test]
+fn a_recorded_write_ends_the_refresh_window() {
+    let (dir, repo, home) = setup("window");
+    let guard = Guard(home.clone());
+    let wt2 = dir.join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "two", wt2.to_str().unwrap()],
+    );
+    assert!(windowed(&repo, &home, "alpha").contains("src/a.ts"));
+    let before = refreshes(&home);
+
+    // An edit of a tracked file, no write recorded: the window holds, the view is the old one.
+    write(
+        &repo,
+        "src/a.ts",
+        &format!("{ALPHA}export function addedByEdit() {{}}\n"),
+    );
+    assert!(!windowed(&repo, &home, "addedByEdit").contains("src/a.ts"));
+    assert_eq!(refreshes(&home), before);
+    // A write recorded in another worktree leaves this one's window as it is.
+    post(
+        &home,
+        &wt2,
+        "Edit",
+        json!({"file_path": s(&wt2.join("src/a.ts")), "old_string": "a", "new_string": "b"}),
+    );
+    assert!(!windowed(&repo, &home, "addedByEdit").contains("src/a.ts"));
+    assert_eq!(refreshes(&home), before);
+    // The daemon's own note to the pre-tool hook (a `hint` row of tool Bash, written before the
+    // command runs) is no write: the background refresh it queues finds the window holding.
+    let background = || log(&home).matches("Z trace refresh ").count();
+    let queued = background();
+    let grep = json!({
+        "session_id": "walk-session",
+        "cwd": s(&repo),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "grep -rn alpha src"},
+        "tool_use_id": "toolu_window",
+    });
+    let out = hook(&home, "pre-tool", &grep.to_string(), common::HOOK_WAIT);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Beacon knows alpha"),
+        "{out:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while background() == queued {
+        assert!(Instant::now() < deadline, "{}", log(&home));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!windowed(&repo, &home, "addedByEdit").contains("src/a.ts"));
+    assert_eq!(refreshes(&home), before, "{}", log(&home));
+    // A write recorded in this worktree: the next call refreshes first.
+    post(
+        &home,
+        &repo,
+        "Edit",
+        json!({"file_path": s(&repo.join("src/a.ts")), "old_string": "a", "new_string": "b"}),
+    );
+    assert!(windowed(&repo, &home, "addedByEdit").contains("src/a.ts"));
+    assert_eq!(refreshes(&home), before + 1);
+    // Seen once: the call after it answers inside the window again.
+    windowed(&repo, &home, "alpha");
+    assert_eq!(refreshes(&home), before + 1);
+    // A row the daemon writes before a command runs (the read gate's, tool Bash) is no write.
+    write(
+        &repo,
+        "src/a.ts",
+        &format!(
+            "{ALPHA}export function addedByEdit() {{}}\nexport function addedUnderGate() {{}}\n"
+        ),
+    );
+    {
+        let state = rusqlite::Connection::open(home.join("state.db")).unwrap();
+        let added = state
+            .execute(
+                "INSERT INTO touch (time, session, repo, worktree, tool, action, path)
+                 SELECT time, session, repo, worktree, 'Bash', 'gate-whole', 'src/a.ts'
+                 FROM touch WHERE action = 'edit' AND worktree = ?1 ORDER BY id DESC LIMIT 1",
+                [beacon::git::discover(&repo).unwrap().root],
+            )
+            .unwrap();
+        assert_eq!(added, 1);
+    }
+    assert!(!windowed(&repo, &home, "addedUnderGate").contains("src/a.ts"));
+    assert_eq!(refreshes(&home), before + 1, "{}", log(&home));
+    // A shell call the post-tool hook records ends it.
+    write(
+        &repo,
+        "src/a.ts",
+        &format!("{ALPHA}export function addedByShell() {{}}\n"),
+    );
+    post(&home, &repo, "Bash", json!({"command": "node codegen.js"}));
+    assert!(windowed(&repo, &home, "addedByShell").contains("src/a.ts"));
+    assert_eq!(refreshes(&home), before + 2);
+    // The daemon holds files in the home until it stops.
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
