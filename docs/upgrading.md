@@ -168,9 +168,9 @@ Released 2026-12-08. Nothing to migrate: the state file and the index format are
 - A chosen card's line counts sit clear of the dots; two counts at one card (a pair of cards of one column importing each other) sit side by side.
 - `beacon graph board --json`: each card and pill gains `tests_only`.
 
-## From 0.3.1 to 0.3.2 (not released yet)
+## From 0.3.1 to 0.3.2
 
-Nothing to migrate: the state file is unchanged, so `beacon upgrade` copies nothing aside; the hooks, the MCP entry and the CLAUDE.md section are unchanged.
+Released 2026-12-09. Nothing to migrate: the state file is unchanged, so `beacon upgrade` copies nothing aside; the hooks, the MCP entry and the CLAUDE.md section are unchanged.
 
 **TypeScript, TSX and JavaScript files are indexed again**, once, on each repo's first refresh with the new build (`beacon upgrade` starts it in the background): their extractor's format goes from 2 to 3 ([decision 0082](decisions/0082-typescript-uses-by-scope-and-instance.md)), so the uses it stores change. Other languages' files are not read again.
 
