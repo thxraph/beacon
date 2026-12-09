@@ -1,5 +1,5 @@
 //! Beacon's entries in Claude Code's user settings: the `beacon` MCP server in `.claude.json` and
-//! the three hooks in `settings.json`. Finds the files, plans and applies an install or an
+//! the hooks in `settings.json`. Finds the files, plans and applies an install or an
 //! uninstall that keeps everything else, and recognises Beacon's entries for `doctor`.
 //! See docs/architecture.md#init-and-doctor.
 
@@ -18,10 +18,14 @@ pub const TOOL_MATCHER: &str = "Read|Grep|Glob|Edit|Write|Bash|PowerShell";
 pub const PRE_MATCHER: &str = "^(Bash|PowerShell|Grep|Read|Agent|Task|mcp__beacon__.*)$";
 /// Seconds Claude Code waits for the pre-tool hook; the hook itself gives up after 150 ms.
 pub const PRE_TIMEOUT: u64 = 5;
+/// Seconds Claude Code waits for the stop hook; the hook itself gives up after 3 s (decision
+/// 0084).
+pub const STOP_TIMEOUT: u64 = 5;
 
 pub const SESSION_ARGS: [&str; 2] = ["hook", "session-start"];
 pub const POST_ARGS: [&str; 2] = ["hook", "post-tool"];
 pub const PRE_ARGS: [&str; 2] = ["hook", "pre-tool"];
+pub const STOP_ARGS: [&str; 2] = ["hook", "stop"];
 pub const MCP_ARGS: [&str; 2] = ["serve", "--mcp"];
 
 /// The Claude Code configuration folder and the two files Beacon edits.
@@ -86,12 +90,33 @@ pub fn pre_group(exe: &str) -> Value {
     ]})
 }
 
+/// The `Stop` or `SubagentStop` matcher group for `exe`, with a short timeout: no matcher, so
+/// it runs for every stop and every agent type (decision 0084).
+pub fn stop_group(exe: &str) -> Value {
+    json!({"hooks": [
+        {"type": "command", "command": exe, "args": STOP_ARGS, "timeout": STOP_TIMEOUT}
+    ]})
+}
+
 /// Beacon's hook events with their arguments.
-pub const HOOKS: [(&str, [&str; 2]); 3] = [
+pub const HOOKS: [(&str, [&str; 2]); 5] = [
     ("SessionStart", SESSION_ARGS),
     ("PostToolUse", POST_ARGS),
     ("PreToolUse", PRE_ARGS),
+    ("Stop", STOP_ARGS),
+    ("SubagentStop", STOP_ARGS),
 ];
+
+/// Beacon's hook events with their arguments and the matcher group `init` writes for `exe`.
+fn groups(exe: &str) -> [(&'static str, [&'static str; 2], Value); 5] {
+    [
+        ("SessionStart", SESSION_ARGS, session_group(exe)),
+        ("PostToolUse", POST_ARGS, post_group(exe)),
+        ("PreToolUse", PRE_ARGS, pre_group(exe)),
+        ("Stop", STOP_ARGS, stop_group(exe)),
+        ("SubagentStop", STOP_ARGS, stop_group(exe)),
+    ]
+}
 
 /// One settings file as read: its JSON object and how it was laid out.
 pub struct Doc {
@@ -344,15 +369,11 @@ pub fn install_mcp(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
     Ok(vec![line])
 }
 
-/// Adds or updates the three hooks; returns what changed, empty when nothing did.
+/// Adds or updates Beacon's hooks; returns what changed, empty when nothing did.
 pub fn install_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
     check_hooks(doc)?;
     let mut lines = Vec::new();
-    for (event, args, want) in [
-        ("SessionStart", SESSION_ARGS, session_group(exe)),
-        ("PostToolUse", POST_ARGS, post_group(exe)),
-        ("PreToolUse", PRE_ARGS, pre_group(exe)),
-    ] {
+    for (event, args, want) in groups(exe) {
         let found = beacon_hooks(doc, event, &args);
         if let [(group, _)] = found.as_slice()
             && **group == want
@@ -433,6 +454,33 @@ fn changed_fields(group: &Value, handler: &Value, want: &Value) -> Vec<String> {
     out
 }
 
+/// For `beacon upgrade`: when any of Beacon's hooks is installed, adds those of its events that
+/// have none (the stop hooks of decision 0084, for an install made before them), as `init`
+/// writes them for `exe`; never changes a hook that is there. Returns what changed.
+pub fn add_missing_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
+    check_hooks(doc)?;
+    if HOOKS
+        .iter()
+        .all(|(event, args)| beacon_hooks(doc, event, args).is_empty())
+    {
+        return Ok(Vec::new());
+    }
+    let mut lines = Vec::new();
+    for (event, args, want) in groups(exe) {
+        if !beacon_hooks(doc, event, &args).is_empty() {
+            continue;
+        }
+        lines.push(format!("add hooks.{event}: {want}"));
+        object(&mut doc.value, "hooks")?
+            .entry(event.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("checked")
+            .push(want);
+    }
+    Ok(lines)
+}
+
 /// Removes Beacon's MCP server; returns what changed.
 pub fn uninstall_mcp(doc: &mut Doc) -> Result<Vec<String>> {
     let backup = doc.backup();
@@ -455,7 +503,7 @@ pub fn uninstall_mcp(doc: &mut Doc) -> Result<Vec<String>> {
     Ok(vec!["remove mcpServers.beacon".to_string()])
 }
 
-/// Removes Beacon's three hooks; returns what changed.
+/// Removes Beacon's hooks; returns what changed.
 pub fn uninstall_hooks(doc: &mut Doc) -> Result<Vec<String>> {
     check_hooks(doc)?;
     let backup = doc.backup();

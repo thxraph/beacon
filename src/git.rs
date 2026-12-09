@@ -178,6 +178,31 @@ pub fn commit_ids(c: &Checkout, base: Option<&str>) -> Result<(Option<String>, O
     Ok((head, base))
 }
 
+/// When `HEAD` was committed at or after `time` (unix seconds): the newest commit on its
+/// first-parent line committed before `time`, as a full hex id, looked for among at most
+/// `depth` commits. `None` when `HEAD` has no commit or was committed before `time` (nothing
+/// was committed since), or no such commit is found (decision 0084).
+pub fn base_before(c: &Checkout, time: i64, depth: usize) -> Result<Option<String>> {
+    let repo = open(c)?;
+    if repo.head()?.is_unborn() {
+        return Ok(None);
+    }
+    let mut commit = repo.head_commit()?;
+    if commit.time()?.seconds < time {
+        return Ok(None);
+    }
+    for _ in 0..depth {
+        let Some(parent) = commit.parent_ids().next() else {
+            return Ok(None);
+        };
+        commit = repo.find_commit(parent)?;
+        if commit.time()?.seconds < time {
+            return Ok(Some(commit.id.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 /// The commit `rev` names; [`BadRev`] when it names none.
 fn commit_of<'r>(repo: &'r gix::Repository, c: &Checkout, rev: &str) -> Result<gix::Commit<'r>> {
     Ok(repo

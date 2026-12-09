@@ -544,6 +544,11 @@ fn hook(event: HookEvent) {
                 let _ = writeln!(std::io::stdout(), "{out}");
             }
         }
+        HookEvent::Stop => {
+            if let Some(out) = beacon::hook::stop(&home, &input) {
+                let _ = writeln!(std::io::stdout(), "{out}");
+            }
+        }
     }
 }
 

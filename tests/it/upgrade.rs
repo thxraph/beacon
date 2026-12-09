@@ -204,6 +204,61 @@ fn upgrade_installs_this_build_where_the_settings_point_and_keeps_the_page() {
     assert!(names.is_empty(), "{names:?}");
 }
 
+/// Decision 0084: an install made before the stop hooks gets them from `upgrade`, running the
+/// installed program; the hooks there are left as they are, and settings without Beacon's hooks
+/// get none.
+#[test]
+fn upgrade_adds_the_stop_hooks_to_an_install_with_hooks() {
+    use beacon::settings::{post_group, pre_group, session_group, stop_group};
+    let s = Scratch::new("stop-hooks");
+    let installed = s.installed();
+    copy_exe(&installed, 3600);
+    let _guard = Guard(s.home.clone());
+    let exe = installed.to_string_lossy().into_owned();
+    let older = serde_json::json!({"model": "opus", "hooks": {
+        "SessionStart": [session_group(&exe)],
+        "PostToolUse": [post_group(&exe)],
+        "PreToolUse": [pre_group("/elsewhere/beacon")],
+    }});
+    let file = s.claude().join("settings.json");
+    common::write(&s.claude(), "settings.json", &older.to_string());
+
+    let out = s.upgrade(&["--dry-run"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.contains("- add hooks.Stop: "), "{stdout}");
+    assert!(stdout.contains("- add hooks.SubagentStop: "), "{stdout}");
+    assert_eq!(read(&file), older);
+
+    let out = s.upgrade(&[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.contains("added hooks.Stop: "), "{stdout}");
+    assert!(stdout.contains("added hooks.SubagentStop: "), "{stdout}");
+    let mut want = older.clone();
+    want["hooks"]["Stop"] = serde_json::json!([stop_group(&exe)]);
+    want["hooks"]["SubagentStop"] = serde_json::json!([stop_group(&exe)]);
+    assert_eq!(read(&file), want);
+    assert!(file.with_extension("json.beacon-backup").is_file());
+    // Once there, nothing more is added.
+    let out = s.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!text(&out.stdout).contains("hooks.Stop"), "{out:?}");
+    assert_eq!(read(&file), want);
+
+    // Settings without Beacon's hooks get none.
+    let none = serde_json::json!({"model": "opus"});
+    common::write(&s.claude(), "settings.json", &none.to_string());
+    let out = s.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!text(&out.stdout).contains("hooks.Stop"), "{out:?}");
+    assert_eq!(read(&file), none);
+}
+
+fn read(file: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
 /// A dry run changes nothing; the real run copies `state.db` aside first when this build moves
 /// it to a new version, and re-indexes the listed repos when the index format changed.
 #[test]
@@ -567,7 +622,7 @@ fn a_development_build_refuses_the_users_own_home() {
          \"tool_input\": {{\"file_path\": \"a.ts\"}}}}",
         s.dir.to_string_lossy()
     );
-    for event in ["session-start", "post-tool", "pre-tool"] {
+    for event in ["session-start", "post-tool", "pre-tool", "stop"] {
         let mut c = s.cmd(&dev, &["hook", event]);
         c.stdin(Stdio::piped());
         let mut child = common::spawn_copy(&mut c);

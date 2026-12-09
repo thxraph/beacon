@@ -521,4 +521,7 @@ pub enum HookEvent {
     PostTool,
     /// Adds a note beside a search or a whole read, or a brief to a subagent's prompt
     PreTool,
+    /// Before an agent stops, names once the users and tests of what it changed it has not
+    /// dealt with
+    Stop,
 }

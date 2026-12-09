@@ -9,7 +9,7 @@ use beacon::git::{Checkout, discover};
 use beacon::init::profile_step;
 use beacon::note::{self, Kind};
 use beacon::profile;
-use beacon::settings::{mcp_entry, post_group, pre_group, session_group};
+use beacon::settings::{mcp_entry, post_group, pre_group, session_group, stop_group};
 use beacon::state::State;
 use common::{Guard, git, write};
 use serde_json::{Value, json};
@@ -446,6 +446,8 @@ fn install_update_and_uninstall() {
             "SessionStart": [session_group(&exe)],
             "PostToolUse": [post_group(&exe)],
             "PreToolUse": [pre_group(&exe)],
+            "Stop": [stop_group(&exe)],
+            "SubagentStop": [stop_group(&exe)],
         }})
     );
 
@@ -469,14 +471,25 @@ fn install_update_and_uninstall() {
     assert_eq!(keys(&set), ["model", "hooks", "permissions"]);
     assert_eq!(
         keys(&set["hooks"]),
-        ["SessionStart", "Stop", "PostToolUse", "PreToolUse"]
+        [
+            "SessionStart",
+            "Stop",
+            "PostToolUse",
+            "PreToolUse",
+            "SubagentStop"
+        ]
     );
     let original: Value = serde_json::from_str(OTHER_SETTINGS).unwrap();
     assert_eq!(
         set["hooks"]["SessionStart"],
         json!([original["hooks"]["SessionStart"][0], session_group(&exe)])
     );
-    assert_eq!(set["hooks"]["Stop"], original["hooks"]["Stop"]);
+    // A foreign stop hook stays, Beacon's comes after it.
+    assert_eq!(
+        set["hooks"]["Stop"],
+        json!([original["hooks"]["Stop"][0], stop_group(&exe)])
+    );
+    assert_eq!(set["hooks"]["SubagentStop"], json!([stop_group(&exe)]));
     assert_eq!(set["hooks"]["PostToolUse"], json!([post_group(&exe)]));
     assert_eq!(set["hooks"]["PreToolUse"], json!([pre_group(&exe)]));
     // The indentation of each file is kept.
@@ -527,6 +540,8 @@ fn install_update_and_uninstall() {
     assert!(said.contains("update hooks.SessionStart"), "{said}");
     assert!(said.contains("update hooks.PostToolUse"), "{said}");
     assert!(said.contains("update hooks.PreToolUse"), "{said}");
+    assert!(said.contains("update hooks.Stop"), "{said}");
+    assert!(said.contains("update hooks.SubagentStop"), "{said}");
     assert_eq!(
         std::fs::read(claude.join(".claude.json")).unwrap(),
         before.0
@@ -582,6 +597,77 @@ fn an_install_with_the_two_older_hooks_gets_the_pre_tool_hook() {
             {"type": "command", "command": exe, "args": ["hook", "pre-tool"], "timeout": 5}
         ]})
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision 0084: an install from before the stop hooks gets them from `init`; `doctor` names
+/// each one missing or not as `init` writes it; uninstall removes them.
+#[test]
+fn the_stop_hooks_are_installed_checked_and_removed() {
+    let dir = folder("stop-hooks");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &modular());
+    let _guard = Guard(home.clone());
+    let claude = dir.join("claude");
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let exe = written_exe(&claude);
+    assert_eq!(
+        stop_group(&exe),
+        json!({"hooks": [
+            {"type": "command", "command": exe, "args": ["hook", "stop"], "timeout": 5}
+        ]})
+    );
+    let file = claude.join("settings.json");
+    let problem = |expect: &str| {
+        let (passed, said) = doctor(&repo, &home, &claude);
+        assert!(!passed, "{said}");
+        assert!(said.contains(expect), "no {expect:?} in {said}");
+    };
+    // As an install from before them left it.
+    edit(&file, |v| {
+        let hooks = v["hooks"].as_object_mut().unwrap();
+        hooks.remove("Stop");
+        hooks.remove("SubagentStop");
+    });
+    problem("PROBLEM  no Stop hook");
+    problem("PROBLEM  no SubagentStop hook");
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(said.contains("add hooks.Stop"), "{said}");
+    assert!(said.contains("add hooks.SubagentStop"), "{said}");
+    assert!(!said.contains("hooks.PreToolUse"), "{said}");
+    let set = read_json(&file);
+    assert_eq!(set["hooks"]["Stop"], json!([stop_group(&exe)]));
+    assert_eq!(set["hooks"]["SubagentStop"], json!([stop_group(&exe)]));
+    // Not as `init` writes it: a matcher, or installed twice.
+    edit(&file, |v| {
+        v["hooks"]["SubagentStop"][0]["matcher"] = json!("builder")
+    });
+    problem("the SubagentStop hook's group is not the one beacon init writes");
+    edit(&file, |v| {
+        v["hooks"]["SubagentStop"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("matcher");
+        let group = v["hooks"]["Stop"][0].clone();
+        v["hooks"]["Stop"].as_array_mut().unwrap().push(group);
+    });
+    problem("the Stop hook is installed more than once");
+    let said = ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    assert!(said.contains("update hooks.Stop"), "{said}");
+    assert_eq!(read_json(&file)["hooks"]["Stop"], json!([stop_group(&exe)]));
+    // Uninstall removes them with the others.
+    let said = ok(beacon(
+        &repo,
+        &home,
+        &claude,
+        &["init", "--uninstall", "--yes"],
+    ));
+    assert!(said.contains("remove hooks.Stop: hook stop"), "{said}");
+    assert!(
+        said.contains("remove hooks.SubagentStop: hook stop"),
+        "{said}"
+    );
+    assert_eq!(read_json(&file), json!({}));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -702,6 +788,8 @@ fn doctor_checks() {
         "ok  SessionStart hook (not on resume)",
         "ok  PostToolUse hook (in the background)",
         "ok  PreToolUse hook (short timeout)",
+        "ok  Stop hook (short timeout)",
+        "ok  SubagentStop hook (short timeout)",
         "runs this build",
         "0 contents not yet indexed",
     ] {
@@ -888,6 +976,21 @@ fn the_installed_hooks_run() {
         .as_str()
         .unwrap();
     assert!(context.starts_with("Beacon knows formatRow:"), "{context}");
+
+    // The stop hooks run and, for a session that edited nothing, print nothing (decision 0084).
+    for event in ["Stop", "SubagentStop"] {
+        let stop = &settings["hooks"][event][0]["hooks"][0];
+        let input = json!({
+            "session_id": "sess-1",
+            "cwd": repo.to_string_lossy(),
+            "hook_event_name": event,
+            "stop_hook_active": false,
+            "agent_id": "a1",
+        });
+        let out = run_handler(stop, &home, &input.to_string());
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

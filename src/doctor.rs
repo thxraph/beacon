@@ -7,7 +7,7 @@
 use crate::agents;
 use crate::claude_md::{self, State};
 use crate::daemon::ExeStamp;
-use crate::settings::{self, Doc, POST_ARGS, PRE_ARGS, SESSION_ARGS};
+use crate::settings::{self, Doc, POST_ARGS, PRE_ARGS, SESSION_ARGS, STOP_ARGS};
 use crate::update;
 use anyhow::Result;
 use std::net::IpAddr;
@@ -838,6 +838,21 @@ fn check_hooks(r: &mut Report, file: &Path) {
             "run beacon init to rewrite it",
         ),
         [_] => r.ok("PreToolUse hook (short timeout)"),
+    }
+    // Decision 0084: as `init` writes them, else it rewrites them.
+    for event in ["Stop", "SubagentStop"] {
+        match settings::beacon_hooks(&doc, event, &STOP_ARGS).as_slice() {
+            [] => r.problem(format!("no {event} hook in {}", file.display()), fix),
+            [_, _, ..] => r.problem(
+                format!("the {event} hook is installed more than once"),
+                "run beacon init to keep one",
+            ),
+            [(group, h)] if **group != settings::stop_group(&exe_of(h)) => r.problem(
+                format!("the {event} hook's group is not the one beacon init writes"),
+                "run beacon init to rewrite it",
+            ),
+            [_] => r.ok(format!("{event} hook (short timeout)")),
+        }
     }
     for (event, args) in settings::HOOKS {
         for (_, h) in settings::beacon_hooks(&doc, event, &args) {

@@ -156,6 +156,7 @@ pub fn run(opts: &Options) -> Result<()> {
                 "- run {installed_exe} ui --no-open (the daemon and its page, at its address)"
             );
         }
+        add_hooks(opts, &target, true);
         println!("- run {installed_exe} {}", doctor.join(" "));
     }
     let after = match dry {
@@ -175,6 +176,7 @@ pub fn run(opts: &Options) -> Result<()> {
         },
     };
     if !dry {
+        add_hooks(opts, &target, false);
         if ui {
             println!("starting the daemon and its page:");
             if !run_shown(&target, &["ui", "--no-open"]) {
@@ -209,6 +211,34 @@ pub fn run(opts: &Options) -> Result<()> {
         println!("installed now: {after}");
     }
     Ok(())
+}
+
+/// Adds the hooks of Beacon's events that Claude Code's settings lack, running `exe`, when they
+/// hold any of Beacon's hooks (`settings::add_missing_hooks`: the stop hooks of decision 0084 for
+/// an install made before them); never changes one that is there, and nothing when they hold
+/// none (an install without hooks is left as it is). Only after the installed program ran: a
+/// stop hook whose program does not know `hook stop` would exit 2, which keeps the agent going.
+/// A failure is a note: the program is installed, and `beacon init` adds them.
+fn add_hooks(opts: &Options, exe: &Path, dry: bool) {
+    let added = settings::paths(opts.claude_dir.as_deref()).and_then(|paths| {
+        let mut doc = Doc::load(&paths.settings)?;
+        let lines = settings::add_missing_hooks(&mut doc, &exe.to_string_lossy())?;
+        if !dry && !lines.is_empty() {
+            doc.save()?;
+        }
+        Ok((paths.settings, lines))
+    });
+    match added {
+        Ok((file, lines)) => {
+            for l in lines {
+                match dry {
+                    true => println!("- {l} in {}", file.display()),
+                    false => println!("{} in {}", l.replacen("add ", "added ", 1), file.display()),
+                }
+            }
+        }
+        Err(e) => println!("note: Beacon's new hooks were not added ({e:#}); run beacon init"),
+    }
 }
 
 /// The program file to replace and why it was chosen: `--to`, checked; else the program

@@ -40,6 +40,7 @@ mod schema;
 mod served;
 mod speed;
 mod stats;
+mod stop;
 mod store;
 mod ui;
 mod update;

@@ -1,0 +1,293 @@
+//! `beacon hook stop` (decision 0084) fed synthetic `Stop` and `SubagentStop` inputs in the
+//! shapes of the Claude Code hooks reference, after edits recorded through `beacon hook
+//! post-tool`, with a temp Beacon home, a temp git repo and its daemon.
+
+use crate::common;
+
+use beacon::client::Client;
+use common::git;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const CART: &str = "export function total(items: number[]): number {\n  return items.reduce((a, b) => a + b, 0);\n}\n";
+const CART_TAXED: &str = "export function total(items: number[], tax: number): number {\n  return items.reduce((a, b) => a + b, 0) + tax;\n}\n";
+const CHECKOUT: &str = "import { total } from './cart';\n\nexport function pay(items: number[]): number {\n  return total(items) * 2;\n}\n";
+const REPORT: &str = "import { total } from './cart';\n\nexport function summary(items: number[]): string {\n  return `sum ${total(items)}`;\n}\n";
+const TEST: &str = "import { total } from './cart';\n\ntest('total', () => {\n  expect(total([1])).toBe(1);\n});\n";
+
+/// A fresh folder holding `repo/` with a function, two files using it and its test, committed
+/// long ago, set up with `beacon init --no-install` (which leaves its daemon running); and the
+/// Beacon home.
+fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, repo) = common::repo("stop", name);
+    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    for (path, content) in [
+        ("src/cart.ts", CART),
+        ("src/checkout.ts", CHECKOUT),
+        ("src/report.ts", REPORT),
+        ("src/cart.test.ts", TEST),
+    ] {
+        common::write(&repo, path, content);
+    }
+    git(&repo, &["add", "."]);
+    commit(&repo, "one", "2020-01-01T00:00:00Z");
+    let home = dir.join("home");
+    let out = Command::new(common::exe())
+        .args(["init", "--no-install"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    (dir, repo, home)
+}
+
+/// Commits what is staged, dated `date`.
+fn commit(repo: &Path, message: &str, date: &str) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["commit", "-q", "-m", message])
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn s(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Writes `content` to `repo/path` and records it as an `Edit` of `agent` of `session`, as the
+/// post-tool hook does.
+fn edit(home: &Path, repo: &Path, session: &str, agent: Option<&str>, path: &str, content: &str) {
+    common::write(repo, path, content);
+    let file = s(&repo.join(path));
+    let input = json!({"file_path": file, "old_string": "a", "new_string": "b"});
+    post(
+        home,
+        repo,
+        session,
+        agent,
+        "Edit",
+        input,
+        json!({"filePath": file}),
+    );
+}
+
+/// Records a `Bash` command of `agent` of `session`, as the post-tool hook does.
+fn shell(home: &Path, repo: &Path, session: &str, agent: Option<&str>, command: &str) {
+    let input = json!({"command": command, "description": "run"});
+    let response = json!({"stdout": "ok", "stderr": "", "interrupted": false});
+    post(home, repo, session, agent, "Bash", input, response);
+}
+
+fn post(
+    home: &Path,
+    repo: &Path,
+    session: &str,
+    agent: Option<&str>,
+    tool: &str,
+    input: Value,
+    response: Value,
+) {
+    let mut v = json!({
+        "session_id": session,
+        "transcript_path": "/home/u/.claude/projects/p/sess.jsonl",
+        "cwd": s(repo),
+        "permission_mode": "default",
+        "hook_event_name": "PostToolUse",
+        "tool_name": tool,
+        "tool_input": input,
+        "tool_response": response,
+        "tool_use_id": "toolu_01ABC123",
+    });
+    if let Some(a) = agent {
+        v["agent_id"] = json!(a);
+        v["agent_type"] = json!("builder");
+    }
+    let out = common::hook(home, "post-tool", &v.to_string(), None);
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+/// A `Stop` input (or `SubagentStop` with `agent`) as the hooks reference shows it.
+fn stop_input(session: &str, agent: Option<&str>, cwd: &Path, active: bool) -> String {
+    let mut v = json!({
+        "session_id": session,
+        "transcript_path": "/home/u/.claude/projects/p/sess.jsonl",
+        "cwd": s(cwd),
+        "permission_mode": "default",
+        "hook_event_name": "Stop",
+        "stop_hook_active": active,
+        "last_assistant_message": "Done.",
+        "background_tasks": [],
+        "session_crons": [],
+    });
+    if let Some(a) = agent {
+        v["hook_event_name"] = json!("SubagentStop");
+        v["agent_id"] = json!(a);
+        v["agent_type"] = json!("builder");
+        v["agent_transcript_path"] = json!("/home/u/.claude/projects/p/sess/subagents/a.jsonl");
+    }
+    v.to_string()
+}
+
+/// Runs `beacon hook stop`, waiting long for the daemon; the printed JSON, or `None`.
+fn stop(home: &Path, repo: &Path, session: &str, agent: Option<&str>) -> Option<Value> {
+    stop_with(home, &stop_input(session, agent, repo, false))
+}
+
+fn stop_with(home: &Path, input: &str) -> Option<Value> {
+    let out = common::hook(home, "stop", input, common::HOOK_WAIT);
+    let text = String::from_utf8(out.stdout).unwrap();
+    if text.is_empty() {
+        return None;
+    }
+    assert_eq!(text.trim_end().lines().count(), 1, "{text}");
+    Some(serde_json::from_str(&text).unwrap())
+}
+
+/// The `stop` rows of the touch log, as (session, tool, agent, bytes).
+fn stop_rows(home: &Path) -> Vec<(String, String, Option<String>, i64)> {
+    let conn = Connection::open(home.join("state.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT session, tool, agent, bytes FROM touch WHERE action = 'stop' ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+const REASON: &str = "Beacon, before you finish: you changed `total` (src/cart.ts, signature \
+                      changed). 2 files using it were not edited in this session: \
+                      src/checkout.ts, src/report.ts. Tests that cover the change: \
+                      src/cart.test.ts (Beacon saw no command since your last edit). Check \
+                      those files and run the tests if you have not, then finish. Beacon says \
+                      this once.";
+
+#[test]
+fn an_edit_with_users_left_blocks_the_stop_once() {
+    let (_dir, repo, home) = setup("once");
+    let _guard = common::Guard(home.clone());
+    edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
+    let printed = stop(&home, &repo, "s1", None).expect("a note");
+    assert_eq!(printed, json!({"decision": "block", "reason": REASON}));
+    assert!(REASON.len() <= 600);
+    // Never twice to the same agent of the same session, whatever it does next.
+    assert_eq!(stop(&home, &repo, "s1", None), None);
+    edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
+    assert_eq!(stop(&home, &repo, "s1", None), None);
+    assert_eq!(
+        stop_rows(&home),
+        vec![(
+            "s1".to_string(),
+            "Stop".to_string(),
+            None,
+            REASON.len() as i64
+        )]
+    );
+    // `stop_hook_active`: Claude Code is already continuing because of a stop hook.
+    edit(&home, &repo, "s2", None, "src/cart.ts", CART_TAXED);
+    let active = stop_input("s2", None, &repo, true);
+    assert_eq!(stop_with(&home, &active), None);
+    assert_eq!(stop_rows(&home).len(), 1);
+}
+
+#[test]
+fn nothing_when_the_users_were_edited_or_nothing_was() {
+    let (_dir, repo, home) = setup("dealt");
+    let _guard = common::Guard(home.clone());
+    // No edit recorded for the session.
+    assert_eq!(stop(&home, &repo, "s0", None), None);
+    // Every user edited in the session (one by a subagent), and a command ran since.
+    edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
+    edit(&home, &repo, "s1", None, "src/checkout.ts", CHECKOUT);
+    edit(&home, &repo, "s1", Some("a1"), "src/report.ts", REPORT);
+    shell(&home, &repo, "s1", None, "npx vitest run");
+    assert_eq!(stop(&home, &repo, "s1", None), None);
+    // The same with no command since the last edit: only the tests are named.
+    edit(&home, &repo, "s2", None, "src/cart.ts", CART_TAXED);
+    edit(&home, &repo, "s2", None, "src/checkout.ts", CHECKOUT);
+    edit(&home, &repo, "s2", None, "src/report.ts", REPORT);
+    let reason = stop(&home, &repo, "s2", None).unwrap()["reason"].clone();
+    assert_eq!(
+        reason,
+        "Beacon, before you finish: you changed `total` (src/cart.ts, signature changed). \
+         Tests that cover the change: src/cart.test.ts (Beacon saw no command since your last \
+         edit). Run them, then finish. Beacon says this once."
+    );
+    // A command naming the test file ran it.
+    edit(&home, &repo, "s3", None, "src/cart.ts", CART_TAXED);
+    edit(&home, &repo, "s3", None, "src/checkout.ts", CHECKOUT);
+    edit(&home, &repo, "s3", None, "src/report.ts", REPORT);
+    shell(&home, &repo, "s3", None, "npx vitest run src/cart.test.ts");
+    assert_eq!(stop(&home, &repo, "s3", None), None);
+    // An edit that changed no symbol.
+    std::fs::write(repo.join("src/cart.ts"), CART).unwrap();
+    edit(&home, &repo, "s4", None, "src/notes.txt", "notes\n");
+    assert_eq!(stop(&home, &repo, "s4", None), None);
+}
+
+#[test]
+fn a_subagent_stop_is_keyed_per_agent() {
+    let (_dir, repo, home) = setup("agents");
+    let _guard = common::Guard(home.clone());
+    edit(&home, &repo, "s1", Some("a1"), "src/cart.ts", CART_TAXED);
+    // The main agent and another subagent edited nothing.
+    assert_eq!(stop(&home, &repo, "s1", None), None);
+    assert_eq!(stop(&home, &repo, "s1", Some("a2")), None);
+    let printed = stop(&home, &repo, "s1", Some("a1")).expect("a note");
+    assert_eq!(printed, json!({"decision": "block", "reason": REASON}));
+    assert_eq!(stop(&home, &repo, "s1", Some("a1")), None);
+    // Another subagent's own edit gets its own note.
+    edit(&home, &repo, "s1", Some("a3"), "src/cart.ts", CART_TAXED);
+    assert!(stop(&home, &repo, "s1", Some("a3")).is_some());
+    let rows = stop_rows(&home);
+    let agents: Vec<_> = rows
+        .iter()
+        .map(|r| (r.1.as_str(), r.2.as_deref()))
+        .collect();
+    assert_eq!(
+        agents,
+        [("SubagentStop", Some("a1")), ("SubagentStop", Some("a3"))]
+    );
+}
+
+/// A builder commits its work before it finishes: the change is taken from the commit before
+/// its first edit.
+#[test]
+fn a_committed_edit_is_compared_with_the_commit_before_it() {
+    let (_dir, repo, home) = setup("committed");
+    let _guard = common::Guard(home.clone());
+    edit(&home, &repo, "s1", Some("b1"), "src/cart.ts", CART_TAXED);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "tax"]);
+    let printed = stop(&home, &repo, "s1", Some("b1")).expect("a note");
+    assert_eq!(printed, json!({"decision": "block", "reason": REASON}));
+}
+
+#[test]
+fn a_paused_repo_or_no_daemon_gets_nothing() {
+    let (dir, repo, home) = setup("paused");
+    let guard = common::Guard(home.clone());
+    edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
+    let out = common::beacon(&repo, &home, &["repo", "pause", &s(&repo)]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stop(&home, &repo, "s1", None), None);
+    assert!(stop_rows(&home).is_empty());
+
+    // No daemon: nothing printed, exit 0 (`common::hook` asserts it), and none started.
+    drop(guard);
+    let other = dir.join("other-home");
+    std::fs::create_dir_all(&other).unwrap();
+    edit(&other, &repo, "s2", None, "src/cart.ts", CART_TAXED);
+    assert_eq!(stop(&other, &repo, "s2", None), None);
+    assert!(Client::connect_existing(&other).unwrap().is_none());
+    // Bad input: nothing.
+    assert_eq!(stop_with(&other, "not json"), None);
+}

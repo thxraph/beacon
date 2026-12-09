@@ -51,6 +51,7 @@ pub mod served;
 pub mod settings;
 pub mod state;
 pub mod stats;
+pub mod stop;
 pub mod store;
 pub mod symgraph;
 pub mod taskpack;

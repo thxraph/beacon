@@ -3,7 +3,9 @@
 //! logs which files a session read, searched and edited, as paths and sizes only. Both write
 //! `<home>/state.db` directly, without the daemon. `pre_tool` asks a running
 //! daemon for a note beside a search or a whole read, the read gate's deny of a read (decision
-//! 0048), or a brief for a subagent's prompt. None of them ever fails a session.
+//! 0048), or a brief for a subagent's prompt; `stop` asks it, once per agent, for the users and
+//! tests of what the agent changed that it has not dealt with (decision 0084). None of them
+//! ever fails a session.
 
 use crate::budget::DEFAULT_BUDGET;
 use crate::filekind::FileKind;
@@ -22,6 +24,9 @@ use std::time::{Duration, Instant};
 
 /// How long `pre_tool` waits for the daemon's answer before giving up.
 const PRE_TOOL_WAIT: Duration = Duration::from_millis(150);
+/// How long `stop` waits for the daemon's answer, which may first work out `impact --changed`
+/// (decision 0084); below the hook's timeout in the settings (`settings::STOP_TIMEOUT`).
+const STOP_WAIT: Duration = Duration::from_secs(3);
 /// Of that wait, what is left for the answer to come back once the daemon is done.
 const ANSWER_MARGIN: Duration = Duration::from_millis(10);
 /// The largest `logs-roots.txt` the session-start hook reads (audit 40 F7): one line per config
@@ -391,7 +396,14 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
             "input": ti,
             "cwd": cwd,
         });
-        ask_daemon(home, crate::caller::METHOD, params, |_| false, started);
+        ask_daemon(
+            home,
+            crate::caller::METHOD,
+            params,
+            |_| false,
+            started,
+            wait(PRE_TOOL_WAIT),
+        );
         return None;
     }
     // Checked on the timed thread before the daemon is asked: a folder on a host that does not
@@ -451,7 +463,7 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     params["agent"] = v["agent_id"].clone();
     params["tool"] = json!(tool);
     params["pid"] = json!(claude_pid());
-    let answer = ask_daemon(home, method, params, skip, started)?;
+    let answer = ask_daemon(home, method, params, skip, started, wait(PRE_TOOL_WAIT))?;
     if let Some(reason) = answer["deny"].as_str() {
         let out = json!({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -479,17 +491,39 @@ pub fn pre_tool(home: &Path, input: &str) -> Option<String> {
     Some(out.to_string())
 }
 
-/// How long the hook waits for the daemon: `PRE_TOOL_WAIT`, or for tests that assert the
-/// daemon's answer on a busy machine, the milliseconds in `BEACON_TEST_HOOK_WAIT_MS`.
-fn wait() -> Duration {
+/// For a `Stop` or `SubagentStop` hook input (decision 0084): the JSON that keeps the agent from
+/// stopping once, with a note naming the users and tests of what it changed that it has not
+/// dealt with; `None` when there is nothing to say, the note was given to this agent already,
+/// Claude Code is already continuing because of a stop hook (`stop_hook_active`), or anything
+/// fails. Asks the home's daemon only if one is running, and gives up after `STOP_WAIT`.
+pub fn stop(home: &Path, input: &str) -> Option<String> {
+    let started = Instant::now();
+    let v: Value = serde_json::from_str(input).ok()?;
+    if v["stop_hook_active"] == true {
+        return None;
+    }
+    let params = json!({
+        "session": v["session_id"].as_str()?,
+        "agent": v["agent_id"],
+        "event": v["hook_event_name"].as_str().unwrap_or("Stop"),
+    });
+    let wait = wait(STOP_WAIT);
+    let answer = ask_daemon(home, crate::stop::METHOD, params, |_| false, started, wait)?;
+    let reason = answer.as_str()?;
+    Some(json!({"decision": "block", "reason": reason}).to_string())
+}
+
+/// How long the hook waits for the daemon: `default`, or for tests that assert the daemon's
+/// answer on a busy machine, the milliseconds in `BEACON_TEST_HOOK_WAIT_MS`.
+fn wait(default: Duration) -> Duration {
     std::env::var("BEACON_TEST_HOOK_WAIT_MS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .map_or(PRE_TOOL_WAIT, Duration::from_millis)
+        .map_or(default, Duration::from_millis)
 }
 
 /// One request to the home's daemon if one is running, never starting one; `None` on any
-/// failure or when no answer came within the wait counted from `started` (the request is left
+/// failure or when no answer came within `wait` counted from `started` (the request is left
 /// to a thread that ends with the process). Not when `skip`, which the thread runs first and
 /// within the wait (a read's file not larger than `rules::LARGE_READ_BYTES`, a subagent whose
 /// definition cannot call Beacon's tools), says so; it may also add to the request (whether the
@@ -501,9 +535,9 @@ fn ask_daemon(
     mut params: Value,
     skip: impl FnOnce(&mut Value) -> bool + Send + 'static,
     started: Instant,
+    wait: Duration,
 ) -> Option<Value> {
     let home = home.to_path_buf();
-    let wait = wait();
     let (done, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if skip(&mut params) {

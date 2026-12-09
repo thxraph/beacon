@@ -161,9 +161,10 @@ Which file holds what: a line for every Rust source, test and example file and e
 
 ## Hooks, MCP and agent rules
 
-- `src/hook.rs`: `beacon hook session-start`, `post-tool` and `pre-tool`, run by Claude Code hooks: hands over the handoff, appends a new logs root to `<home>/logs-roots.txt` (decision 0077), logs touched paths and sizes, asks a running daemon for a note or a subagent brief, and tells it the folder each call of Beacon's tools comes from; what the hooks saw, with sessions split by the repo list, for `beacon ledger` and `stats.activity`.
+- `src/hook.rs`: `beacon hook session-start`, `post-tool`, `pre-tool` and `stop`, run by Claude Code hooks: hands over the handoff, appends a new logs root to `<home>/logs-roots.txt` (decision 0077), logs touched paths and sizes, asks a running daemon for a note or a subagent brief, and tells it the folder each call of Beacon's tools comes from, and before an agent stops asks it for the note of decision 0084; what the hooks saw, with sessions split by the repo list, for `beacon ledger` and `stats.activity`.
 - `src/rules.rs`: the rules the hooks and `beacon misses` share: what counts as a search for one plain name and as a whole read of one file, the options that take a value per search command, shell words with their `cd` targets, Git Bash paths, and the limits (name length, 16 KB, 5 definitions).
 - `src/hint.rs`: the daemon's `hint` and `brief`: notes beside searches and whole reads (a file's largest symbols, from the worktree holding it) with their per-session caps, and the subagent brief behind the hook and `beacon brief`.
+- `src/stop.rs`: the daemon's `stop` (decision 0084): from the hooks' `touch` rows and `impact --changed`, the users and tests of what an agent changed that it has not dealt with, given once per session and agent.
 - `src/gate.rs`: the read gate (decision 0048): what each agent of each session read of each large indexed file and which reads were held back, per file version, in the daemon's memory.
 - `src/caller.rs`: the daemon's `caller` (decision 0044): the calls of Beacon's tools the pre-tool hook announced with the caller's worktree, kept in memory by tool-use id and paired with the MCP process's forward by that id, else by session, tool and input hash; absolute paths in another worktree of the repo; paths relative to a parent session folder (decision 0045).
 - `src/agents.rs`: Claude Code agent definitions (project and user `.claude/agents`), read by one parser, telling whether a subagent can call Beacon's tools; used by the pre-tool hook (no brief) and `doctor`.
@@ -173,6 +174,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 ### Tests
 
 - `tests/it/hook.rs`: the hook commands fed synthetic hook inputs (the pre-tool hook against a real or stand-in daemon; the read gate's whole and repeat reads per agent, after edits and clears, and where it never applies; the outline in new and nested worktrees), `beacon brief`, and the hook part of `beacon ledger`.
+- `tests/it/stop.rs`: `beacon hook stop` after edits recorded through `post-tool`, against a real daemon: the note once, `stop_hook_active`, users and tests dealt with, a subagent's own note, a committed edit, a paused repo and no daemon.
 - `tests/it/caller.rs`: answers for the caller's worktree: the pre-tool hook and the MCP process against a real daemon, linked worktrees, pairing by id, two agents with the same input, a call that never arrived, the fallback without ids, a paused repo, after a clear, absolute and mixed targets, share paths, the trace.
 - `tests/it/agents.rs`: the hook's skipped brief and doctor's line against synthetic definitions in a temp repo and a temp claude dir.
 - `tests/it/mcp.rs`: the MCP process over stdin and stdout, the ledger, and the start-up timing (ignored).
