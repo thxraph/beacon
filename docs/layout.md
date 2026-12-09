@@ -234,6 +234,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/it/misses.rs`: `beacon misses` on synthetic logs and repos indexed in a temp home: each rule's counted and not-counted cases, table 6's classes, `--repo`, `--days`, the report and JSON, the daemon's daily report, report clean-up and hook row deletion; `--ranking`: rank 1, rank 3, missing, a repeat, the calls skipped, its JSON and text, replays writing nothing, and one miss for each reason a replay gives; `missed_files` (decision 0081).
 - `tests/it/bench.rs`: `beacon bench` with the stand-in agent, on a throwaway suite.
 - `examples/fake_agent.rs`: a stand-in for `claude` that `tests/it/bench.rs` runs.
+- `examples/old_beacon.rs`: a stand-in for an installed Beacon of an older version (`--version` only) that `tests/it/upgrade.rs` upgrades from.
 
 ### Fixtures
 

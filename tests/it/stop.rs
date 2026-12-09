@@ -245,6 +245,18 @@ fn nothing_when_the_users_were_edited_or_nothing_was() {
     edit(&home, &repo, "s6", None, "src/report.ts", REPORT);
     shell(&home, &repo, "s6", None, "git add -A && git commit -m x");
     let reason = stop(&home, &repo, "s6", None).expect("a note")["reason"].clone();
+    // Nor is a commit whose message names a test runner (audit 53, second look).
+    edit(&home, &repo, "s7", None, "src/cart.ts", CART_TAXED);
+    edit(&home, &repo, "s7", None, "src/checkout.ts", CHECKOUT);
+    edit(&home, &repo, "s7", None, "src/report.ts", REPORT);
+    shell(
+        &home,
+        &repo,
+        "s7",
+        None,
+        "git commit -m \"fix vitest config\"",
+    );
+    assert!(stop(&home, &repo, "s7", None).is_some());
     assert!(
         reason
             .as_str()

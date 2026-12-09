@@ -215,10 +215,10 @@ pub fn run(opts: &Options) -> Result<()> {
 
 /// The first version with the stop hook (decision 0084): `upgrade` from an older one adds its
 /// entries.
-const STOP_HOOKS_SINCE: (u64, u64, u64) = (0, 3, 3);
+pub const STOP_HOOKS_SINCE: (u64, u64, u64) = (0, 3, 3);
 
 /// The version `--version` printed (`beacon 0.3.2 (abc1234)`), as numbers.
-fn version_numbers(printed: &str) -> Option<(u64, u64, u64)> {
+pub fn version_numbers(printed: &str) -> Option<(u64, u64, u64)> {
     printed.split_whitespace().find_map(|w| {
         let mut n = w.split('.').map(|p| p.parse::<u64>().ok());
         match (n.next()??, n.next()??, n.next()??, n.next()) {

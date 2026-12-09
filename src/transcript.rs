@@ -322,6 +322,88 @@ pub fn category(name: &str, input: &Value) -> Category {
     }
 }
 
+/// Whether a shell command line runs tests by its leading commands only, for the post-tool
+/// hook's `test` rows (decision 0084): each stage (split on `;`, `&`, `|` and line breaks
+/// outside quotes) is a test run when its command (after `NAME=value` words and the wrappers
+/// `time`, `env`, `nice` and `timeout <duration>`) is one of `TEST_WORDS` or a `tools/test`
+/// script, or a runner (`cargo`, `npm`, `pnpm`, `yarn`, `bun`, `npx`, `bunx`, `uv`, `python`)
+/// whose first word that is not an option, or the word after `run`, `exec` or `x`, is `test`
+/// or one of `TEST_WORDS`. A test word
+/// in an argument, such as a commit message (`git commit -m "fix vitest config"`), does not
+/// count. The reports keep `command_category`, which matches anywhere.
+pub(crate) fn is_test_run(cmd: &str) -> bool {
+    stages(cmd).iter().any(|stage| {
+        let mut words = stage
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'']))
+            .skip_while(|w| is_assignment(w))
+            .peekable();
+        let base = |w: &str| {
+            let name = w.rsplit(['/', '\\']).next().unwrap_or(w).to_lowercase();
+            name.strip_suffix(".exe")
+                .or_else(|| name.strip_suffix(".cmd"))
+                .map(str::to_string)
+                .unwrap_or(name)
+        };
+        let mut lead = None;
+        while let Some(w) = words.next() {
+            match base(w).as_str() {
+                "time" | "env" | "nice" => continue,
+                "timeout" => {
+                    words.next_if(|w| {
+                        w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit())
+                    });
+                    continue;
+                }
+                _ => {
+                    lead = Some(w);
+                    break;
+                }
+            }
+        }
+        let Some(lead) = lead else {
+            return false;
+        };
+        let name = base(lead);
+        let test_word = |w: &str| w == "test" || TEST_WORDS.contains(&base(w).as_str());
+        if TEST_WORDS.contains(&name.as_str()) || lead.contains("tools/test") {
+            return true;
+        }
+        const RUNNERS: &[&str] = &[
+            "cargo", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "uv", "python", "python3", "py",
+        ];
+        if !RUNNERS.contains(&name.as_str()) {
+            return false;
+        }
+        let mut words = words.filter(|w| !w.starts_with('-'));
+        match words.next() {
+            Some("run" | "exec" | "x") => words.next().is_some_and(test_word),
+            Some(w) => test_word(w),
+            None => false,
+        }
+    })
+}
+
+/// The stages of a command line: split on `;`, `&`, `|` and line breaks outside single and
+/// double quotes.
+fn stages(cmd: &str) -> Vec<&str> {
+    let (mut out, mut start, mut quote) = (Vec::new(), 0, None);
+    for (i, c) in cmd.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ';' | '&' | '|' | '\n') => {
+                out.push(&cmd[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&cmd[start..]);
+    out
+}
+
 fn command_category(cmd: &str) -> Category {
     let test_word = cmd
         .split(|c: char| !(c.is_alphanumeric() || "_-./".contains(c)))
@@ -425,6 +507,36 @@ pub(crate) fn inside(cwd: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_run_is_told_by_the_leading_command_only() {
+        for run in [
+            "cargo test --test it stop::",
+            "cd sub && npx vitest run src/a.test.ts",
+            "npm run test",
+            "pnpm exec vitest",
+            "python -m pytest -q",
+            "FOO=1 pytest tests",
+            "timeout 600 cargo test",
+            "./node_modules/.bin/vitest run",
+            "uv run pytest",
+            "./tools/test --fast",
+            "git status; cargo test 2>&1 | tail -5",
+        ] {
+            assert!(is_test_run(run), "{run}");
+        }
+        for other in [
+            "git commit -m \"fix vitest config\"",
+            "git commit -m 'a; cargo test'",
+            "cargo build",
+            "echo cargo test",
+            "grep -rn vitest src",
+            "npm install vitest",
+            "cat tests/test.rs",
+        ] {
+            assert!(!is_test_run(other), "{other}");
+        }
+    }
     use std::io::Write;
 
     fn run(lines: &[&str], filter: &Filter) -> RunStats {
