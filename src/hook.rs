@@ -218,6 +218,10 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         "Bash" | "PowerShell" => match transcript::category(tool, ti) {
             Category::Read => "read",
             Category::Search => "search",
+            // A test run (`transcript::category`'s rule), kept apart so the stop hook can tell
+            // the tests were run after a later `git commit` (decision 0084, audit 53 M1);
+            // otherwise a `shell` row (the walk after writes goes by the tool, decision 0047).
+            Category::Test => "test",
             // Any other command may write files: the daemon walks for untracked files after it
             // (decision 0047).
             _ => "shell",
@@ -228,7 +232,7 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
     // (second look F2); whether it moved.
     let shell = matches!(tool, "Bash" | "PowerShell").then(|| {
         let (moved, mut args) = rules::shell_args(ti["command"].as_str().unwrap_or_default());
-        if action == "shell" {
+        if matches!(action, "shell" | "test") {
             // Any word may be tried as a path below: keep it cheap (eighth audit P3).
             args.retain(|w| pathlike(w));
             args.truncate(SHELL_WORDS);

@@ -254,7 +254,7 @@ export class Wallet {
                         {"path": "src/cart.ts", "name": "show", "lines": [2, 2]},
                         {"path": "src/money.ts", "name": "round", "lines": [5, 7]}
                     ],
-                    "users_truncated": false
+                    "users_truncated": false, "tests": ["src/money.test.ts"]
                 },
                 {
                     "path": "src/money.ts", "name": "round", "kind": "function",
@@ -262,35 +262,35 @@ export class Wallet {
                     "signature": signature("export function round(x: number): number"),
                     "signature_changed": null,
                     "uses": [{"path": "src/money.ts", "name": "format"}],
-                    "users": [], "users_truncated": false
+                    "users": [], "users_truncated": false, "tests": ["src/money.test.ts"]
                 },
                 {
                     "path": "src/money.ts", "name": "Wallet.total", "kind": "method",
                     "change": "modified", "lines": [10, 12],
                     "signature": signature("total(): number"),
                     "signature_changed": false, "uses": [], "users": [],
-                    "users_truncated": false
+                    "users_truncated": false, "tests": ["src/money.test.ts"]
                 },
                 {
                     "path": "src/money.ts", "name": "parse", "kind": "function",
                     "change": "removed", "lines": null,
                     "signature": signature("export function parse(s: string): number"),
                     "signature_changed": null, "uses": null, "users": [],
-                    "users_truncated": false
+                    "users_truncated": false, "tests": []
                 },
                 {
                     "path": "src/old.ts", "name": "old", "kind": "const",
                     "change": "removed", "lines": null,
                     "signature": signature("export const old = 1;"),
                     "signature_changed": null, "uses": null, "users": [],
-                    "users_truncated": false
+                    "users_truncated": false, "tests": []
                 },
                 {
                     "path": "src/renamed.ts", "name": "old", "kind": "const",
                     "change": "added", "lines": [1, 1],
                     "signature": signature("export const old = 1;"),
                     "signature_changed": null, "uses": [], "users": [],
-                    "users_truncated": false
+                    "users_truncated": false, "tests": []
                 }
             ],
             "tests": ["src/money.test.ts"],
@@ -652,14 +652,14 @@ export class Turns extends Base {
                     {"path": "src/base.ts", "name": "Base.start"},
                     {"path": "src/turns.ts", "name": "Turns.restartReason"}
                 ],
-                "users": [], "users_truncated": false
+                "users": [], "users_truncated": false, "tests": []
             },
             {
                 "path": "src/turns.ts", "name": "Turns.restartReason", "kind": "method",
                 "change": "modified", "lines": [7, 9], "signature": "restartReason(n: number)",
                 "signature_changed": false, "uses": [],
                 "users": [{"path": "src/turns.ts", "name": "Turns.handle", "lines": [4, 6]}],
-                "users_truncated": false
+                "users_truncated": false, "tests": []
             }
         ])
     );
@@ -722,14 +722,14 @@ class Cart extends Model
                     {"path": "src/Base/Model.php", "name": "Model.fee"},
                     {"path": "src/Cart.php", "name": "Cart.count"}
                 ],
-                "users": [], "users_truncated": false
+                "users": [], "users_truncated": false, "tests": []
             },
             {
                 "path": "src/Cart.php", "name": "Cart.count", "kind": "method",
                 "change": "modified", "lines": [13, 16], "signature": "public function count()",
                 "signature_changed": false, "uses": [],
                 "users": [{"path": "src/Cart.php", "name": "Cart.total", "lines": [8, 11]}],
-                "users_truncated": false
+                "users_truncated": false, "tests": []
             }
         ])
     );
@@ -781,14 +781,14 @@ class Cart(Base):
                     {"path": "shop/base.py", "name": "Base.fee"},
                     {"path": "shop/cart.py", "name": "Cart.count"}
                 ],
-                "users": [], "users_truncated": false
+                "users": [], "users_truncated": false, "tests": []
             },
             {
                 "path": "shop/cart.py", "name": "Cart.count", "kind": "method",
                 "change": "modified", "lines": [8, 9], "signature": "def count(self)",
                 "signature_changed": false, "uses": [],
                 "users": [{"path": "shop/cart.py", "name": "Cart.total", "lines": [5, 6]}],
-                "users_truncated": false
+                "users_truncated": false, "tests": []
             }
         ])
     );
@@ -844,14 +844,14 @@ impl Cart {
                     {"path": "src/cart.rs", "name": "Cart.count"},
                     {"path": "src/cart.rs", "name": "Cart.fee"}
                 ],
-                "users": [], "users_truncated": false
+                "users": [], "users_truncated": false, "tests": []
             },
             {
                 "path": "src/cart.rs", "name": "Cart.count", "kind": "method",
                 "change": "modified", "lines": [8, 10], "signature": "fn count(&self) -> usize",
                 "signature_changed": false, "uses": [],
                 "users": [{"path": "src/cart.rs", "name": "Cart.total", "lines": [4, 6]}],
-                "users_truncated": false
+                "users_truncated": false, "tests": []
             }
         ])
     );
@@ -892,7 +892,7 @@ fn impact_changed_json_lists_users_through_an_implementing_type_in_rust() {
                 "change": "modified", "lines": [2, 4], "signature": "fn twice(&self) -> usize",
                 "signature_changed": false, "uses": [],
                 "users": [{"path": "src/cart.rs", "name": "Cart.total", "lines": [8, 10]}],
-                "users_truncated": false
+                "users_truncated": false, "tests": []
             }
         ])
     );
@@ -926,7 +926,7 @@ fn impact_changed_json_lists_users_through_a_subclass_in_python() {
                 "change": "modified", "lines": [2, 3], "signature": "def fee(self)",
                 "signature_changed": false, "uses": [],
                 "users": [{"path": "shop/cart.py", "name": "Cart.total", "lines": [5, 6]}],
-                "users_truncated": false
+                "users_truncated": false, "tests": []
             }
         ])
     );
@@ -959,7 +959,7 @@ fn impact_changed_json_lists_users_through_a_subclass_in_typescript() {
                 "change": "modified", "lines": [2, 4], "signature": "fee()",
                 "signature_changed": false, "uses": [],
                 "users": [{"path": "src/cart.ts", "name": "Cart.total", "lines": [4, 6]}],
-                "users_truncated": false
+                "users_truncated": false, "tests": []
             }
         ])
     );
@@ -1000,7 +1000,7 @@ fn impact_changed_json_lists_users_through_a_trait_s_user_in_php() {
                 "change": "modified", "lines": [6, 9], "signature": "public function tally()",
                 "signature_changed": false, "uses": [],
                 "users": [{"path": "src/Cart.php", "name": "Cart.total", "lines": [10, 13]}],
-                "users_truncated": false
+                "users_truncated": false, "tests": []
             }
         ])
     );

@@ -189,10 +189,9 @@ fn stop_rows(home: &Path) -> Vec<(String, String, Option<String>, i64)> {
 
 const REASON: &str = "Beacon, before you finish: you changed `total` (src/cart.ts, signature \
                       changed). 2 files using it were not edited in this session: \
-                      src/checkout.ts, src/report.ts. Tests that cover the change: \
-                      src/cart.test.ts (Beacon saw no command since your last edit). Check \
-                      those files and run the tests if you have not, then finish. Beacon says \
-                      this once.";
+                      src/checkout.ts, src/report.ts. Tests that cover it: src/cart.test.ts \
+                      (Beacon saw no test command since your last edit). Check those files and \
+                      run the tests if you have not, then finish. Beacon says this once.";
 
 #[test]
 fn an_edit_with_users_left_blocks_the_stop_once() {
@@ -228,12 +227,31 @@ fn nothing_when_the_users_were_edited_or_nothing_was() {
     let _guard = common::Guard(home.clone());
     // No edit recorded for the session.
     assert_eq!(stop(&home, &repo, "s0", None), None);
-    // Every user edited in the session (one by a subagent), and a command ran since.
+    // Every user edited in the session (one by a subagent), and a test command ran since.
     edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
     edit(&home, &repo, "s1", None, "src/checkout.ts", CHECKOUT);
     edit(&home, &repo, "s1", Some("a1"), "src/report.ts", REPORT);
     shell(&home, &repo, "s1", None, "npx vitest run");
     assert_eq!(stop(&home, &repo, "s1", None), None);
+    // `cargo test` is a test command too.
+    edit(&home, &repo, "s5", None, "src/cart.ts", CART_TAXED);
+    edit(&home, &repo, "s5", None, "src/checkout.ts", CHECKOUT);
+    edit(&home, &repo, "s5", None, "src/report.ts", REPORT);
+    shell(&home, &repo, "s5", None, "cargo test");
+    assert_eq!(stop(&home, &repo, "s5", None), None);
+    // Audit 53 M1: a `git commit` after the last edit is no test run: the tests are named.
+    edit(&home, &repo, "s6", None, "src/cart.ts", CART_TAXED);
+    edit(&home, &repo, "s6", None, "src/checkout.ts", CHECKOUT);
+    edit(&home, &repo, "s6", None, "src/report.ts", REPORT);
+    shell(&home, &repo, "s6", None, "git add -A && git commit -m x");
+    let reason = stop(&home, &repo, "s6", None).expect("a note")["reason"].clone();
+    assert!(
+        reason
+            .as_str()
+            .unwrap()
+            .contains("Tests that cover it: src/cart.test.ts (Beacon saw no test command"),
+        "{reason}"
+    );
     // The same with no command since the last edit: only the tests are named.
     edit(&home, &repo, "s2", None, "src/cart.ts", CART_TAXED);
     edit(&home, &repo, "s2", None, "src/checkout.ts", CHECKOUT);
@@ -242,7 +260,7 @@ fn nothing_when_the_users_were_edited_or_nothing_was() {
     assert_eq!(
         reason,
         "Beacon, before you finish: you changed `total` (src/cart.ts, signature changed). \
-         Tests that cover the change: src/cart.test.ts (Beacon saw no command since your last \
+         Tests that cover it: src/cart.test.ts (Beacon saw no test command since your last \
          edit). Run them, then finish. Beacon says this once."
     );
     // A command naming the test file ran it.
@@ -367,4 +385,116 @@ fn the_older_stop_command_works_and_an_unknown_event_does_nothing() {
         let out = common::hook(&home, event, &input, None);
         assert!(out.stdout.is_empty(), "{out:?}");
     }
+}
+
+/// Audit 53 decision: a change inside a function's body names its tests and no users.
+#[test]
+fn a_body_change_names_its_tests_not_its_users() {
+    let (_dir, repo, home) = setup("body");
+    let _guard = common::Guard(home.clone());
+    edit(
+        &home,
+        &repo,
+        "s1",
+        None,
+        "src/cart.ts",
+        &CART.replace("0);", "1);"),
+    );
+    let reason = stop(&home, &repo, "s1", None).expect("a note")["reason"].clone();
+    assert_eq!(
+        reason,
+        "Beacon, before you finish: you changed `total` (src/cart.ts). Tests that cover it: \
+         src/cart.test.ts (Beacon saw no test command since your last edit). Run them, then \
+         finish. Beacon says this once."
+    );
+}
+
+/// Audit 53 M2: an uncommitted change the session did not make, with its own test, does not
+/// put that test in the note.
+#[test]
+fn another_change_s_tests_are_not_named() {
+    let (_dir, repo, home) = setup("others");
+    let _guard = common::Guard(home.clone());
+    common::write(
+        &repo,
+        "src/tax.ts",
+        "export function rate(): number {\n  return 1;\n}\n",
+    );
+    common::write(
+        &repo,
+        "src/tax.test.ts",
+        "import { rate } from './tax';\n\ntest('rate', () => {\n  expect(rate()).toBe(1);\n});\n",
+    );
+    git(&repo, &["add", "."]);
+    commit(&repo, "two", "2020-01-02T00:00:00Z");
+    // Someone else's change, not recorded for the session.
+    common::write(
+        &repo,
+        "src/tax.ts",
+        "export function rate(): number {\n  return 2;\n}\n",
+    );
+    edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
+    let reason = stop(&home, &repo, "s1", None).expect("a note")["reason"].clone();
+    assert_eq!(reason, REASON);
+}
+
+/// Audit 53 M3 and L2: a stop with nothing to say is not worked out again while the agent did
+/// nothing; a note given before the daemon restarted is not given again.
+#[test]
+fn nothing_new_asks_no_impact_and_a_restart_gives_no_second_note() {
+    let (_dir, repo, home) = setup("quiet");
+    let guard = common::Guard(home.clone());
+    // A daemon that traces every request.
+    common::stop(&home);
+    let out = Command::new(common::exe())
+        .args(["index"])
+        .current_dir(&repo)
+        .env("BEACON_HOME", &home)
+        .env("BEACON_TRACE", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
+    edit(&home, &repo, "s1", None, "src/checkout.ts", CHECKOUT);
+    edit(&home, &repo, "s1", None, "src/report.ts", REPORT);
+    shell(&home, &repo, "s1", None, "npx vitest run");
+    let impacts = || {
+        std::fs::read_to_string(home.join("daemon.log"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("trace stop ") && l.contains(" impact=1"))
+            .count()
+    };
+    assert_eq!(stop(&home, &repo, "s1", None), None);
+    assert_eq!(impacts(), 1);
+    assert_eq!(stop(&home, &repo, "s1", None), None);
+    assert_eq!(impacts(), 1);
+    // A new row of the agent's: worked out again.
+    shell(&home, &repo, "s1", None, "ls src");
+    shell(&home, &repo, "s1", None, "npx vitest run");
+    assert_eq!(stop(&home, &repo, "s1", None), None);
+    assert_eq!(impacts(), 2);
+
+    edit(&home, &repo, "s2", None, "src/cart.ts", CART_TAXED);
+    assert!(stop(&home, &repo, "s2", None).is_some());
+    drop(guard);
+    let _guard = common::Guard(home.clone());
+    let out = common::beacon(&repo, &home, &["index"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stop(&home, &repo, "s2", None), None);
+    assert_eq!(stop_rows(&home).len(), 1);
+}
+
+/// Audit 53 L1: a note the hook stopped waiting for is not counted: the next stop gets it.
+#[test]
+fn a_note_the_hook_gave_up_on_is_given_at_the_next_stop() {
+    let (_dir, repo, home) = setup("late");
+    let _guard = common::Guard(home.clone());
+    edit(&home, &repo, "s1", None, "src/cart.ts", CART_TAXED);
+    let input = stop_input("s1", None, &repo, false);
+    let out = common::hook(&home, "post-tool", &input, Some("1"));
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let printed = stop(&home, &repo, "s1", None).expect("a note");
+    assert_eq!(printed, json!({"decision": "block", "reason": REASON}));
+    assert_eq!(stop_rows(&home).len(), 1);
 }

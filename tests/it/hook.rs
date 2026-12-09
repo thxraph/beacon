@@ -495,6 +495,11 @@ fn post_tool_records_paths_and_sizes_only() {
         json!({"stdout": "Finished", "stderr": "", "interrupted": false, "isImage": false}),
     );
     post(
+        "Bash",
+        json!({"command": "npx vitest run src/app.ts", "description": "Test"}),
+        json!({"stdout": "ok", "stderr": "", "interrupted": false, "isImage": false}),
+    );
+    post(
         "MultiEdit",
         json!({"file_path": app, "edits": [{"old_string": "FILE_CONTENT_MARKER",
             "new_string": "EDIT_MARKER"}]}),
@@ -534,6 +539,7 @@ fn post_tool_records_paths_and_sizes_only() {
             row("Bash", "read", Some("src/app.ts"), Some(CONTENT.len())),
             row("Bash", "search", Some("src"), Some(0)),
             row("Bash", "shell", None, Some("Finished".len())),
+            row("Bash", "test", Some("src/app.ts"), Some(2)),
             row("MultiEdit", "edit", Some("src/app.ts"), None),
             row("Bash", "read", None, Some(CONTENT.len())),
         ]
