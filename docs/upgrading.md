@@ -182,6 +182,19 @@ Released 2026-12-09. Nothing to migrate: the state file is unchanged, so `beacon
 - **Names destructured from a module count**: `const { a } = ns`, `ns` an `import * as ns` or a whole `await import(…)`, makes the code calling `a()` its user; and a name a destructured dynamic import binds is a use even when nothing calls it, as the language server counts it.
 - On a large repo, the files using `query` went from 628 to 633 and `withRollbackTransaction` from 541 to 542; impact, locate and index times are unchanged within the noise (figures in the decision).
 
+## From 0.3.2 to 0.3.3
+
+Released 2026-12-09. The state file and the index format are unchanged, so nothing is re-indexed and `beacon upgrade` copies nothing aside. **New hook entries:** `beacon upgrade` from a build before 0.3.3 adds three entries to Claude Code's settings, when they hold any of Beacon's hooks: `Stop`, `SubagentStop`, and a `PreToolUse` entry with the matcher `SubagentHandback`. Each runs `beacon hook post-tool` with a 5-second timeout. It adds no other hook, so one you removed stays removed, and it changes none that is there; `beacon init` adds them too, and `beacon doctor` checks them.
+
+**A note before the agent stops** ([decision 0084](decisions/0084-a-note-before-the-agent-stops.md)). Before an agent finishes, or before a subagent hands its report back, Beacon may keep it working once per session and agent, with a note of at most 600 bytes. The note names the changed functions whose signature changed and the files using them that nobody in the session edited, plus the tests of what it changed (a change inside a body names only its tests), and asks the agent to check them or run the tests. It says nothing when no such users are left and a test command ran since the last edit, when the agent edited nothing, in a paused or ignored repo, or when no daemon is running. It never repeats, even after a daemon restart. Shell commands Beacon recognises as test runs (by the leading command of each stage, so a commit message naming a test runner does not count) are now logged as `test` rows. `impact --changed --json` gives each symbol its own `tests`.
+
+**Safer answers** ([decision 0083](decisions/0083-safer-answers.md)).
+- `impact <symbol>` no longer says a bare "nothing uses it". When the symbol graph resolves no users, it searches the worktree's files for the name as a whole word, outside its definition, and names the files with a count each: "no resolved uses; the name appears outside its definition in N files (by text, not resolved): a.ts (2), …". The list appears once per answer, takes at most a quarter of the budget and never takes room from the resolved users of other definitions. When files the profile excludes, files over 4 MB or unreadable files were not searched, it says how many. Answers that have users are unchanged, and so is `impact --changed`. The first such call after the daemon starts reads the repo's text into the cache `occurrences` uses (kept for the daemon's life, up to 256 MB): about 0.2-0.3 s on a 14,000-file repo, then about 15 ms per call.
+- `locate` of a name defined under exactly that name in two or more files starts with one line naming those files, e.g. "`save` is defined in 4 files: … (pick by path)".
+- An edit, write or shell call recorded by the post-tool hook in a worktree makes that worktree's next `locate`, `read` or `impact` refresh first, instead of answering from a view up to 2 seconds old. The hook runs asynchronously, so a call made immediately after an edit can still come before its record. `NotebookEdit` and `MultiEdit` are not in the hook matcher, so they don't trigger it.
+
+**Going back to 0.3.2 or older** needs nothing for the new entries: they run `hook post-tool`, which older builds ignore for these events.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:
