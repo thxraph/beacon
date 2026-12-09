@@ -834,7 +834,7 @@ fn python_typescript_and_rust_in_one_repo_each_resolve_their_own() {
     let rs = &git(&repo, &["hash-object", "src/budget.rs"])[..7];
     let ts = &git(&repo, &["hash-object", "web/src/tokens.ts"])[..7];
     const RUST_SEEN: &str = "from resolved use paths, modules and re-exports; not seen: method calls on values other than self, macros defined in other files, #[path] modules, external crates";
-    const TS_SEEN: &str = "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages";
+    const TS_SEEN: &str = "from resolved imports and re-exports; not seen: uses through an object other than a namespace import (a method's through an instance are looked for only in the files that use its class), aliases not in a tsconfig or jsconfig, external packages";
     // Each language resolves its own; the `run:` line hands no `.py` or `.rs` file to the
     // TypeScript runner.
     assert_eq!(

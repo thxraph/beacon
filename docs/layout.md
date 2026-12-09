@@ -102,6 +102,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `tests/fixtures/format/inherited.php`: the frozen copy of `tests/fixtures/inherited.php` for the PHP extractor's golden output.
 - `tests/fixtures/format/inherited.ts`: the frozen copy of `tests/fixtures/inherited.ts` for the TypeScript extractor's golden output.
 - `tests/fixtures/format/inherited.js`: the frozen copy of `tests/fixtures/inherited.js` for the TypeScript extractor's golden output (JavaScript).
+- `tests/fixtures/format/scopes.ts`: the TypeScript extractor's golden output for scopes, patterns destructured from a namespace and unused destructured names (decision 0082); written for this test alone, with no copy outside `format/`.
 
 ## Imports, symbol graph and impact
 

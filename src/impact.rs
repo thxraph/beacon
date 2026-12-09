@@ -1944,9 +1944,52 @@ struct Texts {
     by_file: HashMap<usize, Option<String>>,
 }
 
+/// The text of the symbol graph's file `f` (at `path`), read once through `reader`.
+fn cached_text<'t>(
+    by_file: &'t mut HashMap<usize, Option<String>>,
+    reader: &Reader,
+    files: &[File],
+    f: usize,
+    path: &str,
+) -> Option<&'t str> {
+    by_file
+        .entry(f)
+        .or_insert_with(|| {
+            files
+                .binary_search_by(|x| x.path.as_str().cmp(path))
+                .ok()
+                .and_then(|i| file_text(reader, &files[i]).ok().flatten())
+        })
+        .as_deref()
+}
+
+/// Whether a line of code reads the member `name` of something other than `this` or `super`:
+/// `x.name`, `x?.name`, `x\n  .name`, with no identifier character after it; a spread
+/// (`...name`) and a comment line do not (decision 0082).
+fn reads_member(line: &str, name: &str) -> bool {
+    let code = line.trim_start();
+    if code.starts_with("//") || code.starts_with('*') || code.starts_with("/*") {
+        return false;
+    }
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    line.match_indices(name).any(|(i, _)| {
+        let before = &line[..i];
+        let Some(object) = before.strip_suffix('.') else {
+            return false;
+        };
+        let object = object.strip_suffix('?').unwrap_or(object);
+        let receiver = object.trim_end_matches(ident);
+        let word = &object[receiver.len()..];
+        !object.ends_with('.')
+            && !((word == "this" || word == "super") && !receiver.ends_with('.'))
+            && !line[i + name.len()..].starts_with(ident)
+    })
+}
+
 /// The section of the symbol node `id`: its pointer line, its users from the symbol graph (for
 /// a method, the users of its class, other than the method itself, whose own lines mention its
-/// name) and its tests.
+/// name, and in TypeScript the symbols reading `.name` in the files using the class) and its
+/// tests.
 fn node_section(
     checkout: &Checkout,
     files: &[File],
@@ -2001,6 +2044,10 @@ fn node_section(
         // the method's resolved ones, and the method itself, which its own lines name.
         let mut listed: HashSet<u32> = users.iter().chain(resolved).copied().collect();
         listed.insert(id);
+        // The files using the class, and its own: a TypeScript method's uses through an
+        // instance are looked for there (decision 0082).
+        let mut through: Vec<usize> = users.iter().map(|&u| sg.node(u).file).collect();
+        through.push(n.file);
         // A method refers to its own class often; it is no user of itself.
         users.retain(|&u| {
             if u == id {
@@ -2008,13 +2055,9 @@ fn node_section(
             }
             let un = sg.node(u);
             let uf = &sg.files()[un.file];
-            let text = by_file.entry(un.file).or_insert_with(|| {
-                files
-                    .binary_search_by(|f| f.path.as_str().cmp(&uf.path))
-                    .ok()
-                    .and_then(|i| file_text(reader, &files[i]).ok().flatten())
-            });
-            let Some(text) = text else { return false };
+            let Some(text) = cached_text(by_file, reader, files, un.file, &uf.path) else {
+                return false;
+            };
             match un.symbol {
                 Some(k) => {
                     let x = uf.symbol(k);
@@ -2044,6 +2087,35 @@ fn node_section(
                 None => mentions(text, name),
             }
         });
+        // A TypeScript method: in each of those files, the innermost symbol (else the file)
+        // holding a line that reads a member of its name from something other than `this` or
+        // `super` (`store.m(…)`, `x?.m`), as an instance of the class the file holds may
+        // (decision 0082).
+        if crate::imports::of(&gf.path) == Some(Imports::TypeScript) {
+            through.sort_unstable();
+            through.dedup();
+            for f in through {
+                let uf = &sg.files()[f];
+                let Some(text) = cached_text(by_file, reader, files, f, &uf.path) else {
+                    continue;
+                };
+                for (i, line) in text.lines().enumerate() {
+                    if !reads_member(line, name) {
+                        continue;
+                    }
+                    let at = i + 1;
+                    let user = uf
+                        .symbols()
+                        .enumerate()
+                        .filter(|(_, x)| x.start <= at && at <= x.end)
+                        .min_by_key(|(_, x)| x.end - x.start)
+                        .map_or(sg.file_node(f), |(k, _)| sg.symbol_node(f, k));
+                    if user != id {
+                        users.push(user);
+                    }
+                }
+            }
+        }
         // Its own resolved users (TypeScript's `this.m()`, `super.m()`, `C.m()`, decision 0051;
         // Rust's `Type::m()`, decision 0063); a method of another language has none.
         users.extend(resolved);

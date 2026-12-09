@@ -168,6 +168,18 @@ Released 2026-12-08. Nothing to migrate: the state file and the index format are
 - A chosen card's line counts sit clear of the dots; two counts at one card (a pair of cards of one column importing each other) sit side by side.
 - `beacon graph board --json`: each card and pill gains `tests_only`.
 
+## From 0.3.1 to 0.3.2 (not released yet)
+
+Nothing to migrate: the state file is unchanged, so `beacon upgrade` copies nothing aside; the hooks, the MCP entry and the CLAUDE.md section are unchanged.
+
+**TypeScript, TSX and JavaScript files are indexed again**, once, on each repo's first refresh with the new build (`beacon upgrade` starts it in the background): their extractor's format goes from 2 to 3 ([decision 0082](decisions/0082-typescript-uses-by-scope-and-instance.md)), so the uses it stores change. Other languages' files are not read again.
+
+**What agents and you see in `impact <symbol>`.**
+- **A method's calls through an instance are found** in the files that use its class: `impact AuthStore.sessionForToken` now names the function calling `store.sessionForToken(…)` in a file holding `store: AuthStore`, an `import type` included, where it said "nothing uses it". The first line of a TypeScript method's answer ends its clause `…, its subclasses' included, and as a member of any other value (x.m) in the files that use its class`, and TypeScript's `not seen:` line now reads `uses through an object other than a namespace import (a method's through an instance are looked for only in the files that use its class), aliases not in a tsconfig or jsconfig, external packages`.
+- **A local name hides an import only where it is declared**: a parameter `query` of one arrow function no longer hides the imported `query` in the rest of the function holding it, so that function is a user again.
+- **Names destructured from a module count**: `const { a } = ns`, `ns` an `import * as ns` or a whole `await import(…)`, makes the code calling `a()` its user; and a name a destructured dynamic import binds is a use even when nothing calls it, as the language server counts it.
+- On a large repo, the files using `query` went from 628 to 633 and `withRollbackTransaction` from 541 to 542; impact, locate and index times are unchanged within the noise (figures in the decision).
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

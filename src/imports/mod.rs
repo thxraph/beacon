@@ -126,7 +126,7 @@ impl Imports {
         match self {
             Imports::TypeScript => Some((
                 "TypeScript",
-                "this, super and the class's name, its subclasses' included",
+                "this, super and the class's name, its subclasses' included, and as a member of any other value (x.m) in the files that use its class",
             )),
             Imports::Rust => None,
             Imports::Python => Some((
@@ -144,7 +144,7 @@ impl Imports {
     pub fn seen(self) -> &'static str {
         match self {
             Imports::TypeScript => {
-                "from resolved imports and re-exports; not seen: uses through an instance or object other than this and super, aliases not in a tsconfig or jsconfig, external packages"
+                "from resolved imports and re-exports; not seen: uses through an object other than a namespace import (a method's through an instance are looked for only in the files that use its class), aliases not in a tsconfig or jsconfig, external packages"
             }
             Imports::Rust => {
                 "from resolved use paths, modules and re-exports; not seen: method calls on values other than self, macros defined in other files, #[path] modules, external crates"

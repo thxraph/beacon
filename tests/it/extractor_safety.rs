@@ -484,9 +484,10 @@ const GOLDEN: &[Golden] = &[
             "uses.tsx",
             "inherited.ts",
             "inherited.js",
+            "scopes.ts",
         ],
-        format: 2,
-        digest: "8720f170bc082766",
+        format: 3,
+        digest: "0c1f1ca508c7bea1",
     },
     Golden {
         languages: &["Rust"],
