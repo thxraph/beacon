@@ -35,29 +35,40 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
             bindings(*st, src, &mut uses.bindings);
         }
     }
-    let mut dynamic = Dynamic {
-        first: uses.bindings.len(),
-        ..Dynamic::default()
-    };
-    dynamic_bindings(&declarators, src, &mut uses.bindings, &mut dynamic);
-    // `const { a, b: c } = ns`, `ns` a namespace binding (`import * as ns`, `const ns = await
-    // import(…)`) of the symbol the pattern is in, else of the file: each name a binding as a
-    // dynamic import's pattern gives (decision 0082).
-    if !destructured.is_empty() && uses.bindings.iter().any(|b| b.imported == "*") {
-        let through: Vec<Declarator> = destructured
-            .into_iter()
-            .filter_map(|(node, name, owner)| {
-                let of = |o: Option<u32>| {
-                    uses.bindings
-                        .iter()
-                        .find(|b| b.owner == o && b.local == name)
-                };
-                let ns = of(owner).or_else(|| of(None))?;
-                (ns.imported == "*").then(|| (node, ns.spec.clone(), owner))
-            })
-            .collect();
-        dynamic_bindings(&through, src, &mut uses.bindings, &mut dynamic);
+    let first = uses.bindings.len();
+    let none = HashSet::new();
+    let mut dynamic = all_dynamic(&declarators, &destructured, &none, src, &mut uses.bindings);
+    let (mut found, shadowed) = references(
+        tree.root_node(),
+        &statements,
+        src,
+        &out,
+        &uses.bindings,
+        &dynamic,
+    );
+    // A pattern destructured from a name a local declaration hides where it is written (a
+    // parameter named as the namespace) is a plain local pattern: the extraction is done again
+    // without it, which only such a file pays (audit 51, 1e).
+    if !shadowed.is_empty() {
+        uses.bindings.truncate(first);
+        dynamic = all_dynamic(
+            &declarators,
+            &destructured,
+            &shadowed,
+            src,
+            &mut uses.bindings,
+        );
+        found = references(
+            tree.root_node(),
+            &statements,
+            src,
+            &out,
+            &uses.bindings,
+            &dynamic,
+        )
+        .0;
     }
+    uses.uses = found;
     // The first binding of each local name that applies to the whole file.
     let by_local: HashMap<&str, &Binding> = uses
         .bindings
@@ -71,14 +82,6 @@ pub(super) fn extract(tree: &Tree, src: &[u8]) -> Extracted {
             exports(*st, src, &by_local, &mut uses.exports);
         }
     }
-    uses.uses = references(
-        tree.root_node(),
-        &statements,
-        src,
-        &out,
-        &uses.bindings,
-        &dynamic,
-    );
     Extracted {
         symbols: out.symbols,
         imports: imports_found,
@@ -628,7 +631,7 @@ fn references(
     out: &Out,
     bindings: &[Binding],
     dynamic: &Dynamic,
-) -> Vec<Use> {
+) -> (Vec<Use>, HashSet<usize>) {
     // Name to whether it is a namespace binding: for the whole file, and per symbol for the
     // bindings declared inside it, which win there.
     let mut wanted: HashMap<String, bool> = out
@@ -657,7 +660,7 @@ fn references(
         };
     }
     if wanted.is_empty() && owned.is_empty() {
-        return Vec::new();
+        return (Vec::new(), HashSet::new());
     }
     // The methods each stored class declares, each with whether it is static, by the class's
     // position (they follow it), and the first class of each name (decision 0051).
@@ -725,8 +728,11 @@ fn references(
     // top-level symbol of that name in it and in the scopes inside it (decision 0082).
     let mut parents: Vec<u32> = vec![0];
     let mut declared: HashMap<u32, HashSet<String>> = HashMap::new();
-    // (depth, position, whether a function's) of the scopes the walk is inside; none: the file.
-    let mut scope_at: Vec<(usize, u32, bool)> = Vec::new();
+    // (depth, position, kind) of the scopes the walk is inside; none: the file.
+    let mut scope_at: Vec<(usize, u32, Scope)> = Vec::new();
+    // The declarators destructuring a namespace binding (`Dynamic::through`), with the name it
+    // destructures and the scope it is written in.
+    let mut patterns: Vec<(usize, &str, u32)> = Vec::new();
     // The declarators of `var` declarations, whose names their function declares.
     let mut vars: HashSet<usize> = HashSet::new();
     // Declaration names, not references.
@@ -750,12 +756,19 @@ fn references(
             scope_at.pop();
         }
         let outer = scope_at.last().map_or(0, |s| s.1);
-        let function = is_function_scope(node.kind());
-        if function || is_block_scope(node.kind()) {
-            scope_at.push((depth, parents.len() as u32, function));
+        if let Some(kind) = scope_of(node) {
+            scope_at.push((depth, parents.len() as u32, kind));
             parents.push(outer);
         }
         let scope = scope_at.last().map_or(0, |s| s.1);
+        // The innermost scope of a kind, else the file's.
+        let nearest = |kind: Scope| {
+            scope_at
+                .iter()
+                .rev()
+                .find(|s| s.2 == kind)
+                .map_or(0, |s| s.1)
+        };
         let is_owner = match out.owners.get(&node.id()) {
             Some(&o) => {
                 stack.push((depth, o));
@@ -927,6 +940,9 @@ fn references(
                     let mut cursor = node.walk();
                     vars.extend(node.named_children(&mut cursor).map(|d| d.id()));
                 }
+                if let Some(name) = dynamic.through.get(&node.id()) {
+                    patterns.push((node.id(), name.as_str(), scope));
+                }
                 if !names.is_empty() {
                     // A declaration's name is declared around it, a `var` in its function; any
                     // other name (a parameter, a function or class expression's own name, a type
@@ -940,8 +956,22 @@ fn references(
                         | "enum_declaration"
                         | "type_alias_declaration" => outer,
                         "variable_declarator" if vars.contains(&node.id()) => {
-                            scope_at.iter().rev().find(|s| s.2).map_or(0, |s| s.1)
+                            nearest(Scope::Function)
                         }
+                        // `for (var x in …)`: its function's (audit 51, 1d).
+                        "for_in_statement"
+                            if node
+                                .child_by_field_name("kind")
+                                .is_some_and(|k| k.kind() == "var") =>
+                        {
+                            nearest(Scope::Function)
+                        }
+                        // `infer U`: its conditional type's, past the object and function types
+                        // inside it (audit 51, 1c).
+                        "infer_type" => match nearest(Scope::Conditional) {
+                            0 => scope,
+                            c => c,
+                        },
                         _ => scope,
                     };
                     let set = declared.entry(into).or_default();
@@ -986,7 +1016,12 @@ fn references(
                 found.append(&mut members);
                 found.sort();
                 found.dedup();
-                return found;
+                let shadowed = patterns
+                    .iter()
+                    .filter(|(_, name, s)| hidden(name, *s))
+                    .map(|&(id, _, _)| id)
+                    .collect();
+                return (found, shadowed);
             }
             depth -= 1;
         }
@@ -1296,19 +1331,42 @@ fn declares<'t>(
     }
 }
 
-/// Whether a node of this kind opens a function's scope, which a `var` inside it is declared in
-/// (decision 0082).
-fn is_function_scope(kind: &str) -> bool {
-    matches!(
-        kind,
+/// The kind of a scope (decision 0082).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// A function's, or a namespace's or module's body: a `var` inside it is declared there.
+    Function,
+    /// A conditional type, where an `infer U` inside it is declared.
+    Conditional,
+    /// Any other.
+    Block,
+}
+
+/// The kind of scope a node opens, if any: a function's (a function, arrow function, method or
+/// class static block, and a namespace, `declare module` or `declare global`, whose `var` is no
+/// file's, audit 51 1a), a conditional type's, or a block's (`is_block_scope`).
+fn scope_of(node: Node) -> Option<Scope> {
+    match node.kind() {
         "function_declaration"
-            | "generator_function_declaration"
-            | "function_expression"
-            | "generator_function"
-            | "arrow_function"
-            | "method_definition"
-            | "class_static_block"
-    )
+        | "generator_function_declaration"
+        | "function_expression"
+        | "generator_function"
+        | "arrow_function"
+        | "method_definition"
+        | "class_static_block"
+        | "internal_module"
+        | "module" => Some(Scope::Function),
+        // `declare global { … }` (its block is a child of its own); `declare const x` opens none.
+        "ambient_declaration" => {
+            let mut cursor = node.walk();
+            let body = node
+                .named_children(&mut cursor)
+                .any(|c| c.kind() == "statement_block");
+            body.then_some(Scope::Function)
+        }
+        "conditional_type" => Some(Scope::Conditional),
+        kind => is_block_scope(kind).then_some(Scope::Block),
+    }
 }
 
 /// Whether a node of this kind opens a scope of its own that is no function's: a block, a loop
@@ -1334,8 +1392,8 @@ fn is_block_scope(kind: &str) -> bool {
             | "construct_signature"
             | "function_type"
             | "constructor_type"
-            | "conditional_type"
             | "object_type"
+            | "index_signature"
     )
 }
 
@@ -1434,6 +1492,44 @@ struct Dynamic {
     declarators: HashSet<usize>,
     bound: HashSet<usize>,
     first: usize,
+    /// The declarators destructuring a namespace binding, by node id, with its name.
+    through: HashMap<usize, String>,
+}
+
+/// The bindings of the declarators of dynamic imports, then of the patterns destructured from
+/// a namespace binding (`const { a, b: c } = ns`, `ns` an `import * as ns` or `const ns = await
+/// import(…)` of the symbol the pattern is in, else of the file: each name a binding as a
+/// dynamic import's pattern gives, decision 0082), but for those of `skip`; added to `out`.
+fn all_dynamic(
+    declarators: &[Declarator],
+    destructured: &[Declarator],
+    skip: &HashSet<usize>,
+    src: &[u8],
+    out: &mut Vec<Binding>,
+) -> Dynamic {
+    let mut dynamic = Dynamic {
+        first: out.len(),
+        ..Dynamic::default()
+    };
+    dynamic_bindings(declarators, src, out, &mut dynamic);
+    if destructured.is_empty() || !out.iter().any(|b| b.imported == "*") {
+        return dynamic;
+    }
+    let mut through: Vec<Declarator> = Vec::new();
+    for (node, name, owner) in destructured {
+        if skip.contains(&node.id()) {
+            continue;
+        }
+        let of = |o: Option<u32>| out.iter().find(|b| b.owner == o && &b.local == name);
+        if let Some(ns) = of(*owner).or_else(|| of(None))
+            && ns.imported == "*"
+        {
+            through.push((*node, ns.spec.clone(), *owner));
+            dynamic.through.insert(node.id(), name.clone());
+        }
+    }
+    dynamic_bindings(&through, src, out, &mut dynamic);
+    dynamic
 }
 
 /// The bindings of the declarators `imports` found, added to `out` and their nodes to

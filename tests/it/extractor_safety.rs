@@ -487,7 +487,7 @@ const GOLDEN: &[Golden] = &[
             "scopes.ts",
         ],
         format: 3,
-        digest: "a4af92cdc8bdef03",
+        digest: "0c1f1ca508c7bea1",
     },
     Golden {
         languages: &["Rust"],

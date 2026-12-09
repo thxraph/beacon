@@ -1928,6 +1928,192 @@ export function block() {
     );
 }
 
+/// Audit 51 (1a): a `var` inside a namespace, `declare module` or `declare global` is declared
+/// there, not in the file; a `let` or `const` there hides only inside it, and a `var` in a
+/// function inside it only in that function.
+#[test]
+fn a_var_in_a_namespace_or_module_body_stays_there() {
+    let uses = |src: &str| {
+        Extractor::default()
+            .extract("g.ts", src.as_bytes())
+            .uses
+            .uses
+    };
+    let run = [used(Some(0), "query", None)];
+    assert_eq!(
+        uses(
+            "import { logger } from './logger';
+declare global {
+  var logger: unknown;
+}
+export function boot() {
+  return logger.info();
+}
+"
+        ),
+        [used(Some(0), "logger", None)]
+    );
+    assert_eq!(
+        uses(
+            "import { query } from './db';
+namespace Legacy {
+  var query = 1;
+}
+export function run() {
+  return query();
+}
+"
+        ),
+        run
+    );
+    assert_eq!(
+        uses(
+            "import { query } from './db';
+declare module 'shop' {
+  var query: number;
+}
+export function run() {
+  return query();
+}
+"
+        ),
+        run
+    );
+    // A global declared beside the top-level `const` that sets it.
+    assert_eq!(
+        uses(
+            "declare global {
+  var store: Client | undefined;
+}
+export const store = make();
+export function disconnect() {
+  return store.end();
+}
+"
+        ),
+        [used(Some(1), "store", None)]
+    );
+    assert_eq!(
+        uses(
+            "import { query } from './db';
+namespace Legacy {
+  const query = 1;
+  export const x = query;
+}
+export function run() {
+  return query();
+}
+"
+        ),
+        run
+    );
+    assert_eq!(
+        uses(
+            "import { query } from './db';
+namespace Legacy {
+  function inner(on: boolean) {
+    if (on) {
+      var query = 1;
+    }
+    return query;
+  }
+  export const y = query();
+}
+"
+        ),
+        [used(None, "query", None)]
+    );
+}
+
+/// Audit 51 (1b, 1c, 1d): an index signature's key hides its name in the signature only, a
+/// mapped type's key in its type; `infer U` in its conditional type, past the object or function
+/// type holding it; `for (var x in …)` in its function, `for (const x of …)` in the loop.
+#[test]
+fn keys_infer_names_and_loop_vars_are_declared_where_they_apply() {
+    let uses = |src: &str| {
+        Extractor::default()
+            .extract("k.ts", src.as_bytes())
+            .uses
+            .uses
+    };
+    assert_eq!(
+        uses(
+            "import { key } from './k';
+export class Bag {
+  [key: string]: unknown;
+  get() {
+    return key();
+  }
+}
+"
+        ),
+        [used(Some(1), "key", None)]
+    );
+    assert_eq!(
+        uses(
+            "import type { K } from './k';
+export type Copy<T> = { [K in keyof T]: T[K] };
+"
+        ),
+        []
+    );
+    assert_eq!(
+        uses(
+            "import type { User } from './user';
+export type Unwrap<T> = T extends { user: infer User } ? User : never;
+export type Ret<T> = T extends (...a: unknown[]) => infer User ? User : never;
+"
+        ),
+        []
+    );
+    assert_eq!(
+        uses(
+            "import { query } from './db';
+export function f() {
+  for (var query in {}) {
+  }
+  return query;
+}
+export function g() {
+  for (const query of [1]) {
+    query;
+  }
+  return query();
+}
+"
+        ),
+        [used(Some(1), "query", None)]
+    );
+}
+
+/// Audit 51 (1e): a pattern destructured from a name a local hides there (a parameter named as
+/// the namespace) binds nothing; the same pattern elsewhere in the file still does.
+#[test]
+fn a_pattern_from_a_shadowed_namespace_name_binds_nothing() {
+    let src = "import * as config from './config';
+export function load(config: { port: number }) {
+  const { port } = config;
+  return port;
+}
+export function read() {
+  const { port } = config;
+  return port;
+}
+";
+    let u = Extractor::default().extract("c.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.bindings,
+        [
+            bind("config", "*", "./config"),
+            bind_in(1, "port", "port", "./config")
+        ]
+    );
+    assert_eq!(
+        u.uses,
+        [used(Some(1), "config", None), used(Some(1), "port", None)]
+    );
+}
+
 /// Decision 0082: an object pattern destructured from a namespace binding (`import * as ns`, a
 /// whole dynamic import) binds each name as a named import, where the pattern is; from a name
 /// that is no namespace binding, nothing.

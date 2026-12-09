@@ -688,7 +688,7 @@ fn symbols_project() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-const RESOLVED: &str = "from resolved imports and re-exports; not seen: a method's uses through an instance in a file that does not name its class, aliases not in a tsconfig or jsconfig, external packages";
+const RESOLVED: &str = "from resolved imports and re-exports; not seen: uses through an object other than a namespace import (a method's through an instance are looked for only in the files that use its class), aliases not in a tsconfig or jsconfig, external packages";
 
 #[test]
 fn a_symbol_defined_in_two_files() {
@@ -2023,7 +2023,7 @@ fn typescript_answers_are_pinned_r7() {
             .unwrap()
             .to_string()
     };
-    const SEEN: &str = "from resolved imports and re-exports; not seen: a method's uses through an instance in a file that does not name its class, aliases not in a tsconfig or jsconfig, external packages";
+    const SEEN: &str = "from resolved imports and re-exports; not seen: uses through an object other than a namespace import (a method's through an instance are looked for only in the files that use its class), aliases not in a tsconfig or jsconfig, external packages";
     assert_eq!(
         ask("web/src/money.ts"),
         "web/src/money.ts

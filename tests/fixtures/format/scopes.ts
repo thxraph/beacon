@@ -28,3 +28,15 @@ export async function open() {
   type Pick<T> = T extends infer U ? U : never;
   return size();
 }
+
+// Audit 51: a `var` in `declare global` stays there; an index signature's key in it.
+declare global {
+  var query: unknown;
+}
+
+export class Bag {
+  [query: string]: unknown;
+  get() {
+    return query();
+  }
+}
