@@ -2112,6 +2112,18 @@ export function read() {
         u.uses,
         [used(Some(1), "config", None), used(Some(1), "port", None)]
     );
+    // Audit 51 (2-1): dropping that pattern exposes one destructured from the name it declared,
+    // which a local hides as well.
+    let src = "import * as config from './config';
+import * as ns2 from './ns2';
+export function load(config: any) { const { ns2 } = config; const { b } = ns2; return b; }
+";
+    let u = Extractor::default().extract("c.ts", src.as_bytes()).uses;
+    assert_eq!(
+        u.bindings,
+        [bind("config", "*", "./config"), bind("ns2", "*", "./ns2")]
+    );
+    assert!(!u.uses.iter().any(|x| x.name == "b"), "{:?}", u.uses);
 }
 
 /// Decision 0082: an object pattern destructured from a namespace binding (`import * as ns`, a
