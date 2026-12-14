@@ -154,9 +154,9 @@ The page shows what Beacon does: Activity (calls, sessions, response times, fail
 
 Start a new Claude Code session in the repo (sessions that were already open do not get the new MCP server). Then:
 
-- `/mcp` lists `beacon`, with its tools: `locate`, `read`, `note` and `impact`, plus `pack` when the repo has modules and `schema` when it has a schema source (`beacon doctor` names the tools offered in the repo).
+- `/mcp` lists `beacon`, with its tools: `locate`, `read`, `note`, `impact` and `occurrences`, plus `pack` when the repo has modules and `schema` when it has a schema source (`beacon doctor` names the tools offered in the repo).
 - Ask a question about the code, for example "use Beacon's locate to find where invoices are created". The session calls `mcp__beacon__locate`, gets one-line pointers (`path:lines  signature  [hash]`), and opens them with `mcp__beacon__read`.
-- The same answers on the command line, in the repo: `beacon locate "invoice creation"`, `beacon read <path> <symbol>`, `beacon impact <path>`. The [README](../README.md#quick-start) lists more.
+- The same answers on the command line, in the repo: `beacon locate "invoice creation"`, `beacon read <path> <symbol>`, `beacon impact <path>`. The [README](../README.md#try-it) lists more.
 - `beacon ledger` (or the page's Activity view) counts the calls sessions made.
 
 ## 8. More repos
