@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::iter::Peekable;
 use std::path::Path;
 
 const TEST_WORDS: &[&str] = &["vitest", "jest", "pytest"];
@@ -324,64 +325,86 @@ pub fn category(name: &str, input: &Value) -> Category {
 
 /// Whether a shell command line runs tests by its leading commands only, for the post-tool
 /// hook's `test` rows (decision 0084): each stage (split on `;`, `&`, `|` and line breaks
-/// outside quotes) is a test run when its command (after `NAME=value` words and the wrappers
-/// `time`, `env`, `nice` and `timeout <duration>`) is one of `TEST_WORDS` or a `tools/test`
-/// script, or a runner (`cargo`, `npm`, `pnpm`, `yarn`, `bun`, `npx`, `bunx`, `uv`, `python`)
-/// whose first word that is not an option, or the word after `run`, `exec` or `x`, is `test`
-/// or one of `TEST_WORDS`. A test word
-/// in an argument, such as a commit message (`git commit -m "fix vitest config"`), does not
-/// count. The reports keep `command_category`, which matches anywhere.
+/// outside quotes) is a test run when its command (after `NAME=value` words, the wrappers
+/// `time`, `env`, `nice` and `timeout <duration>`, and `beacon run [options] --`) is one of
+/// `TEST_WORDS` or a `tools/test` script, or a runner (`cargo`, `npm`, `pnpm`, `yarn`, `bun`,
+/// `npx`, `bunx`, `uv`, `python`) whose first word that is not an option, or the word after
+/// `run`, `exec` or `x`, is `test` or one of `TEST_WORDS`. A test word in an argument, such as a
+/// commit message (`git commit -m "fix vitest config"`), does not count, nor does `dotnet test`:
+/// its row would silence other languages' tests. The reports keep `command_category`, which
+/// matches anywhere.
 pub(crate) fn is_test_run(cmd: &str) -> bool {
-    stages(cmd).iter().any(|stage| {
-        let mut words = stage
-            .split_whitespace()
-            .map(|w| w.trim_matches(['"', '\'']))
-            .skip_while(|w| is_assignment(w))
-            .peekable();
-        let base = |w: &str| {
-            let name = w.rsplit(['/', '\\']).next().unwrap_or(w).to_lowercase();
-            name.strip_suffix(".exe")
-                .or_else(|| name.strip_suffix(".cmd"))
-                .map(str::to_string)
-                .unwrap_or(name)
-        };
-        let mut lead = None;
-        while let Some(w) = words.next() {
-            match base(w).as_str() {
-                "time" | "env" | "nice" => continue,
-                "timeout" => {
-                    words.next_if(|w| {
-                        w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit())
-                    });
-                    continue;
-                }
-                _ => {
-                    lead = Some(w);
-                    break;
-                }
+    stages(cmd).into_iter().any(stage_runs_tests)
+}
+
+/// Whether one stage of a command line is a test run (`is_test_run`).
+fn stage_runs_tests(stage: &str) -> bool {
+    let mut words = stage
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .skip_while(|w| is_assignment(w))
+        .peekable();
+    let mut lead = None;
+    while let Some(w) = words.next() {
+        match program(w).as_str() {
+            "time" | "env" | "nice" => continue,
+            "timeout" => {
+                words
+                    .next_if(|w| w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit()));
+                continue;
+            }
+            "beacon" if past_beacon_run(&mut words) => continue,
+            _ => {
+                lead = Some(w);
+                break;
             }
         }
-        let Some(lead) = lead else {
-            return false;
-        };
-        let name = base(lead);
-        let test_word = |w: &str| w == "test" || TEST_WORDS.contains(&base(w).as_str());
-        if TEST_WORDS.contains(&name.as_str()) || lead.contains("tools/test") {
-            return true;
-        }
-        const RUNNERS: &[&str] = &[
-            "cargo", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "uv", "python", "python3", "py",
-        ];
-        if !RUNNERS.contains(&name.as_str()) {
-            return false;
-        }
-        let mut words = words.filter(|w| !w.starts_with('-'));
-        match words.next() {
-            Some("run" | "exec" | "x") => words.next().is_some_and(test_word),
-            Some(w) => test_word(w),
-            None => false,
-        }
-    })
+    }
+    let Some(lead) = lead else {
+        return false;
+    };
+    let name = program(lead);
+    let test_word = |w: &str| w == "test" || TEST_WORDS.contains(&program(w).as_str());
+    if TEST_WORDS.contains(&name.as_str()) || lead.contains("tools/test") {
+        return true;
+    }
+    const RUNNERS: &[&str] = &[
+        "cargo", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "uv", "python", "python3", "py",
+    ];
+    if !RUNNERS.contains(&name.as_str()) {
+        return false;
+    }
+    let mut words = words.filter(|w| !w.starts_with('-'));
+    match words.next() {
+        Some("run" | "exec" | "x") => words.next().is_some_and(test_word),
+        Some(w) => test_word(w),
+        None => false,
+    }
+}
+
+/// When `words`, those after a `beacon`, start with `run`: takes it, its options and `--`, so
+/// that the command it runs is next. With options and no `--` it runs none, and all is taken.
+fn past_beacon_run<'a>(words: &mut Peekable<impl Iterator<Item = &'a str>>) -> bool {
+    if words.next_if_eq(&"run").is_none() {
+        return false;
+    }
+    if words.peek().is_some_and(|w| w.starts_with('-')) {
+        words.find(|w| *w == "--");
+    }
+    true
+}
+
+/// A command word as a program's name: without its folder and `.exe` or `.cmd`, lower-cased.
+fn program(word: &str) -> String {
+    let name = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_lowercase();
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"))
+        .map(str::to_string)
+        .unwrap_or(name)
 }
 
 /// The stages of a command line: split on `;`, `&`, `|` and line breaks outside single and
@@ -522,6 +545,9 @@ mod tests {
             "uv run pytest",
             "./tools/test --fast",
             "git status; cargo test 2>&1 | tail -5",
+            "beacon run -- npx vitest run",
+            "beacon run --timeout 600 --json -- cargo test",
+            "timeout 5 beacon.exe run -- npx jest",
         ] {
             assert!(is_test_run(run), "{run}");
         }
@@ -533,10 +559,14 @@ mod tests {
             "grep -rn vitest src",
             "npm install vitest",
             "cat tests/test.rs",
+            "beacon run -- cargo build",
+            "dotnet test",
+            "beacon run -- dotnet test",
         ] {
             assert!(!is_test_run(other), "{other}");
         }
     }
+
     use std::io::Write;
 
     fn run(lines: &[&str], filter: &Filter) -> RunStats {

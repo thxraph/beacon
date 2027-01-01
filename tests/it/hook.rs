@@ -436,6 +436,27 @@ fn f2_post_tool_outside_git_follows_cd_quotes_home_and_git_bash_paths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A test run behind `beacon run` is a `test` row, and `dotnet test` a `shell` one (decision 0084).
+#[test]
+fn beacon_run_is_a_test_row_and_dotnet_test_a_shell_row() {
+    let (dir, repo, home) = setup("test-runs");
+    let commands = [
+        "beacon run -- npx vitest run",
+        "beacon run --timeout 600 -- cargo test",
+        "dotnet test",
+        "beacon run -- dotnet test --no-build",
+    ];
+    for command in commands {
+        let input = json!({ "command": command });
+        let passed = post_input("sess-2", &repo, "Bash", input, json!({"stdout": ""}));
+        hook(&home, "post-tool", &passed);
+    }
+    let actions: Vec<String> = rows(&home).into_iter().map(|r| r.2).collect();
+    let want = ["test", "test", "shell", "shell"];
+    assert_eq!(actions, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn post_tool_records_paths_and_sizes_only() {
     let (dir, repo, home) = setup("post");

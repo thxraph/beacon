@@ -195,6 +195,10 @@ Released 2026-12-09. The state file and the index format are unchanged, so nothi
 
 **Going back to 0.3.2 or older** needs nothing for the new entries: they run `hook post-tool`, which older builds ignore for these events.
 
+## After 0.3.3 (no version yet)
+
+**A test run behind `beacon run -- …` counts** for the stop note (decision 0084), so it no longer says Beacon saw no test command after one. `dotnet test` is the exception: it is a `shell` row, as before, so the tests of other languages are still named after it.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

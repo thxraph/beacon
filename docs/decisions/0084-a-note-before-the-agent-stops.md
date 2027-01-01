@@ -74,3 +74,7 @@ Audit 53 reviewed the first version (`4873e33`) and found 2 high, 4 medium and 3
 - **S2.** The Consequences above no longer say the tests are the whole change's; the architecture's stop hook section names `SubagentHandback` among the logged tools. Decision 0084 still has to be added to `docs/README.md` and `CLAUDE.md` at merge.
 - Not covered by a test: the path where a note is counted and its row written just as the hook's wait runs out, then taken back (L1). Reaching it needs a wait that ends between `take` and the reply, which no test can time without a hook into `handle`; the code path is short and was reviewed.
 
+## 2027-01-01: `beacon run` before a test run
+
+- `transcript::is_test_run`, which decides the `test` row, takes `beacon run [options] --` off (`past_beacon_run`), so `beacon run -- npx vitest run` counts as a test run. It alone decides the row, whatever the reports' category of the line is (so `yarn test` and `bun test` count too).
+- **The exception: `dotnet test` is no `test` row** (it is a `shell` row). A `test` row silences the tests of every language, and a `dotnet test` runs none of the others: after an edit of a TypeScript file the note still names its test.

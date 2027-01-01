@@ -216,15 +216,13 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         "Grep" | "Glob" => "search",
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "edit",
         "Bash" | "PowerShell" => match transcript::category(tool, ti) {
+            // A test run by its leading commands (`transcript::is_test_run`, not a test word in
+            // a commit message; some, such as `yarn test`, the reports' categories do not
+            // know), kept apart so the stop hook can tell the tests were run after a later
+            // `git commit` (decision 0084).
+            _ if transcript::is_test_run(ti["command"].as_str().unwrap_or("")) => "test",
             Category::Read => "read",
             Category::Search => "search",
-            // A test run by its leading commands (`transcript::is_test_run`, not a test word in
-            // a commit message), kept apart so the stop hook can tell the tests were run after a
-            // later `git commit` (decision 0084, audit 53 M1 and its second look); otherwise a
-            // `shell` row (the walk after writes goes by the tool, decision 0047).
-            Category::Test if transcript::is_test_run(ti["command"].as_str().unwrap_or("")) => {
-                "test"
-            }
             // Any other command may write files: the daemon walks for untracked files after it
             // (decision 0047).
             _ => "shell",
