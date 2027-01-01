@@ -17,6 +17,18 @@ pub const GENERATED_DIRS: &[&str] = &["dist", "build", "node_modules", "target"]
 pub const MIGRATION_DIRS: &[&str] = &["migration", "migrations"];
 /// Folders of tests.
 pub const TEST_DIRS: &[&str] = &["tests", "test", "__tests__"];
+/// Folders of test support: code a test runs on and no product runs (mocks, fixtures, page
+/// objects). Its files stay `code`; `locate` ranks them aside (decision 0029, 2027-01-01).
+const SUPPORT_DIRS: &[&str] = &[
+    "mocks",
+    "__mocks__",
+    "fixtures",
+    "__fixtures__",
+    "test-utils",
+    "test-support",
+    "e2e",
+    "cypress",
+];
 const CODE_EXTS: &[&str] = &[
     "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "sql", "rs", "py", "pyi", "go", "java",
     "cs", "rb", "php", "c", "h", "cpp", "css", "scss", "html", "sh", "bash",
@@ -60,6 +72,18 @@ pub fn classify(path: &str) -> FileKind {
     }
 }
 
+/// Whether `path` is test support: in one of [`SUPPORT_DIRS`], or named as a mock or a fixture
+/// (`cart.mock.ts`, `orders.fixtures.ts`).
+pub fn test_support(path: &str) -> bool {
+    let path = path.to_lowercase();
+    let (dirs, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    dirs.split('/').any(|d| SUPPORT_DIRS.contains(&d))
+        || name
+            .split('.')
+            .skip(1)
+            .any(|p| matches!(p, "mock" | "mocks" | "fixture" | "fixtures"))
+}
+
 /// pytest's file names, wherever they sit: `test_*.py`, `*_test.py`, `conftest.py` (fourth
 /// audit L11); and Django's `tests.py` of an app (sixth audit P3).
 fn pytest(name: &str) -> bool {
@@ -86,6 +110,30 @@ mod tests {
         assert_eq!(classify("web/node_modules/x/index.js"), FileKind::Generated);
         assert_eq!(classify("Cargo.lock"), FileKind::Generated);
         assert_eq!(classify("assets/logo.png"), FileKind::Other);
+    }
+
+    #[test]
+    fn test_support_is_told_by_its_folder_or_name() {
+        for path in [
+            "web/mocks/orders.ts",
+            "web/src/__mocks__/money.ts",
+            "web/e2e/support/CartPage.ts",
+            "cypress/support/commands.ts",
+            "web/src/test-utils/render.tsx",
+            "Shop/Fixtures/Orders.cs",
+            "src/cart.mock.ts",
+            "src/orders.fixtures.ts",
+        ] {
+            assert!(test_support(path), "{path}");
+        }
+        for path in [
+            "src/support/Tickets.tsx",
+            "src/mock.ts",
+            "src/mockups/Cart.tsx",
+            "src/fixtures.ts",
+        ] {
+            assert!(!test_support(path), "{path}");
+        }
     }
 
     #[test]

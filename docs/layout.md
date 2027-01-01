@@ -144,6 +144,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 ### Tests
 
 - `tests/it/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
+- `tests/it/shop_ranks.rs`: which searches in words on an invented shop put test support aside, and which do not (decision 0029, 2027-01-01).
 - `tests/it/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `tests/it/served.rs`: session dedup through the daemon, the session-start hook and the MCP process.
 - `tests/it/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).

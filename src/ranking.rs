@@ -101,12 +101,13 @@ const WHYS: [(&str, &str); 8] = [
 ];
 
 /// The parts a file ranked above another won on, in the order `locate` compares them: a
-/// stage-1 (exact name) hit, more terms covered, not test code, a higher score, and the rest
+/// stage-1 (exact name) hit, more terms covered, not test code nor set aside (decision 0029), a
+/// higher score, and the rest
 /// (exported, code before tests, the shorter path).
 const PARTS: [(&str, &str); 5] = [
     ("name", "Exact name"),
     ("terms", "More terms"),
-    ("test", "Not test code"),
+    ("test", "Not test code or set aside"),
     ("score", "Higher score"),
     ("tie", "Tie"),
 ];
@@ -928,7 +929,7 @@ fn render_reasons(o: &mut String, d: &Value) {
     let _ = writeln!(o, "## What ranked above it\n");
     let _ = writeln!(
         o,
-        "For a code or test file below others or cut by the budget, the part on which the answer's first file ranked before it, in the order `locate` compares them: an exact name (stage 1), more of the query's terms covered, not test code, a higher score, else a tie (exported, code before tests, the shorter path). Docs answers are not split. The JSON counts, per miss, every file above it.\n"
+        "For a code or test file below others or cut by the budget, the part on which the answer's first file ranked before it, in the order `locate` compares them: an exact name (stage 1), more of the query's terms covered, not test code or set aside, a higher score, else a tie (exported, code before tests, the shorter path). Docs answers are not split. The JSON counts, per miss, every file above it.\n"
     );
     let mut parts = vec!["Repo", "Ranked, not first"];
     parts.extend(PARTS.iter().map(|(_, title)| *title));

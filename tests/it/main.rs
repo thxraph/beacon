@@ -38,6 +38,7 @@ mod run;
 mod rust_imports;
 mod schema;
 mod served;
+mod shop_ranks;
 mod speed;
 mod stats;
 mod stop;

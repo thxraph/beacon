@@ -56,7 +56,8 @@ struct Hit {
     /// The hit's own text, as written, besides its path; used to count the terms it covers.
     own: String,
     covered: usize,
-    /// Test code in a code file ([`TestCode`]): after the other hits of equal coverage.
+    /// Test code in a code file ([`TestCode`]), or test support set aside ([`support_aside`]):
+    /// after the other hits of equal coverage.
     test: bool,
 }
 
@@ -678,6 +679,53 @@ impl TestCode {
     }
 }
 
+/// Starts of the words with which a query asks for test support itself.
+const SUPPORT_WORDS: &[&str] = &["mock", "fake", "stub", "fixture", "test", "e2e", "cypress"];
+/// Pairs of words that ask for it too.
+const SUPPORT_PAIRS: [[&str; 2]; 2] = [["page", "object"], ["page", "objects"]];
+
+/// Test support that only imitates ranks aside (decision 0029, 2027-01-01): a hit in it counts
+/// one term less and comes after the other hits of equal coverage. Not when the query asks for
+/// support, not a symbol whose name is typed in the query as an identifier, and not when it
+/// covers more terms than all code outside such folders: then it is what the query is about.
+fn support_aside(hits: &mut [Hit], files: &[File], terms: &[String], query: &str) {
+    let asked = terms
+        .iter()
+        .any(|t| SUPPORT_WORDS.iter().any(|w| t.starts_with(w)))
+        || terms
+            .windows(2)
+            .any(|pair| SUPPORT_PAIRS.iter().any(|p| pair == p));
+    if asked {
+        return;
+    }
+    let support: Vec<bool> = hits
+        .iter()
+        .map(|h| crate::filekind::test_support(&files[h.file].path))
+        .collect();
+    let outside = hits
+        .iter()
+        .zip(&support)
+        .filter(|&(h, &support)| !support && !h.test)
+        .map(|(h, _)| h.covered)
+        .max();
+    let Some(outside) = outside else {
+        return;
+    };
+    // An inner capital or a `_` tells an identifier from a word.
+    let typed: Vec<&str> = query
+        .split_whitespace()
+        .map(bare)
+        .filter(|w| w.contains('_') || w.chars().skip(1).any(char::is_uppercase))
+        .collect();
+    for (h, support) in hits.iter_mut().zip(support) {
+        let named = h.own.split(' ').next().is_some_and(|n| typed.contains(&n));
+        if support && !h.stage1 && !named && h.covered <= outside {
+            h.covered = h.covered.saturating_sub(1);
+            h.test = true;
+        }
+    }
+}
+
 /// `locate` for code or tests (`want`), with `title` as a line before the pointers when not
 /// empty.
 fn ranked(
@@ -921,6 +969,10 @@ fn ranked_hits(
                 .unwrap_or((0, 0));
             h.covered = coverage(terms, &h.own, path, inside, doc);
         }
+    }
+    // A name asked for exactly, qualified or not, ranks as it did.
+    if code && terms.len() >= 2 && exact.is_none() {
+        support_aside(&mut hits, files, terms, whole);
     }
     hits.sort_by(|a, b| {
         let key = |h: &Hit| (Reverse(h.stage1), Reverse(h.covered), h.test);

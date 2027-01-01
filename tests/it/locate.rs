@@ -16,7 +16,7 @@ fn hash7(dir: &Path, file: &str) -> String {
 }
 
 /// A fresh folder holding `repo/` (initialised, with `files` committed) and room for the store.
-fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+pub(crate) fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     let (dir, repo) = common::repo("locate", name);
     for (path, content) in files {
         write(&repo, path, content);
@@ -27,7 +27,7 @@ fn setup(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
 }
 
 /// Syncs and indexes the worktree at `root`.
-fn refresh(store: &mut Store, root: &Path) -> Checkout {
+pub(crate) fn refresh(store: &mut Store, root: &Path) -> Checkout {
     let c = git::discover(root).unwrap();
     store::sync(store, &c).unwrap();
     beacon::index::index_worktree(store, &c).unwrap();
@@ -41,7 +41,7 @@ fn query(text: &str) -> Query {
     }
 }
 
-fn find(store: &Store, c: &Checkout, text: &str) -> String {
+pub(crate) fn find(store: &Store, c: &Checkout, text: &str) -> String {
     locate(store, c, &Repo::default(), &query(text)).unwrap()
 }
 
