@@ -233,7 +233,6 @@ fn mcp_start(dir: &Path, home: &Path) -> (Value, usize) {
     };
     let init = ask(1, "initialize");
     let tools = ask(2, "tools/list")["tools"].as_array().unwrap().len();
-    drop(ask);
     drop(stdin);
     child.wait().unwrap();
     (init, tools)

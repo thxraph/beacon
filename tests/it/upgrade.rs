@@ -1034,7 +1034,6 @@ fn an_open_session_keeps_working_across_an_upgrade() {
     answer(&request(3, "tools/call", locate));
     // The session's call did not replace the new daemon.
     assert_eq!(ping(&s.home).unwrap().0, after);
-    drop(request);
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }

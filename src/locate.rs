@@ -569,7 +569,7 @@ pub(crate) fn terms_of(text: &str) -> Vec<String> {
     let kept: Vec<String> = all
         .iter()
         .filter(|t| {
-            !STOP_WORDS.contains(&t.as_str()) && !(question && matches!(t.as_str(), "is" | "in"))
+            !(STOP_WORDS.contains(&t.as_str()) || question && matches!(t.as_str(), "is" | "in"))
         })
         .cloned()
         .collect();

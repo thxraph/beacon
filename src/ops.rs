@@ -779,7 +779,7 @@ impl Ops {
             }
             // A walk recorded since the call began counts only once its refresh ended: until
             // then that refresh may still be indexing what the walk found (audit 22 L2).
-            if !how.own && !(how.walk && running) && !held.stale(home, root, how, called) {
+            if !(how.own || how.walk && running || held.stale(home, root, how, called)) {
                 break (loaded, stamp, reloaded, String::new());
             }
             if running {
@@ -1567,7 +1567,7 @@ impl Ops {
                     std::fs::symlink_metadata(root.join(p))
                         .is_ok_and(|m| m.is_file() && !walked.is_some_and(|w| before_walk(&m, w)))
                 });
-                if on_disk && !snapshot.walked.is_some_and(|(at, _)| at >= started) {
+                if on_disk && snapshot.walked.is_none_or(|(at, _)| at < started) {
                     let generation = snapshot.generation;
                     crate::trace::add("read_walk", 1);
                     drop(snapshot);

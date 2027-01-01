@@ -1611,7 +1611,6 @@ fn read_gate_names_the_section_a_docs_locate_pointed_to() {
          or Beacon's read with docs/guide.md#Windows"
     );
     assert_eq!(lines[2], "Sections:", "{denied}");
-    drop(request);
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1694,7 +1693,6 @@ fn names_what_the_last_locate_pointed_to(name: &str, mcp_session: &str) {
     );
     assert_eq!(deny_of(read(Some("agent-1"))), Some(want));
     assert_eq!(deny_of(read(None)), Some(big_denied(shown)));
-    drop(request);
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);

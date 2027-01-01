@@ -940,7 +940,6 @@ fn a_left_out_folder_is_counted_again_after_a_change() {
 
     git(&repo.join("big/files"), &["init", "-q"]);
     assert_eq!(sync(), (Vec::new(), 0));
-    drop(sync);
     assert_eq!(under(&store, &c, "big/"), 1);
 }
 

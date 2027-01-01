@@ -1580,7 +1580,7 @@ impl<'a> P<'a> {
                 "default" => {
                     let from = j + 1;
                     j = skip_group(from);
-                    while j < b && !(at_clause(j) && !self.is(j, "null")) {
+                    while j < b && (!at_clause(j) || self.is(j, "null")) {
                         j = skip_group(j);
                     }
                     let d = self.render(from, j.min(b));

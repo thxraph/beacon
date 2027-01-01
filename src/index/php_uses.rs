@@ -533,12 +533,12 @@ impl Walk<'_> {
                         next = Some(node.child_by_field_name("arguments").into_iter().collect());
                     }
                 }
-                "member_call_expression" | "nullsafe_member_call_expression" => {
+                "member_call_expression" | "nullsafe_member_call_expression"
                     if node.child_by_field_name("object").is_some_and(|o| {
                         o.kind() == "variable_name" && node_text(self.src, o) == "$this"
-                    }) {
-                        self.receiver(class, owner, node.child_by_field_name("name"));
-                    }
+                    }) =>
+                {
+                    self.receiver(class, owner, node.child_by_field_name("name"));
                 }
                 "scoped_call_expression" | "scoped_property_access_expression" => {
                     if let Some(scope) = node.child_by_field_name("scope") {
