@@ -200,6 +200,8 @@ fn served(home: &Path, c: &Checkout) -> bool {
 }
 
 /// For a `PostToolUse` hook input: records the file the tool read, searched or edited, if any.
+/// For a `PostToolUseFailure` one, only a shell command that ran to its end and neither read nor
+/// searched: a test run with a failing test is a run (decision 0085). Its `error` is not read.
 pub fn post_tool(home: &Path, input: &str) {
     let _ = try_post_tool(home, input);
 }
@@ -210,6 +212,10 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
     let tool = v["tool_name"].as_str()?;
     let cwd = Path::new(v["cwd"].as_str()?);
     let (ti, tr) = (&v["tool_input"], &v["tool_response"]);
+    let failed = v["hook_event_name"] == "PostToolUseFailure";
+    if failed && (v["is_interrupt"] == true || !matches!(tool, "Bash" | "PowerShell")) {
+        return None;
+    }
     // Classify before finding the worktree, so ignored tools cost no git lookup.
     let action = match tool {
         "Read" => "read",
@@ -220,7 +226,7 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
             // a commit message; some, such as `yarn test`, the reports' categories do not
             // know), kept apart so the stop hook can tell the tests were run after a later
             // `git commit` (decision 0084).
-            _ if transcript::is_test_run(ti["command"].as_str().unwrap_or("")) => "test",
+            _ if transcript::is_test_run(ti["command"].as_str().unwrap_or(""), failed) => "test",
             Category::Read => "read",
             Category::Search => "search",
             // Any other command may write files: the daemon walks for untracked files after it
@@ -229,6 +235,10 @@ fn try_post_tool(home: &Path, input: &str) -> Option<()> {
         },
         _ => return None,
     };
+    // A read or search that failed is not one done.
+    if failed && matches!(action, "read" | "search") {
+        return None;
+    }
     // A shell command's arguments, taken from the folder its `cd`-like segments moved to
     // (second look F2); whether it moved.
     let shell = matches!(tool, "Bash" | "PowerShell").then(|| {

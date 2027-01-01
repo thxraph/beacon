@@ -7,7 +7,7 @@
 use crate::agents;
 use crate::claude_md::{self, State};
 use crate::daemon::ExeStamp;
-use crate::settings::{self, Doc, OLD_STOP_ARGS, POST_ARGS, PRE_ARGS, SESSION_ARGS};
+use crate::settings::{self, Doc, FAILURE_EVENT, OLD_STOP_ARGS, POST_ARGS, PRE_ARGS, SESSION_ARGS};
 use crate::update;
 use anyhow::Result;
 use std::net::IpAddr;
@@ -839,20 +839,34 @@ fn check_hooks(r: &mut Report, file: &Path) {
         ),
         [_] => r.ok("PreToolUse hook (short timeout)"),
     }
-    // Decision 0084: the stop hook's three entries as `init` writes them, else it rewrites them.
+    // Decision 0084: the stop hook's three entries as `init` writes them, else it rewrites them;
+    // the one for failed commands (decision 0085) too, whose lack is a note, since only `init`
+    // writes it.
     type Group = fn(&str) -> serde_json::Value;
-    let stop: [(&str, &str, Group); 3] = [
-        ("Stop", "Stop", settings::stop_group),
-        ("SubagentStop", "SubagentStop", settings::stop_group),
-        ("PreToolUse", "SubagentHandback", settings::handback_group),
+    let (stops, runs) = ("short timeout", "in the background");
+    let entries: [(&str, &str, Group, &str); 4] = [
+        ("Stop", "Stop", settings::stop_group, stops),
+        ("SubagentStop", "SubagentStop", settings::stop_group, stops),
+        (
+            "PreToolUse",
+            "SubagentHandback",
+            settings::handback_group,
+            stops,
+        ),
+        (FAILURE_EVENT, FAILURE_EVENT, settings::failure_group, runs),
     ];
-    for (event, name, group_of) in stop {
+    for (event, name, group_of, how) in entries {
         let older = !settings::beacon_hooks(&doc, event, &OLD_STOP_ARGS).is_empty();
         match settings::beacon_hooks(&doc, event, &POST_ARGS).as_slice() {
             [] if older => r.problem(
                 format!("the {name} hook runs `beacon hook stop`, which builds before it reject"),
                 "run beacon init to rewrite it",
             ),
+            [] if event == FAILURE_EVENT => {
+                if let Some(note) = settings::failure_hook_note(&doc) {
+                    r.note(note);
+                }
+            }
             [] => r.problem(format!("no {name} hook in {}", file.display()), fix),
             [_, _, ..] => r.problem(
                 format!("the {name} hook is installed more than once"),
@@ -862,7 +876,7 @@ fn check_hooks(r: &mut Report, file: &Path) {
                 format!("the {name} hook's group is not the one beacon init writes"),
                 "run beacon init to rewrite it",
             ),
-            [_] => r.ok(format!("{name} hook (short timeout)")),
+            [_] => r.ok(format!("{name} hook ({how})")),
         }
     }
     for (event, args) in settings::HOOKS {

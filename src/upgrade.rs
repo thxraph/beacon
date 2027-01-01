@@ -157,6 +157,7 @@ pub fn run(opts: &Options) -> Result<()> {
             );
         }
         add_hooks(opts, &target, &before, true);
+        name_failure_hook(opts);
         println!("- run {installed_exe} {}", doctor.join(" "));
     }
     let after = match dry {
@@ -177,6 +178,7 @@ pub fn run(opts: &Options) -> Result<()> {
     };
     if !dry {
         add_hooks(opts, &target, &before, false);
+        name_failure_hook(opts);
         if ui {
             println!("starting the daemon and its page:");
             if !run_shown(&target, &["ui", "--no-open"]) {
@@ -261,6 +263,16 @@ fn add_hooks(opts: &Options, exe: &Path, before: &Option<Option<String>>, dry: b
             }
         }
         Err(e) => println!("note: Beacon's new hooks were not added ({e:#}); run beacon init"),
+    }
+}
+
+/// Decision 0085: only `init` writes the hook for failed commands, since it is the user's
+/// settings file; `upgrade` says when it is missing.
+fn name_failure_hook(opts: &Options) {
+    let doc =
+        settings::paths(opts.claude_dir.as_deref()).and_then(|paths| Doc::load(&paths.settings));
+    if let Some(note) = doc.ok().and_then(|d| settings::failure_hook_note(&d)) {
+        println!("note: {note}");
     }
 }
 

@@ -35,7 +35,7 @@ Beacon also installs Claude Code hooks, which act at four moments:
   - a short note when the agent greps for a name Beacon knows;
   - the read gate: the first whole read of an indexed file over 16 KB is held back and answered with the file's outline, so the agent reads only the parts it needs (the same read tried again goes ahead; `beacon repo read-gate off` turns it off);
   - in a subagent's prompt, the pointers for the names it mentions.
-- **After a tool runs:** the path and size of what the agent read, searched and edited, which keeps the index fresh and feeds the statistics.
+- **After a tool runs:** the path and size of what the agent read, searched and edited, which keeps the index fresh and feeds the statistics. A shell command that ends with an error is recorded too ([decision 0085](docs/decisions/0085-failed-commands.md)).
 - **Before the agent stops** or a subagent hands back its report: if it changed code whose users or tests it has not dealt with, it is sent back once with their names ([decision 0084](docs/decisions/0084-a-note-before-the-agent-stops.md)).
 
 ## What has been measured
@@ -55,7 +55,7 @@ Beacon also installs Claude Code hooks, which act at four moments:
 ## What it does on your machine
 
 - **Its own folder.** The index, logs and settings live under `~/.beacon/`. Beacon never writes, generates or moves a file in a repository.
-- **Claude Code's user settings, after your yes.** `beacon init` shows the MCP server it would add to `~/.claude.json` and the six hook entries it would add to `~/.claude/settings.json`, asks, and backs both files up first. They are user-wide: from then on every Claude Code session on the machine has Beacon, and a repository is indexed the first time a session works in it (`beacon repo unlisted ignore` keeps Beacon to the repos you list; `beacon repo pause <repo>` stops it in one). A second question offers a short section for your `~/.claude/CLAUDE.md`; without it, sessions use Beacon less. `beacon init --uninstall` takes all of it out again.
+- **Claude Code's user settings, after your yes.** `beacon init` shows the MCP server it would add to `~/.claude.json` and the seven hook entries it would add to `~/.claude/settings.json`, asks, and backs both files up first. They are user-wide: from then on every Claude Code session on the machine has Beacon, and a repository is indexed the first time a session works in it (`beacon repo unlisted ignore` keeps Beacon to the repos you list; `beacon repo pause <repo>` stops it in one). A second question offers a short section for your `~/.claude/CLAUDE.md`; without it, sessions use Beacon less. `beacon init --uninstall` takes all of it out again.
 - **A background daemon,** started on demand, which stays up after the session ends (`beacon daemon --stop`).
 - **What it records.** Per tool call, the path and size of what the agent read, searched or edited, kept 90 days; never file content, command text or search patterns. Once a day the daemon reads Claude Code's session logs to write a usage report into `~/.beacon/`.
 - **The network.** Beacon sends nothing about you or your code anywhere; its answers go into the agent's context like any other tool's output. Its one request of its own is an anonymous check for a newer release on GitHub, about once a day (`BEACON_UPDATE_URL=off` turns it off).

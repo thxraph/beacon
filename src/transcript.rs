@@ -333,8 +333,66 @@ pub fn category(name: &str, input: &Value) -> Category {
 /// commit message (`git commit -m "fix vitest config"`), does not count, nor does `dotnet test`:
 /// its row would silence other languages' tests. The reports keep `command_category`, which
 /// matches anywhere.
-pub(crate) fn is_test_run(cmd: &str) -> bool {
-    stages(cmd).into_iter().any(stage_runs_tests)
+///
+/// A line continued by `\`, or by PowerShell's backtick, is one line.
+///
+/// Of a command line that `failed`, a test counts only when nothing but `cd`, `export`,
+/// `source`, `.` or `set` stands before it in its chain of `&&` and `|`: any other command there
+/// may be what failed, with no test run. After `set -e` or an `exit`, `;` and a line break carry
+/// the chain too.
+pub(crate) fn is_test_run(cmd: &str, failed: bool) -> bool {
+    let mut cmd = cmd.replace("\r\n", "\n");
+    // A space or an operator stands before a continuation: none before the last `\` of a Windows
+    // path, or a shell's closing backtick.
+    for (end, joined) in [
+        (" \\\n", " "),
+        ("&\\\n", "&"),
+        ("|\\\n", "|"),
+        (" `\n", " "),
+    ] {
+        cmd = cmd.replace(end, joined);
+    }
+    // What stands between the last command and the next one, but for line breaks.
+    let mut join = String::new();
+    let (mut stops, mut after_another) = (false, false);
+    stages(&cmd).into_iter().any(|(before, stage)| {
+        join.extend(before.filter(|&c| c != '\n'));
+        // A subshell's parentheses are no part of its commands.
+        let stage = stage.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace());
+        // A comment is no command: what joined the one before it still stands.
+        if stage.is_empty() || stage.starts_with('#') {
+            return false;
+        }
+        // `|| exit` ends the line at a failure, and the chain stays as it was before it.
+        if join == "||" && stage.split_whitespace().next() == Some("exit") {
+            stops = true;
+            join.clear();
+            return false;
+        }
+        after_another &= match join.as_str() {
+            "&&" | "|" => true,
+            "" | ";" => stops,
+            _ => false,
+        };
+        join.clear();
+        let counts = !(failed && after_another) && stage_runs_tests(stage);
+        // Nothing for a `cd` or an `export` (`first_stage`).
+        after_another |= first_stage(stage)
+            .first()
+            .is_some_and(|w| !matches!(*w, "source" | "." | "set"));
+        stops |= stops_at_failure(stage);
+        counts
+    })
+}
+
+/// Whether a stage makes its line end at a failure: `set -e`, or it holds an `exit`.
+fn stops_at_failure(stage: &str) -> bool {
+    let mut words = stage.split_whitespace().peekable();
+    let flag = |w: &str| w == "errexit" || w.starts_with('-') && w.contains('e');
+    match words.next_if_eq(&"set") {
+        Some(_) => words.any(flag),
+        None => words.any(|w| w == "exit"),
+    }
 }
 
 /// Whether one stage of a command line is a test run (`is_test_run`).
@@ -407,23 +465,25 @@ fn program(word: &str) -> String {
         .unwrap_or(name)
 }
 
-/// The stages of a command line: split on `;`, `&`, `|` and line breaks outside single and
-/// double quotes.
-fn stages(cmd: &str) -> Vec<&str> {
-    let (mut out, mut start, mut quote) = (Vec::new(), 0, None);
+/// The stages of a command line, each with the character that split it off: split on `;`, `&`,
+/// `|` and line breaks outside single and double quotes, but not on the `&` of `2>&1`.
+fn stages(cmd: &str) -> Vec<(Option<char>, &str)> {
+    let (mut out, mut start, mut quote, mut before) = (Vec::new(), 0, None, None);
     for (i, c) in cmd.char_indices() {
         match (quote, c) {
             (Some(q), _) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(c),
+            (None, '&') if cmd[..i].ends_with('>') => {}
             (None, ';' | '&' | '|' | '\n') => {
-                out.push(&cmd[start..i]);
+                out.push((before, &cmd[start..i]));
+                before = Some(c);
                 start = i + c.len_utf8();
             }
             _ => {}
         }
     }
-    out.push(&cmd[start..]);
+    out.push((before, &cmd[start..]));
     out
 }
 
@@ -549,7 +609,7 @@ mod tests {
             "beacon run --timeout 600 --json -- cargo test",
             "timeout 5 beacon.exe run -- npx jest",
         ] {
-            assert!(is_test_run(run), "{run}");
+            assert!(is_test_run(run, false), "{run}");
         }
         for other in [
             "git commit -m \"fix vitest config\"",
@@ -563,7 +623,53 @@ mod tests {
             "dotnet test",
             "beacon run -- dotnet test",
         ] {
-            assert!(!is_test_run(other), "{other}");
+            assert!(!is_test_run(other, false), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_failed_command_line_ran_its_test_only_when_no_other_command_stands_before_it() {
+        for run in [
+            "npm test",
+            "cd web && npm test",
+            "export CI=1 && cd web && npx vitest run 2>&1 | tail -5",
+            "cd web 2>&1 &&\n  cargo test",
+            "cargo test && cargo build",
+            "npm run lint; npm test",
+            "npm run lint\nnpm test",
+            "npm run lint || npm test",
+            "source .venv/bin/activate && pytest",
+            ". .venv/bin/activate && pytest -q",
+            "set -e; cd web; npm test",
+            "set -euo pipefail\ncd web\nnpm test",
+            "set -x; npm run lint; npm test",
+            "VERSION=`cat VERSION`\nnpm test",
+            "cd .\\web\\\nnpm test",
+            "cd web || exit 1; npm test",
+            "npm run lint; npm test; exit $?",
+            "(cd web && npx vitest run)",
+            "(cd web && npm test)",
+            "cd web &&\n# the unit tests\nnpm test",
+            "npm run lint\n# the unit tests\nnpm test",
+        ] {
+            assert!(is_test_run(run, true), "{run}");
+        }
+        for other in [
+            "npm run lint && npm test",
+            "cargo build 2>&1 && cargo test",
+            "cd web && npm run lint &&\nnpm test",
+            "npm run build | tail -5 && npm test",
+            "npm run lint && \\\n  npm test",
+            "npm run lint &&\\\r\nnpm test",
+            "npm run lint && `\n  npm test",
+            "set -e; npm run lint; npm test",
+            "set -o errexit\nnpm run lint\nnpm test",
+            "npm run lint || exit 1; npm test",
+            "(npm run lint && npm test)",
+            "npm run lint && # then the tests\nnpm test",
+        ] {
+            assert!(is_test_run(other, false), "{other}");
+            assert!(!is_test_run(other, true), "{other}");
         }
     }
 

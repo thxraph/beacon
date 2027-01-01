@@ -10,7 +10,7 @@ use beacon::init::profile_step;
 use beacon::note::{self, Kind};
 use beacon::profile;
 use beacon::settings::{
-    handback_group, mcp_entry, post_group, pre_group, session_group, stop_group,
+    failure_group, handback_group, mcp_entry, post_group, pre_group, session_group, stop_group,
 };
 use beacon::state::State;
 use common::{Guard, git, write};
@@ -433,6 +433,11 @@ fn install_update_and_uninstall() {
     assert!(said.contains("proposed and wrote"), "{said}");
     assert!(said.contains("indexed "), "{said}");
     assert!(said.contains("routing rule"), "{said}");
+    // The plan says what the hook for failed commands needs.
+    assert!(
+        said.contains("(needs Claude Code 2.1.101 or newer)"),
+        "{said}"
+    );
     assert!(
         said.trim_end().ends_with("done. Check with: beacon doctor"),
         "{said}"
@@ -450,6 +455,7 @@ fn install_update_and_uninstall() {
             "PreToolUse": [pre_group(&exe), handback_group(&exe)],
             "Stop": [stop_group(&exe)],
             "SubagentStop": [stop_group(&exe)],
+            "PostToolUseFailure": [failure_group(&exe)],
         }})
     );
 
@@ -478,7 +484,8 @@ fn install_update_and_uninstall() {
             "Stop",
             "PostToolUse",
             "PreToolUse",
-            "SubagentStop"
+            "SubagentStop",
+            "PostToolUseFailure"
         ]
     );
     let original: Value = serde_json::from_str(OTHER_SETTINGS).unwrap();
@@ -547,6 +554,7 @@ fn install_update_and_uninstall() {
     assert!(said.contains("update hooks.PreToolUse"), "{said}");
     assert!(said.contains("update hooks.Stop"), "{said}");
     assert!(said.contains("update hooks.SubagentStop"), "{said}");
+    assert!(said.contains("update hooks.PostToolUseFailure"), "{said}");
     assert_eq!(
         std::fs::read(claude.join(".claude.json")).unwrap(),
         before.0
@@ -703,6 +711,47 @@ fn the_stop_hooks_are_installed_checked_and_removed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision 0085: a group of the user's own for failed calls stays through `init` and
+/// uninstall; a value under that key that is no list of objects leaves the whole file alone, as
+/// under Beacon's other events.
+#[test]
+fn the_users_own_failure_hook_stays() {
+    let dir = folder("own-failure");
+    let home = dir.join("home");
+    let repo = repo_at(&dir, "a", &[("src/a.ts", "export const a = 1;\n")]);
+    let _guard = Guard(home.clone());
+    let mine = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "notify"}]});
+    let claude = dir.join("group");
+    let before = json!({"hooks": {"PostToolUseFailure": [mine]}});
+    write(&claude, "settings.json", &before.to_string());
+    ok(beacon(&repo, &home, &claude, &["init", "--yes"]));
+    let set = read_json(&claude.join("settings.json"));
+    let want = json!([mine, failure_group(&written_exe(&claude))]);
+    assert_eq!(set["hooks"]["PostToolUseFailure"], want);
+    ok(beacon(
+        &repo,
+        &home,
+        &claude,
+        &["init", "--uninstall", "--yes"],
+    ));
+    assert_eq!(read_json(&claude.join("settings.json")), before);
+
+    for (name, own, why) in [
+        ("text", json!("notify"), "is not an array"),
+        ("list", json!(["notify"]), "is not an object"),
+    ] {
+        let claude = dir.join(name);
+        let before = json!({"hooks": {"PostToolUseFailure": own}}).to_string();
+        write(&claude, "settings.json", &before);
+        let out = beacon(&repo, &home, &claude, &["init", "--yes"]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(text(&out).contains(why), "{out:?}");
+        let after = std::fs::read_to_string(claude.join("settings.json")).unwrap();
+        assert_eq!(after, before, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bad_json_is_left_alone_and_nothing_installs_without_consent() {
     let dir = folder("refuse");
@@ -819,6 +868,7 @@ fn doctor_checks() {
         "ok  MCP server `beacon`",
         "ok  SessionStart hook (not on resume)",
         "ok  PostToolUse hook (in the background)",
+        "ok  PostToolUseFailure hook (in the background)",
         "ok  PreToolUse hook (short timeout)",
         "ok  Stop hook (short timeout)",
         "ok  SubagentStop hook (short timeout)",
@@ -866,6 +916,46 @@ fn doctor_checks() {
             .remove("async");
     });
     problem(&c, &repo, "does not run in the background");
+    // The hook for failed commands (decision 0085): missing is a note; there, it is compared
+    // whole.
+    let c = dir.join("no-failure");
+    copy_claude(&claude, &c);
+    edit(&c.join("settings.json"), |v| {
+        v["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("PostToolUseFailure");
+    });
+    let (passed, said) = doctor(&repo, &home, &c);
+    assert!(passed, "{said}");
+    assert!(said.contains("note: no PostToolUseFailure hook"), "{said}");
+    assert!(said.contains("beacon init adds it"), "{said}");
+    assert!(
+        said.contains("needs Claude Code 2.1.101 or newer"),
+        "{said}"
+    );
+    let c = dir.join("wide-failure");
+    copy_claude(&claude, &c);
+    edit(&c.join("settings.json"), |v| {
+        v["hooks"]["PostToolUseFailure"][0]["matcher"] = json!("*")
+    });
+    problem(
+        &c,
+        &repo,
+        "the PostToolUseFailure hook's group is not the one",
+    );
+    edit(&c.join("settings.json"), |v| {
+        let group = v["hooks"]["PostToolUseFailure"][0].clone();
+        v["hooks"]["PostToolUseFailure"]
+            .as_array_mut()
+            .unwrap()
+            .push(group);
+    });
+    problem(
+        &c,
+        &repo,
+        "the PostToolUseFailure hook is installed more than once",
+    );
     // Pre-tool hook missing, or without its timeout.
     let c = dir.join("no-pre");
     copy_claude(&claude, &c);

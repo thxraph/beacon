@@ -11,6 +11,14 @@ use std::path::{Path, PathBuf};
 pub const SESSION_MATCHER: &str = "startup|clear|compact";
 /// The tools `beacon hook post-tool` records (src/hook.rs).
 pub const TOOL_MATCHER: &str = "Read|Grep|Glob|Edit|Write|Bash|PowerShell";
+/// The tools whose failed calls it records (decision 0085): the shell tools only, since a failed
+/// edit is no edit.
+pub const SHELL_MATCHER: &str = "Bash|PowerShell";
+/// The event of that entry. Only `init` writes it.
+pub const FAILURE_EVENT: &str = "PostToolUseFailure";
+/// Before this release, a hook event Claude Code did not know made it ignore the whole settings
+/// file.
+const CLAUDE_CODE_NEEDED: &str = "Claude Code 2.1.101 or newer";
 /// The tools `beacon hook pre-tool` may add to, and Beacon's own, whose callers' folders it
 /// tells the daemon (src/hook.rs, decision 0044). A regular expression, since `.*` is needed for
 /// a server's tools; anchored, since Claude Code tests it unanchored (`Task` would match
@@ -89,6 +97,14 @@ pub fn post_group(exe: &str) -> Value {
     ]})
 }
 
+/// The `PostToolUseFailure` matcher group for `exe`, run in the background: Claude Code runs
+/// `PostToolUse` only after a call that succeeded (decision 0085).
+pub fn failure_group(exe: &str) -> Value {
+    json!({"matcher": SHELL_MATCHER, "hooks": [
+        {"type": "command", "command": exe, "args": POST_ARGS, "async": true}
+    ]})
+}
+
 /// The `PreToolUse` matcher group for `exe`, with a short timeout.
 pub fn pre_group(exe: &str) -> Value {
     json!({"matcher": PRE_MATCHER, "hooks": [
@@ -113,13 +129,14 @@ pub fn handback_group(exe: &str) -> Value {
 }
 
 /// Beacon's hook events with their arguments: one entry each, told apart by both.
-pub const HOOKS: [(&str, [&str; 2]); 6] = [
+pub const HOOKS: [(&str, [&str; 2]); 7] = [
     ("SessionStart", SESSION_ARGS),
     ("PostToolUse", POST_ARGS),
     ("PreToolUse", PRE_ARGS),
     ("Stop", POST_ARGS),
     ("SubagentStop", POST_ARGS),
     ("PreToolUse", POST_ARGS),
+    (FAILURE_EVENT, POST_ARGS),
 ];
 
 /// The entries of decision 0084 (the stop hook): what `beacon upgrade` adds to an install made
@@ -128,7 +145,7 @@ const STOP_HOOKS: [usize; 3] = [3, 4, 5];
 
 /// Beacon's hook events with their arguments and the matcher group `init` writes for `exe`, in
 /// the order of `HOOKS`.
-fn groups(exe: &str) -> [(&'static str, [&'static str; 2], Value); 6] {
+fn groups(exe: &str) -> [(&'static str, [&'static str; 2], Value); 7] {
     [
         ("SessionStart", SESSION_ARGS, session_group(exe)),
         ("PostToolUse", POST_ARGS, post_group(exe)),
@@ -136,6 +153,7 @@ fn groups(exe: &str) -> [(&'static str, [&'static str; 2], Value); 6] {
         ("Stop", POST_ARGS, stop_group(exe)),
         ("SubagentStop", POST_ARGS, stop_group(exe)),
         ("PreToolUse", POST_ARGS, handback_group(exe)),
+        (FAILURE_EVENT, POST_ARGS, failure_group(exe)),
     ]
 }
 
@@ -467,7 +485,10 @@ pub fn install_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
             }
         };
         groups.insert(pos, want);
-        lines.push(line);
+        lines.push(match event == FAILURE_EVENT {
+            true => format!("{line} (needs {CLAUDE_CODE_NEEDED})"),
+            false => line,
+        });
     }
     Ok(lines)
 }
@@ -496,16 +517,32 @@ fn changed_fields(group: &Value, handler: &Value, want: &Value) -> Vec<String> {
     out
 }
 
+/// Whether any of Beacon's hooks is installed.
+fn has_hooks(doc: &Doc) -> bool {
+    HOOKS
+        .iter()
+        .any(|(event, args)| !found_hooks(doc, event, args).is_empty())
+}
+
+/// What `doctor` and `upgrade` say when Beacon's hooks are installed without the one for failed
+/// commands (decision 0085), which only `init` writes.
+pub fn failure_hook_note(doc: &Doc) -> Option<String> {
+    if !beacon_hooks(doc, FAILURE_EVENT, &POST_ARGS).is_empty() || !has_hooks(doc) {
+        return None;
+    }
+    Some(format!(
+        "no {FAILURE_EVENT} hook, so Beacon does not see a command that ends with an error, such \
+         as a failing test run; beacon init adds it (needs {CLAUDE_CODE_NEEDED})"
+    ))
+}
+
 /// For `beacon upgrade` from a build before the stop hook: when any of Beacon's hooks is
 /// installed, adds the stop hook's entries (decision 0084) that are not there, as `init` writes
 /// them for `exe`, beside any group of the user's; never adds another of Beacon's hooks (one
 /// the user removed stays removed) and never changes one that is there. Returns what changed.
 pub fn add_stop_hooks(doc: &mut Doc, exe: &str) -> Result<Vec<String>> {
     check_hooks(doc)?;
-    if HOOKS
-        .iter()
-        .all(|(event, args)| found_hooks(doc, event, args).is_empty())
-    {
+    if !has_hooks(doc) {
         return Ok(Vec::new());
     }
     let mut lines = Vec::new();
