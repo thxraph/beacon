@@ -441,7 +441,8 @@ fn stage_runs_tests(stage: &str) -> bool {
 }
 
 /// When `words`, those after a `beacon`, start with `run`: takes it, its options and `--`, so
-/// that the command it runs is next. With options and no `--` it runs none, and all is taken.
+/// that the command it runs is next. With options and no `--` (`--from-log`) it runs none, and
+/// all is taken.
 fn past_beacon_run<'a>(words: &mut Peekable<impl Iterator<Item = &'a str>>) -> bool {
     if words.next_if_eq(&"run").is_none() {
         return false;
@@ -620,6 +621,7 @@ mod tests {
             "npm install vitest",
             "cat tests/test.rs",
             "beacon run -- cargo build",
+            "beacon run --from-log test.log --exit 1",
             "dotnet test",
             "beacon run -- dotnet test",
         ] {

@@ -196,10 +196,25 @@ fn main() {
         }
         Command::Run {
             budget,
+            from_log,
+            exit,
             timeout,
             json,
             command,
         } => {
+            // clap gives both or neither.
+            if let (Some(file), Some(code)) = (from_log, exit) {
+                if json {
+                    emit(beacon::run::from_log_json(&file, code));
+                }
+                match beacon::run::from_log(&file, code, budget) {
+                    Ok(()) => std::process::exit(code),
+                    Err(e) => {
+                        eprintln!("beacon run: {e:#}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             let timeout = timeout.map(std::time::Duration::from_secs);
             if json {
                 emit(match beacon::home::dir() {

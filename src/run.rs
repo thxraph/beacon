@@ -1,8 +1,9 @@
 //! `beacon run`: runs a test or build command, keeps its full output in a log
 //! and prints a view of it cut to a token budget, or with `--json` the result as JSON
-//! (decision 0050).
+//! (decision 0050); with `--from-log`, the same answer for a log already saved.
 use crate::budget::tokens;
 use crate::report::stamp;
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -54,13 +55,14 @@ impl std::fmt::Display for CannotStart {
 
 impl std::error::Error for CannotStart {}
 
-/// One finished run.
+/// One finished run, or one read from its saved log (`saved`).
 struct Ran {
     log: PathBuf,
     /// The command's exit code; `None` when the time limit ended it.
     code: Option<i32>,
     success: bool,
-    elapsed: Duration,
+    /// How long it ran; a saved log does not say.
+    elapsed: Option<Duration>,
     /// The output, cleaned (`clean`).
     text: String,
 }
@@ -86,11 +88,17 @@ pub fn run(
             None => return Err(e),
         },
     };
-    let seconds = ran.elapsed.as_secs_f64();
+    let seconds = ran.elapsed.unwrap_or_default().as_secs_f64();
     let ended = match ran.code {
         Some(code) => format!("exit {code} after {seconds:.1} s"),
         None => format!("timed out after {seconds:.1} s, ended with what it started"),
     };
+    print(&ended, &ran, budget)?;
+    Ok(ran.code.unwrap_or(TIMED_OUT))
+}
+
+/// Prints the answer for `ran`, its header starting with `ended`.
+fn print(ended: &str, ran: &Ran, budget: usize) -> anyhow::Result<()> {
     let header = format!(
         "{ended}; {} lines; full log: {}",
         ran.text.lines().count(),
@@ -99,26 +107,74 @@ pub fn run(
     let mut out = std::io::stdout().lock();
     out.write_all(view(&header, &ran.text, ran.success, budget).as_bytes())?;
     out.flush()?;
-    Ok(ran.code.unwrap_or(TIMED_OUT))
+    Ok(())
+}
+
+/// The run `file` holds the output of, which ended with `code`: nothing is started or written.
+fn saved(file: &Path, code: i32) -> anyhow::Result<Ran> {
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    Ok(Ran {
+        log: file.to_path_buf(),
+        code: Some(code),
+        success: code == 0,
+        elapsed: None,
+        text: clean(&utf8(bytes)),
+    })
+}
+
+/// A saved log's bytes as UTF-8 without a byte-order mark; one that starts with UTF-16's, as
+/// Windows PowerShell's redirection writes a file, is decoded.
+fn utf8(bytes: Vec<u8>) -> Vec<u8> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        char::decode_utf16(rest.chunks_exact(2).map(|c| unit([c[0], c[1]])))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+            .into_bytes()
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => rest.to_vec(),
+        _ => bytes,
+    }
+}
+
+/// `beacon run --from-log`: prints the answer `run` would give for the output saved in `file`,
+/// of a command that exited with `code`.
+pub fn from_log(file: &Path, code: i32, budget: usize) -> anyhow::Result<()> {
+    print(&format!("exit {code}"), &saved(file, code)?, budget)
+}
+
+/// `beacon run --from-log --json`: the JSON answer for a saved log, or the `failed` error when
+/// it cannot be read.
+pub fn from_log_json(file: &Path, code: i32) -> Value {
+    match saved(file, code) {
+        Ok(ran) => result(&ran, None),
+        Err(e) => crate::json::error(crate::json::Code::Failed, format!("{e:#}")),
+    }
 }
 
 /// `beacon run --json`: the run as the JSON answer, or the `failed` error when the command
 /// cannot start or the log cannot be written.
 pub fn run_json(home: &Path, command: &[String], timeout: Option<Duration>) -> Value {
-    let ran = match execute(home, command, timeout) {
-        Ok(ran) => ran,
-        Err(e) => return crate::json::error(crate::json::Code::Failed, format!("{e:#}")),
-    };
+    match execute(home, command, timeout) {
+        Ok(ran) => result(&ran, Some(command.join(" "))),
+        Err(e) => crate::json::error(crate::json::Code::Failed, format!("{e:#}")),
+    }
+}
+
+/// The JSON answer for `ran`; `command` and `duration_ms` are `null` for a saved log.
+fn result(ran: &Ran, command: Option<String>) -> Value {
     let lines: Vec<&str> = ran.text.lines().collect();
     let (failures, truncated) = match ran.success {
         true => (Vec::new(), false),
         false => failures(&lines),
     };
     crate::json::answer(json!({
-        "command": command.join(" "),
+        "command": command,
         "exit_code": ran.code,
         "timed_out": ran.code.is_none(),
-        "duration_ms": ran.elapsed.as_millis() as u64,
+        "duration_ms": ran.elapsed.map(|e| e.as_millis() as u64),
         "failures": failures,
         "summary": summary(&lines),
         "tail": tail(&ran.text, MAX_TAIL),
@@ -176,7 +232,7 @@ fn execute(home: &Path, command: &[String], timeout: Option<Duration>) -> anyhow
         log,
         code: status.map(exit_code),
         success: status.is_some_and(|s| s.success()),
-        elapsed,
+        elapsed: Some(elapsed),
         text: clean(&output),
     })
 }
@@ -1699,6 +1755,23 @@ mod tests {
                 "● coupon › applies\n\n    TypeError: coupon.apply is not a function",
             ]
         );
+    }
+
+    #[test]
+    fn a_saved_log_with_a_byte_order_mark_is_read_as_text() {
+        let text = "Failed CartTests.Total_é [1 ms]\r\n";
+        let utf16 = |mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let units = text.encode_utf16().flat_map(unit);
+            mark.into_iter().chain(units).collect::<Vec<u8>>()
+        };
+        for bytes in [
+            utf16([0xFF, 0xFE], u16::to_le_bytes),
+            utf16([0xFE, 0xFF], u16::to_be_bytes),
+            [b"\xEF\xBB\xBF", text.as_bytes()].concat(),
+            text.as_bytes().to_vec(),
+        ] {
+            assert_eq!(clean(&utf8(bytes)), text);
+        }
     }
 
     #[test]

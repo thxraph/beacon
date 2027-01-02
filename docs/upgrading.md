@@ -203,6 +203,8 @@ Released 2026-12-09. The state file and the index format are unchanged, so nothi
 
 **`beacon run` finds more failure lines** ([decision 0012](decisions/0012-run-output-trimming.md), 2027-01-02): a line that starts with `Failed ` and one with `error <code>:` (`error CS1061:`, `error TS2322:`) now open a block, and the latter printed again opens no second one, in the text answer and in `--json`'s blocks. Nothing needs doing on upgrade.
 
+**`beacon run --from-log <file> --exit <code>`** (2027-01-02) gives the same answer for an output already saved, such as a job queue's log: nothing is started or written. Nothing needs doing on upgrade.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

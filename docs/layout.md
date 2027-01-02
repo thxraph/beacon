@@ -139,7 +139,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/taskpack.rs`: task packs in the state file, served per worktree, and proposals from the hooks' touch log.
 - `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, or without one a dump or the SQL migrations found in the view (version order, down sections and files left out), the dump rule `init` shares, the parsed tables kept in memory per worktree and blobs, and the three kinds of answer.
 - `src/note.rs`: notes (decisions, dead ends, handoffs) in `state.db` per repo and branch; the resume block.
-- `src/run.rs`: `beacon run`: runs a command (with `--timeout`, ended with what it started after that long), logs its full output under `logs/` and prints a view trimmed to the budget, or with `--json` the result with the runner's summary line.
+- `src/run.rs`: `beacon run`: runs a command (with `--timeout`, ended with what it started after that long), logs its full output under `logs/` and prints a view trimmed to the budget, or with `--json` the result with the runner's summary line; with `--from-log`, the same answer for a saved log.
 
 ### Tests
 

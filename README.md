@@ -148,6 +148,7 @@ Everyday:
 | `beacon locate`, `read`, `pack`, `schema`, `impact`, `note`, `occurrences` | What the agent's tools return for the same input |
 | `beacon impact --changed [--base <rev>] [--json]`, `beacon note --list [--json]` | The change against `HEAD` or any revision, symbol by symbol with users and tests; the repo's notes. `--json` gives machine-readable answers for other tools ([decision 0050](docs/decisions/0050-json-for-dashboard.md)) |
 | `beacon run [--timeout <s>] [--json] -- <command>` | Runs a test or build command, keeps the full log on disk, prints the failures and the tail |
+| `beacon run --from-log <file> --exit <code> [--json]` | The same answer for a log already saved; starts nothing |
 | `beacon upgrade [--dry-run]` | Run from a new build (`target/release/beacon upgrade`): installs it over the installed program and restarts the daemon, keeping the old program for a rollback ([docs/upgrading.md](docs/upgrading.md)) |
 | `beacon --version` | The version and the commit the program was built from |
 

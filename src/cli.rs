@@ -169,13 +169,25 @@ pub enum Command {
         /// Tokens the printed answer may use
         #[arg(long, default_value_t = crate::budget::DEFAULT_BUDGET, conflicts_with = "json")]
         budget: usize,
+        /// Starts nothing: gives the answer for the output a run saved in this file
+        #[arg(long, value_name = "FILE", requires = "exit", conflicts_with_all = ["timeout", "command"])]
+        from_log: Option<PathBuf>,
+        /// With --from-log: the exit code of the command whose output the file holds
+        #[arg(
+            long,
+            value_name = "CODE",
+            requires = "from_log",
+            conflicts_with = "command",
+            allow_negative_numbers = true
+        )]
+        exit: Option<i32>,
         /// Ends the command and every process it started after this many seconds
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
         timeout: Option<u64>,
         /// Print the result as JSON: exit code, failures, the runner's summary, the tail, the log
         #[arg(long)]
         json: bool,
-        #[arg(last = true, required = true)]
+        #[arg(last = true, required_unless_present = "from_log")]
         command: Vec<String>,
     },
     /// Records a decision, dead end or handoff, or lists or deletes notes

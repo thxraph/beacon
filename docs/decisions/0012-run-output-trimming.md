@@ -30,3 +30,7 @@ A failed `dotnet test` or `dotnet build` showed the weak places of the rule, and
 - **`error <code>:`** in any case counts too, the code being letters then digits (`error CS1061:`, `error TS2322:`, `error MSB3073:`): compilers and build tools put their code between the word and the colon.
 - **An `error <code>:` line opens a block once**, compared without its leading and trailing spaces. A build may print each compile error again in its summary, and the repeat took the room of another failure. The repeat may still stand in the tail or inside another block. Only these lines: they nearly always name their file and place, while two tests can fail with one `TypeError: …`, and two of Rust's errors can share their first line.
 - **Limits.** Stack frames inside a block take room, a message longer than the block is cut, and `--json` gives blocks for `dotnet test`, not one entry per test. Two errors with exactly the same `error <code>:` line, such as one relative path in two npm workspaces, are shown once. In a log whose lines carry a prefix (a time, a build step), `Failed ` does not stand at the start and is not seen.
+
+## 2027-01-02: a saved log gets the same answer
+
+A job queue or a container keeps the log of a test run, and reading it whole costs an agent what running the tests again would. `beacon run --from-log <file> --exit <code>` answers for it by the same rules, starting and writing nothing. The log does not hold the exit code, which decides whether failure blocks are added, so the caller gives it.
