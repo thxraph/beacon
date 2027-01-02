@@ -1,8 +1,9 @@
 //! `beacon run`: runs a test or build command, keeps its full output in a log
 //! and prints a view of it cut to a token budget, or with `--json` the result as JSON
-//! (decision 0050).
+//! (decision 0050); with `--from-log`, the same answer for a log already saved.
 use crate::budget::tokens;
 use crate::report::stamp;
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -54,13 +55,14 @@ impl std::fmt::Display for CannotStart {
 
 impl std::error::Error for CannotStart {}
 
-/// One finished run.
+/// One finished run, or one read from its saved log (`saved`).
 struct Ran {
     log: PathBuf,
     /// The command's exit code; `None` when the time limit ended it.
     code: Option<i32>,
     success: bool,
-    elapsed: Duration,
+    /// How long it ran; a saved log does not say.
+    elapsed: Option<Duration>,
     /// The output, cleaned (`clean`).
     text: String,
 }
@@ -86,11 +88,17 @@ pub fn run(
             None => return Err(e),
         },
     };
-    let seconds = ran.elapsed.as_secs_f64();
+    let seconds = ran.elapsed.unwrap_or_default().as_secs_f64();
     let ended = match ran.code {
         Some(code) => format!("exit {code} after {seconds:.1} s"),
         None => format!("timed out after {seconds:.1} s, ended with what it started"),
     };
+    print(&ended, &ran, budget)?;
+    Ok(ran.code.unwrap_or(TIMED_OUT))
+}
+
+/// Prints the answer for `ran`, its header starting with `ended`.
+fn print(ended: &str, ran: &Ran, budget: usize) -> anyhow::Result<()> {
     let header = format!(
         "{ended}; {} lines; full log: {}",
         ran.text.lines().count(),
@@ -99,26 +107,74 @@ pub fn run(
     let mut out = std::io::stdout().lock();
     out.write_all(view(&header, &ran.text, ran.success, budget).as_bytes())?;
     out.flush()?;
-    Ok(ran.code.unwrap_or(TIMED_OUT))
+    Ok(())
+}
+
+/// The run `file` holds the output of, which ended with `code`: nothing is started or written.
+fn saved(file: &Path, code: i32) -> anyhow::Result<Ran> {
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    Ok(Ran {
+        log: file.to_path_buf(),
+        code: Some(code),
+        success: code == 0,
+        elapsed: None,
+        text: clean(&utf8(bytes)),
+    })
+}
+
+/// A saved log's bytes as UTF-8 without a byte-order mark; one that starts with UTF-16's, as
+/// Windows PowerShell's redirection writes a file, is decoded.
+fn utf8(bytes: Vec<u8>) -> Vec<u8> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        char::decode_utf16(rest.chunks_exact(2).map(|c| unit([c[0], c[1]])))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+            .into_bytes()
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => rest.to_vec(),
+        _ => bytes,
+    }
+}
+
+/// `beacon run --from-log`: prints the answer `run` would give for the output saved in `file`,
+/// of a command that exited with `code`.
+pub fn from_log(file: &Path, code: i32, budget: usize) -> anyhow::Result<()> {
+    print(&format!("exit {code}"), &saved(file, code)?, budget)
+}
+
+/// `beacon run --from-log --json`: the JSON answer for a saved log, or the `failed` error when
+/// it cannot be read.
+pub fn from_log_json(file: &Path, code: i32) -> Value {
+    match saved(file, code) {
+        Ok(ran) => result(&ran, None),
+        Err(e) => crate::json::error(crate::json::Code::Failed, format!("{e:#}")),
+    }
 }
 
 /// `beacon run --json`: the run as the JSON answer, or the `failed` error when the command
 /// cannot start or the log cannot be written.
 pub fn run_json(home: &Path, command: &[String], timeout: Option<Duration>) -> Value {
-    let ran = match execute(home, command, timeout) {
-        Ok(ran) => ran,
-        Err(e) => return crate::json::error(crate::json::Code::Failed, format!("{e:#}")),
-    };
+    match execute(home, command, timeout) {
+        Ok(ran) => result(&ran, Some(command.join(" "))),
+        Err(e) => crate::json::error(crate::json::Code::Failed, format!("{e:#}")),
+    }
+}
+
+/// The JSON answer for `ran`; `command` and `duration_ms` are `null` for a saved log.
+fn result(ran: &Ran, command: Option<String>) -> Value {
     let lines: Vec<&str> = ran.text.lines().collect();
     let (failures, truncated) = match ran.success {
         true => (Vec::new(), false),
         false => failures(&lines),
     };
     crate::json::answer(json!({
-        "command": command.join(" "),
+        "command": command,
         "exit_code": ran.code,
         "timed_out": ran.code.is_none(),
-        "duration_ms": ran.elapsed.as_millis() as u64,
+        "duration_ms": ran.elapsed.map(|e| e.as_millis() as u64),
         "failures": failures,
         "summary": summary(&lines),
         "tail": tail(&ran.text, MAX_TAIL),
@@ -176,7 +232,7 @@ fn execute(home: &Path, command: &[String], timeout: Option<Duration>) -> anyhow
         log,
         code: status.map(exit_code),
         success: status.is_some_and(|s| s.success()),
-        elapsed,
+        elapsed: Some(elapsed),
         text: clean(&output),
     })
 }
@@ -296,7 +352,7 @@ fn skipped(n: usize) -> String {
 /// around it, overlapping or touching blocks merged, each block's lines joined.
 fn blocks(lines: &[&str]) -> Vec<String> {
     let mut blocks: Vec<(usize, usize)> = Vec::new();
-    for (i, _) in lines.iter().enumerate().filter(|(_, l)| is_failure(l)) {
+    for i in failure_lines(lines) {
         let (a, b) = (i.saturating_sub(BEFORE), (i + AFTER + 1).min(lines.len()));
         match blocks.last_mut() {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
@@ -740,13 +796,41 @@ pub fn clean(bytes: &[u8]) -> String {
 
 /// Whether a line looks like a failure: one rule for every tool.
 pub fn is_failure(line: &str) -> bool {
-    if FAILURE_MARKS.iter().any(|m| line.contains(m)) {
+    if FAILURE_MARKS.iter().any(|m| line.contains(m)) || line.trim_start().starts_with("Failed ") {
         return true;
     }
+    after_error(line, |rest| rest.starts_with([':', '[']) || coded(rest))
+}
+
+/// Whether what follows an `error` of the line, in any case, is as `is` says.
+fn after_error(line: &str, is: impl Fn(&str) -> bool) -> bool {
     let lower = line.to_ascii_lowercase();
     lower
         .match_indices("error")
-        .any(|(i, _)| matches!(lower.as_bytes().get(i + 5), Some(b':' | b'[')))
+        .any(|(i, _)| is(&lower[i + 5..]))
+}
+
+/// Whether `rest` starts with a space, a code of letters then digits, and a colon, as compilers
+/// write it after `error`.
+fn coded(rest: &str) -> bool {
+    let Some(code) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    let number = code.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let end = number.trim_start_matches(|c: char| c.is_ascii_digit());
+    number.len() < code.len() && end.len() < number.len() && end.starts_with(':')
+}
+
+/// The indexes of the lines that open a failure block: the lines that look like failures. An
+/// `error <code>:` line opens one once (leading and trailing spaces aside), since a build may
+/// print it again in its summary and it nearly always names its place; any other text may be another test's.
+fn failure_lines(lines: &[&str]) -> impl Iterator<Item = usize> {
+    let mut seen = BTreeSet::new();
+    lines
+        .iter()
+        .enumerate()
+        .filter(move |(_, l)| is_failure(l) && (!after_error(l, coded) || seen.insert(l.trim())))
+        .map(|(i, _)| i)
 }
 
 /// The printed answer: the header, then the whole output if it fits in
@@ -763,7 +847,7 @@ pub fn view(header: &str, output: &str, success: bool, budget: usize) -> String 
     let lines: Vec<&str> = output.lines().collect();
     let mut kept: BTreeSet<usize> = (lines.len().saturating_sub(TAIL)..lines.len()).collect();
     if !success {
-        for (i, _) in lines.iter().enumerate().filter(|(_, l)| is_failure(l)) {
+        for i in failure_lines(&lines) {
             let mut more = kept.clone();
             more.extend(i.saturating_sub(BEFORE)..(i + AFTER + 1).min(lines.len()));
             if tokens(&render(header, &lines, &more)) > budget {
@@ -882,6 +966,11 @@ mod tests {
             "src/a.ts(1,2): ERROR: x",
             "[Error: boom]",
             "TypeError: x is not a function",
+            "  Failed Shop.Tests.CartTests.Adds [5 ms]",
+            "Failed to load the cart",
+            "src/Cart.cs(12,8): error CS1061: no 'Totl'",
+            "src/cart.ts(3,5): ERROR TS2322: not a number",
+            "npm error E404: not found",
         ] {
             assert!(is_failure(yes), "{yes}");
         }
@@ -890,8 +979,91 @@ mod tests {
             "0 errors",
             "TypeErrors: none",
             "error handling done",
+            "Failed!  - Failed:     2, Passed:    40",
+            "Passed!  - Failed:     0, Passed:     7",
+            "the upload Failed once",
+            "error code: 1",
+            "error 404: not found",
+            "error in line5: x",
         ] {
             assert!(!is_failure(no), "{no}");
+        }
+    }
+
+    const TESTS: &str = include_str!("../tests/fixtures/run/dotnet.txt");
+    const BUILD: &str = include_str!("../tests/fixtures/run/dotnet-build.txt");
+
+    /// `text` between passing lines, long enough that a view of it has to choose.
+    fn buried(text: &str) -> String {
+        format!("{}{text}{}", numbered(200, &[]), numbered(200, &[]))
+    }
+
+    #[test]
+    fn a_failed_line_opens_a_block_down_to_its_stack_trace() {
+        let v = view("h", &buried(TESTS), false, 800);
+        for shown in [
+            "Failed Shop.Tests.CartTests.Total_AddsThePrices [12 ms]",
+            "CartTests.cs:line 18",
+            "Failed Shop.Tests.CartTests.Coupon_TakesOff(",
+            "Cart.cs:line 31",
+        ] {
+            assert!(v.contains(shown), "{shown} in {v}");
+        }
+        let passed = include_str!("../tests/fixtures/run/dotnet-passed.txt");
+        assert!(!passed.lines().any(is_failure));
+    }
+
+    #[test]
+    fn a_compile_error_with_a_code_is_a_failure() {
+        let error =
+            "src/cart.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.";
+        let v = view("h", &buried(&format!("{error}\n")), false, 800);
+        assert!(v.contains(error), "{v}");
+    }
+
+    #[test]
+    fn a_compile_error_printed_again_opens_no_second_block() {
+        // The build's errors as it runs, and again in its summary: far enough below for no other
+        // block to hold them, such as that of the `Build FAILED.` line.
+        let lines: Vec<&str> = BUILD.lines().collect();
+        let (run, summary) = lines.split_at(6);
+        let out = buried(&format!(
+            "{}\n{}{}\n",
+            run.join("\n"),
+            numbered(200, &[]),
+            summary.join("\n")
+        ));
+        assert_eq!(out.matches("error CS1061").count(), 2);
+        let v = view("h", &out, false, 800);
+        assert_eq!(v.matches("error CS1061").count(), 1, "{v}");
+        let (gaps, shown): (Vec<&str>, Vec<&str>) =
+            v.lines().skip(1).partition(|l| l.starts_with("… "));
+        let left: usize = gaps
+            .iter()
+            .map(|g| g.split(' ').nth(1).unwrap().parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(left + shown.len(), out.lines().count(), "{v}");
+        let found = blocks(&out.lines().collect::<Vec<_>>());
+        assert_eq!(found.concat().matches("error CS1061").count(), 1);
+    }
+
+    #[test]
+    fn two_tests_failing_with_one_message_are_both_shown() {
+        // Whether their headers are failure lines or not, and Rust's errors, whose place stands
+        // on the next line.
+        for failed in [
+            |test| format!("  Failed CartTests.{test} [1 ms]\n   Cart error: closed\n"),
+            |test| format!("  ● cart › {test}\n\n    TypeError: cart is not a function\n"),
+            |test| format!("error[E0425]: cannot find value `cart`\n  --> src/{test}.rs:3:5\n"),
+        ] {
+            let (adds, removes) = (failed("adds"), failed("removes"));
+            let v = view(
+                "h",
+                &buried(&format!("{adds}{}{removes}", numbered(20, &[]))),
+                false,
+                800,
+            );
+            assert!(v.contains(&adds) && v.contains(&removes), "{v}");
         }
     }
 
@@ -1583,6 +1755,23 @@ mod tests {
                 "● coupon › applies\n\n    TypeError: coupon.apply is not a function",
             ]
         );
+    }
+
+    #[test]
+    fn a_saved_log_with_a_byte_order_mark_is_read_as_text() {
+        let text = "Failed CartTests.Total_é [1 ms]\r\n";
+        let utf16 = |mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let units = text.encode_utf16().flat_map(unit);
+            mark.into_iter().chain(units).collect::<Vec<u8>>()
+        };
+        for bytes in [
+            utf16([0xFF, 0xFE], u16::to_le_bytes),
+            utf16([0xFE, 0xFF], u16::to_be_bytes),
+            [b"\xEF\xBB\xBF", text.as_bytes()].concat(),
+            text.as_bytes().to_vec(),
+        ] {
+            assert_eq!(clean(&utf8(bytes)), text);
+        }
     }
 
     #[test]

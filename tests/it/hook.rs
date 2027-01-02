@@ -436,6 +436,103 @@ fn f2_post_tool_outside_git_follows_cd_quotes_home_and_git_bash_paths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `PostToolUseFailure` input as the hooks reference shows it: an `error`, no response.
+fn failure_input(cwd: &Path, tool: &str, input: Value, interrupt: bool) -> String {
+    json!({
+        "session_id": "sess-2",
+        "cwd": s(cwd),
+        "hook_event_name": "PostToolUseFailure",
+        "tool_name": tool,
+        "tool_input": input,
+        "tool_use_id": "toolu_01ABC123",
+        "error": "Exit code 1\nERROR_MARKER",
+        "is_interrupt": interrupt,
+        "duration_ms": 12
+    })
+    .to_string()
+}
+
+/// Decision 0085: of a failed call only a shell command that ran to its end is recorded, and
+/// neither a failed read nor a failed search; the error is not stored.
+#[test]
+fn a_failed_command_is_recorded_as_run_and_a_failed_read_or_edit_is_not() {
+    let (dir, repo, home) = setup("failure");
+    let app = s(&repo.join("src/app.ts"));
+    let fail = |tool: &str, input: Value, interrupt: bool| {
+        let stdin = failure_input(&repo, tool, input, interrupt);
+        let out = hook(&home, "post-tool", &stdin);
+        assert!(out.stdout.is_empty(), "{out:?}");
+    };
+    let command = |c: &str| json!({ "command": c });
+
+    fail("Read", json!({"file_path": app}), false);
+    fail("Grep", json!({"pattern": PATTERN, "path": app}), false);
+    fail(
+        "Edit",
+        json!({"file_path": app, "old_string": "a", "new_string": "b"}),
+        false,
+    );
+    fail("Write", json!({"file_path": app, "content": "b"}), false);
+    fail("Bash", command("cat src/app.ts"), false);
+    fail("Bash", command("grep -rn nothing src"), false);
+    fail("Bash", command("npx vitest run src/app.ts"), true);
+    assert_eq!(rows(&home), []);
+
+    fail("Bash", command("npx vitest run src/app.ts"), false);
+    fail("PowerShell", command("cargo build"), false);
+    // The lint may be what failed, with no test run.
+    fail("Bash", command("npm run lint && npm test"), false);
+    let row = |tool: &str, action: &str, path: Option<&str>| {
+        (
+            "sess-2".to_string(),
+            tool.to_string(),
+            action.to_string(),
+            path.map(String::from),
+            None,
+        )
+    };
+    assert_eq!(
+        rows(&home),
+        [
+            row("Bash", "test", Some("src/app.ts")),
+            row("PowerShell", "shell", None),
+            row("Bash", "shell", None),
+        ]
+    );
+    assert!(!stored_text(&home).contains("ERROR_MARKER"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A test run behind `beacon run` is a `test` row, and `dotnet test` a `shell` one, passing or
+/// failing (decision 0084).
+#[test]
+fn beacon_run_is_a_test_row_and_dotnet_test_a_shell_row() {
+    let (dir, repo, home) = setup("test-runs");
+    let commands = [
+        "beacon run -- npx vitest run",
+        "beacon run --timeout 600 -- cargo test",
+        "dotnet test",
+        "beacon run -- dotnet test --no-build",
+    ];
+    for command in commands {
+        let input = json!({ "command": command });
+        let passed = post_input(
+            "sess-2",
+            &repo,
+            "Bash",
+            input.clone(),
+            json!({"stdout": ""}),
+        );
+        hook(&home, "post-tool", &passed);
+        let failed = failure_input(&repo, "Bash", input, false);
+        hook(&home, "post-tool", &failed);
+    }
+    let actions: Vec<String> = rows(&home).into_iter().map(|r| r.2).collect();
+    let want = [["test"; 4], ["shell"; 4]].concat();
+    assert_eq!(actions, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn post_tool_records_paths_and_sizes_only() {
     let (dir, repo, home) = setup("post");
@@ -1611,7 +1708,6 @@ fn read_gate_names_the_section_a_docs_locate_pointed_to() {
          or Beacon's read with docs/guide.md#Windows"
     );
     assert_eq!(lines[2], "Sections:", "{denied}");
-    drop(request);
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1694,7 +1790,6 @@ fn names_what_the_last_locate_pointed_to(name: &str, mcp_session: &str) {
     );
     assert_eq!(deny_of(read(Some("agent-1"))), Some(want));
     assert_eq!(deny_of(read(None)), Some(big_denied(shown)));
-    drop(request);
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);

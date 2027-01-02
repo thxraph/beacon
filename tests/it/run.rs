@@ -577,3 +577,87 @@ fn json_errors_bad_arguments_and_a_missing_program() {
         "{v}"
     );
 }
+
+/// `beacon run <flags>` in `home`, with no command.
+fn beacon_from_log(home: &Path, flags: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_beacon"))
+        .arg("run")
+        .args(flags)
+        .current_dir(home)
+        .env("BEACON_HOME", home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_saved_log_gives_the_answer_of_its_run() {
+    let ran_in = home("from_log_run");
+    let args = ["--out", "500", "--fail-at", "100", "--color", "--exit", "3"];
+    let (_, ran) = run_fixture(&ran_in, &[], &args);
+    let read_in = home("from_log");
+    let log = read_in.join("job.log");
+    std::fs::copy(log_path(&ran), &log).unwrap();
+    let saved = std::fs::read(&log).unwrap();
+    let name = log.to_str().unwrap();
+
+    let out = beacon_from_log(&read_in, &["--from-log", name, "--exit", "3"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let (header, body) = stdout.split_once('\n').unwrap();
+    assert_eq!(header, format!("exit 3; 500 lines; full log: {name}"));
+    assert_eq!(body, ran.split_once('\n').unwrap().1);
+    assert!(body.contains("out 00100 FAILED: expected 1, got 2\n"));
+    // Nothing was copied, and the file is as it was.
+    assert!(run_logs(&read_in).is_empty());
+    assert_eq!(std::fs::read(&log).unwrap(), saved);
+
+    let out = beacon_from_log(&read_in, &["--json", "--from-log", name, "--exit", "3"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (&v["command"], &v["duration_ms"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(
+        (&v["exit_code"], &v["timed_out"]),
+        (&3.into(), &false.into())
+    );
+    let (_, run) = run_json(&ran_in, &[], &args);
+    assert_eq!(v["failures"], run["failures"]);
+    assert_eq!(v["log"], name.replace('\\', "/"));
+
+    // A passed run keeps only the tail.
+    let out = beacon_from_log(&read_in, &["--from-log", name, "--exit", "0"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\n… 485 lines left out\n"), "{stdout}");
+}
+
+#[test]
+fn a_saved_log_that_cannot_be_read_and_bad_arguments() {
+    let home = home("from_log_errors");
+    let out = beacon_from_log(&home, &["--from-log", "no-such.log", "--exit", "1"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("beacon run: cannot read no-such.log: "),
+        "{stderr}"
+    );
+    let out = beacon_from_log(
+        &home,
+        &["--json", "--from-log", "no-such.log", "--exit", "1"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "failed", "{v}");
+
+    for flags in [
+        &["--from-log", "x.log"][..],
+        &["--exit", "1", "--", "x"],
+        &["--from-log", "x.log", "--exit", "1", "--timeout", "5"],
+        &["--from-log", "x.log", "--exit", "1", "--", "x"],
+    ] {
+        let out = beacon_from_log(&home, flags);
+        assert_eq!(out.status.code(), Some(2), "{flags:?}: {out:?}");
+    }
+}

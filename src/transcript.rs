@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::iter::Peekable;
 use std::path::Path;
 
 const TEST_WORDS: &[&str] = &["vitest", "jest", "pytest"];
@@ -324,83 +325,166 @@ pub fn category(name: &str, input: &Value) -> Category {
 
 /// Whether a shell command line runs tests by its leading commands only, for the post-tool
 /// hook's `test` rows (decision 0084): each stage (split on `;`, `&`, `|` and line breaks
-/// outside quotes) is a test run when its command (after `NAME=value` words and the wrappers
-/// `time`, `env`, `nice` and `timeout <duration>`) is one of `TEST_WORDS` or a `tools/test`
-/// script, or a runner (`cargo`, `npm`, `pnpm`, `yarn`, `bun`, `npx`, `bunx`, `uv`, `python`)
-/// whose first word that is not an option, or the word after `run`, `exec` or `x`, is `test`
-/// or one of `TEST_WORDS`. A test word
-/// in an argument, such as a commit message (`git commit -m "fix vitest config"`), does not
-/// count. The reports keep `command_category`, which matches anywhere.
-pub(crate) fn is_test_run(cmd: &str) -> bool {
-    stages(cmd).iter().any(|stage| {
-        let mut words = stage
-            .split_whitespace()
-            .map(|w| w.trim_matches(['"', '\'']))
-            .skip_while(|w| is_assignment(w))
-            .peekable();
-        let base = |w: &str| {
-            let name = w.rsplit(['/', '\\']).next().unwrap_or(w).to_lowercase();
-            name.strip_suffix(".exe")
-                .or_else(|| name.strip_suffix(".cmd"))
-                .map(str::to_string)
-                .unwrap_or(name)
-        };
-        let mut lead = None;
-        while let Some(w) = words.next() {
-            match base(w).as_str() {
-                "time" | "env" | "nice" => continue,
-                "timeout" => {
-                    words.next_if(|w| {
-                        w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit())
-                    });
-                    continue;
-                }
-                _ => {
-                    lead = Some(w);
-                    break;
-                }
-            }
-        }
-        let Some(lead) = lead else {
-            return false;
-        };
-        let name = base(lead);
-        let test_word = |w: &str| w == "test" || TEST_WORDS.contains(&base(w).as_str());
-        if TEST_WORDS.contains(&name.as_str()) || lead.contains("tools/test") {
-            return true;
-        }
-        const RUNNERS: &[&str] = &[
-            "cargo", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "uv", "python", "python3", "py",
-        ];
-        if !RUNNERS.contains(&name.as_str()) {
+/// outside quotes) is a test run when its command (after `NAME=value` words, the wrappers
+/// `time`, `env`, `nice` and `timeout <duration>`, and `beacon run [options] --`) is one of
+/// `TEST_WORDS` or a `tools/test` script, or a runner (`cargo`, `npm`, `pnpm`, `yarn`, `bun`,
+/// `npx`, `bunx`, `uv`, `python`) whose first word that is not an option, or the word after
+/// `run`, `exec` or `x`, is `test` or one of `TEST_WORDS`. A test word in an argument, such as a
+/// commit message (`git commit -m "fix vitest config"`), does not count, nor does `dotnet test`:
+/// its row would silence other languages' tests. The reports keep `command_category`, which
+/// matches anywhere.
+///
+/// A line continued by `\`, or by PowerShell's backtick, is one line.
+///
+/// Of a command line that `failed`, a test counts only when nothing but `cd`, `export`,
+/// `source`, `.` or `set` stands before it in its chain of `&&` and `|`: any other command there
+/// may be what failed, with no test run. After `set -e` or an `exit`, `;` and a line break carry
+/// the chain too.
+pub(crate) fn is_test_run(cmd: &str, failed: bool) -> bool {
+    let mut cmd = cmd.replace("\r\n", "\n");
+    // A space or an operator stands before a continuation: none before the last `\` of a Windows
+    // path, or a shell's closing backtick.
+    for (end, joined) in [
+        (" \\\n", " "),
+        ("&\\\n", "&"),
+        ("|\\\n", "|"),
+        (" `\n", " "),
+    ] {
+        cmd = cmd.replace(end, joined);
+    }
+    // What stands between the last command and the next one, but for line breaks.
+    let mut join = String::new();
+    let (mut stops, mut after_another) = (false, false);
+    stages(&cmd).into_iter().any(|(before, stage)| {
+        join.extend(before.filter(|&c| c != '\n'));
+        // A subshell's parentheses are no part of its commands.
+        let stage = stage.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace());
+        // A comment is no command: what joined the one before it still stands.
+        if stage.is_empty() || stage.starts_with('#') {
             return false;
         }
-        let mut words = words.filter(|w| !w.starts_with('-'));
-        match words.next() {
-            Some("run" | "exec" | "x") => words.next().is_some_and(test_word),
-            Some(w) => test_word(w),
-            None => false,
+        // `|| exit` ends the line at a failure, and the chain stays as it was before it.
+        if join == "||" && stage.split_whitespace().next() == Some("exit") {
+            stops = true;
+            join.clear();
+            return false;
         }
+        after_another &= match join.as_str() {
+            "&&" | "|" => true,
+            "" | ";" => stops,
+            _ => false,
+        };
+        join.clear();
+        let counts = !(failed && after_another) && stage_runs_tests(stage);
+        // Nothing for a `cd` or an `export` (`first_stage`).
+        after_another |= first_stage(stage)
+            .first()
+            .is_some_and(|w| !matches!(*w, "source" | "." | "set"));
+        stops |= stops_at_failure(stage);
+        counts
     })
 }
 
-/// The stages of a command line: split on `;`, `&`, `|` and line breaks outside single and
-/// double quotes.
-fn stages(cmd: &str) -> Vec<&str> {
-    let (mut out, mut start, mut quote) = (Vec::new(), 0, None);
+/// Whether a stage makes its line end at a failure: `set -e`, or it holds an `exit`.
+fn stops_at_failure(stage: &str) -> bool {
+    let mut words = stage.split_whitespace().peekable();
+    let flag = |w: &str| w == "errexit" || w.starts_with('-') && w.contains('e');
+    match words.next_if_eq(&"set") {
+        Some(_) => words.any(flag),
+        None => words.any(|w| w == "exit"),
+    }
+}
+
+/// Whether one stage of a command line is a test run (`is_test_run`).
+fn stage_runs_tests(stage: &str) -> bool {
+    let mut words = stage
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .skip_while(|w| is_assignment(w))
+        .peekable();
+    let mut lead = None;
+    while let Some(w) = words.next() {
+        match program(w).as_str() {
+            "time" | "env" | "nice" => continue,
+            "timeout" => {
+                words
+                    .next_if(|w| w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit()));
+                continue;
+            }
+            "beacon" if past_beacon_run(&mut words) => continue,
+            _ => {
+                lead = Some(w);
+                break;
+            }
+        }
+    }
+    let Some(lead) = lead else {
+        return false;
+    };
+    let name = program(lead);
+    let test_word = |w: &str| w == "test" || TEST_WORDS.contains(&program(w).as_str());
+    if TEST_WORDS.contains(&name.as_str()) || lead.contains("tools/test") {
+        return true;
+    }
+    const RUNNERS: &[&str] = &[
+        "cargo", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "uv", "python", "python3", "py",
+    ];
+    if !RUNNERS.contains(&name.as_str()) {
+        return false;
+    }
+    let mut words = words.filter(|w| !w.starts_with('-'));
+    match words.next() {
+        Some("run" | "exec" | "x") => words.next().is_some_and(test_word),
+        Some(w) => test_word(w),
+        None => false,
+    }
+}
+
+/// When `words`, those after a `beacon`, start with `run`: takes it, its options and `--`, so
+/// that the command it runs is next. With options and no `--` (`--from-log`) it runs none, and
+/// all is taken.
+fn past_beacon_run<'a>(words: &mut Peekable<impl Iterator<Item = &'a str>>) -> bool {
+    if words.next_if_eq(&"run").is_none() {
+        return false;
+    }
+    if words.peek().is_some_and(|w| w.starts_with('-')) {
+        words.find(|w| *w == "--");
+    }
+    true
+}
+
+/// A command word as a program's name: without its folder and `.exe` or `.cmd`, lower-cased.
+fn program(word: &str) -> String {
+    let name = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_lowercase();
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"))
+        .map(str::to_string)
+        .unwrap_or(name)
+}
+
+/// The stages of a command line, each with the character that split it off: split on `;`, `&`,
+/// `|` and line breaks outside single and double quotes, but not on the `&` of `2>&1`.
+fn stages(cmd: &str) -> Vec<(Option<char>, &str)> {
+    let (mut out, mut start, mut quote, mut before) = (Vec::new(), 0, None, None);
     for (i, c) in cmd.char_indices() {
         match (quote, c) {
             (Some(q), _) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(c),
+            (None, '&') if cmd[..i].ends_with('>') => {}
             (None, ';' | '&' | '|' | '\n') => {
-                out.push(&cmd[start..i]);
+                out.push((before, &cmd[start..i]));
+                before = Some(c);
                 start = i + c.len_utf8();
             }
             _ => {}
         }
     }
-    out.push(&cmd[start..]);
+    out.push((before, &cmd[start..]));
     out
 }
 
@@ -522,8 +606,11 @@ mod tests {
             "uv run pytest",
             "./tools/test --fast",
             "git status; cargo test 2>&1 | tail -5",
+            "beacon run -- npx vitest run",
+            "beacon run --timeout 600 --json -- cargo test",
+            "timeout 5 beacon.exe run -- npx jest",
         ] {
-            assert!(is_test_run(run), "{run}");
+            assert!(is_test_run(run, false), "{run}");
         }
         for other in [
             "git commit -m \"fix vitest config\"",
@@ -533,10 +620,61 @@ mod tests {
             "grep -rn vitest src",
             "npm install vitest",
             "cat tests/test.rs",
+            "beacon run -- cargo build",
+            "beacon run --from-log test.log --exit 1",
+            "dotnet test",
+            "beacon run -- dotnet test",
         ] {
-            assert!(!is_test_run(other), "{other}");
+            assert!(!is_test_run(other, false), "{other}");
         }
     }
+
+    #[test]
+    fn a_failed_command_line_ran_its_test_only_when_no_other_command_stands_before_it() {
+        for run in [
+            "npm test",
+            "cd web && npm test",
+            "export CI=1 && cd web && npx vitest run 2>&1 | tail -5",
+            "cd web 2>&1 &&\n  cargo test",
+            "cargo test && cargo build",
+            "npm run lint; npm test",
+            "npm run lint\nnpm test",
+            "npm run lint || npm test",
+            "source .venv/bin/activate && pytest",
+            ". .venv/bin/activate && pytest -q",
+            "set -e; cd web; npm test",
+            "set -euo pipefail\ncd web\nnpm test",
+            "set -x; npm run lint; npm test",
+            "VERSION=`cat VERSION`\nnpm test",
+            "cd .\\web\\\nnpm test",
+            "cd web || exit 1; npm test",
+            "npm run lint; npm test; exit $?",
+            "(cd web && npx vitest run)",
+            "(cd web && npm test)",
+            "cd web &&\n# the unit tests\nnpm test",
+            "npm run lint\n# the unit tests\nnpm test",
+        ] {
+            assert!(is_test_run(run, true), "{run}");
+        }
+        for other in [
+            "npm run lint && npm test",
+            "cargo build 2>&1 && cargo test",
+            "cd web && npm run lint &&\nnpm test",
+            "npm run build | tail -5 && npm test",
+            "npm run lint && \\\n  npm test",
+            "npm run lint &&\\\r\nnpm test",
+            "npm run lint && `\n  npm test",
+            "set -e; npm run lint; npm test",
+            "set -o errexit\nnpm run lint\nnpm test",
+            "npm run lint || exit 1; npm test",
+            "(npm run lint && npm test)",
+            "npm run lint && # then the tests\nnpm test",
+        ] {
+            assert!(is_test_run(other, false), "{other}");
+            assert!(!is_test_run(other, true), "{other}");
+        }
+    }
+
     use std::io::Write;
 
     fn run(lines: &[&str], filter: &Filter) -> RunStats {

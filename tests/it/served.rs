@@ -512,8 +512,6 @@ fn a_repeated_read_through_the_mcp_process() {
     assert_eq!(call(None, &input, true), first);
     assert_eq!(call(Some("agent-1"), &input, true), first);
     assert_eq!(call(Some("agent-2"), &b, true), b_first);
-    drop(call);
-    drop(request);
     drop(stdin);
     assert_eq!(child.wait().unwrap().code(), Some(0));
     assert!(beacon::mcp::overhead_tokens() <= 700);

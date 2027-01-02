@@ -195,6 +195,16 @@ Released 2026-12-09. The state file and the index format are unchanged, so nothi
 
 **Going back to 0.3.2 or older** needs nothing for the new entries: they run `hook post-tool`, which older builds ignore for these events.
 
+## After 0.3.3 (no version yet)
+
+**A command that ends with an error is seen** ([decision 0085](decisions/0085-failed-commands.md)). Claude Code runs `PostToolUse` only after a call that succeeded, so a failing test run was not recorded. **New hook entry, by `beacon init` only:** `PostToolUseFailure` (matcher `Bash|PowerShell`, `beacon hook post-tool`, in the background). It needs Claude Code 2.1.101 or newer: before it, a hook event Claude Code did not know made it ignore the whole `settings.json`, so update such a version first. `beacon upgrade` does not write it: when Beacon's other hooks are there without it, it prints one line saying so, and `beacon doctor` says the same in a `note:`. Going back needs nothing: an older build records such a command as it records one that succeeded, an interrupted one included. Its `init --uninstall` leaves the entry; remove it from `~/.claude/settings.json` by hand, or uninstall with the newer build first.
+
+**A test run behind `beacon run -- …` counts** for the stop note (decision 0084), so it no longer says Beacon saw no test command after one. `dotnet test` is the exception: it is a `shell` row, as before, so the tests of other languages are still named after it.
+
+**`beacon run` finds more failure lines** ([decision 0012](decisions/0012-run-output-trimming.md), 2027-01-02): a line that starts with `Failed ` and one with `error <code>:` (`error CS1061:`, `error TS2322:`) now open a block, and the latter printed again opens no second one, in the text answer and in `--json`'s blocks. Nothing needs doing on upgrade.
+
+**`beacon run --from-log <file> --exit <code>`** (2027-01-02) gives the same answer for an output already saved, such as a job queue's log: nothing is started or written. Nothing needs doing on upgrade.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

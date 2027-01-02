@@ -1,0 +1,46 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  Shop -> /work/shop/src/Shop/bin/Debug/net10.0/Shop.dll
+  Shop.Tests -> /work/shop/tests/Shop.Tests/bin/Debug/net10.0/Shop.Tests.dll
+  Shop.Api.Tests -> /work/shop/tests/Shop.Api.Tests/bin/Debug/net10.0/Shop.Api.Tests.dll
+Test run for /work/shop/tests/Shop.Api.Tests/bin/Debug/net10.0/Shop.Api.Tests.dll (.NETCoreApp,Version=v10.0)
+Test run for /work/shop/tests/Shop.Tests/bin/Debug/net10.0/Shop.Tests.dll (.NETCoreApp,Version=v10.0)
+VSTest version 17.14.0 (x64)
+
+Starting test execution, please wait...
+A total of 1 test files matched the specified pattern.
+
+Passed!  - Failed:     0, Passed:     7, Skipped:     0, Total:     7, Duration: 812 ms - Shop.Api.Tests.dll (net10.0)
+[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.8.2 (64-bit .NET 10.0.0)
+[xUnit.net 00:00:00.45]   Discovering: Shop.Tests
+[xUnit.net 00:00:00.61]   Discovered:  Shop.Tests
+[xUnit.net 00:00:00.62]   Starting:    Shop.Tests
+[xUnit.net 00:00:01.23]     Shop.Tests.CartTests.Total_AddsThePrices [FAIL]
+[xUnit.net 00:00:01.23]       Assert.Equal() Failure: Values differ
+[xUnit.net 00:00:01.23]       Expected: 42
+[xUnit.net 00:00:01.23]       Actual:   41
+[xUnit.net 00:00:01.23]       Stack Trace:
+[xUnit.net 00:00:01.23]         /work/shop/tests/Shop.Tests/CartTests.cs(18,0): at Shop.Tests.CartTests.Total_AddsThePrices()
+[xUnit.net 00:00:01.25]     Shop.Tests.CartTests.Coupon_TakesOff(price: 20, code: "TEN [a]") [FAIL]
+[xUnit.net 00:00:01.31]   Finished:    Shop.Tests
+  Failed Shop.Tests.CartTests.Total_AddsThePrices [12 ms]
+  Error Message:
+   Assert.Equal() Failure: Values differ
+Expected: 42
+Actual:   41
+  Stack Trace:
+     at Shop.Tests.CartTests.Total_AddsThePrices() in /work/shop/tests/Shop.Tests/CartTests.cs:line 18
+   at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Standard Output Messages:
+ adding two items
+
+  Failed Shop.Tests.CartTests.Coupon_TakesOff(price: 20, code: "TEN [a]") [< 1 ms]
+  Error Message:
+   System.NullReferenceException : Object reference not set to an instance of an object.
+  Stack Trace:
+     at Shop.Cart.Apply(String code) in /work/shop/src/Shop/Cart.cs:line 31
+     at Shop.Tests.CartTests.Coupon_TakesOff(Int32 price, String code) in /work/shop/tests/Shop.Tests/CartTests.cs:line 27
+   at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+
+Failed!  - Failed:     2, Passed:    40, Skipped:     0, Total:    42, Duration: 3 s - Shop.Tests.dll (net10.0)

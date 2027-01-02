@@ -139,11 +139,12 @@ Which file holds what: a line for every Rust source, test and example file and e
 - `src/taskpack.rs`: task packs in the state file, served per worktree, and proposals from the hooks' touch log.
 - `src/schema.rs`: `schema`: a statement scanner over the profile's schema dump, or without one a dump or the SQL migrations found in the view (version order, down sections and files left out), the dump rule `init` shares, the parsed tables kept in memory per worktree and blobs, and the three kinds of answer.
 - `src/note.rs`: notes (decisions, dead ends, handoffs) in `state.db` per repo and branch; the resume block.
-- `src/run.rs`: `beacon run`: runs a command (with `--timeout`, ended with what it started after that long), logs its full output under `logs/` and prints a view trimmed to the budget, or with `--json` the result with the runner's summary line.
+- `src/run.rs`: `beacon run`: runs a command (with `--timeout`, ended with what it started after that long), logs its full output under `logs/` and prints a view trimmed to the budget, or with `--json` the result with the runner's summary line; with `--from-log`, the same answer for a saved log.
 
 ### Tests
 
 - `tests/it/locate.rs`: in-process `locate` and `read` tests against throwaway git repos.
+- `tests/it/shop_ranks.rs`: which searches in words on an invented shop put test support aside, and which do not (decision 0029, 2027-01-01).
 - `tests/it/docs.rs`: Markdown splitter golden tests, docs ranking and `read` of sections.
 - `tests/it/served.rs`: session dedup through the daemon, the session-start hook and the MCP process.
 - `tests/it/pack.rs`: packs, cards and the module list in-process, through the CLI and MCP, and the 5,000-file timing (ignored).
@@ -157,7 +158,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 ### Fixtures
 
 - `tests/fixtures/schema/`: a synthetic pg_dump-style dump and a hand-written schema file.
-- `tests/fixtures/run/`: hand-written synthetic outputs of vitest, jest, cargo test and pytest for the per-test `failures` of `run --json`.
+- `tests/fixtures/run/`: hand-written synthetic outputs of vitest, jest, cargo test and pytest for the per-test `failures` of `run --json`, and of `dotnet test` and `dotnet build` for the failure rule.
 
 ## Hooks, MCP and agent rules
 

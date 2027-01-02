@@ -96,6 +96,22 @@ Call by call over the 7 days, 7 of 845 replays changed rank: 5 better (the docs 
 
 - Audit 14 N6: the cap of 30 lines limited the distance from a line to the symbol, so the last 30 lines of a 40-line licence counted for the function below it. The whole run must now be at most 30 lines; a longer one counts for no symbol.
 
+## 2027-01-01: test support that imitates code ranks aside
+
+**Context.** In a repo with a server, a TypeScript front end and test mocks, a search in words about something on a page put mocks and page objects above the page's own code, so the agent had to search again. They are kind `code` (no `tests/` folder, no `.test.` name) and repeat the page's words in longer names and comments.
+
+**Decision.** In a code query of two or more terms that is no qualified name, a hit that is no exact name and lies in test support (`filekind::test_support`: a folder `mocks`, `__mocks__`, `fixtures`, `__fixtures__`, `test-utils`, `test-support`, `e2e` or `cypress`, or a name such as `cart.mock.ts`) counts one term less and comes after the other hits of equal coverage, as inline test code does. Not when:
+
+- the query asks for support: a term starts with `mock`, `fake`, `stub`, `fixture`, `test`, `e2e` or `cypress`, or it says `page object(s)`;
+- the hit is a symbol whose name the query holds as an identifier (an inner capital or a `_`): `renderWithProviders theme`;
+- it covers more terms than every hit outside such folders: then those folders hold the product's code (sports `fixtures/`, end-to-end encryption in `e2e/`) or the one thing the query is about. Chosen over "most of the repo's code lies there", which a feature folder named `fixtures` never reaches.
+
+One-word queries and exact and qualified names rank as before. No option. Measured on an invented TypeScript shop with mocks and page objects: of 15 queries 7 moved up and none down, first places 8 before and 10 after (`tests/it/shop_ranks.rs` holds small cases of it); 20 queries on Beacon's own repo kept their answers.
+
+**Tried: ranking the side the query does not name aside** (`page` or `button` against `server` or `endpoint`, by file extension). It is out: one `.py` or `.html` file switched it on, it sorted before the score, so Rust inline tests passed product code and stylesheet lines came above code, and nothing showed it helps on real repos.
+
+**Limits.** Product code in such a folder is still demoted when code elsewhere covers the query as well. A mock that covers more terms than all code outside stays where it was.
+
 ## 2026-11-30: still no stems, terms still weigh the same (decision 0059)
 
 Stems, rarity-weighted coverage and reading the files holding all terms but one were measured on the ranking score and not adopted ([0059](0059-all-terms-but-one.md)); this decision stands as it is.

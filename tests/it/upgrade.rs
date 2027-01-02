@@ -261,6 +261,10 @@ fn upgrade_adds_the_stop_hooks_to_an_install_with_hooks() {
     assert!(stdout.contains("- add hooks.Stop: "), "{stdout}");
     assert!(stdout.contains("- add hooks.SubagentStop: "), "{stdout}");
     assert!(stdout.contains("- add hooks.PreToolUse: "), "{stdout}");
+    // Decision 0085: the hook for failed commands is named, never written.
+    let named = "note: no PostToolUseFailure hook";
+    assert!(stdout.contains(named), "{stdout}");
+    assert!(!stdout.contains("add hooks.PostToolUseFailure"), "{stdout}");
     assert_eq!(read(&file), older);
 
     let out = s.upgrade(&[]);
@@ -268,6 +272,7 @@ fn upgrade_adds_the_stop_hooks_to_an_install_with_hooks() {
     assert!(out.status.success(), "{out:?}");
     assert!(stdout.contains("added hooks.Stop: "), "{stdout}");
     assert!(stdout.contains("added hooks.SubagentStop: "), "{stdout}");
+    assert!(stdout.contains(named), "{stdout}");
     let mut want = older.clone();
     want["hooks"]["Stop"] = serde_json::json!([mine, stop_group(&exe)]);
     want["hooks"]["SubagentStop"] = serde_json::json!([stop_group(&exe)]);
@@ -314,6 +319,7 @@ fn upgrade_adds_the_stop_hooks_to_an_install_with_hooks() {
     let out = s.upgrade(&[]);
     assert!(out.status.success(), "{out:?}");
     assert!(!text(&out.stdout).contains("hooks.Stop"), "{out:?}");
+    assert!(!text(&out.stdout).contains(named), "{out:?}");
     assert_eq!(read(&file), none);
 }
 
@@ -1034,7 +1040,6 @@ fn an_open_session_keeps_working_across_an_upgrade() {
     answer(&request(3, "tools/call", locate));
     // The session's call did not replace the new daemon.
     assert_eq!(ping(&s.home).unwrap().0, after);
-    drop(request);
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
