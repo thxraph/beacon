@@ -113,3 +113,7 @@ Decision [0064](0064-failure-kinds-and-daily-report.md) adds `failures` to each 
 ## 2026-12-09: `tests` per symbol in `impact --changed --json`
 
 Decision [0084](0084-a-note-before-the-agent-stops.md) (audit 53 M2) adds `tests` to each entry of `symbols`, after `users_truncated`: the symbol's own tests as its section names them (the same three rules as the answer's `tests`), at most 200; empty for a removed symbol. The answer's `tests` stays the whole change's. Contract v1 stays: no field was renamed or removed, and `tests/it/json.rs` pins it.
+
+## 2027-01-02: more failure lines in the blocks
+
+Where no runner's headers are found, `failures` is the trimming's blocks, so it follows decision [0012](0012-run-output-trimming.md)'s change of this date: a line that starts with `Failed ` or holds `error <code>:` opens a block, and an `error <code>:` line printed again opens no second one. Shape and caps are unchanged, so contract v1 stays.

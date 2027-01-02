@@ -21,3 +21,12 @@ Test and build commands are the largest tool outputs an agent reads: a full test
 - The rule over-matches: a passing line that says `0 failed` or a log line with `error:` counts as a failure. That only matters on a failing run, where it can spend budget on a harmless block.
 - The 15-line tail is kept even if it alone exceeds the budget (very long lines), so a small budget is a target, not a hard cap.
 - 50 logs bound the disk used by a busy session; a log older than that is gone, which is fine for output an agent reads within minutes.
+
+## 2027-01-02: `Failed `, `error <code>:`, and a repeated compile error once
+
+A failed `dotnet test` or `dotnet build` showed the weak places of the rule, and none of them is that runner's own. The rule stays one for every tool.
+
+- **A line that starts with `Failed `**, after any indent, is a failure line: the list had `FAIL` and `failed`, and a runner may head each failing test `Failed <test>`. A counts line (`Failed!  - Failed: 2, …`, `Passed!  - Failed: 0, …`) does not start so. It over-matches any other line that starts with the word, such as a log's `Failed to load …`.
+- **`error <code>:`** in any case counts too, the code being letters then digits (`error CS1061:`, `error TS2322:`, `error MSB3073:`): compilers and build tools put their code between the word and the colon.
+- **An `error <code>:` line opens a block once**, compared without its leading and trailing spaces. A build may print each compile error again in its summary, and the repeat took the room of another failure. The repeat may still stand in the tail or inside another block. Only these lines: they nearly always name their file and place, while two tests can fail with one `TypeError: …`, and two of Rust's errors can share their first line.
+- **Limits.** Stack frames inside a block take room, a message longer than the block is cut, and `--json` gives blocks for `dotnet test`, not one entry per test. Two errors with exactly the same `error <code>:` line, such as one relative path in two npm workspaces, are shown once. In a log whose lines carry a prefix (a time, a build step), `Failed ` does not stand at the start and is not seen.

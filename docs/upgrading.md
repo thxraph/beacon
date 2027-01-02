@@ -201,6 +201,8 @@ Released 2026-12-09. The state file and the index format are unchanged, so nothi
 
 **A test run behind `beacon run -- …` counts** for the stop note (decision 0084), so it no longer says Beacon saw no test command after one. `dotnet test` is the exception: it is a `shell` row, as before, so the tests of other languages are still named after it.
 
+**`beacon run` finds more failure lines** ([decision 0012](decisions/0012-run-output-trimming.md), 2027-01-02): a line that starts with `Failed ` and one with `error <code>:` (`error CS1061:`, `error TS2322:`) now open a block, and the latter printed again opens no second one, in the text answer and in `--json`'s blocks. Nothing needs doing on upgrade.
+
 ## Between builds before 0.2.0
 
 Every build before 2026-11-21 calls itself 0.1.0, and they differ a lot. Two things an upgrade across them can bring, both automatic:

@@ -296,7 +296,7 @@ fn skipped(n: usize) -> String {
 /// around it, overlapping or touching blocks merged, each block's lines joined.
 fn blocks(lines: &[&str]) -> Vec<String> {
     let mut blocks: Vec<(usize, usize)> = Vec::new();
-    for (i, _) in lines.iter().enumerate().filter(|(_, l)| is_failure(l)) {
+    for i in failure_lines(lines) {
         let (a, b) = (i.saturating_sub(BEFORE), (i + AFTER + 1).min(lines.len()));
         match blocks.last_mut() {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
@@ -740,13 +740,41 @@ pub fn clean(bytes: &[u8]) -> String {
 
 /// Whether a line looks like a failure: one rule for every tool.
 pub fn is_failure(line: &str) -> bool {
-    if FAILURE_MARKS.iter().any(|m| line.contains(m)) {
+    if FAILURE_MARKS.iter().any(|m| line.contains(m)) || line.trim_start().starts_with("Failed ") {
         return true;
     }
+    after_error(line, |rest| rest.starts_with([':', '[']) || coded(rest))
+}
+
+/// Whether what follows an `error` of the line, in any case, is as `is` says.
+fn after_error(line: &str, is: impl Fn(&str) -> bool) -> bool {
     let lower = line.to_ascii_lowercase();
     lower
         .match_indices("error")
-        .any(|(i, _)| matches!(lower.as_bytes().get(i + 5), Some(b':' | b'[')))
+        .any(|(i, _)| is(&lower[i + 5..]))
+}
+
+/// Whether `rest` starts with a space, a code of letters then digits, and a colon, as compilers
+/// write it after `error`.
+fn coded(rest: &str) -> bool {
+    let Some(code) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    let number = code.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let end = number.trim_start_matches(|c: char| c.is_ascii_digit());
+    number.len() < code.len() && end.len() < number.len() && end.starts_with(':')
+}
+
+/// The indexes of the lines that open a failure block: the lines that look like failures. An
+/// `error <code>:` line opens one once (leading and trailing spaces aside), since a build may
+/// print it again in its summary and it nearly always names its place; any other text may be another test's.
+fn failure_lines(lines: &[&str]) -> impl Iterator<Item = usize> {
+    let mut seen = BTreeSet::new();
+    lines
+        .iter()
+        .enumerate()
+        .filter(move |(_, l)| is_failure(l) && (!after_error(l, coded) || seen.insert(l.trim())))
+        .map(|(i, _)| i)
 }
 
 /// The printed answer: the header, then the whole output if it fits in
@@ -763,7 +791,7 @@ pub fn view(header: &str, output: &str, success: bool, budget: usize) -> String 
     let lines: Vec<&str> = output.lines().collect();
     let mut kept: BTreeSet<usize> = (lines.len().saturating_sub(TAIL)..lines.len()).collect();
     if !success {
-        for (i, _) in lines.iter().enumerate().filter(|(_, l)| is_failure(l)) {
+        for i in failure_lines(&lines) {
             let mut more = kept.clone();
             more.extend(i.saturating_sub(BEFORE)..(i + AFTER + 1).min(lines.len()));
             if tokens(&render(header, &lines, &more)) > budget {
@@ -882,6 +910,11 @@ mod tests {
             "src/a.ts(1,2): ERROR: x",
             "[Error: boom]",
             "TypeError: x is not a function",
+            "  Failed Shop.Tests.CartTests.Adds [5 ms]",
+            "Failed to load the cart",
+            "src/Cart.cs(12,8): error CS1061: no 'Totl'",
+            "src/cart.ts(3,5): ERROR TS2322: not a number",
+            "npm error E404: not found",
         ] {
             assert!(is_failure(yes), "{yes}");
         }
@@ -890,8 +923,91 @@ mod tests {
             "0 errors",
             "TypeErrors: none",
             "error handling done",
+            "Failed!  - Failed:     2, Passed:    40",
+            "Passed!  - Failed:     0, Passed:     7",
+            "the upload Failed once",
+            "error code: 1",
+            "error 404: not found",
+            "error in line5: x",
         ] {
             assert!(!is_failure(no), "{no}");
+        }
+    }
+
+    const TESTS: &str = include_str!("../tests/fixtures/run/dotnet.txt");
+    const BUILD: &str = include_str!("../tests/fixtures/run/dotnet-build.txt");
+
+    /// `text` between passing lines, long enough that a view of it has to choose.
+    fn buried(text: &str) -> String {
+        format!("{}{text}{}", numbered(200, &[]), numbered(200, &[]))
+    }
+
+    #[test]
+    fn a_failed_line_opens_a_block_down_to_its_stack_trace() {
+        let v = view("h", &buried(TESTS), false, 800);
+        for shown in [
+            "Failed Shop.Tests.CartTests.Total_AddsThePrices [12 ms]",
+            "CartTests.cs:line 18",
+            "Failed Shop.Tests.CartTests.Coupon_TakesOff(",
+            "Cart.cs:line 31",
+        ] {
+            assert!(v.contains(shown), "{shown} in {v}");
+        }
+        let passed = include_str!("../tests/fixtures/run/dotnet-passed.txt");
+        assert!(!passed.lines().any(is_failure));
+    }
+
+    #[test]
+    fn a_compile_error_with_a_code_is_a_failure() {
+        let error =
+            "src/cart.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.";
+        let v = view("h", &buried(&format!("{error}\n")), false, 800);
+        assert!(v.contains(error), "{v}");
+    }
+
+    #[test]
+    fn a_compile_error_printed_again_opens_no_second_block() {
+        // The build's errors as it runs, and again in its summary: far enough below for no other
+        // block to hold them, such as that of the `Build FAILED.` line.
+        let lines: Vec<&str> = BUILD.lines().collect();
+        let (run, summary) = lines.split_at(6);
+        let out = buried(&format!(
+            "{}\n{}{}\n",
+            run.join("\n"),
+            numbered(200, &[]),
+            summary.join("\n")
+        ));
+        assert_eq!(out.matches("error CS1061").count(), 2);
+        let v = view("h", &out, false, 800);
+        assert_eq!(v.matches("error CS1061").count(), 1, "{v}");
+        let (gaps, shown): (Vec<&str>, Vec<&str>) =
+            v.lines().skip(1).partition(|l| l.starts_with("… "));
+        let left: usize = gaps
+            .iter()
+            .map(|g| g.split(' ').nth(1).unwrap().parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(left + shown.len(), out.lines().count(), "{v}");
+        let found = blocks(&out.lines().collect::<Vec<_>>());
+        assert_eq!(found.concat().matches("error CS1061").count(), 1);
+    }
+
+    #[test]
+    fn two_tests_failing_with_one_message_are_both_shown() {
+        // Whether their headers are failure lines or not, and Rust's errors, whose place stands
+        // on the next line.
+        for failed in [
+            |test| format!("  Failed CartTests.{test} [1 ms]\n   Cart error: closed\n"),
+            |test| format!("  ● cart › {test}\n\n    TypeError: cart is not a function\n"),
+            |test| format!("error[E0425]: cannot find value `cart`\n  --> src/{test}.rs:3:5\n"),
+        ] {
+            let (adds, removes) = (failed("adds"), failed("removes"));
+            let v = view(
+                "h",
+                &buried(&format!("{adds}{}{removes}", numbered(20, &[]))),
+                false,
+                800,
+            );
+            assert!(v.contains(&adds) && v.contains(&removes), "{v}");
         }
     }
 

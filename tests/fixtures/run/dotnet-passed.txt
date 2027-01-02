@@ -1,0 +1,11 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  Shop -> /work/shop/src/Shop/bin/Debug/net10.0/Shop.dll
+  Shop.Api.Tests -> /work/shop/tests/Shop.Api.Tests/bin/Debug/net10.0/Shop.Api.Tests.dll
+Test run for /work/shop/tests/Shop.Api.Tests/bin/Debug/net10.0/Shop.Api.Tests.dll (.NETCoreApp,Version=v10.0)
+VSTest version 17.14.0 (x64)
+
+Starting test execution, please wait...
+A total of 1 test files matched the specified pattern.
+
+Passed!  - Failed:     0, Passed:     7, Skipped:     0, Total:     7, Duration: 812 ms - Shop.Api.Tests.dll (net10.0)

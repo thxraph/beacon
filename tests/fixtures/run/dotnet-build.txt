@@ -1,0 +1,13 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+/work/shop/src/Shop/Cart.cs(7,13): warning CS0168: The variable 'count' is declared but never used [/work/shop/src/Shop/Shop.csproj]
+/work/shop/src/Shop/Cart.cs(12,8): error CS1061: 'Cart' does not contain a definition for 'Totl' and no accessible extension method 'Totl' accepting a first argument of type 'Cart' could be found (are you missing a using directive or an assembly reference?) [/work/shop/src/Shop/Shop.csproj]
+
+Build FAILED.
+
+/work/shop/src/Shop/Cart.cs(7,13): warning CS0168: The variable 'count' is declared but never used [/work/shop/src/Shop/Shop.csproj]
+/work/shop/src/Shop/Cart.cs(12,8): error CS1061: 'Cart' does not contain a definition for 'Totl' and no accessible extension method 'Totl' accepting a first argument of type 'Cart' could be found (are you missing a using directive or an assembly reference?) [/work/shop/src/Shop/Shop.csproj]
+    1 Warning(s)
+    1 Error(s)
+
+Time Elapsed 00:00:02.14

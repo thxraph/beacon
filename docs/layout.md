@@ -157,7 +157,7 @@ Which file holds what: a line for every Rust source, test and example file and e
 ### Fixtures
 
 - `tests/fixtures/schema/`: a synthetic pg_dump-style dump and a hand-written schema file.
-- `tests/fixtures/run/`: hand-written synthetic outputs of vitest, jest, cargo test and pytest for the per-test `failures` of `run --json`.
+- `tests/fixtures/run/`: hand-written synthetic outputs of vitest, jest, cargo test and pytest for the per-test `failures` of `run --json`, and of `dotnet test` and `dotnet build` for the failure rule.
 
 ## Hooks, MCP and agent rules
 
